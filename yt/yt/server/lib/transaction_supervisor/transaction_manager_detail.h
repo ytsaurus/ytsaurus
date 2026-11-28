@@ -45,9 +45,7 @@ protected:
         TTransaction* transaction,
         const TTransactionPrepareOptions& options);
     void RunCommitTransactionActions(TTransaction* transaction, const TTransactionCommitOptions& options);
-    // COMPAT(kvk1920): drop #requireLegacyBehavior after both Chaos and tablet
-    // reigns |FixTransactionActionAbort| are removed.
-    void RunAbortTransactionActions(TTransaction* transaction, const TTransactionAbortOptions& options, bool requireLegacyBehavior);
+    void RunAbortTransactionActions(TTransaction* transaction, const TTransactionAbortOptions& options);
     void RunSerializeTransactionActions(TTransaction* transaction);
 
 private:
