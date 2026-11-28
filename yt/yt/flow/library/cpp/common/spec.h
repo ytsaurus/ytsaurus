@@ -256,15 +256,26 @@ DEFINE_REFCOUNTED_TYPE(TSinkSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TTimerSpec
+struct TTimerCondition
     : public NYTree::TYsonStruct
 {
     ETimeType TimeType{};
     TDuration Delay;
-    // By default - timer would use all InputStreams of Computation.
-    // But it could be overriden by specifically setting streams or "streams_with_delays"
     std::optional<THashSet<TStreamId>> Streams;
     std::optional<THashMap<TStreamId, TDuration>> StreamsWithDelays;
+
+    REGISTER_YSON_STRUCT(TTimerCondition);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TTimerCondition);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TTimerSpec
+    : public TTimerCondition
+{
     bool DeduplicateEqualTimestamps{};
     // A swift timer is acknowledged once its tasks of #IOutputCollector::Add() complete. It requires disabled
     // DeduplicateEqualTimestamps and the in-memory timer store, and its trigger timestamp must not be ahead
@@ -307,6 +318,8 @@ struct TKeyVisitorStreamSpec
     // Null means all: every input and source stream of the computation; empty means nothing, so
     // the visitor may finalize right away.
     std::optional<THashSet<TStreamId>> UpstreamStreams;
+
+    TTimerConditionPtr TimeFilter;
 
     // Static — changing it invalidates persisted coverage intervals.
     int BucketCount{};
@@ -425,6 +438,21 @@ DEFINE_REFCOUNTED_TYPE(TInputOrderingSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TExternalStateTimestampSpec
+    : public NYTree::TYsonStruct
+{
+    std::string Column;
+    ETimestampFormat Format{};
+
+    REGISTER_YSON_STRUCT(TExternalStateTimestampSpec);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TExternalStateTimestampSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Spec entry for an external state manager bound to a name inside a computation.
 //! ``ExternalStateManagerClassName`` is ``TypeName<TManager>()`` looked up in
 //! ``TRegistry``; ``Parameters`` is the manager-specific YSON parameters.
@@ -432,6 +460,7 @@ struct TExternalStateManagerSpec
     : public NYTree::TYsonStruct
 {
     std::string ExternalStateManagerClassName;
+    TExternalStateTimestampSpecPtr Timestamp;
     //! When ``true`` (default), the framework preloads every message, timer and visit key of the
     //! epoch before each #DoProcess(); when ``false``, the computation preloads the keys it needs
     //! itself.
@@ -486,6 +515,7 @@ struct TExternalStateJoinerSpec
     : public NYTree::TYsonStruct
 {
     std::string ExternalStateJoinerClassName;
+    TExternalStateTimestampSpecPtr Timestamp;
     //! When set, the framework looks up this static resource (must implement
     //! #IYTClientProvider) and uses its #Get() as the joiner's YT client. The joiner's
     //! ``GetClient(cluster)`` ignores the ``cluster`` argument when this is set.

@@ -16,6 +16,10 @@ struct TTimerTriggerCondition
 
 using TTimerTriggerConditions = THashMap<TStreamId, TTimerTriggerCondition>;
 
+TTimerTriggerCondition BuildTimerTriggerCondition(
+    const TTimerCondition& spec,
+    const THashSet<TStreamId>& defaultStreams);
+
 TTimerTriggerConditions BuildTimerTriggerConditions(
     const THashMap<TStreamId, TTimerSpecPtr>& timerSpecs,
     const THashMap<TStreamId, THashSet<TStreamId>>& streamsDependency);
