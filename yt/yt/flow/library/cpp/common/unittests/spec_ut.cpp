@@ -2814,6 +2814,13 @@ TKeyVisitorStreamSpecPtr VisitStreamSpecOf(const TPipelineSpecPtr& spec)
     return spec->Computations.at(TComputationId("c"))->KeyVisitorStreams.at(TStreamId("visit_iter"));
 }
 
+TEST(TSpecTest, KeyVisitorTimeFilterRejectsUnknownStreams)
+{
+    auto spec = MakeKeyVisitorUpstreamSpec(
+        "time_filter = {streams = [unknown];};");
+    EXPECT_THROW_WITH_SUBSTRING(ValidatePipelineSpec(spec), "not an input or source stream");
+}
+
 TEST(TSpecTest, KeyVisitorUpstreamStreamsDefaultToEveryInputAndSource)
 {
     auto spec = MakeKeyVisitorUpstreamSpec("");
@@ -3727,6 +3734,47 @@ TEST(TPipelineSpecTest, DynamicSourceStreamIdIsNotValidated)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST(TExternalStateTimestampSpecTest, OptionalWithSecondsDefault)
+{
+    EXPECT_FALSE(ConvertTo<TExternalStateManagerSpecPtr>(TYsonStringBuf("{}"))->Timestamp);
+    EXPECT_FALSE(ConvertTo<TExternalStateJoinerSpecPtr>(TYsonStringBuf("{}"))->Timestamp);
+    auto yson = TYsonStringBuf("{timestamp = {column = event_time;};}");
+    auto manager = ConvertTo<TExternalStateManagerSpecPtr>(yson);
+    auto joiner = ConvertTo<TExternalStateJoinerSpecPtr>(yson);
+    ASSERT_TRUE(manager->Timestamp);
+    ASSERT_TRUE(joiner->Timestamp);
+    EXPECT_EQ(manager->Timestamp->Column, "event_time");
+    EXPECT_EQ(joiner->Timestamp->Column, "event_time");
+    EXPECT_EQ(manager->Timestamp->Format, ETimestampFormat::Seconds);
+    EXPECT_EQ(joiner->Timestamp->Format, ETimestampFormat::Seconds);
+}
+
+TEST(TExternalStateTimestampSpecTest, MillisecondsRoundTrip)
+{
+    auto yson = TYsonStringBuf("{timestamp = {column = event_time; format = milli_seconds;};}");
+    auto manager = ConvertTo<TExternalStateManagerSpecPtr>(yson);
+    auto joiner = ConvertTo<TExternalStateJoinerSpecPtr>(yson);
+    auto managerCopy = ConvertTo<TExternalStateManagerSpecPtr>(NYson::ConvertToYsonString(manager));
+    auto joinerCopy = ConvertTo<TExternalStateJoinerSpecPtr>(NYson::ConvertToYsonString(joiner));
+    EXPECT_EQ(managerCopy->Timestamp->Column, "event_time");
+    EXPECT_EQ(joinerCopy->Timestamp->Column, "event_time");
+    EXPECT_EQ(managerCopy->Timestamp->Format, ETimestampFormat::MilliSeconds);
+    EXPECT_EQ(joinerCopy->Timestamp->Format, ETimestampFormat::MilliSeconds);
+}
+
+TEST(TExternalStateTimestampSpecTest, RejectsInvalidTimestampConfiguration)
+{
+    for (const auto* timestamp : {
+            "{}",
+            "{column = \"\";}",
+            "{column = timestamp; format = iso8601;}",
+         }) {
+        auto yson = Format("{timestamp = %v;}", timestamp);
+        EXPECT_THROW(ConvertTo<TExternalStateManagerSpecPtr>(TYsonStringBuf(yson)), std::exception);
+        EXPECT_THROW(ConvertTo<TExternalStateJoinerSpecPtr>(TYsonStringBuf(yson)), std::exception);
+    }
+}
 
 TEST(TExternalStateManagerSpecTest, AutoPreloadDefaultsToTrue)
 {

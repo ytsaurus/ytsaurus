@@ -7,6 +7,7 @@
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/state_cache.h>
+#include <yt/yt/flow/library/cpp/common/timestamp_filter.h>
 
 #include <yt/yt/client/api/dynamic_table_client.h>
 #include <yt/yt/client/api/public.h>
@@ -74,22 +75,22 @@ public:
         const THashMap<TKey, TPayload>& newPayloads,
         const THashSet<TKey>& erasedKeys = {}) const;
 
-    struct TListedKeys
-    {
-        std::vector<TKey> Keys;
-        std::optional<TKey> OffsetExclusive;
-    };
+    void ValidateTimestampFilter(const TExternalStateTimestampSpecPtr& spec) const;
+
+    using TListedKeys = TListStateKeysResult;
 
     TFuture<TListedKeys> ListKeys(
         std::optional<TKey> lowerKey,
         std::optional<TKey> upperKey,
         std::optional<TKey> offsetExclusive,
-        i64 limit) const;
+        i64 limit,
+        std::optional<TTimestampFilter> timeFilter = std::nullopt) const;
 
 private:
     const NTableClient::TTableSchemaPtr KeySchema_;
     const NApi::IClientBasePtr Client_;
     const NYPath::TYPath Path_;
+    mutable TFuture<NTableClient::TTableSchemaPtr> FutureListingSchema_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -159,6 +160,7 @@ public:
 
     IStateHolderPtr GetState(const TKey& key) final;
 
+    void ValidateTimestampFilter() const final;
     TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive) final;
 
     ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName) final;
@@ -240,6 +242,7 @@ public:
 
     IStateHolderPtr GetState(const TKey& key) final;
 
+    void ValidateTimestampFilter() const final;
     TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive) final;
 
     ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName) final;

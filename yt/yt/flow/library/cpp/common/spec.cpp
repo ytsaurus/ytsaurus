@@ -286,7 +286,7 @@ void TSinkSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TTimerSpec::Register(TRegistrar registrar)
+void TTimerCondition::Register(TRegistrar registrar)
 {
     registrar.Parameter("time_type", &TThis::TimeType)
         .Default(ETimeType::EventTime);
@@ -296,6 +296,12 @@ void TTimerSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("streams_with_delays", &TThis::StreamsWithDelays)
         .Default();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TTimerSpec::Register(TRegistrar registrar)
+{
     registrar.Parameter("deduplicate_equal_timestamps", &TThis::DeduplicateEqualTimestamps)
         .Default(true);
     registrar.Parameter("swift", &TThis::Swift)
@@ -306,6 +312,8 @@ void TTimerSpec::Register(TRegistrar registrar)
 
 void TKeyVisitorStreamSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("time_filter", &TThis::TimeFilter)
+        .Default();
     registrar.Parameter("names", &TThis::Names)
         .Default();
     registrar.Parameter("external_names", &TThis::ExternalNames)
@@ -388,8 +396,26 @@ void TInputOrderingSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TExternalStateTimestampSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("column", &TThis::Column)
+        .CheckThat([] (const std::string& column) {
+            THROW_ERROR_EXCEPTION_IF(column.empty(), "State timestamp column must not be empty");
+        });
+    registrar.Parameter("format", &TThis::Format)
+        .Default(ETimestampFormat::Seconds)
+        .CheckThat([] (ETimestampFormat format) {
+            THROW_ERROR_EXCEPTION_IF(format != ETimestampFormat::Seconds && format != ETimestampFormat::MilliSeconds,
+                "State timestamp format must be seconds or milli_seconds");
+        });
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TExternalStateManagerSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("timestamp", &TThis::Timestamp)
+        .Default();
     registrar.Parameter("external_state_manager_class_name", &TThis::ExternalStateManagerClassName)
         .Alias("class_name")
         .Default("NYT::NFlow::TSimpleExternalStateManager");
@@ -411,6 +437,8 @@ void TDynamicExternalStateManagerSpec::Register(TRegistrar registrar)
 
 void TExternalStateJoinerSpec::Register(TRegistrar registrar)
 {
+    registrar.Parameter("timestamp", &TThis::Timestamp)
+        .Default();
     registrar.Parameter("external_state_joiner_class_name", &TThis::ExternalStateJoinerClassName)
         .Alias("class_name")
         .Default("NYT::NFlow::TSimpleExternalStateJoiner");
@@ -2073,6 +2101,18 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std:
                         "with Uint64 as the first column (used as bucket hash)");
                 }
                 for (const auto& [streamId, streamSpec] : computationSpec->KeyVisitorStreams) {
+                    if (streamSpec->TimeFilter) {
+                        auto condition = BuildTimerTriggerCondition(*streamSpec->TimeFilter, {});
+                        for (const auto& [watchedStreamId, delay] : condition.StreamsWithDelays) {
+                            if (!computationSpec->InputStreamIds.contains(watchedStreamId) &&
+                                !computationSpec->SourceStreams.contains(watchedStreamId))
+                            {
+                                THROW_ERROR_EXCEPTION("key_visitor_streams[%Qv].time_filter references %Qv, which is not an input or source stream of the computation",
+                                    streamId,
+                                    watchedStreamId);
+                            }
+                        }
+                    }
                     if (streamSpec->Names) {
                         for (const auto& name : *streamSpec->Names) {
                             try {

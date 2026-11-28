@@ -6,6 +6,7 @@
 #include "spec_validation.h"
 #include "state.h"
 #include "state_provider.h"
+#include "timestamp_filter.h"
 
 #include <yt/yt/flow/library/cpp/misc/public.h>
 #include <yt/yt/flow/library/cpp/misc/reconfigurable.h>
@@ -28,6 +29,19 @@
 #include <typeinfo>
 
 namespace NYT::NFlow {
+
+////////////////////////////////////////////////////////////////////////////////
+
+TFuture<TListStateKeysResult> SelectStateKeys(
+    const NTableClient::TTableSchemaPtr& keySchema,
+    const NApi::IClientBasePtr& client,
+    const NYPath::TYPath& path,
+    const std::optional<TKey>& lowerKey,
+    const std::optional<TKey>& upperKey,
+    const std::optional<TKey>& offsetExclusive,
+    i64 limit,
+    const std::optional<TTimestampFilter>& timeFilter,
+    const NTableClient::TTableSchemaPtr& tableSchema);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -112,13 +126,10 @@ public:
     {
         std::optional<TKey> LowerKey;
         std::optional<TKey> UpperKey;
+        std::optional<TSystemTimestamp> TimestampUpperBound;
     };
 
-    struct TListResult
-    {
-        std::vector<TKey> Keys;
-        std::optional<TKey> OffsetExclusive;
-    };
+    using TListResult = TListStateKeysResult;
 
     //! Validates that List() can serve a key-visitor sweep with this
     //! manager's configuration; called once when a key visitor that would
@@ -126,6 +137,10 @@ public:
     //! read or delete. Throwing here fails the job at initialization instead
     //! of stalling the sweep cursor behind retryable List() errors.
     virtual void ValidateListable() const
+    { }
+
+    //! Checks timestamp filtering before the key visitor starts its first sweep.
+    virtual void ValidateTimestampFilter() const
     { }
 
     virtual TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive = std::nullopt);
@@ -237,18 +252,19 @@ public:
     {
         std::optional<TKey> LowerKey;
         std::optional<TKey> UpperKey;
+        std::optional<TSystemTimestamp> TimestampUpperBound;
     };
 
-    struct TListResult
-    {
-        std::vector<TKey> Keys;
-        std::optional<TKey> OffsetExclusive;
-    };
+    using TListResult = TListStateKeysResult;
 
     //! Validates that List() can serve a key-visitor sweep with this
     //! joiner's configuration; the visitor-side contract matches
     //! IExternalStateManager::ValidateListable.
     virtual void ValidateListable() const
+    { }
+
+    //! Checks timestamp filtering before the key visitor starts its first sweep.
+    virtual void ValidateTimestampFilter() const
     { }
 
     virtual TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive = std::nullopt);

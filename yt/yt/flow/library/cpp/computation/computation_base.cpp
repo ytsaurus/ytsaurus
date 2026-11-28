@@ -968,7 +968,6 @@ THashMap<TStreamId, TKeyVisitorPtr> TUniversalComputationBase::CreateKeyVisitors
     tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
 
     auto keyStatesDynamicSpec = New<TDynamicTableRequestSpec>();
-    auto keyStates = New<NTables::TKeyStates>(tableContext, keyStatesDynamicSpec);
     auto stateTable = New<NTables::TKeyVisitorStates>(tableContext, keyStatesDynamicSpec);
 
     const auto partitionRange = TKeyRange{
@@ -983,8 +982,14 @@ THashMap<TStreamId, TKeyVisitorPtr> TUniversalComputationBase::CreateKeyVisitors
         context->StreamId = streamId;
         context->Spec = streamSpec;
         context->PartitionRange = partitionRange;
-        context->KeyStates = keyStates;
         context->StateManager = StateManager_;
+        if (streamSpec->TimeFilter) {
+            auto watchedStreams = GetSpec()->InputStreamIds;
+            for (const auto& [sourceStreamId, sourceSpec] : GetSpec()->SourceStreams) {
+                watchedStreams.insert(sourceStreamId);
+            }
+            context->TimeFilterCondition = BuildTimerTriggerCondition(*streamSpec->TimeFilter, watchedStreams);
+        }
         context->KeyVisitorStates = stateTable;
         context->TimeProvider = GetTimeProvider();
         context->SerializedInvoker = GetContext()->SerializedInvoker;
@@ -1559,6 +1564,9 @@ TUniversalComputationBase::TRunIterationGuard TUniversalComputationBase::StartRu
     }));
     // Apply pending state before any computation in this iteration.
     ApplyPendingStates();
+    for (const auto& [_, visitor] : KeyVisitors_) {
+        visitor->UpdateWatermarkState(GetWatermarkState());
+    }
     // Drop the previous epoch's number: a loop that mints none must not leak a stale one
     // into user code through IRuntimeContext.
     EpochUniqueSeqNo_.reset();
@@ -2070,6 +2078,9 @@ void TUniversalComputationBase::Run(const IComputationRunContextPtr& context)
     auto initTraceContextGuard = TTraceContextGuard(Tracer_->CreateInitTraceContext());
 
     ApplyPendingStates();
+    for (const auto& [_, visitor] : KeyVisitors_) {
+        visitor->UpdateWatermarkState(GetWatermarkState());
+    }
     InitSinks();
     DoPrepare(context);
     InitBufferWarmupState();

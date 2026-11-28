@@ -172,6 +172,8 @@ protected:
         TColumnSchema("payload", EValueType::String),
     });
 
+    TExternalStateTimestampSpecPtr Timestamp_;
+
     //! Key words of every LookupRows call, in call order.
     std::vector<std::vector<std::string>> LookedUp_;
 
@@ -200,6 +202,7 @@ protected:
 
         auto spec = New<TExternalStateManagerSpec>();
         spec->ExternalStateManagerClassName = "NYT::NFlow::TSimpleExternalStateManager";
+        spec->Timestamp = Timestamp_;
         spec->Parameters = BuildYsonNodeFluently()
             .BeginMap()
             .Item("path")
@@ -309,6 +312,46 @@ protected:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TSimpleExternalStateManagerTest, ListFiltersTimestampsAndCachesSchema)
+{
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    Timestamp_->Column = "timestamp";
+    auto manager = MakeManager();
+    auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
+        TColumnSchema("hash", EValueType::Uint64, ESortOrder::Ascending),
+        TColumnSchema("key", EValueType::String, ESortOrder::Ascending),
+        TColumnSchema("timestamp", EValueType::Int64),
+    });
+    EXPECT_CALL(*Client_, GetNode(NYPath::TYPath("//table/@schema"), _))
+        .WillOnce(testing::Return(MakeFuture(NYson::ConvertToYsonString(schema))));
+    EXPECT_CALL(*Client_, SelectRows(testing::HasSubstr("not is_null(timestamp) and timestamp < {time_filter_bound}"), _))
+        .Times(2)
+        .WillRepeatedly([this] (const auto&, const auto&) {
+            return MakeFuture(NApi::TSelectRowsResult{
+                .Rowset = NApi::CreateRowset(KeySchema_, TSharedRange<TUnversionedRow>{}),
+            });
+        });
+    manager->ValidateTimestampFilter();
+    IExternalStateManager::TFilter filter;
+    filter.TimestampUpperBound = TSystemTimestamp(10);
+    for (int iteration = 0; iteration < 2; ++iteration) {
+        WaitFor(manager->List(filter, 2, std::nullopt)).ThrowOnError();
+    }
+}
+
+TEST_F(TSimpleExternalStateManagerTest, TimestampSchemaReadFailureIsFinal)
+{
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    Timestamp_->Column = "timestamp";
+    auto manager = MakeManager();
+    EXPECT_CALL(*Client_, GetNode(NYPath::TYPath("//table/@schema"), _))
+        .WillOnce(testing::Return(MakeFuture<NYson::TYsonString>(TError(NYT::EErrorCode::Timeout, "Schema read timed out"))));
+    EXPECT_CALL(*Client_, SelectRows(_, _)).Times(0);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_THROW_WITH_SUBSTRING(manager->ValidateTimestampFilter(), "Schema read timed out");
+    }
+}
 
 TEST_F(TSimpleExternalStateManagerTest, GetStateThrowsWithoutPreload)
 {

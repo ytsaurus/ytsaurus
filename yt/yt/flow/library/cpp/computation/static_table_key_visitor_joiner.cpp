@@ -2,6 +2,7 @@
 
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/payload.h>
+#include <yt/yt/flow/library/cpp/common/timestamp_filter.h>
 #include <yt/yt/flow/library/cpp/common/yt_path_option.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
@@ -19,6 +20,8 @@
 #include <yt/yt/client/chunk_client/read_limit.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
+
+#include <yt/yt/core/misc/collection_helpers.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
@@ -156,6 +159,7 @@ TStaticTableKeyVisitorJoiner::TSchemaBundle TStaticTableKeyVisitorJoiner::FetchS
     }
 
     return TSchemaBundle{
+        .TableSchema = std::move(tableSchema),
         .StateSchema = std::move(stateSchema),
         .KeyCount = keyCount,
         .ColumnNames = std::move(columnNames),
@@ -224,7 +228,8 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
         this,
         strongThis = MakeStrong(this),
         lowerKey = std::move(filter.LowerKey),
-        upperKey = std::move(filter.UpperKey)
+        upperKey = std::move(filter.UpperKey),
+        timestampUpperBound = filter.TimestampUpperBound
     ] () -> TListedStates {
         auto lower = lowerKey.value_or(MinKey());
         auto upper = upperKey.value_or(MaxKey());
@@ -249,6 +254,18 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
 
         if (!bundle) {
             bundle = FetchSchemaBundle();
+        }
+
+        auto timeFilter = BuildTimestampFilter(GetContext()->ExternalStateJoinerSpec->Timestamp, timestampUpperBound);
+        TColumnTarget timestampTarget;
+        if (timeFilter) {
+            try {
+                ValidateTimestampFilterColumn(*timeFilter, *bundle->TableSchema);
+            } catch (const std::exception& ex) {
+                THROW_ERROR_EXCEPTION(NTableClient::EErrorCode::SchemaViolation, "Invalid state timestamp column")
+                    .With(ex);
+            }
+            timestampTarget = GetOrCrash(bundle->TargetByColumnName, timeFilter->Column);
         }
 
         if (reopen) {
@@ -300,6 +317,15 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
                 newServableFrom = upper;
                 break;
             }
+            if (timeFilter) {
+                const auto& timestamp = timestampTarget.IsKey
+                    ? row.Key.Underlying()[timestampTarget.Position]
+                    : row.Payload.Underlying()[timestampTarget.Position];
+                if (!MatchesTimestampFilter(timestamp, *timeFilter)) {
+                    overshoot.pop_front();
+                    continue;
+                }
+            }
             listed.Keys.push_back(row.Key);
             listed.Payloads.push_back(std::move(row.Payload));
             overshoot.pop_front();
@@ -327,6 +353,12 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
     i64 limit,
     std::optional<TKey> offsetExclusive)
 {
+    try {
+        BuildTimestampFilter(GetContext()->ExternalStateJoinerSpec->Timestamp, filter.TimestampUpperBound);
+    } catch (const std::exception& ex) {
+        return MakeFuture<TListResult>(TError(ex));
+    }
+
     // The visitor always lists each throttled range from scratch, never continuing from an offset;
     // the covered-range bookkeeping below relies on this.
     YT_VERIFY(!offsetExclusive);
@@ -388,6 +420,10 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
         .Apply(BIND([this, strongThis = MakeStrong(this), lower, upper] (const TErrorOr<TListResult>& result) {
             if (result.IsOK()) {
                 return result.Value();
+            }
+            // A configuration error must not become a successfully swept empty range.
+            if (result.FindMatching(NTableClient::EErrorCode::SchemaViolation)) {
+                result.ThrowOnError();
             }
             auto backoff = GetDynamicParameters()->UnavailableSourceBackoff;
             {

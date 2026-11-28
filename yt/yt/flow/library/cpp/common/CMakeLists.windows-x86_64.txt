@@ -112,6 +112,7 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/stream_inflight_limits.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/stream_spec_storage_state.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/stream_spec_storage.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/timestamp_filter.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/timestamp_statistics.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/timer.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/timer_page.cpp

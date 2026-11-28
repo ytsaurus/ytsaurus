@@ -9,26 +9,35 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TTimerTriggerCondition BuildTimerTriggerCondition(
+    const TTimerCondition& spec,
+    const THashSet<TStreamId>& defaultStreams)
+{
+    TTimerTriggerCondition condition;
+    condition.TimeType = spec.TimeType;
+    if (spec.StreamsWithDelays) {
+        condition.StreamsWithDelays = *spec.StreamsWithDelays;
+    } else {
+        const auto& streams = spec.Streams ? *spec.Streams : defaultStreams;
+        for (const auto& streamId : streams) {
+            condition.StreamsWithDelays.emplace(streamId, spec.Delay);
+        }
+    }
+    return condition;
+}
+
 TTimerTriggerConditions BuildTimerTriggerConditions(
     const THashMap<TStreamId, TTimerSpecPtr>& timerSpecs,
     const THashMap<TStreamId, THashSet<TStreamId>>& streamsDependency)
 {
     TTimerTriggerConditions conditions;
     for (const auto& [timerId, spec] : timerSpecs) {
-        auto& condition = conditions[timerId];
-        condition.TimeType = spec->TimeType;
-        if (spec->StreamsWithDelays) {
-            condition.StreamsWithDelays = *spec->StreamsWithDelays;
+        if (spec->Streams || spec->StreamsWithDelays) {
+            conditions[timerId] = BuildTimerTriggerCondition(*spec, {});
         } else {
-            const auto& streams = spec->Streams
-                ? *spec->Streams
-                : GetOrCrash(streamsDependency, timerId);
-            for (const auto& streamId : streams) {
-                condition.StreamsWithDelays.emplace(streamId, spec->Delay);
-            }
+            conditions[timerId] = BuildTimerTriggerCondition(*spec, GetOrCrash(streamsDependency, timerId));
         }
     }
-
     return conditions;
 }
 

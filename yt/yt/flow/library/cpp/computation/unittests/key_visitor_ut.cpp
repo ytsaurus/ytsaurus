@@ -342,7 +342,9 @@ protected:
         }
     }
 
-    TJobStateManagerPtr MakeStateManagerWithScriptedJoiner(const std::string& joinerName)
+    TJobStateManagerPtr MakeStateManagerWithScriptedJoiner(
+        const std::string& joinerName = {},
+        NTables::IKeyStatesPtr keyStates = nullptr)
     {
         auto context = New<TJobStateManagerContext>();
         context->ComputationId = ComputationId;
@@ -351,7 +353,7 @@ protected:
         context->Profiler = NProfiling::TProfiler();
         context->StatusProfiler = CreateSyncStatusProfiler();
         context->SerializedInvoker = Queue_->GetInvoker();
-        context->KeyStates = KeyStates_;
+        context->KeyStates = keyStates ? std::move(keyStates) : KeyStates_;
         context->PartitionStates = New<NTables::TInMemoryPartitionStates>();
         context->PipelinePath = NYPath::TRichYPath("//pipeline");
         context->PipelinePath.SetCluster("test");
@@ -364,7 +366,9 @@ protected:
             .EndMap()
             ->AsMap();
         // clang-format on
-        context->ExternalStateJoiners[joinerName] = std::move(joinerSpec);
+        if (!joinerName.empty()) {
+            context->ExternalStateJoiners[joinerName] = std::move(joinerSpec);
+        }
 
         auto dynamicContext = New<TDynamicJobStateManagerContext>();
         dynamicContext->StateManager = New<TDynamicStateManagerSpec>();
@@ -390,8 +394,7 @@ protected:
         ctx->StreamId = StreamId;
         ctx->Spec = std::move(spec);
         ctx->PartitionRange = std::move(partitionRange);
-        ctx->KeyStates = KeyStates_;
-        ctx->StateManager = std::move(stateManager);
+        ctx->StateManager = stateManager ? std::move(stateManager) : MakeStateManagerWithScriptedJoiner();
         ctx->KeyVisitorStates = KeyVisitorStates_;
         ctx->TimeProvider = TimeProvider_;
         ctx->SerializedInvoker = Queue_->GetInvoker();
@@ -592,6 +595,14 @@ protected:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TKeyVisitorTest, InternalStateManagerRejectsTimestampFiltering)
+{
+    auto manager = MakeStateManagerWithScriptedJoiner();
+    EXPECT_THROW_WITH_SUBSTRING(
+        WaitFor(manager->ListKeyStates({}, 10, TSystemTimestamp(0))).ValueOrThrow(),
+        "Timestamp filtering of internal states is not supported");
+}
 
 TEST_F(TKeyVisitorTest, EachPassEmitsEverySeededKeyWithoutDuplicates)
 {
@@ -878,7 +889,7 @@ TEST_F(TKeyVisitorTest, CompletionAtInitSeedsFinalFirstPass)
     }
 
     auto context = MakeContext(MakeUintKeyRange(1, 100), /*names*/ std::nullopt, /*bucketCount*/ 1);
-    context->KeyStates = keyStates;
+    context->StateManager = MakeStateManagerWithScriptedJoiner({}, keyStates);
     auto dynamicContext = MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
         /*bufferRowLimit*/ 100);
@@ -907,7 +918,7 @@ TEST_F(TKeyVisitorTest, CompletionDuringBackgroundReadStartsFreshFinalPass)
 {
     auto keyStates = New<TBlockingListKeyStates>();
     auto context = MakeContext(MakeUintKeyRange(1, 100), /*names*/ std::nullopt, /*bucketCount*/ 1);
-    context->KeyStates = keyStates;
+    context->StateManager = MakeStateManagerWithScriptedJoiner({}, keyStates);
     auto visitor = New<TKeyVisitor>(
         context,
         MakeDynamicContext(
