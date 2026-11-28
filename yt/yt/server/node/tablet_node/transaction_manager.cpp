@@ -868,11 +868,7 @@ public:
                 .With("TransactionId", transaction->GetId())
                 .With("ActionCount", transaction->Actions().size());
         } else {
-            // COMPAT(kvk1920)
-            RunAbortTransactionActions(
-                transaction,
-                options,
-                /*requireLegacyBehavior*/ false);
+            RunAbortTransactionActions(transaction, options);
         }
 
         YT_TLOG_DEBUG("Transaction aborted")
