@@ -431,6 +431,20 @@ std::string TInstanceManager::GetPodIdTemplate(
         knownPodIds.push_back(state->PodIdTemplate);
     }
 
+    auto addStuckPodIds = [&] (const auto& stuckAllocations) {
+        for (const auto& [_, allocation] : stuckAllocations) {
+            if (allocation->BundleName == bundleName &&
+                allocation->InstanceType == adapter->GetInstanceType() &&
+                allocation->AllocationState->DataCenter.value_or(DefaultDataCenterName) == dataCenterName)
+            {
+                knownPodIds.push_back(allocation->AllocationState->PodIdTemplate);
+            }
+        }
+    };
+
+    addStuckPodIds(input.StuckAllocations);
+    addStuckPodIds(mutations->NewStuckAllocations);
+
     for (const auto& [id, state] : adapter->DeallocationsState()) {
         auto deallocationRequest = GetOrDefault(input.DeallocationRequests, id, nullptr);
         if (deallocationRequest) {
@@ -510,6 +524,43 @@ bool TInstanceManager::ProcessAllocation(
         return true;
     }
 
+    auto allocationAge = TInstant::Now() - allocationState->CreationTime;
+    if (allocationAge > Input_.Config->HulkRequestTimeout) {
+        YT_TLOG_WARNING("Allocation request is stuck")
+            .With("AllocationId", allocationId)
+            .With("AllocationAge", allocationAge)
+            .With("Threshold", Input_.Config->HulkRequestTimeout);
+
+        int stuckAllocationCount = std::ssize(Input_.StuckAllocations) + std::ssize(Mutations_->NewStuckAllocations);
+        bool shouldArchive = Input_.Config->HasInstanceAllocatorService &&
+            stuckAllocationCount < Input_.DynamicConfig->MaxStuckAllocationsToRetry;
+
+        Mutations_->AlertsToFire.push_back(TAlert{
+            .Id = "stuck_instance_allocation",
+            .BundleName = shouldArchive ? BundleName_ + ":archived" : BundleName_,
+            .DataCenter = allocationState->DataCenter,
+            .Description = Format("Found stuck allocation %v with age %v which is more than threshold %v",
+                allocationId,
+                allocationAge,
+                Input_.Config->HulkRequestTimeout),
+        });
+
+        if (shouldArchive) {
+            auto stuckAllocation = New<TStuckAllocation>();
+            stuckAllocation->BundleName = BundleName_;
+            stuckAllocation->InstanceType = Adapter_->GetInstanceType();
+            stuckAllocation->AllocationState = allocationState;
+            EmplaceOrCrash(Mutations_->NewStuckAllocations, allocationId, std::move(stuckAllocation));
+
+            YT_TLOG_INFO("Moved allocation to shared stuck allocations")
+                .With("AllocationId", allocationId)
+                .With("InstanceType", Adapter_->GetInstanceType())
+                .With("StuckAllocationCount", stuckAllocationCount + 1);
+
+            return false;
+        }
+    }
+
     auto instanceName = LocateAllocatedInstance(allocationInfo, Input_);
 
     if (!instanceName.empty()) {
@@ -543,24 +594,6 @@ bool TInstanceManager::ProcessAllocation(
                 .With("AllocationId", allocationId);
             allocationInfo->Status->NodeId.clear();
         }
-    }
-
-    auto allocationAge = TInstant::Now() - allocationState->CreationTime;
-    if (allocationAge > Input_.Config->HulkRequestTimeout) {
-        YT_TLOG_WARNING("Allocation request is stuck")
-            .With("AllocationId", allocationId)
-            .With("AllocationAge", allocationAge)
-            .With("Threshold", Input_.Config->HulkRequestTimeout);
-
-        Mutations_->AlertsToFire.push_back(TAlert{
-            .Id = "stuck_instance_allocation",
-            .BundleName = BundleName_,
-            .DataCenter = allocationState->DataCenter,
-            .Description = Format("Found stuck allocation %v with age %v which is more than threshold %v.",
-                allocationId,
-                allocationAge,
-                Input_.Config->HulkRequestTimeout),
-        });
     }
 
     if (!Input_.Config->HasInstanceAllocatorService && allocationInfo->Status->NodeId.empty()) {
