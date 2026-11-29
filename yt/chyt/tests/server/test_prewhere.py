@@ -268,6 +268,19 @@ class TestClickHousePrewhere(ClickHouseTestBase):
             assert self._extract_step_summary(query_log_rows, 0, "block_rows") == 3
             assert self._extract_step_summary(query_log_rows, 1, "block_rows") == 1
 
+            result = clique.make_query(
+                "select * from `//tmp/t` prewhere rand64(light) % 3 != 3 order by light",
+                full_response=True,
+            )
+            assert result.json()["data"] == [
+                {"heavy": "abc", "light": 1},
+                {"heavy": "bcd", "light": 2},
+            ]
+
+            query_log_rows = clique.wait_and_get_query_log_rows(result.headers["X-ClickHouse-Query-Id"])
+            assert self._extract_step_summary(query_log_rows, 0, "block_rows") == 2
+            assert self._extract_step_summary(query_log_rows, 1, "block_rows") == 2
+
     @with_tablet_cell
     @authors("ivanzhukov", "dakovalkov")
     def test_filter_heavy_columns(self):
@@ -356,18 +369,35 @@ class TestClickHousePrewhere(ClickHouseTestBase):
             assert clique.make_query(query) == [{"a": 1, "b": 2}]
 
     @authors("ivanzhukov", "dakovalkov")
-    def test_illegal_column_type(self):
+    def test_prewhere_column_types(self):
         create("table", "//tmp/t", attributes={
-            "schema": [{"name": "str", "type": "string"},
-                       {"name": "int", "type": "int64"}],
+            "schema": [
+                {"name": "str", "type": "string"},
+                {"name": "int", "type": "int64", "required": True},
+                {"name": "nullable_int", "type": "int64"},
+            ],
         })
 
-        write_table("//tmp/t", [{"str": "abc", "int": 1}])
+        write_table("//tmp/t", [
+            {"str": "zero", "int": 0, "nullable_int": 0},
+            {"str": "positive", "int": 256, "nullable_int": 256},
+            {"str": "negative", "int": -256, "nullable_int": -256},
+            {"str": "null", "int": 256},
+        ])
 
         config_patch = self.get_config_patch(optimize_move_to_prewhere=False)
         with Clique(1, config_patch=config_patch) as clique:
-            with raises_yt_error(code=QueryFailedError):
-                clique.make_query("select * from `//tmp/t` prewhere int")
+            assert clique.make_query("select str from `//tmp/t` prewhere int order by str") == [
+                {"str": "negative"},
+                {"str": "null"},
+                {"str": "positive"},
+            ]
+            assert clique.make_query(
+                "select str from `//tmp/t` prewhere nullable_int order by str"
+            ) == [
+                {"str": "negative"},
+                {"str": "positive"},
+            ]
             with raises_yt_error(code=QueryFailedError):
                 clique.make_query("select * from `//tmp/t` prewhere str")
 
