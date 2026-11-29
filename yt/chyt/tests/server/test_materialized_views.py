@@ -370,6 +370,12 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
         ]
         config_patch = {
             "yt": {
+                "settings": {
+                    "testing": {
+                        "materialized_view_consumer_commit_breakpoint":
+                            get_breakpoint_node("refresh_progress"),
+                    },
+                },
                 "materialized_views": {
                     "scan_period": 100,
                     "max_rows_per_refresh": 1,
@@ -402,8 +408,14 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
                 "clickhouse/yt/materialized_views/progress_write_count")
             refreshes = clique.get_profiler_counter(
                 "clickhouse/yt/materialized_views/refresh_count")
+            profiler = clique.get_profiler()
+            tags = {"view": "YT.mv", "view_id": view_id}
+            processed = profiler.counter(
+                "clickhouse/yt/materialized_views/processed_row_count", tags=tags)
+            lag = profiler.gauge("clickhouse/yt/materialized_views/lag_row_count", fixed_tags=tags)
 
             wait(lambda: refreshes.get(default=0) >= 3)
+            wait(lambda: processed.get() == 0 and lag.get() == 0)
             assert reads.get(default=0) == 1
             revision = get(progress_path + "/@revision")
             refresh_count = refreshes.get(default=0)
@@ -413,7 +425,13 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             assert writes.get(default=0) == 0
 
             write_table("<append=%true>//tmp/source", expected_rows)
+            wait_breakpoint("refresh_progress")
+            try:
+                wait(lambda: processed.get() == 1 and lag.get() == len(expected_rows) - 1)
+            finally:
+                release_breakpoint("refresh_progress")
             wait(lambda: read_table("//tmp/target") == expected_rows)
+            wait(lambda: processed.get() == len(expected_rows) and lag.get() == 0)
 
             refresh_count = refreshes.get(default=0)
             wait(lambda: refreshes.get(default=0) >= refresh_count + 3)
@@ -446,6 +464,20 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
 
             # max_rows_per_refresh is 1, so each refresh query must move 1 row.
             wait(lambda: len(get_refresh_queries()) == len(expected_rows))
+
+            leadership_transaction_id = self._leader_transaction(clique)
+            assert leadership_transaction_id is not None
+            transaction_id = start_transaction(timeout=60000)
+            try:
+                lock_id = lock(
+                    clique.election_lock_path, mode="exclusive", tx=transaction_id, waitable=True,
+                )["lock_id"]
+                abort_transaction(leadership_transaction_id)
+                wait(lambda: get(f"#{lock_id}/@state") == "acquired")
+                wait(lambda: lag.get() is None and processed.get() is None)
+            finally:
+                abort_transaction(transaction_id)
+            wait(lambda: lag.get() == 0 and processed.get() == 0)
 
     @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("partition_limit", [0, 1, 2, 10])
@@ -771,7 +803,10 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
         create("table", "//tmp/int_target", attributes={"schema": int_schema})
         good_rows = [{"key": 1, "value": 42}]
         write_table("//tmp/source_directory/good", [{"key": 1, "value": "42"}])
-        write_table("//tmp/source_directory/bad", [{"key": 2, "value": "not-an-integer"}])
+        write_table("//tmp/source_directory/bad", [
+            {"key": 2, "value": "not-an-integer"},
+            {"key": 4, "value": "not-an-integer"},
+        ])
         config_patch = {
             "yt": {
                 "settings": {
@@ -796,6 +831,22 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             progress_path = clique.materialized_views_path + "/progress/" + view_id
             good_part_id = get("//tmp/source_directory/good/@id")
             bad_part_id = get("//tmp/source_directory/bad/@id")
+            profiler = clique.get_profiler()
+            tags = {"view": "YT.mv", "view_id": view_id}
+            max_partition_lag = profiler.gauge(
+                "clickhouse/yt/materialized_views/max_partition_lag_row_count", fixed_tags=tags)
+            pending_partitions = profiler.gauge(
+                "clickhouse/yt/materialized_views/pending_partition_count", fixed_tags=tags)
+            failed_partitions = profiler.gauge(
+                "clickhouse/yt/materialized_views/failed_partition_count", fixed_tags=tags)
+
+            def wait_partition_gauges(max_lag, pending, failed):
+                wait(lambda: (
+                    max_partition_lag.get(), pending_partitions.get(), failed_partitions.get(),
+                ) == (max_lag, pending, failed), timeout=10)
+
+            def read_target_rows():
+                return sorted(read_table("//tmp/int_target"), key=lambda row: row["key"])
 
             wait_breakpoint("refresh_commit")
             try:
@@ -809,6 +860,7 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
                 assert partitions[bad_part_id]["next_row_index"] == 0
                 assert not partitions[bad_part_id].get("last_update")
                 assert partitions[bad_part_id]["last_error"]
+                wait_partition_gauges(max_lag=2, pending=1, failed=1)
             finally:
                 release_breakpoint("refresh_commit")
 
@@ -816,27 +868,34 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             wait(lambda: all(partition["last_error"] for partition in get(progress_path)["partitions"]), timeout=10)
             assert get(progress_path)["last_error"] == "All materialized view partitions are in a failed state"
             assert read_table("//tmp/int_target") == good_rows
+            wait_partition_gauges(max_lag=2, pending=2, failed=2)
 
-            expected_rows = good_rows + [{"key": 2, "value": 43}]
-            write_table("//tmp/source_directory/bad", [{"key": 2, "value": "43"}])
-            wait(lambda: read_table("//tmp/int_target") == expected_rows, timeout=10)
+            recovered_rows = [{"key": 2, "value": "43"}, {"key": 4, "value": "45"}]
+            expected_rows = good_rows + [
+                {"key": row["key"], "value": int(row["value"])} for row in recovered_rows
+            ]
+            write_table("//tmp/source_directory/bad", recovered_rows)
+            wait(lambda: read_target_rows() == expected_rows, timeout=10)
             progress = get(progress_path)
             partitions = {partition["object_id"]: partition for partition in progress["partitions"]}
             assert progress["last_error"] == ""
-            assert partitions[bad_part_id]["next_row_index"] == 1
+            assert partitions[bad_part_id]["next_row_index"] == len(recovered_rows)
             assert partitions[bad_part_id]["last_update"]
             assert partitions[bad_part_id]["last_error"] == ""
             assert partitions[good_part_id]["last_error"]
+            wait_partition_gauges(max_lag=1, pending=1, failed=1)
 
             write_table("//tmp/source_directory/good", [
                 {"key": 1, "value": "42"},
                 {"key": 3, "value": "44"},
             ])
             expected_rows += [{"key": 3, "value": 44}]
-            wait(lambda: read_table("//tmp/int_target") == expected_rows, timeout=10)
+            expected_rows.sort(key=lambda row: row["key"])
+            wait(lambda: read_target_rows() == expected_rows, timeout=10)
             progress = get(progress_path)
             assert progress["last_error"] == ""
             assert all(not partition["last_error"] for partition in progress["partitions"])
+            wait_partition_gauges(max_lag=0, pending=0, failed=0)
 
     @with_tablet_cell
     @authors("ivanzhukov", "buyval01")
