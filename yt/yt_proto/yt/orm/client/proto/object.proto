@@ -30,6 +30,10 @@ message TWatchLogOption
     // and allow aggregated attributes in selectors.
     // Otherwise, any store to an aggregated attribute is reported as a possible change.
     optional bool enable_aggregated_attribute_changes = 11;
+
+    // Store creation, removal, and finalization events, without update events.
+    // Selectors and required/excluded tags are not supported in this mode.
+    optional bool lifecycle_only = 12;
 }
 
 message THistoryAttribute
