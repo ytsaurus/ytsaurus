@@ -826,14 +826,6 @@ void TPipelineSpec::Register(TRegistrar registrar)
     // they are surfaced as warnings by ValidateSpecs instead of being silently dropped.
     registrar.UnrecognizedStrategy(EUnrecognizedStrategy::KeepRecursive);
 
-    registrar.Parameter("validate_binary_version", &TThis::ValidateBinaryVersion)
-        .Default(false);
-    registrar.Parameter("binary_version", &TThis::BinaryVersion)
-        .Default();
-    registrar.Parameter("validate_binary_checksum", &TThis::ValidateBinaryChecksum)
-        .Default(false);
-    registrar.Parameter("binary_checksum", &TThis::BinaryChecksum)
-        .Default();
     registrar.Parameter("computations", &TThis::Computations)
         .Default();
     registrar.Parameter("resources", &TThis::Resources)

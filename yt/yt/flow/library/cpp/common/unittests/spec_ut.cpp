@@ -1436,6 +1436,10 @@ TEST(TSpecValidateParseabilityTest, Simple)
 {
     auto pipelineSpecConfigString = TYsonString(TStringBuf(R""""(
         {
+            binary_version = old;
+            validate_binary_version = %true;
+            binary_checksum = old;
+            validate_binary_checksum = %true;
             computations = {
                 injector = {
                     computation_class_name = "NYT::NFlow::TNullComputation";

@@ -1134,7 +1134,7 @@ TEST_F(TControllerTest, WaitPersist)
                     auto setReq = ControllerServiceProxy->SetSpec();
                     setReq->set_expected_version(getRsp->version());
                     // Just random option.
-                    setReq->set_spec(R"({"binary_version"="random_version";})");
+                    setReq->set_spec("{failure_handler={enabled=%true;};}");
                     auto setRsp = WaitFor(setReq->Invoke()).ValueOrThrow();
                     ASSERT_GT(setRsp->version(), getRsp->version());
                     targetVersion = setRsp->version();
@@ -1233,7 +1233,7 @@ TEST_F(TControllerTest, SetSpecFailsWhenFlowCoreTargetMismatches)
 
             auto setReq = ControllerServiceProxy->SetSpec();
             setReq->set_expected_version(getRsp->version());
-            setReq->set_spec(R"({"binary_version"="random_version";})");
+            setReq->set_spec("{failure_handler={enabled=%true;};}");
             auto setResult = WaitFor(setReq->Invoke());
 
             ASSERT_FALSE(setResult.IsOK());
@@ -1304,7 +1304,7 @@ TEST_F(TControllerTest, SetSpecDoesNotRetryOnFlowCoreTargetMismatch)
             GetSyncInvoker());
 
         TSetPipelineSpecsArg arg;
-        arg.Spec = ConvertToNode(TYsonStringBuf(TStringBuf(R"({"binary_version"="random_version";})")));
+        arg.Spec = ConvertToNode(TYsonStringBuf("{failure_handler={enabled=%true;};}"));
 
         // PersistSpecs must never be reached: the pre-check should throw before it.
         EXPECT_CALL(*executorPersistedStateManager, PersistSpecs(_, _, _, _))
@@ -1347,7 +1347,7 @@ TEST_F(TControllerTest, SetSpecOnDesyncedFlowView)
 
         ASSERT_TRUE(Controller->GetFlowViewKeeper()->GetFlowView()->IsSynced());
 
-        constexpr TStringBuf firstSpec = R"({"binary_version"="first_version";})";
+        constexpr TStringBuf firstSpec = "{failure_handler={enabled=%true;};}";
 
         i64 firstVersion = -1;
         {
@@ -1374,7 +1374,7 @@ TEST_F(TControllerTest, SetSpecOnDesyncedFlowView)
             // previous one: the true pipeline state is unknown and may be Working.
             auto setReq = ControllerServiceProxy->SetSpec();
             setReq->set_expected_version(firstVersion);
-            setReq->set_spec(R"({"binary_version"="second_version";})");
+            setReq->set_spec("{failure_handler={enabled=%false;};}");
             auto setResult = WaitFor(setReq->Invoke());
 
             ASSERT_FALSE(setResult.IsOK());
@@ -1387,11 +1387,13 @@ TEST_F(TControllerTest, SetSpecOnDesyncedFlowView)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TSetPipelineSpecsArg MakeSetPipelineSpecsArg(std::optional<TStringBuf> binaryVersion, std::optional<i64> controllerWaitTimeout)
+TSetPipelineSpecsArg MakeSetPipelineSpecsArg(std::optional<bool> failureHandlerEnabled, std::optional<i64> controllerWaitTimeout)
 {
     TSetPipelineSpecsArg argument;
-    if (binaryVersion) {
-        argument.Spec = ConvertToNode(TYsonStringBuf(Format("{binary_version=%Qv;}", *binaryVersion)));
+    if (failureHandlerEnabled.has_value()) {
+        auto spec = New<TPipelineSpec>();
+        spec->FailureHandler->Enabled = *failureHandlerEnabled;
+        argument.Spec = ConvertToNode(spec);
     }
 
     if (controllerWaitTimeout) {
@@ -1646,12 +1648,12 @@ struct TEmbeddedSpecRepairCase
 // Only embedded specs that fail to parse are replaced; validation errors are reported by the controller.
 TEST(TRepairEmbeddedPipelineSpecsTest, RepairEmbeddedPipelineSpecsContract)
 {
-    const std::string validSpec = "{version=5;value={binary_version=embedded;};}";
+    const std::string validSpec = "{version=5;value={failure_handler={enabled=%false;};};}";
     const std::string unparsableSpec = "{version=5;value={computations=legacy_invalid;};}";
     const std::string invalidSpec = Format("{version=5;value=%v;}", InvalidPipelineSpecValue);
     const std::string validDynamicSpec = "{version=5;value={};}";
     const std::string unparsableDynamicSpec = "{version=5;value={computations=legacy_invalid;};}";
-    const std::string canonicalSpec = "{version=7;value={binary_version=canonical;};}";
+    const std::string canonicalSpec = "{version=7;value={failure_handler={enabled=%true;};};}";
     const std::string canonicalDynamicSpec = "{version=7;value={controller_connector={controller_wait_timeout=1234;};};}";
 
     const std::vector<TEmbeddedSpecRepairCase> cases = {
@@ -1716,7 +1718,7 @@ TEST(TRepairEmbeddedPipelineSpecsTest, RepairEmbeddedPipelineSpecsContract)
             .Name = "CanonicalSpecNotNewerThanUnparsable",
             .EmbeddedSpec = unparsableSpec,
             .EmbeddedDynamicSpec = validDynamicSpec,
-            .CanonicalSpec = "{version=5;value={binary_version=canonical;};}",
+            .CanonicalSpec = "{version=5;value={failure_handler={enabled=%true;};};}",
             .Throws = true,
         },
         {
@@ -1799,7 +1801,7 @@ TEST_F(TControllerTest, PipelineStateCommandsWithoutFlowView)
     ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
     const auto& state = PersistedStateManagerLocalState;
-    SeedPersistedSpec("{binary_version=legacy;}");
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
     state->FlowCoreTarget->TrySetValue(TFlowCoreTarget(std::string("legacy_target")), TestStateVersionProvider);
     SetPersistedPipelineState(EPipelineState::Stopped);
     // The canonical spec row cannot be parsed by this controller.
@@ -1834,12 +1836,12 @@ TEST_F(TControllerTest, PipelineStateCommandsWithoutFlowView)
             EXPECT_EQ(state->FlowCoreTarget->GetValue(), TFlowCoreTarget());
         }
 
-        auto specsResult = executor->SetPipelineSpecs(MakeSetPipelineSpecsArg("repaired", 1234));
+        auto specsResult = executor->SetPipelineSpecs(MakeSetPipelineSpecsArg(false, 1234));
         {
             auto guard = Guard(state->Lock);
             EXPECT_GT(state->Spec->GetVersion(), legacySpecVersion);
             EXPECT_EQ(state->Spec->GetVersion(), specsResult.SpecVersion);
-            EXPECT_EQ(state->Spec->GetValue()->BinaryVersion, "repaired");
+            EXPECT_FALSE(state->Spec->GetValue()->FailureHandler->Enabled);
             EXPECT_EQ(state->DynamicSpec->GetVersion(), specsResult.DynamicSpecVersion);
         }
 
@@ -1859,7 +1861,7 @@ TEST_F(TControllerTest, SetTargetPipelineStateWithoutFlowView)
 {
     ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
-    SeedPersistedSpec("{binary_version=legacy;}");
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
     SetPersistedPipelineState(EPipelineState::Stopped);
 
     Prepare();
@@ -1896,7 +1898,7 @@ TEST_F(TControllerTest, SetPipelineSpecsRejectsUnparsableRequestedSpec)
 {
     ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
-    SeedPersistedSpec("{binary_version=legacy;}");
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
     SetPersistedPipelineState(EPipelineState::Stopped);
 
     Prepare();
@@ -1922,7 +1924,7 @@ TEST_F(TControllerTest, SetPipelineSpecsRejectsUnparsableRequestedSpec)
         EXPECT_ANY_THROW(executor->SetPipelineSpecs(argument));
         EXPECT_EQ(getVersions(), versions);
         auto guard = Guard(state->Lock);
-        EXPECT_EQ(state->Spec->GetValue()->BinaryVersion, "legacy");
+        EXPECT_TRUE(state->Spec->GetValue()->FailureHandler->Enabled);
     });
 }
 
@@ -1932,7 +1934,7 @@ TEST_F(TControllerTest, BrokenSpecsCanBeViewedWithoutFlowView)
 {
     ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
-    SeedPersistedSpec("{binary_version=legacy;}");
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
     SeedPersistedDynamicSpec("{target_state=stopped;}");
     SetPersistedPipelineState(EPipelineState::Stopped);
 
@@ -2070,7 +2072,7 @@ TEST_F(TControllerTest, PipelineStateCommandsWithoutFlowViewRejectUnsafeStates)
         auto expectRejected = [&] (int attempt) {
             auto versions = getVersions();
             EXPECT_THROW_WITH_SUBSTRING(
-                executor->SetPipelineSpecs(MakeSetPipelineSpecsArg(Format("v%v", attempt), attempt)),
+                executor->SetPipelineSpecs(MakeSetPipelineSpecsArg(true, attempt)),
                 "Cannot modify pipeline spec");
             TSetFlowCoreTargetArg flowCoreTargetArgument;
             flowCoreTargetArgument.FlowCoreTarget = TFlowCoreTarget(Format("target%v", attempt));
@@ -2124,7 +2126,7 @@ TEST_F(TControllerTest, DynamicOnlySpecUpdateReplacesUnparsableDynamicSpec)
     ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
     const auto& state = PersistedStateManagerLocalState;
-    SeedPersistedSpec("{binary_version=legacy;}");
+    SeedPersistedSpec("{failure_handler={enabled=%true;};}");
     SetPersistedPipelineState(EPipelineState::Working);
     // The canonical dynamic spec row cannot be parsed, and its version differs from the typed one.
     auto legacyDynamicSpec = New<TVersionedDynamicPipelineSpec>();
@@ -2164,7 +2166,7 @@ TEST_F(TControllerTest, DynamicOnlySpecUpdateReplacesUnparsableDynamicSpec)
         EXPECT_EQ(state->DynamicSpec->GetValue()->ControllerConnector->ControllerWaitTimeout, TDuration::MilliSeconds(7777));
         EXPECT_TRUE(AreNodesEqual(ConvertToNode(state->DynamicSpec->Patches), ConvertToNode(std::vector{patch})));
         EXPECT_EQ(state->Spec->GetVersion(), specVersion);
-        EXPECT_EQ(state->Spec->GetValue()->BinaryVersion, "legacy");
+        EXPECT_TRUE(state->Spec->GetValue()->FailureHandler->Enabled);
     });
 }
 
@@ -2202,7 +2204,7 @@ TEST_F(TControllerTest, SpecUpdateGateIsTransactional)
         });
 
         EXPECT_THROW_WITH_SUBSTRING(
-            CreateTestFlowExecutor()->SetPipelineSpecs(MakeSetPipelineSpecsArg("new", std::nullopt)),
+            CreateTestFlowExecutor()->SetPipelineSpecs(MakeSetPipelineSpecsArg(true, std::nullopt)),
             "Cannot modify pipeline spec while pipeline is \"working\"");
         EXPECT_EQ(observeCount->load(), 2);
         auto guard = Guard(state->Lock);
@@ -2233,7 +2235,7 @@ TEST_F(TControllerTest, DynamicOnlySpecUpdateOnWorkingPipeline)
         const auto dynamicSpecVersion = state->DynamicSpec->GetVersion();
         // A request that also changes the static spec is rejected as a whole.
         EXPECT_THROW_WITH_SUBSTRING(
-            executor->SetPipelineSpecs(MakeSetPipelineSpecsArg("new", 1234)),
+            executor->SetPipelineSpecs(MakeSetPipelineSpecsArg(true, 1234)),
             "Cannot modify pipeline spec while pipeline is \"working\"");
         {
             auto guard = Guard(state->Lock);

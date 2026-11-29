@@ -794,11 +794,6 @@ DEFINE_REFCOUNTED_TYPE(TFailureHandlerSpec);
 struct TPipelineSpec
     : public NYTree::TYsonStruct
 {
-    bool ValidateBinaryVersion{};
-    std::string BinaryVersion;
-    bool ValidateBinaryChecksum{};
-    std::string BinaryChecksum;
-
     THashMap<TComputationId, TComputationSpecPtr> Computations;
     THashMap<TResourceId, TResourceSpecPtr> Resources;
     THashMap<TStreamId, TStreamSpecPtr> Streams;
