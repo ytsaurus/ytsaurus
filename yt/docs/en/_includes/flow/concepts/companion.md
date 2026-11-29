@@ -181,7 +181,9 @@ The standard `yt.rpc.client.*` metrics describe the RPCs to the companion: reque
 - `NYT::NFlow::NCompanion::TTransformCompanionComputation`: An implementation of [TTransformComputation](../../../flow/concepts/computation.md#ttransformcomputation) that delegates data processing to the companion process.
 - `NYT::NFlow::NCompanion::TTransformOrderedSourceCompanionComputation`: An implementation of [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation) that delegates data processing to the companion process.
 
-`TSwiftMapCompanionComputation` sends only messages to the companion and doesn’t support timers: a timer in the output fails the batch. `TTransformCompanionComputation` rejects a spec where an external state manager has `auto_preload = %false`: the companion receives states with the batch and can’t load them on demand.
+`TSwiftMapCompanionComputation` accepts only messages as input. Spec validation rejects any timer streams (`timer_streams`) or key-visitor streams (`key_visitor_streams`). A timer in the output fails the batch.
+
+`TTransformCompanionComputation` rejects a spec where an external state manager has `auto_preload = %false`: the companion receives states with the batch and can’t load them on demand.
 
 Two modes are available for a Source computation. `TSwiftOrderedSourceCompanionComputation` doesn’t materialize the output and requires deterministic processing without user state. `TTransformOrderedSourceCompanionComputation` materializes the output and commits it together with the internal state and the source offset in the epoch transaction. Choose it for non-deterministic processing or for working with internal state; the key of such a state is the source partition key. The spec limitations are the same as for [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation).
 

@@ -1,5 +1,7 @@
 #include "swift_map_companion_computation.h"
 
+#include <yt/yt/flow/library/cpp/common/spec.h>
+
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
 
 namespace NYT::NFlow::NCompanion {
@@ -11,6 +13,14 @@ TSwiftMapCompanionComputation::TSwiftMapCompanionComputation(
     TDynamicComputationContextPtr dynamicContext)
     : TCompanionComputationBaseAdapter<TSwiftMapComputation>(std::move(context), std::move(dynamicContext))
 { }
+
+void TSwiftMapCompanionComputation::ValidateSpec(const TComputationSpec& spec)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(spec.TimerStreams.empty(),
+        "TSwiftMapCompanionComputation does not support \"timer_streams\"");
+    THROW_ERROR_EXCEPTION_UNLESS(spec.KeyVisitorStreams.empty(),
+        "TSwiftMapCompanionComputation does not support \"key_visitor_streams\"");
+}
 
 void TSwiftMapCompanionComputation::DoInit(IJobInitContextPtr /*initContext*/)
 {
