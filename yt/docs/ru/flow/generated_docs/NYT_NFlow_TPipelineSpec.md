@@ -5,18 +5,6 @@
 
 #|
 || **Параметр** | **Описание** ||
-|| `validate_binary_version` | **Тип**: `bool`
-**Значение по умолчанию**: `false`
- ||
-|| `binary_version` | **Тип**: `std::string`
-**Значение по умолчанию**: `TString("")`
- ||
-|| `validate_binary_checksum` | **Тип**: `bool`
-**Значение по умолчанию**: `false`
- ||
-|| `binary_checksum` | **Тип**: `std::string`
-**Значение по умолчанию**: `TString("")`
- ||
 || `computations` | **Тип**: `THashMap<`[NYT::NFlow::TComputationId](./all_yson_structs#NYT_NFlow_TComputationId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TComputationSpec](./all_yson_structs#NYT_NFlow_TComputationSpec)`>>`
 **Значение по умолчанию**: `{}`
 Именованное перечисление всех узлов пайплайна. Ключи должны соответствовать `[0-9A-Za-z_-]+`. ||

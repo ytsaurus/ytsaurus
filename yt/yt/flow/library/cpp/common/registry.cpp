@@ -682,6 +682,11 @@ std::vector<TError> TRegistry::ValidatePipelineSpecParseability(
         return errors;
     }
     auto unrecognized = ConvertTo<IMapNodePtr>(pipelineSpec->GetRecursiveUnrecognized());
+    // Older controllers persisted these top-level fields even when validation was disabled.
+    // TODO(timoninmaxim): Remove this filter in February 2027.
+    for (const auto* key : {"binary_version", "validate_binary_version", "binary_checksum", "validate_binary_checksum"}) {
+        unrecognized->RemoveChild(key);
+    }
 
     for (const auto& [computationName, computationSpec] : pipelineSpec->Computations) {
         try {
