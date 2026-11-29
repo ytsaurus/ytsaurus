@@ -1095,7 +1095,8 @@ class ClickHouseTestBaseWithSharedClique(ClickHouseTestBase):
     def clique(self, _shared_clique_environment):
         """Keep the default Clique alive until class-scoped environment cleanup."""
         # Per-test Cypress writes bypass CHYT cache invalidation.
-        with Clique(1, config_patch=get_disabled_cache_config()) as clique:
+        config_patch = update(get_disabled_cache_config(), self._collect_delta_chyt_config())
+        with Clique(1, config_patch=config_patch) as clique:
             yield clique
 
     def setup_method(self, method):
