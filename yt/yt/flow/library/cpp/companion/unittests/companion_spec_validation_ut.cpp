@@ -3,6 +3,7 @@
 #include <yt/yt/flow/library/cpp/companion/companion_computation_base.h>
 #include <yt/yt/flow/library/cpp/companion/transform_companion_computation.h>
 
+#include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/core/ytree/convert.h>
@@ -43,6 +44,60 @@ TEST(TCompanionSpecValidationTest, AcceptsAutoPreloadExternalManager)
     auto spec = MakeSpecWithExternalManager(/*autoPreload*/ true);
 
     EXPECT_NO_THROW(TTransformCompanionComputation::TValidator::Validate(*spec));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TComputationSpecPtr MakeSwiftMapCompanionSpec()
+{
+    return NYTree::ConvertTo<TComputationSpecPtr>(NYson::TYsonStringBuf(R"(
+        {
+            computation_class_name = "NYT::NFlow::NCompanion::TSwiftMapCompanionComputation";
+            group_by_schema = [{name = hash; type = uint64; required = %true;}];
+            input_stream_ids = [in];
+            output_stream_ids = [out];
+            streams_dependency = {out = [in];};
+        }
+    )"));
+}
+
+TEST(TCompanionSpecValidationTest, SwiftMapAcceptsMessageInputs)
+{
+    EXPECT_NO_THROW(TRegistry::Get()->ValidateComputationSpec(MakeSwiftMapCompanionSpec()));
+}
+
+TEST(TCompanionSpecValidationTest, SwiftMapRequiresInputStreams)
+{
+    auto spec = MakeSwiftMapCompanionSpec();
+    spec->InputStreamIds.clear();
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        TRegistry::Get()->ValidateComputationSpec(spec),
+        "TSwiftMapComputation requires input streams");
+}
+
+TEST(TCompanionSpecValidationTest, SwiftMapRejectsTimerStreams)
+{
+    auto spec = MakeSwiftMapCompanionSpec();
+    auto timerId = TStreamId("timer");
+    spec->TimerStreams.emplace(timerId, New<TTimerSpec>());
+    spec->StreamsDependency[timerId] = {TStreamId("in")};
+
+    EXPECT_THROW_WITH_SUBSTRING(TRegistry::Get()->ValidateComputationSpec(spec), "timer_streams");
+
+    spec->ComputationClassName = "NYT::NFlow::TSwiftPassthroughComputation";
+    EXPECT_NO_THROW(TRegistry::Get()->ValidateComputationSpec(spec));
+}
+
+TEST(TCompanionSpecValidationTest, SwiftMapRejectsKeyVisitorStreams)
+{
+    auto spec = MakeSwiftMapCompanionSpec();
+    spec->KeyVisitorStreams.emplace(TStreamId("visit"), New<TKeyVisitorStreamSpec>());
+
+    EXPECT_THROW_WITH_SUBSTRING(TRegistry::Get()->ValidateComputationSpec(spec), "key_visitor_streams");
+
+    spec->ComputationClassName = "NYT::NFlow::TSwiftPassthroughComputation";
+    EXPECT_NO_THROW(TRegistry::Get()->ValidateComputationSpec(spec));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

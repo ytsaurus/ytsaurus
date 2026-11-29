@@ -180,7 +180,9 @@ Process function в компаньоне может брать в `Init` HTTP-к
 - `NYT::NFlow::NCompanion::TTransformCompanionComputation`: Реализация [TTransformComputation](../../../flow/concepts/computation.md#ttransformcomputation) делегирующая обработку данных процессу-компаньону.
 - `NYT::NFlow::NCompanion::TTransformOrderedSourceCompanionComputation`: Реализация [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation) делегирующая обработку данных процессу-компаньону.
 
-`TSwiftMapCompanionComputation` передаёт компаньону только сообщения и не поддерживает таймеры: таймер в выводе приводит к ошибке. `TTransformCompanionComputation` отклоняет спеку, в которой у менеджера внешнего стейта задано `auto_preload = %false`: компаньон получает стейты вместе с батчем и не может загрузить их по запросу.
+`TSwiftMapCompanionComputation` принимает на вход только сообщения. Если в спеке заданы потоки таймеров (`timer_streams`) или визитов ключей (`key_visitor_streams`), проверка спеки завершится ошибкой. Таймер на выходе приводит к ошибке обработки батча.
+
+`TTransformCompanionComputation` отклоняет спеку, в которой у менеджера внешнего стейта задано `auto_preload = %false`: компаньон получает стейты вместе с батчем и не может загрузить их по запросу.
 
 Для Source-компьютейшена доступны два режима. `TSwiftOrderedSourceCompanionComputation` не материализует выход и требует детерминированной обработки без пользовательского стейта. `TTransformOrderedSourceCompanionComputation` материализует выход и фиксирует его вместе с внутренним стейтом и смещением источника в транзакции эпохи. Его следует выбирать для недетерминированной обработки или работы с внутренним стейтом; ключом такого стейта служит ключ партиции источника. Ограничения спеки совпадают с [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation).
 
