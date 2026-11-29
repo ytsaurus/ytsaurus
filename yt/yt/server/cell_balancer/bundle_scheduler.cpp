@@ -762,6 +762,16 @@ void ManageInstances(
         mutations->NodesToCleanup = ScanForObsoleteCypressNodes(input, input.TabletNodes);
         mutations->ProxiesToCleanup = ScanForObsoleteCypressNodes(input, input.RpcProxies);
     }
+
+    for (const auto& [allocationId, allocation] : input.StuckAllocations) {
+        mutations->AlertsToFire.push_back(TAlert{
+            .Id = "stuck_instance_allocation",
+            .BundleName = allocation->BundleName + ":archived",
+            .DataCenter = allocation->AllocationState->DataCenter,
+            .Description = Format("Allocation request %v was archived as stuck and requires manual cleanup",
+                allocationId),
+        });
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

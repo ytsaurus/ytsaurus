@@ -69,6 +69,7 @@ struct TSchedulerInputState
     TIndexedEntries<TRpcProxyInfo> RpcProxies;
 
     TIndexedEntries<TAllocationRequest> AllocationRequests;
+    TIndexedEntries<TStuckAllocation> StuckAllocations;
     TIndexedEntries<TDeallocationRequest> DeallocationRequests;
 
     TIndexedEntries<TSystemAccount> SystemAccounts;

@@ -156,6 +156,10 @@ void TBundleControllerDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("deallocate_offline_instance_after", &TThis::DeallocateOfflineInstanceAfter)
         .Default();
 
+    registrar.Parameter("max_stuck_allocations_to_retry", &TThis::MaxStuckAllocationsToRetry)
+        .GreaterThanOrEqual(0)
+        .Default(10);
+
     registrar.Parameter("max_concurrent_cypress_write_requests", &TThis::MaxConcurrentCypressWriteRequests)
         .Default(50);
     registrar.Parameter(

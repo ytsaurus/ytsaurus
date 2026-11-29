@@ -88,15 +88,15 @@ private:
     //   * Waits for the instance to become online (see |GetAliveInstances|
     //     in Adapter_->EnsureAllocatedInstanceTagsSet)
     // Fires alerts if allocation is not found, failed, or stuck.
-    // Returns false if current deallocation should not be tracked any more.
+    // Returns false if the allocation completed or moved to shared stuck allocations.
     // |cancellableBudget| is decremented when an unneeded allocation is cancelled.
     bool ProcessAllocation(
         const std::string& allocationId,
         const TAllocationRequestStatePtr& allocationState,
         int* cancellableBudget);
 
-    // Handles existing allocations and removes them from |AllocationsState|
-    // on completion.
+    // Handles existing allocations, moving stuck requests to shared storage and
+    // removing completed requests from |AllocationsState|.
     void ProcessExistingAllocations();
 
     void CompleteExistingAllocationWithoutInstanceAllocatorService(
