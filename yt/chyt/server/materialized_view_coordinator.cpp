@@ -8,6 +8,8 @@
 
 #include <yt/chyt/client/query_service_proxy.h>
 
+#include <yt/yt/library/profiling/producer.h>
+
 #include <yt/yt/ytlib/api/native/client.h>
 
 #include <yt/yt/client/api/client.h>
@@ -48,7 +50,9 @@
 #include <util/random/random.h>
 
 #include <algorithm>
+#include <atomic>
 #include <numeric>
+#include <span>
 
 namespace NYT::NClickHouseServer {
 
@@ -537,6 +541,13 @@ TMaterializedViewProgressPtr ApplyRefreshResults(
     return progress;
 }
 
+struct TProcessedRowCounter
+    : public TRefCounted
+{
+    std::atomic<i64> Value = 0;
+    std::atomic<bool> Retired = false;
+};
+
 class TMaterializedViewRefreshHandler
 {
 public:
@@ -547,7 +558,8 @@ public:
         TMaterializedViewProgressStorePtr progressStore,
         TMasterReadOptions masterReadOptions,
         TTransactionId leadershipTransactionId,
-        NProfiling::TCounter refreshCounter)
+        NProfiling::TCounter refreshCounter,
+        const TCypressObjectRepository::TMaterializedView& view)
         : Host_(host)
         , ChannelFactory_(std::move(channelFactory))
         , Config_(std::move(config))
@@ -555,7 +567,35 @@ public:
         , MasterReadOptions_(std::move(masterReadOptions))
         , LeadershipTransactionId_(leadershipTransactionId)
         , RefreshCounter_(std::move(refreshCounter))
-    { }
+        , ProfilingProducer_(New<NProfiling::TBufferedProducer>())
+        , ProcessedRowCounter_(New<TProcessedRowCounter>())
+    {
+        auto profiler = ClickHouseYtProfiler()
+            .WithTag("view", view.ObjectName)
+            .WithTag("view_id", ToString(view.ObjectId));
+        profiler.AddProducer("/materialized_views", ProfilingProducer_);
+        // Keep the final counter value alive until its first collection after retirement.
+        profiler.AddFuncCounter(
+            "/materialized_views/processed_row_count",
+            ProcessedRowCounter_,
+            [counter = ProcessedRowCounter_.Get(), keepAlive = ProcessedRowCounter_] () mutable {
+                bool retired = counter->Retired.load(std::memory_order::acquire);
+                auto value = counter->Value.load(std::memory_order::relaxed);
+                if (retired) {
+                    keepAlive.Reset();
+                }
+                return value;
+            });
+    }
+
+    TMaterializedViewRefreshHandler(const TMaterializedViewRefreshHandler&) = delete;
+    TMaterializedViewRefreshHandler& operator=(const TMaterializedViewRefreshHandler&) = delete;
+
+    ~TMaterializedViewRefreshHandler()
+    {
+        ProfilingProducer_->SetEnabled(false);
+        ProcessedRowCounter_->Retired.store(true, std::memory_order::release);
+    }
 
     void Execute(const TCypressObjectRepository::TMaterializedView& view);
 
@@ -569,8 +609,42 @@ private:
     const TMasterReadOptions MasterReadOptions_;
     const TTransactionId LeadershipTransactionId_;
     const NProfiling::TCounter RefreshCounter_;
+    const NProfiling::TBufferedProducerPtr ProfilingProducer_;
+    const TIntrusivePtr<TProcessedRowCounter> ProcessedRowCounter_;
 
     TMaterializedViewProgressPtr CachedProgress_;
+
+    void ReportProgress(
+        const TMaterializedViewProgressPtr& progress,
+        std::span<const TRefreshResult> committedResults = {})
+    {
+        i64 processedRowCount = 0;
+        for (const auto& result : committedResults) {
+            if (result.Result.IsOK()) {
+                processedRowCount += result.Result.Value() - result.OldOffset;
+            }
+        }
+        ProcessedRowCounter_->Value.fetch_add(processedRowCount, std::memory_order::relaxed);
+
+        i64 lagRowCount = 0;
+        i64 maxPartitionLagRowCount = 0;
+        int pendingPartitionCount = 0;
+        int failedPartitionCount = 0;
+        for (const auto& partition : progress->Partitions) {
+            auto partitionLagRowCount = partition->TotalRowCount - partition->NextRowIndex;
+            lagRowCount += partitionLagRowCount;
+            maxPartitionLagRowCount = std::max(maxPartitionLagRowCount, partitionLagRowCount);
+            pendingPartitionCount += partitionLagRowCount > 0;
+            failedPartitionCount += !partition->LastError.empty();
+        }
+
+        NProfiling::TSensorBuffer buffer;
+        buffer.AddGauge("/lag_row_count", lagRowCount);
+        buffer.AddGauge("/max_partition_lag_row_count", maxPartitionLagRowCount);
+        buffer.AddGauge("/pending_partition_count", pendingPartitionCount);
+        buffer.AddGauge("/failed_partition_count", failedPartitionCount);
+        ProfilingProducer_->Update(std::move(buffer));
+    }
 };
 
 class TMaterializedViewRefreshHandler::TRefreshAttempt
@@ -663,6 +737,7 @@ private:
             }
             return error;
         }
+        Handler_->ReportProgress(NextProgress_, RefreshResults_);
         if (Handler_->Host_->GetConfig()->QuerySettings->Testing->ThrowExceptionAfterRefreshCommit) {
             return TError("Testing exception after materialized view refresh transaction commit");
         }
@@ -1043,6 +1118,7 @@ void TMaterializedViewRefreshHandler::Execute(const TCypressObjectRepository::TM
             return;
         }
         CachedProgress_ = std::move(progressOrError.Value());
+        ReportProgress(CachedProgress_);
     }
 
     TRefreshAttempt(this, view).Execute();
@@ -1170,7 +1246,8 @@ private:
                 ProgressStore_,
                 MasterReadOptions_,
                 *leadershipTransactionId,
-                RefreshCounter_);
+                RefreshCounter_,
+                view);
             it->second.Execute(view);
         }
 
