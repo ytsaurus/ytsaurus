@@ -1,5 +1,6 @@
 #include "yql_ytflow.h"
 #include "yql_ytflow_config_clusters.h"
+#include "yql_ytflow_pipeline_ownership.h"
 #include "yql_ytflow_pipeline_spec.h"
 #include "yql_ytflow_prepare.h"
 #include "yql_ytflow_logbroker_cm_clients_cache.h"
@@ -58,7 +59,6 @@ using namespace NNodes;
 
 static const TString VANILLA_OPERATION_ID_ATTRIBUTE = "_yql_ytflow_vanilla_operation_id";
 static const TString VANILLA_INFO_ATTRIBUTE = "_yql_ytflow_vanilla_info";
-static const TString MASTER_LOCK_NODE = "master_lock";
 
 template <typename TValue>
 TMaybe<TValue> ConvertOptional(const std::optional<TValue>& value) {
@@ -523,12 +523,6 @@ private:
 
         auto absolutePipelinePath = NPrivate::GetCanonicalPipelinePath(config);
 
-        auto masterLockPath = NYT::Format(
-            "%v/%v/%v",
-            absolutePipelinePath,
-            YTFLOW_SUBDIRECTORY,
-            MASTER_LOCK_NODE);
-
         auto pipelineToken = GetAuth(pipelineCluster, config, *session);
         auto pipelineClient = GetClient(pipelineCluster, pipelineToken);
 
@@ -543,62 +537,43 @@ private:
 
         YQL_CLOG(INFO, ProviderYtflow) << "Starting master lock transaction...";
 
-        NYT::NApi::TCreateNodeOptions createNodeOptions;
-        createNodeOptions.Timeout = *rpcTimeout;
-        createNodeOptions.Recursive = true;
-        createNodeOptions.IgnoreExisting = true;
-
         auto invoker = session->ThreadPool->GetInvoker();
+        auto attributes = NYT::NYTree::CreateEphemeralAttributes();
+        attributes->Set("title", NPrivate::MakeOperationTitle(session->OperationOptions));
+        attributes->Set(
+            "description",
+            NYT::NYTree::ConvertTo<NYT::NYTree::IMapNodePtr>(
+                NYT::NYson::TYsonString{
+                    NYT::NodeToYsonString(NPrivate::MakeOperationDescription(
+                        session->OperationOptions,
+                        config,
+                        configClusters)),
+                }));
 
-        return pipelineClient->CreateNode(
-            masterLockPath,
-            NYT::NObjectClient::EObjectType::Document,
-            std::move(createNodeOptions))
-            .Apply(BIND([=](const NYT::NCypressClient::TNodeId&) {
-                auto attributes = NYT::NYTree::CreateEphemeralAttributes();
+        NYT::NApi::TTransactionStartOptions transactionStartOptions;
+        transactionStartOptions.Attributes = std::move(attributes);
+        transactionStartOptions.Timeout = *masterLockTimeout;
+        transactionStartOptions.PingPeriod = *masterLockPingPeriod;
 
-                attributes->Set(
-                    "title",
-                    NPrivate::MakeOperationTitle(session->OperationOptions));
+        return pipelineClient->StartTransaction(
+            NYT::NTransactionClient::ETransactionType::Master,
+            transactionStartOptions)
+            .Apply(BIND([=] (const NYT::NApi::ITransactionPtr& tx) {
+                YQL_LOG_CTX_ROOT_SESSION_SCOPE(session->Id);
+                YQL_CLOG(INFO, ProviderYtflow) << NYT::Format(
+                    "Master lock transaction started: %v",
+                    tx->GetId());
+                session->MasterLockTransaction.Store(tx);
+                tx->SubscribeAborted(BIND([session] (const NYT::TError& error) {
+                    session->AbortedPromise.TrySet(error);
+                }).Via(invoker));
 
-                attributes->Set(
-                    "description",
-                    NYT::NYTree::ConvertTo<NYT::NYTree::IMapNodePtr>(
-                        NYT::NYson::TYsonString{
-                            NYT::NodeToYsonString(NPrivate::MakeOperationDescription(
-                                session->OperationOptions, config, configClusters))
-                        }));
-
-                NYT::NApi::TTransactionStartOptions transactionStartOptions;
-                transactionStartOptions.Attributes = std::move(attributes);
-                transactionStartOptions.Timeout = *masterLockTimeout;
-                transactionStartOptions.PingPeriod = *masterLockPingPeriod;
-
-                return pipelineClient->StartTransaction(
-                    NYT::NTransactionClient::ETransactionType::Master,
-                    transactionStartOptions)
-                    .Apply(BIND([=](const NYT::NApi::ITransactionPtr& tx) {
-                        YQL_LOG_CTX_ROOT_SESSION_SCOPE(session->Id);
-
-                        YQL_CLOG(INFO, ProviderYtflow) << NYT::Format(
-                            "Master lock transaction started: %v",
-                            tx->GetId());
-
-                        session->MasterLockTransaction.Store(tx);
-
-                        tx->SubscribeAborted(BIND([session](const NYT::TError& error) {
-                            session->AbortedPromise.TrySet(error);
-                        }).Via(invoker));
-
-                        NYT::NApi::TLockNodeOptions lockOptions;
-                        lockOptions.Timeout = *rpcTimeout;
-                        lockOptions.Waitable = false;
-
-                        return tx->LockNode(
-                            masterLockPath,
-                            NYT::NCypressClient::ELockMode::Exclusive,
-                            std::move(lockOptions));
-                    }).AsyncVia(invoker)).AsVoid();
+                return NPrivate::AcquireYqlPipelineMasterLock(
+                    pipelineClient,
+                    tx,
+                    absolutePipelinePath,
+                    *rpcTimeout,
+                    invoker);
             }).AsyncVia(invoker));
     }
 
