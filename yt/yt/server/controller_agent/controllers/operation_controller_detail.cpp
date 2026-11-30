@@ -8464,7 +8464,6 @@ void TOperationControllerBase::InitAccountResourceUsageLeases()
                 }
 
                 if (volume->DiskRequest->GetType() == NExecNode::EVolumeType::Nbd) {
-                    // Allow only NBD media.
                     if (!Config_->NbdMedia.contains(mediumName)) {
                         THROW_ERROR_EXCEPTION("Inappropriate medium for NBD")
                             .With("medium_name", mediumName);
