@@ -24,7 +24,10 @@ IF (NOT OPENSOURCE)
     )
 ENDIF()
 
-GO_TEST_SRCS(client_test.go)
+GO_TEST_SRCS(
+    client_test.go
+    write_params_test.go
+)
 
 END()
 
