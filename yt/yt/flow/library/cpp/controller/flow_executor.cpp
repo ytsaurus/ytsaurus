@@ -340,7 +340,7 @@ TFlowExecutor::TFlowExecutor(IFlowExecutorRuntimePtr runtime)
     });
     RegisterCommand("get-pipeline-dynamic-spec-patches", EPermission::Read, [this] (const auto& argument) {
         auto arg = ConvertTo<TGetPipelineDynamicSpecPatchesArg>(argument);
-        return ConvertToYsonString(BuildDynamicSpecPatchesSnapshot(
+        return ConvertToYsonString(BuildDynamicSpecPatchesResponse(
             ReadDynamicSpecMetadata(Runtime_->GetPipelineDynamicSpecNode()),
             arg.Patch));
     });

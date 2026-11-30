@@ -37,6 +37,9 @@ void TDynamicSpecPatch::Register(TRegistrar registrar)
     registrar.Parameter("comment", &TThis::Comment)
         .Default();
     registrar.Parameter("timestamp", &TThis::Timestamp);
+    registrar.Parameter("zero_diff", &TThis::ZeroDiff)
+        .Default()
+        .DontSerializeDefault();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -86,7 +89,7 @@ void ForEachChange(const TDynamicSpecPatchPtr& patch, const auto& callback)
 void ApplyPatch(const INodePtr& root, const std::string& path, const INodePtr& value)
 {
     auto tokens = ParsePath(path);
-    YT_VERIFY(!tokens.empty());
+    THROW_ERROR_EXCEPTION_IF(tokens.empty(), "DynamicSpec patch path must not be empty");
     auto parent = root->AsMap();
     for (int index = 0; index + 1 < std::ssize(tokens); ++index) {
         auto child = parent->FindChild(tokens[index]);
@@ -110,6 +113,48 @@ TDynamicPipelineSpecPtr BuildEffectiveSpec(const TVersionedDynamicPipelineSpec& 
     auto spec = ConvertTo<TDynamicPipelineSpecPtr>(node);
     ValidateDynamicPipelineSpec(spec);
     return spec;
+}
+
+INodePtr NormalizeDynamicSpecForComparison(const INodePtr& spec)
+{
+    try {
+        return ConvertToNode(ConvertTo<TDynamicPipelineSpecPtr>(spec));
+    } catch (const std::exception&) {
+        // Unparsable specs must remain readable for recovery.
+        return spec;
+    }
+}
+
+bool IsDynamicSpecPatchZeroDiff(const INodePtr& base, const TDynamicSpecPatchPtr& patch)
+{
+    if (base->GetType() != ENodeType::Map) {
+        return false;
+    }
+
+    try {
+        auto patched = ApplyDynamicSpecPatches(base, {patch});
+
+        return AreNodesEqual(base, NormalizeDynamicSpecForComparison(patched));
+    } catch (const std::exception&) {
+        // Keep patches readable even when their paths cannot be applied.
+        return false;
+    }
+}
+
+bool RefreshPatchZeroDiff(const TVersionedDynamicPipelineSpecPtr& state)
+{
+    if (state->Patches.empty()) {
+        return false;
+    }
+
+    auto base = ConvertToNode(state->GetBaseSpec());
+    bool changed = false;
+    for (const auto& patch : state->Patches) {
+        auto zeroDiff = IsDynamicSpecPatchZeroDiff(base, patch);
+        changed |= patch->ZeroDiff != zeroDiff;
+        patch->ZeroDiff = zeroDiff;
+    }
+    return changed;
 }
 
 void RefreshEffectiveSpec(const TVersionedDynamicPipelineSpecPtr& state)
@@ -275,6 +320,7 @@ TVersionedDynamicPipelineSpecPtr ApplyDynamicSpecPatch(
             record->Changes = std::move(changes);
             record->Comment = patchRequest.Comment ? patchRequest.Comment : existingComment;
             record->Timestamp = state->GetLastUpdate();
+            record->ZeroDiff = IsDynamicSpecPatchZeroDiff(ConvertToNode(state->GetBaseSpec()), record);
             state->Patches.push_back(record);
             break;
         }
@@ -332,8 +378,12 @@ TVersionedDynamicPipelineSpecPtr UpdateDynamicSpecBase(
     ValidateNesting(base);
     auto spec = ConvertTo<TDynamicPipelineSpecPtr>(base);
     ValidateDynamicPipelineSpec(spec);
-    if (state->TrySetValue(std::move(spec), versionProvider)) {
+    auto baseChanged = state->TrySetValue(std::move(spec), versionProvider);
+    if (baseChanged) {
         RefreshEffectiveSpec(state);
+    }
+    if (RefreshPatchZeroDiff(state) && !baseChanged) {
+        BumpState(state, versionProvider);
     }
     ValidatePersistedDynamicSpecSize(state);
     ValidateNesting(state);
@@ -351,21 +401,42 @@ TVersionedDynamicPipelineSpecPtr UpdateDynamicSpecTargetState(
         base->TargetState = targetState;
         state->TrySetValue(std::move(base), versionProvider);
         RefreshEffectiveSpec(state);
+        RefreshPatchZeroDiff(state);
     }
     ValidatePersistedDynamicSpecSize(state);
     ValidateNesting(state);
     return state;
 }
 
-INodePtr BuildDynamicSpecPatchesSnapshot(
+TVersionedDynamicPipelineSpecPtr RefreshDynamicSpecPatchZeroDiff(
+    const TVersionedDynamicPipelineSpecPtr& current,
+    const IVersionProviderPtr& versionProvider)
+{
+    if (current->Patches.empty()) {
+        return current;
+    }
+
+    auto state = NormalizeDynamicSpecState(current);
+    if (RefreshPatchZeroDiff(state)) {
+        BumpState(state, versionProvider);
+        ValidatePersistedDynamicSpecSize(state);
+        ValidateNesting(state);
+    }
+    return state;
+}
+
+INodePtr BuildDynamicSpecPatchesResponse(
     const TVersionedDynamicPipelineSpecPtr& current,
     std::optional<TVersion> patchId)
 {
-    auto state = NormalizeDynamicSpecState(current);
-    std::vector<TDynamicSpecPatchPtr> patches;
-    for (const auto& patch : state->Patches) {
+    std::vector<INodePtr> patches;
+    for (const auto& patch : current->Patches) {
         if (!patchId || patch->Version == *patchId) {
-            patches.push_back(patch);
+            auto patchNode = ConvertToNode(patch)->AsMap();
+            if (!patch->ZeroDiff) {
+                patchNode->AddChild("zero_diff", ConvertToNode(false));
+            }
+            patches.push_back(std::move(patchNode));
         }
     }
     // clang-format off
@@ -375,7 +446,7 @@ INodePtr BuildDynamicSpecPatchesSnapshot(
     // clang-format off
     return ConvertToNode(BuildYsonStringFluently()
         .BeginMap()
-            .Item("version").Value(state->GetVersion())
+            .Item("version").Value(current->GetVersion())
             .Item("patches").Value(patches)
         .EndMap());
     // clang-format on
