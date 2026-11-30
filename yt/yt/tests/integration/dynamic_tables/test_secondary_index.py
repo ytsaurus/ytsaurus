@@ -2060,7 +2060,7 @@ class TestSecondaryIndexSelectSequoia(TestSecondaryIndexSequoiaBase, TestSeconda
 
 class TestSecondaryIndexChaosModifications(TestSecondaryIndexChaosBase, TestSecondaryIndexModifications):
     ENABLE_MULTIDAEMON = True
-    NUM_TEST_PARTITIONS = 2
+    NUM_TEST_PARTITIONS = 3
 
 
 ##################################################################
