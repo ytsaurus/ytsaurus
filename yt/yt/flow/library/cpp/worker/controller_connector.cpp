@@ -119,7 +119,7 @@ public:
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
-        auto staticOrchidProducer = BIND_NO_PROPAGATE(&TControllerConnector::BuildStaticOrchid, MakeStrong(this));
+        auto staticOrchidProducer = BIND_NO_PROPAGATE(&TControllerConnector::BuildStaticOrchid, MakeWeak(this));
         auto staticOrchidService = IYPathService::FromProducer(staticOrchidProducer, GetControllerConnectorSpec()->OrchidUpdatePeriod);
 
         StaticOrchidService_ = DynamicPointerCast<ICachedYPathService>(staticOrchidService);
@@ -198,8 +198,7 @@ public:
 
         auto oldExecutionSpec = ExecutionSpec_;
         ExecutionSpec_ = newExecutionSpec;
-        auto oldExecutionSpecEpoch = ExecutionSpecEpoch_;
-        ExecutionSpecEpoch_ = newExecutionSpec->GetEpoch();
+        auto newExecutionSpecEpoch = newExecutionSpec->GetEpoch();
 
         if (StreamSpecStorage_->GetVersion() != ExecutionSpec_->StreamSpecStorageState->GetVersion()) {
             YT_TLOG_INFO("Reconfigure stream spec storage")
@@ -208,10 +207,10 @@ public:
             StreamSpecStorage_->Reconfigure(ExecutionSpec_->StreamSpecStorageState);
         }
 
-        if (oldExecutionSpecEpoch != ExecutionSpecEpoch_) {
+        if (ExecutionSpecEpoch_ != newExecutionSpecEpoch) {
             YT_TLOG_INFO("Reconfigure dynamic worker spec")
-                .With("CurrentEpoch", oldExecutionSpecEpoch)
-                .With("NewEpoch", ExecutionSpecEpoch_);
+                .With("CurrentEpoch", ExecutionSpecEpoch_)
+                .With("NewEpoch", newExecutionSpecEpoch);
 
             const auto& dynamicSpec = ExecutionSpec_->DynamicPipelineSpec->GetValue();
 
@@ -231,6 +230,9 @@ public:
 
             JobDirectory_->Reconfigure(ExecutionSpec_->Layout, ExecutionSpec_->PipelineSpec->GetValue());
             MessageDistributor_->Reconfigure(ExecutionSpec_->PipelineSpec->GetValue(), dynamicSpec);
+
+            // NB: Advance the epoch only on success so that a failed block is retried in full.
+            ExecutionSpecEpoch_ = newExecutionSpecEpoch;
         }
         JobTracker_->Reconfigure(ExecutionSpec_, dynamicComputationPartitionSpecs, resourceDynamicSpecs);
     }
@@ -442,7 +444,7 @@ private:
         ControllerConnected_.Fire(ConnectionIncarnationId_);
     }
 
-    void DoDisconnect(const TError& error) noexcept
+    void DoDisconnect(const TError& error, bool immediateReconnect = true) noexcept
     {
         YT_ASSERT_THREAD_AFFINITY(ControlThread);
 
@@ -459,7 +461,7 @@ private:
 
         DoCleanup();
 
-        ScheduleConnect(true);
+        ScheduleConnect(immediateReconnect);
     }
 
     void DoCleanup()
@@ -605,6 +607,18 @@ private:
     {
         YT_ASSERT_THREAD_AFFINITY(ControlThread);
 
+        // NB: An exception escaping a periodic executor callback stops the executor for good.
+        try {
+            DoSendHeartbeat();
+        } catch (const std::exception& ex) {
+            DoDisconnect(TError(ex).Wrap("Heartbeat failed"), /*immediateReconnect*/ false);
+        }
+    }
+
+    void DoSendHeartbeat()
+    {
+        YT_ASSERT_THREAD_AFFINITY(ControlThread);
+
         auto traceContext = TTraceContext::NewRoot("YTFlow.Worker.SendHeartbeat");
         TTraceContextGuard traceGuard(traceContext);
 
@@ -627,9 +641,9 @@ private:
         if (rspOrError.IsOK()) {
             TForbidContextSwitchGuard contextSwitchGuard;
 
-            LastHeartbeatTime_ = TInstant::Now();
             YT_TLOG_DEBUG("Heartbeat succeeded");
             HandleHeartbeatResponse(rspOrError.Value());
+            LastHeartbeatTime_ = TInstant::Now();
             YT_TLOG_DEBUG("Heartbeat response handled");
         } else {
             // Tolerate transient errors: keep retrying with backoff while we are within the controller
