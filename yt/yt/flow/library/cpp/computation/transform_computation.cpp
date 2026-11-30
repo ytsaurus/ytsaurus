@@ -80,7 +80,7 @@ NTables::TFailedMessagesPtr TTransformComputation::CreateFailedMessages()
     }
 
     auto tableContext = New<NTables::TContext>();
-    tableContext->Client = GetRetryableClient()->WithErrorComponent(std::string(FailedMessagesTableName));
+    tableContext->Client = GetRetryableClient()->WithErrorComponent(Format("/%v", FailedMessagesTableName));
     tableContext->PipelinePath = GetContext()->PipelinePath;
     tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
     tableContext->Logger = Logger;

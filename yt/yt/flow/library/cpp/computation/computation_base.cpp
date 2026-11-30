@@ -1142,7 +1142,7 @@ ITimerStorePtr TUniversalComputationBase::CreateTimerStore()
     context->WatermarkPercentileSpec = GetSpec()->WatermarkStrategy->WatermarkPercentile;
     {
         auto tableContext = New<NTables::TContext>();
-        tableContext->Client = GetRetryableClient()->WithErrorComponent("timers");
+        tableContext->Client = GetRetryableClient()->WithErrorComponent("/timers");
         tableContext->PipelinePath = GetContext()->PipelinePath;
         tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
         tableContext->Logger = Logger;
@@ -1156,7 +1156,7 @@ ITimerStorePtr TUniversalComputationBase::CreateTimerStore()
     // paged backend, and only a worker knows whether the pipeline has them.
     if (context->Backend == ETimerStoreBackend::Paged || (GetContext()->TimerPageCatalogue && !context->TimerSpecs.empty())) {
         auto tableContext = New<NTables::TContext>();
-        tableContext->Client = GetRetryableClient()->WithErrorComponent("timer_pages");
+        tableContext->Client = GetRetryableClient()->WithErrorComponent("/timer_pages");
         tableContext->PipelinePath = GetContext()->PipelinePath;
         tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
         tableContext->Logger = Logger;
@@ -1193,7 +1193,7 @@ IOutputStorePtr TUniversalComputationBase::CreateOutputStore()
 
     auto createTableContext = [&] (TStringBuf tableName) {
         auto tableContext = New<NTables::TContext>();
-        tableContext->Client = GetRetryableClient()->WithErrorComponent("output_messages");
+        tableContext->Client = GetRetryableClient()->WithErrorComponent("/output_messages");
         tableContext->PipelinePath = GetContext()->PipelinePath;
         tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
         tableContext->Logger = Logger;
@@ -2161,7 +2161,7 @@ void TUniversalComputationBase::DoCleanup(const IComputationRunContextPtr& conte
     auto iterGuard = StartRunIteration(context);
     TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Cleanup"));
     auto tableContext = New<NTables::TContext>();
-    tableContext->Client = GetRetryableClient()->WithErrorComponent("cleanup");
+    tableContext->Client = GetRetryableClient()->WithErrorComponent("/cleanup");
     tableContext->PipelinePath = GetContext()->PipelinePath;
     tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
     tableContext->Logger = GetContext()->Logger;
