@@ -34,6 +34,8 @@
 #include <yt/yt/ytlib/cypress_client/cypress_ypath_proxy.h>
 #include <yt/yt/ytlib/cypress_client/rpc_helpers.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+
 #include <yt/yt/ytlib/hive/cell_directory.h>
 #include <yt/yt/ytlib/hive/cluster_directory.h>
 
@@ -1197,6 +1199,15 @@ TLookupRowsResult<IRowset> TClient::DoLookupRowsOnce(
         .ValueOrThrow();
     auto mountCacheWaitTime = timer.GetElapsedTime();
 
+    if (const auto& accessLogger = Connection_->TryGetAccessLoggerIfEnabled()) {
+        accessLogger->LogAccess({
+            .User = Options_.GetAuthenticatedUser(),
+            .TableId = tableInfo->TableId,
+            .TablePath = tableInfo->Path,
+            .Method = std::is_same_v<TRow, TVersionedRow> ? "VersionedLookupRows" : "LookupRows",
+        });
+    }
+
     tableInfo->ValidateDynamic();
     tableInfo->ValidateSorted();
 
@@ -1993,16 +2004,6 @@ TQueryOptions GetQueryOptions(const TSelectRowsOptions& options, const TConnecti
     return queryOptions;
 }
 
-void PreheatCache(NAst::TQuery* query, const ITableMountCachePtr& mountCache)
-{
-    WaitForFast(AllSucceeded(GetQueryTableInfos(
-        query,
-        mountCache,
-        /*omitIndex*/ false,
-        /*allowMissingIndex*/ true)))
-        .ValueOrThrow();
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 
 bool HeavyRangeInferenceImprovesJoinSubquery(
@@ -2093,7 +2094,27 @@ TSelectRowsResult TClient::DoSelectRowsOnce(
     auto mainTable = NAst::GetMainTablePath(*astQuery);
 
     auto mountCache = CreateStickyCache(Connection_->GetTableMountCache());
-    PreheatCache(astQuery, mountCache);
+    auto tableInfos = WaitForFast(AllSucceeded(GetQueryTableInfos(
+        astQuery,
+        mountCache,
+        /*omitIndex*/ false,
+        /*allowMissingIndex*/ true)))
+        .ValueOrThrow();
+
+    if (const auto& accessLogger = Connection_->TryGetAccessLoggerIfEnabled()) {
+        for (const auto& tableInfo : tableInfos) {
+            if (!tableInfo) {
+                continue;
+            }
+
+            accessLogger->LogAccess({
+                .User = Options_.GetAuthenticatedUser(),
+                .TableId = tableInfo->TableId,
+                .TablePath = tableInfo->Path,
+                .Method = "SelectRows",
+            });
+        }
+    }
 
     TransformWithIndexStatement(
         astQuery,

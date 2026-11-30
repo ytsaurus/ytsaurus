@@ -314,6 +314,8 @@ target_sources(yt-yt-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/distributed_chunk_session_client/session_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/distributed_chunk_session_client/session_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/driver/config.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/dynamic_table_access_log/access_logger.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/dynamic_table_access_log/config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/election/cell_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/election/config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/election/public.cpp

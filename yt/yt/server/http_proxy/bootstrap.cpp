@@ -26,6 +26,9 @@
 
 #include <yt/yt/ytlib/cell_master_client/cell_directory_synchronizer.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
+
 #include <yt/yt/ytlib/hive/cluster_directory_synchronizer.h>
 
 #include <yt/yt/ytlib/misc/memory_usage_tracker.h>
@@ -175,9 +178,12 @@ void TBootstrap::DoInitialize()
         orchidRoot,
         "http_proxy");
 
+    AccessLogger_ = NDynamicTableAccessLog::CreateAccessLogger(New<NDynamicTableAccessLog::TAccessLoggerConfig>());
+
     NNative::TConnectionOptions connectionOptions;
     connectionOptions.RetryRequestQueueSizeLimitExceeded = Config_->RetryRequestQueueSizeLimitExceeded;
     connectionOptions.CreateQueueConsumerRegistrationManager = true;
+    connectionOptions.AccessLogger = AccessLogger_;
 
     MemoryUsageTracker_ = CreateNodeMemoryTracker(
         Config_->MemoryLimits->Total.value_or(std::numeric_limits<i64>::max()),
@@ -460,6 +466,8 @@ void TBootstrap::OnDynamicConfigChanged(
     const TProxyDynamicConfigPtr& newConfig)
 {
     TSingletonManager::Reconfigure(newConfig);
+
+    AccessLogger_->Reconfigure(newConfig->AccessLogger);
 
     i64 memoryLimit = Config_->MemoryLimits->Total.value_or(std::numeric_limits<i64>::max());
     if (newConfig->MemoryLimits->Total) {
