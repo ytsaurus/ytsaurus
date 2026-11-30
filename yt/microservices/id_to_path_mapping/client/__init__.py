@@ -88,8 +88,10 @@ class NodeIdResolver:
                     self._logger.debug(f"Lookup result: {r}->{result}")
                     key = (r["cluster"], r["node_id"])
                     future = self._pending_requests[key]
-                    self._cache[key] = future
-                    future.set_result(result["path"] if result else None)
+                    path = result["path"] if result else None
+                    # Cache the path, not the future: a finished future keeps its done callbacks.
+                    self._cache[key] = path
+                    future.set_result(path)
                     del self._pending_requests[key]
             except Exception as e:
                 for row in request:
@@ -111,7 +113,9 @@ class NodeIdResolver:
         with self._lock:
             if key in self._cache:
                 self._logger.debug(f"Resolve({key}): return from cache.")
-                return self._cache[key]
+                future = futures.Future()
+                future.set_result(self._cache[key])
+                return future
             elif key in self._pending_requests:
                 self._logger.debug(f"Resolve({key}): already in queue.")
                 return self._pending_requests[key]
