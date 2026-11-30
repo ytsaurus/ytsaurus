@@ -20,14 +20,36 @@ class TDiskInfoProvider
 public:
     TDiskInfoProvider(
         IDiskManagerProxyPtr diskManagerProxy,
-        TDiskInfoProviderConfigPtr config)
+        TDiskInfoProviderConfigPtr config,
+        TDiskScopeConfigPtr diskScope)
         : DiskManagerProxy_(std::move(diskManagerProxy))
         , Config_(std::move(config))
+        , DiskScope_(std::move(diskScope))
     { }
 
     const THashSet<std::string>& GetConfigDiskIds() const final
     {
         return Config_->DiskIds;
+    }
+
+    bool IsDiskInScope(const TDiskInfo& diskInfo) const final
+    {
+        if (!DiskScope_) {
+            return true;
+        }
+
+        bool hasFsLabel = false;
+        for (const auto& fsLabel : diskInfo.PartitionFsLabels) {
+            if (fsLabel.empty()) {
+                continue;
+            }
+            hasFsLabel = true;
+            if (DiskScope_->FsLabels.contains(fsLabel)) {
+                return true;
+            }
+        }
+
+        return !hasFsLabel && DiskScope_->DiskIds.contains(diskInfo.DiskId);
     }
 
     TFuture<std::vector<TDiskInfo>> GetYTDiskInfos() final
@@ -78,10 +100,13 @@ public:
     }
 
     TFuture<void> FailDisk(
-        const std::string& diskId,
+        const TDiskInfo& diskInfo,
         const std::string& reason) final
     {
-        return DiskManagerProxy_->FailDiskById(diskId, reason);
+        if (!IsDiskInScope(diskInfo)) {
+            return MakeFuture<void>(TError("Disk %Qv is outside this node's disk scope", diskInfo.DiskId));
+        }
+        return DiskManagerProxy_->FailDiskById(diskInfo.DiskId, reason);
     }
 
     TFuture<bool> GetHotSwapEnabled() final
@@ -92,6 +117,7 @@ public:
 private:
     const IDiskManagerProxyPtr DiskManagerProxy_;
     const TDiskInfoProviderConfigPtr Config_;
+    const TDiskScopeConfigPtr DiskScope_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -119,11 +145,13 @@ void Serialize(const TDiskInfo& diskInfo, IYsonConsumer* consumer)
 
 IDiskInfoProviderPtr CreateDiskInfoProvider(
     IDiskManagerProxyPtr diskManagerProxy,
-    TDiskInfoProviderConfigPtr config)
+    TDiskInfoProviderConfigPtr config,
+    TDiskScopeConfigPtr diskScope)
 {
     return New<TDiskInfoProvider>(
         std::move(diskManagerProxy),
-        std::move(config));
+        std::move(config),
+        std::move(diskScope));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
