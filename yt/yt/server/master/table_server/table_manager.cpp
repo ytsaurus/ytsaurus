@@ -1001,7 +1001,8 @@ public:
                 .With("TableId", tableId)
                 .With("IndexTableId", indexTableId);
 
-            THROW_ERROR_EXCEPTION(NObjectClient::EErrorCode::RequestInvolvesSequoia,
+            THROW_ERROR_EXCEPTION(
+                NObjectClient::EErrorCode::RequestInvolvesSequoia,
                 "In Sequoia secondary index must be created via dedicated 2-phase commit initiated by Cypress proxy");
         }
 

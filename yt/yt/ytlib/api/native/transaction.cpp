@@ -1156,7 +1156,7 @@ private:
                     if (hasIndex) {
                         for (int index = 0; index < locks.GetSize(); ++index) {
                             THROW_ERROR_EXCEPTION_IF(locks.Get(index) == ELockType::SharedWrite,
-                                "Unsupported %Qv lock for table %v with a secondary index",
+                                "Unsupported %Qlv lock for table %v with a secondary index",
                                 ELockType::SharedWrite,
                                 tableInfo->Path);
                         }
@@ -2269,7 +2269,8 @@ private:
                     ->GetReplicationCard({
                         .CardId = indexReplicationCardId,
                         .FetchOptions = MinimalFetchOptions,
-                    })).ValueOrThrow();
+                    }))
+                    .ValueOrThrow();
 
                 TYPath indexSyncReplicaPath;
                 for (const auto& [_, replica] : indexReplicationCard->Replicas) {

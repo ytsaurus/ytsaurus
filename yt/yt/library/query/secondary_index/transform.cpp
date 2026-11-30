@@ -203,7 +203,7 @@ void TransformWithIndexStatement(
     YT_TLOG_DEBUG("Got indices for table")
         .With("Table", tableInfo->Path)
         .With("Indices", MakeFormattableView(indices, [] (TStringBuilderBase* builder, const TIndexInfo& index) {
-            builder->AppendFormat("IndexObjectId: %v, Kind: %Qv, Correspondence: %Qv",
+            builder->AppendFormat("IndexObjectId: %v, Kind: %Qlv, Correspondence: %Qlv",
                 index.IndexObjectId,
                 index.Kind,
                 index.Correspondence);
@@ -225,7 +225,7 @@ void TransformWithIndexStatement(
     } else {
         correspondence = indexIt->Correspondence;
         if (correspondence == ETableToIndexCorrespondence::Invalid) {
-            THROW_ERROR_EXCEPTION("Cannot use index %v with %Qv correspondence",
+            THROW_ERROR_EXCEPTION("Cannot use index %v with %Qlv correspondence",
                 indexIt->IndexObjectId,
                 correspondence)
                 .With("index_table_path", indexTableInfo->Path);

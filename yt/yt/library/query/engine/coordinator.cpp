@@ -41,9 +41,11 @@ std::pair<TConstFrontQueryPtr, TConstQueryPtr> GetDistributedQueryPattern(const 
     bottomQuery->HavingClause = query->HavingClause;
     bottomQuery->GroupClause = query->GroupClause;
     bottomQuery->Offset = 0;
+
     if (query->Limit) {
         bottomQuery->Limit = query->Offset + *query->Limit;
     }
+
     // COMPAT(sabdenovch): Reverse scan for the bottom query is re-derived at the node
     // from the order clause and the inferred key ranges.
     bottomQuery->ScanOrder = query->ScanOrder == EScanOrder::Reversed

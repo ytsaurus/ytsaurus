@@ -507,7 +507,7 @@ class ChaosTestBase(DynamicTablesBase):
 
         map_in_parallel(init_tracker, self._get_drivers())
 
-    def _setup_bunlde_clock(self, bundle_name: str):
+    def _setup_bundle_clock(self, bundle_name: str):
         primary_cell_tag = get("//sys/@primary_cell_tag")
         clock_tag_path = f"//sys/tablet_cell_bundles/{bundle_name}/@options/clock_cluster_tag"
         for driver in self._get_drivers():
@@ -539,7 +539,7 @@ class ChaosTestBase(DynamicTablesBase):
         map_in_parallel(setup_for_driver, self._get_drivers())
 
         if self.SETUP_DEFAULT_BUNDLE_CLOCK_CLUSTER_TAG:
-            self._setup_bunlde_clock("default")
+            self._setup_bundle_clock("default")
 
     def _get_schemas_by_name(self, schema_names):
         schemas = {
