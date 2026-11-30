@@ -2034,7 +2034,23 @@ TEST_F(TControllerTest, BrokenSpecsCanBeViewedWithoutFlowView)
             auto blame = effective->GetChildOrThrow("blame")->AsMap()->GetChildOrThrow("/controller_connector")->AsMap();
             EXPECT_EQ(blame->GetChildValueOrThrow<TVersion>("patch_id"), patch->Version);
             auto patches = ConvertTo<IMapNodePtr>(ExecuteCommand(executor, "get-pipeline-dynamic-spec-patches", "{}"));
-            EXPECT_TRUE(AreNodesEqual(patches->GetChildOrThrow("patches"), ConvertToNode(std::vector{patch})));
+            auto expectedPatch = ConvertToNode(patch)->AsMap();
+            expectedPatch->AddChild("zero_diff", ConvertToNode(false));
+            EXPECT_TRUE(AreNodesEqual(patches->GetChildOrThrow("patches"), ConvertToNode(std::vector{expectedPatch})));
+        }
+
+        {
+            auto guard = Guard(state->Lock);
+            state->DynamicSpecNode->AsMap()->RemoveChild("value");
+        }
+        {
+            SCOPED_TRACE("Patches remain readable when the base value is omitted");
+            auto patches = ConvertTo<IMapNodePtr>(ExecuteCommand(executor, "get-pipeline-dynamic-spec-patches", "{}"));
+            EXPECT_EQ(patches->GetChildValueOrThrow<TVersion>("version"), rawVersion);
+            auto entries = patches->GetChildOrThrow("patches")->AsList();
+            ASSERT_EQ(entries->GetChildCount(), 1);
+            EXPECT_EQ(entries->GetChildOrThrow(0)->AsMap()->GetChildValueOrThrow<TVersion>("patch_id"), patch->Version);
+            EXPECT_FALSE(entries->GetChildOrThrow(0)->AsMap()->GetChildValueOrThrow<bool>("zero_diff"));
         }
 
         // The status-only description carries the recovery error; the full one needs the FlowView.
@@ -2049,6 +2065,122 @@ TEST_F(TControllerTest, BrokenSpecsCanBeViewedWithoutFlowView)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TControllerTest, DynamicSpecPatchZeroDiffIsRefreshedOnRecovery)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    SeedPersistedDynamicSpec("{target_state=stopped;x=1;}");
+    SetPersistedPipelineState(EPipelineState::Stopped);
+    const auto& state = PersistedStateManagerLocalState;
+    for (int value : {1, 2}) {
+        TDynamicSpecPatchRequest request{
+            .Operation = EDynamicSpecPatchAction::Set,
+            .Path = "/x",
+            .Value = ConvertToNode(value),
+            .Comment = "Keep this value",
+            .ExpectedVersion = state->DynamicSpec->GetVersion(),
+        };
+        state->DynamicSpec = ApplyDynamicSpecPatch(state->DynamicSpec, request, TestStateVersionProvider);
+    }
+    auto original = CloneYsonStruct(state->DynamicSpec);
+    state->DynamicSpec->Patches[0]->ZeroDiff.reset();
+    state->DynamicSpec->Patches[1]->ZeroDiff = true;
+    const auto originalVersion = state->DynamicSpec->GetVersion();
+    Prepare();
+
+    // A concurrent base update wins the first CAS; recovery must re-read it.
+    EXPECT_CALL(*PersistedStateManager, PersistSpecs(_, _, _, _))
+        .WillOnce([&] (const auto&, const auto&, const auto&, const auto&) {
+            auto guard = Guard(state->Lock);
+            state->DynamicSpec->TrySetValue(
+                ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf("{target_state=stopped;x=2;}")),
+                Controller->GetVersionProvider());
+            THROW_ERROR_EXCEPTION(NFlow::EErrorCode::SpecVersionMismatch, "Injected concurrent base update");
+        })
+        .RetiresOnSaturation();
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stopLeading = Finally([&] {
+            StopLeading();
+        });
+        ASSERT_TRUE(WaitForCondition([&] {
+            auto guard = Guard(state->Lock);
+            return state->DynamicSpec->GetVersion() > originalVersion &&
+                state->DynamicSpec->Patches[0]->ZeroDiff == false &&
+                state->DynamicSpec->Patches[1]->ZeroDiff == true;
+        }));
+        auto executor = CreateTestFlowExecutor(RootStatusProfiler);
+        auto response = ConvertToNode(ExecuteCommand(executor, "get-pipeline-dynamic-spec-patches", "{}"));
+        EXPECT_FALSE(ConvertTo<bool>(GetNodeByYPath(response, "/patches/0/zero_diff")));
+        EXPECT_TRUE(ConvertTo<bool>(GetNodeByYPath(response, "/patches/1/zero_diff")));
+        auto guard = Guard(state->Lock);
+        EXPECT_EQ(ConvertTo<int>(GetNodeByYPath(ConvertToNode(state->DynamicSpec->GetBaseSpec()), "/x")), 2);
+        for (int index = 0; index < 2; ++index) {
+            EXPECT_EQ(state->DynamicSpec->Patches[index]->Version, original->Patches[index]->Version);
+            EXPECT_EQ(state->DynamicSpec->Patches[index]->Timestamp, original->Patches[index]->Timestamp);
+            EXPECT_EQ(state->DynamicSpec->Patches[index]->Comment, original->Patches[index]->Comment);
+        }
+    });
+
+    TVersion refreshedVersion;
+    {
+        auto guard = Guard(state->Lock);
+        refreshedVersion = state->DynamicSpec->GetVersion();
+    }
+    EXPECT_CALL(*PersistedStateManager, PersistSpecs(_, _, _, _))
+        .Times(0);
+    auto recovered = NewPromise<void>();
+    EXPECT_CALL(*YTConnector, OnLeaderRecoveryFinished(_))
+        .WillRepeatedly([recovered] (auto) {
+            recovered.TrySet();
+        });
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stopLeading = Finally([&] {
+            StopLeading();
+        });
+        ASSERT_TRUE(WaitForCondition([&] {
+            return recovered.IsSet();
+        }));
+        auto guard = Guard(state->Lock);
+        EXPECT_EQ(state->DynamicSpec->GetVersion(), refreshedVersion);
+    });
+}
+
+TEST_F(TControllerTest, DynamicSpecPatchListingReturnsPersistedFlags)
+{
+    Prepare();
+
+    {
+        auto guard = Guard(PersistedStateManagerLocalState->Lock);
+        PersistedStateManagerLocalState->DynamicSpecNode = ConvertToNode(TYsonStringBuf(R"({
+            version=7;
+            value={controller_connector={controller_wait_timeout=567;};};
+            patches=[
+                {patch_id=1;zero_diff=%true;changes=[{path="/controller_connector/controller_wait_timeout";value=567;}];timestamp="2026-11-26T12:00:00Z";};
+                {patch_id=2;zero_diff=%false;changes=[{path="/controller_connector/controller_wait_timeout";value=568;}];timestamp="2026-11-26T12:01:00Z";};
+                {patch_id=3;zero_diff=%true;changes=[{path="/job_manager";value={};}];timestamp="2026-11-26T12:02:00Z";};
+            ];
+        })"));
+    }
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingWithoutFlowView();
+        auto stopLeading = Finally([&] {
+            StopLeading();
+        });
+        auto executor = CreateTestFlowExecutor(RootStatusProfiler);
+        auto patches = ConvertTo<IMapNodePtr>(ExecuteCommand(executor, "get-pipeline-dynamic-spec-patches", "{}"));
+        EXPECT_EQ(patches->GetChildValueOrThrow<TVersion>("version"), TVersion(7));
+        auto entries = patches->GetChildOrThrow("patches")->AsList();
+        ASSERT_EQ(entries->GetChildCount(), 3);
+        EXPECT_TRUE(entries->GetChildOrThrow(0)->AsMap()->GetChildValueOrThrow<bool>("zero_diff"));
+        EXPECT_FALSE(entries->GetChildOrThrow(1)->AsMap()->GetChildValueOrThrow<bool>("zero_diff"));
+        EXPECT_TRUE(entries->GetChildOrThrow(2)->AsMap()->GetChildValueOrThrow<bool>("zero_diff"));
+    });
+}
 
 TEST_F(TControllerTest, PipelineStateCommandsWithoutFlowViewRejectUnsafeStates)
 {
@@ -2164,6 +2296,7 @@ TEST_F(TControllerTest, DynamicOnlySpecUpdateReplacesUnparsableDynamicSpec)
         EXPECT_EQ(state->DynamicSpec->GetVersion(), result.DynamicSpecVersion);
         EXPECT_EQ(state->DynamicSpec->GetBaseSpec()->ControllerConnector->ControllerWaitTimeout, TDuration::MilliSeconds(4321));
         EXPECT_EQ(state->DynamicSpec->GetValue()->ControllerConnector->ControllerWaitTimeout, TDuration::MilliSeconds(7777));
+        patch->ZeroDiff = false;
         EXPECT_TRUE(AreNodesEqual(ConvertToNode(state->DynamicSpec->Patches), ConvertToNode(std::vector{patch})));
         EXPECT_EQ(state->Spec->GetVersion(), specVersion);
         EXPECT_TRUE(state->Spec->GetValue()->FailureHandler->Enabled);

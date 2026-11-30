@@ -16,6 +16,7 @@
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
+#include <yt/yt/flow/library/cpp/common/dynamic_spec.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/schema.h>
@@ -1521,6 +1522,16 @@ private:
                     // stream so local bumps stay above them.
                     WaitFor(leader->InsertVersionBarrier())
                         .ThrowOnError();
+
+                    {
+                        // Recheck flags after a restart, including changes to spec defaults.
+                        auto current = PersistedStateManager_->RecoverDynamicSpec();
+                        auto refreshed = RefreshDynamicSpecPatchZeroDiff(current, leader->GetVersionProvider());
+                        if (refreshed->GetVersion() != current->GetVersion()) {
+                            PersistedStateManager_->PersistSpecs(std::nullopt, std::nullopt, refreshed, current->GetVersion());
+                            FlowViewKeeper_->SetSpecs(std::nullopt, refreshed);
+                        }
+                    }
 
                     YT_TLOG_INFO("Initialized. Sleep to WarmUp")
                         .With("WarmUpTime", Config_->WarmUpTime);

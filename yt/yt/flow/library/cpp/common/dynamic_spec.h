@@ -26,6 +26,7 @@ struct TDynamicSpecPatch
     std::vector<TDynamicSpecPatchChange> Changes;
     std::optional<std::string> Comment;
     TInstant Timestamp;
+    std::optional<bool> ZeroDiff;
 
     REGISTER_YSON_STRUCT(TDynamicSpecPatch);
 
@@ -74,7 +75,12 @@ NYTree::INodePtr ApplyDynamicSpecPatches(
     const NYTree::INodePtr& base,
     const std::vector<TDynamicSpecPatchPtr>& patches);
 
-NYTree::INodePtr BuildDynamicSpecPatchesSnapshot(
+//! Recomputes persisted zero-diff flags against the current base.
+TVersionedDynamicPipelineSpecPtr RefreshDynamicSpecPatchZeroDiff(
+    const TVersionedDynamicPipelineSpecPtr& current,
+    const IVersionProviderPtr& versionProvider);
+
+NYTree::INodePtr BuildDynamicSpecPatchesResponse(
     const TVersionedDynamicPipelineSpecPtr& current,
     std::optional<TVersion> patchId = std::nullopt);
 NYTree::INodePtr BuildDynamicSpecBlameSnapshot(const TVersionedDynamicPipelineSpecPtr& current);

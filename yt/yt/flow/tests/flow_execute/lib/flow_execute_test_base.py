@@ -1003,14 +1003,23 @@ class FlowExecuteTestBase(FlowTestBase):
             assert patch["patch_id"] == pin_id
             assert patch["comment"] == "Pin period / причина"
             assert patch["changes"] == [{"path": period_path, "value": 1001}]
+            assert patch["zero_diff"]
+            assert get_patches()["patches"][0]["zero_diff"]
             assert "operation" not in patch
             blame = get_spec(blame=True)["blame"]
             assert blame[period_path]["patch_id"] == pin_id
-            assert console("get-pipeline-dynamic-spec-patches", "--patch", pin_id)["patches"][0]["patch_id"] == pin_id
+            console_patch = console("get-pipeline-dynamic-spec-patches", "--patch", pin_id)["patches"][0]
+            assert console_patch["patch_id"] == pin_id
+            assert console_patch["zero_diff"]
+            assert console("get-pipeline-dynamic-spec-patches", "--patch", pin_id, output_format="json")["patches"][0][
+                "zero_diff"
+            ]
 
             execute("set-pipeline-dynamic-spec", {"path": period_path, "spec": 1002})
             assert get_spec()["spec"]["job_tracker"]["load_throughput_throttler"]["period"] == 1001
             assert get_spec("base")["spec"]["job_tracker"]["load_throughput_throttler"]["period"] == 1002
+            assert not get_patches(pin_id)["patches"][0]["zero_diff"]
+            assert not console("get-pipeline-dynamic-spec-patches", "--patch", pin_id)["patches"][0]["zero_diff"]
 
             future_id = patch_dynamic_spec(set_path=future_path, set_value="pinned", comment="Pin future")
             execute("set-pipeline-dynamic-spec", {"path": future_path, "spec": "from release"})
