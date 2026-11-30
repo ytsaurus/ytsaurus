@@ -4,6 +4,14 @@ This is the simplest way to run Flow: you don’t need a separate long-running d
 
 ## What you’ll need {#prerequisites}
 
+Create the pipeline root at the configured `path` before launch. It is needed to save the manifest. See [pipeline object setup](../../cpp/examples/wait_click_join.md#yt-sync).
+
+{% if audience == "internal" %}
+
+Use the [YtSync]({{yt-sync-docs}}/) pipeline configuration to provision the root together with the pipeline objects.
+
+{% endif %}
+
 You need a configuration file:
 
 * `pipeline.yson` — [runner config](../../concepts/spec.md#runner-config) with the pipeline spec. For the pipeline to run in a Vanilla operation, it must include a `vanilla` block with `enable = %true` (see [How to enable](#enable)). You don’t need a separate `config.yson` — the node config inside the jobs is built automatically.
@@ -75,6 +83,10 @@ For the full list of fields, see [TVanillaConfig](../../generated_docs/all_yson_
 
 When you run it, `flow_server` validates the spec itself, creates a Vanilla operation with two tasks (controller and worker), sets the pipeline spec, and starts it.
 
+## Reader access to the operation {#operation-acl}
+
+If you configure an explicit operation ACL, ensure its subjects exist on the runtime cluster before launch. Choose the policy and check reader access in [Reading operation logs and artifacts](security.md#operation-acl).
+
 ## Additional parameters {#advanced-config}
 
 The less frequently used fields of the `vanilla` block:
@@ -95,7 +107,7 @@ And the task fields (`controller`/`worker`):
 || `port_count` | Number of ports requested from {{product-name}} instead of using fixed ports. Without a network project, native C++ and JVM launches default to 2 for the controller and 4 for the worker; Python and Go launchers set an omitted worker value to 3. `0` keeps fixed ports unless a companion launcher raises `worker.port_count` ||
 |#
 
-On a shared-network host, fixed ports of neighboring jobs can collide. Without a network project, native C++ and JVM launches therefore default `port_count` to `2` for the controller and `4` for the worker; an explicit `0` selects fixed ports again unless a companion launcher raises `worker.port_count`. Allocated ports take priority over the node config: `YT_PORT_0` is `rpc_port` and `bus_server.port`, `YT_PORT_1` is `monitoring_port`, `YT_PORT_2` is `companion.port`, and `YT_PORT_3` is `companion.monitoring_port` (optional). A worker without a companion needs two ports; a worker with a companion needs at least three. If a task requests fewer ports than needed, some endpoints remain fixed or the companion cannot start; without the fourth port, only companion metrics are disabled.
+On a shared-network host, fixed ports of neighboring jobs can collide. Without a network project, native C++ and JVM launches therefore default `port_count` to `2` for the controller and `4` for the worker; an explicit `0` selects fixed ports again unless a companion launcher raises `worker.port_count`. Allocated ports take priority over the node config: `YT_PORT_0` is `rpc_port` and `bus_server.port`, `YT_PORT_1` is `monitoring_port`, `YT_PORT_2` is `companion.port`, and `YT_PORT_3` is `companion.monitoring_port` (optional). A worker without a companion needs two ports; a worker with a companion needs at least three. If a task requests fewer ports than needed, some endpoints remain fixed or the companion cannot start; without the fourth port, only companion metrics and profiling are disabled.
 
 The Python companion launcher sets `worker.port_count` to `3` when the field is omitted, set to the YSON entity `#`, or has a nonzero integer value below `3`, but preserves an explicit `0` so that the worker uses fixed ports. The Go launcher sets an omitted or integer value below `3` to `3`, including an explicit `0`. Their worker ports are allocated even with a network project unless Python receives the explicit zero; the controller follows the rules above. Java and Kotlin use the JVM runner and do not change `worker.port_count` automatically.
 

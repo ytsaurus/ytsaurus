@@ -9,6 +9,7 @@ SRCS(
     partition_buffer_state.cpp
     checksum.cpp
     companion_state_adapter.cpp
+    controller/channel_provider.cpp
     computation_controller.cpp
     computation.cpp
     computation_statistics.cpp
@@ -25,7 +26,6 @@ SRCS(
     inflight_tracker.cpp
     input_context.cpp
     job_directory.cpp
-    job_proxy_client.cpp
     key.cpp
     lag.cpp
     message_batch.cpp
@@ -43,7 +43,8 @@ SRCS(
     resource.cpp
     resource_controller.cpp
     resource_manager.cpp
-    resource_status.cpp
+    resource_queue_statistics.cpp
+    rpc_clients_cache.cpp
     runtime_init_context.cpp
     schema.cpp
     select_literals.cpp
@@ -55,9 +56,11 @@ SRCS(
     state_cache.cpp
     state.cpp
     state_provider.cpp
+    stream_buffer_duration.cpp
     stream_inflight_limits.cpp
     stream_spec_storage_state.cpp
     stream_spec_storage.cpp
+    timestamp_filter.cpp
     timestamp_statistics.cpp
     timer.cpp
     timer_page.cpp
@@ -72,6 +75,7 @@ SRCS(
 
 PEERDIR(
     yt/yt/flow/library/cpp/source_read_delay
+    yt/yt/flow/library/cpp/buffers
     yt/yt/flow/library/cpp/client
     yt/yt/flow/library/cpp/pipeline_tables
     yt/yt/flow/library/cpp/serializer
@@ -89,6 +93,7 @@ PEERDIR(
     yt/yt/library/formats
     yt/yt/library/heavy_schema_validation
     yt/yt/flow/library/cpp/file_storage
+    yt/yt/library/query/base
     yt/yt/library/query/engine_api
     yt/yt/library/tvm/service
     library/cpp/yt/memory

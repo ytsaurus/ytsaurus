@@ -2,6 +2,8 @@
 
 В данном разделе приведён список конфигурационных параметров, которые можно передавать при запуске задач на Spark. Для этого используется стандартный способ указания дополнительных параметров через опцию `--conf` основных Spark команд, таких как `spark-submit`, `spark-shell`, а также {{product-name}}-обёрток над ними `spark-submit-yt` и `spark-shell-yt`.
 
+[Источники и приоритет конфигурации](../../../../../user-guide/data-processing/spyt/direct-submit/desc.md#config-sources) описаны в разделе о прямом сабмите.
+
 ## Основные опции { #main }
 
 Большинство опций доступны начиная с версии 1.23.0, если не указано иное.
@@ -16,6 +18,7 @@
 | `spark.yt.read.vectorized.capacity` | `1000` | Максимальное количество строк в батче при чтении через `wire` протокол | - |
 | `spark.yt.read.arrow.enabled` | `true` | Использовать `arrow` формат для чтения данных (если это возможно) | - |
 | `spark.hadoop.yt.timeout` | `300 seconds` | Таймаут на чтение из {{product-name}} | - |
+| `spark.hadoop.yt.httpConnectProxy` | - | Адрес HTTP-прокси в формате `host:port`. Через него клиент запрашивает адреса RPC-прокси и устанавливает TCP-соединения методом HTTP CONNECT. Соединения с локальным job proxy через Unix-сокет идут напрямую. | 2.12.0 |
 | `spark.yt.read.typeV3.enabled` (`spark.yt.read.parsingTypeV3.enabled` до 1.75.2) | `true` | Чтение таблиц со схемой в формате [type_v3](../../../../../user-guide/storage/data-types.md) вместо `type_v1` | 1.75.3 |
 | `spark.yt.read.keyColumnsFilterPushdown.enabled` | `true` | Использовать фильтры Spark-запроса для выборочного чтения из {{product-name}} | - |
 | `spark.yt.read.keyColumnsFilterPushdown.union.enabled` | `false` | Объединять все фильтры в непрерывный диапазон при выборочном чтении | - |
@@ -29,6 +32,8 @@
 | `spark.yt.streaming.transactional` | `false` | Включить [транзакционный режим стриминга](../../../../../user-guide/data-processing/spyt/structured-streaming/exactly-once/transactional-mode.md) для гарантии `exactly-once`. Требует также `spark.ytsaurus.rpc.job.proxy.enabled = false` | 2.10 |
 | `spark.hadoop.yt.user` | - | Имя пользователя {{product-name}} | - |
 | `spark.hadoop.yt.token` | - | Токен пользователя {{product-name}} | - |
+| `spark.hadoop.yt.clientAuthProvider` | - | Полное имя класса, реализующего `tech.ytsaurus.spyt.wrapper.client.YtClientAuthProvider`. Передайте JAR через `--jars`. Класс должен быть без состояния, с открытым конструктором без аргументов. Провайдер получает учётные данные в JVM драйвера или экзекьютора и возвращает `YTsaurusClientAuth` | 2.12.0 |
+| `spark.hadoop.yt.clientAuthProviderConfig` | Пустая строка | Несекретный профиль, который SPYT передаёт провайдеру вместе с настройками клиента. Используйте один профиль для доступа к одному кластеру {{product-name}} в рамках Spark-приложения | 2.12.0 |
 | `spark.yt.read.ytPartitioning.enabled` | `true` | Использовать партиционирование таблиц средствами {{product-name}} | 1.72.0 |
 | `spark.yt.read.ytPartitioning.compressedSize.enabled` | `false` | Включить партицирование данных при чтении по значению compressed size таблицы | 2.9.1 |
 | `spark.yt.read.planOptimization.enabled` | `false` | Оптимизировать агрегации и джойны на сортированных входных данных | - |
@@ -89,6 +94,19 @@
 | `spark.ytsaurus.executor.state.poll.interval` | 20s | Период проверки состояния операции с экзекьюторами. Если эта операция находится в финальном статусе то драйвер будет остановлен | 2.8.0 |
 
 {wide-content title="Опции для запуска задач напрямую"}
+
+## Роли прокси { #proxy-roles }
+
+Параметры задают строковые имена [ролей RPC-прокси](../../../../../admin-guide/cluster-access-proxy/index.md#proxy-role) для клиентов, использующих discovery. К клиентам данных через локальную RPC-прокси, встроенную в job-прокси, эти параметры не применяются.
+
+| **Параметр** | **Значение по умолчанию** | **Описание** |
+| ------------ | ------------------------- | ------------ |
+| `spark.hadoop.yt.proxyRole` | Не задан | Роль RPC-прокси клиента запуска приложения. Используется также внутри кластера, если `spark.hadoop.yt.clusterProxyRole` не задан |
+| `spark.hadoop.yt.clusterProxyRole` | Не задан | Роль RPC-прокси драйвера и экзекьюторов внутри кластера {{product-name}}. [Ограничения применения](../../../../../user-guide/data-processing/spyt/direct-submit/desc.md#cluster-proxy-role) |
+
+Если роль не задана ни в одном из [источников конфигурации](../../../../../user-guide/data-processing/spyt/direct-submit/desc.md#config-sources), discovery запрашивает роль `default`.
+
+Подробнее: [как используются роли](../../../../../user-guide/data-processing/spyt/direct-submit/desc.md#proxy-roles), [примеры настройки](../../../../../user-guide/data-processing/spyt/launch.md#proxy-roles-examples), [диагностика `Cannot get rpc proxies`](../../../../../user-guide/data-processing/spyt/problems.md#cannot-get-rpc-proxies).
 
 ## Опции для конфигурации {{product-name}} Shuffle сервиса { #shuffle }
 

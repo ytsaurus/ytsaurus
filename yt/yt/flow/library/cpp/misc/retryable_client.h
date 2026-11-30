@@ -16,6 +16,11 @@ class IRetryableClient
 public:
     using NApi::TDelegatingClient::TDelegatingClient;
 
+    const NApi::IClientPtr& GetUnderlyingClient() const
+    {
+        return Underlying_;
+    }
+
     virtual void Reconfigure(const TDynamicRetryableClientSpecPtr& dynamicSpec) = 0;
 
     // Result child client uses parent configuration, so it cannot be reconfigured.

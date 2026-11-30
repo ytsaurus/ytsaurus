@@ -127,7 +127,9 @@ TEST(TCompanionStateStoreTest, InternalStateLifecycle)
     // Incoming state deserializes into the typed holder.
     EXPECT_EQ(*client.GetState(key1), 5);
 
-    // Modify key1; leave key2 untouched; create key3.
+    // Wire state for a key outside the batch does not grant access to it.
+    EXPECT_THROW_WITH_SUBSTRING(client.GetState(key2), "outside the current batch");
+
     *client.GetState(key1) = 6;
     *client.GetState(key3) = 100;
 
@@ -276,22 +278,51 @@ TEST(TCompanionStateStoreTest, ConflictingCanonicalNamesThrow)
         "canonicalize to the same name");
 }
 
-TEST(TCompanionStateStoreTest, WriteOutsideBatchKeysThrows)
+TEST(TCompanionStateStoreTest, MutableStateRequiresCurrentBatchKey)
 {
     auto store = MakeStore();
-    auto provider = store->RegisterInternalState(
-        "counter",
-        &New<TYsonSerializableStateHolder<i64>>);
-    TMutableStateKeyClient<i64> client(provider);
+    auto internal = store->RegisterInternalState("counter", &New<TYsonSerializableStateHolder<i64>>);
+    auto external = store->GetExternalStateManager("profile");
+    auto messageKey = MakeKey(ui64{1});
+    auto timerKey = MakeKey(ui64{2});
+    auto visitKey = MakeKey(ui64{3});
+    auto staleKey = MakeKey(ui64{99});
 
-    store->LoadBatch(MakeBatchInputWithKeys({1}));
-    *client.GetState(MakeKey(ui64{99})) = 1;
+    TMutableStateKeyClient<i64> counter(internal);
+    store->LoadBatch(MakeBatchInputWithKeys({99}));
+    EXPECT_EQ(*counter.GetState(staleKey), 0);
 
-    std::vector<NCompanion::TStateHolder<std::string>> internalStates;
-    std::vector<NCompanion::TStateHolder<TPayload>> externalStates;
-    EXPECT_THROW_WITH_SUBSTRING(
-        store->CollectModified(&internalStates, &externalStates),
-        "outside the current batch");
+    auto input = MakeBatchInputWithKeys({1});
+    input.Timers.push_back(NTesting::MakeTestTimer(timerKey, TSystemTimestamp(100)));
+    input.Visits.push_back(NTesting::MakeTestVisit(visitKey, TStreamId("visits")));
+    input.ExternalStates["profile"].Schema = NTesting::DefaultTestKeySchema();
+    store->LoadBatch(input);
+
+    for (const auto& provider : std::vector<IMutableStateKeyProviderPtr>{internal, external}) {
+        EXPECT_THROW_WITH_SUBSTRING(provider->GetState(staleKey), "outside the current batch");
+        EXPECT_THROW_WITH_SUBSTRING(provider->EraseKeyState(staleKey), "outside the current batch");
+        auto futurePreload = provider->PreloadKeyStates({messageKey, staleKey});
+        EXPECT_THROW_WITH_SUBSTRING(
+            futurePreload.GetOrCrash()
+                .ThrowOnError(),
+            "outside the current batch");
+
+        provider->PreloadKeyStates({messageKey, timerKey, visitKey})
+            .GetOrCrash()
+            .ThrowOnError();
+    }
+
+    std::vector<NCompanion::TStateHolder<std::string>> internalChanges;
+    std::vector<NCompanion::TStateHolder<TPayload>> externalChanges;
+    store->CollectModified(&internalChanges, &externalChanges);
+    EXPECT_TRUE(internalChanges.empty());
+    EXPECT_TRUE(externalChanges.empty());
+
+    TMutableStateKeyClient<TSimpleExternalState> profile(external);
+    for (const auto& key : {messageKey, timerKey, visitKey}) {
+        EXPECT_EQ(*counter.GetState(key), 0);
+        EXPECT_TRUE(profile.GetState(key)->IsEmpty());
+    }
 }
 
 TEST(TCompanionStateStoreTest, ExternalStateLifecycle)
@@ -568,7 +599,7 @@ TEST(TCompanionRuntimeInitContextTest, PrefixAndParameters)
         "not available in a companion process");
     EXPECT_THROW_WITH_SUBSTRING(
         Y_UNUSED(initContext->GetPartitionId()),
-        "not available in a companion process");
+        "was not sent to the companion process");
     EXPECT_THROW_WITH_SUBSTRING(
         Y_UNUSED(initContext->GetHttpClient()),
         "HTTP client is not available");
@@ -577,11 +608,12 @@ TEST(TCompanionRuntimeInitContextTest, PrefixAndParameters)
         "HTTPS client is not available");
 }
 
-TEST(TCompanionRuntimeInitContextTest, HttpClientsFromServerContext)
+TEST(TCompanionRuntimeInitContextTest, ServerContextAndJobIdentity)
 {
     auto context = CreateCompanionServerContext(
         New<NCompanion::TCompanionExecutionConfig>(),
         /*invoker*/ nullptr);
+    auto partitionId = TPartitionId(TGuid::Create());
 
     auto initContext = New<TCompanionRuntimeInitContext>(
         MakeStore(),
@@ -591,7 +623,8 @@ TEST(TCompanionRuntimeInitContextTest, HttpClientsFromServerContext)
         /*prefix*/ std::string(),
         /*profiler*/ NProfiling::TProfiler(),
         context,
-        /*computationId*/ TComputationId("the-computation"));
+        /*computationId*/ TComputationId("the-computation"),
+        /*partitionId*/ partitionId);
 
     EXPECT_EQ(initContext->GetHttpClient(), context->HttpClient);
     EXPECT_EQ(initContext->GetHttpsClient(), context->HttpsClient);
@@ -599,6 +632,8 @@ TEST(TCompanionRuntimeInitContextTest, HttpClientsFromServerContext)
     EXPECT_EQ(initContext->WithPrefix("sub")->GetHttpsClient(), context->HttpsClient);
     EXPECT_EQ(initContext->GetComputationId(), TComputationId("the-computation"));
     EXPECT_EQ(initContext->WithPrefix("sub")->GetComputationId(), TComputationId("the-computation"));
+    EXPECT_EQ(initContext->GetPartitionId(), partitionId);
+    EXPECT_EQ(initContext->WithPrefix("sub")->GetPartitionId(), partitionId);
 
     context->HttpPoller->Shutdown();
 }

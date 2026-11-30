@@ -30,6 +30,7 @@ struct TJobTrackerContext
     NClient::NCache::IClientsCachePtr ClientsCache;
     NYPath::TRichYPath PipelinePath;
     IInvokerPtr ControlInvoker;
+    IInvokerPtr InputBufferPoolInvoker;
     IMessageDistributorPtr MessageDistributor;
     IInputManagerPtr InputManager;
     IPipelineAuthenticatorPtr PipelineAuthenticator;
@@ -44,10 +45,8 @@ struct TJobTrackerContext
     IStatusProfilerPtr StatusProfiler;
     NFileStorage::IFileStoragePtr FileStorage;
 
-    //! Returns the current channel to the controller's distributed-throttler
-    //! service, or null if disconnected. Forwarded into each computation's
-    //! context. Thread-safe.
-    std::function<NRpc::IChannelPtr()> DistributedThrottlerChannel;
+    NRpc::IChannelPtr ControllerChannel;
+    NDistributedThrottler::IWorkerThrottlerFactoryPtr ThrottlerFactory;
 
     NApi::IClientPtr GetClient() const;
 };

@@ -95,6 +95,11 @@ public:
     void Sync() final;
     void Commit() final;
 
+    TProcessPartitionTraverseDataResultPtr ProcessPartitionTraverseData(
+        const THashMap<TPartitionId, TNodeTraverseDataPtr>& traverseData,
+        const TNodeTraverseDataPtr& currentTraverseData,
+        const TFlowViewPtr& flowView) override;
+
     void UpdateWatermarkState(TWatermarkStatePtr watermarkState) final;
     // thread safe
     TWatermarkStatePtr GetWatermarkState();
@@ -111,7 +116,7 @@ protected:
 
     TNodesByAvailabilityGroupBySource GetNodesByAvailabilityGroupBySource(
         const THashMap<TPartitionId, TNodeTraverseDataPtr>& traverseData,
-        const TFlowViewPtr& flowView) final;
+        const TFlowViewPtr& flowView) override;
     std::optional<TNodeTraverseDataPtr> GetFuturePartitionsNodeTraverseData(const TFlowViewPtr& flowView) final;
 
 private:
@@ -124,6 +129,10 @@ private:
         const TComputationSpecPtr& spec,
         const TDynamicComputationSpecPtr& dynamicSpec);
 
+    std::optional<TSystemTimestamp> ComputeReadAlignmentEventWatermark(
+        const THashMap<TPartitionId, TNodeTraverseDataPtr>& traverseData,
+        const TNodeTraverseDataPtr& acceptedTraverseData,
+        const TFlowViewPtr& flowView) const;
     void NotifySourcesAboutSuppressedGroups(
         const TSuppressedAvailabilityGroupsBySource& groupsByStream);
     std::optional<THashMap<TKey, NYTree::IMapNodePtr>> GetSourcePartitionKeys() const;

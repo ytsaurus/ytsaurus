@@ -8,6 +8,7 @@
 #include "external_metrics_reporter.h"
 #include "flow_view.h"
 #include "job_lineage_tracker.h"
+#include "job_throttler_factory.h"
 #include "key.h"
 #include "partition_buffer_state.h"
 #include "spec_validation.h"
@@ -48,6 +49,8 @@ DEFINE_REFCOUNTED_TYPE(ITimerPageCatalogue);
 struct TComputationContextBase
 {
     TComputationSpecPtr ComputationSpec;
+    bool FailureHandlerEnabled = false;
+    TFlowCoreTarget FlowCoreTarget;
     NClient::NCache::IClientsCachePtr ClientsCache;
     NYPath::TRichYPath PipelinePath;
     TPartitionPtr Partition;
@@ -76,9 +79,9 @@ struct TComputationContextBase
 
     IJobLineageTrackerPtr JobLineageTracker;
 
-    //! Raw channel provider to the controller's distributed-throttler service.
-    //! TComputationBase uses it to build its IDistributedThrottlerFactory.
+    //! Controller channel for clients issuing their own quota requests.
     std::function<NRpc::IChannelPtr()> DistributedThrottlerControllerChannelProvider;
+    NDistributedThrottler::IJobThrottlerFactoryPtr ThrottlerFactory;
 
     NApi::IClientPtr GetClient() const;
 
@@ -147,8 +150,8 @@ struct IComputationRunContext
 
     virtual void Commit() = 0;
 
-    //! Smallest stabilized event timestamp across pending input messages;
-    virtual TSystemTimestamp GetInputStabilizedEventTimestamp() const = 0;
+    //! Smallest ordering key (stale bit, priority, stabilized timestamp) across pending input messages.
+    virtual TSystemTimestamp GetInputOrderingKey() const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IComputationRunContext);
@@ -182,6 +185,7 @@ struct TComputationPartitionStatus
     : public NYTree::TYsonStruct
 {
     std::optional<NYTree::IMapNodePtr> ActiveSourceStatus;
+    THashMap<TSinkId, NYTree::IMapNodePtr> SinkStatuses;
 
     REGISTER_YSON_STRUCT(TComputationPartitionStatus);
 
@@ -254,6 +258,9 @@ public:
     using TDescribeTraits = TDescribeTraitsBase;
 
     using TValidator = TNoopSpecValidator;
+
+public:
+    static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::Unknown;
 
     //! Runs the computation logic.
     /*!

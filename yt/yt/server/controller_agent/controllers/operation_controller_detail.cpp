@@ -238,6 +238,22 @@ TError GetMaxFailedJobCountReachedError(int maxFailedJobCount)
         .With("max_failed_job_count", maxFailedJobCount);
 }
 
+void ValidateLayerMedium(
+    const std::vector<std::string>& allowedMedia,
+    const TRichYPath& layerPath,
+    const std::string& primaryMedium)
+{
+    if (std::ranges::find(allowedMedia, primaryMedium) == allowedMedia.end()) {
+        THROW_ERROR_EXCEPTION(
+            "Layer %v is stored on medium %Qv which is not allowed on this cluster; allowed layer media: %v",
+            layerPath,
+            primaryMedium,
+            allowedMedia)
+            .With("layer_path", layerPath.GetPath())
+            .With("primary_medium", primaryMedium);
+    }
+}
+
 TSchedulingTagFilter GetFinalSchedulingTagFilter(
     const TBooleanFormula& operationSpecFilter,
     const TPoolTreeControllerSettingsMap& poolTreeControllerSettingsMap)
@@ -330,7 +346,7 @@ TOperationControllerBase::TOperationControllerBase(
         GetCancelableInvoker(),
         BIND(&TThis::UpdateAggregatedRunningJobStatistics, MakeWeak(this)),
         Config_->RunningJobStatisticsUpdatePeriod))
-    , CachedJobMetricsReportPeriodCpuDuration_(Config_->JobMetricsReportPeriod)
+    , CachedJobMetricsReportPeriod_(Config_->JobMetricsReportPeriod)
     , ScheduleAllocationStatistics_(New<TScheduleAllocationStatistics>(Config_->ScheduleAllocationStatisticsMovingAverageWindowSize))
     , CheckTimeLimitExecutor_(New<TPeriodicExecutor>(
         GetCancelableInvoker(),
@@ -905,6 +921,7 @@ TOperationControllerInitializeResult TOperationControllerBase::InitializeClean()
 
 bool TOperationControllerBase::HasUserJobFilesOrLayers() const
 {
+    // A probing layer requires a job with file paths, which InitializeStructures registers in UserJobFiles_.
     return std::ranges::any_of(
         UserJobFiles_ | std::views::values,
         [] (const auto& files) { return !files.empty(); });
@@ -1636,12 +1653,6 @@ TOperationControllerReviveResult TOperationControllerBase::Revive(bool suspended
         IntermediateChunkScraper_->Start();
     }
 
-    UpdateGroupedNeededResources();
-    // NB(eshcherbin): This update is done to ensure that needed resources amount is computed.
-    UpdateAllTasks();
-
-    result.NeededResources = GetNeededResources();
-
     ReinstallLivePreview();
 
     if (!Config_->EnableJobRevival) {
@@ -1654,6 +1665,12 @@ TOperationControllerReviveResult TOperationControllerBase::Revive(bool suspended
 
         AbortAllJoblets(EAbortReason::JobRevivalDisabled, /*honestly*/ true);
     }
+
+    UpdateGroupedNeededResources();
+    // NB(eshcherbin): This update is done to ensure that needed resources amount is computed.
+    UpdateAllTasks();
+
+    result.NeededResources = GetNeededResources();
 
     ShouldUpdateProgressAttributesInCypress_ = true;
     ShouldUpdateLightOperationAttributes_ = true;
@@ -1684,7 +1701,7 @@ TOperationControllerReviveResult TOperationControllerBase::Revive(bool suspended
             .StartTime = joblet->StartTime,
             .PreemptibleProgressStartTime = joblet->PreemptibleProgressStartTime,
             .ResourceLimits = joblet->ResourceLimits,
-            .DiskQuota = joblet->DiskQuota,
+            .DiskQuota = allocation.Resources.DiskQuota(),
             .TreeId = joblet->TreeId,
             .NodeId = joblet->NodeDescriptor.Id,
             .NodeAddress = NNodeTrackerClient::GetDefaultAddress(joblet->NodeDescriptor.Addresses),
@@ -4704,10 +4721,14 @@ void TOperationControllerBase::SafeTerminate(EControllerState finalState)
         .ThrowOnError();
 
     YT_VERIFY(finalState == EControllerState::Aborted || finalState == EControllerState::Failed);
+    bool shouldBuildFinalProgress = finalState == EControllerState::Aborted && IsPrepared();
     State_ = finalState;
 
+    if (shouldBuildFinalProgress) {
+        BuildAndSaveProgress();
+    }
+
     // Flush once more to write final brief progress in Cypress.
-    // TODO(bystrovserg): Build final progress.
     FlushOperationNode(/*checkFlushResult*/ false);
 
     LogProgress(/*force*/ true);
@@ -5083,7 +5104,7 @@ void TOperationControllerBase::UpdateConfig(const TControllerAgentConfigPtr& con
 
     Config_ = config;
 
-    CachedJobMetricsReportPeriodCpuDuration_.store(config->JobMetricsReportPeriod);
+    CachedJobMetricsReportPeriod_.store(config->JobMetricsReportPeriod);
 
     RunningJobStatisticsUpdateExecutor_->SetPeriod(config->RunningJobStatisticsUpdatePeriod);
     SendRunningAllocationTimeStatisticsUpdatesExecutor_->SetPeriod(config->RunningAllocationTimeStatisticsUpdatesSendPeriod);
@@ -5672,7 +5693,7 @@ TCompositeNeededResources TOperationControllerBase::GetNeededResources() const
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
-    // NB(pogorelov): This check give us happens-before relation with restoring resources without taking a lock in Revive().
+    // NB(pogorelov): This check gives us happens-before relation with restoring resources without taking a lock in Revive().
     if (State_ != EControllerState::Running) {
         return TCompositeNeededResources{};
     }
@@ -5705,7 +5726,8 @@ void TOperationControllerBase::SafeUpdateGroupedNeededResources()
         try {
             allocationGroupResources = {
                 .MinNeededResources = task->GetMinNeededResources(),
-                .AllocationCount = task->GetPendingJobCount().DefaultCount};
+                .AllocationCount = task->GetPendingJobCountWithSlowStart().DefaultCount,
+            };
         } catch (const std::exception& ex) {
             auto error = TError("Failed to update minimum needed resources or pending job count")
                 .With("task", taskName)
@@ -7667,7 +7689,7 @@ void TOperationControllerBase::ValidateUserFileSizes()
         for (auto& file : files) {
             if (file.Type == EObjectType::Table) {
                 for (const auto& chunkSpec : file.ChunkSpecs) {
-                    auto chunk = New<TInputChunk>(chunkSpec);
+                    auto chunk = New<TInputChunk>(chunkSpec, file.Schema->GetKeyColumnCount());
                     file.Chunks.emplace_back(chunk);
                     if (file.Path.GetColumns() && Spec_->UserFileColumnarStatistics->Enabled) {
                         auto stableColumnNames = MapNamesToStableNames(
@@ -7830,6 +7852,10 @@ void TOperationControllerBase::GetUserFilesAttributes()
 {
     // XXX(babenko): refactor; in particular, request attributes from external cells
     YT_TLOG_INFO("Getting user files attributes");
+
+    // Dynamic config can change while the batch is in flight.
+    auto layerMediaRestrictions = Config_->LayerMediaRestrictions;
+
     for (const auto& [_, files] : UserJobFiles_) {
         for (const auto& file : files) {
             if (file.Path.GetCluster().has_value()) {
@@ -7910,6 +7936,7 @@ void TOperationControllerBase::GetUserFilesAttributes()
                         attributeKeys.emplace_back("executable");
                         attributeKeys.emplace_back("filesystem");
                         attributeKeys.emplace_back("access_method");
+                        attributeKeys.emplace_back("primary_medium");
                         break;
 
                     case EObjectType::Table:
@@ -7941,6 +7968,16 @@ void TOperationControllerBase::GetUserFilesAttributes()
                 batchReq->AddRequest(req, "get_link_attributes");
             }
         }
+    }
+
+    bool validateBaseLayerMedium = BaseLayer_ && !layerMediaRestrictions.empty();
+    if (validateBaseLayerMedium) {
+        auto req = TYPathProxy::Get(BaseLayer_->GetObjectIdPath() + "/@");
+        SetTransactionId(req, *BaseLayer_->TransactionId);
+        ToProto(req->mutable_attributes()->mutable_keys(), std::vector<std::string>{
+            "primary_medium",
+        });
+        batchReq->AddRequest(req, "get_base_layer_attributes");
     }
 
     auto batchRspOrError = WaitFor(batchReq->Invoke());
@@ -7999,6 +8036,11 @@ void TOperationControllerBase::GetUserFilesAttributes()
                             if (file.Layer) {
                                 if (attributes.Get<i64>("chunk_count") == 0) {
                                     THROW_ERROR_EXCEPTION("File %v is empty", file.Path);
+                                }
+
+                                if (!layerMediaRestrictions.empty()) {
+                                    auto primaryMedium = attributes.Get<std::string>("primary_medium");
+                                    ValidateLayerMedium(layerMediaRestrictions, file.Path, primaryMedium);
                                 }
 
                                 auto accessMethod = file.Path.GetAccessMethod();
@@ -8105,6 +8147,15 @@ void TOperationControllerBase::GetUserFilesAttributes()
                 .With(ex);
         }
     }
+
+    if (validateBaseLayerMedium) {
+        auto rspOrError = batchRsp->GetResponse<TYPathProxy::TRspGet>("get_base_layer_attributes");
+        THROW_ERROR_EXCEPTION_IF_FAILED(rspOrError, "Error getting attributes of base layer %v", BaseLayer_->Path);
+
+        auto attributes = ConvertToAttributes(TYsonString(rspOrError.Value()->value()));
+        auto primaryMedium = attributes->Get<std::string>("primary_medium");
+        ValidateLayerMedium(layerMediaRestrictions, BaseLayer_->Path, primaryMedium);
+    }
 }
 
 void TOperationControllerBase::PrepareInputQuery()
@@ -8148,6 +8199,9 @@ void TOperationControllerBase::ParseInputQuery(const NScheduler::TInputlyQueryab
     if (hasPerTableInputQuery && spec.InputQueryFilterOptions->EnableRowFilter) {
         // TODO: Implement EnableRowFilter. Should work only without table->Path.GetColumns().
         THROW_ERROR_EXCEPTION("Cannot use per-table \"input_query\" with \"enable_row_filter\" mode");
+    }
+    if (hasPerTableInputQuery && spec.InputQueryOptions->UseSystemColumns) {
+        THROW_ERROR_EXCEPTION("Cannot use per-table \"input_query\" with \"use_system_columns\" enabled");
     }
     // We allow hasPerTableInputQuery && hasColumnSelector because per-table input_query cannot contain ProjectClause.
 
@@ -8253,8 +8307,6 @@ void TOperationControllerBase::ParseInputQuery(const NScheduler::TInputlyQueryab
                 spec.InputSchema ? New<TTableSchema>(*spec.InputSchema) : table->Schema,
                 failOnExternalFunctions);
             table->InputQuerySpec.emplace(std::move(query), externalCGInfo, spec.InputQueryFilterOptions);
-            bool allowTimestampColumns = table->Path.GetVersionedReadOptions().ReadMode == EVersionedIOMode::LatestTimestamp;
-            validateQuery(table->InputQuerySpec->Query, allowTimestampColumns);
 
             if (table->InputQuerySpec->Query->ProjectClause) {
                 THROW_ERROR_EXCEPTION("Per-table \"input_query\" does not support projections");
@@ -8412,7 +8464,6 @@ void TOperationControllerBase::InitAccountResourceUsageLeases()
                 }
 
                 if (volume->DiskRequest->GetType() == NExecNode::EVolumeType::Nbd) {
-                    // Allow only NBD media.
                     if (!Config_->NbdMedia.contains(mediumName)) {
                         THROW_ERROR_EXCEPTION("Inappropriate medium for NBD")
                             .With("medium_name", mediumName);
@@ -9124,6 +9175,8 @@ void TOperationControllerBase::RegisterStderr(const TJobletPtr& joblet, const TJ
     for (const auto& chunkSpec : stderrResult.chunk_specs()) {
         RegisterOutputChunkReplicas(jobSummary, chunkSpec);
 
+        YT_VERIFY(!chunkSpec.has_lower_limit());
+        YT_VERIFY(!chunkSpec.has_upper_limit());
         auto chunk = New<TInputChunk>(chunkSpec);
         chunk->BoundaryKeys() = std::make_unique<TOwningBoundaryKeys>(TOwningBoundaryKeys{
             .MinKey = FromProto<TLegacyOwningKey>(stderrResult.min()),
@@ -9187,6 +9240,8 @@ void TOperationControllerBase::RegisterCores(const TJobletPtr& joblet, const TJo
     for (const auto& chunkSpec : coreResult.chunk_specs()) {
         RegisterOutputChunkReplicas(jobSummary, chunkSpec);
 
+        YT_VERIFY(!chunkSpec.has_lower_limit());
+        YT_VERIFY(!chunkSpec.has_upper_limit());
         auto chunk = New<TInputChunk>(chunkSpec);
         chunk->BoundaryKeys() = std::make_unique<TOwningBoundaryKeys>(TOwningBoundaryKeys{
             .MinKey = FromProto<TLegacyOwningKey>(coreResult.min()),
@@ -9500,7 +9555,7 @@ TOperationJobMetrics TOperationControllerBase::PullJobMetricsDelta(bool force)
     auto guard = Guard(JobMetricsDeltaPerTreeLock_);
 
     auto now = NProfiling::GetCpuInstant();
-    auto reportPeriod = CachedJobMetricsReportPeriodCpuDuration_.load();
+    auto reportPeriod = CachedJobMetricsReportPeriod_.load();
     if (!force && LastJobMetricsDeltaReportTime_ + DurationToCpuDuration(reportPeriod) > now) {
         return {};
     }
@@ -10954,8 +11009,7 @@ void TOperationControllerBase::InitUserJobSpecTemplate(
         ToProto(&protoSidecar, *sidecarSpec);
 
         if (sidecarSpec->DockerImage) {
-            auto normalizedImageOpt = normalizeDockerImage(*sidecarSpec->DockerImage, needDockerAuth);
-            if (normalizedImageOpt) {
+            if (auto normalizedImageOpt = normalizeDockerImage(*sidecarSpec->DockerImage, needDockerAuth)) {
                 protoSidecar.set_docker_image(*normalizedImageOpt);
             } else {
                 // ToProto(..) sets the docker_image as-is, but we want either the normalized one,

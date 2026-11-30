@@ -169,8 +169,10 @@ TInputBuffer::TInputBuffer(
     , SerializedInvoker_(CreateSerializedInvoker(finalizerPoolInvoker, "InputBuffer"))
     , BatchLimiter_(dynamicSpec->MaxRowsPerBatch, dynamicSpec->MaxBytesPerBatch, dynamicSpec->MaxKeysPerBatch)
     , BatchDuration_(dynamicSpec->BatchDuration)
+    , StaleInputBoostAge_(dynamicSpec->StaleInputBoostAge)
     , EpochCycleTracker_(std::move(epochCycleTracker))
     , TimeProvider_(std::move(timeProvider))
+    , MessageTransferingInfo_(New<TMessageTransferingInfo>())
     , MessageProcessingTimer_(profiler.Timer("/message_processing_time"))
 {
     const auto now = TimeProvider_();
@@ -179,6 +181,7 @@ TInputBuffer::TInputBuffer(
             .WithPrefix("/input_streams")
             .WithTag("stream_id", streamId.Underlying());
         auto& streamState = StreamStates_[streamId];
+        streamState.OrderingParams.Priority = GetOrDefault(OrderingSpec_->StreamPriorities, streamId);
         streamState.OfferedMessagesRate.Update(0, now);
         streamState.OfferedBytesRate.Update(0, now);
         streamState.PersistedMessagesRate.Update(0, now);
@@ -219,10 +222,13 @@ void TInputBuffer::DoReconfigure(TDynamicComputationSpecPtr dynamicSpec)
         dynamicSpec->MaxBytesPerBatch,
         dynamicSpec->MaxKeysPerBatch);
     BatchDuration_ = dynamicSpec->BatchDuration;
+    StaleInputBoostAge_ = dynamicSpec->StaleInputBoostAge;
 }
 
 void TInputBuffer::UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo)
 {
+    YT_VERIFY(messageTransferingInfo);
+
     SerializedInvoker_->Invoke(
         BIND(&TInputBuffer::DoUpdateMessageTransferingInfo, MakeStrong(this), std::move(messageTransferingInfo)));
 }
@@ -611,13 +617,19 @@ std::vector<TInputMessageConstPtr> TInputBuffer::ExtractBatch(const THashSet<TSt
     std::vector<std::pair<TMessagesPriorityQueue*, std::function<TPriority()>>> queues;
     std::vector<TStreamState*> extractionStreamStates;
     size_t queuedMessageCount = 0;
+
+    StaleBound_ = GetStaleInputBoostBound(TimeProvider_(), StaleInputBoostAge_);
     for (auto& [streamId, streamState] : StreamStates_) {
         if (!streamState.Messages.empty() && allowedStreams.contains(streamId)) {
-            auto bias = ComputeStreamBias(streamId, streamState.Messages.front().Message);
-            queues.emplace_back(&streamState.Messages, [bias, messagesPtr = &streamState.Messages] () -> TPriority {
-                YT_ASSERT(!messagesPtr->empty());
-                const auto& front = messagesPtr->front();
-                return {TSystemTimestamp(front.AlignmentTimestamp.Underlying() + bias), front.SeqNo};
+            streamState.OrderingParams.Bias = ComputeStreamBias(streamId, streamState.Messages.front().Message);
+            queues.emplace_back(&streamState.Messages, [this, state = &streamState] () -> TPriority {
+                YT_ASSERT(!state->Messages.empty());
+
+                const auto& front = state->Messages.front();
+                return {
+                    MakeOrderingKey(front.AlignmentTimestamp, front.Message->SystemTimestamp, state->OrderingParams, StaleBound_),
+                    front.SeqNo,
+                };
             });
             extractionStreamStates.push_back(&streamState);
             queuedMessageCount += streamState.Messages.size();
@@ -680,6 +692,11 @@ void TInputBuffer::RecalculateStreamLimits(TStreamState& streamState, bool colle
 {
     using THeapElement = std::pair<TConnectionState*, i64>; // (it, currentBucketIndex).
 
+    std::optional<NFlow::TInputBufferDiagnostics> diagnostics;
+    if (streamState.LimitUsageState->AreDiagnosticsEnabled()) {
+        diagnostics.emplace();
+    }
+
     // The announced backlog plus the accepted history estimate the producer's
     // rate over its own alignment timestamps — an instant demand signal
     // independent of both the issued limit (a limit-based measurement can never
@@ -692,7 +709,9 @@ void TInputBuffer::RecalculateStreamLimits(TStreamState& streamState, bool colle
             }
         }
         streamState.LimitUsageState->SetOfferedInflatedBytesPerSecond(
-            streamState.OfferedRateEstimator->EstimateRate(pendingBuckets));
+            streamState.OfferedRateEstimator->EstimateRate(
+                pendingBuckets,
+                diagnostics ? &diagnostics->OfferedRateEstimate : nullptr));
     }
 
     constexpr i64 lastEpochStoreCount = 5; // TODO: something better? Configurable?
@@ -727,6 +746,17 @@ void TInputBuffer::RecalculateStreamLimits(TStreamState& streamState, bool colle
     streamState.LastRecalculatedLimitBytes = inflatedLimitBytes;
     // Do not allocate small share of buffer to reduce retransmits.
     i64 inflatedFreeBytes = std::max<i64>(inflatedLimitBytes * 0.9 - inflatedUsedBytes, 0);
+
+    if (diagnostics) {
+        diagnostics->RecalculationInstant = TInstant::Now();
+        diagnostics->LimitBytes = inflatedLimitBytes;
+        diagnostics->UsedInflatedBytes = inflatedUsedBytes;
+        diagnostics->ReadyBytes = streamState.ReadyByteSize;
+        diagnostics->NotPersistedBytes = streamState.NotPersistedByteSize;
+        diagnostics->InflatedFreeBytes = inflatedFreeBytes;
+        diagnostics->OfferingConnectionCount = std::ssize(heap);
+        streamState.LimitUsageState->PublishInputBufferDiagnostics(std::move(*diagnostics));
+    }
 
     while (!heap.empty() && inflatedFreeBytes > 0) {
         auto [state, currentBucketIndex] = heap.top();
@@ -774,26 +804,29 @@ const TComputationId& TInputBuffer::GetComputationId()
     return ComputationId_;
 }
 
-TSystemTimestamp TInputBuffer::GetMinStabilizedEventTimestamp()
+TSystemTimestamp TInputBuffer::GetMinOrderingKey()
 {
     return WaitFor(
-        BIND(&TInputBuffer::DoGetMinStabilizedEventTimestamp, MakeStrong(this))
+        BIND(&TInputBuffer::DoGetMinOrderingKey, MakeStrong(this))
             .AsyncVia(SerializedInvoker_)
             .Run())
         .ValueOrThrow();
 }
 
-TSystemTimestamp TInputBuffer::DoGetMinStabilizedEventTimestamp()
+TSystemTimestamp TInputBuffer::DoGetMinOrderingKey()
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(SerializedInvoker_);
     auto result = InfinitySystemTimestamp;
-    for (const auto& [streamId, streamState] : StreamStates_) {
+    StaleBound_ = GetStaleInputBoostBound(TimeProvider_(), StaleInputBoostAge_);
+    for (auto& [streamId, streamState] : StreamStates_) {
         if (streamState.Messages.empty()) {
             continue;
         }
         const auto& front = streamState.Messages.front();
-        auto bias = ComputeStreamBias(streamId, front.Message);
-        result = std::min(result, TSystemTimestamp(front.AlignmentTimestamp.Underlying() + bias));
+        streamState.OrderingParams.Bias = ComputeStreamBias(streamId, front.Message);
+        result = std::min(
+            result,
+            MakeOrderingKey(front.AlignmentTimestamp, front.Message->SystemTimestamp, streamState.OrderingParams, StaleBound_));
     }
     return result;
 }

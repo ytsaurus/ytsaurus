@@ -1,5 +1,7 @@
 # Resources
 
+This page describes resources loaded in the Flow process. To host a resource in a separate C++ companion, use [companion resource registration and access](companion.md#resources-and-http) together with the worker-side `TCompanionResource` proxy.
+
 A resource is an object shared by all jobs in one Flow process. A computation can use a resource
 to access an external-system client, reference data, a model, or another object that would be
 expensive to create for every message.
@@ -30,6 +32,64 @@ YT_FLOW_DEFINE_RESOURCE(TMyResource);
 
 Specify class parameters in `resources.<name>.parameters`; they are available through
 `GetParameters()`. Declare dependencies on other resources in `resources.<name>.dependencies`.
+
+## Fatal errors and resource replacement {#fatal-errors}
+
+Resources and their controllers expose a lifetime cancellation context through
+`GetCancelableContext()`. If an instance can no longer be used safely, call
+`Stop(error)` with a non-OK `TError`. This method cancels the same context. The first error is preserved;
+repeated cancellation does not replace it. `SubscribeCanceled` also delivers that error to late
+subscribers. Check `IsCanceled()` before reading `GetCancelationError()`.
+
+For resources, `GetStatus()` returns a `TResourceStatus` containing `RevisionState` and `Error`.
+After cancellation, `Error` contains the cancellation reason. Resource and computation controllers
+also provide `GetStatus()`: it returns `std::nullopt` before cancellation and the first `TError`
+afterwards. The standard bases bind their
+background invokers to the same context. Additional futures and invokers can be bound with
+`PropagateTo(future)` and `CreateInvoker(invoker)`.
+
+Flow propagates cancellation from dependencies to their consumers:
+
+```cpp
+dependency->GetCancelableContext()->PropagateTo(resource->GetCancelableContext());
+```
+
+A failed resource cancels dependent resources and jobs. The controller removes failed worker
+instances from the layout and schedules replacements where they are still required. `always_on`
+resources follow the same recovery path. A canceled instance is never revived.
+
+For example, a resource may cache client objects and return them to jobs or other resources.
+Changing the cached pointer leaves previously returned clients unchanged. If reconfiguration
+requires replacing those clients and their consumers, throw an exception derived from
+`std::exception` in a handler registered with `SubscribeReconfigured`. The standard resource and
+controller bases convert it into context cancellation through `OnReconfigureFail`. The first
+throwing handler interrupts the remaining handlers. A replacement instance must be able to
+initialize with the new configuration.
+
+Reconfiguration may still be called after cancellation. Its handlers run again, but another
+failure does not replace the first cancellation reason.
+
+Flow also cancels the resource context if its call to `Load()` throws or the returned future fails.
+A direct call to a custom `Load()` implementation outside Flow must arrange this propagation
+itself. For recoverable failures, prefer cancellable retries with backoff inside the resource when
+they preserve processing guarantees. File preparation failures use the retry mechanism described below.
+
+An external owner supplying a shared client to resource or computation controllers can cancel
+the affected controllers through their public contexts when the client fails. If the owner has
+its own cancellation context, it can connect it to the controller contexts with `PropagateTo`.
+A fatal controller-side resource or controller error causes Flow to recreate the job manager and
+its owned controllers on a subsequent scheduling iteration.
+
+The owner must cancel the context before releasing a resource or controller, including during
+normal shutdown; `Stop()` supplies a default cancellation error. Flow does this for the instances
+it manages. `TResourceBase` also calls `Stop()` in its destructor as a fallback, after the derived
+resource has been destroyed. Cancellation notifies dependents and
+unregisters dependency links; it does not wait for destruction or invalidate previously returned
+data. Cancellation handlers run synchronously and must not throw; schedule cleanup on an invoker
+that remains available after cancellation and use weak references to the object.
+
+Release retained references before waiting for a resource's `GetDestroyedFuture()`.
+Use `WaitFor` when waiting from a fiber. The future completes after the resource is destroyed.
 
 ## Where to load a resource
 
@@ -154,7 +214,9 @@ retry succeeds or a replacement target arrives. During an update, the resource k
 previous valid version.
 
 The controller keeps an active snapshot and the next snapshot being prepared. A new worker first
-loads the active snapshot and then prepares the next one. The controller admits the preparing
+attempts to load the active snapshot and then prepares the next one. An active download failure does
+not block preparing and validating the next snapshot while the active snapshot waits for a retry.
+The controller admits the preparing
 snapshot after one current resource instance on the current target revision validates it. This is
 a canary admission check, not an all-worker barrier or quorum. After admission, workers converge
 asynchronously and may complete the switch at different times, but each worker receives the same
@@ -187,7 +249,7 @@ is retried, the computation could observe a different file version and become no
 Use a materializing transformation such as `TTransformComputation`, or use a provider that is
 guaranteed not to change during the entire run.
 
-### Pinning a version
+### Pinning a version {#pinning-a-version}
 
 A provider may define dynamic parameters. For example, `TYTDirectoryLastFileProvider` can temporarily
 select a specific table revision instead of the latest one:
@@ -208,8 +270,23 @@ dynamic_spec = {
 };
 ```
 
-After the parameters change, the controller discovers revisions again. Workers keep using the
-previous snapshot until a complete new set has been discovered successfully.
+Dynamic `parameters.pinned_file_name` selects that exact table. After discovery, the new snapshot
+becomes `Active` directly, bypassing `Preparing`. Workers still download, initialize, and validate
+its data. A running resource keeps serving its previous valid snapshot until these steps succeed.
+Removing the pin retains the active snapshot; the next regular version goes through `Preparing`.
+
+A completed Stop or Pause clears the published target revisions. The next Start puts the pipeline
+in `Working`: resource instances may be created before discovery completes, but a job waits for their
+`Load()` before initializing its computation. A file resource waits for the current snapshot, so a pin
+set before Start applies to the first load without serving the old version. Discovery waits and errors
+appear in the controller status. Initializing a resource controller requires fresh discovery, even
+with unchanged specs.
+Persisted snapshots and the file cache are reused but do not replace discovery. On a running pipeline,
+pending or failed discovery leaves the published revision unchanged: the resource continues serving
+its previous snapshot.
+
+Pause remains available while waiting. Stop still requires draining existing work; an unavailable
+resource can delay its completion.
 
 ### Postprocessing downloaded files
 

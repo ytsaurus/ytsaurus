@@ -3,6 +3,7 @@ package flowtest
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -345,6 +346,7 @@ func TestHarnessReadsParametersAndWatermarks(t *testing.T) {
 	var (
 		static, dynamic int
 		watermark       uint64
+		systemWatermark uint64
 		minWatermark    uint64
 	)
 	computation := flow.NewRowComputation("params", flow.RowFunc(
@@ -356,6 +358,7 @@ func TestHarnessReadsParametersAndWatermarks(t *testing.T) {
 				return err
 			}
 			watermark, _ = rt.Watermark("words")
+			systemWatermark, _ = rt.SystemWatermark("words")
 			minWatermark = rt.MinWatermark()
 			return nil
 		}))
@@ -366,13 +369,64 @@ func TestHarnessReadsParametersAndWatermarks(t *testing.T) {
 		DynamicParameters: map[string]any{"window": 200},
 	})
 	h.SetWatermark("words", 42)
+	h.SetSystemWatermark("words", 43)
 
 	h.Process(h.Message("words", Row{"word": "hello"}))
 
 	require.Equal(t, 100, static)
 	require.Equal(t, 200, dynamic)
 	require.Equal(t, uint64(42), watermark)
+	require.Equal(t, uint64(43), systemWatermark)
 	require.Equal(t, uint64(42), minWatermark)
+}
+
+func TestHarnessTakesMinWatermarkOverInputStreams(t *testing.T) {
+	var minWatermark uint64
+	computation := flow.NewRowComputation("min", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, _ flow.ExtendedMessage, _ flow.OutputCollector) error {
+			minWatermark = rt.MinWatermark()
+			return nil
+		}))
+
+	h := New(t, computation, Options{
+		Streams:      map[string]flow.Schema{"words": wordSchema, "timers": wordSchema},
+		InputStreams: []string{"words"},
+	})
+	h.SetWatermark("words", 42)
+	h.SetWatermark("timers", 7)
+
+	h.Process(h.Message("words", Row{"word": "hello"}))
+
+	require.Equal(t, uint64(42), minWatermark)
+}
+
+func TestHarnessMinWatermarkIsInfiniteWithoutInputStreams(t *testing.T) {
+	var minWatermark uint64
+	computation := flow.NewRowSourceComputation("source", flow.RowFunc(
+		func(_ context.Context, rt flow.Runtime, _ flow.ExtendedMessage, _ flow.OutputCollector) error {
+			minWatermark = rt.MinWatermark()
+			return nil
+		}))
+
+	h := New(t, computation, Options{
+		Streams:      map[string]flow.Schema{"words": wordSchema},
+		InputStreams: []string{},
+	})
+	h.SetWatermark("words", 42)
+
+	h.Process(h.Message("words", Row{"word": "hello"}))
+
+	require.Equal(t, uint64(math.MaxUint64), minWatermark)
+}
+
+func TestHarnessRejectsUnknownInputStream(t *testing.T) {
+	reported := failure(t, func(tb testing.TB) {
+		New(tb, flow.NewRowComputation("failing", failing{}), Options{
+			Streams:      map[string]flow.Schema{"words": wordSchema},
+			InputStreams: []string{"clicks"},
+		})
+	})
+	require.Contains(t, reported, `input stream "clicks" is not in Streams`)
 }
 
 type failing struct{}
@@ -477,6 +531,13 @@ func TestHarnessFailsOnAnUndeclaredState(t *testing.T) {
 func TestHarnessFailsOnAnUnknownWatermarkStream(t *testing.T) {
 	reported := failure(t, func(tb testing.TB) {
 		counterHarness(tb).SetWatermark("nowhere", 1)
+	})
+	require.Contains(t, reported, `unknown stream "nowhere"`)
+}
+
+func TestHarnessFailsOnAnUnknownSystemWatermarkStream(t *testing.T) {
+	reported := failure(t, func(tb testing.TB) {
+		counterHarness(tb).SetSystemWatermark("nowhere", 1)
 	})
 	require.Contains(t, reported, `unknown stream "nowhere"`)
 }

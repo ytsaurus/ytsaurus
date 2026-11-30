@@ -1,5 +1,6 @@
 #include "trigger_condition.h"
 
+#include "flow_view.h"
 #include "spec.h"
 
 #include <limits>
@@ -8,27 +9,95 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TTimerTriggerCondition BuildTimerTriggerCondition(
+    const TTimerCondition& spec,
+    const THashSet<TStreamId>& defaultStreams)
+{
+    TTimerTriggerCondition condition;
+    condition.TimeType = spec.TimeType;
+    if (spec.StreamsWithDelays) {
+        condition.StreamsWithDelays = *spec.StreamsWithDelays;
+    } else {
+        const auto& streams = spec.Streams ? *spec.Streams : defaultStreams;
+        for (const auto& streamId : streams) {
+            condition.StreamsWithDelays.emplace(streamId, spec.Delay);
+        }
+    }
+    return condition;
+}
+
 TTimerTriggerConditions BuildTimerTriggerConditions(
     const THashMap<TStreamId, TTimerSpecPtr>& timerSpecs,
     const THashMap<TStreamId, THashSet<TStreamId>>& streamsDependency)
 {
     TTimerTriggerConditions conditions;
     for (const auto& [timerId, spec] : timerSpecs) {
-        auto& condition = conditions[timerId];
-        condition.TimeType = spec->TimeType;
-        if (spec->StreamsWithDelays) {
-            condition.StreamsWithDelays = *spec->StreamsWithDelays;
+        if (spec->Streams || spec->StreamsWithDelays) {
+            conditions[timerId] = BuildTimerTriggerCondition(*spec, {});
         } else {
-            const auto& streams = spec->Streams
-                ? *spec->Streams
-                : GetOrCrash(streamsDependency, timerId);
-            for (const auto& streamId : streams) {
-                condition.StreamsWithDelays.emplace(streamId, TDuration::Zero());
+            conditions[timerId] = BuildTimerTriggerCondition(*spec, GetOrCrash(streamsDependency, timerId));
+        }
+    }
+    return conditions;
+}
+
+TSystemTimestamp ComputeTriggerWatermark(
+    const TWatermarkState& watermarkState,
+    const TTimerTriggerCondition& condition)
+{
+    // Watched streams and their delays do not apply to current time.
+    if (condition.TimeType == ETimeType::CurrentTime) {
+        return watermarkState.GetCurrentTimestamp();
+    }
+
+    auto watermark = InfinitySystemTimestamp;
+    for (const auto& [streamId, delay] : condition.StreamsWithDelays) {
+        auto streamWatermark = watermarkState.GetWatermark(streamId, condition.TimeType);
+        auto delayedWatermark = TSystemTimestamp(std::max(streamWatermark.Underlying(), delay.Seconds()) - delay.Seconds());
+        watermark = std::min(watermark, delayedWatermark);
+    }
+    return watermark;
+}
+
+std::vector<std::vector<TStreamId>> BuildTimerStreamGroups(const TTimerTriggerConditions& conditions)
+{
+    THashMap<std::pair<ETimeType, TStreamId>, TStreamId> firstTimerByCondition;
+    THashMap<TStreamId, std::vector<TStreamId>> neighbours;
+    for (const auto& [timerId, condition] : conditions) {
+        neighbours[timerId];
+        auto addCondition = [&] (const TStreamId& inputId) {
+            auto [it, inserted] = firstTimerByCondition.emplace(std::pair(condition.TimeType, inputId), timerId);
+            if (!inserted && it->second != timerId) {
+                neighbours[timerId].push_back(it->second);
+                neighbours[it->second].push_back(timerId);
+            }
+        };
+        if (condition.TimeType == ETimeType::CurrentTime) {
+            addCondition(TStreamId());
+        } else {
+            for (const auto& [inputId, delay] : condition.StreamsWithDelays) {
+                addCondition(inputId);
             }
         }
     }
 
-    return conditions;
+    std::vector<std::vector<TStreamId>> groups;
+    THashSet<TStreamId> visited;
+    for (const auto& [timerId, adjacent] : neighbours) {
+        if (!visited.insert(timerId).second) {
+            continue;
+        }
+        auto& group = groups.emplace_back();
+        group.push_back(timerId);
+        for (int index = 0; index < std::ssize(group); ++index) {
+            for (const auto& neighbour : GetOrCrash(neighbours, group[index])) {
+                if (visited.insert(neighbour).second) {
+                    group.push_back(neighbour);
+                }
+            }
+        }
+    }
+    return groups;
 }
 
 std::optional<TSystemTimestamp> ResolveTriggerReach(

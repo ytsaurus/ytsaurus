@@ -9,6 +9,9 @@
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/yt_connector.h>
 
+#include <yt/yt/flow/library/cpp/misc/deploy_info.h>
+#include <yt/yt/flow/library/cpp/misc/node_info.h>
+
 namespace NYT::NFlow::NDescribe {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -81,7 +84,8 @@ struct TReadDelayEdge
 ////////////////////////////////////////////////////////////////////////////////
 
 DEFINE_ENUM(EGraphEdgeKind,
-    //! A sink (|From|) writes and a source (|To|) reads the same data channel.
+    //! |From| produces the data that |To| reads: a sink or a computation's state manager writes and a source or
+    //! a key-visitor stream reads the same data channel, or a computation's state is visited by a key-visitor stream.
     (DataChannel)
 );
 
@@ -131,11 +135,13 @@ struct TPipelineComputationDescription
     THashSet<TGraphEntityId> OutputStreams;
     THashSet<TGraphEntityId> TimerStreams;
     THashSet<TGraphEntityId> SourceStreams;
+    THashSet<TGraphEntityId> KeyVisitorStreams;
 
     std::vector<TStreamEdge> ExtendedInputStreams;
     std::vector<TStreamEdge> ExtendedOutputStreams;
     std::vector<TStreamEdge> ExtendedTimerStreams;
     std::vector<TStreamEdge> ExtendedSourceStreams;
+    std::vector<TStreamEdge> ExtendedKeyVisitorStreams;
 
     // graphEntityId(output) -> set of graphEntityId(input) it depends on.
     // Used for building the acyclic unrolled (streams) graph.
@@ -205,6 +211,12 @@ struct TPipelineDescription
     TPipelineAuthenticationDescriptionPtr Authentication;
     i64 WorkerCount{};
     TCurrentResourceUsagePtr CurrentResourceUsage;
+    //! Empty when not set.
+    TFlowCoreTarget FlowCoreTarget;
+    TFlowCoreBuildInfoPtr ControllerBuildInfo;
+    TNodeInfoPtr ControllerNodeInfo;
+    //! Null when the deployment environment is not recognized.
+    TDeployInfoPtr DeployInfo;
 
     THashMap<TStreamId, TStream> Streams;
     THashMap<TStreamId, TSource> Sources;
@@ -241,6 +253,8 @@ struct TDescribePipelineArguments
     // Link to the deploy UI page of the stage the pipeline nodes run in. Empty when they
     // are not managed by the deployment system; describe omits the line in that case.
     std::string DeployStageUrl;
+    TNodeInfoPtr ControllerNodeInfo;
+    TDeployInfoPtr DeployInfo;
 };
 
 void RegisterStreams(const TPipelineSpecPtr& pipelineSpec, const TComputationId& computationId,

@@ -1762,19 +1762,16 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
 
     @authors("savrus")
     @pytest.mark.timeout(150)
-    def test_cell_bundle_distribution_new(self):
-        self._test_cell_bundle_distribution(True)
-
-    @authors("savrus")
-    @flaky(max_runs=5)
-    def test_cell_bundle_distribution_old(self):
-        self._test_cell_bundle_distribution(False)
+    def test_cell_bundle_distribution(self):
+        self._test_cell_bundle_distribution(test_decommission=False)
 
     @authors("gritukan")
     @pytest.mark.timeout(150)
     @pytest.mark.skipif(is_asan_build(), reason="Test is too slow to fit into timeout")
     def test_tablet_cell_balancer_works_after_decommission(self):
-        self._test_cell_bundle_distribution(True)
+        if self.USE_SEQUOIA:
+            pytest.skip("Test is too long and has no Sequoia specifics")
+        self._test_cell_bundle_distribution(test_decommission=True)
 
     @authors("savrus")
     def test_cell_bundle_options(self):
@@ -2204,7 +2201,7 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
             strict=True,
             unique_keys=True if is_sorted else False,
         )
-        create("table", "//tmp/t", attributes={"schema": schema, "external": False})
+        create("table", "//tmp/t", attributes={"schema": schema})
 
         write_table("//tmp/t", [{"key": 0, "value": 1}])
 
@@ -2826,7 +2823,7 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
             strict=True,
             unique_keys=True if is_sorted else False,
         )
-        create("table", "//tmp/t", attributes={"schema": schema, "external": False})
+        create("table", "//tmp/t", attributes={"schema": schema})
 
         write_table("//tmp/t", [{"key": 0, "value": 1}])
         alter_table("//tmp/t", dynamic=True, schema=schema)
@@ -4121,7 +4118,7 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
         wait(lambda: get("//tmp/a/@chunk_ids/0") != initial_chunk_id)
 
         assert exists(f"#{initial_chunk_id}")
-        assert [initial_chunk_id] == get(f"#{tablet_id}/orchid/prolonged_chunk_ids")
+        wait(lambda: [initial_chunk_id] == get(f"#{tablet_id}/orchid/prolonged_chunk_ids"))
 
         set("//tmp/a/@forced_compaction_revision", 1)
         remount_table("//tmp/a")

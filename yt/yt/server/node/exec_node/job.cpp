@@ -1433,25 +1433,32 @@ TYsonString TJob::GetStatistics() const
     return StatisticsYson_;
 }
 
-TYsonString TJob::GetStatisticsForHeartbeat(bool omitDataStatisticsFromYson) const
+TYsonString TJob::GetStatisticsForHeartbeat(EJobStatisticsWireFlags wireFlags) const
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-    return omitDataStatisticsFromYson ? StatisticsWithoutDataYson_ : StatisticsYson_;
+    auto omitDataStatisticsFromYson = Any(wireFlags & EJobStatisticsWireFlags::OmitDataStatistics);
+    const auto& statistics = omitDataStatisticsFromYson ? StatisticsWithoutDataYson_ : StatisticsYson_;
+    if (None(wireFlags & EJobStatisticsWireFlags::Compact) || !statistics) {
+        return statistics;
+    }
+    auto& compactStatistics = omitDataStatisticsFromYson ? CompactStatisticsWithoutDataYson_ : CompactStatisticsYson_;
+    if (!compactStatistics) {
+        compactStatistics = SerializeCompactStatistics(ConvertTo<TStatistics>(statistics));
+    }
+    return compactStatistics;
 }
 
 void TJob::FillStatisticsForHeartbeat(
     TNonNullPtr<NControllerAgent::NProto::TJobStatus> status,
-    bool omitDataStatisticsFromYson) const
+    EJobStatisticsWireFlags wireFlags) const
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
     EncodeJobStatisticsForHeartbeat(
         status,
-        GetStatisticsForHeartbeat(omitDataStatisticsFromYson),
-        omitDataStatisticsFromYson
-            ? EJobStatisticsWireFormat::OmitDataStatistics
-            : EJobStatisticsWireFormat::Legacy,
+        GetStatisticsForHeartbeat(wireFlags),
+        wireFlags,
         HasInputDataStatisticsInFullYson_,
         FullYsonOutputTableCount_);
 }
@@ -1552,6 +1559,8 @@ void TJob::UpdateStatisticsYson(TStatistics statisticsWithoutData)
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
+    CompactStatisticsYson_ = {};
+    CompactStatisticsWithoutDataYson_ = {};
     StatisticsWithoutDataYson_ = ConvertToYsonString(statisticsWithoutData);
     AddJobDataStatistics(
         GetPtr(statisticsWithoutData),
@@ -2955,8 +2964,7 @@ void TJob::OnJobProxyFinished(const TError& error)
                 .Via(Invoker_));
     } else {
         if (!error.IsOK()) {
-            // Synthetic phase transition: if job_proxy exits before reporting a result,
-            // we still need a finishing phase for job removal/cleanup invariants.
+            // NB: A finishing phase is required for job removal/cleanup invariants.
             if (JobPhase_.load() == EJobPhase::Running) {
                 SetJobPhase(EJobPhase::FinalizingJobProxy);
             }
@@ -3024,7 +3032,11 @@ void TJob::Cleanup()
     if (auto delay = JobTestingOptions_->DelayInCleanup) {
         YT_TLOG_DEBUG("Simulate delay in cleanup");
 
-        TDelayedExecutor::WaitForDuration(*delay);
+        WaitFor(AnySet<void>({
+            TDelayedExecutor::MakeDelayed(*delay),
+            Bootstrap_->GetJobController()->GetJobCleanupDelayReleasedFuture(),
+        }))
+            .ThrowOnError();
 
         if (JobPhase_.load() >= EJobPhase::Cleanup) {
             return;
@@ -3074,7 +3086,6 @@ void TJob::Cleanup()
     };
 
     {
-        // Unlink reusable non-root volumes so they can be re-linked in the next job.
         // Iterate mounts in reverse order to unlink nested mount points from leaf to root
         // (e.g. "outer/inner" before "outer"), otherwise parent unlink may fail.
         const auto& nonRootVolumes = FSSecretary_->GetNonRootVolumes();
@@ -3948,180 +3959,11 @@ std::optional<EAbortReason> TJob::DeduceAbortReason()
 
     YT_VERIFY(Error_);
 
-    const auto& resultError = *Error_;
-
-    static const THashSet<TErrorCode> layerErrorCodes = {
-        NExecNode::EErrorCode::LayerUnpackingFailed,
-        NExecNode::EErrorCode::DockerImagePullingFailed,
-        NExecNode::EErrorCode::InvalidImage,
-    };
-
-    static const THashSet<TErrorCode> ignoredFailedChunksErrorCodes = {
-        NNet::EErrorCode::ResolveTimedOut,
-        NChunkClient::EErrorCode::ReaderThrottlingFailed,
-        NTableClient::EErrorCode::NameTableUpdateFailed,
-    };
-
-    static const THashSet<TErrorCode> otherAbortErrorCodes = {
-        NChunkClient::EErrorCode::AllTargetNodesFailed,
-        NChunkClient::EErrorCode::ReaderThrottlingFailed,
-        NChunkClient::EErrorCode::MasterCommunicationFailed,
-        NChunkClient::EErrorCode::MasterNotConnected,
-        NChunkClient::EErrorCode::ReaderTimeout,
-        NChunkClient::EErrorCode::ReaderRetryCountLimitExceeded,
-        NChunkClient::EErrorCode::ChunkBlockFetchFailed,
-        NChunkClient::EErrorCode::ChunkMetaFetchFailed,
-        NChunkClient::EErrorCode::AutoRepairFailed,
-        NExecNode::EErrorCode::ConfigCreationFailed,
-        NExecNode::EErrorCode::SlotNotFound,
-        NExecNode::EErrorCode::JobEnvironmentDisabled,
-        NExecNode::EErrorCode::ArtifactCopyingFailed,
-        NExecNode::EErrorCode::ArtifactDownloadFailed,
-        NExecNode::EErrorCode::NodeDirectoryPreparationFailed,
-        NExecNode::EErrorCode::SlotLocationDisabled,
-        NExecNode::EErrorCode::NoLayerLocationAvailable,
-        NExecNode::EErrorCode::NotEnoughDiskSpace,
-        NJobProxy::EErrorCode::MemoryCheckFailed,
-        NContainers::EErrorCode::FailedToStartContainer,
-        EProcessErrorCode::CannotResolveBinary,
-        NNet::EErrorCode::ResolveTimedOut,
-        NExecNode::EErrorCode::JobProxyPreparationTimeout,
-        NExecNode::EErrorCode::JobPreparationTimeout,
-        NExecNode::EErrorCode::GpuCheckCommandFailed,
-        NExecNode::EErrorCode::GpuLayerNotFetched,
-        NJobProxy::EErrorCode::JobNotRunning,
-        NExecNode::EErrorCode::ArtifactFetchFailed,
-    };
-
-    if (JobResultExtension_) {
-        const auto& schedulerResultExt = *JobResultExtension_;
-
-        if (!resultError.FindMatching(ignoredFailedChunksErrorCodes) &&
-            schedulerResultExt.failed_chunk_ids_size() > 0)
-        {
-            return EAbortReason::FailedChunks;
-        }
-    }
-
-    // This is most probably user error, still we don't want to make it fatal.
-    if (resultError.FindMatching(layerErrorCodes))
-    {
-        return std::nullopt;
-    }
-
-    if (resultError.GetCode() == NJobProxy::EErrorCode::UserJobFailed) {
-        if (auto innerError = resultError.FindMatching(NExecNode::EErrorCode::AbortByControllerAgent)) {
-            return innerError->Attributes().Find<EAbortReason>("abort_reason");
-        }
-    }
-
-    if (auto abortReason = FindAttributeRecursive<EAbortReason>(resultError, "abort_reason")) {
-        return *abortReason;
-    }
-
-    if (AbortJobIfAccountLimitExceeded_ &&
-        resultError.FindMatching(NSecurityClient::EErrorCode::AccountLimitExceeded))
-    {
-        return EAbortReason::AccountLimitExceeded;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::ResourceOverdraft)) {
-        return EAbortReason::ResourceOverdraft;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::NodeResourceOvercommit)) {
-        return EAbortReason::NodeResourceOvercommit;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::WaitingJobTimeout)) {
-        return EAbortReason::WaitingTimeout;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::AbortByScheduler) ||
-        resultError.FindMatching(NJobProxy::EErrorCode::JobNotPrepared))
-    {
-        return EAbortReason::Scheduler;
-    }
-
-    if (resultError.FindMatching(NJobProxy::EErrorCode::ShallowMergeFailed)) {
-        return EAbortReason::ShallowMergeFailed;
-    }
-
-    if (resultError.FindMatching(NJobProxy::EErrorCode::InterruptionFailed)) {
-        return EAbortReason::InterruptionFailed;
-    }
-
-    if (resultError.FindMatching(NJobProxy::EErrorCode::InterruptionTimeout)) {
-        return EAbortReason::InterruptionTimeout;
-    }
-
-    if (resultError.FindMatching(NJobProxy::EErrorCode::InterruptionUnsupported)) {
-        return EAbortReason::InterruptionUnsupported;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::RootVolumePreparationFailed)) {
-        return EAbortReason::RootVolumePreparationFailed;
-    }
-
-    if (resultError.FindMatching(NExecNode::EErrorCode::OverlayLayerPreparationFailed)) {
-        return EAbortReason::OverlayLayerPreparationFailed;
-    }
-
-    if (resultError.FindMatching(NJobProxy::EErrorCode::UserJobPortoApiError)) {
-        return EAbortReason::Other;
-    }
-
-    if (resultError.FindMatching(otherAbortErrorCodes)) {
-        return EAbortReason::Other;
-    }
-
-    if (auto jobProxyFailedError = resultError.FindMatching(NExecNode::EErrorCode::JobProxyFailed)) {
-        if (resultError.FindMatching(EProcessErrorCode::CannotStartProcess)) {
-            return EAbortReason::Other;
-        }
-        if (auto processError = resultError.FindMatching(EProcessErrorCode::NonZeroExitCode)) {
-            auto exitCode = processError->Attributes().Get<int>("exit_code");
-            if (CommonConfig_->TreatJobProxyIOErrorAsAbort && exitCode == static_cast<int>(EProcessExitCode::IOError)) {
-                return EAbortReason::JobProxyFailed;
-            }
-
-            auto jobProxyExitCode = EJobProxyExitCode(processError->Attributes().Get<int>("exit_code"));
-            if (TEnumTraits<EJobProxyExitCode>::IsKnownValue(jobProxyExitCode)) {
-                switch (jobProxyExitCode) {
-                    case EJobProxyExitCode::SupervisorCommunicationFailed:
-                    case EJobProxyExitCode::ResultReportFailed:
-                    case EJobProxyExitCode::ResourcesUpdateFailed:
-                    case EJobProxyExitCode::GetJobSpecFailed:
-                    case EJobProxyExitCode::InvalidSpecVersion:
-                    case EJobProxyExitCode::PortoManagementFailed:
-                        return EAbortReason::Other;
-
-                    case EJobProxyExitCode::JobProxyPrepareFailed:
-                        if (CommonConfig_->TreatJobProxyPreparationFailureAsAbort) {
-                            return EAbortReason::JobProxyFailed;
-                        }
-                        break;
-
-                    case EJobProxyExitCode::ResourceOverdraft:
-                        return EAbortReason::ResourceOverdraft;
-
-                    default:
-                        break;
-                }
-            }
-
-            if (CommonConfig_->TreatJobProxyFailureAsAbort) {
-                return EAbortReason::JobProxyFailed;
-            }
-        }
-        if (auto processSignal = resultError.FindMatching(EProcessErrorCode::Signal)) {
-            if (processSignal->Attributes().Find<bool>("oom_killed").value_or(false)) {
-                return EAbortReason::ResourceOverdraft;
-            }
-        }
-    }
-
-    return std::nullopt;
+    return DeduceJobAbortReason(
+        *Error_,
+        *CommonConfig_,
+        AbortJobIfAccountLimitExceeded_,
+        /*hasFailedChunks*/ JobResultExtension_ && JobResultExtension_->failed_chunk_ids_size() > 0);
 }
 
 bool TJob::IsFatalError(const TError& error)
@@ -4149,6 +3991,7 @@ bool TJob::IsFatalError(const TError& error)
         error.FindMatching(NTableClient::EErrorCode::FormatCannotRepresentRow) ||
         error.FindMatching(NExecNode::EErrorCode::SetupCommandFailed) ||
         error.FindMatching(NExecNode::EErrorCode::GpuJobWithoutLayers) ||
+        error.FindMatching(EErrorCode::UserJobWithoutLayers) ||
         error.FindMatching(NExecNode::EErrorCode::GpuCheckCommandPreparationFailed) ||
         error.FindMatching(NExecNode::EErrorCode::VolumeSizeLimitExceeded) ||
         error.FindMatching(NExecNode::EErrorCode::FatalJobPreparationTimeout) ||
@@ -4808,6 +4651,27 @@ bool TJob::HasUserJobSpec() const noexcept
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
     return HasUserJobSpec_;
+}
+
+bool TJob::HasRootVolumeLayers() const
+{
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
+
+    if (!UserJobSpec_) {
+        return false;
+    }
+
+    const auto& volumes = UserJobSpec_->volumes();
+    for (const auto& volumeMount : FSSecretary_->GetJobVolumeMounts()) {
+        if (volumeMount->MountPath != TAbsoluteNormalizedPath("/")) {
+            continue;
+        }
+
+        auto volumeIt = volumes.find(volumeMount->VolumeId);
+        return volumeIt != volumes.end() && !volumeIt->second.layers().empty();
+    }
+
+    return false;
 }
 
 std::vector<TTmpfsVolumeSpec> TJob::ParseTmpfsVolumeSpecs(

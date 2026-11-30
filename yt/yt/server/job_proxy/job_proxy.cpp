@@ -661,7 +661,9 @@ void TJobProxy::DoRun()
     }
 
     if (GetJobSpecHelper()->HasSidecars()) {
-        FindJobProxyEnvironment()->ShutdownSidecars();
+        auto environment = FindJobProxyEnvironment();
+        YT_VERIFY(environment);
+        environment->ShutdownSidecars();
     }
 
     if (RpcServer_) {
@@ -950,11 +952,16 @@ TJobResult TJobProxy::RunJob()
             JobThread_->GetInvoker(),
             GetPreparationPath(),
             GetSlotPath(),
-            /*failedSidecarCallback*/ [this] (TError sidecarError) {
+            /*failedSidecarCallback*/ [this, weakThis = MakeWeak(this)] (TError sidecarError) {
+                auto this_ = weakThis.Lock();
+                if (!this_) {
+                    return;
+                }
+
                 auto job = FindJob();
                 if (!job) {
                     YT_TLOG_FATAL("Job is missing within sidecar failure")
-                        .With("SidecarError", sidecarError);
+                        .With(sidecarError);
                 }
                 job->Fail(std::move(sidecarError));
             });
@@ -967,7 +974,8 @@ TJobResult TJobProxy::RunJob()
 
         JobIoMeter_ = New<TJobIoMeter>(
             std::min(Config_->IOConsumedReportWindow, Config_->JobIoMeterMaxHistoryDuration),
-            Config_->EnableJobIoStatistics);
+            Config_->EnableJobIoStatistics,
+            JobId_.Underlying());
 
         YT_VERIFY(Config_->BusServer->UnixDomainSocketPath);
         YT_VERIFY(Config_->PrivateBusServer->UnixDomainSocketPath);
@@ -2135,8 +2143,7 @@ void TJobProxy::FillJobResult(TJobResult* jobResult)
     PatchInterruptDescriptor(ChunkIdToOriginalSpec_, interruptDescriptor);
 
     if (!interruptDescriptor.UnreadDataSliceDescriptors.empty()) {
-        auto inputStatistics = job->GetStatistics().TotalInputStatistics.DataStatistics;
-        if (inputStatistics.row_count() > 0) {
+        if (job->GetReadRowCount() > 0) {
             // NB(psushin): although we definitely have read some of the rows, the job may have made no progress,
             // since all of these row are from foreign tables, and therefor the ReadDataSliceDescriptors is empty.
             // Still we would like to treat such a job as interrupted, otherwise it may lead to an infinite sequence

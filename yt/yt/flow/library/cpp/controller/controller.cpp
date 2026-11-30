@@ -16,8 +16,9 @@
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
-#include <yt/yt/flow/library/cpp/common/checksum.h>
+#include <yt/yt/flow/library/cpp/common/dynamic_spec.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/schema.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 
@@ -43,8 +44,6 @@
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/service_combiner.h>
 #include <yt/yt/core/ytree/virtual.h>
-
-#include <yt/yt/build/build.h>
 
 #include <library/cpp/iterator/concatenate.h>
 #include <library/cpp/yson/node/node_io.h>
@@ -487,13 +486,14 @@ public:
         } else {
             YT_VERIFY(JobManager_);
             YT_VERIFY(LeaseManager_);
+            ValidateJobManager();
 
+            JobManager_->UpdateResourceControllers(flowView);
             JobManager_->CheckCompletedPartitions(flowView);
             SyncTraverseDataWithSpec(flowView);
             JobManager_->AggregateTraverseData(flowView);
             JobManager_->UpdateInputStreamsTraverse(flowView);
             JobManager_->UpdateWatermarkState(flowView);
-            JobManager_->UpdateResourceControllers(flowView);
 
             bool flowCoreTargetMatched = CheckFlowCoreTarget(flowView, NodeInfo_->FlowCoreVersion);
             if (flowCoreTargetMatched != FlowCoreTargetMatched_) {
@@ -531,6 +531,7 @@ public:
             DoScheduling(flowView, committedFlowView);
 
             SyncJobManagerState(flowView);
+            ValidateJobManager();
 
             UpdateStreamStatistics(flowView);
             UpdateMessageTransferingInfo(flowView);
@@ -746,6 +747,7 @@ private:
         const auto& executionSpec = flowView->State->ExecutionSpec;
         const bool specVersionChanged = executionSpec->PipelineSpec->GetVersion() != spec->GetVersion();
         if (specVersionChanged) {
+            executionSpec->ResourceTargetRevisions->TrySetValue({}, VersionProvider_);
             ResetDynamicPartitionSpecs(flowView->EphemeralState);
         }
         if (specVersionChanged || !JobManager_) {
@@ -763,6 +765,7 @@ private:
                 context->VersionProvider = VersionProvider_;
                 context->StatusProfiler = StatusProfiler_->WithPrefix("/job_manager");
                 JobManager_ = CreateJobManager(std::move(context), executionSpec->PipelineSpec->GetValue(), executionSpec->DynamicPipelineSpec->GetValue(), flowView->State->JobManagerState, PipelineAuthenticator_);
+                ValidateJobManager();
             } catch (const std::exception& ex) {
                 YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Failed to create job manager")
                     .With(ex);
@@ -785,43 +788,27 @@ private:
         return JobManager_ != nullptr;
     }
 
-    bool CheckBinaryCompatibility(const TFlowViewPtr& flowView) const
-    {
-        const bool isBinaryVersionValid = !flowView->State->ExecutionSpec->PipelineSpec->GetValue()->ValidateBinaryVersion ||
-            flowView->State->ExecutionSpec->PipelineSpec->GetValue()->BinaryVersion == GetVersion();
-        const bool isBinaryChecksumValid = !flowView->State->ExecutionSpec->PipelineSpec->GetValue()->ValidateBinaryChecksum ||
-            flowView->State->ExecutionSpec->PipelineSpec->GetValue()->BinaryChecksum == GetBinaryChecksum();
-        return isBinaryVersionValid && isBinaryChecksumValid;
-    }
-
     void CheckTargetState(const TFlowViewPtr& flowView) const
     {
         const auto& executionSpec = flowView->State->ExecutionSpec;
         const auto& dynamicSpec = executionSpec->DynamicPipelineSpec->GetValue();
-        if (CheckBinaryCompatibility(flowView)) {
-            if (executionSpec->PipelineState->GetValue() != EPipelineState::Completed && executionSpec->PipelineState->GetValue() != dynamicSpec->TargetState) {
-                switch (dynamicSpec->TargetState) {
-                    case EPipelineState::Completed:
-                        if (executionSpec->PipelineState->GetValue() != EPipelineState::Working) {
-                            executionSpec->PipelineState->TrySetValue(EPipelineState::Working, VersionProvider_);
-                        }
-                        break;
-                    case EPipelineState::Stopped:
-                        if (executionSpec->PipelineState->GetValue() != EPipelineState::Draining) {
-                            executionSpec->PipelineState->TrySetValue(EPipelineState::Draining, VersionProvider_);
-                        }
-                        break;
-                    default:
-                        if (executionSpec->PipelineState->GetValue() != EPipelineState::Pausing && executionSpec->PipelineState->GetValue() != EPipelineState::Stopped && executionSpec->PipelineState->GetValue() != EPipelineState::Completed) {
-                            executionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
-                        }
-                        break;
-                }
-            }
-        } else {
-            YT_TLOG_WARNING("Binary compatibility mismatch");
-            if (executionSpec->PipelineState->GetValue() != EPipelineState::Completed && executionSpec->PipelineState->GetValue() != EPipelineState::Paused && executionSpec->PipelineState->GetValue() != EPipelineState::Stopped) {
-                executionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
+        if (executionSpec->PipelineState->GetValue() != EPipelineState::Completed && executionSpec->PipelineState->GetValue() != dynamicSpec->TargetState) {
+            switch (dynamicSpec->TargetState) {
+                case EPipelineState::Completed:
+                    if (executionSpec->PipelineState->GetValue() != EPipelineState::Working) {
+                        executionSpec->PipelineState->TrySetValue(EPipelineState::Working, VersionProvider_);
+                    }
+                    break;
+                case EPipelineState::Stopped:
+                    if (executionSpec->PipelineState->GetValue() != EPipelineState::Draining) {
+                        executionSpec->PipelineState->TrySetValue(EPipelineState::Draining, VersionProvider_);
+                    }
+                    break;
+                default:
+                    if (executionSpec->PipelineState->GetValue() != EPipelineState::Pausing && executionSpec->PipelineState->GetValue() != EPipelineState::Stopped && executionSpec->PipelineState->GetValue() != EPipelineState::Completed) {
+                        executionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
+                    }
+                    break;
             }
         }
     }
@@ -930,6 +917,7 @@ private:
             LeaseManager_->CheckLeases(flowView);
         };
         auto finishPipeline = [&] (EPipelineState newState) {
+            flowView->State->ExecutionSpec->ResourceTargetRevisions->TrySetValue({}, VersionProvider_);
             JobManager_->StopAllJobs(flowView);
             LeaseManager_->TerminateStrayLeases(flowView);
             const auto& layout = flowView->State->ExecutionSpec->Layout;
@@ -1193,6 +1181,18 @@ private:
             }
         }
         return result;
+    }
+
+    void ValidateJobManager()
+    {
+        try {
+            if (auto error = JobManager_->GetStatus()) {
+                error->ThrowOnError();
+            }
+        } catch (...) {
+            JobManager_ = nullptr;
+            throw;
+        }
     }
 
     void SyncJobManagerState(const TFlowViewPtr& flowView)
@@ -1523,6 +1523,16 @@ private:
                     WaitFor(leader->InsertVersionBarrier())
                         .ThrowOnError();
 
+                    {
+                        // Recheck flags after a restart, including changes to spec defaults.
+                        auto current = PersistedStateManager_->RecoverDynamicSpec();
+                        auto refreshed = RefreshDynamicSpecPatchZeroDiff(current, leader->GetVersionProvider());
+                        if (refreshed->GetVersion() != current->GetVersion()) {
+                            PersistedStateManager_->PersistSpecs(std::nullopt, std::nullopt, refreshed, current->GetVersion());
+                            FlowViewKeeper_->SetSpecs(std::nullopt, refreshed);
+                        }
+                    }
+
                     YT_TLOG_INFO("Initialized. Sleep to WarmUp")
                         .With("WarmUpTime", Config_->WarmUpTime);
 
@@ -1575,7 +1585,7 @@ private:
                                     .With("Version", newFlowView->State->ExecutionSpec->PipelineState->GetVersion());
                                 leader->Commit(newFlowView);
                                 PersistedStateManager_->AdvanceInputMessagesWatermark(newFlowView->State->TraverseData->InputSystemWatermark);
-                                YT_TLOG_INFO("Watermark advanced")
+                                YT_TLOG_INFO("Watermark publication attempts finished")
                                     .With("Version", newFlowView->State->ExecutionSpec->PipelineState->GetVersion());
                                 FlowViewKeeper_->SetStates(newFlowView->State, newFlowView->EphemeralState);
                                 YT_TLOG_INFO("State and ephemeral state updated")

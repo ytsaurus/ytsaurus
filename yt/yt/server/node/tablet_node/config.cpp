@@ -630,6 +630,9 @@ void TSmoothMovementTrackerDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("source_tablet_snapshot_eviction_timeout", &TThis::SourceTabletSnapshotEvictionTimeout)
         .Default(TDuration::Minutes(1));
+
+    registrar.Parameter("barrier_transaction_abort_delay", &TThis::BarrierTransactionAbortDelay)
+        .Default(TDuration::Zero());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -429,7 +429,10 @@ TSwiftOrderedSourceComputation::TPublishResult TSwiftOrderedSourceComputation::C
             }
             publishedOutputs += 1;
 
-            auto outputMessage = New<TSwiftOrderedSourceComputationOutputMessage>(std::move(message), GetContext()->StreamSpecStorage);
+            auto outputMessage = New<TSwiftOrderedSourceComputationOutputMessage>(
+                std::move(message),
+                GetContext()->StreamSpecStorage,
+                GetSpec()->MaxLocalMessageByteSize);
             outputMessage->OnDistributedCallback = batchTracker.AddDestination();
             if (outputMessagesSorted && !allOutputMessages.empty()) {
                 outputMessagesSorted = allOutputMessages.back()->MessageId <= outputMessage->MessageId;
@@ -474,12 +477,6 @@ void TSwiftOrderedSourceComputation::ProcessDistributedMessages(const IComputati
             // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
             static_cast<TSwiftOrderedSourceComputationOutputMessage*>(const_cast<TOutputMessage*>(message.Get()))->OnDistributedCallback();
         });
-}
-
-bool TSwiftOrderedSourceComputation::HasReadDelays() const
-{
-    const auto& alignment = GetSpec()->WatermarkStrategy->WatermarkAlignment;
-    return alignment && alignment->ReadDelays && !alignment->ReadDelays->empty();
 }
 
 TComputationStatusPtr TSwiftOrderedSourceComputation::GetStatus()

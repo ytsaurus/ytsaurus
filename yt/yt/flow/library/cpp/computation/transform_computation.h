@@ -4,6 +4,8 @@
 
 #include "computation_base.h"
 
+#include <yt/yt/flow/library/cpp/tables/public.h>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -39,6 +41,8 @@ public:
     YT_FLOW_EXTEND_SPEC_VALIDATION(ValidateSpec);
 
 public:
+    static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::PersistAfterEpoch;
+
     TTransformComputation(
         TComputationContextPtr context,
         TDynamicComputationContextPtr dynamicContext);
@@ -60,6 +64,10 @@ protected:
     void DoPrepare(const IComputationRunContextPtr& context) override;
 
 private:
+    const NTables::TFailedMessagesPtr FailedMessages_;
+
+    NTables::TFailedMessagesPtr CreateFailedMessages();
+
     void DoExecute(const IComputationRunContextPtr& context, NTracing::TTraceContextGuard&& initTraceContextGuard) override;
 
     void ProcessDistributedMessages(const IComputationRunContextPtr& context, std::deque<TOutputMessageConstPtr>&& messages) override;

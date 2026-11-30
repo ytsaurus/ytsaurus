@@ -82,6 +82,7 @@ PEERDIR(
           .setMessages(messages)           // List<ExtendedMessage>
           .setTimers(timers)               // List<Timer>
           .setWatermarks(watermarks)       // Map<String, Long>
+          .setSystemWatermarks(systemWatermarks)  // Map<String, Long>
           .setExternalState("name", stateMap)  // Map<Payload, ExternalState>
           .setInternalState("name", stateMap)  // Map<Payload, InternalState>
           .build();
@@ -94,6 +95,7 @@ PEERDIR(
           .setMessages(messages)           // List<ExtendedMessage>
           .setTimers(timers)               // List<Timer>
           .setWatermarks(watermarks)       // Map<String, Long>
+          .setSystemWatermarks(systemWatermarks)  // Map<String, Long>
           .setExternalState("name", stateMap)  // Map<Payload, ExternalState>
           .setInternalState("name", stateMap)  // Map<Payload, InternalState>
           .build()
@@ -266,6 +268,8 @@ PEERDIR(
 ### Настройка watermark-ов {#watermarks}
 
 Watermark-и определяют, какие сообщения считаются «опоздавшими» (late). Сообщение с `eventTimestamp < watermark` будет отброшено, если в `ProcessFunction` реализована соответствующая проверка через `ctx.getEpochInputEventWatermark()`. Пример такой проверки в [Wait Click Join на Java](../../../flow/java/examples/wait_click_join.md#late-data-check).
+
+При тестировании упорядоченного источника укажите `input_stream_ids = []` в спеке компьютейшена, чтобы воспроизвести поведение воркера. При пустом списке входных стримов метод возвращает `Long.MAX_VALUE`. Если в тестовом спеке нет поля `input_stream_ids`, тестовая обвязка использует минимум вотермарков из запроса или `0`, если запрос не содержит вотермарков.
 
 {% list tabs group=lang %}
 

@@ -400,7 +400,7 @@ void TDynamicCellMasterConfig::Register(TRegistrar registrar)
         .Default();
 
     registrar.Parameter("expected_mutation_commit_duration", &TThis::ExpectedMutationCommitDuration)
-        .Default(TDuration::Zero());
+        .Default(TDuration::Seconds(10));
 
     // COMPAT(koloshmet)
     registrar.Parameter("create_virtual_chunks_sample_maps", &TThis::CreateVirtualChunksSampleMaps)
@@ -425,7 +425,7 @@ void TDynamicClusterConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_safe_mode", &TThis::EnableSafeMode)
         .Default(false);
     registrar.Parameter("enable_descending_sort_order", &TThis::EnableDescendingSortOrder)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("enable_descending_sort_order_dynamic", &TThis::EnableDescendingSortOrderDynamic)
         .Default(false);
     registrar.Parameter("enable_aggregate_state_type", &TThis::EnableAggregateStateType)

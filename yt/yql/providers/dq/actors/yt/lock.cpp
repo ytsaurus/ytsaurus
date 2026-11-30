@@ -2,26 +2,32 @@
 
 #include "yt_wrapper.h"
 
-#include <yql/essentials/utils/log/log.h>
+#include <yt/yql/providers/dq/actors/events/events.h>
+
+#include <yt/yql/providers/dq/common/attrs/attrs.h>
 
 #include <yt/yt/client/api/transaction.h>
+
 #include <yt/yt/core/ytree/public.h>
+
+#include <library/cpp/yt/string/guid.h>
 
 #include <contrib/ydb/library/actors/core/actor.h>
 #include <contrib/ydb/library/actors/core/actorsystem.h>
 #include <contrib/ydb/library/actors/core/hfunc.h>
 
-#include <library/cpp/yt/string/guid.h>
-#include <library/cpp/yson/node/node_io.h>
+#include <contrib/ydb/library/yql/providers/dq/actors/actor_helpers.h>
+
 #include <library/cpp/svnversion/svnversion.h>
 
-#include <contrib/ydb/library/yql/providers/dq/common/attrs.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/actor_helpers.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/events/events.h>
+#include <library/cpp/yson/node/node_io.h>
+
+#include <yql/essentials/utils/log/log.h>
 
 #include <util/string/builder.h>
-#include <util/system/hostname.h>
+
 #include <util/system/getpid.h>
+#include <util/system/hostname.h>
 
 namespace NYql {
 
@@ -320,7 +326,6 @@ public:
         , InfoNodePath(NodePath + "/@")
         , Attributes(NYT::NodeFromYsonString(lockAttributes))
         , Temporary(temporary)
-        , Revision(GetProgramCommitId())
     {
         YQL_CLOG(DEBUG, ProviderDq) << "YT lock actor started"
             << " lock=" << lockName
@@ -497,7 +502,6 @@ private:
     TActorId LockRequestActorId;
     const bool Temporary;
 
-    const TString Revision;
     NActors::TSchedulerCookieHolder TimerCookieHolder;
     bool FirstAttempt = true;
     bool FollowingMode = false;

@@ -53,6 +53,7 @@
 #include <yt/yt/library/query/distributed/public.h>
 
 #include <yt/yt/library/query/engine_api/evaluator.h>
+#include <yt/yt/library/query/engine_api/query_engine_config.h>
 
 #include <yt/yt/ytlib/query_client/query_service_proxy.h>
 #include <yt/yt/ytlib/query_client/functions_cache.h>
@@ -436,6 +437,11 @@ private:
         queryOptions.InputRowLimit = request->query().input_row_limit();
         queryOptions.OutputRowLimit = request->query().output_row_limit();
 
+        if (auto singletonsConfig = TSingletonManager::GetDynamicConfig()) {
+            auto queryEngineConfig = singletonsConfig->GetSingletonConfig<TQueryEngineDynamicConfig>();
+            queryOptions.MaxJitStackFrameSize = queryEngineConfig->MaxJitStackFrameSize;
+        }
+
         // COMPAT(sabdenovch)
         if (!request->query().has_scan_order()) {
             auto* mutableQuery = const_cast<TQuery*>(query.Get());
@@ -688,7 +694,7 @@ private:
             context->Reply();
         } else {
             auto throttler = GetUserBackendOutThrottler();
-            context->ReplyFrom(future.AsUnique().Apply(BIND(
+            auto replyFuture = future.AsUnique().Apply(BIND(
                 [
                     =,
                     context = context,
@@ -697,7 +703,15 @@ private:
                     YT_VERIFY(std::ssize(results) == tabletCount);
                     response->Attachments() = std::move(results);
                     throttler->Acquire(GetAttachmentBytes(response));
-                })));
+                }));
+
+            // NB: Dispatch cancelation (e.g. due to RPC timeout) from DelayedExecutor to the lookup invoker.
+            context->ReplyFrom(
+                replyFuture,
+                BIND([replyFuture] (const TError& error) {
+                    replyFuture.Cancel(error);
+                })
+                    .Via(GetCurrentInvoker()));
         }
     }
 

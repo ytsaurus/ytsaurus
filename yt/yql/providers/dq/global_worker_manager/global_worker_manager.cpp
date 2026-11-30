@@ -1,37 +1,53 @@
 #include "global_worker_manager.h"
+
 #include "literal_requests_hard_reserve.h"
 #include "workers_storage.h"
 
-#include <contrib/ydb/library/yql/providers/dq/actors/events/events.h>
-#include <contrib/ydb/library/yql/providers/dq/common/attrs.h>
+#include <yt/yql/providers/dq/actors/events/events.h>
+
+#include <yt/yql/providers/dq/common/attrs/attrs.h>
+#include <yt/yql/providers/dq/common/grpc_endpoint.h>
+
 #include <yt/yql/providers/dq/scheduler/dq_scheduler.h>
 
-#include <contrib/ydb/library/yql/providers/dq/worker_manager/worker_manager_common.h>
+#include <yt/yql/providers/dq/worker_manager/interface/allocate_workers_response.h>
+
+#include <contrib/ydb/library/actors/core/hfunc.h>
+
+#include <contrib/ydb/library/actors/interconnect/interconnect.h>
+
 #include <contrib/ydb/library/yql/providers/dq/actors/actor_helpers.h>
 #include <contrib/ydb/library/yql/providers/dq/actors/execution_helpers.h>
+
 #include <contrib/ydb/library/yql/providers/dq/api/grpc/api.grpc.pb.h>
+
 #include <contrib/ydb/library/yql/providers/dq/counters/counters.h>
+
+#include <contrib/ydb/library/yql/providers/dq/worker_manager/worker_manager_common.h>
+
+#include <contrib/ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
+
+#include <library/cpp/protobuf/util/pb_io.h>
+
+#include <library/cpp/svnversion/svnversion.h>
+
+#include <library/cpp/yson/node/node_io.h>
+
+#include <yql/essentials/utils/yql_panic.h>
 
 #include <yql/essentials/utils/failure_injector/failure_injector.h>
 
-#include <yql/essentials/utils/yql_panic.h>
 #include <yql/essentials/utils/log/log.h>
 
-#include <contrib/ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
-#include <library/cpp/protobuf/util/pb_io.h>
-#include <contrib/ydb/library/actors/core/hfunc.h>
-#include <contrib/ydb/library/actors/interconnect/interconnect.h>
-#include <library/cpp/yson/node/node_io.h>
-#include <library/cpp/svnversion/svnversion.h>
-
 #include <util/generic/algorithm.h>
-#include <util/generic/vector.h>
 #include <util/generic/guid.h>
-#include <util/system/fs.h>
-#include <util/system/hostname.h>
-#include <util/system/getpid.h>
 #include <util/generic/scope.h>
+#include <util/generic/vector.h>
+
 #include <util/random/shuffle.h>
+
+#include <util/system/fs.h>
+#include <util/system/getpid.h>
 
 #include <algorithm>
 
@@ -324,14 +340,11 @@ private:
     void Rebuild() {
         Resources.clear();
         THashSet<TString> uniq;
-        THashSet<TString> uniqExe;
         for (const auto& [_, v] : PerServiceNode) {
+            // The last entry is the executable revision.
             for (int i = 0; i < static_cast<int>(v.OrderedFiles.size()) - 1; ++i) {
                 const auto& f = v.OrderedFiles[i];
                 uniq.insert(f);
-            }
-            if (!v.Files.empty()) {
-                uniqExe.insert(v.OrderedFiles.back());
             }
         }
         for (const auto& f : uniq) {
@@ -340,14 +353,6 @@ private:
             resource.SetObjectId(f);
             Resources.push_back(resource);
         }
-        //exe upload controlled via DqControl
-        //for (const auto& f : uniqExe) {
-        //    TWorkerInfo::TFileResource resource;
-        //    resource.SetName("dq_vanilla_job.lite");
-        //    resource.SetObjectType(TWorkerInfo::TFileResource::EEXE_FILE);
-        //    resource.SetObjectId(f);
-        //    Resources.push_back(resource);
-        //}
     }
 
     THashMap<TGUID, TServiceNodeFiles> PerServiceNode; // serviceNodeId -> List
@@ -723,7 +728,6 @@ private:
 
         TVector<TResourceFile> preparedFiles;
         TVector<TString> preparedFilesIds;
-        TVector<TResourceFile> preparedExeFiles;
         auto now = TInstant::Now();
         auto cacheTimeout = TDuration::Hours(1);
 
@@ -848,14 +852,8 @@ private:
             *AllocateWorkersWithoutExeFileCounter += 1;
         }
 
-        if (!hasExeFile && LeaderRevision != Revision) {
-            YQL_CLOG(INFO, ProviderDq) << "StartUploadAndForward, Wrong revision " << LeaderRevision << ", " << Revision;
-            Send(ev->Sender, new TEvAllocateWorkersResponse(
-                Sprintf("Wrong revision %s!=%s", LeaderRevision.c_str(), Revision.c_str()), NYql::NDqProto::StatusIds::UNSUPPORTED));
-        } else {
-            ev->Get()->Record.SetIsForwarded(true);
-            ctx.Send(ev->Forward(GetGlobalWorkerManagerActorId(LeaderId)));
-        }
+        ev->Get()->Record.SetIsForwarded(true);
+        ctx.Send(ev->Forward(GetGlobalWorkerManagerActorId(LeaderId)));
     }
 
     void OnFileUploaded(TEvUploadComplete::TPtr& ev, const TActorContext& ctx)
@@ -931,6 +929,8 @@ private:
         // update leader info (used for leader)
         auto attributes = NYT::NodeFromYsonString(ev->Get()->Attributes).AsMap();
         UpdateLeaderInfo(attributes);
+        // Report the leader even before its first IsReady request.
+        UpdateLocalCriticalFiles();
 
         YQL_CLOG(INFO, ProviderDq) << "Become leader, epoch=" << CurrentResourceId.Epoch;
         YQL_CLOG(INFO, ProviderDq) << "Leader resolver=" << LeaderHost << ":" << LeaderPort;
@@ -978,11 +978,9 @@ private:
     void UpdateRemoteLeaderInfo(const THashMap<TString, NYT::TNode>& attributes) {
         LeaderId = attributes.at(NCommonAttrs::ACTOR_NODEID_ATTR).AsUint64();
         LeaderResolver->SetLeaderHostPort(
-            attributes.at(NCommonAttrs::HOSTNAME_ATTR).AsString() + ":" +
-            attributes.at(NCommonAttrs::GRPCPORT_ATTR).AsString());
-        if (attributes.contains(NCommonAttrs::REVISION_ATTR)) {
-            LeaderRevision = attributes.at(NCommonAttrs::REVISION_ATTR).AsString();
-        }
+            MakeDqGrpcEndpoint(
+                attributes.at(NCommonAttrs::HOSTNAME_ATTR).AsString(),
+                attributes.at(NCommonAttrs::GRPCPORT_ATTR).AsString()));
         UpdateLeaderInfo(attributes);
         YQL_CLOG(INFO, ProviderDq) << "Remote leader update: "
             << LeaderHost << ":" << LeaderPort << " nodeId=" << LeaderId;
@@ -1313,7 +1311,7 @@ private:
             .StartTime = TInstant::Now(),
         };
 
-        auto response = MakeHolder<TEvAllocateWorkersResponse>(resourceId, allocated);
+        auto response = MakeAllocateWorkersResponse(resourceId, allocated);
         waitInfo.Stat.FlushCounters(response->Record);
         Send(
             resourceAllocator,
@@ -1682,6 +1680,10 @@ private:
             //}
             LocalCriticalFiles->AddFile("unused", f.GetObjectId());
         }
+        UpdateLocalCriticalFiles();
+    }
+
+    void UpdateLocalCriticalFiles() {
         TVector<TFileResource> files;
         LocalCriticalFiles->Walk([&](const TString& objectId) {
             TFileResource r;
@@ -1692,7 +1694,7 @@ private:
         r.SetObjectId(Revision);
         files.push_back(r);
 
-        AllCriticalFiles.Add(TGUID(), SelfId().NodeId(), Revision, Address, Pid, TString(), files);
+        AllCriticalFiles.Add(TGUID(), SelfId().NodeId(), Revision, Coordinator->GetIp(), Pid, TString(), files);
     }
 
     void OnIsReadyForward(TEvIsReady::TPtr& ev, const TActorContext& ctx) {
@@ -1891,7 +1893,6 @@ private:
     THashMap<TString, ui64> CurrentEpochLargeSlotsByCluster;
 
     ui32 LeaderId = static_cast<ui32>(-1);
-    TString LeaderRevision;
     TString LeaderHost;
     ui32 LeaderPort = 0u;
 
@@ -1932,7 +1933,6 @@ private:
     TInstant LastCleanTime;
     TDuration CleanInterval = TDuration::Seconds(2);
     bool TerminatingMode = false;
-    const TString Address = HostName();
     const ui32 Pid = GetPID();
 };
 

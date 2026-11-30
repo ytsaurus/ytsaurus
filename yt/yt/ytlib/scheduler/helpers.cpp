@@ -373,11 +373,6 @@ bool IsSchedulingReason(EAbortReason reason)
     return reason > EAbortReason::SchedulingFirst && reason < EAbortReason::SchedulingLast;
 }
 
-bool IsNonSchedulingReason(EAbortReason reason)
-{
-    return reason < EAbortReason::SchedulingFirst;
-}
-
 bool IsSentinelReason(EAbortReason reason)
 {
     return
@@ -603,7 +598,7 @@ TError CheckOperationAccessByAcl(
     const NNative::IClientPtr& client,
     const TLogger& logger)
 {
-    const auto checkBaseAco = client->GetNativeConnection()->GetConfig()->CheckOperationBaseAco;
+    auto config = client->GetNativeConnection()->GetConfig();
 
     auto Logger = logger;
 
@@ -614,12 +609,22 @@ TError CheckOperationAccessByAcl(
         Logger.AddTag("JobId", jobId);
     }
 
-    if (checkBaseAco) {
-        const auto& baseAcoPrincipalAcl = GetAclFromAcoName(client, client->GetNativeConnection()->GetConfig()->OperationBaseAcoName);
-        acl.Entries.insert(
-            acl.Entries.end(),
-            baseAcoPrincipalAcl.Entries.begin(),
-            baseAcoPrincipalAcl.Entries.end());
+    if (config->CheckOperationBaseAco) {
+        try {
+            auto baseAcoPrincipalAcl = GetAclFromAcoName(client, config->OperationBaseAcoName);
+            acl.Entries.insert(
+                acl.Entries.end(),
+                baseAcoPrincipalAcl.Entries.begin(),
+                baseAcoPrincipalAcl.Entries.end());
+        } catch (const TErrorException& ex) {
+            if (!ex.Error().FindMatching(NYTree::EErrorCode::ResolveError)) {
+                throw;
+            }
+
+            YT_TLOG_ERROR("Operation base ACO is missing, checking permissions against existing ACL")
+                .With("AcoName", config->OperationBaseAcoName)
+                .With(ex);
+        }
     }
 
     auto aclNode = ConvertToNode(acl);
@@ -935,13 +940,9 @@ void FromProto(
     const NControllerAgent::NProto::TSidecarJobSpec& sidecarJobSpecProto)
 {
     sidecarJobSpec->Command = sidecarJobSpecProto.command();
-
     sidecarJobSpec->CpuLimit = YT_OPTIONAL_FROM_PROTO(sidecarJobSpecProto, cpu_limit);
-
     sidecarJobSpec->MemoryLimit = YT_OPTIONAL_FROM_PROTO(sidecarJobSpecProto, memory_limit);
-
     sidecarJobSpec->DockerImage = YT_OPTIONAL_FROM_PROTO(sidecarJobSpecProto, docker_image);
-
     sidecarJobSpec->RestartPolicy = ConvertTo<ESidecarRestartPolicy>(sidecarJobSpecProto.restart_policy());
 
     if (sidecarJobSpecProto.has_graceful_shutdown()) {
@@ -955,13 +956,9 @@ void ToProto(
     const TSidecarJobSpec& sidecarJobSpec)
 {
     sidecarJobSpecProto->set_command(sidecarJobSpec.Command);
-
     YT_OPTIONAL_SET_PROTO(sidecarJobSpecProto, cpu_limit, sidecarJobSpec.CpuLimit);
-
     YT_OPTIONAL_SET_PROTO(sidecarJobSpecProto, memory_limit, sidecarJobSpec.MemoryLimit);
-
     YT_OPTIONAL_TO_PROTO(sidecarJobSpecProto, docker_image, sidecarJobSpec.DockerImage);
-
     sidecarJobSpecProto->set_restart_policy(ToProto(sidecarJobSpec.RestartPolicy));
 
     if (sidecarJobSpec.GracefulShutdown) {

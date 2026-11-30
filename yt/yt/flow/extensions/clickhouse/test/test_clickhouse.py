@@ -93,6 +93,7 @@ class TestClickHouseSink(FlowTestBase):
                 category LowCardinality(String),
                 code FixedString(4),
                 note Nullable(String),
+                source_partition Int64,
                 source String DEFAULT 'flow',
                 parity UInt8 MATERIALIZED seq % 2
             )
@@ -292,8 +293,14 @@ class TestClickHouseSink(FlowTestBase):
             problems=True,
             **self.shard_parameters(sharded),
         )
-        ids = self.read_back_ids()
-        assert len(set(ids)) == EXPECTED_COUNT
+        delivered = {
+            row
+            for shard in ("a1", "b1")
+            for row in self.cluster.clients[shard].execute(f"SELECT source_partition, seq FROM {DATABASE}.{TABLE}")
+        }
+        assert delivered == {
+            (partition, offset) for partition in range(PARTITION_COUNT) for offset in range(PARTITION_MESSAGE_COUNT)
+        }
 
     @pytest.mark.authors(["blinkov"])
     @pytest.mark.parametrize("problems", [False, True], ids=["stable", "unstable"])
@@ -309,17 +316,312 @@ class TestClickHouseSink(FlowTestBase):
         assert len(set(ids)) == EXPECTED_COUNT
         self.verify_auto_derived_columns()
 
-    @pytest.mark.authors(["blinkov"])
-    def test_dead_configured_endpoint_rejects_startup(self):
-        run_yt_sync("primary", self.work_yt_path)
-        self.create_target_table()
-        pipeline_config_path = self.prepare_pipeline_config(
+    @pytest.mark.authors(["macsia"])
+    @pytest.mark.parametrize(
+        "sink_class_name",
+        [
             "NYT::NFlow::TClickHouseBatchingSink",
+            "NYT::NFlow::TShardedClickHouseBatchingSink",
+            "NYT::NFlow::TAtLeastOnceClickHouseSink",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "column_type, async_insert",
+        [
+            ("Array(String)", True),
+            ("SimpleAggregateFunction(groupArrayArray, Array(String))", False),
+        ],
+        ids=["plain_array_async", "aggregate_array_sync"],
+    )
+    def test_string_array_types(self, sink_class_name, column_type, async_insert):
+        run_yt_sync("primary", self.work_yt_path)
+        names = ("a1", "b1")
+        started_at = {}
+        for name in names:
+            client = self.cluster.clients[name]
+            client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{TABLE} SYNC")
+            client.execute(f"""
+                CREATE TABLE {DATABASE}.{TABLE} (
+                    id String,
+                    seq Int64,
+                    advertiser_tokens {column_type}
+                )
+                ENGINE = ReplicatedMergeTree('{self.keeper_path(name)}', '{name}')
+                ORDER BY id
+            """)
+            started_at[name] = client.execute("SELECT toUnixTimestamp64Micro(now64(6))")[0][0]
+
+        sharded = sink_class_name == "NYT::NFlow::TShardedClickHouseBatchingSink"
+        config = self.prepare_pipeline_config(
+            sink_class_name,
+            **self.shard_parameters(sharded),
+            partition_count=1,
+            partition_message_count=32,
+            sink_dynamic_parameters={"async_insert": async_insert},
+        )
+        with self.start_flow_process_federation(pipeline_binary_args={"--config": config}):
+            self.wait_pipeline_state("completed", timeout=300)
+
+        common_tokens = ((), ("a",), ("b", "a"), ("c",))
+        rows = []
+        queries = []
+        for name in names:
+            client = self.cluster.clients[name]
+            rows.extend(client.execute(f"SELECT seq, advertiser_tokens FROM {DATABASE}.{TABLE}"))
+            client.execute("SYSTEM FLUSH LOGS")
+            queries.extend(
+                query
+                for (query,) in client.execute(
+                    """
+                    SELECT query FROM system.query_log
+                    WHERE query_start_time_microseconds >= fromUnixTimestamp64Micro(%(started_at)s)
+                      AND query_kind = 'Insert' AND type = 'QueryFinish'
+                      AND startsWith(query, %(insert_prefix)s)
+                    """,
+                    {
+                        "started_at": started_at[name],
+                        "insert_prefix": f"INSERT INTO `{DATABASE}`.`{TABLE}` (",
+                    },
+                )
+            )
+        assert {seq for seq, _ in rows} == set(range(32)), rows
+        for seq, tokens in rows:
+            assert tokens == [f"fixture-{seq}", *common_tokens[seq // 8 % 4]], (seq, tokens)
+        if sink_class_name != "NYT::NFlow::TAtLeastOnceClickHouseSink":
+            assert len(rows) == 32, rows
+        assert queries
+        for query in queries:
+            if async_insert:
+                assert "async_insert=1" in query, query
+                assert "wait_for_async_insert=1" in query, query
+                assert " VALUES" in query and "input(" not in query, query
+            else:
+                assert "async_insert=0" in query, query
+                assert "input(" in query and " FORMAT Native" in query, query
+
+    @pytest.mark.authors(["macsia"])
+    @pytest.mark.parametrize("replay_replica", ["a1", "a2"], ids=["same_replica", "failover_replica"])
+    def test_string_array_merge_and_replay_on_two_shards(self, replay_replica):
+        run_yt_sync("primary", self.work_yt_path)
+        names = ("a1", "b1")
+        replica_names = sorted({*names, replay_replica})
+        clients = {name: self.cluster.clients[name] for name in replica_names}
+        table = f"{DATABASE}.{TABLE}"
+        fault_view = f"{DATABASE}.{TABLE}_fail_after_insert"
+        fault = "flow test: rejected after source insert"
+        started_at = {}
+        for name, client in clients.items():
+            client.execute(f"DROP TABLE IF EXISTS {fault_view} SYNC")
+            client.execute(f"DROP TABLE IF EXISTS {table} SYNC")
+            client.execute(f"""
+                CREATE TABLE {table} (
+                    id String,
+                    category String,
+                    advertiser_tokens SimpleAggregateFunction(groupUniqArrayArray, Array(String)),
+                    clicks UInt64,
+                    impressions UInt64,
+                    cost UInt64,
+                    bid UInt64,
+                    impressions_in_top UInt64
+                )
+                ENGINE = ReplicatedSummingMergeTree('{self.keeper_path(name)}', '{name}',
+                    (advertiser_tokens, clicks, impressions, cost, bid, impressions_in_top))
+                ORDER BY category
+            """)
+            client.execute(f"SYSTEM STOP MERGES {table}")
+            started_at[name] = client.execute("SELECT toUnixTimestamp64Micro(now64(6))")[0][0]
+        clients["b1"].execute(f"""
+            CREATE MATERIALIZED VIEW {fault_view} ENGINE = Null AS
+            SELECT throwIf(impressions > 0, '{fault}') AS failure FROM {table}
+        """)
+
+        config = self.prepare_pipeline_config(
+            "NYT::NFlow::TShardedClickHouseBatchingSink",
+            shard_hosts={
+                "a": [self.cluster.hosts[name] for name in sorted({"a1", replay_replica})],
+                "b": [self.cluster.hosts["b1"]],
+            },
+            sharding_key_columns=["code"],
+            partition_count=1,
+            partition_message_count=EXPECTED_COUNT,
+            sink_dynamic_parameters={"retry_backoff": "30s", "max_rows_per_batch": 50, "async_insert": False},
+        )
+
+        def read_insert_attempts(name):
+            client = clients[name]
+            client.execute("SYSTEM FLUSH LOGS")
+            rows = client.execute(
+                """
+                SELECT query, type = 'QueryFinish', exception,
+                       toUnixTimestamp64Micro(query_start_time_microseconds)
+                FROM system.query_log
+                WHERE query_start_time_microseconds >= fromUnixTimestamp64Micro(%(started_at)s)
+                  AND query_kind = 'Insert' AND position(query, 'insert_deduplication_token=') > 0
+                  AND startsWith(query, %(insert_prefix)s)
+                  AND type IN ('QueryFinish', 'ExceptionWhileProcessing')
+                """,
+                {"insert_prefix": f"INSERT INTO `{DATABASE}`.`{TABLE}` (", "started_at": started_at[name]},
+            )
+
+            attempts = []
+            for query, ok, exception, timestamp in rows:
+                assert "async_insert=0" in query, query
+                token = re.search(r"insert_deduplication_token='([^']+)'", query).group(1)
+                attempts.append((token, ok, exception, timestamp))
+            return attempts
+
+        def rejected_token():
+            return next(
+                (token for token, _, exception, _ in read_insert_attempts("b1") if fault in exception),
+                None,
+            )
+
+        with self.start_flow_process_federation(
+            pipeline_binary_args={"--config": config},
+            start_watcher_thread=False,
+        ) as federation:
+            wait(lambda: clients["b1"].execute(f"SELECT count() FROM {table}")[0][0], timeout=120)
+            wait(rejected_token, timeout=30, sleep_backoff=1)
+            token_b = rejected_token()
+            batch_token, _, shard = token_b.rpartition(":")
+            assert batch_token and shard == "b", token_b
+            token_a = f"{batch_token}:a"
+            before_restart = read_insert_attempts("a1")
+            assert any(token == token_a and ok for token, ok, _, _ in before_restart), before_restart
+            assert any(batch_token.encode() in bounds for _, bounds in self.undelivered_batch_bounds())
+
+            worker = federation.workers[0]
+            worker.kill()
+            restarted_at = {
+                name: client.execute("SELECT toUnixTimestamp64Micro(now64(6))")[0][0]
+                for name, client in clients.items()
+            }
+            if replay_replica != "a1":
+                clients[replay_replica].execute(f"SYSTEM SYNC REPLICA {table}")
+                accepted_rows = clients["a1"].execute(f"SELECT count() FROM {table}")[0][0]
+                assert accepted_rows > 0
+                assert clients[replay_replica].execute(f"SELECT count() FROM {table}")[0][0] == accepted_rows
+                self.cluster.stop("a1")
+            clients["b1"].execute(f"DROP TABLE {fault_view} SYNC")
+            worker.start()
+            self.wait_pipeline_state("completed", timeout=300)
+            assert not self.undelivered_batch_bounds()
+
+        # One random-source partition emits one record per offset, starting at zero.
+        # TTypedReader extracts seq from MessageId and selects code with ShardCodes[(seq / 2) % 2].
+        # Codes 0005 and 0004 route each pair of consecutive records to a and b, respectively.
+        common_tokens = ((), ("a",), ("a", "b"), ("c",))
+        fixture = {name: {"even": [], "odd": []} for name in names}
+        for offset in range(EXPECTED_COUNT):
+            name = names[offset // 2 % len(names)]
+            category = "odd" if offset % 2 else "even"
+            fixture[name][category].append(offset)
+        expected = {}
+        for name, categories in fixture.items():
+            expected[name] = []
+            for category, offsets in categories.items():
+                tokens = {f"fixture-{offset}" for offset in offsets}
+                tokens.update(token for offset in offsets for token in common_tokens[offset // 8 % len(common_tokens)])
+                metrics = tuple(len(offsets) * metric for metric in range(1, 6))
+                expected[name].append((category, sorted(tokens), *metrics))
+        snapshot = f"""
+            SELECT category, arraySort(groupUniqArrayArray(advertiser_tokens)),
+                   sum(clicks), sum(impressions), sum(cost), sum(bid), sum(impressions_in_top)
+            FROM {table} GROUP BY category ORDER BY category
+        """
+        for name, routed_name, expected_token in ((replay_replica, "a1", token_a), ("b1", "b1", token_b)):
+            attempts = read_insert_attempts(name)
+            assert any(
+                token == expected_token and ok and timestamp >= restarted_at[name]
+                for token, ok, _, timestamp in attempts
+            ), attempts
+
+            client = clients[name]
+            assert client.execute(snapshot) == expected[routed_name]
+            assert client.execute(f"SELECT count() FROM {table}")[0][0] > len(expected[routed_name])
+            client.execute(f"SYSTEM START MERGES {table}")
+            client.execute(f"OPTIMIZE TABLE {table} FINAL")
+            assert client.execute(snapshot) == expected[routed_name]
+            assert client.execute(f"SELECT count() FROM {table}") == [(len(expected[routed_name]),)]
+
+    @pytest.mark.authors(["blinkov"])
+    @pytest.mark.parametrize(
+        "sink_class_name",
+        [
+            "NYT::NFlow::TClickHouseBatchingSink",
+            "NYT::NFlow::TAtLeastOnceClickHouseSink",
+        ],
+        ids=["exactly_once", "at_least_once"],
+    )
+    def test_dead_configured_endpoint_admits_live_peer(self, sink_class_name):
+        self.run_pipeline(
+            sink_class_name,
+            problems=False,
             hosts=[DEAD_HOST, self.cluster.hosts["a1"]],
             sink_dynamic_parameters={"retry_backoff": 100},
         )
-        self.assert_initialization_rejected(pipeline_config_path)
+        assert not self.undelivered_batch_bounds()
+        ids = self.read_back_ids()
+        assert len(set(ids)) == EXPECTED_COUNT
+        if sink_class_name == "NYT::NFlow::TClickHouseBatchingSink":
+            assert len(ids) == EXPECTED_COUNT
+        self.verify_auto_derived_columns()
+
+    @pytest.mark.authors(["blinkov"])
+    def test_dead_replica_in_every_shard_admits_live_peers(self):
+        self.run_pipeline(
+            "NYT::NFlow::TShardedClickHouseBatchingSink",
+            problems=False,
+            shard_hosts={
+                "a": [DEAD_HOST, self.cluster.hosts["a1"]],
+                "b": [self.cluster.hosts["b1"], DEAD_HOST],
+            },
+            sharding_key_columns=["id"],
+            sink_dynamic_parameters={"retry_backoff": 100},
+        )
+        assert not self.undelivered_batch_bounds()
+        ids = self.read_back_ids()
+        assert len(ids) == EXPECTED_COUNT
+        assert len(set(ids)) == EXPECTED_COUNT
+        for name in ("a1", "b1"):
+            assert self.cluster.clients[name].execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0] > 0
+
+    @pytest.mark.authors(["blinkov"])
+    def test_wholly_unavailable_shard_rejects_startup(self):
+        run_yt_sync("primary", self.work_yt_path)
+        self.create_target_table()
+        pipeline_config_path = self.prepare_pipeline_config(
+            "NYT::NFlow::TShardedClickHouseBatchingSink",
+            shard_hosts={"a": [self.cluster.hosts["a1"]], "b": [DEAD_HOST]},
+            sharding_key_columns=["id"],
+            sink_dynamic_parameters={"retry_backoff": 100},
+        )
+        with self.start_flow_process_federation(
+            pipeline_binary_args={"--config": pipeline_config_path},
+            workers_count=1,
+            controllers_count=1,
+            problems=False,
+        ):
+            self.wait_for_pipeline_error("No available ClickHouse replica", timeout=120)
+            assert self.client.get_pipeline_state(self.pipeline_path) != "completed"
         self.assert_no_rows(("a1", "b1"))
+
+    @pytest.mark.authors(["blinkov"])
+    @pytest.mark.parametrize("dead_first", [True, False], ids=["dead_first", "mismatch_first"])
+    def test_unavailable_sibling_does_not_hide_incompatible_peer(self, dead_first):
+        run_yt_sync("primary", self.work_yt_path)
+        self.create_target_table()
+        suffix = re.sub(r"[^A-Za-z0-9_]", "_", self.test_name)
+        self.recreate_target_table("a2", f"/clickhouse/tables/{suffix}/distinct/{TABLE}")
+        hosts = [self.cluster.hosts["a1"], self.cluster.hosts["a2"]]
+        hosts.insert(0 if dead_first else 2, DEAD_HOST)
+        pipeline_config_path = self.prepare_pipeline_config(
+            "NYT::NFlow::TClickHouseBatchingSink",
+            hosts=hosts,
+            sink_dynamic_parameters={"retry_backoff": 100},
+        )
+        self.assert_initialization_rejected(pipeline_config_path)
+        self.assert_no_rows(("a1", "a2"))
 
     @pytest.mark.authors(["blinkov"])
     def test_failover_accepts_same_replicated_table(self):
@@ -416,6 +718,67 @@ class TestClickHouseSink(FlowTestBase):
             ids = [row[0] for row in replica.execute(f"SELECT id FROM {DATABASE}.{TABLE}")]
             ids.extend(row[0] for row in independent_shard.execute(f"SELECT id FROM {DATABASE}.{TABLE}"))
         assert len(ids) == len(set(ids))
+
+    def count_rows(self, name):
+        return self.cluster.clients[name].execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0]
+
+    def start_failover_from_restored_replica(self, config_name):
+        run_yt_sync("primary", self.work_yt_path)
+        self.create_target_table()
+        self.cluster.stop("a1")
+        return self.prepare_pipeline_config(
+            "NYT::NFlow::TClickHouseBatchingSink",
+            hosts=[self.cluster.hosts["a1"], self.cluster.hosts["a2"]],
+            partition_message_count=None,
+            sink_dynamic_parameters={"retry_backoff": 100},
+            config_name=config_name,
+        )
+
+    @pytest.mark.authors(["blinkov"])
+    def test_restored_compatible_replica_takes_over_writes(self):
+        pipeline_config_path = self.start_failover_from_restored_replica("pipeline_restored_compatible.yson")
+        with self.start_flow_process_federation(
+            pipeline_binary_args={"--config": pipeline_config_path},
+            workers_count=1,
+            controllers_count=1,
+            problems=False,
+        ):
+            wait(lambda: self.count_rows("a2") > 0, timeout=120)
+            self.cluster.restart("a1")
+            self.cluster.clients["a1"].execute(f"SYSTEM SYNC REPLICA {DATABASE}.{TABLE}")
+            self.cluster.stop("a2")
+            restored_before = self.count_rows("a1")
+            wait(lambda: self.count_rows("a1") > restored_before, timeout=120)
+            self.client.stop_pipeline(self.pipeline_path)
+            self.wait_pipeline_state("stopped", timeout=300)
+            ids = [row[0] for row in self.cluster.clients["a1"].execute(f"SELECT id FROM {DATABASE}.{TABLE}")]
+        assert len(ids) == len(set(ids))
+
+    @pytest.mark.authors(["blinkov"])
+    def test_restored_incompatible_replica_is_rejected_before_insert(self):
+        pipeline_config_path = self.start_failover_from_restored_replica("pipeline_restored_incompatible.yson")
+        with self.start_flow_process_federation(
+            pipeline_binary_args={"--config": pipeline_config_path},
+            workers_count=1,
+            controllers_count=1,
+            problems=False,
+        ):
+            wait(lambda: self.count_rows("a2") > 0, timeout=120)
+            self.cluster.restart("a1")
+            suffix = re.sub(r"[^A-Za-z0-9_]", "_", self.test_name)
+            self.recreate_target_table("a1", f"/clickhouse/tables/{suffix}/restored/{TABLE}")
+            self.cluster.stop("a2")
+
+            def rejected():
+                description = str(self.client.flow_execute(self.pipeline_path, flow_command="describe-pipeline"))
+                return (
+                    "ClickHouse replica is incompatible with the target table" in description
+                    or "a shard target identity changed" in description
+                )
+
+            wait(rejected, timeout=120, ignore_exceptions=True)
+            assert self.client.get_pipeline_state(self.pipeline_path) != "completed"
+        self.assert_no_rows(("a1",))
 
     @pytest.mark.authors(["blinkov"])
     def test_failover_rejects_distinct_keeper_path(self):

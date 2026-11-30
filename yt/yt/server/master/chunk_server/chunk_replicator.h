@@ -104,6 +104,7 @@ public:
         ERemoveReplicaReason reason);
 
     void ScheduleChunkRefresh(TChunk* chunk, std::optional<TDuration> delay = {});
+    void ScheduleLocationRefresh(TChunkLocation* location);
     void ScheduleNodeRefresh(TNode* node);
     void ScheduleLocationRefreshSequoia(const TChunkLocation* location);
     void ScheduleGlobalChunkRefresh();
@@ -185,7 +186,7 @@ private:
     NProfiling::TTimeGauge BlobRefreshQueueWaitTime_;
     NProfiling::TTimeGauge JournalRefreshQueueWaitTime_;
 
-    ISequoiaChunkRefresherPtr SequoiaChunkRefresher_;
+    const ISequoiaChunkRefresherPtr SequoiaChunkRefresher_;
 
     NConcurrency::TPeriodicExecutorPtr ScheduleChunkRequisitionUpdatesExecutor_;
     NConcurrency::TPeriodicExecutorPtr RequisitionUpdateExecutor_;

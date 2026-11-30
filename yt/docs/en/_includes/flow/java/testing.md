@@ -83,6 +83,7 @@ When you call `build()`, the harness automatically:
           .setMessages(messages)           // List<ExtendedMessage>
           .setTimers(timers)               // List<Timer>
           .setWatermarks(watermarks)       // Map<String, Long>
+          .setSystemWatermarks(systemWatermarks)  // Map<String, Long>
           .setExternalState("name", stateMap)  // Map<Payload, ExternalState>
           .setInternalState("name", stateMap)  // Map<Payload, InternalState>
           .build();
@@ -95,6 +96,7 @@ When you call `build()`, the harness automatically:
           .setMessages(messages)           // List<ExtendedMessage>
           .setTimers(timers)               // List<Timer>
           .setWatermarks(watermarks)       // Map<String, Long>
+          .setSystemWatermarks(systemWatermarks)  // Map<String, Long>
           .setExternalState("name", stateMap)  // Map<Payload, ExternalState>
           .setInternalState("name", stateMap)  // Map<Payload, InternalState>
           .build()
@@ -267,6 +269,8 @@ You create a timer using a builder:
 ### Configuring watermarks {#watermarks}
 
 Watermarks define which messages are considered late. A message with `eventTimestamp < watermark` will be discarded if the `ProcessFunction` implements the corresponding check via `ctx.getEpochInputEventWatermark()`. See an example of this check in [Wait Click Join in Java](../../../flow/java/examples/wait_click_join.md#late-data-check).
+
+When testing an ordered source, set `input_stream_ids = []` in the computation spec to match the worker's behavior. An empty input list gives `Long.MAX_VALUE`. If the test spec omits `input_stream_ids`, the harness uses the minimum of the watermarks supplied in the request, or `0` if the request supplies none.
 
 {% list tabs group=lang %}
 

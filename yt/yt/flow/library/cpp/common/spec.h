@@ -256,15 +256,31 @@ DEFINE_REFCOUNTED_TYPE(TSinkSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TTimerSpec
+struct TTimerCondition
     : public NYTree::TYsonStruct
 {
     ETimeType TimeType{};
-    // By default - timer would use all InputStreams of Computation.
-    // But it could be overriden by specifically setting streams or "streams_with_delays"
+    TDuration Delay;
     std::optional<THashSet<TStreamId>> Streams;
     std::optional<THashMap<TStreamId, TDuration>> StreamsWithDelays;
+
+    REGISTER_YSON_STRUCT(TTimerCondition);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TTimerCondition);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TTimerSpec
+    : public TTimerCondition
+{
     bool DeduplicateEqualTimestamps{};
+    // A swift timer is acknowledged once its tasks of #IOutputCollector::Add() complete. It requires disabled
+    // DeduplicateEqualTimestamps and the in-memory timer store, and its trigger timestamp must not be ahead
+    // of the current one.
+    bool Swift{};
 
     REGISTER_YSON_STRUCT(TTimerSpec);
 
@@ -302,6 +318,8 @@ struct TKeyVisitorStreamSpec
     // Null means all: every input and source stream of the computation; empty means nothing, so
     // the visitor may finalize right away.
     std::optional<THashSet<TStreamId>> UpstreamStreams;
+
+    TTimerConditionPtr TimeFilter;
 
     // Static — changing it invalidates persisted coverage intervals.
     int BucketCount{};
@@ -408,6 +426,8 @@ struct TInputOrderingSpec
 {
     ETimeType TimeType{};
     THashMap<TStreamId, TDuration> StreamDelays;
+    //! Higher value is more important; streams not listed have priority 0. Range [-15, 15].
+    THashMap<TStreamId, int> StreamPriorities;
 
     REGISTER_YSON_STRUCT(TInputOrderingSpec);
 
@@ -418,6 +438,21 @@ DEFINE_REFCOUNTED_TYPE(TInputOrderingSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TExternalStateTimestampSpec
+    : public NYTree::TYsonStruct
+{
+    std::string Column;
+    ETimestampFormat Format{};
+
+    REGISTER_YSON_STRUCT(TExternalStateTimestampSpec);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TExternalStateTimestampSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Spec entry for an external state manager bound to a name inside a computation.
 //! ``ExternalStateManagerClassName`` is ``TypeName<TManager>()`` looked up in
 //! ``TRegistry``; ``Parameters`` is the manager-specific YSON parameters.
@@ -425,6 +460,7 @@ struct TExternalStateManagerSpec
     : public NYTree::TYsonStruct
 {
     std::string ExternalStateManagerClassName;
+    TExternalStateTimestampSpecPtr Timestamp;
     //! When ``true`` (default), the framework preloads every message, timer and visit key of the
     //! epoch before each #DoProcess(); when ``false``, the computation preloads the keys it needs
     //! itself.
@@ -479,6 +515,7 @@ struct TExternalStateJoinerSpec
     : public NYTree::TYsonStruct
 {
     std::string ExternalStateJoinerClassName;
+    TExternalStateTimestampSpecPtr Timestamp;
     //! When set, the framework looks up this static resource (must implement
     //! #IYTClientProvider) and uses its #Get() as the joiner's YT client. The joiner's
     //! ``GetClient(cluster)`` ignores the ``cluster`` argument when this is set.
@@ -658,6 +695,9 @@ struct TComputationSpec
     std::optional<bool> ExperimentalEnableNonUintKey;
     THashSet<TStreamId> InputStreamIds;
     THashSet<TStreamId> OutputStreamIds;
+    //! Output messages up to this size are allowed when every output stream is consumed only by local sinks.
+    //! Only #TSwiftOrderedSourceComputation honors it.
+    std::optional<i64> MaxLocalMessageByteSize;
 
     THashMap<TStreamId, THashSet<TStreamId>> StreamsDependency;
 
@@ -737,17 +777,28 @@ bool ResolveUseCompactInputMessages(const TComputationSpecPtr& spec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TFailureHandlerSpec
+    : public NYTree::TYsonStruct
+{
+    bool Enabled = false;
+
+    REGISTER_YSON_STRUCT(TFailureHandlerSpec);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TFailureHandlerSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TPipelineSpec
     : public NYTree::TYsonStruct
 {
-    bool ValidateBinaryVersion{};
-    std::string BinaryVersion;
-    bool ValidateBinaryChecksum{};
-    std::string BinaryChecksum;
-
     THashMap<TComputationId, TComputationSpecPtr> Computations;
     THashMap<TResourceId, TResourceSpecPtr> Resources;
     THashMap<TStreamId, TStreamSpecPtr> Streams;
+
+    TFailureHandlerSpecPtr FailureHandler;
 
     REGISTER_YSON_STRUCT(TPipelineSpec);
 
@@ -962,6 +1013,26 @@ DEFINE_REFCOUNTED_TYPE(TDynamicRetryableRequestSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Limits of an async processor of a computation, see #IJobInitContext::InitAsyncProcessor().
+struct TDynamicAsyncProcessorSpec
+    : public NYTree::TYsonStruct
+{
+    //! Tasks running at once; reaching it pauses the swift timers.
+    NYTree::TSize MaxRunningTasks;
+    //! Byte size of the results that wait for an epoch; reaching it pauses the swift timers.
+    NYTree::TSize MaxReadyByteSize;
+    //! A task that runs longer fails with a timeout error. A change applies to the tasks that start after it.
+    std::optional<TDuration> Timeout;
+
+    REGISTER_YSON_STRUCT(TDynamicAsyncProcessorSpec);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TDynamicAsyncProcessorSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TDynamicComputationSpec
     : public TMessageBatcherSettings
 {
@@ -1000,6 +1071,10 @@ struct TDynamicComputationSpec
     THashMap<std::string, TDynamicExternalStateJoinerSpecPtr> ExternalStateJoiners;
     THashMap<std::string, TDynamicStateJoinerSpecPtr> StateJoiners;
 
+    //! Limits of the async processors by name; a processor without an entry has the default limits.
+    //! An entry for an unregistered processor fails the job.
+    THashMap<std::string, TDynamicAsyncProcessorSpecPtr> AsyncProcessors;
+
     TDynamicStateManagerSpecPtr StateManager;
     TDynamicInputStoreSpecPtr InputStore;
     TDynamicTimerStoreSpecPtr TimerStore;
@@ -1013,6 +1088,9 @@ struct TDynamicComputationSpec
     //! Averaging window of the blocked-time shares reported in
     //! #TJobEntityLimitStatus::BlockedTimeShare.
     TDuration BlockedTimeWindow;
+
+    //! Input messages older than this by SystemTimestamp are processed first; zero disables the boost.
+    TDuration StaleInputBoostAge;
 
     //! Optional throttlers for the input batch.
     //! Before each Process step the computation draws its batch row count
@@ -1032,6 +1110,8 @@ struct TDynamicComputationSpec
 
     //! YTQL predicate over message meta and payload; a message is skipped when it holds.
     std::optional<std::string> SkipIfExpression;
+
+    THashMap<std::string, std::string> GetThrottlerQuotaClasses() const;
 
     REGISTER_YSON_STRUCT(TDynamicComputationSpec);
 
@@ -1102,6 +1182,8 @@ DEFINE_REFCOUNTED_TYPE(TDynamicThrottlerClassSpec);
 struct TDynamicThrottlerSpec
     : public NYTree::TYsonStruct
 {
+    EThrottlerMode Mode = EThrottlerMode::Prefetching;
+
     //! Quota emitted globally per second. Null means unlimited, unless
     //! |UseClassWeightsAsLimit| derives the rate from the class weights.
     std::optional<double> Limit;
@@ -1122,6 +1204,9 @@ struct TDynamicThrottlerSpec
 
     //! Per-RPC timeout for RequestQuota calls.
     TDuration RpcTimeout;
+
+    //! Maximum wait for a local Throttle call.
+    TDuration ThrottleTimeout;
 
     THashMap<TQuotaClassId, TDynamicThrottlerClassSpecPtr> Classes;
 
@@ -1362,12 +1447,12 @@ struct TDynamicBufferStateManagerSpec
         THashMap<TWorkerGroupId, NYTree::TSize> WorkerGroupFairSharePoolOverrides;
         NYTree::TSize JobGuarantee;
         NYTree::TSize JobLimit;
-        //! Cap on how much buffered time a limit may represent. In v2 it also caps
-        //! the measured epoch-cycle estimate. A producing output may probe up to
-        //! its equal share of half FairSharePool because producer epochs do not
-        //! reveal the downstream acknowledgement period. JobLimit and the worker
-        //! pool remain hard bounds.
+        //! Upper cap on buffered time. V2 may use a shorter automatic per-stream
+        //! duration; legacy outputs may probe up to an equal share of half
+        //! FairSharePool. JobLimit and the worker pool still apply.
         TDuration MaxDuration;
+        std::optional<TDuration> MinDuration;
+        double DurationMultiplier{};
         THashMap<TComputationId, THashMap<TStreamId, NYTree::TSize>> JobOverrides;
 
         REGISTER_YSON_STRUCT(TOneSideBufferSpec);
@@ -1393,9 +1478,11 @@ struct TDynamicBufferStateManagerSpec
 
     //! V2 strategy: target floor = v2_gain_epochs × demand × epoch cycle (the
     //! bandwidth-delay product, BDP), issued gradually (used + headroom, growth
-    //! gated on utilization). The demand × max_duration cap is raised by announced
-    //! input backlog or, for a producing output, by its equal share of half the
-    //! worker pool; demand-backed limits are allocated before speculative probes.
+    //! gated on utilization). The demand × buffer-sizing window cap (max_duration,
+    //! or the automatic window when enabled) is raised by announced input backlog
+    //! or, for a producing output without automatic window selection, by its equal
+    //! share of half the worker pool; demand-backed limits are allocated before
+    //! speculative probes.
     //! Σissued ≤ pool on both sides.
     bool EnableV2{};
     //! Target buffered time as a count of epochs (the BDP floor is this many
@@ -1413,6 +1500,8 @@ struct TDynamicBufferStateManagerSpec
     //! Do not publish a new limit if it differs from the current one by less
     //! than this fraction (anti-oscillation); shrinks always publish.
     double V2PublishThreshold{};
+    //! Collect per-stream sizing details and expose them in the worker orchid.
+    bool EnableOrchidDiagnostics{};
 
     REGISTER_YSON_STRUCT(TDynamicBufferStateManagerSpec);
 

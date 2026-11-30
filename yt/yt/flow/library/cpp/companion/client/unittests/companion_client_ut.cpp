@@ -10,7 +10,12 @@
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
+#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+
 #include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/fluent.h>
+
+#include <yt/yt/library/profiling/solomon/registry.h>
 
 #include <library/cpp/yt/yson_string/convert.h>
 
@@ -22,7 +27,7 @@ using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TCompanionClientTest, TestParseTCompanionStatus)
+TEST(TCompanionClientTest, ParseTCompanionStatus)
 {
     auto result = NYT::NYTree::ConvertTo<TCompanionInfoPtr>(TYsonString(TStringBuf(R""""(
         {
@@ -70,9 +75,39 @@ TEST(TCompanionClientTest, RemoveJobIsSingleAttempt)
     EXPECT_FALSE(error.IsOK());
 }
 
+TEST(TCompanionClientTest, RetriesAreCountedPerOperation)
+{
+    auto registry = New<NProfiling::TSolomonRegistry>();
+    registry->SetWindowSize(12);
+    // No companion behind the address: every attempt fails.
+    auto client = New<TCompanionClient>(
+        "localhost:1",
+        /*timeout*/ TDuration::Seconds(5),
+        TExponentialBackoffOptions{
+            .InvocationCount = 2,
+            .MinBackoff = TDuration::MilliSeconds(1),
+            .MaxBackoff = TDuration::MilliSeconds(1),
+        },
+        CreateSyncStatusProfiler(),
+        NProfiling::TProfiler(registry, /*prefix*/ "", /*namespace*/ ""));
+
+    EXPECT_THROW(client->GetCompanionInfo(), std::exception);
+
+    registry->Collect();
+    auto value = BuildYsonNodeFluently()
+        .Do([&] (TFluentAny fluent) {
+            registry->ReadRecentSensorValues(
+                "/companion_client/retry_count",
+                {{"operation", "GetCompanionInfo"}},
+                NProfiling::TReadOptions{},
+                fluent);
+        });
+    EXPECT_EQ(ConvertTo<i64>(value), 2);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TCompanionResourceModelTest, TestInitResourceCommandArgRoundTrip)
+TEST(TCompanionResourceModelTest, InitResourceCommandArgRoundTrip)
 {
     TInitResourceCommandArg arg;
     arg.IncarnationId = TResourceInstanceId(TGuid::Create());
@@ -127,7 +162,7 @@ TEST(TCompanionResourceModelTest, TestInitResourceCommandArgRoundTrip)
         parsed.ResourceRevision->Spec->AsMap()->GetChildValueOrThrow<std::string>("path"));
 }
 
-TEST(TCompanionResourceModelTest, TestInitResourceCommandArgThrowsOnUnrecognized)
+TEST(TCompanionResourceModelTest, InitResourceCommandArgThrowsOnUnrecognized)
 {
     EXPECT_THROW(
         ConvertTo<TInitResourceCommandArg>(TYsonString(TStringBuf(R""""(
@@ -140,7 +175,7 @@ TEST(TCompanionResourceModelTest, TestInitResourceCommandArgThrowsOnUnrecognized
         std::exception);
 }
 
-TEST(TCompanionResourceModelTest, TestLifecycleArgumentsUseRegisteredDefaults)
+TEST(TCompanionResourceModelTest, LifecycleArgumentsUseRegisteredDefaults)
 {
     auto init = ConvertTo<TInitResourceCommandArg>(TYsonString(TStringBuf(R""""(
         {
@@ -154,7 +189,7 @@ TEST(TCompanionResourceModelTest, TestLifecycleArgumentsUseRegisteredDefaults)
     EXPECT_FALSE(init.ResourceRevision);
 }
 
-TEST(TCompanionResourceModelTest, TestResourceReferenceProtoRoundTrip)
+TEST(TCompanionResourceModelTest, ResourceReferenceProtoRoundTrip)
 {
     TCompanionResourceInstanceReference reference;
     reference.ResourceId = "resource";
@@ -170,7 +205,7 @@ TEST(TCompanionResourceModelTest, TestResourceReferenceProtoRoundTrip)
     EXPECT_EQ(reference, parsed);
 }
 
-TEST(TCompanionResourceModelTest, TestUnloadResourceCommandArgRoundTrip)
+TEST(TCompanionResourceModelTest, UnloadResourceCommandArgRoundTrip)
 {
     TUnloadResourceCommandArg arg;
     arg.IncarnationId = TResourceInstanceId(TGuid::Create());
@@ -179,7 +214,7 @@ TEST(TCompanionResourceModelTest, TestUnloadResourceCommandArgRoundTrip)
     EXPECT_EQ(arg.IncarnationId, parsed.IncarnationId);
 }
 
-TEST(TCompanionResourceModelTest, TestResourceReferenceThrowsOnUnrecognized)
+TEST(TCompanionResourceModelTest, ResourceReferenceThrowsOnUnrecognized)
 {
     EXPECT_THROW(
         ConvertTo<TCompanionResourceInstanceReference>(TYsonString(TStringBuf(R""""(

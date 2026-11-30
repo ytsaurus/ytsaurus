@@ -38,6 +38,7 @@ TMaybe<NProto::TDqConfig> GetDqConfig(const TMainConfig& config)
     }
     NProto::TDqConfig dqConfig;
     dqConfig.MergeFrom(config.Worker.GetDq());
+    dqConfig.SetHost(config.Worker.GetQt().GetDqGrpcHost());
     dqConfig.SetPort(config.Worker.GetQt().GetDqGrpcPort());
     return dqConfig;
 }
@@ -49,8 +50,6 @@ int RunQtMaster(TMainConfig& config) {
     YQL_LOG(INFO) << "qtworker " << *config.QtRole << " started";
     YQL_LOG(INFO) << "revision: " << GetProgramSvnRevision()
                   << ", UDF ABI version: " << NUdf::CurrentAbiVersionStr();
-
-    InitSignals();
 
     TFsPath socketDir(config.Worker.GetQt().GetSocketDir());
     socketDir.MkDirs(0700);
@@ -100,6 +99,7 @@ int RunQtMaster(TMainConfig& config) {
 }
 
 int RunQtCore(TMainConfig& config) {
+    AllowAnySignals();
     //NYql::NLog::AddUnifiedAgentLogger(config.Worker.GetLogging());
     NLog::YqlLogger().UpdateProcInfo("core");
     SetProcTitle("core process");
@@ -107,8 +107,6 @@ int RunQtCore(TMainConfig& config) {
     YQL_LOG(DEBUG) << "core process starting";
 
     try {
-        InitSignals();
-        EnsureSignalsAreBlocked();
         TFsPath socketDir(config.Worker.GetQt().GetSocketDir());
 
         auto socketAddr = MakeLocalSocketAddress(socketDir / TFsPath(CoreSocketName));
@@ -122,7 +120,9 @@ int RunQtCore(TMainConfig& config) {
             : NBus::BindOnLoopbackPort(qt.GetCorePort(), /* reusePort = */ false).second;
         YQL_LOG(INFO) << "Listening core port " << config.Worker.GetQt().GetCorePort();
 
-        TVector<NBus::TBindResult> coreTaskPorts = NBus::BindOnLoopbackPort(config.Worker.GetQt().GetCoreTaskPort(), /* reusePort = */ false).second;
+        auto coreTaskPorts = config.CoreBindAll
+            ? NBus::BindOnPort(qt.GetCoreTaskPort(), /* reusePort = */ false).second
+            : NBus::BindOnLoopbackPort(qt.GetCoreTaskPort(), /* reusePort = */ false).second;
         YQL_LOG(INFO) << "Listening task port " << config.Worker.GetQt().GetCoreTaskPort();
 
         auto execSensors = GetSensorsGroupFor(NSensorComponent::kExecutor);
@@ -130,6 +130,7 @@ int RunQtCore(TMainConfig& config) {
                     config.Worker.GetExecutor(),
                     forkerChannel,
                     CreateMetricsRegistry(execSensors),
+                    qt.GetCoreTaskHost(),
                     coreTaskPorts);
 
         return RunWorkerCore(config, taskExecutor, corePorts);
@@ -140,7 +141,6 @@ int RunQtCore(TMainConfig& config) {
 }
 
 int RunQtForker(TMainConfig& config) {
-    InitSignalsWithSelfPipe();
     AllowAnySignals();
     NLog::YqlLogger().UpdateProcInfo("forker");
     SetProcTitle("forker process");
@@ -164,6 +164,7 @@ int RunQtForker(TMainConfig& config) {
 }
 
 int RunQtDq(TMainConfig& config) {
+    AllowAnySignals();
     //NYql::NLog::AddUnifiedAgentLogger(config.Worker.GetLogging());
     NLog::YqlLogger().UpdateProcInfo("dq");
     SetProcTitle("dq process");
@@ -196,6 +197,13 @@ int RunQtWorkerMain(int argc, const char* argv[]) {
         Y_UNUSED(NUdf::GetStaticSymbols());
         TMainConfig config(/* forQt = */true);
         config.ParseFromCommandLineArgs(argc, argv);
+
+        if (config.QtRole == EQtWorkerRole::ROLE_FORKER) {
+            InitSignalsWithSelfPipe();
+        } else {
+            InitSignals();
+        }
+        EnsureSignalsAreBlocked();
 
         if (config.QtRole == EQtWorkerRole::ROLE_FORKER) {
             if (config.Worker.GetExecutor().HasUdfResolverUser()) {

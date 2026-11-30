@@ -733,6 +733,24 @@ DEFINE_REFCOUNTED_TYPE(TJobSplitterConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TSlowStartConfig
+    : public NYTree::TYsonStruct
+{
+    bool Enable;
+
+    int StartingJobCount;
+    double SampleRatio;
+    int GrowthFactor;
+
+    REGISTER_YSON_STRUCT(TSlowStartConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TSlowStartConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
 DEFINE_ENUM(ESingleChunkTeleportStrategy,
     ((Disabled) (0))
     ((Enabled)  (1))
@@ -1255,6 +1273,8 @@ struct TOperationSpecBase
 
     TJobSplitterConfigPtr JobSplitter;
 
+    TSlowStartConfigPtr SlowStart;
+
     //! Explicitly specified names of experiments.
     std::optional<std::vector<std::string>> ExperimentOverrides;
 
@@ -1553,6 +1573,9 @@ struct TVolume
     std::optional<TStorageRequestConfig> DiskRequest;
 
     std::vector<TLayerPtr> Layers;
+
+    //! Add node-selected layers to a non-root volume.
+    bool EnableNodeLayers;
 
     //! If true, the volume can be reused between sequential jobs within the same allocation.
     //! This avoids re-creating the volume for each job.

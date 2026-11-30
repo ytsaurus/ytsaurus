@@ -24,10 +24,12 @@ public interface RuntimeContext extends StatefulContext {
 
 
     /**
-     * Min Watermark value for all timer streams.
+     * Minimum event watermark across the input streams declared in the job spec.
      *
-     * <p>Returns {@code 0} when the computation carries no watermarks
-     * (SwiftMap / SwiftOrderedSource computations), meaning no event time has advanced.
+     * <p>In the normalized worker spec, an input stream without a watermark counts as {@code 0},
+     * and an empty input list gives {@link Long#MAX_VALUE}. Timer and source stream watermarks
+     * are excluded. When the received spec omits the input list, the minimum covers all supplied
+     * watermarks and defaults to {@code 0} if none are supplied.
      *
      * @return Min watermark timestamp.
      */
@@ -40,6 +42,14 @@ public interface RuntimeContext extends StatefulContext {
      * @return Watermark timestamp, or {@code null} if the stream carries no watermark.
      */
     @Nullable Long getEpochEventWatermark(String streamId);
+
+    /**
+     * System watermark value for the specified stream.
+     *
+     * @param streamId The identifier of the stream.
+     * @return System watermark timestamp, or {@code null} if the stream carries no watermark.
+     */
+    @Nullable Long getEpochSystemWatermark(String streamId);
 
     /**
      * Returns content of the "parameters" section from computation static spec.

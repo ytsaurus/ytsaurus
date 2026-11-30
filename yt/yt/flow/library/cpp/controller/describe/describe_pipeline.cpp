@@ -319,6 +319,8 @@ void TPipelineComputationDescription::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("source_streams", &TThis::SourceStreams)
         .Default();
+    registrar.Parameter("key_visitor_streams", &TThis::KeyVisitorStreams)
+        .Default();
     registrar.Parameter("extended_input_streams", &TThis::ExtendedInputStreams)
         .Default();
     registrar.Parameter("extended_output_streams", &TThis::ExtendedOutputStreams)
@@ -326,6 +328,8 @@ void TPipelineComputationDescription::Register(TRegistrar registrar)
     registrar.Parameter("extended_timer_streams", &TThis::ExtendedTimerStreams)
         .Default();
     registrar.Parameter("extended_source_streams", &TThis::ExtendedSourceStreams)
+        .Default();
+    registrar.Parameter("extended_key_visitor_streams", &TThis::ExtendedKeyVisitorStreams)
         .Default();
     registrar.Parameter("streams_dependency", &TThis::StreamsDependency)
         .Default();
@@ -390,6 +394,14 @@ void TPipelineDescription::Register(TRegistrar registrar)
     registrar.Parameter("worker_count", &TThis::WorkerCount)
         .Default(0);
     registrar.Parameter("current_resource_usage", &TThis::CurrentResourceUsage)
+        .Default();
+    registrar.Parameter("flow_core_target", &TThis::FlowCoreTarget)
+        .Default();
+    registrar.Parameter("controller_build_info", &TThis::ControllerBuildInfo)
+        .Default();
+    registrar.Parameter("controller_node_info", &TThis::ControllerNodeInfo)
+        .Default();
+    registrar.Parameter("deploy_info", &TThis::DeployInfo)
         .Default();
 
     registrar.Parameter("streams", &TThis::Streams)
@@ -466,6 +478,11 @@ void RegisterStreams(const TPipelineSpecPtr& pipelineSpec, const TComputationId&
     for (const auto& [localStreamId, spec] : computationSpec->TimerStreams) {
         auto globalStreamId = MakeGlobalStreamId(computationId, localStreamId, computationSpec);
         computationDescription.TimerStreams.emplace(MakeStreamGraphId(globalStreamId));
+        regStream(globalStreamId, localStreamId);
+    }
+    for (const auto& [localStreamId, spec] : computationSpec->KeyVisitorStreams) {
+        auto globalStreamId = MakeGlobalStreamId(computationId, localStreamId, computationSpec);
+        computationDescription.KeyVisitorStreams.emplace(MakeStreamGraphId(globalStreamId));
         regStream(globalStreamId, localStreamId);
     }
     for (const auto& [localStreamId, spec] : computationSpec->SourceStreams) {
@@ -680,6 +697,15 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
         pipeline.Authentication = arguments.Authenticator->GetPipelineAuthenticationDescription();
     }
 
+    if (arguments.ControllerNodeInfo) {
+        pipeline.ControllerNodeInfo = CloneYsonStruct(arguments.ControllerNodeInfo);
+        // The certificate is bulky; its hash is enough for describe.
+        pipeline.ControllerNodeInfo->CertificatePem.reset();
+    }
+
+    pipeline.ControllerBuildInfo = arguments.ControllerBuildInfo;
+    pipeline.DeployInfo = arguments.DeployInfo;
+
     if (!flowView && arguments.StatusOnly) {
         auto& message = pipeline.Messages.emplace_back();
         message.Text = Format("Flow view is not available (probably uninitialized)");
@@ -772,6 +798,7 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
         arguments.ControllerFlowCoreVersion,
         *arguments.ControllerBuildInfo,
         pipeline.Messages);
+    pipeline.FlowCoreTarget = flowView->State->ExecutionSpec->FlowCoreTarget->GetValue();
 
     const auto& buildInfo = *arguments.ControllerBuildInfo;
     int revision = buildInfo.BaseSvnRevision;
@@ -949,6 +976,10 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
         filteredPipeline.Authentication = pipeline.Authentication;
         filteredPipeline.WorkerCount = pipeline.WorkerCount;
         filteredPipeline.CurrentResourceUsage = pipeline.CurrentResourceUsage;
+        filteredPipeline.FlowCoreTarget = pipeline.FlowCoreTarget;
+        filteredPipeline.ControllerBuildInfo = pipeline.ControllerBuildInfo;
+        filteredPipeline.ControllerNodeInfo = pipeline.ControllerNodeInfo;
+        filteredPipeline.DeployInfo = pipeline.DeployInfo;
         return filteredPipeline;
     }
 

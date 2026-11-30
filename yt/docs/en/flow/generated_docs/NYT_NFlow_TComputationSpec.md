@@ -13,7 +13,7 @@ For new C++ user logic, select one of the built-in `TProcessFunction*Computation
 || `process_function_graph` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TProcessFunctionGraphSpec](./all_yson_structs#NYT_NFlow_TProcessFunctionGraphSpec)`>`
 Several process functions connected by stream IDs and run in one `TProcessFunctionComputation`, `TProcessFunctionSwiftMapComputation`, or `TProcessFunctionSourceComputation`. Batch and per-message functions can be combined. Internal message IDs are derived from their boundary parents, output stream, and suffix; timestamps and external IDs follow the host computation's policy. Swift requires deterministic replay; batch functions set each result's parents with `SetParents`. Merging different input messages requires `parameters/allow_batching_with_relaxed_guarantees = %true` and provides at-least-once delivery. In `TProcessFunctionSourceComputation`, nodes read `source_streams`, internal messages keep the key of the source message they derive from, nodes cannot have timers, and each output must derive from one source message. A message added with `distribute = %false` still advances the watermark if it is written to an output of the computation; nodes reading its stream do not receive it. The runner replaces the graph with `processing_function`, `processing_function_parameters`, `timer_streams`, `streams_dependency`, and `allow_timer_self_dependency`, so do not set these fields together with the graph. ||
 || `processing_function` | **Type**: `std::optional<std::string>`
-The fully qualified process-function name registered with `YT_FLOW_DEFINE_PROCESS_FUNCTION`. Required by `TProcessFunction*Computation` adapters unless `process_function_graph` is set. ||
+The fully qualified process-function name registered with `YT_FLOW_DEFINE_PROCESS_FUNCTION`. Required by `TSwiftStableBatchSourceComputation`, and by the `TProcessFunction*Computation` adapters unless `process_function_graph` is set. ||
 || `processing_function_parameters` | **Type**: `NYT::TIntrusivePtr<NYT::NYTree::IMapNode>`
 Static process-function parameters. Their type is declared in `YT_FLOW_DEFINE_PROCESS_FUNCTION` registration. ||
 || `group_by_schema` | **Type**: `NYT::TIntrusivePtr<NYT::NTableClient::TTableSchema>`
@@ -110,3 +110,14 @@ Static: a change means a stop and a conversion of the timers at the next start. 
 Timer page size (number of timers) for the `paged` store. At least 16. Pages are split and merged gradually under the maintenance budget. Timer rows stay in their family. ||
 |#
 
+
+{% cut "**Additional parameters**" %}
+
+
+#|
+|| `max_local_message_byte_size` | **Type**: `std::optional<long>`
+Raises the output message and string value size limit up to this value for streams consumed only by sinks of this computation. Such a stream cannot be an input of another computation. ||
+|#
+
+
+{% endcut %}

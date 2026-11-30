@@ -1,5 +1,7 @@
 # Process function в {{product-name}} Flow (C++)
 
+Process-функции также могут работать в отдельном процессе под управлением воркера. Регистрация, сборочные зависимости, доступ к ресурсам и подключение к воркеру описаны в статье [Запуск C++ process-функций в companion](../../../flow/cpp/companion.md).
+
 ## Зачем это нужно
 
 Новую пользовательскую логику на C++ реализуйте только как process function. Прямое наследование от `TTransformComputation`, `TSwiftMapComputation`, `TSwiftOrderedSourceComputation` или `TTransformOrderedSourceComputation` — low-level API для фреймворка и сопровождения legacy-кода, а не способ создания новых пользовательских компьютейшенов. Такая логика «вплетена» в объект `Computation`, наследует десятки protected-методов и конструируется только из полностью собранного `TComputationContext`, поэтому её практически невозможно покрыть юнит-тестами в изоляции.
@@ -10,7 +12,7 @@ Process function выносит пользовательскую логику в
 
 Сама process function напрямую не запускается — её исполняет встроенный `Computation`-адаптер, который указывается в спеке в поле `computation_class_name` (см. [Регистрация](#registration)). Адаптер даёт функции ровно ту же среду, что и обычный `Computation`: ту же спеку, те же сторы и стейты, ту же логику обработки эпохи. Поэтому пайплайн с process function даёт [те же гарантии обработки](../../../flow/concepts/guarantees.md) (в том числе exactly-once), что и написанный вручную `Computation`.
 
-Адаптер же задаёт режим исполнения функции. Встроенных адаптеров четыре:
+Адаптер же задаёт режим исполнения функции. Встроенных адаптеров пять:
 
 | `computation_class_name` | Режим |
 | --- | --- |
@@ -18,6 +20,7 @@ Process function выносит пользовательскую логику в
 | `NYT::NFlow::TProcessFunctionSwiftMapComputation` | swift-map |
 | `NYT::NFlow::TProcessFunctionSourceComputation` | source |
 | `NYT::NFlow::TProcessFunctionTransformOrderedSourceComputation` | [ordered source с материализацией выхода и стейтом](../../../flow/cpp/computation.md#ttransformorderedsourcecomputation) |
+| `NYT::NFlow::TSwiftStableBatchSourceComputation` | [ordered source со стабильными батчами](#stable-batch-aggregation) |
 
 Одну и ту же функцию можно запускать под разными адаптерами, не пересобирая бинарь.
 
@@ -82,6 +85,10 @@ classDiagram
 
 Поле `Distribute` в `TAddMessageOptions` повторяет семантику `OutputCollector` у `Computation`: для source сообщение с `Distribute = false` не публикуется, но всё равно учитывается при оценке [вотермарка](../../../flow/concepts/glossary.md#timestamps-and-watermarks); для остальных `Computation` такое сообщение просто отбрасывается.
 
+### Сохранение проблемных сообщений {#failed-messages}
+
+См. раздел [Сохранение проблемных сообщений](../../../flow/concepts/failed-messages.md).
+
 ### Суффикс message id в Swift {#message-id-suffixes}
 
 В Swift-режиме суффикс производного message id можно выбрать через `TAddMessageOptions`:
@@ -112,6 +119,37 @@ output->AddMessage(
 Process function — `TRefCounted`, поэтому создавать её всегда нужно через `New<...>()`.
 
 {% endnote %}
+
+### Агрегация чтения источника {#stable-batch-aggregation}
+
+Адаптер `NYT::NFlow::TSwiftStableBatchSourceComputation` передаёт функции каждое чтение источника целиком, одним вызовом, и при повторе после рестарта читает ровно те же группы (см. [Swift](../../../flow/concepts/swift.md#swift-stable-batch-source)). Поэтому функция может агрегировать сообщения чтения по ключу и выпускать одно сообщение на ключ: так нагрузка горячего ключа на потребителя падает без потери exactly-once. Удобнее всего `IBatchProcessFunction`. Задавайте родителей каждого агрегата через `SetParents` — тогда message id ключа сохраняет порядок от группы к группе и переживает удаление данных из начала источника. Итерируйте ключи в детерминированном порядке:
+
+```cpp
+class TAggregateByKey
+    : public IBatchProcessFunction
+{
+public:
+    void Process(
+        const IInputContextPtr& input,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        // Упорядоченный контейнер делает порядок выхода детерминированным.
+        std::map<ui64, std::vector<TInputMessageConstPtr>> messagesByKey;
+        for (const auto& message : input->GetMessages()) {
+            messagesByKey[GetColumnValue<ui64>(message, "key")].push_back(message);
+        }
+        for (const auto& [key, messages] : messagesByKey) {
+            auto builder = context->MakeOutputMessageBuilder();
+            builder.Payload().SetValue(MakeUnversionedUint64Value(key), "key");
+            builder.Payload().SetValue(MakeUnversionedInt64Value(std::ssize(messages)), "count");
+            output->SetParents(messages, {}, {})->AddMessage(builder.Finish());
+        }
+    }
+};
+```
+
+Поддерживаются также `IProcessFunction` (один выход на сообщение) и `IKeyedBatchProcessFunction`: у сообщений источника один ключ — ключ партиции, поэтому `ProcessKey` получает всё чтение. Функцию с `ISyncProcessFunction` этот адаптер не поддерживает: спека не пройдёт валидацию. Полный пример — [tests/swift_stable_batch_source]({{source-root}}/yt/yt/flow/tests/swift_stable_batch_source).
 
 ## IRuntimeContext
 
@@ -326,6 +364,8 @@ YT_FLOW_DEFINE_PROCESS_FUNCTION(TTextReadFunction, TTextReaderParameters);  // �
 - `entity_builders.h` — `MakeTestMessage` / `MakeTestRawMessage` / `MakeTestTimer` / `MakeTestVisit`.
 - `TProcessFunctionGraphTestHarness` — прогоняет [граф process function](#function-graph-testing) по эпохам.
 - `TProcessFunctionTestHarness` — прогоняет функцию по эпохам так же, как воркер: оборачивает функцию как batch (через `WrapAsBatch`, поэтому одинаково работают per-element, whole-batch и per-key формы, а таймеры и визиты диспатчатся рядом с сообщениями), один раз вызывает `Init`, а на каждый `RunEpoch(...)` прелоадит стейт, обрабатывает вход, выполняет end-of-epoch `Sync` для `ISyncProcessFunction` и коммитит стейт. Сообщения и таймеры последней эпохи доступны через `GetMessages()` / `GetTimers()`.
+
+Метод `GetFailedMessages()` у `TRecordingOutputCollector` и `TProcessFunctionTestHarness` возвращает входные сообщения, сохранённые через `AddFailedMessage()`, вместе с ошибками. Харнесс возвращает только ошибки последней эпохи.
 
 Зонтичный заголовок `process_function/testing/unittest.h` подключает весь перечисленный набор утилит; в тесте достаточно включить его вместо отдельных заголовков харнесса.
 

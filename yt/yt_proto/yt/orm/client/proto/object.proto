@@ -30,6 +30,10 @@ message TWatchLogOption
     // and allow aggregated attributes in selectors.
     // Otherwise, any store to an aggregated attribute is reported as a possible change.
     optional bool enable_aggregated_attribute_changes = 11;
+
+    // Store creation, removal, and finalization events, without update events.
+    // Selectors and required/excluded tags are not supported in this mode.
+    optional bool lifecycle_only = 12;
 }
 
 message THistoryAttribute
@@ -175,6 +179,7 @@ message TAttributeSensor
     optional string path = 1;
     optional EAttributeSensorPolicy policy = 2;
     optional bool per_user = 3;
+    optional bool include_removed = 4;
 }
 
 message TAccessControlEntry
@@ -426,6 +431,8 @@ message TIndexOption
     // Drop the index entry when the owner enters finalizing state
     // (meta.finalization_time set) rather than at full removal.
     optional bool exclude_finalizing_objects = 13;
+    // Scalar attribute paths copied into value columns of this ORM-managed index.
+    repeated string included_attributes = 14;
 }
 
 enum EHistoryCommitTime
@@ -506,6 +513,11 @@ message TLockGroup
     optional int32 number = 2;
 }
 
+message TMultiConsumerOptions
+{
+    optional bool hash_column = 1 [default = true];
+}
+
 message TColumnsOptions
 {
     // Used as the field number offsets for the revision fields.
@@ -549,7 +561,7 @@ message TProjectFlagOptions
     optional string description = 2;
 }
 
-// Next field 30068.
+// Next field 30069.
 extend google.protobuf.FileOptions
 {
     repeated TObjectTypeOption object_type = 30000;
@@ -678,7 +690,7 @@ extend google.protobuf.FileOptions
     // Enables the |multi_consumer| system table and native multi-consumer support.
     // When enabled, ORM generates the |multi_consumer| table and allows
     // registering/advancing/reading queue progress via a single shared consumer table.
-    optional bool support_multi_consumer = 30061;
+    optional TMultiConsumerOptions multi_consumer = 30068;
 
     // Defaults applied by codegen to counter fields of counting references. Each is overridable per
     // field (|field_lock_group| / |field_data_group| / |is_multiple_referenceable|). If unset, codegen
@@ -720,6 +732,13 @@ enum EGenerationPolicy
     // The field value will be assigned by user defined policy plugin.
     // A check will be made that policy plugin is provided.
     GP_CUSTOM = 6;
+
+    // Generates unique, nonmonotonic, noncontiguous uint64 IDs locally on the master.
+    // Can issue millions of IDs in a short burst without per-ID load on the YT cluster.
+    // IDs do not overlap with the YT timestamp range, allowing migration
+    // from timestamp-based IDs without collisions.
+    // Requires configuring tag allocation among masters.
+    GP_SNOWFLAKE = 7;
 }
 
 enum EUpdatePolicy

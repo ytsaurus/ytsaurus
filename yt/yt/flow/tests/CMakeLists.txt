@@ -12,12 +12,15 @@
 # Please refer to the build instructions in the repository for more information about manual
 # changes in this file.
 
+add_subdirectory(async_processor)
+add_subdirectory(extension_registry)
 add_subdirectory(keep_order_mode)
 add_subdirectory(key_visitor)
 add_subdirectory(process_function_overhead)
 add_subdirectory(reanimate_vanilla)
 add_subdirectory(secret_env)
 add_subdirectory(swift_map_batching)
+add_subdirectory(swift_stable_batch_source)
 add_subdirectory(table_injector)
 add_subdirectory(test_distributed_throttler)
 add_subdirectory(test_resource_control_channel)
@@ -34,6 +37,7 @@ add_subdirectory(diagnostic_tools)
 add_subdirectory(direct_controller_commands)
 add_subdirectory(epoch_seqno_sync)
 add_subdirectory(external_joiner)
+add_subdirectory(failed_messages)
 add_subdirectory(flow_execute)
 add_subdirectory(multi_cluster)
 add_subdirectory(pipeline_alter)

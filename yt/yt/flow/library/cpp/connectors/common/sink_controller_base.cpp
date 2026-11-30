@@ -17,8 +17,9 @@ TSinkControllerBase::TSinkControllerBase(
     , DynamicParameters_(DynamicPointerCast<ISink::TDynamicParameters>(TRegistry::Get()->ParseDynamicSinkParameters(context->SinkSpec, dynamicContext->DynamicSinkSpec)))
 {
     SubscribeReconfigured(BIND([this] (const TDynamicSinkControllerContextPtr& dynamicContext) {
+        auto parameters = DynamicPointerCast<ISink::TDynamicParameters>(TRegistry::Get()->ParseDynamicSinkParameters(Context_->SinkSpec, dynamicContext->DynamicSinkSpec));
+        DynamicParameters_ = std::move(parameters);
         DynamicContext_ = dynamicContext;
-        DynamicParameters_ = DynamicPointerCast<ISink::TDynamicParameters>(TRegistry::Get()->ParseDynamicSinkParameters(Context_->SinkSpec, dynamicContext->DynamicSinkSpec));
     }));
 }
 
@@ -55,6 +56,9 @@ void TSinkControllerBase::UpdateWatermarkState(TWatermarkStatePtr watermarkState
 {
     WatermarkState_ = std::move(watermarkState);
 }
+
+void TSinkControllerBase::UpdatePartitionStatuses(const TSinkPartitionStatuses& /*statuses*/)
+{ }
 
 TWatermarkStatePtr TSinkControllerBase::GetWatermarkState()
 {

@@ -110,16 +110,68 @@ int main(int argc, const char** argv)
 
 Process function в компаньоне может брать в `Init` HTTP-клиенты из `IRuntimeInitContext` (`GetHttpClient()`, `GetHttpsClient()`). Клиенты настраиваются полями `http_client_config`, `https_client_config` и `http_poller_threads` блока `companion` конфига воркера ([TCompanionConfig](../../../flow/generated_docs/all_yson_structs.md#NYT_NFlow_NCompanion_TCompanionConfig)).
 
-Ограничения первой версии C++ компаньона:
+Ограничения C++ компаньона:
 
-- не поддерживаются sync process function-ы (у протокола компаньона нет фазы Sync);
-- недоступны статические [ресурсы](../../../flow/concepts/glossary.md#resource), распределённые троттлеры и timestamp эпохи (`GetCurrentTimestamp`);
+- не поддерживаются sync process function-ы (у протокола компаньона нет фазы Sync): функция, переопределяющая `Sync`, отклоняется при инициализации;
+- не поддерживаются графы process function-ов;
+- недоступны распределённые троттлеры (`GetThrottlerOrThrow`, `TryGetThrottler`);
+- `AsPartition()` и `AsKey()` контекста инициализации, а также join по внутреннему стейту (`CreateJoinedStateKeyProvider`) не поддерживаются и выбрасывают исключение;
+- не поддерживается `AddFailedMessage`;
+- в `TProcessFunctionContext` заполнены только `InitContext`, `ComputationSpec`, `Logger` и `StatusProfiler`. Поля `ClientsCache`, `Invoker` и `RetryableClient` равны `nullptr`;
+- внутренний стейт нужно объявить в параметре `internal_states` компьютейшена, а его holder должен поддерживать YSON-сериализацию;
+- читать и удалять изменяемый внутренний и внешний стейт можно только для ключей сообщений, таймеров и визитов текущего батча. Обращение к другому ключу приводит к ошибке. Воркер передаёт стейт вместе с батчем. `PreloadKeyStates` только проверяет запрошенные ключи и возвращает уже завершённый future. Проверка проходит и для ключа батча без сохранённого значения. Если хотя бы один ключ вне батча, future содержит ошибку;
 - `GetStreamSpecs()->ComputeKey()` не вычисляет ключ, если в `group_by_schema` есть вычисляемые колонки: компаньон не вычисляет выражения. Ключ приходит вместе с сообщением — используйте `message->Key`;
 - внешние стейты поддерживаются только в виде `TSimpleExternalState`;
 - таймеры на выходе могут указывать только ключ одной из родительских сущностей батча;
-- компаньон работает одним многопоточным процессом (`companion_process_count` — 0 или 1).
+- при изменении динамической спеки компаньон создаёт process function заново и снова вызывает `Init`, поэтому данные в памяти функции не сохраняются;
+- компаньон работает одним многопоточным процессом.
 
 Пример: `yt/yt/flow/examples/cpp/companion_word_count`.
+
+Регистрация, сборочные зависимости и подключение к воркеру описаны в статье [Запуск C++ process-функций в companion](../../../flow/cpp/companion.md). [Ресурсы, размещённые в companion](#companion-resources), доступны через `GetStaticResource`; ресурсы, существующие только в воркере, не переносятся автоматически.
+
+### Подключение ресурсов companion {#companion-resources}
+
+Ресурс companion — объект, который создаётся внутри companion и доступен джобам этого процесса. Воркер хранит прокси ресурса и передаёт команды жизненного цикла. API ресурсов описаны для [Python](../../../flow/python/resources.md), [Java и Kotlin](../../../flow/java/resources.md) и [C++](../../../flow/cpp/companion.md#resources-and-http).
+
+Три имени выполняют разные задачи:
+
+#|
+|| **Имя** | **Где используется** ||
+|| Имя реализации | `parameters.companion_resource_class` выбирает фабрику, зарегистрированную в companion. ||
+|| Идентификатор ресурса | Ключ в `spec.resources` обозначает один ресурс пайплайна. Разные идентификаторы могут использовать одну реализацию. ||
+|| Псевдоним | Зависимость или требование компьютейшена может предоставлять ресурс под именем `alias`. Если псевдоним не задан, поиск использует идентификатор ресурса. ||
+|#
+
+Зарегистрируйте реализацию в SDK выбранного языка и подключите её в спецификации:
+
+1. Настройте менеджер companion по руководству по началу работы для выбранного языка.
+1. Добавьте ресурс в `spec.resources` с `resource_class_name = "NYT::NFlow::NCompanion::TCompanionResource"`. В `parameters.companion_resource_class` укажите зарегистрированное имя реализации; в тот же словарь `parameters` добавьте свои статические параметры.
+1. В `dependencies` ресурса добавьте требование менеджера на воркере под псевдонимом `CompanionManager`. Задайте `worker = %true` и `controller = %false`. Если сам идентификатор ресурса — `CompanionManager`, явный псевдоним не нужен.
+1. В том же словаре объявите остальные зависимости, размещённые в companion, также только для воркера. Их псевдонимы действуют в контексте зависимостей этого ресурса. Flow инициализирует зависимости раньше зависимых ресурсов.
+1. В `required_resource_ids` компьютейшена добавьте менеджер и размещённый ресурс с `worker = %true`, `controller = %false`. Менеджер должен быть доступен под именем `CompanionManager`; псевдоним размещённого ресурса используется в пользовательском коде.
+1. Динамические параметры ресурса задайте в `dynamic_spec.resources.<resource_id>.parameters`. Flow передаёт обновления методам жизненного цикла. При изменении статической конфигурации соблюдайте [правила настройки пайплайна](../../../flow/devops/vanilla/releases.md#release-and-configure-basic-rules).
+
+См. поддерживаемые спецификации [Python]({{source-root}}/yt/yt/flow/tests/companion/resource/python/pipeline.yson), [JVM]({{source-root}}/yt/yt/flow/tests/companion/resource/java/companion/src/main/resources/pipeline.yson) и [C++]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson). В них различаются идентификатор ресурса `greeting`, псевдоним компьютейшена `greeting_view` и локальный псевдоним зависимости `dependency`.
+
+#### Инициализация и восстановление {#companion-resource-failures}
+
+Параметр прокси `parameters.init_backoff` управляет повторами при начальной загрузке. Незарегистрированный класс ресурса, неподдерживаемая команда ресурса или устаревший экземпляр завершают эту попытку загрузки без цикла повторов для временных ошибок. Если класс не найден, сравните `companion_resource_class` с регистрацией в фактически запускаемом исполняемом файле companion.
+
+Параметр `parameters.keep_alive_interval` задаёт период идемпотентной инициализации и должен быть положительным. Повторная инициализация неизменившегося работающего экземпляра не вызывает фабрику или `load` заново. Периодическая инициализация позволяет повторить неудачную переконфигурацию и восстановить ресурсы после перезапуска процесса companion. При изменении экземпляра зависимости зависимый ресурс может быть создан заново с обновлённой привязкой.
+
+Батчи передают точные ссылки на экземпляры и конфигурации ресурсов. Если ссылка отсутствует или устарела, батч не попадает в пользовательский код; воркер может инициализировать граф и повторить обработку. Этот механизм не синхронизирует изменяемые данные ресурса, уже полученного батчем. Соблюдайте правила жизненного цикла и конкурентного доступа для выбранного языка.
+
+### Метрики на стороне воркера {#worker-metrics}
+
+Воркер сообщает о состоянии связи с компаньоном на любом языке:
+
+- `yt.flow.worker.computation.companion_client.retry_count` считает повторные вызовы компаньона из компьютейшена, с тегом `computation_id`. Тег `operation` называет вызов: `DoProcess`, `GetCompanionInfo`, `PutJob` или `ResourceExecute`.
+- `yt.flow.worker.resource.companion_client.retry_count` считает повторные вызовы менеджера компаньона и прокси ресурсов, размещённых в компаньоне. Тег `resource` указывает ресурс.
+- `yt.flow.worker.resource.companion_resource.init_retry_count` считает повторы начальной загрузки ресурса, размещённого в компаньоне; см. [Инициализация и восстановление](#companion-resource-failures).
+- `yt.flow.worker.resource.companion_manager.restarts` считает перезапуски процесса компаньона.
+
+Стандартные метрики `yt.rpc.client.*` описывают RPC-запросы к компаньону: время запроса, размеры запроса и ответа, число ошибок и таймаутов. Они размечены по методу, а не по компьютейшену.
 
 ### Виды Computation-ов для работы с компаньонами
 
@@ -127,6 +179,10 @@ Process function в компаньоне может брать в `Init` HTTP-к
 - `NYT::NFlow::NCompanion::TSwiftOrderedSourceCompanionComputation`: Реализация [TSwiftOrderedSourceComputation](../../../flow/concepts/computation.md#tswiftorderedsourcecomputation) делегирующая обработку данных процессу-компаньону.
 - `NYT::NFlow::NCompanion::TTransformCompanionComputation`: Реализация [TTransformComputation](../../../flow/concepts/computation.md#ttransformcomputation) делегирующая обработку данных процессу-компаньону.
 - `NYT::NFlow::NCompanion::TTransformOrderedSourceCompanionComputation`: Реализация [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation) делегирующая обработку данных процессу-компаньону.
+
+`TSwiftMapCompanionComputation` принимает на вход только сообщения. Если в спеке заданы потоки таймеров (`timer_streams`) или визитов ключей (`key_visitor_streams`), проверка спеки завершится ошибкой. Таймер на выходе приводит к ошибке обработки батча.
+
+`TTransformCompanionComputation` отклоняет спеку, в которой у менеджера внешнего стейта задано `auto_preload = %false`: компаньон получает стейты вместе с батчем и не может загрузить их по запросу.
 
 Для Source-компьютейшена доступны два режима. `TSwiftOrderedSourceCompanionComputation` не материализует выход и требует детерминированной обработки без пользовательского стейта. `TTransformOrderedSourceCompanionComputation` материализует выход и фиксирует его вместе с внутренним стейтом и смещением источника в транзакции эпохи. Его следует выбирать для недетерминированной обработки или работы с внутренним стейтом; ключом такого стейта служит ключ партиции источника. Ограничения спеки совпадают с [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation).
 

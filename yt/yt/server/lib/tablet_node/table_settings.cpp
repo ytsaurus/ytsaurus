@@ -356,7 +356,6 @@ std::pair<TTableSettings, TTableConfigPatchPtr> TryApplySinglePatch(
     applyPatch([] (auto&& x) -> auto& { return x->IOConfigPatch->HunkWriterConfig; });
 
     // New patch is built, now try applying it to the provided settings.
-
     {
         const auto& templatePatch = resultingPatch->MountConfigTemplatePatch;
         const auto& patch = resultingPatch->MountConfigPatch;
@@ -379,8 +378,7 @@ std::pair<TTableSettings, TTableConfigPatchPtr> TryApplySinglePatch(
     {
         const auto& templatePatch = getter(*resultingPatch->IOConfigTemplatePatch);
         const auto& patch = getter(*resultingPatch->IOConfigPatch);
-        if (templatePatch->GetChildCount() == 0 && patch->GetChildCount() == 0)
-        {
+        if (templatePatch->GetChildCount() == 0 && patch->GetChildCount() == 0) {
             return;
         }
 

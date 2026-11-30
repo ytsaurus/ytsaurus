@@ -198,6 +198,97 @@ void TUniversalComputationController::Commit()
     }
 }
 
+TProcessPartitionTraverseDataResultPtr TUniversalComputationController::ProcessPartitionTraverseData(
+    const THashMap<TPartitionId, TNodeTraverseDataPtr>& traverseData,
+    const TNodeTraverseDataPtr& currentTraverseData,
+    const TFlowViewPtr& flowView)
+{
+    if (!Sinks_.empty()) {
+        THashMap<TSinkId, TSinkPartitionStatuses> sinkStatuses;
+        const auto& layout = flowView->State->ExecutionSpec->Layout;
+        const auto minUpdateTime = TInstant::Now() - flowView->State->ExecutionSpec->DynamicPipelineSpec->GetValue()->JobManager->LostJobTimeout;
+        for (const auto& [partitionId, _] : traverseData) {
+            const auto& partition = GetOrCrash(layout->Partitions, partitionId);
+            if (partition->ComputationId != GetComputationId() || !partition->SourceKey || !partition->CurrentJobId) {
+                continue;
+            }
+            const auto* job = layout->Jobs.FindPtr(*partition->CurrentJobId);
+            const auto& status = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minUpdateTime);
+            if (!job || !status || status->JobId != (*job)->JobId || status->IsFinished ||
+                !status->Error.IsOK() || !status->PartitionStatus)
+            {
+                continue;
+            }
+            // Only the sink part is parsed: this runs for every partition on each traverse.
+            const auto sinkStatusesNode = status->PartitionStatus->FindChild("sink_statuses");
+            if (!sinkStatusesNode) {
+                continue;
+            }
+            for (const auto& [sinkId, sinkStatus] : ConvertTo<THashMap<TSinkId, IMapNodePtr>>(sinkStatusesNode)) {
+                TSinkPartitionStatus sinkPartitionStatus{.Status = sinkStatus};
+                sinkStatuses[sinkId].emplace(*partition->SourceKey, std::move(sinkPartitionStatus));
+            }
+        }
+        for (const auto& [sinkId, sink] : Sinks_) {
+            sink->UpdatePartitionStatuses(GetOrDefault(sinkStatuses, sinkId));
+        }
+    }
+    auto result = TComputationControllerBase::ProcessPartitionTraverseData(traverseData, currentTraverseData, flowView);
+    result->ReadAlignmentEventWatermark = ComputeReadAlignmentEventWatermark(
+        traverseData,
+        result->AcceptedTraverseData,
+        flowView);
+    return result;
+}
+
+std::optional<TSystemTimestamp> TUniversalComputationController::ComputeReadAlignmentEventWatermark(
+    const THashMap<TPartitionId, TNodeTraverseDataPtr>& traverseData,
+    const TNodeTraverseDataPtr& acceptedTraverseData,
+    const TFlowViewPtr& flowView) const
+{
+    const auto& spec = GetSpec();
+    if (!spec->WatermarkStrategy->WatermarkAlignment || spec->OutputStreamIds.empty() || Sources_.empty()) {
+        return std::nullopt;
+    }
+
+    const auto& layout = flowView->State->ExecutionSpec->Layout;
+    bool hasExcludedPartitions = false;
+    bool hasEligiblePartitions = false;
+    auto eligibleEventWatermark = InfinitySystemTimestamp;
+    for (const auto& [partitionId, node] : traverseData) {
+        const auto& partition = GetOrCrash(layout->Partitions, partitionId);
+        if (!partition->SourceKey) {
+            continue;
+        }
+        auto [streamId, sourceKey] = SplitUniversalPartitionKey(*partition->SourceKey);
+        const auto* source = Sources_.FindPtr(streamId);
+        if (source && (*source)->IsExcludedFromReadAlignment(sourceKey)) {
+            hasExcludedPartitions = true;
+            continue;
+        }
+        hasEligiblePartitions = true;
+        for (const auto& outputStreamId : spec->OutputStreamIds) {
+            auto streamIt = node->Streams.find(outputStreamId);
+            if (streamIt == node->Streams.end()) {
+                return std::nullopt;
+            }
+            eligibleEventWatermark = std::min(eligibleEventWatermark, streamIt->second->EventWatermark);
+        }
+    }
+    if (!hasExcludedPartitions || !hasEligiblePartitions) {
+        return std::nullopt;
+    }
+
+    // Raw partition data misses idle and unavailable hiding, so the override never goes below the published floor.
+    auto publishedEventWatermark = InfinitySystemTimestamp;
+    for (const auto& outputStreamId : spec->OutputStreamIds) {
+        publishedEventWatermark = std::min(
+            publishedEventWatermark,
+            GetOrCrash(acceptedTraverseData->Streams, outputStreamId)->EventWatermark);
+    }
+    return std::max(eligibleEventWatermark, publishedEventWatermark);
+}
+
 void TUniversalComputationController::UpdateWatermarkState(TWatermarkStatePtr watermarkState)
 {
     WatermarkState_ = watermarkState;

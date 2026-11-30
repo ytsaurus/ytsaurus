@@ -56,7 +56,7 @@ class TestPullDistributionMode(ClickHouseTestBase):
             "pull_request_count": pull_request_count,
         }
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_simple_select(self, instance_count):
         create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -76,7 +76,7 @@ class TestPullDistributionMode(ClickHouseTestBase):
             assert pulling_stats['processed_reader_count'] == tasks_count
             assert pulling_stats['pull_request_count'] >= tasks_count
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_sorted_join(self, instance_count):
         create("table", "//tmp/t1", attributes={"schema": [{"name": "a", "type": "int64", "sort_order": "ascending"}]})
@@ -115,7 +115,7 @@ class TestPullDistributionMode(ClickHouseTestBase):
             assert pulling_stats['processed_reader_count'] == 2 * (tasks_count + 1)
             assert pulling_stats['pull_request_count'] >= tasks_count
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_concat_tables(self, instance_count):
         create("map_node", "//tmp/test_dir")
@@ -140,20 +140,23 @@ class TestPullDistributionMode(ClickHouseTestBase):
 
             assert pulling_stats["pull_mode_queries_count"] == instance_count
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_global_join(self, instance_count):
         create("table", "//tmp/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        for i in range(50):
+        for i in range(self.CHUNKS_COUNT):
             write_table("<append=%true>//tmp/t1", [{"a": 2 * i}, {"a": 2 * i + 1}])
         create("table", "//tmp/t2", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        for i in range(50):
+        for i in range(self.CHUNKS_COUNT):
             write_table("<append=%true>//tmp/t2", [{"a": 2 * i}])
 
         with Clique(instance_count, export_query_log=True, config_patch=self._get_config_patch()) as clique:
             query = 'select * from "//tmp/t1" t1 global join "//tmp/t2" t2 using a'
             result = clique.make_query(query, full_response=True)
-            assert_items_equal(result.json()["data"], [{"a": 2 * i} for i in range(50)])
+            assert_items_equal(
+                result.json()["data"],
+                [{"a": 2 * i} for i in range(self.CHUNKS_COUNT)],
+            )
 
             pulling_stats = self.extract_pulling_stats(
                 clique,
@@ -163,7 +166,7 @@ class TestPullDistributionMode(ClickHouseTestBase):
             assert pulling_stats["secondary_queries_count"] == 2 * instance_count
             assert pulling_stats["pull_mode_queries_count"] == 2 * instance_count
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_filter_joined_subquery(self, instance_count):
         create("table", "//tmp/t1", attributes={"schema": [{"name": "a", "type": "int64", "sort_order": "ascending"}]})
@@ -218,7 +221,7 @@ class TestPullDistributionMode(ClickHouseTestBase):
             assert pulling_stats["secondary_queries_count"] == 2 * instance_count
             assert pulling_stats["pull_mode_queries_count"] == 2 * instance_count
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_subquery_with_url(self):
         create("table", "//tmp/t", attributes={"schema": [{"name": "id", "type": "int64"}]})
         write_table("//tmp/t", [{"id": 1}])

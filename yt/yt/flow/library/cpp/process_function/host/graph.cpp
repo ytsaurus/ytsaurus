@@ -160,6 +160,12 @@ public:
     }
 
 protected:
+    void RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const override
+    {
+        THROW_ERROR_EXCEPTION("Async processors are not supported inside a process function graph")
+            .With("async_processor", descriptor->Name);
+    }
+
     IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& /*name*/) const override
     {
         THROW_ERROR_EXCEPTION("External state managers are not supported inside a process function graph");
@@ -566,6 +572,11 @@ private:
     {
         THROW_ERROR_EXCEPTION_UNLESS(graph.Active_ && InvocationId_ == graph.InvocationId_,
             "Process function graph output collector was used outside its Process invocation");
+    }
+
+    void DoAddFailedMessage(const TInputMessageConstPtr& /*message*/, const TError& /*reason*/) override
+    {
+        THROW_ERROR_EXCEPTION("Failed message capture is not supported inside a process function graph");
     }
 
     void DoAddMessage(TMessage&& message, TAddMessageOptions options) override
