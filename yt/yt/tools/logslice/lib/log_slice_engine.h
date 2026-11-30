@@ -56,8 +56,8 @@ struct ILogSliceEngine
     //! window [from, to] to [output]. The file is searched and decoded from
     //! [seekMargin] before [from] to [seekMargin] after [to], so lines written out
     //! of order by up to [seekMargin] are found too. Lines are cut to 16 MiB; a line
-    //! whose timestamp falls past the cut (a long JSON record) is dropped. A file
-    //! FindRange returns null for writes nothing.
+    //! whose timestamp falls past the cut (a long JSON record) is dropped. Writes
+    //! nothing if FindRange returns null.
     virtual void Slice(TFile& file, TInstant from, TInstant to, TDuration seekMargin, IOutputStream& output) = 0;
 
     //! Returns the byte range [first, second) of [file] that Slice decodes for the
@@ -73,10 +73,10 @@ struct ILogSliceEngine
     virtual void Decode(TFile& file, i64 start, i64 end, const std::function<void(TStringBuf)>& consumer) = 0;
 
     //! Returns the timestamps of the first and last timestamped log lines of [file],
-    //! or null if the file is empty or its head has no timestamped line.
+    //! or null if the file is empty or no line near its start or end has a timestamp.
     virtual std::optional<std::pair<TInstant, TInstant>> GetTimeRange(TFile& file) = 0;
 
-    //! Returns the first timestamp of GetTimeRange; reads only up to the first timestamped block.
+    //! Returns the first timestamp of GetTimeRange without looking for the last one.
     virtual std::optional<TInstant> FindFirstTime(TFile& file) = 0;
 };
 

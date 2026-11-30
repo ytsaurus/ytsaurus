@@ -22,6 +22,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <vector>
 
 namespace NYT::NLogSlice {
@@ -173,7 +174,8 @@ private:
  *  A plain-text block is a line. A probe looks at most LineProbeLimit bytes ahead
  *  for a line and FrameProbeLimit bytes for a frame. A probe that gives up that way
  *  counts as older than any key, so a stretch without timestamps, such as lines of
- *  an older format, is searched past.
+ *  an older format, is searched past. The end search first counts it as newer than
+ *  the key, so it finds a window's end before such a stretch.
  */
 class TBlockSliceEngine
     : public ILogSliceEngine
@@ -203,7 +205,7 @@ public:
         }
 
         i64 startOffset = FindStartOffset(file, fileSize, from - seekMargin, to + seekMargin, firstBlock);
-        i64 endOffset = FindEndOffset(file, fileSize, to + seekMargin, lastBlock);
+        i64 endOffset = FindEndOffset(file, fileSize, startOffset, to + seekMargin, lastBlock);
         return std::pair(startOffset, std::max(startOffset, endOffset));
     }
 
@@ -224,7 +226,7 @@ public:
             return std::nullopt;
         }
 
-        auto first = FindBlockAtOrAfter(file, 0, fileSize);
+        auto first = FindFirstBlock(file, fileSize);
         if (!first) {
             return std::nullopt;
         }
@@ -249,14 +251,14 @@ public:
             return std::nullopt;
         }
 
-        auto first = FindBlockAtOrAfter(file, /*pos*/ 0, fileSize);
+        auto first = FindFirstBlock(file, fileSize);
         return first ? std::optional(first->FirstTime) : std::nullopt;
     }
 
 protected:
     struct TBlockInfo
     {
-        i64 Offset;
+        i64 Offset = 0;
         TInstant FirstTime;
         std::optional<TInstant> LogStartTime;
     };
@@ -437,34 +439,45 @@ private:
         return ParseBlockHead(head, offset);
     }
 
-    //! Largest block start whose first timestamp is <= [key], or null if none.
-    std::optional<TBlockInfo> FindStartBlock(TFile& file, i64 fileSize, TInstant key)
+    //! The first block of the file. When the head has none within the probe reach but
+    //! the tail has one, the file starts with lines of another format, and the first
+    //! block is binary-searched for past them.
+    std::optional<TBlockInfo> FindFirstBlock(TFile& file, i64 fileSize)
     {
-        std::optional<TBlockInfo> result;
-        i64 lo = 0;
-        i64 hi = fileSize;
-        while (lo < hi) {
-            i64 mid = lo + (hi - lo) / 2;
-            auto block = FindBlockAtOrAfter(file, mid, fileSize);
-            if (!block) {
-                if (hi - mid > GetProbeReach()) {
-                    lo = mid + GetProbeReach() - 1;
-                } else {
-                    hi = mid;
-                }
-            } else if (block->FirstTime <= key) {
-                result = block;
-                lo = block->Offset + 1;
-            } else {
-                hi = mid;
-            }
+        auto firstBlock = FindBlockAtOrAfter(file, /*pos*/ 0, fileSize);
+        if (firstBlock || GetProbeReach() >= fileSize) {
+            return firstBlock;
         }
-        return result;
+
+        auto lastBlock = FindLastBlock(file, /*endPos*/ fileSize, fileSize);
+        if (!lastBlock) {
+            return std::nullopt;
+        }
+
+        if (auto block = FindBlockAtOrAfter(file, FindFirstPositionAfter(file, fileSize, TInstant::Zero()), fileSize)) {
+            return block;
+        }
+
+        return lastBlock;
     }
 
-    //! Start of the found start block, or of the head block when it begins with a
-    //! "Logging started" line within [startKey, endKey]; 0 when the first block
-    //! starts after [startKey] or no block is found.
+    //! The first position whose probe finds a block with the first timestamp > [key],
+    //! or [fileSize] if none. A probe that finds no block counts as one finding a
+    //! block before every key when its reach ends before the end of the file, so a
+    //! stretch without timestamps is searched past, and as one after every key
+    //! otherwise, since no block follows it.
+    i64 FindFirstPositionAfter(TFile& file, i64 fileSize, TInstant key)
+    {
+        return *std::ranges::partition_point(std::views::iota(i64{0}, fileSize), [&] (i64 pos) {
+            auto block = FindBlockAtOrAfter(file, pos, fileSize);
+            return block ? block->FirstTime <= key : fileSize - pos > GetProbeReach();
+        });
+    }
+
+    //! Start of the last block before the first one stamped after [startKey], or of
+    //! the head block when it begins with a "Logging started" line within
+    //! [startKey, endKey]; 0 when the first block starts after [startKey], or that
+    //! last block is missing or is stamped after [startKey] too.
     i64 FindStartOffset(
         TFile& file,
         i64 fileSize,
@@ -476,8 +489,8 @@ private:
             return 0;
         }
 
-        auto startBlock = FindStartBlock(file, fileSize, startKey);
-        if (!startBlock) {
+        auto startBlock = FindLastBlock(file, FindFirstPositionAfter(file, fileSize, startKey), fileSize);
+        if (!startBlock || startBlock->FirstTime > startKey) {
             return 0;
         }
 
@@ -492,32 +505,42 @@ private:
 
     //! [fileSize] when the last block's first timestamp is <= [key]; otherwise the
     //! offset of the first block whose first timestamp is > [key], or [fileSize].
-    i64 FindEndOffset(TFile& file, i64 fileSize, TInstant key, const std::optional<TBlockInfo>& lastBlock)
+    i64 FindEndOffset(
+        TFile& file,
+        i64 fileSize,
+        i64 startOffset,
+        TInstant key,
+        const std::optional<TBlockInfo>& lastBlock)
     {
         if (lastBlock && lastBlock->FirstTime <= key) {
             return fileSize;
         }
 
-        i64 result = fileSize;
-        i64 lo = 0;
-        i64 hi = fileSize;
-        while (lo < hi) {
-            i64 mid = lo + (hi - lo) / 2;
-            auto block = FindBlockAtOrAfter(file, mid, fileSize);
-            if (!block) {
-                if (hi - mid > GetProbeReach()) {
-                    lo = mid + GetProbeReach() - 1;
-                } else {
-                    hi = mid;
-                }
-            } else if (block->FirstTime <= key) {
-                lo = block->Offset + 1;
-            } else {
-                result = block->Offset;
-                hi = mid;
-            }
+        if (auto block = FindBlockRightAfter(file, startOffset, fileSize, key)) {
+            return block->Offset;
         }
-        return result;
+
+        auto block = FindBlockAtOrAfter(file, FindFirstPositionAfter(file, fileSize, key), fileSize);
+        return block ? block->Offset : fileSize;
+    }
+
+    //! The first block at or after [begin] with the first timestamp > [key], found by
+    //! a search that stops at a stretch without timestamps; null unless the block
+    //! before it has the first timestamp <= [key], which makes it the first such block.
+    std::optional<TBlockInfo> FindBlockRightAfter(TFile& file, i64 begin, i64 fileSize, TInstant key)
+    {
+        i64 position = *std::ranges::partition_point(std::views::iota(begin, fileSize), [&] (i64 pos) {
+            auto block = FindBlockAtOrAfter(file, pos, fileSize);
+            return block && block->FirstTime <= key;
+        });
+
+        auto block = FindBlockAtOrAfter(file, position, fileSize);
+        if (!block) {
+            return std::nullopt;
+        }
+
+        auto previousBlock = FindLastBlock(file, block->Offset, fileSize);
+        return previousBlock && previousBlock->FirstTime <= key ? block : std::nullopt;
     }
 
     //! Decodes [startOffset, endOffset) and feeds the decoded bytes, in order, to
