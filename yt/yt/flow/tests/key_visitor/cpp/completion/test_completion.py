@@ -51,7 +51,7 @@ class Test(KeyVisitorTestBase):
             pipeline_binary_args={"--config": path},
         ):
             self.wait_pipeline_state("completed", timeout=240)
-            assert {row["key"] for row in self.get_output()} == {"old_negative", "old_positive"}
+            assert {row["key"] for row in self.get_output()} == {"old_negative", "old_positive", "missing"}
 
     @pytest.mark.authors(["mikari"])
     def test_external_timestamp_filter_invalid_schema_fails_job(self):

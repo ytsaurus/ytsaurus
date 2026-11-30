@@ -79,7 +79,7 @@ bool MatchesTimestampFilter(const TUnversionedValue& value, const TTimestampFilt
 {
     switch (value.Type) {
         case EValueType::Null:
-            return false;
+            return true;
         case EValueType::Int64:
             return !filter.UpperBound || value.Data.Int64 < 0 || static_cast<ui64>(value.Data.Int64) < *filter.UpperBound;
         case EValueType::Uint64:
@@ -97,17 +97,16 @@ std::string BuildTimestampFilterPredicate(
     TSelectPlaceholders* placeholders)
 {
     auto type = ValidateTimestampFilterColumn(filter, schema);
-    auto column = NQueryClient::NAst::FormatId(filter.Column);
-    auto present = Format("not is_null(%v)", column);
     if (!filter.UpperBound ||
         (type == EValueType::Int64 && *filter.UpperBound > static_cast<ui64>(std::numeric_limits<i64>::max())))
     {
-        return present;
+        return "true";
     }
     auto value = type == EValueType::Int64
         ? MakeUnversionedInt64Value(static_cast<i64>(*filter.UpperBound))
         : MakeUnversionedUint64Value(*filter.UpperBound);
-    return Format("(%v and %v < %v)", present, column, placeholders->Bind("time_filter_bound", value));
+    auto column = NQueryClient::NAst::FormatId(filter.Column);
+    return Format("(is_null(%v) or %v < %v)", column, column, placeholders->Bind("time_filter_bound", value));
 }
 
 TFuture<TTableSchemaPtr> GetOrFetchListingSchema(
