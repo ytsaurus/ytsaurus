@@ -1418,6 +1418,12 @@ void TDynamicPartitionSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TPartitionEphemeralState::ClearGracefulRebalance()
+{
+    PendingGracefulRebalanceWorkerAddress.reset();
+    DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+}
+
 void TPartitionEphemeralState::Register(TRegistrar registrar)
 {
     registrar.Parameter("previous_job_finish_reason", &TThis::PreviousJobFinishReason)

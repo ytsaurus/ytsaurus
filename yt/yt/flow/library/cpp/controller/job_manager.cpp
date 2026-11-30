@@ -709,8 +709,7 @@ public:
                     continue;
                 }
 
-                (*eph)->PendingGracefulRebalanceWorkerAddress = std::nullopt;
-                (*eph)->DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+                (*eph)->ClearGracefulRebalance();
 
                 const auto& workerGroup = GetOrCrash(Spec_->Computations, partition->ComputationId)->WorkerGroup;
                 auto balancerSpec = GetOrDefault(DynamicSpec_->JobManager->WorkerGroupOverride, workerGroup, DynamicSpec_->JobManager);
@@ -1014,8 +1013,7 @@ public:
                 .With("PartitionId", partitionId)
                 .With("TargetWorkerAddress", *targetWorkerAddress);
 
-            partitionState->PendingGracefulRebalanceWorkerAddress = std::nullopt;
-            partitionState->DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+            partitionState->ClearGracefulRebalance();
         }
     }
 
