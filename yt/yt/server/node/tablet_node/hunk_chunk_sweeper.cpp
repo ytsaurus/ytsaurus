@@ -86,7 +86,6 @@ private:
 
     std::atomic<bool> SchedulingInProgress_ = false;
 
-
     void OnBeginSlotScan()
     {
         auto guard = Guard(TaskSpinLock_);

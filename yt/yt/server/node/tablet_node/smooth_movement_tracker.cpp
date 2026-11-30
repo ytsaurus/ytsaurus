@@ -1131,7 +1131,7 @@ private:
 
         int reservedCount = tablet->ReservedDynamicStoreIdCount()[reason];
         if (reservedCount > 1) {
-            YT_TLOG_ALERT("Too many reserved dynamic stores for smooth movement on releasement attempt")
+            YT_TLOG_ALERT("Too many reserved dynamic stores for smooth movement on release attempt")
                 .With(tablet->GetLoggingTags())
                 .With("Count", reservedCount);
 

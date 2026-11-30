@@ -60,7 +60,6 @@ bool AreAllTabletSlotsEmpty(const TTabletNodeInfoPtr& nodeInfo)
     });
 }
 
-
 ////////////////////////////////////////////////////////////////////////////////
 
 TNodeTagManager::TNodeTagManager(
