@@ -350,9 +350,7 @@ bool TKeyVisitorStore::HasCurrentPassSweptNothing() const
 
 void TKeyVisitorStore::MarkCurrentPassFinal()
 {
-    // Replace rather than mutate: RemoteIntervals_ holds the very objects the buckets hold,
-    // so Sync's value diff would compare an interval against itself and never write the
-    // marker out. Flipping every interval at once also keeps CoalesceInplace happy, which
+    // Flipping every interval at once also keeps CoalesceInplace happy, which
     // merges only neighbours that agree on FinalPass.
     for (auto& bucket : Buckets_) {
         for (auto& slot : bucket.Intervals) {
@@ -427,7 +425,8 @@ void TKeyVisitorStore::Sync(NApi::IDynamicTableTransactionPtr transaction)
             if (slot.State != EIntervalState::Committed) {
                 continue;
             }
-            const auto& interval = slot.Interval;
+            // Later coalescing must not mutate the persisted snapshot.
+            const auto interval = CloneYsonStruct(slot.Interval);
             if (interval->Lower != MinKey()) {
                 newRemote.emplace(std::pair(interval->Lower, true), interval);
             }
