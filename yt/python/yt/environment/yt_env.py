@@ -48,7 +48,7 @@ import stat
 import sys
 import traceback
 from collections import defaultdict, namedtuple, OrderedDict
-from threading import RLock, Thread
+from threading import Lock, RLock, Thread
 
 logger = logging.getLogger("YtLocal")
 
@@ -317,6 +317,7 @@ class YTInstance(object):
 
         # Dictionary from service name to the list of processes.
         self._service_processes = defaultdict(list)
+        self._multidaemon_processes = ()
         # Dictionary from pid to tuple with Process and arguments
         self._pid_to_process = {}
         self._external_component_names = []
@@ -649,13 +650,11 @@ class YTInstance(object):
         return service_dirs
 
     def _wait_for_component(self, name, check_function, sync, max_wait_time=30):
-        def wait_function():
+        def wait_function(claim_pid=None):
             try:
                 self._wait_for(check_function, name, max_wait_time=max_wait_time)
             except YtError:
-                for process in self._service_processes[name]:
-                    if process is not None:
-                        self._dump_backtraces(process.pid)
+                self._on_wait_for_component_failed(name, claim_pid)
                 raise
 
         if sync:
@@ -894,10 +893,19 @@ class YTInstance(object):
 
     def synchronize(self, component=None):
         exceptions = []
+        claimed_pids = set()
+        dump_lock = Lock()
+
+        def claim_pid(pid):
+            with dump_lock:
+                if pid in claimed_pids:
+                    return False
+                claimed_pids.add(pid)
+                return True
 
         def run(func):
             try:
-                func()
+                func(claim_pid)
             except Exception as e:
                 exceptions.append(e)
 
@@ -1472,13 +1480,53 @@ class YTInstance(object):
 
             return p
 
-    def _dump_backtraces(self, pid):
-        gdb_path = gdb_binary()
-        if not shutil.which(gdb_path):
-            logger.warning("Cannot dump backtraces of process %s: gdb is not available (path: %s)", pid, gdb_path)
+    def _on_wait_for_component_failed(self, name, claim_pid):
+        if self.yt_config.enable_multidaemon:
+            processes = self._multidaemon_processes
+        else:
+            processes = self._service_processes[name]
+        for process in processes:
+            if process is None or process.poll() is not None:
+                continue
+            pid = process.pid
+            if claim_pid is not None and not claim_pid(pid):
+                continue
+            self._dump_kernel_stacks(pid)
+            self._dump_gdb_stacks(pid)
+
+    def _dump_kernel_stacks(self, pid):
+        if not sys.platform.startswith("linux"):
             return
 
+        task_dir = f"/proc/{pid}/task"
         try:
+            tids = os.listdir(task_dir)
+        except OSError as error:
+            logger.warning("Cannot list threads of process %s: %s", pid, error)
+            return
+
+        for tid in tids:
+            try:
+                with open(f"{task_dir}/{tid}/stack", encoding="utf-8", errors="replace") as stream:
+                    stack = stream.read().rstrip()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError as error:
+                logger.warning("Cannot read kernel stacks of process %s: %s", pid, error)
+                return
+            except OSError as error:
+                logger.warning("Cannot read kernel stack of process %s thread %s: %s", pid, tid, error)
+                continue
+            if stack:
+                logger.info("Process %s thread %s kernel stack:\n%s", pid, tid, stack)
+
+    def _dump_gdb_stacks(self, pid):
+        try:
+            gdb_path = gdb_binary()
+            if not shutil.which(gdb_path):
+                logger.warning("Cannot dump backtraces of process %s: gdb is not available (path: %s)", pid, gdb_path)
+                return
+
             gdb_output = subprocess.check_output(
                 [
                     gdb_path,
@@ -1487,11 +1535,17 @@ class YTInstance(object):
                     "--batch",
                     "-ex",
                     "thr apply all bt",
-                ])
+                ],
+                stderr=subprocess.STDOUT,
+                timeout=15,
+            )
         except Exception as error:
             # Best-effort diagnostics; a failure here must not mask the original error.
             logger.warning("Failed to dump backtraces of process %s: %s", pid, error)
-            return
+            gdb_output = getattr(error, "output", None)
+            if not gdb_output:
+                return
+            gdb_output = to_native_str(gdb_output, errors="replace")
         logger.info(f"Process {pid} backtraces:")
         for line in gdb_output.splitlines():
             logger.info(line)
@@ -2544,6 +2598,7 @@ class YTInstance(object):
         name = "multi"
         self._multi_start_time = utcnow()
         self.run_yt_component(name, self.config_paths[name], name=name)
+        self._multidaemon_processes = self._service_processes[name]
 
     def start_http_proxy(self, sync=True):
         self._run_builtin_yt_component("http-proxy", name="http_proxy")
