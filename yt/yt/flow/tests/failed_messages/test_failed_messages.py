@@ -98,6 +98,174 @@ class TestFailedMessages(FlowTestBase):
             del row["$tablet_index"]
         assert sorted(output, key=lambda row: row["event_id"]) == expected
 
+    def check_repair_and_discard(self):
+        import yt.yson as yson
+
+        failures = self.read_failures()
+        repaired_path = f"{self.pipeline_path}/repaired_messages"
+
+        def argument(row):
+            return {name: row[name.encode()] for name in ("computation_id", "message_id")}
+
+        def execute(action, args):
+            return self.client.flow_execute(self.pipeline_path, action + "-failed-message", flow_argument=args)
+
+        first, second = failures[:2]
+        event_id = first[b"diagnostic"][b"error"][b"attributes"][b"event_id"]
+        repair = argument(first)
+        repair["payload"] = {
+            "event_id": event_id,
+            "key": yson.YsonUint64(event_id % 5),
+            "value": 42,
+            "event_timestamp": yson.YsonUint64(EVENT_TIMESTAMP + event_id),
+        }
+        repair["event_timestamp"] = yson.YsonUint64(EVENT_TIMESTAMP + 1000)
+        invalid = dict(repair, payload=dict(repair["payload"], key=yson.YsonUint64((event_id + 1) % 5)))
+        with pytest.raises(yt.wrapper.YtError, match="preserve the grouping key"):
+            execute("repair", invalid)
+        for changed_identity in ({"stream_id": b"missing"}, {"computation_id": b"missing"}, {"message_id": b"missing"}):
+            with pytest.raises(yt.wrapper.YtError):
+                execute("repair", dict(repair, **changed_identity))
+        assert self.read_failures() == failures
+        assert list(self.client.select_rows(f"* from [{repaired_path}]")) == []
+
+        assert execute("repair", repair)["replay_status"] == "Queued"
+        after_repair = self.read_failures()
+        assert execute("repair", repair)["replay_status"] == "Queued"
+        assert self.read_failures() == after_repair
+        repaired = list(
+            self.client.select_rows(f"* from [{repaired_path}]", format=yt.wrapper.format.YsonFormat(encoding=None))
+        )
+        assert len(repaired) == 1
+        for name in (b"computation_id", b"stream_id", b"key", b"message_id", b"stream_spec_id"):
+            assert repaired[0][name] == first[name]
+        assert repaired[0][b"event_timestamp"] == EVENT_TIMESTAMP + 1000
+        assert repaired[0][b"payload"] != first[b"payload"]
+        with pytest.raises(yt.wrapper.YtError):
+            execute("discard", argument(first))
+        with pytest.raises(yt.wrapper.YtError):
+            execute("repair", dict(repair, event_timestamp=yson.YsonUint64(EVENT_TIMESTAMP + 1001)))
+        assert self.read_failures() == after_repair
+
+        assert execute("discard", argument(second))["replay_status"] == "Discarded"
+        after_discard = self.read_failures()
+        assert execute("discard", argument(second))["replay_status"] == "Discarded"
+        assert self.read_failures() == after_discard
+        changed = {row[b"message_id"]: row for row in after_discard}
+        assert changed[first[b"message_id"]][b"repair_payload"] == repaired[0][b"payload"]
+        for original in (first, second):
+            row = changed[original[b"message_id"]]
+            assert row[b"payload"] == original[b"payload"]
+            assert row[b"diagnostic"] == original[b"diagnostic"]
+            assert row[b"replay_attempts"] == 0
+        for action in ("repair", "discard"):
+            permission = self.client.flow_execute(
+                self.pipeline_path,
+                "get-command-required-permission",
+                flow_argument={"command": action + "-failed-message"},
+            )
+            assert permission == {"permission": ["write"]}
+
+        removed = dict(first)
+        removed[b"computation_id"] = b"removed_computation"
+        self.client.insert_rows(
+            f"{self.pipeline_path}/failed_messages",
+            [removed],
+            format=yt.wrapper.format.YsonFormat(encoding=None),
+        )
+        assert execute("discard", argument(removed))["replay_status"] == "Discarded"
+        assert execute("discard", argument(removed))["replay_status"] == "Discarded"
+
+        third = failures[2]
+        duplicate_key = dict(third)
+        duplicate_key[b"key"] = [yson.YsonUint64(100)]
+        duplicate_stream = dict(third)
+        duplicate_stream[b"stream_id"] = b"removed_stream"
+        self.client.insert_rows(
+            f"{self.pipeline_path}/failed_messages",
+            [duplicate_key, duplicate_stream],
+            format=yt.wrapper.format.YsonFormat(encoding=None),
+        )
+        before_ambiguous_action = self.read_failures()
+        for action in ("repair", "discard"):
+            selector = argument(third)
+            if action == "repair":
+                selector["payload"] = repair["payload"]
+            with pytest.raises(yt.wrapper.YtError, match="Several failed messages match"):
+                execute(action, selector)
+        for filters in ({"stream_id": third[b"stream_id"]}, {"key": third[b"key"]}):
+            with pytest.raises(yt.wrapper.YtError, match="Several failed messages match"):
+                execute("discard", dict(argument(third), **filters))
+        assert self.read_failures() == before_ambiguous_action
+        assert (
+            list(
+                self.client.select_rows(f"* from [{repaired_path}]", format=yt.wrapper.format.YsonFormat(encoding=None))
+            )
+            == repaired
+        )
+        assert (
+            execute("discard", dict(argument(third), stream_id=duplicate_stream[b"stream_id"]))["replay_status"]
+            == "Discarded"
+        )
+        assert execute("discard", dict(argument(third), key=duplicate_key[b"key"]))["replay_status"] == "Discarded"
+        full_key = dict(argument(third), stream_id=third[b"stream_id"], key=third[b"key"])
+        assert execute("discard", full_key)["replay_status"] == "Discarded"
+        self.check_binary_action_selectors(failures[-1])
+
+    def check_binary_action_selectors(self, original):
+        import yt.yson as yson
+
+        event_id = original[b"diagnostic"][b"error"][b"attributes"][b"event_id"]
+        payload = {
+            "event_id": event_id,
+            "key": yson.YsonUint64(event_id % 5),
+            "value": 42,
+            "event_timestamp": yson.YsonUint64(EVENT_TIMESTAMP + event_id),
+        }
+        repaired_path = f"{self.pipeline_path}/repaired_messages"
+        for action in ("repair", "discard"):
+            for selector in ("short", "stream", "key", "full"):
+                message_id = f"{action}-{selector}".encode() + b"\0\xff"
+                failure = dict(original)
+                failure[b"message_id"] = message_id
+                self.client.insert_rows(
+                    self.failed_messages,
+                    [failure],
+                    format=yt.wrapper.format.YsonFormat(encoding=None),
+                )
+                argument = {"computation_id": original[b"computation_id"], "message_id": message_id}
+                if selector in ("stream", "full"):
+                    argument["stream_id"] = original[b"stream_id"]
+                if selector in ("key", "full"):
+                    argument["key"] = original[b"key"]
+                if action == "repair":
+                    argument.update(payload=payload, event_timestamp=yson.YsonUint64(EVENT_TIMESTAMP + 1000))
+                expected_status = "Queued" if action == "repair" else "Discarded"
+                result = self.client.flow_execute(
+                    self.pipeline_path, action + "-failed-message", flow_argument=argument
+                )
+                assert result == {"replay_status": expected_status}
+                failed = next(row for row in self.read_failures() if row[b"message_id"] == message_id)
+                assert failed[b"replay_status"] == expected_status.encode()
+                assert failed[b"replay_action"] == action.capitalize().encode()
+                assert failed[b"payload"] == original[b"payload"]
+                repaired = [
+                    row
+                    for row in self.client.select_rows(
+                        f"* from [{repaired_path}]", format=yt.wrapper.format.YsonFormat(encoding=None)
+                    )
+                    if row[b"message_id"] == message_id
+                ]
+                if action == "repair":
+                    assert len(repaired) == 1
+                    for name in (b"computation_id", b"stream_id", b"key", b"stream_spec_id"):
+                        assert repaired[0][name] == original[name]
+                    assert repaired[0][b"event_timestamp"] == EVENT_TIMESTAMP + 1000
+                    assert repaired[0][b"payload"] == failed[b"repair_payload"]
+                    assert repaired[0][b"payload"] != original[b"payload"]
+                else:
+                    assert repaired == []
+
     @pytest.mark.authors(["timoninmaxim"])
     @pytest.mark.parametrize("problems", [pytest.param(False, id="stable"), pytest.param(True, id="unstable")])
     def test_capture(self, problems):
@@ -166,3 +334,60 @@ class TestFailedMessages(FlowTestBase):
             wait(read_specs_and_stop_pipeline, timeout=120, ignore_exceptions=True)
             self.wait_pipeline_state("stopped", timeout=120)
             self.check_results(EVENT_COUNT, stream_specs, flow_core_target)
+            if not problems:
+                self.check_repair_and_discard()
+
+
+@pytest.mark.authors(["timoninmaxim"])
+@pytest.mark.parametrize("action", ["repair", "discard"])
+@pytest.mark.parametrize("selector", ["short", "stream", "key", "full"])
+def test_failed_message_cli_preserves_binary_values(monkeypatch, action, selector):
+    from yt.cli import yt_binary
+    import yt.yson as yson
+
+    calls = []
+    monkeypatch.setattr(
+        yt_binary.yt,
+        "flow_execute",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or {"replay_status": "Queued"},
+    )
+    monkeypatch.setattr(yt_binary, "print_to_output", lambda value: None)
+    arguments = [
+        "flow",
+        action + "-failed-message",
+        "//pipeline",
+        "--computation-id",
+        "capture",
+        "--message-id",
+        r'"id\x00\xff"',
+    ]
+    if selector in ("stream", "full"):
+        arguments += ["--stream-id", "input"]
+    if selector in ("key", "full"):
+        arguments += ["--key", r'["key\x00\xff";7u;]']
+    if action == "repair":
+        arguments += ["--payload", r'{key="key\x00\xff";value=7u;}', "--event-timestamp", "123"]
+    args = yt_binary._prepare_parser().parse_args(arguments)
+    kwargs = {
+        name: getattr(args, name)
+        for name in ("pipeline_path", "action", "computation_id", "stream_id", "key", "message_id")
+    }
+    if action == "repair":
+        kwargs.update(payload=args.payload, event_timestamp=args.event_timestamp)
+    args.func(**kwargs)
+    assert calls[0][1]["flow_command"] == action + "-failed-message"
+    result = calls[0][1]["flow_argument"]
+    assert result["message_id"] == b"id\0\xff"
+    if selector in ("key", "full"):
+        assert result["key"] == [b"key\0\xff", yson.YsonUint64(7)]
+        assert isinstance(result["key"][1], yson.YsonUint64)
+    else:
+        assert "key" not in result
+    if selector in ("stream", "full"):
+        assert result["stream_id"] == "input"
+    else:
+        assert "stream_id" not in result
+    if action == "repair":
+        assert result["payload"][b"key"] == b"key\0\xff"
+        assert result["event_timestamp"] == 123
+        assert isinstance(result["event_timestamp"], yson.YsonUint64)

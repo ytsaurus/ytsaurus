@@ -226,6 +226,8 @@ class FlowExecuteTestBase(FlowTestBase):
                 "update-worker",  # No test logic for this stub right now.
                 "get-worker-backtraces",  # Tested in working_pipeline_telemetry test.
                 "read-states",  # Tested in test_read_states.
+                "repair-failed-message",  # Tested in failed_messages.
+                "discard-failed-message",  # Tested in failed_messages.
                 "delete-states",  # Tested in test_delete_states.
                 "get-flow-core-target",
                 "set-flow-core-target",
