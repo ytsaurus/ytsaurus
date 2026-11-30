@@ -1,4 +1,5 @@
 import logging
+import struct
 import sys
 
 from types import SimpleNamespace
@@ -1821,6 +1822,31 @@ def test_boundary_comparison_preserves_signedness():
     assert len(client.calls) == 3
 
 
+@pytest.mark.parametrize("nan_boundary", [False, True], ids=["zero", "nan"])
+def test_equivalent_double_boundaries_do_not_trigger_reshard(nan_boundary):
+    table = "//pipeline/states"
+    (nan,) = struct.unpack(">d", bytes.fromhex("7ff8000000000042"))
+    if nan_boundary:
+        values = [1.0, nan, float("nan"), float("nan")]
+        installed_value = float("nan")
+    else:
+        values = [-1.0, 0.0, nan, -2.0, -0.0, float("nan"), float("nan"), float("nan")]
+        installed_value = -0.0
+    keys = [["queue", value] for value in values]
+    keys = read_back(keys)
+    request = plan_computation_key_table(["a"], {"a": keys}, table, tablet_count=2)
+    pivots = request.parameters["pivot_keys"]
+    original = yson.dumps(pivots, yson_format="binary")
+    installed = yson.loads(yson.dumps([[], ["a", ["queue", installed_value]]], yson_format="text"))
+    assert original != yson.dumps(installed, yson_format="binary")
+    client = FakeClient({f"{table}/@type": "table", f"{table}/@pivot_keys": installed})
+
+    apply_reshard_plans(client, [request])
+
+    assert client.calls == []
+    assert yson.dumps(pivots, yson_format="binary") == original
+
+
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_matching_canonical_log_only_retires_temporary_log(caplog, dry_run):
     table, log = "//pipeline/states", "//pipeline/states_log"
@@ -2027,3 +2053,74 @@ def test_cli_commit_and_dry_run_are_mutually_exclusive(monkeypatch):
     with pytest.raises(SystemExit) as error:
         get_args()
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "flags", [["--reshard-leases", "--no-reshard-leases"], ["--no-reshard-leases", "--reshard-leases"]]
+)
+def test_cli_leases_overrides_are_mutually_exclusive(monkeypatch, capsys, flags):
+    monkeypatch.setattr(sys, "argv", ["reshard_flow_tables", "--pipeline-path", "//pipeline", *flags])
+    with pytest.raises(SystemExit) as error:
+        get_args()
+    assert error.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", ["--spec-file", "--flow-view-file"])
+@pytest.mark.parametrize("target", [["--pipeline-path", "//pipeline"], ["--external-table", "//table"]])
+def test_cli_rejects_single_file(monkeypatch, capsys, option, target):
+    monkeypatch.setattr(sys, "argv", ["reshard_flow_tables", *target, option, "input.yson", "--commit"])
+    with pytest.raises(SystemExit) as error:
+        get_args()
+    assert error.value.code == 2
+    assert "--spec-file and --flow-view-file must be provided together" in capsys.readouterr().err
+
+
+def test_cli_files_require_pipeline_path(monkeypatch, capsys):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "reshard_flow_tables",
+            "--external-table",
+            "//table",
+            "--spec-file",
+            "spec.yson",
+            "--flow-view-file",
+            "view.yson",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        get_args()
+    assert error.value.code == 2
+    assert "--spec-file and --flow-view-file require --pipeline-path" in capsys.readouterr().err
+
+
+def test_empty_spec_still_plans_external_table(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "spec.yson"
+    path.write_bytes(b"{spec={};dynamic_spec={}}")
+    view_path = tmp_path / "view.yson"
+    view_path.write_bytes(b"{state={execution_spec={layout={partitions={}}}}}")
+    client = FakeClient({"//external/@type": "table", "//external/@tablet_count": 3})
+    monkeypatch.setattr(yt, "YtClient", lambda **kwargs: client)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "reshard_flow_tables",
+            "--pipeline-path",
+            "//pipeline",
+            "--spec-file",
+            str(path),
+            "--flow-view-file",
+            str(view_path),
+            "--external-table",
+            "//external",
+            "--tablet-count",
+            "5",
+        ],
+    )
+    with caplog.at_level(logging.INFO):
+        reshard_tables(get_args())
+    assert "//external: 3 => 5 tablets" in caplog.text
+    assert client.calls == []
