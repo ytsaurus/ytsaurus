@@ -1,12 +1,14 @@
 import argparse
 import functools
+import json
 import logging
+import math
 import sys
 import time
 
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
 from dataclasses import dataclass
+from itertools import groupby
 
 import yt.wrapper as yt
 from yt.wrapper import yson
@@ -49,6 +51,21 @@ def get_args():
     parser.add_argument("--proxy", type=str, required=False, default=None, help="YT proxy")
     parser.add_argument("--pipeline-path", type=str, required=False, default=None, help="path to the flow pipeline")
     parser.add_argument(
+        "--spec-file",
+        metavar="FILE",
+        help="read a local static pipeline spec (YSON, or JSON with a .json suffix)."
+        " Accepts the spec itself or a document with a spec field."
+        " Requires --flow-view-file and --pipeline-path; no controller calls are made",
+    )
+    parser.add_argument(
+        "--flow-view-file",
+        metavar="FILE",
+        help="read source keys from a saved full Flow View in YSON,"
+        " at /state/execution_spec/layout/partitions. Requires --spec-file and --pipeline-path;"
+        " no controller calls are made."
+        " JSON is not supported because it can lose source key types. Table attributes are still read from YT",
+    )
+    parser.add_argument(
         "--tablet-count",
         type=int,
         required=False,
@@ -85,6 +102,20 @@ def get_args():
         " attributes and re-attach it to the replication card. Writers see retryable commit errors"
         " for the duration of the swap; the pipeline does not have to be paused",
     )
+    leases = parser.add_mutually_exclusive_group()
+    leases.add_argument(
+        "--reshard-leases",
+        action="store_true",
+        default=None,
+        help="plan pipeline leases at full width without checking for rows. By default, empty leases use"
+        " one tablet (or the configured minimum); --table leases also forces full width",
+    )
+    leases.add_argument(
+        "--no-reshard-leases",
+        dest="reshard_leases",
+        action="store_false",
+        help="skip pipeline leases entirely, even with --table leases",
+    )
     parser.add_argument(
         "--external-table",
         action="append",
@@ -113,6 +144,11 @@ def get_args():
 
     if args.tablet_count <= 0:
         parser.error("--tablet-count must be positive")
+
+    if (args.spec_file is None) != (args.flow_view_file is None):
+        parser.error("--spec-file and --flow-view-file must be provided together")
+    if args.spec_file is not None and args.pipeline_path is None:
+        parser.error("--spec-file and --flow-view-file require --pipeline-path")
 
     if args.pipeline_path is None and not args.external_table:
         parser.error("at least one of --pipeline-path and --external-table is required")
@@ -146,14 +182,14 @@ def key_sort_value(key):
     layout at once, and int meets str at the same position."""
 
     def column_sort_value(column):
-        if isinstance(column, bool):
+        if isinstance(column, (bool, yson.YsonBoolean)):
             return (3, column)
         if isinstance(column, yson.YsonUint64):
             return (1, column)
         if isinstance(column, int):
             return (0, column)
         if isinstance(column, float):
-            return (2, column)
+            return (2, 1, 0) if math.isnan(column) else (2, 0, column)
         # A non-UTF-8 string column arrives as a YsonStringProxy, so unwrap every string kind
         # through get_bytes.
         if isinstance(column, (str, bytes, yson.YsonStringProxy)):
@@ -735,8 +771,20 @@ class TableReshardPlan:
 
 
 def layout_identity(layout):
+    def normalize(value):
+        if isinstance(value, dict):
+            return {key: normalize(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [normalize(item) for item in value]
+        if isinstance(value, float):
+            if math.isnan(value):
+                return math.nan
+            if float(value) == 0:
+                return 0.0
+        return value
+
     # Preserve signed/unsigned key types, but ignore YSON attributes on values.
-    return yson.dumps(dict(layout), yson_format="binary", ignore_inner_attributes=True)
+    return yson.dumps(normalize(layout), yson_format="binary", ignore_inner_attributes=True)
 
 
 def uniform_pivot_keys(tablet_count, schema):
@@ -964,6 +1012,10 @@ def plan_computation_key_table(
         raise ValueError(f"Tablet count must be positive for {table}")
     tablet_count = tablets_per_range(len(computations), tablet_count, min_tablet_count)
     computations = sorted(computations)
+    source_keys = {
+        computation_id: [next(group) for _, group in groupby(sorted(keys, key=key_sort_value), key=key_sort_value)]
+        for computation_id, keys in source_keys.items()
+    }
     tablet_counts = {}
     hash_computations = []
     for computation_id in computations:
@@ -975,6 +1027,19 @@ def plan_computation_key_table(
 
     shortfall = max(0, min_tablet_count - sum(tablet_counts.values()))
     if shortfall and not hash_computations:
+        for computation_id in computations:
+            extra = min(shortfall, max(1, len(source_keys[computation_id])) - tablet_counts[computation_id])
+            tablet_counts[computation_id] += extra
+            shortfall -= extra
+            if not shortfall:
+                break
+    if shortfall and not hash_computations:
+        if all(not source_keys[computation_id] for computation_id in computations):
+            logging.warning(
+                f"Skipping {table}: source keys are unknown and one tablet per source cannot satisfy"
+                f" min_tablet_count={min_tablet_count}. Rerun with source keys from a live or saved Flow View"
+            )
+            return None
         raise ValueError(
             f"Cannot honor min_tablet_count={min_tablet_count} for {table} without splitting rows" " of a source key"
         )
@@ -995,7 +1060,6 @@ def plan_computation_key_table(
             pivot_keys.append([])
         if computation_id in source_keys:
             keys = [[computation_id, key] for key in source_keys[computation_id]]
-            keys.sort(key=lambda item: (item[0], key_sort_value(item[1])))
             # Keep all rows for a source key within one tablet: splitting them would require
             # table-specific knowledge of the trailing key columns. Thus at most len(keys) nonempty
             # ranges are useful; choose their internal pivots at evenly spaced source keys.
@@ -1235,10 +1299,63 @@ def reshard_tables(args):
     )
 
 
-def plan_pipeline_tables(client, args):
-    spec = client.get_pipeline_spec(args.pipeline_path)
-    partitions = client.get_flow_view(args.pipeline_path, "/state/execution_spec/layout/partitions", cache=True)
+def read_static_spec_file(path):
+    with open(path, "rb") as stream:
+        document = yson.json_to_yson(json.load(stream)) if str(path).lower().endswith(".json") else yson.load(stream)
+    if not isinstance(document, dict):
+        raise ValueError(f"Expected a static pipeline spec in {path}")
+    spec = document.get("spec", document)
+    computations = spec.get("computations", {} if "spec" in document else None) if isinstance(spec, dict) else None
+    if not isinstance(computations, dict):
+        raise ValueError(f"Expected a computations map in the static pipeline spec in {path}")
+    for computation_id, computation in computations.items():
+        if not isinstance(computation, dict) or not computation.get("computation_class_name"):
+            raise ValueError(f"Missing computation_class_name for {computation_id!r} in {path}")
+    return spec
 
+
+def read_flow_view_partitions_file(path):
+    if str(path).lower().endswith(".json"):
+        raise ValueError("Save the Flow View as YSON to preserve source key types; JSON is not supported")
+    with open(path, "rb") as stream:
+        node = yson.load(stream)
+    for key in ("state", "execution_spec", "layout", "partitions"):
+        if not isinstance(node, dict) or key not in node:
+            raise ValueError(f"Expected /state/execution_spec/layout/partitions in the Flow View in {path}")
+        node = node[key]
+    if not isinstance(node, dict):
+        raise ValueError(f"Expected a partitions map in the Flow View in {path}")
+    return node
+
+
+def require_hash_column(computation):
+    schema = computation.get("group_by_schema")
+    if not schema:
+        raise ValueError("Expected non-empty group_by_schema")
+    column = schema[0]
+    column_type = column.get("type", column.get("type_v3"))
+    nullable = False
+    while isinstance(column_type, dict):
+        type_name = column_type.get("type_name")
+        if type_name == "optional" and not nullable:
+            nullable = True
+        elif type_name != "tagged":
+            column_type = type_name
+            break
+        column_type = column_type.get("item")
+    if column_type != "uint64":
+        raise ValueError("First column in group_by_schema must be a uint64 hash")
+
+
+def plan_pipeline_tables(client, args):
+    source_keys = {}
+    spec_file = getattr(args, "spec_file", None)
+    if spec_file is not None:
+        spec = read_static_spec_file(spec_file)
+        partitions = read_flow_view_partitions_file(args.flow_view_file)
+    else:
+        spec = client.get_pipeline_spec(args.pipeline_path)["spec"]
+        partitions = client.get_flow_view(args.pipeline_path, "/state/execution_spec/layout/partitions", cache=True)
     inputs = []
     outputs = []
     timers = []
@@ -1246,30 +1363,27 @@ def plan_pipeline_tables(client, args):
     computations = []
     key_visitor_streams = []
 
-    for computation_id, computation in spec["spec"]["computations"].items():
+    for computation_id, computation in spec.get("computations", {}).items():
         # Controllers built before key_visitor_streams was added to the spec omit the field.
-        if computation["input_stream_ids"] or computation.get("key_visitor_streams"):
-            assert computation[
-                "group_by_schema"
-            ], "Computation with input_stream_ids or key_visitor_streams should have non-empty group_by_schema"
-        if computation["input_stream_ids"]:
-            assert (
-                computation["group_by_schema"][0]["type"] == "uint64"
-            ), "First column in group_by_schema should have type equal to 'uint64' with hash value"
+        if computation.get("input_stream_ids"):
             inputs.append(computation_id)
-        if computation["output_stream_ids"]:
+        if computation.get("output_stream_ids"):
             outputs.append(computation_id)
-        if computation["timer_streams"]:
+        graph = computation.get("process_function_graph") or {}
+        if computation.get("timer_streams") or any(
+            node.get("timer_streams") for node in graph.get("nodes", {}).values()
+        ):
             timers.append(computation_id)
-        if computation["source_streams"]:
+        if computation.get("source_streams"):
             sources.append(computation_id)
+            # An unknown source key need not start with a uint64 hash.
+            source_keys[computation_id] = []
         for stream_id in computation.get("key_visitor_streams", {}):
             key_visitor_streams.append((computation_id, stream_id))
         computations.append(computation_id)
 
-    source_keys = defaultdict(list)
     for partition in partitions.values():
-        if "source_key" in partition:
+        if "source_key" in partition and partition["computation_id"] in source_keys:
             source_keys[partition["computation_id"]].append(partition["source_key"])
 
     path = args.pipeline_path
@@ -1279,6 +1393,15 @@ def plan_pipeline_tables(client, args):
         return configured_min_tablet_count(client, f"{path}/{table}") if ranges else 0
 
     plans = []
+    for computation_id in inputs:
+        if (
+            args.table in (None, "input_messages", "compact_input_messages")
+            or args.table == "states"
+            and computation_id not in source_keys
+            or args.table == "timers"
+            and computation_id in timers
+        ):
+            require_hash_column(spec["computations"][computation_id])
     if args.table is None or args.table == "input_messages":
         plans.append(plan_input_table(inputs, path, tablet_count, minimum("input_messages", inputs)))
     if args.table is None or args.table == "compact_input_messages":
@@ -1323,22 +1446,21 @@ def plan_pipeline_tables(client, args):
                 minimum("partition_transactions", computations),
             )
         )
-    if args.table is None or args.table == "leases":
+    reshard_leases = getattr(args, "reshard_leases", None)
+    if reshard_leases is not False and (args.table is None or args.table == "leases"):
         plans.append(
             plan_leases_table(
                 client,
                 computations,
                 path,
                 tablet_count,
-                infer_unused=args.table is None,
+                infer_unused=reshard_leases is None and args.table is None,
                 min_tablet_count=minimum("leases", computations),
             )
         )
     if args.table is None or args.table == "key_visitor_states":
         for computation_id in {computation_id for computation_id, _ in key_visitor_streams}:
-            assert (
-                spec["spec"]["computations"][computation_id]["group_by_schema"][0]["type"] == "uint64"
-            ), "First column in group_by_schema should have type equal to 'uint64' with hash value"
+            require_hash_column(spec["computations"][computation_id])
         plans.append(
             plan_key_visitor_states_table(
                 key_visitor_streams, path, tablet_count, minimum("key_visitor_states", key_visitor_streams)

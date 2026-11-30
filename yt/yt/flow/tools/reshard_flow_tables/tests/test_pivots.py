@@ -1,4 +1,7 @@
 import argparse
+import json
+import math
+import sys
 
 import pytest
 
@@ -6,6 +9,7 @@ from yt.wrapper import yson
 
 from yt.yt.flow.tools.reshard_flow_tables.lib import (
     computation_tablet_counts,
+    get_args,
     key_sort_value,
     plan_key_visitor_states_table,
     plan_leases_table,
@@ -13,6 +17,8 @@ from yt.yt.flow.tools.reshard_flow_tables.lib import (
     plan_pipeline_tables,
     plan_timer_page_meta_table,
     plan_timer_pages_table,
+    read_flow_view_partitions_file,
+    read_static_spec_file,
 )
 
 
@@ -54,6 +60,18 @@ def test_type_order_matches_yt():
     columns = ["string", True, 1.5, yson.YsonUint64(7), -3]
     keys = [[column] for column in columns]
     assert sort_keys(keys) == [[-3], [yson.YsonUint64(7)], [1.5], [True], ["string"]]
+
+
+def test_nan_sort_order_matches_yt():
+    keys = [[float("nan"), 2], [float("inf")], [float("nan"), 1], [-float("inf")], [0.0]]
+    ordered = sort_keys(keys)
+    assert ordered[:3] == [[-float("inf")], [0.0], [float("inf")]]
+    assert all(math.isnan(key[0]) for key in ordered[3:])
+    assert [key[1] for key in ordered[3:]] == [1, 2]
+    assert key_sort_value([float("nan"), 1]) == key_sort_value([float("nan"), 1])
+    assert key_sort_value([-0.0]) == key_sort_value([0.0])
+    assert key_sort_value([float("inf")]) < key_sort_value([float("nan")])
+    assert key_sort_value([float("nan")]) < key_sort_value([False])
 
 
 class FakeClient:
@@ -103,7 +121,7 @@ def test_populated_leases_table_is_planned_to_the_full_width():
     assert plan_leases_table(client, ["a", "b"], "//pipeline", 3) == FULL_WIDTH
 
 
-def test_explicitly_named_leases_table_is_planned_to_the_full_width_even_when_empty():
+def test_forced_leases_table_is_planned_to_the_full_width_even_when_empty():
     client = FakeClient([])
 
     assert plan_leases_table(client, ["a", "b"], "//pipeline", 3, infer_unused=False) == FULL_WIDTH
@@ -166,10 +184,11 @@ def test_key_visitor_states_table_of_a_pipeline_without_such_streams_is_skipped(
 
 
 class FakeSpecClient:
-    def __init__(self, computations, minimums=None):
+    def __init__(self, computations, minimums=None, partitions=None):
         self.computations = computations
         self.minimums = minimums or {}
         self.attribute_reads = []
+        self.partitions = partitions or {}
 
     def get(self, path, attributes=None):
         assert attributes == ["type", "tablet_balancer_config"]
@@ -180,10 +199,52 @@ class FakeSpecClient:
         return {"spec": {"computations": self.computations}}
 
     def get_flow_view(self, path, view, cache=False):
-        return {}
+        assert view == "/state/execution_spec/layout/partitions"
+        assert cache
+        return self.partitions
 
     def select_rows(self, query):
         return []
+
+
+@pytest.mark.parametrize(
+    "flags, rows, minimum, target, probe",
+    [
+        ([], [], 0, 1, True),
+        ([], [{}], 0, 6, True),
+        ([], None, 0, 6, True),
+        ([], [], 5, 6, True),
+        (["--reshard-leases"], [], 0, 6, False),
+        (["--reshard-leases"], None, 7, 8, False),
+        (["--table", "leases"], [], 0, 6, False),
+        (["--no-reshard-leases"], [{}], 0, None, False),
+        (["--no-reshard-leases"], None, 0, None, False),
+        (["--table", "leases", "--no-reshard-leases"], [{}], 0, None, False),
+        (["--table", "partition_states", "--reshard-leases"], [{}], 0, None, False),
+    ],
+)
+def test_cli_leases_policy(monkeypatch, flags, rows, minimum, target, probe):
+    monkeypatch.setattr(
+        sys, "argv", ["reshard_flow_tables", "--pipeline-path", "//pipeline", "--tablet-count", "3", *flags]
+    )
+    client = FakeSpecClient({"a": {}, "b": {}}, minimums={"//pipeline/leases/@": minimum})
+    queries = []
+
+    def select_rows(query):
+        queries.append(query)
+        if rows is None:
+            raise RuntimeError("no in-sync replicas")
+        return rows
+
+    monkeypatch.setattr(client, "select_rows", select_rows)
+    args = get_args()
+    plans = plan_pipeline_tables(client, args)
+    leases = [plan for plan in plans if isinstance(plan, tuple) and plan[0] == "//pipeline/leases"]
+    assert leases == ([] if target is None else [("//pipeline/leases", {"tablet_count": target, "uniform": True})])
+    assert queries == (["* FROM [//pipeline/leases] LIMIT 1"] if probe else [])
+    assert ("//pipeline/leases/@" in client.attribute_reads) == (target is not None)
+    if args.table != "leases":
+        assert any(isinstance(plan, tuple) and plan[0] == "//pipeline/partition_states" for plan in plans)
 
 
 def make_key_visitor_computation(first_column_type):
@@ -195,6 +256,328 @@ def make_key_visitor_computation(first_column_type):
         "key_visitor_streams": {"visit": {}},
         "group_by_schema": [{"name": "hash", "type": first_column_type}],
     }
+
+
+@pytest.fixture
+def empty_flow_view_file(tmp_path):
+    path = tmp_path / "view.yson"
+    path.write_bytes(b"{state={execution_spec={layout={partitions={}}}}}")
+    return path
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("suffix", ["yson", "json"])
+def test_empty_layout_plan_uses_files_without_contacting_controller(tmp_path, empty_flow_view_file, wrapped, suffix):
+    schema = yson.YsonList(
+        [{"name": "hash", "type_v3": {"type_name": "tagged", "tag": "hash", "item": {"type_name": "uint64"}}}]
+    )
+    schema.attributes = {"strict": True}
+    spec = {
+        "computations": {
+            "reader": {"computation_class_name": "Reader", "source_streams": {"queue": {}}},
+            "writer": {
+                "computation_class_name": "Writer",
+                "input_stream_ids": ["data"],
+                "group_by_schema": schema,
+            },
+        }
+    }
+    document = {"spec": spec, "dynamic_spec": {}} if wrapped else spec
+    path = tmp_path / f"pipeline.{suffix}"
+    path.write_bytes(yson.dumps(document) if suffix == "yson" else json.dumps(yson.yson_to_json(document)).encode())
+    client = FakeSpecClient({})
+
+    def unexpected_controller_call(*args, **kwargs):
+        pytest.fail("Unexpected controller call")
+
+    client.get_pipeline_spec = client.get_flow_view = unexpected_controller_call
+    args = argparse.Namespace(
+        spec_file=path,
+        flow_view_file=empty_flow_view_file,
+        pipeline_path="//pipeline",
+        tablet_count=2,
+        table="states",
+    )
+
+    (states,) = plan_pipeline_tables(client, args)
+    assert states.parameters["pivot_keys"] == [[], ["writer"], ["writer", [yson.YsonUint64(2**63)]]]
+    args.table = "compact_output_messages"
+    (output,) = plan_pipeline_tables(client, args)
+    assert output.parameters["pivot_keys"] == [[]]
+    client.minimums["//pipeline/compact_output_messages/@"] = 3
+    args.table = None
+    plans = plan_pipeline_tables(client, args)
+    assert states in plans
+    assert all(getattr(plan, "table", None) != output.table for plan in plans)
+
+
+def test_dynamic_spec_file_is_rejected_before_planning(tmp_path):
+    path = tmp_path / "dynamic.yson"
+    path.write_bytes(b"{computations={reader={parameters={}}}}")
+    with pytest.raises(ValueError, match="computation_class_name"):
+        read_static_spec_file(path)
+
+
+def test_spec_file_reshards_timer_tables_for_graph_node_timers(tmp_path, empty_flow_view_file):
+    path = tmp_path / "static.yson"
+    graph = {"nodes": {"node": {"timer_streams": {"timer": {}}}}}
+    computation = {"computation_class_name": "Graph", "process_function_graph": graph}
+    path.write_bytes(yson.dumps({"computations": {"graph": computation}}))
+    args = argparse.Namespace(
+        spec_file=path, flow_view_file=empty_flow_view_file, pipeline_path="//pipeline", tablet_count=2, table=None
+    )
+    plans = plan_pipeline_tables(FakeSpecClient({}), args)
+    tables = {plan[0] if isinstance(plan, tuple) else plan.table for plan in plans}
+    assert {"//pipeline/timers", "//pipeline/timer_pages", "//pipeline/timer_page_meta"} <= tables
+
+
+@pytest.mark.parametrize("local_files", [False, True])
+@pytest.mark.parametrize(
+    "source_keys",
+    [
+        [["queue", 0], ["queue", 1]],
+        [[yson.YsonUint64(0)], [yson.YsonUint64(1)]],
+        [[yson.make_byte_key(b"\x80")], [yson.make_byte_key(b"\xff")]],
+    ],
+)
+def test_plan_uses_actual_source_keys(tmp_path, monkeypatch, source_keys, local_files):
+    computations = {"reader": {"computation_class_name": "Reader", "source_streams": {"queue": {}}}}
+    partitions = {
+        "first": {"computation_id": "reader", "source_key": source_keys[0]},
+        "second": {"computation_id": "reader", "source_key": source_keys[1]},
+    }
+    client = FakeSpecClient(computations, partitions=partitions)
+    args = argparse.Namespace(pipeline_path="//pipeline", tablet_count=2, table="compact_output_messages")
+
+    def unexpected_controller_call(*args, **kwargs):
+        pytest.fail("Unexpected controller call")
+
+    for argument, method, document in [
+        ("spec_file", "get_pipeline_spec", {"computations": computations}),
+        (
+            "flow_view_file",
+            "get_flow_view",
+            {"state": {"execution_spec": {"layout": {"partitions": partitions}}}},
+        ),
+    ]:
+        if local_files:
+            path = tmp_path / f"{argument}.yson"
+            path.write_bytes(yson.dumps(document))
+            setattr(args, argument, path)
+            monkeypatch.setattr(client, method, unexpected_controller_call)
+
+    (request,) = plan_pipeline_tables(client, args)
+    expected = [[], ["reader", source_keys[1]]]
+    assert yson.dumps(request.parameters["pivot_keys"]) == yson.dumps(expected)
+
+
+@pytest.fixture(params=[False, True], ids=["live", "files"])
+def plan_from_view(request, tmp_path, monkeypatch):
+    def plan(computations, partitions, table="states", minimum=0, tablet_count=2):
+        client = FakeSpecClient(computations, minimums={f"//pipeline/{table}/@": minimum}, partitions=partitions)
+        args = argparse.Namespace(pipeline_path="//pipeline", tablet_count=tablet_count, table=table)
+        if request.param:
+            args.spec_file = tmp_path / "spec.yson"
+            args.flow_view_file = tmp_path / "view.yson"
+            args.spec_file.write_bytes(yson.dumps({"computations": computations}))
+            args.flow_view_file.write_bytes(
+                yson.dumps({"state": {"execution_spec": {"layout": {"partitions": partitions}}}})
+            )
+
+            def unexpected_controller_call(*args, **kwargs):
+                pytest.fail("Unexpected controller call")
+
+            monkeypatch.setattr(client, "get_pipeline_spec", unexpected_controller_call)
+            monkeypatch.setattr(client, "get_flow_view", unexpected_controller_call)
+        return plan_pipeline_tables(client, args)
+
+    return plan
+
+
+@pytest.mark.parametrize("table", ["states", "compact_output_messages"])
+@pytest.mark.parametrize(
+    "key_counts, minimum, expected_counts",
+    [([0, 3], 4, [1, 3]), ([1, 9], 8, [1, 7]), ([0, 4, 4], 9, [1, 4, 4])],
+)
+def test_source_minimum_uses_spare_keys(plan_from_view, table, key_counts, minimum, expected_counts):
+    computations = {
+        str(i): {"computation_class_name": "Reader", "source_streams": {"queue": {}}} for i in range(len(key_counts))
+    }
+    partitions = {
+        f"{i}-{key}": {"computation_id": str(i), "source_key": ["queue", key]}
+        for i, count in enumerate(key_counts)
+        for key in range(count)
+    }
+
+    (request,) = plan_from_view(computations, partitions, table, minimum)
+
+    pivots = request.parameters["pivot_keys"]
+    assert len(pivots) == minimum
+    assert computation_tablet_counts(pivots, computations) == dict(zip(computations, expected_counts))
+    for pivot in pivots:
+        if len(pivot) > 1:
+            assert pivot[1] in [["queue", key] for key in range(key_counts[int(pivot[0])])]
+
+
+@pytest.mark.parametrize("table", ["states", "compact_output_messages"])
+def test_duplicate_source_partitions_do_not_inflate_capacity(plan_from_view, table):
+    computations = {name: {"computation_class_name": "Reader", "source_streams": {"queue": {}}} for name in ["a", "b"]}
+    partitions = {
+        str(i): {"computation_id": "a", "source_key": ["queue", key]} for i, key in enumerate([2, 0, 1, 1, 2, 0])
+    }
+
+    (request,) = plan_from_view(computations, partitions, table, minimum=4)
+    assert request.parameters["pivot_keys"] == [[], ["a", ["queue", 1]], ["a", ["queue", 2]], ["b"]]
+    with pytest.raises(ValueError, match="without splitting rows of a source key"):
+        plan_from_view(computations, partitions, table, minimum=5)
+
+
+def test_distinct_source_key_types_preserve_capacity(plan_from_view):
+    computations = {"a": {"computation_class_name": "Reader", "source_streams": {"queue": {}}}}
+    partitions = {
+        str(i): {"computation_id": "a", "source_key": [key]}
+        for i, key in enumerate([True, yson.YsonUint64(1), 1, True, yson.YsonUint64(1), 1])
+    }
+
+    (request,) = plan_from_view(computations, partitions, minimum=3)
+    expected = [[], ["a", [yson.YsonUint64(1)]], ["a", [True]]]
+    assert yson.dumps(request.parameters["pivot_keys"]) == yson.dumps(expected)
+
+
+@pytest.mark.parametrize("table", ["states", "compact_output_messages"])
+def test_nan_source_keys_are_sorted_and_deduplicated(plan_from_view, table):
+    computations = {name: {"computation_class_name": "Reader", "source_streams": {"queue": {}}} for name in ["a", "b"]}
+    partitions = {
+        str(i): {"computation_id": "a", "source_key": ["queue", key]}
+        for i, key in enumerate([2.0, float("nan"), 1.0, float("nan")])
+    }
+
+    (request,) = plan_from_view(computations, partitions, table, minimum=4)
+    pivots = request.parameters["pivot_keys"]
+    assert len(pivots) == 4
+    assert pivots[:2] == [[], ["a", ["queue", 2.0]]]
+    assert pivots[2][0] == "a"
+    assert pivots[2][1][0] == "queue"
+    assert math.isnan(pivots[2][1][1])
+    assert pivots[3] == ["b"]
+    with pytest.raises(ValueError, match="without splitting rows of a source key"):
+        plan_from_view(computations, partitions, table, minimum=5)
+
+
+@pytest.mark.parametrize("key_type", ["uint64", "string"])
+def test_old_source_keys_do_not_override_current_computation_role(plan_from_view, key_type):
+    computations = {
+        "a": {
+            "computation_class_name": "Writer",
+            "input_stream_ids": ["data"],
+            "group_by_schema": [{"name": "key", "type": key_type}],
+        }
+    }
+    partitions = {
+        "old-0": {"computation_id": "a", "source_key": ["queue", 0]},
+        "old-1": {"computation_id": "a", "source_key": ["queue", 1]},
+        "removed": {"computation_id": "removed", "source_key": ["queue", 2]},
+    }
+
+    if key_type == "string":
+        with pytest.raises(ValueError, match="uint64"):
+            plan_from_view(computations, partitions)
+    else:
+        (request,) = plan_from_view(computations, partitions)
+        expected = [[], ["a", [yson.YsonUint64(2**63)]]]
+        assert yson.dumps(request.parameters["pivot_keys"]) == yson.dumps(expected)
+
+
+def test_json_flow_view_is_rejected_before_planning(tmp_path):
+    with pytest.raises(ValueError, match="Save the Flow View as YSON"):
+        read_flow_view_partitions_file(tmp_path / "view.json")
+
+
+@pytest.mark.parametrize("table", ["states", "compact_output_messages"])
+def test_live_source_without_keys_is_not_split_by_hash(table):
+    client = FakeSpecClient({"reader": {"source_streams": {"queue": {}}}})
+    args = argparse.Namespace(pipeline_path="//pipeline", tablet_count=2, table=table)
+
+    (request,) = plan_pipeline_tables(client, args)
+    assert request.parameters["pivot_keys"] == [[]]
+    client.minimums[f"//pipeline/{table}/@"] = 2
+    assert plan_pipeline_tables(client, args) == []
+
+
+@pytest.mark.parametrize("partitions", [None, [], "invalid"])
+def test_flow_view_file_rejects_invalid_partitions(tmp_path, partitions):
+    path = tmp_path / "view.yson"
+    path.write_bytes(yson.dumps({"state": {"execution_spec": {"layout": {"partitions": partitions}}}}))
+    with pytest.raises(ValueError, match="partitions map"):
+        read_flow_view_partitions_file(path)
+
+
+@pytest.mark.parametrize("document", [{}, {"state": {}}, {"state": {"execution_spec": None}}])
+def test_flow_view_file_requires_full_view(tmp_path, document):
+    path = tmp_path / "view.yson"
+    path.write_bytes(yson.dumps(document))
+    with pytest.raises(ValueError, match="/state/execution_spec/layout/partitions"):
+        read_flow_view_partitions_file(path)
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "partition_states",
+        "partition_transactions",
+        "leases",
+        "timer_pages",
+        "timer_page_meta",
+        "compact_partition_output_messages",
+    ],
+)
+def test_string_group_key_does_not_block_unrelated_tables(tmp_path, empty_flow_view_file, table):
+    computation = {
+        "computation_class_name": "Writer",
+        "input_stream_ids": ["data"],
+        "output_stream_ids": ["output"],
+        "timer_streams": {"timer": {}},
+        "group_by_schema": [{"name": "key", "type": "string"}],
+    }
+    path = tmp_path / "spec.yson"
+    path.write_bytes(yson.dumps({"computations": {"writer": computation}}))
+    args = argparse.Namespace(
+        spec_file=path, flow_view_file=empty_flow_view_file, pipeline_path="//pipeline", tablet_count=2, table=table
+    )
+    assert len(plan_pipeline_tables(FakeSpecClient({}), args)) == 1
+
+
+@pytest.mark.parametrize("table", [None, "input_messages", "compact_input_messages", "states", "timers"])
+def test_string_group_key_is_rejected_for_hash_pivots(table):
+    client = FakeSpecClient(
+        {
+            "writer": {
+                "input_stream_ids": ["data"],
+                "timer_streams": {"timer": {}},
+                "group_by_schema": [{"name": "key", "type": "string"}],
+            }
+        }
+    )
+    args = argparse.Namespace(pipeline_path="//pipeline", tablet_count=2, table=table)
+    with pytest.raises(ValueError, match="uint64"):
+        plan_pipeline_tables(client, args)
+
+
+def test_wrapped_empty_spec_has_no_pipeline_tables(tmp_path, empty_flow_view_file):
+    path = tmp_path / "spec.yson"
+    path.write_bytes(b"{spec={};dynamic_spec={}}")
+    args = argparse.Namespace(
+        spec_file=path, flow_view_file=empty_flow_view_file, pipeline_path="//pipeline", tablet_count=2, table=None
+    )
+    assert plan_pipeline_tables(None, args) == []
+
+
+@pytest.mark.parametrize("document", [{"spec": {"computations": []}}, {"spec": None}, {"dynamic_spec": {}}, []])
+def test_invalid_spec_file_is_rejected(tmp_path, document):
+    path = tmp_path / "spec.yson"
+    path.write_bytes(yson.dumps(document))
+    with pytest.raises(ValueError, match="spec"):
+        read_static_spec_file(path)
 
 
 def plan_key_visitor_states(computations, table="key_visitor_states"):
@@ -226,7 +609,7 @@ def test_spec_without_key_visitor_streams_field_is_planned():
 
 
 def test_key_visitor_streams_require_a_uint64_hash_column():
-    with pytest.raises(AssertionError, match="uint64"):
+    with pytest.raises(ValueError, match="uint64"):
         plan_key_visitor_states({"comp": make_key_visitor_computation("string")})
 
 
