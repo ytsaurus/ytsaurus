@@ -11,6 +11,7 @@ SRCDIR(yt/chyt/tests/server)
 
 PY_SRCS(
     base.py
+    helpers.py
 )
 
 NO_CHECK_IMPORTS(base)
