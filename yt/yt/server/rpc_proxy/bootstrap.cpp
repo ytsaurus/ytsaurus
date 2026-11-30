@@ -27,6 +27,9 @@
 
 #include <yt/yt/ytlib/cell_master_client/cell_directory_synchronizer.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
+
 #include <yt/yt/ytlib/transaction_client/config.h>
 
 #include <yt/yt/ytlib/queue_client/registration_manager.h>
@@ -180,10 +183,13 @@ void TBootstrap::DoInitialize()
 
     ReconfigureMemoryLimits(Config_->MemoryLimits);
 
+    AccessLogger_ = NDynamicTableAccessLog::CreateAccessLogger(New<NDynamicTableAccessLog::TAccessLoggerConfig>());
+
     NApi::NNative::TConnectionOptions connectionOptions;
     connectionOptions.ConnectionInvoker = GetWorkerInvoker(ConnectionExecutionPoolName, DefaultExecutionTag);
     connectionOptions.RetryRequestQueueSizeLimitExceeded = Config_->RetryRequestQueueSizeLimitExceeded;
     connectionOptions.CreateQueueConsumerRegistrationManager = true;
+    connectionOptions.AccessLogger = AccessLogger_;
     Connection_ = NApi::NNative::CreateConnection(
         Config_->ClusterConnection,
         std::move(connectionOptions),
@@ -419,6 +425,7 @@ void TBootstrap::DoStart()
     YT_UNUSED_FUTURE(SignatureComponents_->StartRotation());
 
     QueryCorpusReporter_->Reconfigure(DynamicConfigManager_->GetConfig()->Api->QueryCorpusReporter);
+    AccessLogger_->Reconfigure(DynamicConfigManager_->GetConfig()->AccessLogger);
 
     if (Config_->DiscoveryService->Enable) {
         DiscoveryService_ = CreateDiscoveryService(
@@ -584,6 +591,7 @@ void TBootstrap::OnDynamicConfigChanged(
     RpcServer_->OnDynamicConfigChanged(newConfig->RpcServer);
 
     QueryCorpusReporter_->Reconfigure(newConfig->Api->QueryCorpusReporter);
+    AccessLogger_->Reconfigure(newConfig->AccessLogger);
 
     ReconfigureMemoryLimits(newConfig->MemoryLimits);
     MemoryUsageTracker_->Reconfigure(newConfig->MemoryTracker);

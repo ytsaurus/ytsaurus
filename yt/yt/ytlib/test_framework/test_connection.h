@@ -20,6 +20,8 @@
 #include <yt/yt/ytlib/chunk_client/medium_directory_synchronizer.h>
 #include <yt/yt/ytlib/chunk_client/chunk_replica_cache.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+
 #include <yt/yt/ytlib/hive/config.h>
 #include <yt/yt/ytlib/hive/cell_directory.h>
 #include <yt/yt/ytlib/hive/cell_directory_synchronizer.h>
@@ -222,6 +224,7 @@ public:
     MOCK_METHOD(void, RegisterShuffleService, (const std::string&), (override));
     MOCK_METHOD(NSignature::ISignatureGeneratorPtr, GetSignatureGenerator, (), (const, override));
     MOCK_METHOD(void, SetSignatureGenerator, (NSignature::ISignatureGeneratorPtr), (override));
+    MOCK_METHOD(const NDynamicTableAccessLog::IAccessLoggerPtr&, TryGetAccessLoggerIfEnabled, (), (override));
     MOCK_METHOD(NApi::NNative::IClientPtr, CreateNativeClient, (const NApi::NNative::TClientOptions& options), (override));
     MOCK_METHOD(NRpc::IChannelPtr, GetStickyOffshoreDataGatewayChannel, (), (override));
     MOCK_METHOD(const NRpc::IChannelPtr&, GetNonStickyOffshoreDataGatewayChannel, (), (override));

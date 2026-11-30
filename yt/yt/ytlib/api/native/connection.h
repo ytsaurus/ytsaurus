@@ -14,6 +14,8 @@
 
 #include <yt/yt/ytlib/chunk_client/public.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/public.h>
+
 #include <yt/yt/ytlib/node_tracker_client/public.h>
 
 #include <yt/yt/ytlib/job_prober_client/public.h>
@@ -215,6 +217,8 @@ struct IConnection
 
     virtual NSignature::ISignatureGeneratorPtr GetSignatureGenerator() const = 0;
     virtual void SetSignatureGenerator(NSignature::ISignatureGeneratorPtr generator) = 0;
+
+    virtual const NDynamicTableAccessLog::IAccessLoggerPtr& TryGetAccessLoggerIfEnabled() = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IConnection)
@@ -270,6 +274,11 @@ struct TConnectionOptions
 
     //! If set, used as connection's signature generator instead of dummy.
     NSignature::ISignatureGeneratorPtr SignatureGenerator;
+
+    //! If non-null and enabled, logs lookups and selects on dynamic tables.
+    //! This affects both the local connection and remote cluster connections.
+    //! When a read is redirected to a remote replica, both connections use the same logger.
+    NDynamicTableAccessLog::IAccessLoggerPtr AccessLogger;
 
     //! If true, creates a queue consumer registration manager for this connection.
     //! Otherwise, it is null and #GetQueueConsumerRegistrationManagerOrThrow throws.
