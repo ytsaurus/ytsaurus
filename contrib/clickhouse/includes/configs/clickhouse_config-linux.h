@@ -45,7 +45,7 @@
 #define USE_MSGPACK 1
 #define USE_ICU 1
 #define USE_MYSQL 0
-#define USE_RDKAFKA 0
+#define USE_RDKAFKA 1
 #define USE_AMQPCPP 0
 #define USE_NATSIO 0
 #define USE_EMBEDDED_COMPILER 0

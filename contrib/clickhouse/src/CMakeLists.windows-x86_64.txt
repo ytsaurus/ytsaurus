@@ -62,10 +62,13 @@ target_include_directories(contrib-clickhouse-src PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/contrib/pdqsort
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/includes/configs
   ${PROJECT_SOURCE_DIR}/contrib/libs/apache/avro/include/avro
+  ${PROJECT_SOURCE_DIR}/contrib/libs/cppkafka/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/double-conversion
   ${PROJECT_SOURCE_DIR}/contrib/libs/fastops
   ${PROJECT_SOURCE_DIR}/contrib/libs/libc_compat/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/libdivide
+  ${PROJECT_SOURCE_DIR}/contrib/libs/librdkafka/include
+  ${PROJECT_SOURCE_DIR}/contrib/libs/librdkafka/src
   ${PROJECT_SOURCE_DIR}/contrib/libs/lz4
   ${PROJECT_SOURCE_DIR}/contrib/libs/miniselect/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/msgpack/include
@@ -100,6 +103,7 @@ target_link_libraries(contrib-clickhouse-src PUBLIC
   libs-aws-sdk-cpp-aws-cpp-sdk-s3
   contrib-libs-cctz
   libs-cctz-tzdata
+  contrib-libs-cppkafka
   contrib-libs-croaring
   contrib-libs-double-conversion
   contrib-libs-farmhash
@@ -107,6 +111,7 @@ target_link_libraries(contrib-clickhouse-src PUBLIC
   contrib-libs-icu
   contrib-libs-libc_compat
   contrib-libs-libdivide
+  contrib-libs-librdkafka
   contrib-libs-lz4
   contrib-libs-metrohash
   contrib-libs-miniselect
@@ -1552,6 +1557,16 @@ target_sources(contrib-clickhouse-src PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/IStorageCluster.cpp
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/IndicesDescription.cpp
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/KVStorageUtils.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/Kafka/KafkaConfigLoader.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/Kafka/KafkaConsumer.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/Kafka/KafkaConsumer2.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/Kafka/KafkaProducer.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/Kafka/KafkaSettings.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/Kafka/KafkaSource.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/Kafka/StorageKafka.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/Kafka/StorageKafka2.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/Kafka/StorageKafkaUtils.cpp
+  ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/Kafka/parseSyslogLevel.cpp
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/KeyDescription.cpp
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/LiveView/StorageLiveView.cpp
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/src/Storages/MarkCache.cpp
@@ -2052,10 +2067,13 @@ target_include_directories(contrib-clickhouse-src.global PRIVATE
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/contrib/pdqsort
   ${PROJECT_SOURCE_DIR}/contrib/clickhouse/includes/configs
   ${PROJECT_SOURCE_DIR}/contrib/libs/apache/avro/include/avro
+  ${PROJECT_SOURCE_DIR}/contrib/libs/cppkafka/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/double-conversion
   ${PROJECT_SOURCE_DIR}/contrib/libs/fastops
   ${PROJECT_SOURCE_DIR}/contrib/libs/libc_compat/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/libdivide
+  ${PROJECT_SOURCE_DIR}/contrib/libs/librdkafka/include
+  ${PROJECT_SOURCE_DIR}/contrib/libs/librdkafka/src
   ${PROJECT_SOURCE_DIR}/contrib/libs/lz4
   ${PROJECT_SOURCE_DIR}/contrib/libs/miniselect/include
   ${PROJECT_SOURCE_DIR}/contrib/libs/msgpack/include
@@ -2090,6 +2108,7 @@ target_link_libraries(contrib-clickhouse-src.global PUBLIC
   libs-aws-sdk-cpp-aws-cpp-sdk-s3
   contrib-libs-cctz
   libs-cctz-tzdata
+  contrib-libs-cppkafka
   contrib-libs-croaring
   contrib-libs-double-conversion
   contrib-libs-farmhash
@@ -2097,6 +2116,7 @@ target_link_libraries(contrib-clickhouse-src.global PUBLIC
   contrib-libs-icu
   contrib-libs-libc_compat
   contrib-libs-libdivide
+  contrib-libs-librdkafka
   contrib-libs-lz4
   contrib-libs-metrohash
   contrib-libs-miniselect
