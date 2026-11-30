@@ -3100,7 +3100,7 @@ void TTablet::LoadReplicatedContent(const NProto::TReqReplicateTabletContent* re
         if (TEnumTraits<EDynamicStoreIdReservationReason>::IsKnownValue(reason)) {
             ReservedDynamicStoreIdCount_[reason] = count;
         } else {
-            YT_TLOG_ALERT("Replicated content concains nonzero reserved dynamic store count with unknown reason")
+            YT_TLOG_ALERT("Replicated content contains nonzero reserved dynamic store count with unknown reason")
                 .With(GetLoggingTags())
                 .With("Reason", reason)
                 .With("Count", count);

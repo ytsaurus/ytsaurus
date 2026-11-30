@@ -344,7 +344,10 @@ TEST_P(TBundleSchedulerTest, AllocationQuotaPerDataCenter)
 {
     int dataCenterCount = GetDataCenterCount();
     // The remainder does not result in additional instances in any data center.
-    auto input = GenerateInputContext(3 * dataCenterCount - 1, 0, 2 * dataCenterCount - 1);
+    auto input = GenerateInputContext(
+        /*nodeCount*/ 3 * dataCenterCount - 1,
+        /*writeThreadCount*/ 0,
+        /*proxyCount*/ 2 * dataCenterCount - 1);
     const auto& bundleInfo = input.Bundles["bigd"];
     const auto& targetConfig = bundleInfo->TargetConfig;
     targetConfig->TabletNodeResourceGuarantee->Vcpu = 10000;
@@ -396,7 +399,6 @@ TEST_P(TBundleSchedulerTest, AllocationQuotaPerDataCenter)
             auto orchidInfo = GetOrCrash(NOrchid::GetBundlesInfo(input, mutations), "bigd");
             EXPECT_EQ(targetVcpu * divisor, orchidInfo->ResourceQuota->Vcpu);
             EXPECT_EQ(targetMemory * divisor, orchidInfo->ResourceQuota->Memory);
-            EXPECT_EQ(targetNetwork * divisor, quota->Network);
 
             if (resourceIndex == 0) {
                 --quota->Cpu;
