@@ -5162,7 +5162,7 @@ private:
         }
 
         TMediumMap<std::vector<TNode*>> mediumToNodes;
-        for (auto [_, node] : nodeTracker->Nodes()) {
+        for (const auto& [_, node] : nodeTracker->Nodes()) {
             if (!IsObjectAlive(node)) {
                 continue;
             }
