@@ -32,7 +32,7 @@ target_compile_options(yt-flow-library-cpp-companion-resources-unittests PRIVATE
 target_link_libraries(yt-flow-library-cpp-companion-resources-unittests PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   cpp-testing-common

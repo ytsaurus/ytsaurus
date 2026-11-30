@@ -24,7 +24,7 @@ set_property(TARGET yt-flow-extensions-ydb-cpp-unittests PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-extensions-ydb-cpp-unittests PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

@@ -18,7 +18,7 @@ add_executable(cpp-integration-test-rpc-api)
 target_link_libraries(cpp-integration-test-rpc-api PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

@@ -35,7 +35,7 @@ target_link_libraries(yt-flow-examples-cpp-queue_static_table_export PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   extensions-static_table_export-process_function
   library-cpp-computation
   cpp-connectors-queue

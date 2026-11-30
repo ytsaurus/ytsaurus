@@ -33,7 +33,7 @@ target_include_directories(columnar_merge PRIVATE
 target_link_libraries(columnar_merge PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   yt-server-node
   server-lib-io
   yt-yt-ytlib

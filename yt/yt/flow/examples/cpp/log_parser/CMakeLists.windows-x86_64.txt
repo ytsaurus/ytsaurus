@@ -25,7 +25,7 @@ set_property(TARGET yt-flow-examples-cpp-log_parser PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-examples-cpp-log_parser PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-log_parser-lib
   library-cpp-computation

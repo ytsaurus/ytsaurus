@@ -18,7 +18,7 @@ add_executable(cuda_core_dump_simulator)
 target_link_libraries(cuda_core_dump_simulator PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
 )
 
