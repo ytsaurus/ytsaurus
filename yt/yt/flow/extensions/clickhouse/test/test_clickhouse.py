@@ -93,6 +93,7 @@ class TestClickHouseSink(FlowTestBase):
                 category LowCardinality(String),
                 code FixedString(4),
                 note Nullable(String),
+                source_partition Int64,
                 source String DEFAULT 'flow',
                 parity UInt8 MATERIALIZED seq % 2
             )
@@ -292,8 +293,14 @@ class TestClickHouseSink(FlowTestBase):
             problems=True,
             **self.shard_parameters(sharded),
         )
-        ids = self.read_back_ids()
-        assert len(set(ids)) == EXPECTED_COUNT
+        delivered = {
+            row
+            for shard in ("a1", "b1")
+            for row in self.cluster.clients[shard].execute(f"SELECT source_partition, seq FROM {DATABASE}.{TABLE}")
+        }
+        assert delivered == {
+            (partition, offset) for partition in range(PARTITION_COUNT) for offset in range(PARTITION_MESSAGE_COUNT)
+        }
 
     @pytest.mark.authors(["blinkov"])
     @pytest.mark.parametrize("problems", [False, True], ids=["stable", "unstable"])

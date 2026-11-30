@@ -256,14 +256,26 @@ DEFINE_REFCOUNTED_TYPE(TSinkSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TTimerSpec
+struct TTimerCondition
     : public NYTree::TYsonStruct
 {
     ETimeType TimeType{};
-    // By default - timer would use all InputStreams of Computation.
-    // But it could be overriden by specifically setting streams or "streams_with_delays"
+    TDuration Delay;
     std::optional<THashSet<TStreamId>> Streams;
     std::optional<THashMap<TStreamId, TDuration>> StreamsWithDelays;
+
+    REGISTER_YSON_STRUCT(TTimerCondition);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TTimerCondition);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TTimerSpec
+    : public TTimerCondition
+{
     bool DeduplicateEqualTimestamps{};
     // A swift timer is acknowledged once its tasks of #IOutputCollector::Add() complete. It requires disabled
     // DeduplicateEqualTimestamps and the in-memory timer store, and its trigger timestamp must not be ahead
@@ -306,6 +318,8 @@ struct TKeyVisitorStreamSpec
     // Null means all: every input and source stream of the computation; empty means nothing, so
     // the visitor may finalize right away.
     std::optional<THashSet<TStreamId>> UpstreamStreams;
+
+    TTimerConditionPtr TimeFilter;
 
     // Static — changing it invalidates persisted coverage intervals.
     int BucketCount{};
@@ -412,6 +426,8 @@ struct TInputOrderingSpec
 {
     ETimeType TimeType{};
     THashMap<TStreamId, TDuration> StreamDelays;
+    //! Higher value is more important; streams not listed have priority 0. Range [-15, 15].
+    THashMap<TStreamId, int> StreamPriorities;
 
     REGISTER_YSON_STRUCT(TInputOrderingSpec);
 
@@ -422,6 +438,21 @@ DEFINE_REFCOUNTED_TYPE(TInputOrderingSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TExternalStateTimestampSpec
+    : public NYTree::TYsonStruct
+{
+    std::string Column;
+    ETimestampFormat Format{};
+
+    REGISTER_YSON_STRUCT(TExternalStateTimestampSpec);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TExternalStateTimestampSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Spec entry for an external state manager bound to a name inside a computation.
 //! ``ExternalStateManagerClassName`` is ``TypeName<TManager>()`` looked up in
 //! ``TRegistry``; ``Parameters`` is the manager-specific YSON parameters.
@@ -429,6 +460,7 @@ struct TExternalStateManagerSpec
     : public NYTree::TYsonStruct
 {
     std::string ExternalStateManagerClassName;
+    TExternalStateTimestampSpecPtr Timestamp;
     //! When ``true`` (default), the framework preloads every message, timer and visit key of the
     //! epoch before each #DoProcess(); when ``false``, the computation preloads the keys it needs
     //! itself.
@@ -483,6 +515,7 @@ struct TExternalStateJoinerSpec
     : public NYTree::TYsonStruct
 {
     std::string ExternalStateJoinerClassName;
+    TExternalStateTimestampSpecPtr Timestamp;
     //! When set, the framework looks up this static resource (must implement
     //! #IYTClientProvider) and uses its #Get() as the joiner's YT client. The joiner's
     //! ``GetClient(cluster)`` ignores the ``cluster`` argument when this is set.
@@ -761,11 +794,6 @@ DEFINE_REFCOUNTED_TYPE(TFailureHandlerSpec);
 struct TPipelineSpec
     : public NYTree::TYsonStruct
 {
-    bool ValidateBinaryVersion{};
-    std::string BinaryVersion;
-    bool ValidateBinaryChecksum{};
-    std::string BinaryChecksum;
-
     THashMap<TComputationId, TComputationSpecPtr> Computations;
     THashMap<TResourceId, TResourceSpecPtr> Resources;
     THashMap<TStreamId, TStreamSpecPtr> Streams;
@@ -1060,6 +1088,9 @@ struct TDynamicComputationSpec
     //! Averaging window of the blocked-time shares reported in
     //! #TJobEntityLimitStatus::BlockedTimeShare.
     TDuration BlockedTimeWindow;
+
+    //! Input messages older than this by SystemTimestamp are processed first; zero disables the boost.
+    TDuration StaleInputBoostAge;
 
     //! Optional throttlers for the input batch.
     //! Before each Process step the computation draws its batch row count
@@ -1469,6 +1500,8 @@ struct TDynamicBufferStateManagerSpec
     //! Do not publish a new limit if it differs from the current one by less
     //! than this fraction (anti-oscillation); shrinks always publish.
     double V2PublishThreshold{};
+    //! Collect per-stream sizing details and expose them in the worker orchid.
+    bool EnableOrchidDiagnostics{};
 
     REGISTER_YSON_STRUCT(TDynamicBufferStateManagerSpec);
 

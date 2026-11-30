@@ -12,7 +12,7 @@
 
 #include <yt/yt/core/logging/log_manager.h>
 
-namespace NYT::NCellBalancer{
+namespace NYT::NCellBalancer {
 namespace {
 
 using namespace NYTree;

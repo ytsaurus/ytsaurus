@@ -517,6 +517,22 @@ DEFINE_REFCOUNTED_TYPE(TAllocationRequestState)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TStuckAllocation
+    : public NYTree::TYsonStruct
+{
+    std::string BundleName;
+    std::string InstanceType;
+    TAllocationRequestStatePtr AllocationState;
+
+    REGISTER_YSON_STRUCT(TStuckAllocation);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TStuckAllocation)
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TDeallocationRequestState
     : public NYTree::TYsonStruct
 {

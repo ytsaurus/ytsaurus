@@ -3,6 +3,7 @@
 #include "job_state/state_manager.h"
 
 #include <yt/yt/flow/library/cpp/common/external_state_manager.h>
+#include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/traverse.h>
@@ -110,7 +111,7 @@ TKeyVisitor::TKeyVisitor(
     , Throttler_(CreateReconfigurableThroughputThrottler(
         BuildThrottlerConfig(),
         Context_->Logger,
-        Context_->Profiler.WithPrefix("/throttler")))
+        Context_->Profiler.WithPrefix("/throttler").WithMemOnly()))
     , Logger(Context_->Logger)
     , Store_(New<TKeyVisitorStore>(
         Context_->ComputationId,
@@ -121,8 +122,8 @@ TKeyVisitor::TKeyVisitor(
         Logger))
     , ScanCapStallError_(Context_->StatusProfiler->ErrorState("/scan_cap_stall"))
     , BackgroundFillError_(Context_->StatusProfiler->ErrorState("/background_fill"))
-    , RegisteredCounter_(Context_->Profiler.Counter("/registered_count"))
-    , PersistedCounter_(Context_->Profiler.Counter("/persisted_count"))
+    , RegisteredCounter_(Context_->Profiler.WithMemOnly().Counter("/registered_count"))
+    , PersistedCounter_(Context_->Profiler.WithMemOnly().Counter("/persisted_count"))
 {
     YT_VERIFY(Context_->Spec);
 
@@ -139,6 +140,9 @@ TKeyVisitor::TKeyVisitor(
                 continue;
             }
             try {
+                if (Context_->Spec->TimeFilter) {
+                    manager->ValidateTimestampFilter();
+                }
                 manager->ValidateListable();
             } catch (const std::exception& ex) {
                 THROW_ERROR_EXCEPTION(
@@ -157,6 +161,9 @@ TKeyVisitor::TKeyVisitor(
                 continue;
             }
             try {
+                if (Context_->Spec->TimeFilter) {
+                    joiner->ValidateTimestampFilter();
+                }
                 joiner->ValidateListable();
             } catch (const std::exception& ex) {
                 THROW_ERROR_EXCEPTION(
@@ -208,6 +215,12 @@ void TKeyVisitor::Reconfigure(TDynamicKeyVisitorContextPtr dynamicContext)
     if (BackgroundFillExecutor_) {
         BackgroundFillExecutor_->SetPeriod(DynamicContext_->DynamicSpec->BackgroundFillPeriod);
     }
+}
+
+void TKeyVisitor::UpdateWatermarkState(TWatermarkStatePtr watermarkState)
+{
+    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
+    WatermarkState_ = std::move(watermarkState);
 }
 
 void TKeyVisitor::SetUpstreamCompleted()
@@ -452,6 +465,12 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
         IExternalStateJoinerPtr WeakJoiner;
     };
 
+    std::optional<TSystemTimestamp> timestampUpperBound;
+    if (Context_->Spec->TimeFilter) {
+        YT_VERIFY(WatermarkState_);
+        timestampUpperBound = ComputeTriggerWatermark(*WatermarkState_, Context_->TimeFilterCondition);
+    }
+
     std::vector<TSweptSource> sources;
     if (scanInternal) {
         NTables::IKeyStates::TTableKeyFilter filter;
@@ -462,7 +481,7 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
         filter.LowerKey = throttledRange.Lower;
         filter.UpperKey = throttledRange.Upper;
         sources.push_back({
-            .Keys = Context_->KeyStates->List(filter, maxRows, std::nullopt)
+            .Keys = Context_->StateManager->ListKeyStates(filter, maxRows, timestampUpperBound)
                 .AsUnique()
                 .Apply(BIND([] (NTables::IKeyStates::TListResult&& result) {
                     std::vector<TKey> keys;
@@ -478,6 +497,7 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
         IExternalStateManager::TFilter managerFilter;
         managerFilter.LowerKey = throttledRange.Lower;
         managerFilter.UpperKey = throttledRange.Upper;
+        managerFilter.TimestampUpperBound = timestampUpperBound;
         for (const auto& [name, manager] : Context_->StateManager->GetExternalStateManagers()) {
             if (externalNames && !externalNames->contains(name)) {
                 continue;
@@ -495,6 +515,7 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
         IExternalStateJoiner::TFilter joinerFilter;
         joinerFilter.LowerKey = throttledRange.Lower;
         joinerFilter.UpperKey = throttledRange.Upper;
+        joinerFilter.TimestampUpperBound = timestampUpperBound;
         for (const auto& [name, joiner] : Context_->StateManager->GetExternalStateJoiners()) {
             // Unlike a state manager, a joiner is swept only when explicitly named in
             // external_names or weak_external_names — scan-all never sweeps joiners. A

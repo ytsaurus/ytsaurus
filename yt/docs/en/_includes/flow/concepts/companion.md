@@ -120,7 +120,7 @@ Limitations of the C++ companion:
 - `AddFailedMessage` isn’t supported;
 - `TProcessFunctionContext` has only `InitContext`, `ComputationSpec`, `Logger` and `StatusProfiler` set. `ClientsCache`, `Invoker` and `RetryableClient` are `nullptr`;
 - an internal state must be declared in the computation's `internal_states` parameter, and its holder must support YSON serialization;
-- only the states of the current batch's keys are available. `PreloadKeyStates` loads nothing: the internal state of another key reads as the default value, and modifying it fails the batch;
+- mutable internal and external state is accessible only for keys of messages, timers, and visits in the current batch. Reading or erasing another key raises an error. The worker sends state with the batch. `PreloadKeyStates` only checks the requested keys and returns a completed future. The future succeeds for a batch key even if it has no stored value, and fails if any requested key is outside the batch;
 - `GetStreamSpecs()->ComputeKey()` can’t compute a key when `group_by_schema` has computed columns: a companion doesn’t evaluate expressions. The key arrives with the message — use `message->Key`;
 - external states are supported only as `TSimpleExternalState`;
 - output timers can only reference the key of one of the parent entities of the batch;
@@ -181,7 +181,9 @@ The standard `yt.rpc.client.*` metrics describe the RPCs to the companion: reque
 - `NYT::NFlow::NCompanion::TTransformCompanionComputation`: An implementation of [TTransformComputation](../../../flow/concepts/computation.md#ttransformcomputation) that delegates data processing to the companion process.
 - `NYT::NFlow::NCompanion::TTransformOrderedSourceCompanionComputation`: An implementation of [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation) that delegates data processing to the companion process.
 
-`TSwiftMapCompanionComputation` sends only messages to the companion and doesn’t support timers: a timer in the output fails the batch. `TTransformCompanionComputation` rejects a spec where an external state manager has `auto_preload = %false`: the companion receives states with the batch and can’t load them on demand.
+`TSwiftMapCompanionComputation` accepts only messages as input. Spec validation rejects any timer streams (`timer_streams`) or key-visitor streams (`key_visitor_streams`). A timer in the output fails the batch.
+
+`TTransformCompanionComputation` rejects a spec where an external state manager has `auto_preload = %false`: the companion receives states with the batch and can’t load them on demand.
 
 Two modes are available for a Source computation. `TSwiftOrderedSourceCompanionComputation` doesn’t materialize the output and requires deterministic processing without user state. `TTransformOrderedSourceCompanionComputation` materializes the output and commits it together with the internal state and the source offset in the epoch transaction. Choose it for non-deterministic processing or for working with internal state; the key of such a state is the source partition key. The spec limitations are the same as for [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation).
 

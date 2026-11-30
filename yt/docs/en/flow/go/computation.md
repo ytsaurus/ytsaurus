@@ -31,6 +31,8 @@ On the Go side, the choice of constructor doesn’t select `Swift` versus `Trans
 | `flow.NewRowSourceComputation(id, fn)` | `Source` | `TSwiftOrderedSourceCompanionComputation` or `TTransformOrderedSourceCompanionComputation` |
 | `flow.NewBatchSourceComputation(id, fn)` | `Source` | `TSwiftOrderedSourceCompanionComputation` or `TTransformOrderedSourceCompanionComputation` |
 
+To receive timers or key visits, use `TTransformCompanionComputation`. A spec for `TSwiftMapCompanionComputation` fails validation if it declares timer streams (`timer_streams`) or key-visitor streams (`key_visitor_streams`). See [companion computation types](../../flow/concepts/companion.md#computation-types).
+
 For a source, `TSwiftOrderedSourceCompanionComputation` is suitable only for deterministic processing without user state. If a SourceComputation uses [internal state](state.md) or non-deterministic logic, specify `TTransformOrderedSourceCompanionComputation` in the spec: the worker materializes the output and commits it together with the state and the source offset. The internal state key in such a computation is the source partition key.
 
 ## Creating a Computation {#computation}
@@ -199,7 +201,7 @@ The function from [WordCount](examples/wordcount.md) counts the occurrences of e
 | `flow.RowTimerFunction` | `OnTimer(ctx, rt, timer, out)` | `flow.Timer` |
 | `flow.RowVisitFunction` | `OnVisit(ctx, rt, visit, out)` | `flow.Visit` |
 
-This is how handler optionality is expressed in Go: a computation declares only the methods it needs. The worker delivers timers and visits according to the computation’s spec, and the Go SDK skips those whose handler isn’t implemented. User structures implement these interfaces on a pointer, so that the value isn’t copied when the methods are called; the `var _ flow.RowFunction = (*myFunction)(nil)` check fixes the contract at compile time.
+This is how handler optionality is expressed in Go: a computation declares only the methods it needs. For `TTransformCompanionComputation`, the worker delivers timers and visits according to the computation’s spec, and the Go SDK skips those whose handler isn’t implemented. User structures implement these interfaces on a pointer, so that the value isn’t copied when the methods are called; the `var _ flow.RowFunction = (*myFunction)(nil)` check fixes the contract at compile time.
 
 ```go
 type urlDownloadFunction struct{}
@@ -237,7 +239,7 @@ For complete examples, see [URL Downloader](examples/url_downloader.md) and [Wai
 
 ### BatchFunction {#batch-function}
 
-`flow.BatchFunction` receives the whole batch of messages that arrived from the [worker](../../flow/concepts/glossary.md#worker) in a single call of the `OnMessages` method. Timers and visits are handled by the `flow.BatchTimerFunction` (`OnTimers`) and `flow.BatchVisitFunction` (`OnVisits`) interfaces.
+`flow.BatchFunction` receives the whole batch of messages that arrived from the [worker](../../flow/concepts/glossary.md#worker) in a single call of the `OnMessages` method. For `TTransformCompanionComputation`, use the `flow.BatchTimerFunction` (`OnTimers`) and `flow.BatchVisitFunction` (`OnVisits`) interfaces to handle timers and visits.
 
 A batch corresponds to one worker request and may contain messages with different [keys](../../flow/concepts/glossary.md#key); per-key grouping, if needed, is done in user code (see [Companion](../../flow/concepts/companion.md#schema)).
 

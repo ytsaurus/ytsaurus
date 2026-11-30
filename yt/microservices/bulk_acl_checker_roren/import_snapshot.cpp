@@ -493,28 +493,30 @@ void MakeAclTreePipeline(
     const TString& output,
     const TPipeline& pipeline)
 {
-    pipeline
-    | YtRead<TInputMessage>(input)
-    | "BulkAclCheckerParDo" >> MakeParDo<TAclRowExtractor>()
-    | ParDo([](const TRowAfterMap& row) -> TKV<TString, TRowAfterMap> {
-        TKV<TString, TRowAfterMap> kv;
-        kv.Key() = row.Group;
-        kv.Value() = row;
-        return kv;
-    })
-    | GroupByKey()
-    | ParDo([](const TKV<TString, TInputPtr<TRowAfterMap>>& kv, TOutput<TOutputMessage>& output) {
-        TACLTrie trie = BuildTAclTrie(kv.Value());
-        TString data = NodeToYsonString(trie.Dump());
-        size_t partSize = 1024 * 1024;
-        for (size_t idx = 0; idx < data.size(); idx += partSize) {
-            TOutputMessage result;
-            result.SetIdx(idx);
-            result.SetPart(TString{data.begin() + idx, data.begin() + (idx + Min(partSize, data.size() - idx))});
-            output.Add(result);
-        }
-    })
-    | YtWrite(NYT::TRichYPath{output}.OptimizeFor(EOptimizeForAttr::OF_LOOKUP_ATTR), CreateTableSchema<TOutputMessage>());
+    pipeline | TGenericApplicator("ImportSnapshot", [&] (const TPCollection<void>& root) {
+        root
+        | YtRead<TInputMessage>(input)
+        | "BulkAclCheckerParDo" >> MakeParDo<TAclRowExtractor>()
+        | ParDo([](const TRowAfterMap& row) -> TKV<TString, TRowAfterMap> {
+            TKV<TString, TRowAfterMap> kv;
+            kv.Key() = row.Group;
+            kv.Value() = row;
+            return kv;
+        })
+        | GroupByKey()
+        | ParDo([](const TKV<TString, TInputPtr<TRowAfterMap>>& kv, TOutput<TOutputMessage>& output) {
+            TACLTrie trie = BuildTAclTrie(kv.Value());
+            TString data = NodeToYsonString(trie.Dump());
+            size_t partSize = 1024 * 1024;
+            for (size_t idx = 0; idx < data.size(); idx += partSize) {
+                TOutputMessage result;
+                result.SetIdx(idx);
+                result.SetPart(TString{data.begin() + idx, data.begin() + (idx + Min(partSize, data.size() - idx))});
+                output.Add(result);
+            }
+        })
+        | YtWrite(NYT::TRichYPath{output}.OptimizeFor(EOptimizeForAttr::OF_LOOKUP_ATTR), CreateTableSchema<TOutputMessage>());
+    });
 }
 
 // This function parses a string time to timestamp IN LOCAL timezone.

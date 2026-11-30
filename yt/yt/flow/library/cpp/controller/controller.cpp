@@ -16,7 +16,7 @@
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
-#include <yt/yt/flow/library/cpp/common/checksum.h>
+#include <yt/yt/flow/library/cpp/common/dynamic_spec.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/schema.h>
@@ -44,8 +44,6 @@
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/service_combiner.h>
 #include <yt/yt/core/ytree/virtual.h>
-
-#include <yt/yt/build/build.h>
 
 #include <library/cpp/iterator/concatenate.h>
 #include <library/cpp/yson/node/node_io.h>
@@ -790,43 +788,27 @@ private:
         return JobManager_ != nullptr;
     }
 
-    bool CheckBinaryCompatibility(const TFlowViewPtr& flowView) const
-    {
-        const bool isBinaryVersionValid = !flowView->State->ExecutionSpec->PipelineSpec->GetValue()->ValidateBinaryVersion ||
-            flowView->State->ExecutionSpec->PipelineSpec->GetValue()->BinaryVersion == GetVersion();
-        const bool isBinaryChecksumValid = !flowView->State->ExecutionSpec->PipelineSpec->GetValue()->ValidateBinaryChecksum ||
-            flowView->State->ExecutionSpec->PipelineSpec->GetValue()->BinaryChecksum == GetBinaryChecksum();
-        return isBinaryVersionValid && isBinaryChecksumValid;
-    }
-
     void CheckTargetState(const TFlowViewPtr& flowView) const
     {
         const auto& executionSpec = flowView->State->ExecutionSpec;
         const auto& dynamicSpec = executionSpec->DynamicPipelineSpec->GetValue();
-        if (CheckBinaryCompatibility(flowView)) {
-            if (executionSpec->PipelineState->GetValue() != EPipelineState::Completed && executionSpec->PipelineState->GetValue() != dynamicSpec->TargetState) {
-                switch (dynamicSpec->TargetState) {
-                    case EPipelineState::Completed:
-                        if (executionSpec->PipelineState->GetValue() != EPipelineState::Working) {
-                            executionSpec->PipelineState->TrySetValue(EPipelineState::Working, VersionProvider_);
-                        }
-                        break;
-                    case EPipelineState::Stopped:
-                        if (executionSpec->PipelineState->GetValue() != EPipelineState::Draining) {
-                            executionSpec->PipelineState->TrySetValue(EPipelineState::Draining, VersionProvider_);
-                        }
-                        break;
-                    default:
-                        if (executionSpec->PipelineState->GetValue() != EPipelineState::Pausing && executionSpec->PipelineState->GetValue() != EPipelineState::Stopped && executionSpec->PipelineState->GetValue() != EPipelineState::Completed) {
-                            executionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
-                        }
-                        break;
-                }
-            }
-        } else {
-            YT_TLOG_WARNING("Binary compatibility mismatch");
-            if (executionSpec->PipelineState->GetValue() != EPipelineState::Completed && executionSpec->PipelineState->GetValue() != EPipelineState::Paused && executionSpec->PipelineState->GetValue() != EPipelineState::Stopped) {
-                executionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
+        if (executionSpec->PipelineState->GetValue() != EPipelineState::Completed && executionSpec->PipelineState->GetValue() != dynamicSpec->TargetState) {
+            switch (dynamicSpec->TargetState) {
+                case EPipelineState::Completed:
+                    if (executionSpec->PipelineState->GetValue() != EPipelineState::Working) {
+                        executionSpec->PipelineState->TrySetValue(EPipelineState::Working, VersionProvider_);
+                    }
+                    break;
+                case EPipelineState::Stopped:
+                    if (executionSpec->PipelineState->GetValue() != EPipelineState::Draining) {
+                        executionSpec->PipelineState->TrySetValue(EPipelineState::Draining, VersionProvider_);
+                    }
+                    break;
+                default:
+                    if (executionSpec->PipelineState->GetValue() != EPipelineState::Pausing && executionSpec->PipelineState->GetValue() != EPipelineState::Stopped && executionSpec->PipelineState->GetValue() != EPipelineState::Completed) {
+                        executionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
+                    }
+                    break;
             }
         }
     }
@@ -1540,6 +1522,16 @@ private:
                     // stream so local bumps stay above them.
                     WaitFor(leader->InsertVersionBarrier())
                         .ThrowOnError();
+
+                    {
+                        // Recheck flags after a restart, including changes to spec defaults.
+                        auto current = PersistedStateManager_->RecoverDynamicSpec();
+                        auto refreshed = RefreshDynamicSpecPatchZeroDiff(current, leader->GetVersionProvider());
+                        if (refreshed->GetVersion() != current->GetVersion()) {
+                            PersistedStateManager_->PersistSpecs(std::nullopt, std::nullopt, refreshed, current->GetVersion());
+                            FlowViewKeeper_->SetSpecs(std::nullopt, refreshed);
+                        }
+                    }
 
                     YT_TLOG_INFO("Initialized. Sleep to WarmUp")
                         .With("WarmUpTime", Config_->WarmUpTime);

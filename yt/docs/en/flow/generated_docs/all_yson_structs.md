@@ -288,6 +288,8 @@ This file contains descriptions of all specs and configs used for {{product-name
 
 {% include [_](./NYT_NFlow_TExternalStateManagerSpec.md) %}
 
+{% include [_](./NYT_NFlow_TExternalStateTimestampSpec.md) %}
+
 {% include [_](./NYT_NFlow_TFailureHandlerSpec.md) %}
 
 {% include [_](./NYT_NFlow_TFetcherInJoinerSpec.md) %}
@@ -385,6 +387,8 @@ This file contains descriptions of all specs and configs used for {{product-name
 {% include [_](./NYT_NFlow_TThrottlerId.md) %}
 
 {% include [_](./NYT_NFlow_TThroughputSpec.md) %}
+
+{% include [_](./NYT_NFlow_TTimerCondition.md) %}
 
 {% include [_](./NYT_NFlow_TTimerSerializer.md) %}
 

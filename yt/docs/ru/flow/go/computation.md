@@ -31,6 +31,8 @@
 | `flow.NewRowSourceComputation(id, fn)` | `Source` | `TSwiftOrderedSourceCompanionComputation` или `TTransformOrderedSourceCompanionComputation` |
 | `flow.NewBatchSourceComputation(id, fn)` | `Source` | `TSwiftOrderedSourceCompanionComputation` или `TTransformOrderedSourceCompanionComputation` |
 
+Чтобы получать таймеры или визиты ключей, используйте `TTransformCompanionComputation`. Если в спеке `TSwiftMapCompanionComputation` заданы потоки таймеров (`timer_streams`) или визитов ключей (`key_visitor_streams`), проверка спеки завершится ошибкой. См. [типы компьютейшенов для работы с компаньонами](../../flow/concepts/companion.md#vidy-computation-ov-dlya-raboty-s-kompanonami).
+
 Для сорса `TSwiftOrderedSourceCompanionComputation` подходит только для детерминированной обработки без пользовательского стейта. Если SourceComputation использует [внутренний стейт](state.md) или недетерминированную логику, в спеке указывают `TTransformOrderedSourceCompanionComputation`: воркер материализует выход и фиксирует его вместе со стейтом и смещением источника. Ключ внутреннего стейта в таком компьютейшене — ключ партиции источника.
 
 ## Создание Computation {#computation}
@@ -199,7 +201,7 @@ func (*x2Mapper) OnMessage(
 | `flow.RowTimerFunction` | `OnTimer(ctx, rt, timer, out)` | `flow.Timer` |
 | `flow.RowVisitFunction` | `OnVisit(ctx, rt, visit, out)` | `flow.Visit` |
 
-Так в Go выражается опциональность обработчика: компьютейшен объявляет только те методы, которые ему нужны. Воркер доставляет таймеры и визиты согласно спеке компьютейшена, а Go SDK пропускает те, для которых соответствующий обработчик не реализован. Пользовательские структуры реализуют эти интерфейсы указателем, чтобы не копировать значение при вызове методов; проверка `var _ flow.RowFunction = (*myFunction)(nil)` фиксирует контракт во время компиляции.
+Так в Go выражается опциональность обработчика: компьютейшен объявляет только те методы, которые ему нужны. Для `TTransformCompanionComputation` воркер доставляет таймеры и визиты согласно спеке компьютейшена, а Go SDK пропускает те, для которых соответствующий обработчик не реализован. Пользовательские структуры реализуют эти интерфейсы указателем, чтобы не копировать значение при вызове методов; проверка `var _ flow.RowFunction = (*myFunction)(nil)` фиксирует контракт во время компиляции.
 
 ```go
 type urlDownloadFunction struct{}
@@ -237,7 +239,7 @@ func (*urlDownloadFunction) OnTimer(
 
 ### BatchFunction {#batch-function}
 
-`flow.BatchFunction` получает весь батч сообщений, пришедших от [воркера](../../flow/concepts/glossary.md#worker), одним вызовом метода `OnMessages`. Таймеры и визиты обрабатываются интерфейсами `flow.BatchTimerFunction` (`OnTimers`) и `flow.BatchVisitFunction` (`OnVisits`).
+`flow.BatchFunction` получает весь батч сообщений, пришедших от [воркера](../../flow/concepts/glossary.md#worker), одним вызовом метода `OnMessages`. В `TTransformCompanionComputation` для обработки таймеров и визитов используйте интерфейсы `flow.BatchTimerFunction` (`OnTimers`) и `flow.BatchVisitFunction` (`OnVisits`).
 
 Батч соответствует одному запросу воркера и может содержать сообщения с разными [ключами](../../flow/concepts/glossary.md#key); группировка по ключам при необходимости выполняется в пользовательском коде (см. [Companion](../../flow/concepts/companion.md#schema)).
 

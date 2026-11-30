@@ -119,7 +119,7 @@ Process function в компаньоне может брать в `Init` HTTP-к
 - не поддерживается `AddFailedMessage`;
 - в `TProcessFunctionContext` заполнены только `InitContext`, `ComputationSpec`, `Logger` и `StatusProfiler`. Поля `ClientsCache`, `Invoker` и `RetryableClient` равны `nullptr`;
 - внутренний стейт нужно объявить в параметре `internal_states` компьютейшена, а его holder должен поддерживать YSON-сериализацию;
-- доступны стейты только ключей текущего батча. `PreloadKeyStates` ничего не загружает: внутренний стейт другого ключа читается как значение по умолчанию, а его изменение приводит к ошибке обработки батча;
+- читать и удалять изменяемый внутренний и внешний стейт можно только для ключей сообщений, таймеров и визитов текущего батча. Обращение к другому ключу приводит к ошибке. Воркер передаёт стейт вместе с батчем. `PreloadKeyStates` только проверяет запрошенные ключи и возвращает уже завершённый future. Проверка проходит и для ключа батча без сохранённого значения. Если хотя бы один ключ вне батча, future содержит ошибку;
 - `GetStreamSpecs()->ComputeKey()` не вычисляет ключ, если в `group_by_schema` есть вычисляемые колонки: компаньон не вычисляет выражения. Ключ приходит вместе с сообщением — используйте `message->Key`;
 - внешние стейты поддерживаются только в виде `TSimpleExternalState`;
 - таймеры на выходе могут указывать только ключ одной из родительских сущностей батча;
@@ -180,7 +180,9 @@ Process function в компаньоне может брать в `Init` HTTP-к
 - `NYT::NFlow::NCompanion::TTransformCompanionComputation`: Реализация [TTransformComputation](../../../flow/concepts/computation.md#ttransformcomputation) делегирующая обработку данных процессу-компаньону.
 - `NYT::NFlow::NCompanion::TTransformOrderedSourceCompanionComputation`: Реализация [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation) делегирующая обработку данных процессу-компаньону.
 
-`TSwiftMapCompanionComputation` передаёт компаньону только сообщения и не поддерживает таймеры: таймер в выводе приводит к ошибке. `TTransformCompanionComputation` отклоняет спеку, в которой у менеджера внешнего стейта задано `auto_preload = %false`: компаньон получает стейты вместе с батчем и не может загрузить их по запросу.
+`TSwiftMapCompanionComputation` принимает на вход только сообщения. Если в спеке заданы потоки таймеров (`timer_streams`) или визитов ключей (`key_visitor_streams`), проверка спеки завершится ошибкой. Таймер на выходе приводит к ошибке обработки батча.
+
+`TTransformCompanionComputation` отклоняет спеку, в которой у менеджера внешнего стейта задано `auto_preload = %false`: компаньон получает стейты вместе с батчем и не может загрузить их по запросу.
 
 Для Source-компьютейшена доступны два режима. `TSwiftOrderedSourceCompanionComputation` не материализует выход и требует детерминированной обработки без пользовательского стейта. `TTransformOrderedSourceCompanionComputation` материализует выход и фиксирует его вместе с внутренним стейтом и смещением источника в транзакции эпохи. Его следует выбирать для недетерминированной обработки или работы с внутренним стейтом; ключом такого стейта служит ключ партиции источника. Ограничения спеки совпадают с [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation).
 

@@ -681,8 +681,9 @@ void TStrategyTreeConfig::Register(TRegistrar registrar)
     registrar.Parameter("testing_options", &TThis::TestingOptions)
         .DefaultNew();
 
+    // TODO(eshcherbin): Remove this option and always use OperationOnly.
     registrar.Parameter("scheduling_preemption_priority_scope", &TThis::SchedulingPreemptionPriorityScope)
-        .Default(EOperationPreemptionPriorityScope::OperationAndAncestors);
+        .Default(EOperationPreemptionPriorityScope::OperationOnly);
 
     registrar.Parameter("running_allocation_statistics_update_period", &TThis::RunningAllocationStatisticsUpdatePeriod)
         .Alias("running_job_statistics_update_period")
@@ -999,6 +1000,10 @@ void TTestingOptions::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("node_heartbeat_processing_delay", &TThis::NodeHeartbeatProcessingDelay)
         .Default();
+    registrar.Parameter("pause_node_heartbeats_before_state_check", &TThis::PauseNodeHeartbeatsBeforeStateCheck)
+        .Default(false);
+    registrar.Parameter("pause_node_heartbeats_after_state_check", &TThis::PauseNodeHeartbeatsAfterStateCheck)
+        .Default(false);
     registrar.Parameter("operation_scheduling_suspension_delay", &TThis::OperationSchedulingSuspensionDelay)
         .Default();
     registrar.Parameter("handle_nodes_attributes_delay", &TThis::HandleNodesAttributesDelay)

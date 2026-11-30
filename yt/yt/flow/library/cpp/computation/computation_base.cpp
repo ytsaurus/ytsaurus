@@ -44,6 +44,7 @@
 #include <yt/yt/flow/library/cpp/common/source.h>
 #include <yt/yt/flow/library/cpp/common/state_cache.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
+#include <yt/yt/flow/library/cpp/common/timestamp_statistics.h>
 
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
@@ -967,7 +968,6 @@ THashMap<TStreamId, TKeyVisitorPtr> TUniversalComputationBase::CreateKeyVisitors
     tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
 
     auto keyStatesDynamicSpec = New<TDynamicTableRequestSpec>();
-    auto keyStates = New<NTables::TKeyStates>(tableContext, keyStatesDynamicSpec);
     auto stateTable = New<NTables::TKeyVisitorStates>(tableContext, keyStatesDynamicSpec);
 
     const auto partitionRange = TKeyRange{
@@ -982,8 +982,14 @@ THashMap<TStreamId, TKeyVisitorPtr> TUniversalComputationBase::CreateKeyVisitors
         context->StreamId = streamId;
         context->Spec = streamSpec;
         context->PartitionRange = partitionRange;
-        context->KeyStates = keyStates;
         context->StateManager = StateManager_;
+        if (streamSpec->TimeFilter) {
+            auto watchedStreams = GetSpec()->InputStreamIds;
+            for (const auto& [sourceStreamId, sourceSpec] : GetSpec()->SourceStreams) {
+                watchedStreams.insert(sourceStreamId);
+            }
+            context->TimeFilterCondition = BuildTimerTriggerCondition(*streamSpec->TimeFilter, watchedStreams);
+        }
         context->KeyVisitorStates = stateTable;
         context->TimeProvider = GetTimeProvider();
         context->SerializedInvoker = GetContext()->SerializedInvoker;
@@ -1535,12 +1541,7 @@ TUniversalComputationBase::TRunIterationGuard TUniversalComputationBase::StartRu
     if (auto orderedSource = DynamicPointerCast<IOrderedSource>(ActiveSource_)) {
         sourceTimestamp = orderedSource->GetReadAlignmentTimestamp();
     }
-    auto priority = std::min(context->GetInputStabilizedEventTimestamp(), sourceTimestamp);
-    // InfinitySystemTimestamp means we don't have any information yet.
-    // So it's better to have top priority to get at least some data to process.
-    if (priority == InfinitySystemTimestamp) {
-        priority = ZeroSystemTimestamp;
-    }
+    auto priority = ComputeThrottlerPriority(context->GetInputOrderingKey(), sourceTimestamp);
     GetThrottlerFactory()->SetPriority(priority.Underlying());
 
     auto epochTraceContext = Tracer_->StartEpochTraceContext(++RunIteration_);
@@ -1563,6 +1564,9 @@ TUniversalComputationBase::TRunIterationGuard TUniversalComputationBase::StartRu
     }));
     // Apply pending state before any computation in this iteration.
     ApplyPendingStates();
+    for (const auto& [_, visitor] : KeyVisitors_) {
+        visitor->UpdateWatermarkState(GetWatermarkState());
+    }
     // Drop the previous epoch's number: a loop that mints none must not leak a stale one
     // into user code through IRuntimeContext.
     EpochUniqueSeqNo_.reset();
@@ -2074,6 +2078,9 @@ void TUniversalComputationBase::Run(const IComputationRunContextPtr& context)
     auto initTraceContextGuard = TTraceContextGuard(Tracer_->CreateInitTraceContext());
 
     ApplyPendingStates();
+    for (const auto& [_, visitor] : KeyVisitors_) {
+        visitor->UpdateWatermarkState(GetWatermarkState());
+    }
     InitSinks();
     DoPrepare(context);
     InitBufferWarmupState();
@@ -2390,8 +2397,8 @@ auto TUniversalComputationBase::CreateStreamMessageCounters(const NProfiling::TP
     {
         auto streamProfiler = profiler.WithTag("stream_id", streamId.Underlying());
         counters[streamId] = TStreamMessageCounters{
-            .TotalMessages = streamProfiler.Counter("/total"),
-            .LateMessages = streamProfiler.Counter("/late"),
+            .TotalMessages = streamProfiler.WithMemOnly().Counter("/total"),
+            .LateMessages = streamProfiler.WithMemOnly().Counter("/late"),
         };
     }
     return counters;

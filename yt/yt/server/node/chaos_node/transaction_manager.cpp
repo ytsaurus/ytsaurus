@@ -271,10 +271,7 @@ public:
 
         transaction->SetPersistentState(ETransactionState::Aborted);
 
-        RunAbortTransactionActions(
-            transaction,
-            options,
-            /*requireLegacyBehavior*/ false);
+        RunAbortTransactionActions(transaction, options);
 
         YT_TLOG_DEBUG("Transaction aborted")
             .With("TransactionId", transactionId)

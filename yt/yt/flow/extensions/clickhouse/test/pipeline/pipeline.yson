@@ -26,6 +26,7 @@
             "rows" = {
                 "schema" = [
                     {name = "id"; type = "string"; required = %true;};
+                    {name = "source_partition"; type = "int64"; required = %true;};
                     {name = "seq"; type = "int64"; required = %true;};
                     {name = "flag"; type = "boolean"; required = %true;};
                     {name = "category"; type = "string"; required = %true;};

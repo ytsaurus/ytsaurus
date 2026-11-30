@@ -83,7 +83,7 @@ TEST_P(TMemoryLimitBoundsTest, InclusiveAndOneSidedBounds)
     EXPECT_NO_THROW(upperBound->ValidateMemoryLimits(MakeLimits(0)));
     EXPECT_THROW_WITH_SUBSTRING(
         upperBound->ValidateMemoryLimits(MakeLimits(21)),
-        Format("Memory limit for category %Qv must be below 20, got 21", GetParam()));
+        Format("Memory limit for category %Qv must be at most 20, got 21", GetParam()));
 
     auto zeroBounds = MakeBounds(/*min*/ 0, /*max*/ 0);
     EXPECT_NO_THROW(zeroBounds->ValidateMemoryLimits(MakeLimits(0)));

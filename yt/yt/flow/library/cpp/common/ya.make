@@ -60,6 +60,7 @@ SRCS(
     stream_inflight_limits.cpp
     stream_spec_storage_state.cpp
     stream_spec_storage.cpp
+    timestamp_filter.cpp
     timestamp_statistics.cpp
     timer.cpp
     timer_page.cpp
@@ -74,6 +75,7 @@ SRCS(
 
 PEERDIR(
     yt/yt/flow/library/cpp/source_read_delay
+    yt/yt/flow/library/cpp/buffers
     yt/yt/flow/library/cpp/client
     yt/yt/flow/library/cpp/pipeline_tables
     yt/yt/flow/library/cpp/serializer

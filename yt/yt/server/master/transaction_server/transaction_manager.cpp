@@ -1372,7 +1372,7 @@ public:
 
         TTransactionContextGuard guard(Bootstrap_, transaction, /*commitTimestamp*/ std::nullopt);
         TransactionAborted_.Fire(transaction);
-        RunAbortTransactionActions(transaction, options, /*requireLegacyBehavior*/ false);
+        RunAbortTransactionActions(transaction, options);
 
         const auto& objectManager = Bootstrap_->GetObjectManager();
         for (const auto& entry : transaction->ExportedObjects()) {

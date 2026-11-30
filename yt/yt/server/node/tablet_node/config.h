@@ -688,6 +688,8 @@ struct TSmoothMovementTrackerDynamicConfig
 
     TDuration SourceTabletSnapshotEvictionTimeout;
 
+    TDuration BarrierTransactionAbortDelay;
+
     REGISTER_YSON_STRUCT(TSmoothMovementTrackerDynamicConfig);
 
     static void Register(TRegistrar registrar);

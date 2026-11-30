@@ -7,11 +7,14 @@
 || **Параметр** | **Описание** ||
 || `time_type` | **Тип**: [NYT::NFlow::ETimeType](./all_yson_structs#NYT_NFlow_ETimeType)
 **Значение по умолчанию**: `event_time`
-Используемый таймером тип времени: `event_time`, `system_time`, `real_time` ||
+Источник времени: `event_time`, `system_time` или `current_time`. ||
+|| `delay` | **Тип**: [TDuration](./all_yson_structs#TDuration)
+**Значение по умолчанию**: `0`
+Задержка, вычитаемая из watermark каждого отслеживаемого потока, если не задан `streams_with_delays`. Не применяется при `current_time`. ||
 || `streams` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`>>`
-Перечисление потоков, за которыми таймер следит. ||
+Отслеживаемые потоки. По умолчанию таймер использует свои зависимости по потокам, а key visitor — все входные потоки и источники computation. ||
 || `streams_with_delays` | **Тип**: `std::optional<THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, `[TDuration](./all_yson_structs#TDuration)`>>`
-Перечисление потоков, за которыми таймер следит с указанием индивидуальной задержки ||
+Отслеживаемые потоки с индивидуальными задержками. Заменяет `streams` и `delay`. Условие использует минимальный watermark после вычитания задержек; отсутствующий watermark считается нулевым. ||
 || `deduplicate_equal_timestamps` | **Тип**: `bool`
 **Значение по умолчанию**: `true`
 Включение логики дедупликации таймеров: при попытке создания таймера с тем же ключом и `trigger_timestamp`, останется только один, с меньшим значением `EventTimestamp` ||

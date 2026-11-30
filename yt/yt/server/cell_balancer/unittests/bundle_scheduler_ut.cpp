@@ -344,7 +344,10 @@ TEST_P(TBundleSchedulerTest, AllocationQuotaPerDataCenter)
 {
     int dataCenterCount = GetDataCenterCount();
     // The remainder does not result in additional instances in any data center.
-    auto input = GenerateInputContext(3 * dataCenterCount - 1, 0, 2 * dataCenterCount - 1);
+    auto input = GenerateInputContext(
+        /*nodeCount*/ 3 * dataCenterCount - 1,
+        /*writeThreadCount*/ 0,
+        /*proxyCount*/ 2 * dataCenterCount - 1);
     const auto& bundleInfo = input.Bundles["bigd"];
     const auto& targetConfig = bundleInfo->TargetConfig;
     targetConfig->TabletNodeResourceGuarantee->Vcpu = 10000;
@@ -396,7 +399,6 @@ TEST_P(TBundleSchedulerTest, AllocationQuotaPerDataCenter)
             auto orchidInfo = GetOrCrash(NOrchid::GetBundlesInfo(input, mutations), "bigd");
             EXPECT_EQ(targetVcpu * divisor, orchidInfo->ResourceQuota->Vcpu);
             EXPECT_EQ(targetMemory * divisor, orchidInfo->ResourceQuota->Memory);
-            EXPECT_EQ(targetNetwork * divisor, quota->Network);
 
             if (resourceIndex == 0) {
                 --quota->Cpu;
@@ -658,7 +660,10 @@ TEST_P(TBundleSchedulerTest, AllocationProgressTrackStaledAllocation)
 
     EXPECT_EQ(0, std::ssize(mutations.NewDeallocations));
     EXPECT_EQ(0, std::ssize(mutations.NewAllocations));
-    EXPECT_EQ(0u, mutations.ChangedStates.count("bigd"));
+
+    const auto& state = GetOrCrash(mutations.ChangedStates, bundleName);
+    EXPECT_TRUE(state->NodeAllocations.empty());
+    EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.NewStuckAllocations));
 
     EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.AlertsToFire));
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "stuck_instance_allocation");
@@ -1574,8 +1579,9 @@ TEST_P(TBundleSchedulerTest, ProxyAllocationProgressTrackStaledAllocation)
     EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.AlertsToFire));
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "stuck_instance_allocation");
 
-    // BundleController state did not change
-    EXPECT_EQ(0u, mutations.ChangedStates.count("bigd"));
+    const auto& state = GetOrCrash(mutations.ChangedStates, "bigd");
+    EXPECT_TRUE(state->ProxyAllocations.empty());
+    EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.NewStuckAllocations));
 }
 
 TEST_P(TBundleSchedulerTest, ProxyCreateNewDeallocations)

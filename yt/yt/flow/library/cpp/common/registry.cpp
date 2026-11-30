@@ -39,6 +39,15 @@ using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+// The companion receives the original resource parameters and interprets them at initialization.
+constexpr TStringBuf CompanionResourceClassName = "NYT::NFlow::NCompanion::TCompanionResource";
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 TRegistry::TRegistry()
     : Logger(TLogger("FlowRegistry"))
 { }
@@ -423,6 +432,10 @@ void TRegistry::ValidateResourceSpec(const TResourceSpecPtr& spec) const
         "Resource %Qv declares file providers, but its controller does not support file provider discovery; derive the controller from TResourceControllerBase",
         typeName);
     descriptor.ValidateSpec(*spec);
+    if (typeName != CompanionResourceClassName) {
+        auto parameters = descriptor.ParametersFactory();
+        parameters->Load(spec->Parameters);
+    }
     for (const auto& [_, fileProviderSpec] : spec->FileProviders) {
         ValidateFileProviderSpec(fileProviderSpec);
     }
@@ -682,6 +695,11 @@ std::vector<TError> TRegistry::ValidatePipelineSpecParseability(
         return errors;
     }
     auto unrecognized = ConvertTo<IMapNodePtr>(pipelineSpec->GetRecursiveUnrecognized());
+    // Older controllers persisted these top-level fields even when validation was disabled.
+    // TODO(timoninmaxim): Remove this filter in February 2027.
+    for (const auto* key : {"binary_version", "validate_binary_version", "binary_checksum", "validate_binary_checksum"}) {
+        unrecognized->RemoveChild(key);
+    }
 
     for (const auto& [computationName, computationSpec] : pipelineSpec->Computations) {
         try {
@@ -783,7 +801,22 @@ std::vector<TError> TRegistry::ValidatePipelineSpecParseability(
 
     for (const auto& [resourceId, resourceSpec] : pipelineSpec->Resources) {
         try {
-            for (const auto& [name, fileProviderSpec] : resourceSpec->FileProviders) {
+            const auto& descriptor = GetResourceDescriptor(resourceSpec->ResourceClassName);
+            if (resourceSpec->ResourceClassName != CompanionResourceClassName) {
+                ValidateParameters(
+                    "static_pipeline_spec",
+                    Format("/resources/%v/parameters", resourceId),
+                    descriptor.ParametersFactory,
+                    resourceSpec->Parameters,
+                    &errors,
+                    unrecognized);
+            }
+        } catch (const std::exception& exception) {
+            errors.push_back(TError(exception));
+        }
+
+        for (const auto& [name, fileProviderSpec] : resourceSpec->FileProviders) {
+            try {
                 ValidateFileProviderSpec(fileProviderSpec);
                 ValidateParameters(
                     "static_pipeline_spec",
@@ -792,9 +825,9 @@ std::vector<TError> TRegistry::ValidatePipelineSpecParseability(
                     fileProviderSpec->Parameters,
                     &errors,
                     unrecognized);
+            } catch (const std::exception& exception) {
+                errors.push_back(TError(exception));
             }
-        } catch (const std::exception& exception) {
-            errors.push_back(TError(exception));
         }
     }
 

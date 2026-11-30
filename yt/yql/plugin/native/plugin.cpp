@@ -644,6 +644,9 @@ public:
         }
         sqlSettings.SyntaxVersion = 1;
         sqlSettings.V0Behavior = NSQLTranslation::EV0Behavior::Disable;
+        for (const auto& flag : dynamicConfig->GatewaysConfig.GetSqlCore().GetTranslationFlags()) {
+            sqlSettings.Flags.insert(flag);
+        }
 
         if (!program->ParseSql(sqlSettings)) {
             return TClustersResult{
@@ -1390,6 +1393,7 @@ private:
         }
 
         NYql::NProto::TDqConfig dqConfig;
+        dqConfig.SetHost("localhost");
         dqConfig.SetPort(DqManagerConfig_->GrpcPort);
         dqConfig.SetOpenSessionTimeoutMs(TDuration::Minutes(60).MilliSeconds());
         dqConfig.SetRequestTimeoutMs(TDuration::Max().MilliSeconds());
@@ -1585,6 +1589,9 @@ private:
         }
         sqlSettings.SyntaxVersion = 1;
         sqlSettings.V0Behavior = NSQLTranslation::EV0Behavior::Disable;
+        for (const auto& flag : dynamicConfig->GatewaysConfig.GetSqlCore().GetTranslationFlags()) {
+            sqlSettings.Flags.insert(flag);
+        }
 
         return {program, sqlSettings};
     }
