@@ -580,6 +580,53 @@ TEST_F(TKeyVisitorStoreTest, InitDoesNotLoadNeighbourPartitionEdgeRows)
     EXPECT_EQ(backend->GetRowCount(), 4) << "all four persisted rows survive untouched";
 }
 
+TEST_F(TKeyVisitorStoreTest, PersistedIntervalBoundsFollowCoalescing)
+{
+    auto backend = MakeBackend();
+    auto store = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 1, backend);
+    WaitFor(store->Init())
+        .ThrowOnError();
+    store->MarkBuffered(MakeUintKeyRange(10, 20), TSystemTimestamp(100));
+    store->MarkCommitted(MakeUintKeyRange(10, 20));
+    store->Sync(/*transaction*/ nullptr);
+
+    store->MarkBuffered(MakeUintKeyRange(20, 30), TSystemTimestamp(200));
+    store->MarkCommitted(MakeUintKeyRange(20, 30));
+    store->Sync(/*transaction*/ nullptr);
+
+    auto rows = WaitFor(backend->ReadAll({.ComputationId = ComputationId}))
+        .ValueOrThrow();
+    ASSERT_EQ(rows.size(), 2u);
+    for (const auto& [key, value] : rows) {
+        auto interval = NYTree::ConvertTo<TKeyVisitorIntervalPtr>(value);
+        EXPECT_EQ(interval->Lower, MakeUintKey(10));
+        EXPECT_EQ(interval->Upper, MakeUintKey(30));
+    }
+}
+
+TEST_F(TKeyVisitorStoreTest, CoalescedOpenEndedCoverageSurvivesRestart)
+{
+    auto backend = MakeBackend();
+    TKeyRange range{MakeUintKey(10), MaxKey()};
+    auto store = MakeStore(range, /*bucketCount*/ 1, backend);
+    WaitFor(store->Init())
+        .ThrowOnError();
+    store->MarkBuffered(MakeUintKeyRange(10, 20), TSystemTimestamp(100));
+    store->MarkCommitted(MakeUintKeyRange(10, 20));
+    store->Sync(/*transaction*/ nullptr);
+
+    TKeyRange tail{MakeUintKey(20), MaxKey()};
+    store->MarkBuffered(tail, TSystemTimestamp(200));
+    store->MarkCommitted(tail);
+    ASSERT_TRUE(store->IsAllCommitted());
+    store->Sync(/*transaction*/ nullptr);
+
+    auto resumed = MakeStore(range, /*bucketCount*/ 1, backend);
+    WaitFor(resumed->Init())
+        .ThrowOnError();
+    EXPECT_TRUE(resumed->IsAllCommitted());
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NFlow
