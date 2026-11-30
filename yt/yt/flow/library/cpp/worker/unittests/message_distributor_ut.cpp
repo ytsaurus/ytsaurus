@@ -65,6 +65,13 @@ TRoutedTask MakeRoutedTask(TTaskParameters parameters, TTaskKey key = {})
     return TRoutedTask{.Task = {.Id = key.TaskId, .AlignmentTimestamp = key.AlignmentTimestamp, .Message = New<TOutputMessage>(std::move(message), MakeStreamSpecStorage(parameters.Stream, schema))}};
 }
 
+void SendTask(const TWorkerConnectionPtr& connection, TRoutedTask task)
+{
+    std::deque<TRoutedTask> tasks;
+    tasks.push_back(std::move(task));
+    connection->Send(std::move(tasks));
+}
+
 auto MakeQueuedTaskIterateFunction(const TSourceJobTaskQueues& queues)
 {
     return [&] (auto&& callback) {
@@ -485,8 +492,8 @@ TEST(TMessageDistributorTest, WorkerConnectionLiveDuplicateDies)
         duplicateTask.DestinationJobId = destinationJob;
         duplicateTask.Task.SourceJobId = sourceJob;
 
-        connection->Send(std::move(firstTask));
-        connection->Send(std::move(duplicateTask));
+        SendTask(connection, std::move(firstTask));
+        SendTask(connection, std::move(duplicateTask));
         WaitFor(connection->StopJob(destinationJob).AsVoid()).ThrowOnError();
     };
 
@@ -548,8 +555,8 @@ TEST(TMessageDistributorTest, WorkerConnectionDedupAdoptsLiveSuccessor)
         flag->store(true);
     });
 
-    connection->Send(std::move(predecessorTask));
-    connection->Send(std::move(successorTask));
+    SendTask(connection, std::move(predecessorTask));
+    SendTask(connection, std::move(successorTask));
 
     // StopJob runs on the serialized invoker after both DoSend calls and returns the surviving task.
     // AsVoid()/WaitFor blocks for it without copying the move-only result; GetOrCrash then moves it out.
