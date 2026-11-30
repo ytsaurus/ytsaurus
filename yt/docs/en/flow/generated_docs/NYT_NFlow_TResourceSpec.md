@@ -21,7 +21,7 @@ Named file providers of the resource. The controller attaches a file snapshot to
 Resources that this resource depends on. Mirrors the structure of `required_resource_ids` from `Computation`. ||
 || `required_capabilities` | **Type**: `THashMap<std::string, long>`
 **Default value**: `{}`
- ||
+Amount of each worker capability required by one instance of this resource. The worker rejects a load if a required capability is missing or the resources a job needs together, including their dependencies, exceed the worker's total capacity. Shared dependencies count once. If capacity is temporarily in use, loading waits until the instances holding enough of it have been destroyed. ||
 || `preload_required` | **Type**: `bool`
 **Default value**: `false`
  ||

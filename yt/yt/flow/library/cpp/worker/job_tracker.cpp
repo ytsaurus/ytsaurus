@@ -643,6 +643,7 @@ private:
         context->Profiler = WorkerProfiler();
         context->StatusProfiler = Context_->StatusProfiler->WithPrefix("/resource_manager");
         context->IsController = false;
+        context->Capabilities = Context_->Capabilities;
         return CreateResourceManager(std::move(context));
     }
 

@@ -38,6 +38,7 @@ struct TJobTrackerContext
     IJobDirectoryPtr JobDirectory;
     //! Groups this worker belongs to; select the per-group buffer pool overrides.
     std::vector<TWorkerGroupId> WorkerGroups;
+    THashMap<std::string, ssize_t> Capabilities;
     NObjectClient::TCellTag ClockClusterTag;
     NYT::NHttp::IClientPtr HttpClient;
     NYT::NHttp::IClientPtr HttpsClient;

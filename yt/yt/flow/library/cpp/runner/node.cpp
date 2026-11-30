@@ -612,6 +612,7 @@ private:
 
         auto jobTrackerContext = New<NWorker::TJobTrackerContext>();
         jobTrackerContext->WorkerNodeInfo = NodeInfo_;
+        jobTrackerContext->Capabilities = workerCapabilities;
         jobTrackerContext->ClientsCache = CommonYTConnector_->GetClientsCache();
         jobTrackerContext->PipelinePath = Config_->Path;
         jobTrackerContext->PipelinePath.SetCluster(Config_->ClusterUrl);
