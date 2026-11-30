@@ -67,7 +67,9 @@ struct TInputBufferDiagnostics
     i64 ReadyBytes{};
     //! Raw bytes.
     i64 NotPersistedBytes{};
-    //! Room granted to the offers: max(0.9 * limit - used, 0).
+    //! Room granted to the offers: max(0.9 * limit - used, 0), but at least 1 for an
+    //! empty buffer with a positive limit, so the first bucket of a fresh offer is
+    //! granted.
     i64 InflatedFreeBytes{};
     i64 OfferingConnectionCount{};
     //! Includes the announced backlog.

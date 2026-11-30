@@ -746,6 +746,11 @@ void TInputBuffer::RecalculateStreamLimits(TStreamState& streamState, bool colle
     streamState.LastRecalculatedLimitBytes = inflatedLimitBytes;
     // Do not allocate small share of buffer to reduce retransmits.
     i64 inflatedFreeBytes = std::max<i64>(inflatedLimitBytes * 0.9 - inflatedUsedBytes, 0);
+    // An empty buffer with a positive limit grants the first bucket of a fresh
+    // offer: one free byte is enough for the fresh-offer rule.
+    if (inflatedUsedBytes == 0 && inflatedLimitBytes > 0) {
+        inflatedFreeBytes = std::max<i64>(inflatedFreeBytes, 1);
+    }
 
     if (diagnostics) {
         diagnostics->RecalculationInstant = TInstant::Now();

@@ -35,6 +35,7 @@ DEFINE_ENUM(EBufferLimitDecision,
     (SpeculativeScale)
     (PoolRoom)
     (ResidentMinusOne)
+    (JobGuarantee)
     (HysteresisKeptPrevious)
 );
 

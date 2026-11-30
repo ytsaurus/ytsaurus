@@ -1445,7 +1445,11 @@ struct TDynamicBufferStateManagerSpec
         //! several listed groups takes the max: the pool reflects the memory the
         //! worker actually has, so the largest claim wins.
         THashMap<TWorkerGroupId, NYTree::TSize> WorkerGroupFairSharePoolOverrides;
+        //! Minimal limit of every non-override stream. In V2 it is granted on top
+        //! of FairSharePool.
         NYTree::TSize JobGuarantee;
+        //! Per-stream cap of the sizing; the effective cap is max(JobLimit,
+        //! JobGuarantee), and explicit JobOverrides may exceed both.
         NYTree::TSize JobLimit;
         //! Upper cap on buffered time. V2 may use a shorter automatic per-stream
         //! duration; legacy outputs may probe up to an equal share of half
@@ -1482,8 +1486,9 @@ struct TDynamicBufferStateManagerSpec
     //! or the automatic window when enabled) is raised by announced input backlog
     //! or, for a producing output without automatic window selection, by its equal
     //! share of half the worker pool; demand-backed limits are allocated before
-    //! speculative probes.
-    //! Σissued ≤ pool on both sides.
+    //! speculative probes. Every non-override stream is issued at least
+    //! job_guarantee on top of the pool, so per side
+    //! Σissued ≤ pool + N_streams × job_guarantee.
     bool EnableV2{};
     //! Target buffered time as a count of epochs (the BDP floor is this many
     //! epochs of demand): headroom for speed and latency spikes.
@@ -1492,13 +1497,19 @@ struct TDynamicBufferStateManagerSpec
     //! disabled if a producer's announced backlog over-reports the sustainable rate.
     bool V2UseOfferedRate{};
     //! Minimal grant for a stream with pending backlog; must fit the largest message.
+    //! An oversubscribed pool may scale it down to the side's JobGuarantee, which is
+    //! the hard minimum. For a stream without an override and without pool
+    //! contention, the guaranteed minimum is
+    //! min(max(V2Floor, JobGuarantee), max(JobLimit, JobGuarantee)).
     NYTree::TSize V2Floor;
     //! Headroom multiplies by this factor per manage tick while utilization is high.
     double V2HeadroomGrowthFactor{};
     //! Utilization above this grows headroom; below half of it, headroom decays.
     double V2HighUtilizationThreshold{};
     //! Do not publish a new limit if it differs from the current one by less
-    //! than this fraction (anti-oscillation); shrinks always publish.
+    //! than this fraction (anti-oscillation); shrinks always publish. Growth also
+    //! publishes regardless of it for an explicit override, for a limit below
+    //! JobGuarantee and for a backlogged limit below V2Floor.
     double V2PublishThreshold{};
     //! Collect per-stream sizing details and expose them in the worker orchid.
     bool EnableOrchidDiagnostics{};
