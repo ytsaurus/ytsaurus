@@ -4694,7 +4694,7 @@ private:
                 continue;
             }
 
-            // Fast path: transaction abort has  already been requested.
+            // Fast path: transaction abort has already been requested.
             if (transaction->GetTransientState() == ETransactionState::TransientAbortPrepared) {
                 continue;
             }
