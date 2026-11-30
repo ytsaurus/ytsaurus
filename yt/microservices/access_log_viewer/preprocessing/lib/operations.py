@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import typing
+import zlib
 
 import yt.admin.core.operation_pipeline as aops
 from yt.microservices.id_to_path_mapping.client import NodeIdResolver, NodeIdPatcher, get_node_id
@@ -18,6 +19,7 @@ DEDUPLICATION_WINDOW = 15
 MAP_MEMORY_LIMIT = 160 * 2**20
 REDUCE_CPU_LIMIT = 0.45
 REDUCE_MEMORY_LIMIT = 2 * 2**30
+NODE_ID_PATCHER_QUEUE_LIMIT = 10_000
 MAPREDUCE_JOBS_LIMIT = 250
 DATA_WEIGHT_PER_MAP_JOB = 256 * 2**20
 DATA_WEIGHT_PER_SORT_JOB = 2 * 2**30
@@ -27,7 +29,7 @@ LOG_PERIOD_LENGTHS = {"30min": datetime.timedelta(minutes=30), "1d": datetime.ti
 
 
 def row_group(row):
-    return hash(row.cluster + (get_node_id(row.path) or row.path)) % N_GROUPS
+    return zlib.crc32((row.cluster + (get_node_id(row.path) or row.path)).encode()) % N_GROUPS
 
 
 @yt.yt_dataclass
@@ -240,7 +242,7 @@ class AccessLogReducer(yt.TypedJob):
             "original_path",
             "destination_path",
             "original_destination_path",
-        ), preserve_order=False, logger=self._logger)
+        ), queue_limit=NODE_ID_PATCHER_QUEUE_LIMIT, preserve_order=False, logger=self._logger)
 
     def finish(self):
         yt.write_statistics({"self.row_count": self.row_count, "self.resolved_from_cache": self.resolved_from_cache, "self.filtered_as_duplicates": self.filtered_as_duplicates})
@@ -439,7 +441,8 @@ def import_table(cluster, network_project, pool, token, log_root, tmp_root, out_
             .data_size_per_sort_job(DATA_WEIGHT_PER_SORT_JOB)
             .data_size_per_reduce_job(DATA_WEIGHT_PER_REDUCE_JOB)
             .use_columnar_statistics(True)
-            .reduce_by(["reduce_group", "random"])
+            .spec({"compute_pivot_keys_from_samples": True})
+            .reduce_by(["reduce_group", "cluster", "path", "random"])
             .begin_reducer()
                 .spec(op_spec)  # noqa: E131
                 .command(
