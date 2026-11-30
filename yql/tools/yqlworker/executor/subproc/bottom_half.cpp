@@ -464,8 +464,11 @@ struct TForkerProcess::TImpl: public IWorkerControlServerHandler
         const ui32 memLimitMb = Config.Worker.GetExecutor().GetMemoryLimitMb();
         const auto loggingConfig = Config.Worker.GetLogging();
         ChildrenPool.Add(TASK, "TASK", 0, [this, logLimit, loggingConfig, memLimitMb](void* param) {
+            // Reinitialize signal handlers without forker's self pipe
+            InitSignals();
             ExtLoggingBackends(loggingConfig);
             NLog::YqlLogger().UpdateProcInfo("task");
+            NLog::ReopenLog();
             SetProcTitle("task process");
             if (memLimitMb > 0) {
 #if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
