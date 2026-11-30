@@ -443,6 +443,7 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         auto sourceObjectId = GetTableRangeObjectId(queryContext, sourcePath);
         return {
             .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
+            .Creator = user,
             .SourceType = source.Type,
             .SourcePath = sourcePath,
             .TargetPath = targetPath,
@@ -464,6 +465,7 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
 
     return {
         .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
+        .Creator = user,
         .SourceType = sourceTable->Dynamic
             ? EMaterializedViewSourceType::Queue
             : EMaterializedViewSourceType::StaticTable,

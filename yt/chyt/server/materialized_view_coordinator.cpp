@@ -23,6 +23,8 @@
 
 #include <yt/yt/client/queue_client/consumer_client.h>
 
+#include <yt/yt/client/security_client/acl.h>
+
 #include <yt/yt/client/table_client/schema.h>
 
 #include <yt/yt/core/actions/current_invoker.h>
@@ -158,6 +160,19 @@ struct TMaterializedViewProgress
 DECLARE_REFCOUNTED_STRUCT(TMaterializedViewProgress)
 DEFINE_REFCOUNTED_TYPE(TMaterializedViewProgress)
 
+NSecurityClient::TSerializableAccessControlList BuildCreatorAcl(
+    const std::string& creator,
+    EPermissionSet permissions)
+{
+    NSecurityClient::TSerializableAccessControlList acl;
+    acl.Entries.emplace_back(
+        NSecurityClient::ESecurityAction::Allow,
+        std::vector{creator},
+        permissions,
+        NSecurityClient::EAceInheritanceMode::ObjectOnly);
+    return acl;
+}
+
 class TMaterializedViewProgressStore
     : public TRefCounted
 {
@@ -196,10 +211,12 @@ public:
     void CreateProgress(
         const NApi::ITransactionPtr& transaction,
         TObjectId viewId,
+        const std::string& creator,
         TMaterializedViewProgressPtr progress) const
     {
         TCreateNodeOptions options;
         options.Attributes = CreateEphemeralAttributes();
+        options.Attributes->Set("acl", BuildCreatorAcl(creator, EPermission::Read | EPermission::Write));
         options.Attributes->Set("value", std::move(progress));
         WaitFor(transaction->CreateNode(
             GetProgressNodePath(viewId),
@@ -239,9 +256,11 @@ public:
 
     void CreateQueueConsumer(
         const IClientBasePtr& client,
-        TObjectId viewId) const
+        TObjectId viewId,
+        const std::string& creator) const
     {
         auto attributes = CreateEphemeralAttributes();
+        attributes->Set("acl", BuildCreatorAcl(creator, EPermission::Read | EPermission::Write | EPermission::Mount));
         attributes->Set("dynamic", true);
         attributes->Set("schema", NQueueClient::GetConsumerSchema());
         attributes->Set("treat_as_queue_consumer", true);
@@ -1163,17 +1182,15 @@ public:
         const NNative::IClientPtr& client,
         const NApi::ITransactionPtr& transaction,
         TObjectId viewId,
-        EMaterializedViewSourceType sourceType,
-        TObjectId sourceObjectId,
-        bool populate)
+        const TMaterializedViewConfiguration& config)
     {
         ProgressStore_->EnsureReady(transaction);
 
         auto partitionInfos = FetchPartitionInfos(
             client,
             transaction->GetId(),
-            sourceType,
-            FromObjectId(sourceObjectId),
+            config.SourceType,
+            FromObjectId(config.SourceObjectId),
             MasterReadOptions_);
 
         auto progress = New<TMaterializedViewProgress>();
@@ -1181,14 +1198,14 @@ public:
             auto partition = New<TMaterializedViewPartitionProgress>();
             partition->ObjectId = info.ObjectId;
             partition->PartitionIndex = info.PartitionIndex;
-            partition->NextRowIndex = populate ? 0 : info.RowCount;
+            partition->NextRowIndex = config.Populate ? 0 : info.RowCount;
             partition->TotalRowCount = info.RowCount;
             progress->Partitions.push_back(std::move(partition));
         }
 
-        ProgressStore_->CreateProgress(transaction, viewId, std::move(progress));
-        if (sourceType == EMaterializedViewSourceType::Queue) {
-            ProgressStore_->CreateQueueConsumer(transaction, viewId);
+        ProgressStore_->CreateProgress(transaction, viewId, config.Creator, std::move(progress));
+        if (config.SourceType == EMaterializedViewSourceType::Queue) {
+            ProgressStore_->CreateQueueConsumer(transaction, viewId, config.Creator);
         }
     }
 
@@ -1280,17 +1297,9 @@ void TMaterializedViewCoordinator::InitializeProgress(
     const NNative::IClientPtr& client,
     const NApi::ITransactionPtr& transaction,
     TObjectId viewId,
-    EMaterializedViewSourceType sourceType,
-    TObjectId sourceObjectId,
-    bool populate)
+    const TMaterializedViewConfiguration& config)
 {
-    Impl_->InitializeProgress(
-        client,
-        transaction,
-        viewId,
-        sourceType,
-        sourceObjectId,
-        populate);
+    Impl_->InitializeProgress(client, transaction, viewId, config);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

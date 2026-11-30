@@ -229,7 +229,17 @@ class Clique(object):
                 "acl": [ace],
             })
             create("map_node", self.materialized_views_path, recursive=True, ignore_existing=True, attributes={
-                "acl": [ace, materialized_views_ace],
+                "acl": [
+                    ace,
+                    materialized_views_ace,
+                    # Creating nodes with explicit ACLs requires administer on their parent maps.
+                    make_ace(
+                        "allow",
+                        "chyt-sql-objects",
+                        "administer",
+                        inheritance_mode="immediate_descendants_only",
+                    ),
+                ],
             })
 
         spec = {"pool": None}

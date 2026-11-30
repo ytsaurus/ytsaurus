@@ -4,8 +4,8 @@ from helpers import get_breakpoint_node, release_breakpoint, wait_breakpoint
 
 from yt_commands import (abort_transaction, advance_consumer, authors, create, create_user,
                          delete_rows, exists, get, insert_rows, list_queue_consumer_registrations,
-                         lock, ls, move, raises_yt_error, read_table, remove, retry, select_rows,
-                         set, start_transaction, sync_mount_table, sync_unmount_table,
+                         lock, ls, make_ace, move, raises_yt_error, read_table, remove, retry,
+                         select_rows, set, start_transaction, sync_mount_table, sync_unmount_table,
                          unregister_queue_consumer, wait, write_table)
 from yt_queue_agent_test_base import TestQueueAgentBase as _QueueAgentTestBase
 
@@ -1023,13 +1023,32 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
     @authors("ivanzhukov", "buyval01")
     def test_queue_consumer_is_initialized_by_coordinator(self):
         self._create_queue_source()
+        creator = "mv_creator"
+        create_user(creator)
+        set("//tmp/source/@acl/end", make_ace("allow", creator, "read"))
+        set("//tmp/source/@acl/end", {
+            **make_ace("allow", creator, "register_queue_consumer"),
+            "vital": True,
+        })
+        set("//tmp/target/@acl/end", make_ace("allow", creator, ["read", "write"]))
         config_patch = {"yt": {"materialized_views": {"scan_period": 100}}}
 
         with Clique(1, config_patch=config_patch) as clique:
-            clique.make_query(self.CREATE_MV_QUERY)
+            set(f"//sys/access_control_object_namespaces/chyt/{clique.alias}/principal/@acl", [
+                make_ace("allow", creator, ["use", "manage"]),
+            ])
+            set(clique.materialized_views_path + "/@acl/end", make_ace("allow", creator, "read"))
+            clique.make_query(self.CREATE_MV_QUERY, user=creator)
             view_id = get(self._statement_path(clique) + "/@id")
             progress_path = clique.materialized_views_path + "/progress/" + view_id
             consumer_path = clique.materialized_views_path + "/consumers/" + view_id
+
+            progress_ace = make_ace(
+                "allow", creator, ["read", "write"], inheritance_mode="object_only")
+            consumer_ace = make_ace(
+                "allow", creator, ["read", "write", "mount"], inheritance_mode="object_only")
+            assert progress_ace in get(progress_path + "/@acl")
+            assert consumer_ace in get(consumer_path + "/@acl")
 
             wait(lambda: get(progress_path + "/queue_consumer_initialized"))
             wait(lambda: get(consumer_path + "/@tablet_state") == "mounted")
@@ -1043,6 +1062,10 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
             )
             assert len(registrations) == 1
             assert registrations[0]["vital"]
+
+            rows = [{"key": 1, "value": "new"}]
+            insert_rows("//tmp/source", rows)
+            wait(lambda: read_table("//tmp/target") == rows)
 
             for unmount_source in (False, True):
                 transaction_id = start_transaction()
