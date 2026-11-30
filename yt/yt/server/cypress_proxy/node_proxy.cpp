@@ -391,21 +391,30 @@ protected:
     }
 
     void ValidateCopyFromSourcePermissions(
-        TNodeAncestry sourceAncestry,
+        const TSequoiaResolveResult& sourceResolveResult,
         const TSequoiaSession::TSubtree& sourceSubtree,
         ENodeCloneMode mode)
     {
+        THROW_ERROR_EXCEPTION_IF(sourceResolveResult.IsSnapshot() && mode == ENodeCloneMode::Move,
+            "Move operation cannot be performed for a snapshot branch with ID %v",
+            MakeVersionedNodeId(sourceResolveResult.Id));
+
+        // TODO(danilalexeev): YT-25988. Maintain effective ACL for unreachable nodes.
+        if (sourceResolveResult.IsSnapshot() && std::ssize(sourceResolveResult.NodeAncestry) == 1) {
+            return;
+        }
+
         ValidatePermissionForSubtree(
-            sourceAncestry,
+            sourceResolveResult.NodeAncestry,
             sourceSubtree,
             EPermission::FullRead);
         if (mode == ENodeCloneMode::Move) {
             ValidatePermissionForSubtree(
-                sourceAncestry,
+                sourceResolveResult.NodeAncestry,
                 sourceSubtree,
                 EPermission::Remove);
             ValidatePermissionForParent(
-                sourceAncestry,
+                sourceResolveResult.NodeAncestry,
                 EPermission::Write | EPermission::ModifyChildren);
         }
     }
@@ -1499,7 +1508,8 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
         THROW_ERROR_EXCEPTION("Scion cannot be cloned");
     }
 
-    // NB: Rewriting in case there were links in the original source path.
+    // Rewriting in case there were links in the original source path.
+    // NB: Snapshot locks should be resolved by id, not by their path.
     const auto& sourceRootPath = resolvedSource->Path;
     ValidateEmptyUnresolvedSuffix(
         resolvedSource->UnresolvedSuffix,
@@ -1554,7 +1564,37 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
 
     ValidateAddChildPermissions(replace, options.PreserveAcl);
 
-    auto nodesToCopy = SequoiaSession_->FetchSubtree(sourceRootPath);
+    TSequoiaSession::TSubtree nodesToCopy;
+    if (IsSequoiaCompositeNodeType(TypeFromId(resolvedSource->Id))) {
+        nodesToCopy = SequoiaSession_->FetchSubtree(sourceRootPath);
+
+        // NB: Composite node snapshots do not prolong the life of their children and
+        // this can lead to many weird interactions.
+        // TODO(h0pless): prohibit this.
+        if (resolvedSource->IsSnapshot()) {
+            if (nodesToCopy.Nodes.empty()) {
+                YT_TLOG_ALERT("Snapshot-locked composite node resolved to a missing node during copy")
+                    .With("RequestedNodeId", resolvedSource->Id)
+                    .With("ResolvedPath", resolvedSource->Path)
+                    .With("OriginalPath", originalSourcePath);
+            } else if (resolvedSource->Id != nodesToCopy.Nodes[0].Id) {
+                YT_TLOG_ALERT("Snapshot-locked composite node resolved to a different node during copy")
+                    .With("RequestedNodeId", resolvedSource->Id)
+                    .With("ResolvedNodeId", nodesToCopy.Nodes[0].Id)
+                    .With("ResolvedPath", resolvedSource->Path)
+                    .With("OriginalPath", originalSourcePath)
+                    .With("IsResolvedNodeEmpty", nodesToCopy.Nodes.size() == 1);
+            } else {
+                YT_TLOG_ALERT("Copying a snapshot of a Sequoia composite node")
+                    .With("NodeId", resolvedSource->Id)
+                    .With("ResolvedPath", resolvedSource->Path)
+                    .With("OriginalPath", originalSourcePath)
+                    .With("IsEmpty", nodesToCopy.Nodes.size() == 1);
+            }
+        }
+    } else {
+        nodesToCopy.Nodes = {TCypressNodeDescriptor{.Id = resolvedSource->Id, .Path = resolvedSource->Path}};
+    }
 
     auto nodeAncestry = GetNodeAncestry(replace);
     auto sourceInheritableAttributes = SequoiaSession_->FetchInheritableAttributes(
@@ -1573,7 +1613,7 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
         &removedNodes);
 
     ValidateCopyFromSourcePermissions(
-        resolvedSource->NodeAncestry,
+        *resolvedSource,
         nodesToCopy,
         options.Mode);
 
@@ -1883,7 +1923,7 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, LockCopySource)
     }
 
     ValidateCopyFromSourcePermissions(
-        ResolveResult_.NodeAncestry,
+        ResolveResult_,
         nodesToCopy,
         mode);
 
