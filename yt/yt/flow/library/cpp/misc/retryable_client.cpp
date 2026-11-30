@@ -173,7 +173,7 @@ public:
     TRetryableClient(
         const NLogging::TLogger& logger,
         const TCommonStatePtr& state,
-        const std::string& component = "default")
+        const std::string& component = "/default")
         : IRetryableClient(state->UnderlyingClient)
         , Logger(logger)
         , Component_(component)
