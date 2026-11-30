@@ -6,6 +6,7 @@
 #include <yt/yt/server/node/data_node/data_node_service.h>
 #include <yt/yt/server/node/data_node/data_node_service_detail.h>
 #include <yt/yt/server/node/data_node/chunk_store.h>
+#include <yt/yt/server/node/data_node/location_manager.h>
 #include <yt/yt/server/node/data_node/chunk_meta_manager.h>
 #include <yt/yt/server/node/data_node/master_connector.h>
 #include <yt/yt/server/node/data_node/medium_aware_block_cache_manager.h>
@@ -55,6 +56,8 @@
 #include <yt/yt/core/misc/fair_share_hierarchical_queue.h>
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/random.h>
+
+#include <yt/yt/library/disk_manager/disk_info_provider.h>
 
 #include <yt/yt/library/fusion/service_directory.h>
 
@@ -1269,6 +1272,91 @@ private:
     TIntrusivePtr<TMasterConnectorMock> MasterConnectorMock_;
     TIntrusivePtr<TTestConnection> TestConnection_;
 };
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TMockDiskInfoProvider
+    : public NDiskManager::IDiskInfoProvider
+{
+public:
+    MOCK_METHOD(const THashSet<std::string>&, GetConfigDiskIds, (), (const, override));
+    MOCK_METHOD(bool, IsDiskInScope, (const NDiskManager::TDiskInfo&), (const, override));
+    MOCK_METHOD(TFuture<std::vector<NDiskManager::TDiskInfo>>, GetYTDiskInfos, (), (override));
+    MOCK_METHOD(TFuture<void>, UpdateDiskCache, (), (override));
+    MOCK_METHOD(TFuture<void>, RecoverDisk, (const std::string&), (override));
+    MOCK_METHOD(TFuture<void>, FailDisk, (const NDiskManager::TDiskInfo&, const std::string&), (override));
+    MOCK_METHOD(TFuture<bool>, GetHotSwapEnabled, (), (override));
+};
+
+TEST_F(TDataNodeTest, DestroyWaitsForOwnedDiskToReturn)
+{
+    const auto& bootstrap = GetDataNodeBootstrap();
+    const auto& chunkStore = bootstrap->GetChunkStore();
+    ASSERT_EQ(chunkStore->Locations().size(), 1u);
+    auto location = chunkStore->Locations().front();
+    auto provider = New<TMockDiskInfoProvider>();
+    testing::Mock::AllowLeak(provider.Get());
+    EXPECT_CALL(*provider, RecoverDisk("foreign")).Times(0);
+    EXPECT_CALL(*provider, RecoverDisk("owned")).WillOnce(testing::Return(OKFuture));
+    EXPECT_CALL(*provider, IsDiskInScope(testing::_))
+        .WillRepeatedly([] (const NDiskManager::TDiskInfo& disk) { return disk.DiskId == "owned"; });
+
+    NDiskManager::TDiskInfo ownedDisk{
+        .DiskId = "owned",
+        .DeviceName = location->GetStaticConfig()->DeviceName,
+        .State = NDiskManager::EDiskState::Failed,
+        .StorageClass = NDiskManager::EStorageClass::Hdd,
+    };
+    auto foreignDisk = ownedDisk;
+    foreignDisk.DiskId = "foreign";
+
+    EXPECT_CALL(*provider, GetHotSwapEnabled())
+        .WillOnce(testing::Return(MakeFuture(true)))
+        .WillOnce(testing::Return(MakeFuture(true)))
+        .WillOnce(testing::Return(MakeFuture(true)))
+        .WillRepeatedly(testing::Return(MakeFuture(false)));
+    EXPECT_CALL(*provider, UpdateDiskCache()).WillRepeatedly(testing::Return(OKFuture));
+    EXPECT_CALL(*provider, GetYTDiskInfos())
+        .WillOnce(testing::Return(MakeFuture(std::vector<NDiskManager::TDiskInfo>{})))
+        .WillOnce([location, foreignDisk] {
+            EXPECT_EQ(location->GetState(), NNode::ELocationState::Destroying);
+            return MakeFuture(std::vector{foreignDisk});
+        })
+        .WillOnce([location, ownedDisk] {
+            EXPECT_EQ(location->GetState(), NNode::ELocationState::Destroying);
+            return MakeFuture(std::vector{ownedDisk});
+        });
+
+    const auto& invoker = bootstrap->GetControlInvoker();
+    auto manager = New<TLocationManager>(bootstrap.Get(), chunkStore, invoker, provider);
+    auto uuid = location->GetUuid();
+    ASSERT_THAT(
+        WaitFor(manager->DisableChunkLocations({uuid}))
+            .ValueOrThrow(),
+        testing::ElementsAre(uuid));
+    WaitForPredicate([&] {
+        return location->GetState() == NNode::ELocationState::Disabled;
+    }, "Location did not disable");
+    ASSERT_THAT(
+        WaitFor(manager->DestroyChunkLocations(/*recoverUnlinkedDisks*/ false, {uuid}))
+            .ValueOrThrow(),
+        testing::ElementsAre(uuid));
+    ASSERT_EQ(location->GetState(), NNode::ELocationState::Destroying);
+
+    auto checker = CreateLocationHealthChecker(chunkStore, manager, invoker, /*restartManager*/ nullptr);
+    auto config = New<TLocationHealthCheckerDynamicConfig>();
+    config->Enabled = true;
+    config->HealthCheckPeriod = TDuration::MilliSeconds(50);
+    checker->OnDynamicConfigChanged(config);
+    checker->Start();
+    WaitForPredicate([&] {
+        return location->GetState() == NNode::ELocationState::Destroyed;
+    }, "Location was not destroyed after its disk returned");
+    checker.Reset();
+    WaitFor(BIND([] { }).AsyncVia(invoker).Run())
+        .ThrowOnError();
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(provider.Get()));
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
