@@ -888,11 +888,9 @@ private:
 
                 strongLeader->MutationMetrics_.RemoveJobCounter.Increment();
 
-                auto& state = EphemeralState_->Partitions[oldJob->PartitionId];
-                if (!state) {
-                    state = New<TPartitionEphemeralState>();
-                }
+                const auto& state = EphemeralState_->GetPartitionState(oldJob->PartitionId);
                 state->PreviousJobFinishReason = reason;
+                state->ClearGracefulRebalance();
 
                 auto incarnationIt = EphemeralState_->WorkerIncarnationsJobs.find(oldJob->WorkerIncarnationId);
                 if (incarnationIt != EphemeralState_->WorkerIncarnationsJobs.end()) {

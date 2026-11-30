@@ -283,6 +283,7 @@ struct TPersistedStateManagerLocalState
     }
 
     TSpinLock Lock;
+    int RecoveryCount = 0;
     TTestDatabase Database;
     TIntrusivePtr<TStorageHandler> StorageHandler = New<TStorageHandler>(Database);
     TPersistedStateControlPtr<std::string> PersistedMasterControl = New<TPersistedStateControl<std::string>>(StorageHandler);
@@ -362,6 +363,7 @@ public:
             .WillRepeatedly(
                 [state = PersistedStateManagerLocalState] () {
                     auto guard = Guard(state->Lock);
+                    ++state->RecoveryCount;
                     auto flowState = CloneYsonStruct(state->FlowView->State);
                     state->PersistedMasterControl = New<TPersistedStateControl<std::string>>(state->StorageHandler);
                     flowState->AttachToControl(state->PersistedMasterControl);
@@ -513,6 +515,11 @@ public:
 
     void SetUp() override
     {
+        SetUpController(/*ignoreSingletonsDynamicConfig*/ false);
+    }
+
+    void SetUpController(bool ignoreSingletonsDynamicConfig)
+    {
         ControllerConfig = New<TControllerConfig>();
         ControllerConfig->Postprocess();
 
@@ -554,7 +561,7 @@ public:
             PersistedStateManager,
             authenticator,
             /*httpClient*/ nullptr,
-            /*ignoreSingletonsDynamicConfig*/ false,
+            ignoreSingletonsDynamicConfig,
             /*clockClusterTag*/ NObjectClient::InvalidCellTag,
             RootStatusProfiler);
 
@@ -977,6 +984,133 @@ TEST_F(TControllerTest, KeyCountLatestStatusSurvivesPersistenceRetry)
             const auto saved = ConvertTo<NPartitioning::TPartitioningCoordinatorStatePtr>(*value);
             return GetOrCrash(saved->Computations, TComputationId("computation"))->KeyCountPartitioning->ObservedKeys == keys;
         }));
+    });
+}
+
+class TGracefulMoveTest
+    : public TControllerTest
+{
+    void SetUp() override
+    {
+        SetUpController(/*ignoreSingletonsDynamicConfig*/ true);
+    }
+};
+
+TEST_F(TGracefulMoveTest, ResumeSchedulesInNewWorkerGroupAfterInterruptedGracefulMove)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    auto spec = New<TPipelineSpec>();
+    auto stream = New<TStreamSpec>();
+    stream->Schema = New<NTableClient::TTableSchema>(std::vector{
+        NTableClient::TColumnSchema("hash", NTableClient::EValueType::Uint64).SetRequired(true),
+    });
+    spec->Streams["output"] = stream;
+    AddStreamProducer(spec, "output");
+    const auto& local = PersistedStateManagerLocalState;
+    local->Spec->TrySetValue(spec, TestStateVersionProvider);
+    local->FlowView->State->ExecutionSpec->PipelineSpec = CloneYsonStruct(local->Spec);
+    constexpr int PartitionCount = 3;
+    SeedPersistedDynamicSpec(Format(R"({
+        target_state=completed;
+        job_manager={
+            async_balancing=%%false;
+            graceful_move=%%true;
+            disable_even_load_gate=%%true;
+            rebalance_sync_period="50ms";
+            rebalance_action_min_time="0ms";
+            rebalance_action_max_time="50ms";
+        };
+        computations={producer={source_streams={source={parameters={partition_count=%v;};};};};};
+    })",
+        PartitionCount));
+    SetPersistedPipelineState(EPipelineState::Working);
+    Prepare();
+
+    auto makeWorker = [] (const std::string& address) {
+        TWorkerInfo worker;
+        worker.RpcAddress = address;
+        worker.IncarnationId = TIncarnationId(TGuid::Create());
+        worker.State = EWorkerState::Registered;
+        return worker;
+    };
+    auto source = makeWorker("source");
+    auto target = makeWorker("target");
+    auto replacement = makeWorker("replacement");
+    replacement.Groups.emplace_back("new-group");
+    auto registerTarget = std::make_shared<std::atomic<bool>>(false);
+    EXPECT_CALL(*WorkerTracker, GetWorkers())
+        .WillRepeatedly([=] {
+            std::vector<TWorkerInfo> workers{source, replacement};
+            if (registerTarget->load()) {
+                workers.push_back(target);
+            }
+            return workers;
+        });
+    EXPECT_CALL(*Transaction, GetId()).WillRepeatedly(Return(TGuid::Create()));
+    auto aborted = std::make_shared<ITransaction::TAbortedHandler>();
+    EXPECT_CALL(*Transaction, SubscribeAborted(_)).WillRepeatedly(SaveArg<0>(aborted.get()));
+    EXPECT_CALL(*Transaction, Abort(_)).WillRepeatedly([aborted] (const TTransactionAbortOptions&) {
+        (*aborted)(TError("Lease aborted"));
+        return OKFuture;
+    });
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stop = Finally([&] {
+            StopLeading();
+        });
+        const auto keeper = Controller->GetFlowViewKeeper();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return keeper->GetFlowView()->State->ExecutionSpec->Layout->Jobs.size() == PartitionCount;
+        }));
+        registerTarget->store(true);
+        ASSERT_TRUE(WaitForCondition([&] {
+            const auto view = keeper->GetFlowView();
+            for (const auto& [_, state] : view->EphemeralState->Partitions) {
+                if (state->PendingGracefulRebalanceWorkerAddress == target.RpcAddress) {
+                    return true;
+                }
+            }
+            return false;
+        }));
+
+        WaitFor(ControllerServiceProxy->PausePipeline()->Invoke())
+            .ThrowOnError();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return keeper->GetFlowView()->State->ExecutionSpec->PipelineState->GetValue() == EPipelineState::Paused;
+        }));
+        auto updated = CloneYsonStruct(spec);
+        GetOrCrash(updated->Computations, TComputationId("producer"))->WorkerGroup = TWorkerGroupId("new-group");
+        TSetPipelineSpecsArg update;
+        update.Spec = ConvertToNode(updated);
+        update.AllowSpecUpdateOnPause = true;
+        CreateTestFlowExecutor()->SetPipelineSpecs(update);
+        WaitFor(ControllerServiceProxy->StartPipeline()->Invoke())
+            .ThrowOnError();
+
+        auto jobsAssignedToNewGroup = [&] (const TFlowViewPtr& view) {
+            if (!view || view->State->ExecutionSpec->PipelineState->GetValue() != EPipelineState::Working) {
+                return false;
+            }
+            auto& jobs = view->State->ExecutionSpec->Layout->Jobs;
+            for (const auto& [_, job] : jobs) {
+                if (job->WorkerAddress != replacement.RpcAddress) {
+                    return false;
+                }
+            }
+            return jobs.size() == PartitionCount;
+        };
+        ASSERT_TRUE(WaitForCondition([&] {
+            return jobsAssignedToNewGroup(keeper->TryGetFlowView());
+        }));
+        const auto resumedAt = keeper->GetFlowView()->State->CurrentTimestamp;
+        ASSERT_TRUE(WaitForCondition([&] {
+            const auto view = keeper->TryGetFlowView();
+            return jobsAssignedToNewGroup(view) && view->State->CurrentTimestamp > resumedAt;
+        }));
+        auto guard = Guard(local->Lock);
+        EXPECT_EQ(local->RecoveryCount, 1);
     });
 }
 

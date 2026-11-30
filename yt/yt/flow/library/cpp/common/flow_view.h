@@ -879,8 +879,7 @@ DEFINE_REFCOUNTED_TYPE(TFlowFeedback);
 struct TDynamicPartitionSpec
     : public NYTree::TYsonStruct
 {
-    //! Finish the job after its current epoch (graceful rebalance): set by the
-    //! job manager, cleared by it when the job is recreated on the target worker.
+    //! Finish the current job after its epoch so the partition can move to another worker.
     bool FinishAfterCurrentEpoch = false;
 
     //! Computation-type-specific parameters. Null until the computation
@@ -911,10 +910,10 @@ struct TPartitionEphemeralState
 
     TDynamicPartitionSpecPtr DynamicPartitionSpec;
 
-    //! If set, the partition is being gracefully migrated to this worker address.
-    //! The current job will finish after its current epoch, then a new job will be
-    //! created on this worker. Stored on the controller side only.
+    //! Only the controller tracks the target worker for the current job's graceful rebalance.
     std::optional<std::string> PendingGracefulRebalanceWorkerAddress;
+
+    void ClearGracefulRebalance();
 
     REGISTER_YSON_STRUCT(TPartitionEphemeralState);
 
