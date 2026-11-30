@@ -116,6 +116,7 @@ protected:
     void Fold(bool boolean);
     void Fold(int numeric);
     void Fold(size_t numeric);
+    void Fold(const std::optional<int>& optionalNumeric);
     void Fold(const char* str);
     void Fold(const std::string& str);
     void Fold(const llvm::FoldingSetNodeID& id);
@@ -171,6 +172,16 @@ void TSchemaProfiler::Fold(size_t numeric)
 {
     if (Id_) {
         Id_->AddInteger(numeric);
+    }
+}
+
+void TSchemaProfiler::Fold(const std::optional<int>& optionalNumeric)
+{
+    if (Id_) {
+        Id_->AddBoolean(optionalNumeric.has_value());
+        if (optionalNumeric.has_value()) {
+            Id_->AddInteger(*optionalNumeric);
+        }
     }
 }
 
@@ -1789,6 +1800,7 @@ public:
             sdk)
         , MaxJoinBatchSize_(options.MaxJoinBatchSize)
         , OptimizationLevel_(options.OptimizationLevel)
+        , MaxJitStackFrameSize_(options.MaxJitStackFrameSize)
     { }
 
     void Profile(
@@ -1824,6 +1836,7 @@ private:
 protected:
     const i64 MaxJoinBatchSize_;
     const EOptimizationLevel OptimizationLevel_;
+    const std::optional<int> MaxJitStackFrameSize_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2103,6 +2116,7 @@ void TQueryProfiler::Profile(
 {
     Fold(ExecutionBackend_);
     Fold(OptimizationLevel_);
+    Fold(MaxJitStackFrameSize_);
     size_t dummySlot = (*slotCount)++;
 
     size_t aggregatedSlot = dummySlot;
@@ -2924,6 +2938,7 @@ void TQueryProfiler::Profile(
 {
     Fold(ExecutionBackend_);
     Fold(OptimizationLevel_);
+    Fold(MaxJitStackFrameSize_);
     Fold(EFoldingObjectType::ScanOp);
 
     auto schema = query->GetRenamedSchema();

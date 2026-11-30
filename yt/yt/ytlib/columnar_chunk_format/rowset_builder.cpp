@@ -114,7 +114,7 @@ public:
         ui16 columnId,
         ui64* dataWeight) const = 0;
 
-    virtual size_t GetMemoryUsage() const = 0;
+    virtual i64 ComputeMemoryUsage() const = 0;
 };
 
 template <EValueType Type>
@@ -175,9 +175,9 @@ public:
         return position;
     }
 
-    size_t GetMemoryUsage() const override
+    i64 ComputeMemoryUsage() const override
     {
-        return TScanDataExtractor<Type>::DoGetMemoryUsage();
+        return TScanDataExtractor<Type>::DoComputeMemoryUsage();
     }
 
 private:
@@ -247,7 +247,7 @@ public:
         const TUnversionedValue& expected,
         ui32 rowIndex) = 0;
 
-    virtual size_t GetMemoryUsage() const = 0;
+    virtual i64 ComputeMemoryUsage() const = 0;
 };
 
 template <EValueType Type>
@@ -332,7 +332,7 @@ public:
         return AreValuesEqual<Type>(expected, value);
     }
 
-    size_t GetMemoryUsage() const override
+    i64 ComputeMemoryUsage() const override
     {
         return 0;
     }
@@ -381,10 +381,10 @@ public:
         TDataExtractor::InitData(meta, ptr, spans, batchSize, tmpBuffers, meta->ChunkRowCount, newMeta);
     }
 
-    size_t DoGetMemoryUsage() const
+    i64 DoComputeMemoryUsage() const
     {
-        return TScanVersionExtractor<Aggregate>::DoGetMemoryUsage() +
-            TDataExtractor::DoGetMemoryUsage();
+        return TScanVersionExtractor<Aggregate>::DoComputeMemoryUsage() +
+            TDataExtractor::DoComputeMemoryUsage();
     }
 };
 
@@ -585,14 +585,14 @@ public:
     // Returns data weight
     virtual ui64 ReadValue(TValueOutput* valueOutput, TReadSpan valueSpan) = 0;
 
-    virtual size_t GetMemoryUsage() const = 0;
+    virtual i64 ComputeMemoryUsage() const = 0;
 
     bool IsAggregate() const
     {
         return Aggregate_;
     }
 
-    size_t DoGetMemoryUsage() const
+    i64 DoComputeMemoryUsage() const
     {
         return sizeof(TValueColumnBase<ui32>);
     }
@@ -706,9 +706,9 @@ public:
         return position;
     }
 
-    size_t GetMemoryUsage() const override
+    i64 ComputeMemoryUsage() const override
     {
-        return TValueColumnBase<ui32>::DoGetMemoryUsage();
+        return TValueColumnBase<ui32>::DoComputeMemoryUsage();
     }
 
 private:
@@ -817,7 +817,7 @@ public:
         return Aggregate_;
     }
 
-    virtual size_t GetMemoryUsage() const = 0;
+    virtual i64 ComputeMemoryUsage() const = 0;
 
 private:
     // This field allows to check aggregate flag without calling virtual method.
@@ -917,10 +917,10 @@ public:
         return position;
     }
 
-    size_t GetMemoryUsage() const override
+    i64 ComputeMemoryUsage() const override
     {
-        return TValueColumnBase<TReadSpan>::DoGetMemoryUsage() +
-            TVersionedValueBase::DoGetMemoryUsage();
+        return TValueColumnBase<TReadSpan>::DoComputeMemoryUsage() +
+            TVersionedValueBase::DoComputeMemoryUsage();
     }
 
 private:
@@ -1761,7 +1761,7 @@ public:
             spansIt->Upper = savedUpperBound;
         }
 
-        MemoryGuard_.SetSize(GetMemoryUsage());
+        MemoryGuard_.SetSize(ComputeMemoryUsage());
 
         return readCount - leftCount;
     }
@@ -1839,7 +1839,7 @@ public:
         }
         CurrentResultOffset_ += readCount - leftCount;
 
-        MemoryGuard_.SetSize(GetMemoryUsage());
+        MemoryGuard_.SetSize(ComputeMemoryUsage());
 
         return readCount - leftCount;
     }
@@ -1862,15 +1862,15 @@ private:
         return ReadList_.Front().Lower;
     }
 
-    size_t GetMemoryUsage() const
+    i64 ComputeMemoryUsage() const
     {
-        size_t totalMemoryUsage = TBase::GetMemoryUsage();
+        auto totalMemoryUsage = TBase::ComputeMemoryUsage();
         totalMemoryUsage += ColumnReadersMemorySize_ + MemoryPool_.GetCapacity();
         for (const auto& column : KeyColumns_) {
-            totalMemoryUsage += column->GetMemoryUsage();
+            totalMemoryUsage += column->ComputeMemoryUsage();
         }
         for (const auto& column : ValueColumns_) {
-            totalMemoryUsage += column->GetMemoryUsage();
+            totalMemoryUsage += column->ComputeMemoryUsage();
         }
         totalMemoryUsage += ValueCounts_.GetSize();
         totalMemoryUsage += ValueOutput_.GetSize();

@@ -88,7 +88,8 @@ DEFINE_YPATH_SERVICE_METHOD(TMasterProxy, CreateObject)
     context->AnnotateRequest()
         .With("Type", type);
 
-    THROW_ERROR_EXCEPTION_IF(SequoiaSession_->GetCurrentCypressTransactionId(),
+    THROW_ERROR_EXCEPTION_IF(
+        SequoiaSession_->GetCurrentCypressTransactionId(),
         "Cannot create secondary index within a transaction");
 
     auto attributes = request->has_object_attributes()

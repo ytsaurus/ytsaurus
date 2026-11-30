@@ -160,7 +160,9 @@ private:
                         .With("TableId", tableId)
                         .With("IndexId", secondaryIndex->GetId());
 
-                    THROW_ERROR_EXCEPTION_IF(!IsObjectAlive(table), "Failed to find table %v of secondary index %v",
+                    THROW_ERROR_EXCEPTION_IF(
+                        !IsObjectAlive(table),
+                        "Failed to find table %v of secondary index %v",
                         tableId,
                         secondaryIndex->GetId());
 
