@@ -373,7 +373,7 @@ void TCypressObjectRepository::WriteMaterializedView(
     persistedConfig->SourceType = config.SourceType;
     persistedConfig->SourcePath = config.SourcePath;
     persistedConfig->TargetPath = config.TargetPath;
-    persistedConfig->Creator = context->getClientInfo().initial_user;
+    persistedConfig->Creator = config.Creator;
     persistedConfig->SourceObjectId = config.SourceObjectId;
 
     TCreateNodeOptions options;
@@ -397,9 +397,7 @@ void TCypressObjectRepository::WriteMaterializedView(
             queryContext->Client(),
             transaction,
             resultOrError.Value(),
-            config.SourceType,
-            config.SourceObjectId,
-            config.Populate);
+            config);
         WaitFor(transaction->Commit()).ThrowOnError();
     } catch (const std::exception&) {
         auto abortError = WaitFor(transaction->Abort());
