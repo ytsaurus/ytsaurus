@@ -718,12 +718,8 @@ class TestCypress(YTEnvSetup):
 
     @authors("babenko", "ignat")
     def test_copy_unexisting_path(self):
-        if self.ENABLE_TMP_ROOTSTOCK:
-            error_message = "Scion cannot be cloned"
-        else:
-            error_message = "Node //tmp has no child with key \"x\""
-        with raises_yt_error(error_message):
-            copy("//tmp/x", "//tmp/y")
+        with raises_yt_error("Node .* has no child with key .*"):
+            copy("//non_existing_path", "//tmp/copy_path")
 
     @authors("babenko", "ignat")
     def test_copy_cannot_have_children(self):
@@ -1091,6 +1087,35 @@ class TestCypress(YTEnvSetup):
             in str(err) or \
             f"Cannot take lock for child \"t2\" of node //tmp since this child is locked by concurrent transaction {tx2}" \
             in str(err)
+
+    @authors("h0pless")
+    def test_copy_table_snapshot(self):
+        src_path = "//tmp/original"
+        original_node_id = create("table", src_path, attributes={"is_original": True})
+
+        tx = start_transaction()
+        lock(src_path, tx=tx, mode="snapshot")
+
+        create("table", src_path, force=True, attributes={"is_original": False})
+
+        copy(f"#{original_node_id}", "//tmp/snapshot_table_copy", tx=tx)
+        assert get("//tmp/snapshot_table_copy/@is_original", tx=tx)
+
+    @authors("h0pless")
+    @pytest.mark.parametrize("replace_trunk", [True, False])
+    def test_copy_link_snapshot(self, replace_trunk):
+        create("map_node", "//tmp/map_node/child", recursive=True)
+        link_id = link("//tmp/map_node", "//tmp/link")
+        tx = start_transaction()
+        lock("//tmp/link&", tx=tx, mode="snapshot")
+
+        if replace_trunk:
+            remove("//tmp/link")
+            link("//tmp/map_node/child", "//tmp/link")
+
+        copy(f"#{link_id}&", "//tmp/link_copy", tx=tx)
+        assert get("//tmp/link_copy&/@type", tx=tx) == "link"
+        assert get("//tmp/link_copy&/@target_path", tx=tx) == "//tmp/map_node"
 
     @authors("ignat")
     def test_embedded_attributes(self):
@@ -5859,6 +5884,35 @@ class TestCypressSequoia(TestCypressMulticell):
         "13": {"roles": ["chunk_host"]},
         "14": {"roles": ["sequoia_node_host"]},
     }
+
+    @authors("h0pless")
+    def test_copy_table_snapshot_permissions(self):
+        create_user("snapshot_lover")
+        create("map_node", "//tmp/map_node", attributes={
+            "inherit_acl": False,
+            "acl": [make_ace("allow", "snapshot_lover", ["read", "write", "modify_children"])],
+        })
+        src_path = "//tmp/map_node/original"
+        original_node_id = create("table", src_path)
+
+        tx = start_transaction(authenticated_user="snapshot_lover")
+        lock(src_path, tx=tx, mode="snapshot", authenticated_user="snapshot_lover")
+        # Should not throw.
+        copy(
+            f"#{original_node_id}",
+            "//tmp/map_node/before_replacement",
+            tx=tx,
+            authenticated_user="snapshot_lover",
+        )
+
+        create("table", src_path, force=True)
+        # Should not throw.
+        copy(
+            f"#{original_node_id}",
+            "//tmp/map_node/after_replacement",
+            tx=tx,
+            authenticated_user="snapshot_lover",
+        )
 
     @authors("theevilbird")
     def test_unstaged_nodes_nested_tx(self):
