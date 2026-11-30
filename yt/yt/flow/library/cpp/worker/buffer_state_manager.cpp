@@ -845,7 +845,8 @@ private:
         // clamped to [streamFloor, min(jobLimit, drainCap)].
         std::array<double, 2> demandBackedWantedTotalBySide = {0.0, 0.0};
         // In-flight bytes already committed per side: non-evictable, so a stream's
-        // limit may not exceed the pool room the other streams' in-flight leaves.
+        // limit may not exceed the pool room the other streams' in-flight leaves,
+        // except for the job guarantee granted on top of the pool.
         std::array<double, 2> usedBySide = {0.0, 0.0};
         for (auto& entry : plans) {
             auto& issuance = *entry.Issuance;
@@ -921,7 +922,7 @@ private:
                     entry.Diagnostics->LimitDecision = EBufferLimitDecision::Override;
                 }
             } else if (!entry.HasBacklog) {
-                // No pending data and nothing in flight: hold no reservation at all.
+                // No pending data and nothing in flight: hold no pool reservation.
                 entry.WantedLimit = 0;
                 if (entry.Diagnostics) {
                     entry.Diagnostics->LimitDecision = EBufferLimitDecision::NoBacklog;
@@ -969,8 +970,8 @@ private:
         std::array<double, 2> demandBackedScale{};
         for (size_t side = 0; side < fullPoolBySide.size(); ++side) {
             const double demandBackedTotal = demandBackedWantedTotalBySide[side];
-            // An oversubscribed pool may scale a stream below V2Floor; admission
-            // then degrades to fresh-offer-at-a-time rather than breaching the pool.
+            // An oversubscribed pool may scale a stream below V2Floor, but not
+            // below the job guarantee granted on top of the pool in pass 2.
             demandBackedScale[side] = demandBackedTotal > fullPoolBySide[side]
                 ? fullPoolBySide[side] / demandBackedTotal
                 : 1.0;
@@ -1047,7 +1048,8 @@ private:
         }
 
         // Pass 2: allocate demand-backed limits before speculative output probes,
-        // enforce the side pools, then publish with hysteresis.
+        // enforce the side pools, lift to the job guarantee, then publish with
+        // hysteresis.
         for (auto& entry : plans) {
             auto& issuance = *entry.Issuance;
             const size_t side = entry.IsInput ? 0 : 1;
@@ -1072,9 +1074,9 @@ private:
 
                 // Bound Σused (not just Σissued) by the pool: a stream stuck holding
                 // in-flight it cannot drain must not let its neighbours admit on top
-                // of it. This caps growth to the room the others' in-flight leaves;
-                // the transient overshoot is then one admission round, not a pool
-                // share.
+                // of it. This caps growth above the job guarantee to the room the
+                // others' in-flight leaves; the transient overshoot is then one
+                // admission round, not a pool share.
                 const double poolRoom = fullPoolBySide[side] - (usedBySide[side] - entry.UsedInflatedBytes);
                 if (const i64 poolBound = std::max<i64>(static_cast<i64>(poolRoom), 0); poolBound < wanted) {
                     wanted = poolBound;
@@ -1101,15 +1103,33 @@ private:
 
                     wanted = std::max<i64>(wanted - 1, 0);
                 }
+
+                // A hard minimum on top of the pool: scaling and the pool room must
+                // not starve a stream to zero, which can deadlock a computation
+                // cycle.
+                if (const i64 guarantee = (*entry.Spec)->JobGuarantee; wanted < guarantee) {
+                    wanted = guarantee;
+                    if (entry.Diagnostics) {
+                        entry.Diagnostics->LimitDecision = EBufferLimitDecision::JobGuarantee;
+                    }
+                }
             }
 
             const i64 issuedPrev = issuance.IssuedLimit >= 0
                 ? issuance.IssuedLimit
                 : entry.StreamData->LimitUsageState->GetLimitBytes();
-            // Shrinks always publish — the Σ ≤ pool invariant must not be deferred
-            // by the anti-oscillation threshold; growth is hysteresed.
+            // Shrinks always publish — the side bound (see
+            // #TDynamicBufferStateManagerSpec::EnableV2) must not be deferred by the
+            // anti-oscillation threshold; growth is hysteresed unless the limit is an
+            // explicit override (overrides win outright) or the previous limit is
+            // below the (reconfigured) job guarantee or, with backlog, below V2Floor.
+            const bool bypassHysteresis = wanted > issuedPrev &&
+                (entry.OverrideLimit.has_value() ||
+                    issuedPrev < (*entry.Spec)->JobGuarantee ||
+                    (entry.HasBacklog && issuedPrev < floor));
             const bool publish = issuance.IssuedLimit < 0 ||
                 wanted < issuedPrev ||
+                bypassHysteresis ||
                 wanted - issuedPrev > publishThreshold * static_cast<double>(std::max<i64>(issuedPrev, 1));
             if (publish) {
                 issuance.IssuedLimit = wanted;

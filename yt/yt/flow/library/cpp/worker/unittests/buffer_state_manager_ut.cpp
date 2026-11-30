@@ -212,6 +212,9 @@ protected:
     TDynamicBufferStateManagerSpecPtr Spec_ = [] {
         auto spec = CreateDefaultDynamicSpec();
         spec->EnableV2 = true;
+        // The hard guarantee would mask the sizing under test.
+        spec->InputBuffer->JobGuarantee = NYTree::TSize(0);
+        spec->OutputBuffer->JobGuarantee = NYTree::TSize(0);
         return spec;
     }();
     TInstant Now_ = TInstant::Zero();
@@ -558,9 +561,10 @@ TEST(TBufferStrategyComparison, LatencyBoundEpochs)
     // EMA and loses input overall. The demand is measured on the job's own epoch
     // (no wall-clock window), so a cold ramp costs about one epoch — within the
     // 1-2 epoch cold-start goal — and is still faster than v1's oscillation.
+    // The cold ramp leaves a backlog, so an epoch may drain a catch-up batch.
     const double idealEpochBatch = options.OfferedBytesPerSec * options.EpochCycle.SecondsFloat();
     EXPECT_GE(v2.DrainedInLastEpoch, static_cast<i64>(0.9 * idealEpochBatch));
-    EXPECT_LE(v2.DrainedInLastEpoch, static_cast<i64>(1.15 * idealEpochBatch));
+    EXPECT_LE(v2.DrainedInLastEpoch, static_cast<i64>(1.2 * idealEpochBatch));
     ASSERT_TRUE(v2.TimeToSustained.has_value());
     ASSERT_TRUE(v1.TimeToSustained.has_value());
     EXPECT_LE(*v2.TimeToSustained, options.EpochCycle);
@@ -626,7 +630,7 @@ TEST(TBufferStrategyComparison, RateStep)
     EXPECT_LE(v2.FinalLimit, v1.FinalLimit);
 }
 
-TEST(TBufferStrategyComparison, IdleStreamHoldsNoLimit)
+TEST(TBufferStrategyComparison, IdleStreamHoldsOnlyJobGuarantee)
 {
     TScenarioOptions options{
         .Total = TDuration::Minutes(5),
@@ -636,10 +640,11 @@ TEST(TBufferStrategyComparison, IdleStreamHoldsNoLimit)
     auto v1 = RunScenario(options);
     options.EnableV2 = true;
     auto v2 = RunScenario(options);
-    PrintComparison("IdleStreamHoldsNoLimit", v1, v2);
+    PrintComparison("IdleStreamHoldsOnlyJobGuarantee", v1, v2);
 
-    EXPECT_EQ(v2.FinalLimit, 0);
-    EXPECT_GT(v1.FinalLimit, 0);
+    const i64 guarantee = CreateDefaultDynamicSpec()->InputBuffer->JobGuarantee;
+    EXPECT_EQ(v2.FinalLimit, guarantee);
+    EXPECT_EQ(v1.FinalLimit, guarantee);
 }
 
 TEST_F(TBufferManagerTest, MixedEpochNeighborsStaySane)
@@ -1280,7 +1285,6 @@ TEST_F(TBufferManagerTest, HighDemandOutputIsNotCappedAtEqualProbeShare)
     constexpr i64 Pool = 64_MB;
     Spec_->V2Floor = NYTree::TSize(1_MB);
     Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(2);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1310,7 +1314,6 @@ TEST_F(TBufferManagerTest, DemandBackedOutputIsAllocatedBeforeSpeculativeProbes)
     constexpr i64 ProbeResident = 4_MB;
     Spec_->V2Floor = NYTree::TSize(1_MB);
     Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(2);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1340,7 +1343,6 @@ TEST_F(TBufferManagerTest, DemandBackedOversubscriptionMayScaleBelowV2Floor)
 {
     constexpr i64 Pool = 4_MB;
     Spec_->V2Floor = NYTree::TSize(3_MB);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1356,6 +1358,60 @@ TEST_F(TBufferManagerTest, DemandBackedOversubscriptionMayScaleBelowV2Floor)
     EXPECT_EQ(outputs.at(TStreamId("output_b"))->GetLimitBytes(), Pool / 2);
     EXPECT_EQ(outputs.at(TStreamId("output_a"))->GetDemandBytes(), 3_MB);
     EXPECT_EQ(outputs.at(TStreamId("output_b"))->GetDemandBytes(), 3_MB);
+}
+
+TEST_F(TBufferManagerTest, JobGuaranteeIsHardMinimumOfOversubscribedPool)
+{
+    constexpr i64 Pool = 4_MB;
+    constexpr i64 Guarantee = 5_MB / 2;
+    Spec_->V2Floor = NYTree::TSize(3_MB);
+    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(Guarantee);
+    Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
+    Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
+
+    auto manager = CreateManager();
+    auto outputs = manager->RegisterJob(
+        TJobId(TGuid::Create()),
+        CreateJobSpec(TStreamId("input"), {TStreamId("resident"), TStreamId("starved")}))
+        .Output;
+    auto resident = outputs.at(TStreamId("resident"));
+    auto starved = outputs.at(TStreamId("starved"));
+
+    // The demand-backed scale (Pool / 2 per stream) is below the guarantee.
+    Manage(manager);
+    EXPECT_EQ(resident->GetLimitBytes(), Guarantee);
+    EXPECT_EQ(starved->GetLimitBytes(), Guarantee);
+
+    // The neighbour's resident bytes exceed the pool: no pool room is left.
+    resident->Update(TStreamUsage{.CumulativeByteIn = Pool + 1_MB});
+    Manage(manager);
+    EXPECT_EQ(starved->GetLimitBytes(), Guarantee);
+
+    // A raise below the publication threshold is not held back by hysteresis; the
+    // floor is lowered to the old grant so that only the guarantee rule applies.
+    auto raised = CloneYsonStruct(Spec_);
+    raised->V2Floor = NYTree::TSize(Guarantee);
+    raised->OutputBuffer->JobGuarantee = NYTree::TSize(Guarantee + Guarantee / 10);
+    manager->Reconfigure(raised, /*durationSnapshot*/ nullptr);
+    Manage(manager);
+    EXPECT_EQ(starved->GetLimitBytes(), Guarantee + Guarantee / 10);
+}
+
+TEST_F(TBufferManagerTest, BackloggedStreamBelowV2FloorPublishesGrowth)
+{
+    // The guarantee is within the publication threshold below the floor.
+    constexpr i64 Guarantee = 1_MB + 800_KB;
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(Guarantee);
+    auto manager = CreateManager();
+    auto input = manager->RegisterJob(TJobId(TGuid::Create()), CreateJobSpec(TStreamId("input"), TStreamId("output")))
+        .Input.at(TStreamId("input"));
+
+    Manage(manager);
+    EXPECT_EQ(input->GetLimitBytes(), Guarantee);
+
+    input->Update(TStreamUsage{.PendingInflatedBytes = 1_MB});
+    Manage(manager);
+    EXPECT_EQ(input->GetLimitBytes(), static_cast<i64>(Spec_->V2Floor));
 }
 
 TEST_F(TBufferManagerTest, StreamDemandExcludesOverridesAndPrecedesPoolScaling)
@@ -1471,7 +1527,6 @@ TEST_F(TBufferManagerTest, OutputProbesStayWithinHalfWorkerPool)
     constexpr i64 Pool = 64_MB;
     Spec_->V2Floor = NYTree::TSize(1_MB);
     Spec_->OutputBuffer->MaxDuration = TDuration::Seconds(2);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(64_MB);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1513,7 +1568,6 @@ TEST_F(TBufferManagerTest, SubByteSpeculativeGrowthDoesNotAdmitAtEquality)
 {
     constexpr i64 Pool = 20;
     Spec_->V2Floor = NYTree::TSize(1);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1549,7 +1603,6 @@ TEST_F(TBufferManagerTest, StalledOutputsLeavePoolForLateDemandBackedOutput)
     constexpr i64 Pool = 64_MB;
     Spec_->V2Floor = NYTree::TSize(1_MB);
     Spec_->OutputBuffer->MaxDuration = TDuration::Minutes(15);
-    Spec_->OutputBuffer->JobGuarantee = NYTree::TSize(0);
     Spec_->OutputBuffer->JobLimit = NYTree::TSize(Pool);
     Spec_->OutputBuffer->FairSharePool = NYTree::TSize(Pool);
 
@@ -1836,7 +1889,8 @@ TEST_F(TBufferManagerTest, OverrideIsExactAndBypassesEverything)
 {
     Spec_->InputBuffer->FairSharePool = NYTree::TSize(1_MB); // far below the overrides
     Spec_->InputBuffer->JobLimit = NYTree::TSize(10_MB);
-    const i64 smallOverride = 1_MB;  // below the v2 floor and headroom
+    Spec_->InputBuffer->JobGuarantee = NYTree::TSize(5_MB);
+    const i64 smallOverride = 1_MB;  // Below the guarantee, the v2 floor and headroom.
     const i64 hugeOverride = 100_MB; // above the job limit
     auto& overrides = Spec_->InputBuffer->JobOverrides[TComputationId("computation")];
     overrides[TStreamId("input")] = NYTree::TSize(smallOverride);
@@ -1846,6 +1900,7 @@ TEST_F(TBufferManagerTest, OverrideIsExactAndBypassesEverything)
     auto computationSpec = New<TComputationSpec>();
     computationSpec->InputStreamIds.insert(TStreamId("input"));
     computationSpec->InputStreamIds.insert(TStreamId("other"));
+    computationSpec->InputStreamIds.insert(TStreamId("idle"));
     auto partition = New<TPartition>();
     partition->ComputationId = TComputationId("computation");
     auto jobSpec = New<TJobSpec>();
@@ -1854,6 +1909,7 @@ TEST_F(TBufferManagerTest, OverrideIsExactAndBypassesEverything)
     auto states = manager->RegisterJob(TJobId(TGuid::Create()), jobSpec);
     auto small = states.Input.at(TStreamId("input"));
     auto huge = states.Input.at(TStreamId("other"));
+    auto idle = states.Input.at(TStreamId("idle"));
 
     // Keep the small override fully utilized (would otherwise grow headroom).
     TStreamUsage usage;
@@ -1863,6 +1919,14 @@ TEST_F(TBufferManagerTest, OverrideIsExactAndBypassesEverything)
     }
     EXPECT_EQ(small->GetLimitBytes(), smallOverride);
     EXPECT_EQ(huge->GetLimitBytes(), hugeOverride);
+    EXPECT_EQ(idle->GetLimitBytes(), 5_MB);
+
+    // A live override raise within the publication threshold takes effect at once.
+    auto overridden = CloneYsonStruct(Spec_);
+    overridden->InputBuffer->JobOverrides[TComputationId("computation")][TStreamId("idle")] = NYTree::TSize(6_MB);
+    manager->Reconfigure(overridden, /*durationSnapshot*/ nullptr);
+    Manage(manager);
+    EXPECT_EQ(idle->GetLimitBytes(), 6_MB);
 }
 
 // Toggling enable_v2 off and on again must not strand a stale issuance state that

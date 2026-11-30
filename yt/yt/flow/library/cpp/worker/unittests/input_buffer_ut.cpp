@@ -104,6 +104,34 @@ TEST(TInputBufferRecalculateStreamLimitsTest, Fresh)
     }
 }
 
+TEST(TInputBufferRecalculateStreamLimitsTest, MinimalLimitGrantsFreshOfferToEmptyBuffer)
+{
+    auto connectionId = TGuid::Create();
+    TStreamState streamState = {
+        .ConnectionStates = {
+            {
+                connectionId,
+                TConnectionState{
+                    .UpdateEpoch = 0,
+                    .Offer = {{TSystemTimestamp(6), 200}},
+                    .FreshOffer = true,
+                },
+            },
+        },
+        .RecalculateCounter = 0,
+        .LimitUsageState = MakeLimitState(1),
+    };
+    TInputBuffer::RecalculateStreamLimits(streamState);
+    EXPECT_EQ(200, streamState.ConnectionStates.at(connectionId).InflatedByteLimit);
+
+    // A non-empty buffer grants no credit until it drains.
+    streamState.Usage.CumulativeByteIn = 200;
+    streamState.Usage.CumulativeCountIn = 1;
+    streamState.ConnectionStates.at(connectionId).FreshOffer = true;
+    TInputBuffer::RecalculateStreamLimits(streamState);
+    EXPECT_EQ(0, streamState.ConnectionStates.at(connectionId).InflatedByteLimit);
+}
+
 TEST(TInputBufferRecalculateStreamLimitsTest, InflatedByteLimit)
 {
     auto connectionId1 = TGuid::Create();
