@@ -106,7 +106,7 @@ constexpr auto DefaultDQGatewaySettings = std::to_array<std::pair<TStringBuf, TS
     {"_EnablePrecompute", "1"},
     {"UseAggPhases", "true"},
     {"UseWideChannels", "true"},
-    {"HashJoinMode","grace"},
+    {"HashJoinMode","off"},
     {"UseFastPickleTransport","true"},
     {"UseOOBTransport","true"},
     {"_MaxAttachmentsSize","3221225472"},
