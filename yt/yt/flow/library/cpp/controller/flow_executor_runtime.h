@@ -69,6 +69,7 @@ struct IFlowExecutorRuntime
     virtual NYson::TYsonString GetWorkerBacktraces(const NYson::TYsonString& argument) = 0;
     virtual NYson::TYsonString ReadStates(const NYson::TYsonString& argument) = 0;
     virtual NYson::TYsonString DeleteStates(const NYson::TYsonString& argument) = 0;
+    virtual NYson::TYsonString ActOnFailedMessage(const NYson::TYsonString& argument, bool repair) = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

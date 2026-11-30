@@ -1,4 +1,5 @@
 RECURSE(
+    test_failed_message_actions
     test_input_messages
     test_key_states
     test_partition_states

@@ -9,10 +9,13 @@
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
+#include <yt/yt/flow/library/cpp/common/stream_spec_storage_state.h>
 
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+
+#include <yt/yt/client/tablet_client/public.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
@@ -115,6 +118,8 @@ class TFlowExecutorSpecUpdateTest
 {
 protected:
     TActionQueuePtr Queue_;
+    TControllerServiceConfigPtr Config_;
+    TIntrusivePtr<StrictMock<TMockYTConnector>> Connector_;
     const IVersionProviderPtr VersionProvider_ = New<TFakeVersionProvider>();
     const TFlowViewKeeperPtr Keeper_ = New<TFlowViewKeeper>();
     const TFlowStatePtr State_ = New<TFlowState>();
@@ -139,9 +144,9 @@ protected:
         EXPECT_CALL(*controller, GetNodeInfo()).WillRepeatedly(Return(New<TNodeInfo>()));
         EXPECT_CALL(*controller, GetVersionProvider()).WillRepeatedly(Return(VersionProvider_));
 
-        auto connector = New<StrictMock<TMockYTConnector>>();
-        EXPECT_CALL(*connector, GetClient()).WillRepeatedly(Return(NApi::IClientPtr{}));
-        EXPECT_CALL(*connector, GetPipelinePath()).WillRepeatedly(Return(NYPath::TRichYPath("//pipeline")));
+        Connector_ = New<StrictMock<TMockYTConnector>>();
+        EXPECT_CALL(*Connector_, GetClient()).WillRepeatedly(Return(NApi::IClientPtr{}));
+        EXPECT_CALL(*Connector_, GetPipelinePath()).WillRepeatedly(Return(NYPath::TRichYPath("//pipeline")));
 
         auto stateManager = New<StrictMock<TMockPersistedStateManager>>();
         EXPECT_CALL(*stateManager, RecoverSpec()).WillRepeatedly([this] {
@@ -183,13 +188,13 @@ protected:
             ++PersistCount_;
         });
 
-        auto config = New<TControllerServiceConfig>();
-        config->SetSpecRetryCount = 1;
+        Config_ = New<TControllerServiceConfig>();
+        Config_->SetSpecRetryCount = 1;
         Executor_ = CreateFlowExecutor(
             controller,
             stateManager,
-            connector,
-            config,
+            Connector_,
+            Config_,
             /*orchidRoot*/ nullptr,
             CreateSyncStatusProfiler(),
             Queue_->GetInvoker());
@@ -292,6 +297,78 @@ TEST_P(TFlowExecutorSpecUpdateTest, SupportedFeaturesWithoutFlowView)
         EXPECT_EQ(PersistCount_, 0);
     }).AsyncVia(Queue_->GetInvoker())
             .Run())
+        .ThrowOnError();
+}
+
+TEST_P(TFlowExecutorSpecUpdateTest, FailedMessageActionsUseExistingRetryBudget)
+{
+    WaitFor(BIND([this] {
+        Config_->SetSpecRetryCount = 2;
+        Config_->SetSpecRetryPeriod = TDuration::Zero();
+        EXPECT_CALL(*Connector_, StartTransaction(NTransactionClient::ETransactionType::Tablet, _))
+            .Times(2)
+            .WillRepeatedly(Return(MakeFuture<NApi::ITransactionPtr>(TError(
+                NTabletClient::EErrorCode::TransactionLockConflict,
+                "Row lock conflict"))));
+        EXPECT_THROW_THAT(
+            Executor_->Execute(
+                "discard-failed-message",
+                TYsonString(TStringBuf(R"({computation_id=capture;stream_id=input;key=[7u];message_id="id";})")),
+                "alice"),
+            HasSubstr("Row lock conflict"));
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run()
+            .WithTimeout(TDuration::Seconds(20)))
+        .ThrowOnError();
+}
+
+TEST_P(TFlowExecutorSpecUpdateTest, FailedMessageActionsDoNotBlockDynamicSpecUpdate)
+{
+    WaitFor(BIND([this] {
+        UpdateStreamSpecStorageState(
+            State_->ExecutionSpec->StreamSpecStorageState,
+            *Spec_->GetValue(),
+            New<TFakeTimeProvider>(),
+            VersionProvider_);
+
+        for (bool repair : {true, false}) {
+            SyncFlowView();
+            const auto initialPersistCount = PersistCount_;
+            auto transactionStarted = NewPromise<void>();
+            auto transaction = NewPromise<NApi::ITransactionPtr>();
+            EXPECT_CALL(*Connector_, StartTransaction(NTransactionClient::ETransactionType::Tablet, _))
+                .WillOnce([&] (auto, const auto&) {
+                    transactionStarted.Set();
+                    return transaction.ToFuture();
+                });
+
+            auto action = BIND([this, repair] {
+                Executor_->Execute(
+                    repair ? "repair-failed-message" : "discard-failed-message",
+                    TYsonString(TStringBuf(repair
+                            ? R"({computation_id=graph;stream_id=input;key=[7u];message_id="id";payload={key=7u;};})"
+                            : R"({computation_id=graph;stream_id=input;key=[7u];message_id="id";})")),
+                    "alice");
+            }).AsyncVia(Queue_->GetInvoker())
+                .Run();
+            WaitFor(transactionStarted.ToFuture().WithTimeout(TDuration::Seconds(5)))
+                .ThrowOnError();
+
+            auto update = BIND([this, repair] {
+                UpdateDynamicSpec(MakeGraphDynamicSpec(repair ? "retained" : "removed"));
+            }).AsyncVia(Queue_->GetInvoker())
+                .Run();
+            auto updateError = WaitFor(update.WithTimeout(TDuration::Seconds(5)));
+            transaction.Set(TError("Test transaction stopped"));
+
+            EXPECT_TRUE(updateError.IsOK()) << ToString(updateError);
+            auto actionError = WaitFor(action.WithTimeout(TDuration::Seconds(5)));
+            EXPECT_THAT(ToString(actionError), HasSubstr("Test transaction stopped"));
+            EXPECT_EQ(PersistCount_, initialPersistCount + 1);
+        }
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run()
+            .WithTimeout(TDuration::Seconds(20)))
         .ThrowOnError();
 }
 

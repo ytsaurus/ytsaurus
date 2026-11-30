@@ -5,6 +5,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/library/python/integration_test_base/recipe.i
 TEST_SRCS(test_failed_messages.py)
 
 PEERDIR(
+    yt/python/yt/cli
     yt/yt/flow/library/python/integration_test_base/yt_sync_preset
     yt/yt/flow/library/python/queue
 )
