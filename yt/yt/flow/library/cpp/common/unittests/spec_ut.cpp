@@ -429,6 +429,34 @@ struct TNullResource
 
 YT_FLOW_DEFINE_RESOURCE(TNullResource);
 
+struct TTypedResourceParameters
+    : public virtual TYsonStruct
+{
+    std::vector<std::string> Values;
+    int Count = 0;
+
+    REGISTER_YSON_STRUCT(TTypedResourceParameters);
+
+    static void Register(TRegistrar registrar)
+    {
+        registrar.Parameter("values", &TThis::Values)
+            .Default();
+        registrar.Parameter("count", &TThis::Count)
+            .Default(1)
+            .GreaterThan(0);
+    }
+};
+
+struct TTypedResource
+    : public TNullResource
+{
+    using TNullResource::TNullResource;
+
+    YT_FLOW_EXTEND_PARAMETERS(TTypedResourceParameters);
+};
+
+YT_FLOW_DEFINE_RESOURCE(TTypedResource);
+
 ////////////////////////////////////////////////////////////////////////////////
 // Fixtures for YT-path ownership validation.
 
@@ -1608,7 +1636,7 @@ TEST(TSpecValidateParseabilityTest, Simple)
         "unrecognized_field_4");
 }
 
-TEST(TSpecValidateParseabilityTest, StaticResourceParametersStayOpaque)
+TEST(TSpecValidateParseabilityTest, StaticResourceParametersUnrecognized)
 {
     auto spec = ConvertTo<IMapNodePtr>(TYsonString(TStringBuf(R""""(
         {
@@ -1623,22 +1651,59 @@ TEST(TSpecValidateParseabilityTest, StaticResourceParametersStayOpaque)
         }
     )"""")));
 
-    EXPECT_TRUE(TRegistry::Get()->ValidatePipelineSpecParseability(spec).empty());
+    auto errors = TRegistry::Get()->ValidatePipelineSpecParseability(spec);
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("implementation_specific"));
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("resources"));
 }
 
-TEST(TSpecValidateParseabilityTest, StaticResourceClassesStayOpaque)
+TEST(TSpecValidateParseabilityTest, UnknownResourceAndFileProviderClasses)
 {
     auto spec = ConvertTo<IMapNodePtr>(TYsonString(TStringBuf(R""""(
         {
             resources = {
                 resource = {
                     resource_class_name = "application-specific-resource";
+                    file_providers = {model = {file_provider_class_name = "unknown-provider";};};
                 };
             };
         }
     )"""")));
 
+    auto errors = TRegistry::Get()->ValidatePipelineSpecParseability(spec);
+    ASSERT_EQ(errors.size(), 2u);
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("application-specific-resource"));
+    EXPECT_THAT(ToString(errors[1]), ::testing::HasSubstr("unknown-provider"));
+}
+
+TEST(TSpecValidateParseabilityTest, StaticResourceParameters)
+{
+    auto spec = ConvertTo<IMapNodePtr>(TYsonStringBuf(R"({
+        resources = {
+            resource = {
+                resource_class_name = "NYT::NFlow::TTypedResource";
+                parameters = {values = [a; b]; count = 2;};
+            };
+        };
+    })"));
+
     EXPECT_TRUE(TRegistry::Get()->ValidatePipelineSpecParseability(spec).empty());
+    EXPECT_NO_THROW(ValidatePipelineSpec(ConvertTo<TPipelineSpecPtr>(spec)));
+
+    SetNodeByYPath(spec, "/resources/resource/parameters/values", ConvertToNode(42));
+    auto errors = TRegistry::Get()->ValidatePipelineSpecParseability(spec);
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("static_pipeline_spec"));
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("/resources/resource/parameters/values"));
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("values"));
+    EXPECT_THROW_WITH_SUBSTRING(ValidatePipelineSpec(ConvertTo<TPipelineSpecPtr>(spec)), "values");
+
+    SetNodeByYPath(spec, "/resources/resource/parameters/values", ConvertToNode(std::vector<std::string>{}));
+    SetNodeByYPath(spec, "/resources/resource/parameters/count", ConvertToNode(0));
+    errors = TRegistry::Get()->ValidatePipelineSpecParseability(spec);
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("count"));
+    EXPECT_THROW_WITH_SUBSTRING(ValidatePipelineSpec(ConvertTo<TPipelineSpecPtr>(spec)), "count");
 }
 
 TEST(TSpecValidateParseabilityTest, DynamicSpecWithUnknownComputation)
