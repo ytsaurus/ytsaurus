@@ -18,7 +18,12 @@ ELSE()
         __init__.py
         commands.py
         helpers.py
+        platform_config.py
     )
 ENDIF()
 
 END()
+
+RECURSE_FOR_TESTS(
+    tests/platform_config
+)

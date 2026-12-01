@@ -34,6 +34,11 @@ IF(OS_LINUX)
     PEERDIR(
         contrib/libs/liburing
     )
+ELSE()
+    # The include scanner also resolves headers in inactive preprocessor branches.
+    ADDINCL(
+        contrib/libs/liburing/src/include
+    )
 ENDIF()
 
 END()
