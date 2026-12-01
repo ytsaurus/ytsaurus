@@ -749,11 +749,18 @@ private:
             return std::tie(lhsIndex, lhs.Id, lhs.Timestamp) < std::tie(rhsIndex, rhs.Id, rhs.Timestamp);
         };
 
-        // Values older than the youngest(largest) delete timestamp are logically deleted anyway.
+        auto deleteTimestampIt = std::lower_bound(
+            DeleteTimestamps_.begin(),
+            DeleteTimestamps_.end(),
+            MajorTimestamp_);
+        auto effectiveDeleteTimestamp = deleteTimestampIt > DeleteTimestamps_.begin()
+            ? deleteTimestampIt[-1]
+            : MinTimestamp;
+
         auto beginIt = std::lower_bound(
             PartialValues_.begin(),
             PartialValues_.end(),
-            TVersionedValue({.Id = id}, DeleteTimestamps_.empty() ? MinTimestamp : DeleteTimestamps_.back()),
+            TVersionedValue({.Id = id}, effectiveDeleteTimestamp),
             cmp);
         auto endIt = std::lower_bound(
             PartialValues_.begin(),
@@ -965,7 +972,8 @@ public:
 
             // A timestamp bump is required because new versioned row merger resolves
             // delete vs write collisions on same timestamp in favor of writes,
-            // unlike the legacy version.
+            // unlike the legacy version. When watermark depends only on key value,
+            // this is allowed to delete values above major timestamp and ignore minDataTtl.
             if (watermarkTimestamp.has_value()) {
                 baseDeleteTimestamp = std::max(
                     baseDeleteTimestamp,
