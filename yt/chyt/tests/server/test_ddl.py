@@ -1,7 +1,7 @@
 from helpers import get_object_attribute_cache_config
 
 from yt_commands import (authors, raises_yt_error, create, create_dynamic_table, exists, sync_mount_table, write_table,
-                         sync_create_cells, create_user, get, make_ace, set)
+                         sync_create_cells, create_user, get, make_ace, set, remove)
 
 from base import ClickHouseTestBaseWithSharedClique, Clique, QueryFailedError, enable_sequoia
 
@@ -113,12 +113,18 @@ class TestClickHouseDdl(ClickHouseTestBaseWithSharedClique):
 
     @authors("ivanzhukov", "gudqeit")
     def test_exchange_tables_error(self, clique):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "string"}]})
-        write_table("//tmp/t", [{"a": "2012-12-12 20:00:00"}])
-        assert exists("//tmp/t")
-        with raises_yt_error(code=QueryFailedError):
-            clique.make_query('exchange tables "//tmp/t" and "//tmp/s"')
-        assert not exists("//tmp/s")
+        source_path = "//tmp/exchange/t"
+        target_path = "//tmp/exchange/s"
+
+        create("map_node", "//tmp/exchange")
+        create("table", source_path, attributes={"schema": [{"name": "a", "type": "string"}]})
+        write_table(source_path, [{"a": "2012-12-12 20:00:00"}])
+        assert exists(source_path)
+        missing_table_error = "Node //tmp/exchange has no child with key \"s\""
+        with raises_yt_error(missing_table_error, code=QueryFailedError):
+            clique.make_query(f'exchange tables "{source_path}" and "{target_path}"')
+        remove(source_path)
+        assert not exists(target_path)
 
     @authors("ivanzhukov", "gudqeit")
     def test_exchange_tables(self, clique):
