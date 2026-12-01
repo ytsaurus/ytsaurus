@@ -743,71 +743,30 @@ void TChunkRequisitionRegistry::Clear()
 
 void TChunkRequisitionRegistry::EnsureBuiltinRequisitionsInitialized(
     TTestingTag,
-    NSecurityServer::TAccount* chunkWiseAccountingMigrationAccount)
+    NSecurityServer::TAccount* /*chunkWiseAccountingMigrationAccount*/)
 {
-    DoEnsureBuiltinRequisitionsInitialized(
-        chunkWiseAccountingMigrationAccount,
-        /*objectManager*/ nullptr);
+    DoEnsureBuiltinRequisitionsInitialized(/*objectManager*/ nullptr);
 }
 
 void TChunkRequisitionRegistry::EnsureBuiltinRequisitionsInitialized(
-    NSecurityServer::TAccount* chunkWiseAccountingMigrationAccount,
     const NObjectServer::IObjectManagerPtr& objectManager)
 {
     YT_VERIFY(objectManager);
 
-    DoEnsureBuiltinRequisitionsInitialized(
-        chunkWiseAccountingMigrationAccount,
-        objectManager);
+    DoEnsureBuiltinRequisitionsInitialized(objectManager);
 }
 
 void TChunkRequisitionRegistry::DoEnsureBuiltinRequisitionsInitialized(
-    NSecurityServer::TAccount* chunkWiseAccountingMigrationAccount,
     const NObjectServer::IObjectManagerPtr& objectManager)
 {
     if (IndexToItem_.contains(EmptyChunkRequisitionIndex)) {
-        YT_VERIFY(IndexToItem_.contains(MigrationChunkRequisitionIndex));
-        YT_VERIFY(IndexToItem_.contains(MigrationRF2ChunkRequisitionIndex));
-        YT_VERIFY(IndexToItem_.contains(MigrationErasureChunkRequisitionIndex));
-
         return;
     }
 
     YT_VERIFY(Insert(TChunkRequisition(), objectManager) == EmptyChunkRequisitionIndex);
 
-    // When migrating to chunk-wise accounting, assume all chunks belong to a
-    // special migration account.
-    TChunkRequisition defaultRequisition(
-        chunkWiseAccountingMigrationAccount,
-        DefaultStoreMediumIndex,
-        TReplicationPolicy(NChunkClient::DefaultReplicationFactor, false /*dataPartsOnly*/),
-        true /*committed*/);
-    YT_VERIFY(Insert(defaultRequisition, objectManager) == MigrationChunkRequisitionIndex);
-
-    TChunkRequisition rf2Requisition(
-        chunkWiseAccountingMigrationAccount,
-        DefaultStoreMediumIndex,
-        TReplicationPolicy(2 /*replicationFactor*/, false /*dataPartsOnly*/),
-        true /*committed*/);
-    YT_VERIFY(Insert(rf2Requisition, objectManager) == MigrationRF2ChunkRequisitionIndex);
-
-    TChunkRequisition defaultErasureRequisition(
-        chunkWiseAccountingMigrationAccount,
-        DefaultStoreMediumIndex,
-        TReplicationPolicy(1 /*replicationFactor*/, false /*dataPartsOnly*/),
-        true /*committed*/);
-    YT_VERIFY(Insert(defaultErasureRequisition, objectManager) == MigrationErasureChunkRequisitionIndex);
-
-    FakeRefBuiltinRequisitions();
-}
-
-void TChunkRequisitionRegistry::FakeRefBuiltinRequisitions()
-{
-    // Fake reference - always keep builtin requisitions.
+    // Artificial reference - always keep builtin requisitions.
     Ref(EmptyChunkRequisitionIndex);
-    Ref(MigrationChunkRequisitionIndex);
-    Ref(MigrationRF2ChunkRequisitionIndex);
-    Ref(MigrationErasureChunkRequisitionIndex);
 }
 
 void TChunkRequisitionRegistry::Save(NCellMaster::TSaveContext& context) const
@@ -836,15 +795,21 @@ void TChunkRequisitionRegistry::Load(NCellMaster::TLoadContext& context)
     IndexToItem_.reserve(sortedIndex.size());
     RequisitionToIndex_.reserve(sortedIndex.size());
 
+    auto version = context.GetVersion();
     for (const auto& [requisitionIndex, indexedItem] : sortedIndex) {
+        // COMPAT(theevilbird)
+        if (version < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount &&
+            MigrationChunkRequisitionIndex <= requisitionIndex && requisitionIndex <= MigrationErasureChunkRequisitionIndex)
+        {
+            YT_VERIFY(indexedItem.RefCount == 1);
+            continue;
+        }
+
         IndexToItem_.emplace(requisitionIndex, indexedItem);
         RequisitionToIndex_.emplace(indexedItem.Requisition, requisitionIndex);
     }
 
     YT_VERIFY(IndexToItem_.contains(EmptyChunkRequisitionIndex));
-    YT_VERIFY(IndexToItem_.contains(MigrationChunkRequisitionIndex));
-    YT_VERIFY(IndexToItem_.contains(MigrationRF2ChunkRequisitionIndex));
-    YT_VERIFY(IndexToItem_.contains(MigrationErasureChunkRequisitionIndex));
 
     Load(context, NextIndex_);
 

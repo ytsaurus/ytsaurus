@@ -596,9 +596,7 @@ namespace NYT::NChunkServer {
 class TChunkRequisitionRegistry
 {
 public:
-    //! Constructs an empty registry. It lacks even chunk-wise migration related
-    //! requisitions, so #EnsureBuiltinRequisitionsInitialized() must be called
-    //! subsequently.
+    //! Constructs an empty registry. Call #EnsureBuiltinRequisitionsInitialized() before use.
     TChunkRequisitionRegistry() = default;
 
     TChunkRequisitionRegistry(const TChunkRequisitionRegistry&) = delete;
@@ -612,9 +610,7 @@ public:
     void EnsureBuiltinRequisitionsInitialized(
         TTestingTag,
         NSecurityServer::TAccount* chunkWiseAccountingMigrationAccount);
-    void EnsureBuiltinRequisitionsInitialized(
-        NSecurityServer::TAccount* chunkWiseAccountingMigrationAccount,
-        const NObjectServer::IObjectManagerPtr& objectManager);
+    void EnsureBuiltinRequisitionsInitialized(const NObjectServer::IObjectManagerPtr& objectManager);
 
     // NB: ref counts are not persisted.
     void Save(NCellMaster::TSaveContext& context) const;
@@ -668,9 +664,7 @@ private:
         const TChunkRequisition& requisition,
         const NObjectServer::IObjectManagerPtr& objectManager);
 
-    void DoEnsureBuiltinRequisitionsInitialized(
-        NSecurityServer::TAccount* chunkWiseAccountingMigrationAccount,
-        const NObjectServer::IObjectManagerPtr& objectManager);
+    void DoEnsureBuiltinRequisitionsInitialized(const NObjectServer::IObjectManagerPtr& objectManager);
 
     void Erase(
         TChunkRequisitionIndex index,
