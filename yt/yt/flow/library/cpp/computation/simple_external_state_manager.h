@@ -19,12 +19,21 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TSimpleExternalState
+class TSimpleExternalState
     : public ICustomStateOps
     , public ICustomYsonView
 {
+public:
     TPayload Payload;
     NTableClient::TTableSchemaPtr Schema;
+
+    TSimpleExternalState() = default;
+    TSimpleExternalState(
+        TPayload payload,
+        NTableClient::TTableSchemaPtr schema,
+        const TExternalStateTimestampSpecPtr& timestampSpec);
+
+    TSystemTimestamp GetTimestamp() const;
 
     template <class T>
     T GetColumnValue(TStringBuf columnName) const;
@@ -38,6 +47,10 @@ struct TSimpleExternalState
     bool IsEmpty() const override;
 
     NYson::TYsonString ToYsonView() const override;
+
+private:
+    std::optional<ETimestampFormat> TimestampFormat_;
+    int TimestampColumnIndex_ = -1;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -159,7 +159,6 @@ TStaticTableKeyVisitorJoiner::TSchemaBundle TStaticTableKeyVisitorJoiner::FetchS
     }
 
     return TSchemaBundle{
-        .TableSchema = std::move(tableSchema),
         .StateSchema = std::move(stateSchema),
         .KeyCount = keyCount,
         .ColumnNames = std::move(columnNames),
@@ -257,15 +256,15 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
         }
 
         auto timeFilter = BuildTimestampFilter(GetContext()->ExternalStateJoinerSpec->Timestamp, timestampUpperBound);
-        TColumnTarget timestampTarget;
+        int timestampColumnIndex = -1;
         if (timeFilter) {
             try {
-                ValidateTimestampFilterColumn(*timeFilter, *bundle->TableSchema);
+                ValidateTimestampFilterColumn(*timeFilter, *bundle->StateSchema);
+                timestampColumnIndex = bundle->StateSchema->GetColumnIndexOrThrow(timeFilter->Column);
             } catch (const std::exception& ex) {
                 THROW_ERROR_EXCEPTION(NTableClient::EErrorCode::SchemaViolation, "Invalid state timestamp column")
                     .With(ex);
             }
-            timestampTarget = GetOrCrash(bundle->TargetByColumnName, timeFilter->Column);
         }
 
         if (reopen) {
@@ -318,9 +317,7 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
                 break;
             }
             if (timeFilter) {
-                const auto& timestamp = timestampTarget.IsKey
-                    ? row.Key.Underlying()[timestampTarget.Position]
-                    : row.Payload.Underlying()[timestampTarget.Position];
+                const auto& timestamp = row.Payload.Underlying()[timestampColumnIndex];
                 if (!MatchesTimestampFilter(timestamp, *timeFilter)) {
                     overshoot.pop_front();
                     continue;
@@ -488,9 +485,7 @@ TFuture<void> TStaticTableKeyVisitorJoiner::PreloadKeyStates(const THashSet<TKey
 
     for (const auto& key : keys) {
         if (auto it = Listed_.find(key); it != Listed_.end()) {
-            auto state = New<TStateHolder>();
-            state->Get().Payload = std::move(it->second.Payload);
-            state->Get().Schema = std::move(it->second.Schema);
+            auto state = New<TStateHolder>(it->second.Payload, it->second.Schema, GetSpec()->Timestamp);
             // Consumed rows are dropped right away: a later visit of the same key is always
             // preceded by its own List, which re-caches the row.
             Listed_.erase(it);
@@ -498,7 +493,7 @@ TFuture<void> TStaticTableKeyVisitorJoiner::PreloadKeyStates(const THashSet<TKey
         } else if (!IsInListedRange(key)) {
             States_[key] = nullptr;
         } else {
-            States_[key] = New<TStateHolder>();
+            States_[key] = New<TStateHolder>(TPayload{}, nullptr, GetSpec()->Timestamp);
         }
     }
 

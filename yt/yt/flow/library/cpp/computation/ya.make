@@ -11,6 +11,7 @@ SRCS(
     controller_base.cpp
     event_timestamp_assigner.cpp
     external_state_manager_base.cpp
+    external_state_timestamp.cpp
     key_visitor.cpp
     static_table_key_visitor_joiner.cpp
     key_visitor_store.cpp

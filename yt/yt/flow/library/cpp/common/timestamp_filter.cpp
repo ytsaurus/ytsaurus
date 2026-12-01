@@ -54,7 +54,12 @@ std::optional<TTimestampFilter> BuildTimestampFilter(
 
 EValueType ValidateTimestampFilterColumn(const TTimestampFilter& filter, const TTableSchema& schema)
 {
-    auto type = schema.GetColumnOrThrow(filter.Column).GetWireType();
+    const auto& column = schema.GetColumnOrThrow(filter.Column);
+    if (column.SortOrder()) {
+        THROW_ERROR_EXCEPTION("State timestamp column %Qv must be a value column",
+            filter.Column);
+    }
+    auto type = column.GetWireType();
     if (type != EValueType::Int64 && type != EValueType::Uint64) {
         THROW_ERROR_EXCEPTION("State timestamp column %Qv must have an integer type, got %Qlv",
             filter.Column,
