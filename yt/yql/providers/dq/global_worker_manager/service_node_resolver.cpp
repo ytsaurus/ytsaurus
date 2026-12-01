@@ -9,6 +9,7 @@
 
 #include <contrib/ydb/library/yql/providers/dq/actors/actor_helpers.h>
 #include <yt/yql/providers/dq/actors/yt/yt_wrapper.h>
+#include <yt/yql/providers/dq/common/grpc_endpoint.h>
 #include <contrib/ydb/library/yql/providers/dq/common/attrs.h>
 
 #include <util/string/builder.h>
@@ -163,7 +164,7 @@ public:
 
             auto modificationTime = TInstant::ParseIso8601(maybeModificationTime->second.AsString());
 
-            hostPort.emplace_back(modificationTime, maybeHostname->second.AsString() + ":" + maybeGrpcPort->second.AsString(), nodeId);
+            hostPort.emplace_back(modificationTime, MakeDqGrpcEndpoint(maybeHostname->second.AsString(), maybeGrpcPort->second.AsString()), nodeId);
         }
 
         std::sort(hostPort.begin(), hostPort.end());
