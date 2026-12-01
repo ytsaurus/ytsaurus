@@ -104,8 +104,15 @@ TEST_F(TAstFormatTest, LiteralValue)
 
 TEST_F(TAstFormatTest, NanLiteral)
 {
+    auto nan = std::numeric_limits<double>::quiet_NaN();
+    auto expression = TLiteralExpression(TSourceLocation(), nan);
+    auto formatted = FormatExpression(expression);
+    EXPECT_EQ("parse_double('%nan')", formatted);
+    EXPECT_NO_THROW(ParseSource(formatted, EParseMode::Expression));
+    EXPECT_TRUE(expression == TLiteralExpression(TSourceLocation(), nan));
+
     EXPECT_THROW_THAT(
-        FormatLiteralValue(TLiteralValue(std::numeric_limits<double>::quiet_NaN())),
+        FormatLiteralValue(TLiteralValue(nan)),
         ::testing::HasSubstr("NaN is not supported in query literals"));
 }
 
