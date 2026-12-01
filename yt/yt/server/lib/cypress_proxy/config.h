@@ -116,8 +116,6 @@ struct TObjectServiceDynamicConfig
     // For testing purposes.
     bool EnableFastPathPrerequisiteTransactionCheck;
 
-    bool SyncGroundUpdateQueueOnEveryRequest;
-
     REGISTER_YSON_STRUCT(TObjectServiceDynamicConfig);
 
     static void Register(TRegistrar registrar);
