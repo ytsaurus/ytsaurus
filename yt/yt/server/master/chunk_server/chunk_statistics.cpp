@@ -157,7 +157,7 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeErasureChunkStatistics(
         }
 
         auto host = chunkLocation->GetNode()->GetHost();
-        if (Callbacks_->GetDynamicConfig()->UseHostAwareReplicator && host) {
+        if (Callbacks_->GetDynamicConfig()->UseHostAwareReplicator && host && isReplicaSealed) {
             auto [it, inserted] = replicasHosts[mediumIndex].insert(host);
             if (!inserted) {
                 YT_TLOG_EVENT(Logger(), Callbacks_->GetChunkLogLevel(chunk), "Chunk has multiple replicas on the same host")
@@ -648,7 +648,10 @@ TChunkStatistics TChunkStatisticsCalculator::ComputeRegularChunkStatistics(
         }
 
         auto host = chunkLocation->GetNode()->GetHost();
-        if (Callbacks_->GetDynamicConfig()->UseHostAwareReplicator && host) {
+        if (Callbacks_->GetDynamicConfig()->UseHostAwareReplicator &&
+            host &&
+            !consistentPlacementNodes.contains(mediumIndex))
+        {
             auto [it, inserted] = replicasHosts[mediumIndex].insert(host);
             if (!inserted) {
                 YT_TLOG_EVENT(Logger(), Callbacks_->GetChunkLogLevel(chunk), "Chunk has multiple replicas on the same host")
