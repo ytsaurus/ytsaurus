@@ -2435,7 +2435,6 @@ class TestAccounts(AccountsTestSuiteBase):
             assert get("//sys/users/root/@request_limits") == root_request_limits
         finally:
             set("//sys/users/root/@request_limits", root_request_limits_before)
-            set("//sys/@config/security_manager/allow_change_request_limits_for_root", False)
 
 
 class TestAccountTree(AccountsTestSuiteBase):
