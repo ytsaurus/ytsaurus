@@ -164,7 +164,7 @@ struct TComputationStatus
     std::optional<THashMap<TKey, TInstant>> ObservedKeys;
     TNodeTraverseDataPtr NodeTraverse;
     TProcessingObservationPtr ProcessingObservation;
-    NYTree::IMapNodePtr PartitionStatus;
+    TComputationPartitionStatusPtr PartitionStatus;
     //! Run iterations that had input to process; idle ones (no messages, timers or visits) do not count.
     i64 NonEmptyIterationCount{};
     THashMap<std::string, double> EpochPartTimes;
@@ -184,6 +184,7 @@ DEFINE_REFCOUNTED_TYPE(TComputationStatus);
 struct TComputationPartitionStatus
     : public NYTree::TYsonStruct
 {
+    NYTree::IMapNodePtr ComputationStatus;
     std::optional<NYTree::IMapNodePtr> ActiveSourceStatus;
     THashMap<TSinkId, NYTree::IMapNodePtr> SinkStatuses;
 
@@ -230,12 +231,6 @@ private:
     struct TDynamicPartitionSpecBase
         : public virtual NYTree::TYsonStruct
     {
-        NYTree::IMapNodePtr ActiveSource;
-        THashSet<TStreamId> BlockedOutputStreams;
-        //! Every partition of this partition's availability group is unavailable, as decided by the last
-        //! traverse. Passed to the source so it can stop publishing errors, never to be acted upon otherwise.
-        bool AvailabilityGroupUnavailable{};
-
         REGISTER_YSON_STRUCT(TDynamicPartitionSpecBase);
 
         static void Register(TRegistrar registrar);

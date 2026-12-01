@@ -4,6 +4,8 @@
 #include "helpers.h"
 #include "spec.h"
 
+#include <yt/yt/flow/library/cpp/common/source_controller.h>
+
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
 #include <yt/yt/library/arcadia_future_interop/interop.h>
@@ -416,7 +418,8 @@ TYdbTopicInfoController::TYdbTopicInfoController(
     IInvokerPtr invoker,
     const NLogging::TLogger& logger,
     const IStatusProfilerPtr statusProfiler,
-    TYdbStateAccess<TYdbTopologySnapshot> stateAccess)
+    TYdbStateAccess<TYdbTopologySnapshot> stateAccess,
+    TGetSourceGroupProfiler getGroupProfiler)
     : Logger(logger)
     , Options_(std::move(options))
     , ClientFactory_(std::move(clientFactory))
@@ -424,6 +427,7 @@ TYdbTopicInfoController::TYdbTopicInfoController(
     , StatusProfiler_(statusProfiler)
     , DiscoverClustersErrorState_(statusProfiler->ErrorState("/discover_clusters"))
     , StateAccess_(std::move(stateAccess))
+    , GetGroupProfiler_(std::move(getGroupProfiler))
 {
     if (Options_.DiscoveryEntries.empty()) {
         THROW_ERROR_EXCEPTION("Empty discovery endpoints for topic %Qv", Options_.Topic);
@@ -663,21 +667,10 @@ const IStatusErrorStatePtr& TYdbTopicInfoController::GetClusterErrorState(const 
 
     auto& status = ClusterStatuses_[endpoint];
     if (!status.ErrorState) {
-        status.Profiler = StatusProfiler_->WithPrefix(Format("/clusters/%v", endpoint));
-        status.Profiler->Mute(UnavailableEndpoints_.contains(endpoint));
+        status.Profiler = GetGroupProfiler_ ? GetGroupProfiler_.Run(endpoint) : StatusProfiler_->WithPrefix(Format("/clusters/%v", endpoint));
         status.ErrorState = status.Profiler->ErrorState("/update_partition_count");
     }
     return status.ErrorState;
-}
-
-void TYdbTopicInfoController::SetUnavailableEndpoints(THashSet<std::string> endpoints)
-{
-    YT_VERIFY(NConcurrency::VerifySerializedInvokerAffinity(Invoker_));
-
-    UnavailableEndpoints_ = std::move(endpoints);
-    for (const auto& [endpoint, status] : ClusterStatuses_) {
-        status.Profiler->Mute(UnavailableEndpoints_.contains(endpoint));
-    }
 }
 
 THashMap<std::string, std::shared_ptr<NYdb::NTopic::TTopicClient>> TYdbTopicInfoController::GetTopicClients()

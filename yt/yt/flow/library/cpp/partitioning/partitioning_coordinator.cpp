@@ -2,6 +2,8 @@
 
 #include "partitioning_helpers.h"
 
+#include <yt/yt/flow/library/cpp/common/computation.h>
+#include <yt/yt/flow/library/cpp/common/sink_controller.h>
 #include <yt/yt/flow/library/cpp/common/source_controller.h>
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
@@ -29,8 +31,17 @@ using namespace NYson;
 
 void TComputationPartitioningState::Register(TRegistrar registrar)
 {
+    registrar.Parameter("sink_channel_counts", &TThis::SinkChannelCounts)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("last_applied_sink_topology_version", &TThis::LastAppliedSinkTopologyVersion)
         .Default();
+    registrar.Parameter("suppressed_groups_by_source", &TThis::SuppressedGroups)
+        .Default()
+        .DontSerializeDefault();
+    registrar.Parameter("pending_legacy_suppressed_groups", &TThis::PendingLegacySuppressedGroups)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("retiring_source_partitions", &TThis::RetiringSourcePartitions)
         .Default();
     registrar.Parameter("throughput_autoscaler", &TThis::ThroughputAutoscaler)
@@ -51,15 +62,56 @@ void TPartitioningCoordinatorState::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+void RestoreSourceSuppression(
+    TComputationPartitioningState* state,
+    const TYsonString* legacy)
+{
+    if (state->SuppressedGroups || !state->PendingLegacySuppressedGroups.empty()) {
+        return;
+    }
+
+    const auto node = legacy ? ConvertToNode(*legacy) : nullptr;
+    if (node && node->GetType() == ENodeType::Map) {
+        const auto map = node->AsMap();
+        auto groups = map->FindChildValue<TSuppressedAvailabilityGroupsBySource>("suppressed_availability_groups_by_source");
+        if (groups && !groups->empty()) {
+            state->SuppressedGroups = std::move(groups);
+            return;
+        }
+        if (auto flat = map->FindChildValue<THashSet<std::string>>("suppressed_availability_groups"); flat && !flat->empty()) {
+            state->PendingLegacySuppressedGroups = std::move(*flat);
+            return;
+        }
+    }
+    state->SuppressedGroups.emplace();
+}
+
+void ApplyGroupSuppression(const TComputationConnectorControllers& connectors, const TSuppressedAvailabilityGroupsBySource& groups)
+{
+    for (const auto& [streamId, profilers] : connectors.SourceGroupProfilers) {
+        profilers->SetSuppressed(GetOrDefaultReference(groups, streamId));
+    }
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 TPartitioningCoordinator::TPartitioningCoordinator(
     const THashMap<TComputationId, IComputationControllerPtr>& computationControllers,
+    const THashMap<TComputationId, TComputationConnectorControllers>& connectors,
     TPipelineSpecPtr pipelineSpec,
     IInitContextPtr initContext,
+    const THashMap<TComputationId, TYsonString>& legacyPartitioningStates,
+    IVersionProviderPtr versionProvider,
     NLogging::TLogger logger,
     NLogging::TLogger publicLogger,
     NProfiling::TProfiler profiler,
     IStatusProfilerPtr statusProfiler)
-    : Logger(std::move(logger))
+    : VersionProvider_(std::move(versionProvider))
+    , Logger(std::move(logger))
     , PublicLogger(std::move(publicLogger))
 {
     initContext->InitClient(PersistedState_, "v1");
@@ -71,6 +123,7 @@ TPartitioningCoordinator::TPartitioningCoordinator(
     for (const auto& [computationId, controller] : computationControllers) {
         TComputationState state;
         state.Controller = controller;
+        state.Connectors = GetOrDefault(connectors, computationId);
         state.Spec = GetOrCrash(pipelineSpec->Computations, computationId);
         state.Logger = Logger.WithTag("ComputationId", computationId);
         state.PublicLogger = PublicLogger.WithTag("ComputationId", computationId);
@@ -80,6 +133,30 @@ TPartitioningCoordinator::TPartitioningCoordinator(
             computationId,
             New<TComputationPartitioningState>());
         state.PersistedState = it->second;
+        const auto* legacy = legacyPartitioningStates.FindPtr(computationId);
+        if (!state.Connectors.Sources.empty()) {
+            RestoreSourceSuppression(state.PersistedState.Get(), legacy);
+            if (state.PersistedState->SuppressedGroups) {
+                ApplyGroupSuppression(state.Connectors, *state.PersistedState->SuppressedGroups);
+            }
+            state.TopologicalStreamOrder = BuildTopologicalStreamOrder(*state.Spec);
+        }
+        if (!state.Connectors.Sinks.empty() && !state.PersistedState->SinkChannelCounts) {
+            if (legacy) {
+                try {
+                    if (auto counts = ConvertTo<IMapNodePtr>(*legacy)->FindChild("sink_channel_counts")) {
+                        state.PersistedState->SinkChannelCounts = ConvertTo<decltype(state.PersistedState->SinkChannelCounts)>(counts);
+                    }
+                } catch (const std::exception& ex) {
+                    // Custom computation controllers may persist a different type at this path.
+                    YT_TLOG_EVENT(state.Logger, NLogging::ELogLevel::Debug, "Ignoring incompatible legacy sink topology state")
+                        .With(TError(ex));
+                }
+            }
+            if (!state.PersistedState->SinkChannelCounts) {
+                state.PersistedState->SinkChannelCounts = New<TVersionedValue<THashMap<TSinkId, i64>>>();
+            }
+        }
         ThroughputAutoscaler_.InitializeComputation(
             computationId,
             state.PersistedState->ThroughputAutoscaler,
@@ -103,6 +180,7 @@ void TPartitioningCoordinator::BeginIteration(const TFlowViewPtr& committedFlowV
     ThroughputAutoscaler_.BeginIteration();
     THashMap<TComputationId, TKeyCountPartitioningStatePtr> keyCountStates;
     for (auto& [computationId, state] : Computations_) {
+        state.SourceObservations.reset();
         const auto spec = DynamicPointerCast<TPartitioningSpec>(state.Controller->GetParametersBase());
         if (spec && spec->KeyCountPartitioning->Enable) {
             keyCountStates.emplace(computationId, state.PersistedState->KeyCountPartitioning);
@@ -121,12 +199,12 @@ void TPartitioningCoordinator::BeginIteration(const TFlowViewPtr& committedFlowV
         }
     }
     if (!keyCountStates.empty()) {
-        for (const auto& [id, partition] : committedFlowView->State->ExecutionSpec->Layout->Partitions) {
+        for (const auto& [partitionId, partition] : committedFlowView->State->ExecutionSpec->Layout->Partitions) {
             const auto stateIt = keyCountStates.find(partition->ComputationId);
             if (stateIt == keyCountStates.end() || !partition->CurrentJobId) {
                 continue;
             }
-            const auto& status = committedFlowView->Feedback->GetFreshCurrentJobStatus(id, TInstant::Zero());
+            const auto& status = committedFlowView->Feedback->GetFreshCurrentJobStatus(partitionId, TInstant::Zero());
             if (status && status->JobId == *partition->CurrentJobId && status->ObservedKeys) {
                 IngestObservedKeys(stateIt->second, *status->ObservedKeys);
             }
@@ -163,8 +241,166 @@ TPartitioningCoordinator::TGroupedPartitions TPartitioningCoordinator::GroupPart
     return grouped;
 }
 
-bool TPartitioningCoordinator::IsFullCoverage(
+void TPartitioningCoordinator::UpdateSuppressedGroups(
     const TComputationId& computationId,
+    const TSuppressedAvailabilityGroupsBySource& groups)
+{
+    const auto& computation = GetOrCrash(Computations_, computationId);
+    if (computation.Connectors.Sources.empty()) {
+        return;
+    }
+    auto& state = *computation.PersistedState;
+    ApplyGroupSuppression(computation.Connectors, groups);
+    state.SuppressedGroups = groups;
+    state.PendingLegacySuppressedGroups.clear();
+}
+
+void TPartitioningCoordinator::ObserveSources(
+    TComputationState* computation,
+    const std::vector<TPartitionId>& partitions,
+    const TFlowViewPtr& flowView)
+{
+    if (computation->SourceObservations) {
+        return;
+    }
+    const auto& sources = computation->Connectors.Sources;
+    const auto parameters = computation->Controller->GetDynamicParametersBase();
+    THashMap<TStreamId, ISourceController::TPartitionStatuses> statuses;
+    THashMap<TStreamId, THashSet<TKey>> ownedKeys;
+    for (const auto& partitionId : partitions) {
+        const auto& partition = GetOrCrash(flowView->State->ExecutionSpec->Layout->Partitions, partitionId);
+        if (!partition->SourceKey || partition->State == EPartitionState::Interrupted) {
+            continue;
+        }
+        auto [streamId, key] = SplitUniversalPartitionKey(*partition->SourceKey);
+        ownedKeys[streamId].insert(key);
+        const auto* feedback = flowView->Feedback->PartitionJobStatuses.FindPtr(partitionId);
+        if (!feedback || partition->State == EPartitionState::Interrupting) {
+            continue;
+        }
+        auto status = New<TExtendedSourcePartitionStatus>();
+        status->PartitionState = partition->State;
+        if (const auto& saved = (*feedback)->LastPartitionStatus; saved && saved->ActiveSourceStatus) {
+            status->PartitionStatus = *saved->ActiveSourceStatus;
+        }
+        statuses[streamId].emplace(std::move(key), std::move(status));
+    }
+    THashMap<TStreamId, std::optional<TSourceObservation>> observations;
+    for (const auto& [streamId, source] : sources) {
+        source->UpdatePartitionStatuses(GetOrDefaultReference(statuses, streamId));
+        auto& observation = observations[streamId];
+        try {
+            const auto& keys = ownedKeys[streamId];
+            observation = source->ObservePartitions(keys);
+            if (observation) {
+                for (const auto& [key, _] : observation->PartitionSpecs) {
+                    observation->Groups.try_emplace(key, DefaultSourceAvailabilityGroup);
+                }
+                for (const auto& key : keys) {
+                    observation->Groups.try_emplace(key, DefaultSourceAvailabilityGroup);
+                }
+            }
+        } catch (const std::exception& ex) {
+            YT_TLOG_EVENT(computation->Logger, NLogging::ELogLevel::Warning, "Failed to observe source partitions")
+                .With("StreamId", streamId)
+                .With(TError(ex));
+        }
+    }
+    THROW_ERROR_EXCEPTION_UNLESS(parameters == computation->Controller->GetDynamicParametersBase(),
+        "Source configuration changed while observing partitions");
+    computation->SourceObservations.emplace(std::move(observations));
+}
+
+TProgressSnapshot TPartitioningCoordinator::ObserveProgress(
+    const TComputationId& computationId,
+    const std::vector<TPartitionId>& partitions,
+    const TFlowViewPtr& flowView)
+{
+    auto& computation = GetOrCrash(Computations_, computationId);
+    if (computation.Connectors.Sources.empty()) {
+        THROW_ERROR_EXCEPTION_UNLESS(computation.Spec->UsesRangePartitioning(),
+            "Computation with no inputs and no sources is not supported");
+        return {.Topology = {.Value = TPartitioningTopology::TRange{}}};
+    }
+    ObserveSources(&computation, partitions, flowView);
+    return ObserveSourceProgress(computation, flowView);
+}
+
+TProgressSnapshot TPartitioningCoordinator::ObserveSourceProgress(
+    const TComputationState& computation,
+    const TFlowViewPtr& flowView) const
+{
+    THashSet<TKey> expectedKeys;
+    TErrorOr<TSourceProgress> progress = TSourceProgress{};
+    for (const auto& [streamId, observation] : *computation.SourceObservations) {
+        if (!observation) {
+            return {.Topology = {.Value = TPartitioningTopology::TSource{}}};
+        }
+        for (const auto& [key, _] : observation->PartitionSpecs) {
+            expectedKeys.insert(MakeUniversalPartitionKey(streamId, key));
+        }
+        if (!progress.IsOK()) {
+            continue;
+        }
+        if (!observation->FutureInflight.IsOK()) {
+            progress = TError(observation->FutureInflight);
+            continue;
+        }
+        auto& data = progress.Value();
+        if (computation.Spec->WatermarkStrategy->WatermarkAlignment) {
+            for (const auto& key : observation->WaitingForOtherPartitions) {
+                data.ReadAlignmentExcludedKeys.insert(MakeUniversalPartitionKey(streamId, key));
+            }
+        }
+        for (const auto& [key, group] : observation->Groups) {
+            data.Groups.emplace(MakeUniversalPartitionKey(streamId, key), TAvailabilityGroupOrigin{.StreamId = streamId, .Group = group});
+        }
+        if (const auto& future = observation->FutureInflight.Value()) {
+            auto& stored = EmplaceOrCrash(data.FuturePartitions, streamId, *future)->second;
+            if (!stored.Metrics) {
+                stored.Metrics = New<TInflightMetrics>();
+            }
+        }
+    }
+    TProgressSnapshot snapshot{
+        .Topology = {.Value = TPartitioningTopology::TSource{.ExpectedKeys = std::move(expectedKeys)}},
+        .SourceProgress = std::move(progress),
+    };
+    if (!snapshot.SourceProgress.IsOK() || snapshot.SourceProgress.Value().FuturePartitions.empty()) {
+        return snapshot;
+    }
+    auto& futurePartitions = snapshot.SourceProgress.Value().FuturePartitions;
+
+    const auto& spec = computation.Spec;
+    YT_VERIFY(spec->TimerStreams.empty());
+    YT_VERIFY(spec->InputStreamIds.empty());
+
+    const auto now = flowView->State->CurrentTimestamp;
+    for (const auto& streamId : computation.TopologicalStreamOrder) {
+        if (!spec->OutputStreamIds.contains(streamId)) {
+            continue;
+        }
+        auto& output = futurePartitions[streamId];
+        auto& bounds = output.Bounds;
+        bounds.Empty = true;
+        bounds.Suspended = true;
+        bounds.MinSystemTimestamp = now;
+        bounds.MinEventTimestamp = now;
+        for (const auto& parentId : GetOrCrash(spec->StreamsDependency, streamId)) {
+            if (const auto* parent = futurePartitions.FindPtr(parentId)) {
+                bounds.Empty &= parent->Bounds.Empty;
+                bounds.Suspended &= parent->Bounds.Empty || parent->Bounds.Suspended;
+                bounds.MinEventTimestamp = std::min(*bounds.MinEventTimestamp, parent->Bounds.MinEventTimestamp.value_or(now));
+            }
+        }
+        output.Metrics = New<TInflightMetrics>();
+    }
+
+    return snapshot;
+}
+
+bool TPartitioningCoordinator::IsFullCoverage(
+    const TPartitioningTopology& topology,
     const std::vector<TPartitionId>& computationPartitions,
     const TFlowViewPtr& flowView)
 {
@@ -173,16 +409,14 @@ bool TPartitioningCoordinator::IsFullCoverage(
         return false;
     }
 
-    const auto& controller = GetOrCrash(Computations_, computationId).Controller;
-    auto topology = controller->DescribePartitioningTopology();
-    if (std::holds_alternative<IComputationController::TPartitioningTopology::TRange>(topology.Value)) {
+    if (std::holds_alternative<TPartitioningTopology::TRange>(topology.Value)) {
         return grouped.KeyPartitions.empty() &&
             !TestRangeOverlaps(GetValues(grouped.RangePartitions)) &&
             UniteRanges(GetValues(grouped.RangePartitions)) == std::vector{UniversalKeyRange()};
     }
 
     const auto& sourceTopology =
-        std::get<IComputationController::TPartitioningTopology::TSource>(topology.Value);
+        std::get<TPartitioningTopology::TSource>(topology.Value);
     if (!grouped.RangePartitions.empty() || !sourceTopology.ExpectedKeys) {
         return false;
     }
@@ -192,12 +426,25 @@ bool TPartitioningCoordinator::IsFullCoverage(
         actualKeySet == *sourceTopology.ExpectedKeys;
 }
 
-void TPartitioningCoordinator::Sync()
+const THashMap<TComputationId, TYsonString>& TPartitioningCoordinator::Sync()
 {
     for (auto& [computationId, state] : Computations_) {
         state.PersistedState->ThroughputAutoscaler = ThroughputAutoscaler_.GetFeedbackState(computationId);
         state.PersistedState->ThroughputDemandHistory = ThroughputAutoscaler_.SaveDemandHistory(computationId);
+        // TODO(mikari): After 2027-02-28, remove the legacy sink-topology projection and migration
+        // once upgrades from and rollbacks to pre-extraction controllers are no longer supported.
+        const auto& counts = state.PersistedState->SinkChannelCounts;
+        if (state.Spec->UsesRangePartitioning() && !state.Connectors.Sinks.empty() && counts->GetVersion() != state.SerializedSinkTopologyVersion) {
+            // clang-format off
+            LegacySinkStates_[computationId] = BuildYsonStringFluently()
+                .BeginMap()
+                    .Item("sink_channel_counts").Value(counts)
+                .EndMap();
+            // clang-format on
+            state.SerializedSinkTopologyVersion = counts->GetVersion();
+        }
     }
+    return LegacySinkStates_;
 }
 
 void TPartitioningCoordinator::Commit()
@@ -263,13 +510,15 @@ void TPartitioningCoordinator::DoPartitioning(const TFlowViewPtr& flowView)
     for (const auto& computationId : ComputationOrder_) {
         auto grouped = GroupPartitions(partitions[computationId], flowView);
         auto& state = GetOrCrash(Computations_, computationId);
-        auto description = state.Controller->DescribePartitioning(
-            BuildPartitioningStatus(grouped, flowView));
+        if (!state.Connectors.Sources.empty()) {
+            ObserveSources(&state, partitions[computationId], flowView);
+        }
+        auto description = DescribePartitioning(state);
         if (EnableThroughputAutoscaler_) {
             TThroughputAutoscaler::TComputation computation{
                 .Spec = state.Spec,
             };
-            if (const auto* range = std::get_if<IComputationController::TPartitioningDescription::TRange>(
+            if (const auto* range = std::get_if<TPartitioningDescription::TRange>(
                 &description.Value);
                 range && !range->PartitioningSpec->KeyCountPartitioning->Enable)
             {
@@ -301,6 +550,7 @@ void TPartitioningCoordinator::DoPartitioning(const TFlowViewPtr& flowView)
         });
     }
 
+    TPartitionSettingsMap settings;
     for (const auto& computationId : ComputationOrder_) {
         auto& state = GetOrCrash(Computations_, computationId);
         if (const auto telemetry = EnableThroughputAutoscaler_
@@ -315,16 +565,58 @@ void TPartitioningCoordinator::DoPartitioning(const TFlowViewPtr& flowView)
             computationId,
             state,
             std::move(GetOrCrash(prepared, computationId)),
-            flowView);
+            flowView,
+            &settings);
     }
+    ApplyDynamicPartitionSpecs(flowView, settings);
     ThroughputStatusPrepared_ = true;
+}
+
+TPartitioningDescription TPartitioningCoordinator::DescribePartitioning(
+    TComputationState& computation) const
+{
+    if (!computation.Connectors.Sources.empty()) {
+        THashMap<TKey, IMapNodePtr> keys;
+        for (const auto& [streamId, observation] : *computation.SourceObservations) {
+            if (!observation) {
+                return {.Value = TPartitioningDescription::TSource{}};
+            }
+            for (const auto& [key, spec] : observation->PartitionSpecs) {
+                keys.emplace(MakeUniversalPartitionKey(streamId, key), spec);
+            }
+        }
+        return {.Value = TPartitioningDescription::TSource{.ExpectedKeys = std::move(keys)}};
+    }
+    THROW_ERROR_EXCEPTION_UNLESS(computation.Spec->UsesRangePartitioning(),
+        "Computation with no inputs and no sources is not supported");
+    TPartitioningDescription::TRange range{
+        .PartitioningSpec = DynamicPointerCast<TPartitioningSpec>(computation.Controller->GetParametersBase()),
+        .DynamicPartitioningSpec = DynamicPointerCast<TDynamicPartitioningSpec>(computation.Controller->GetDynamicParametersBase()),
+    };
+    THROW_ERROR_EXCEPTION_UNLESS(range.PartitioningSpec && range.DynamicPartitioningSpec, "Missing range partitioning parameters");
+    if (const auto& sinks = computation.Connectors.Sinks; !sinks.empty()) {
+        const auto& counts = computation.PersistedState->SinkChannelCounts;
+        auto known = counts->GetValue();
+        for (const auto& [sinkId, sink] : sinks) {
+            if (auto current = sink->GetReceiverChannelCount()) {
+                known[sinkId] = *current;
+            }
+            if (const auto* count = known.FindPtr(sinkId)) {
+                range.MaxSinkChannelCount = std::max(range.MaxSinkChannelCount.value_or(0), *count);
+            }
+        }
+        counts->TrySetValue(std::move(known), VersionProvider_);
+        range.SinkTopologyVersion = counts->GetVersion();
+    }
+    return {.Value = std::move(range)};
 }
 
 void TPartitioningCoordinator::DoComputationPartitioning(
     const TComputationId& computationId,
     TComputationState& state,
     TPreparedComputationPartitioning prepared,
-    const TFlowViewPtr& flowView)
+    const TFlowViewPtr& flowView,
+    TPartitionSettingsMap* settings)
 {
     const auto& layout = flowView->State->ExecutionSpec->Layout;
     const auto& logger = state.Logger;
@@ -336,9 +628,9 @@ void TPartitioningCoordinator::DoComputationPartitioning(
         InterruptPartition(flowView, partitionId);
     }
 
-    static const auto trivialDynamicPartitionSpec = GetEphemeralNodeFactory()->CreateMap();
     for (const auto& partitionId : grouped.InterruptingPartitions) {
-        UpdateDynamicPartitionSpec(flowView, partitionId, trivialDynamicPartitionSpec, logger);
+        flowView->EphemeralState->GetPartitionState(partitionId)->DynamicPartitionSpec->AvailabilityGroupUnavailable = false;
+        settings->emplace(partitionId, TPartitionSettings{});
     }
 
     auto rememberRetiringSourcePartitions = [&] {
@@ -355,7 +647,7 @@ void TPartitioningCoordinator::DoComputationPartitioning(
     };
 
     auto description = std::move(prepared.Description);
-    if (auto* rangeDescription = std::get_if<IComputationController::TPartitioningDescription::TRange>(
+    if (auto* rangeDescription = std::get_if<TPartitioningDescription::TRange>(
         &description.Value))
     {
         for (const auto& partitionId : GetKeys(grouped.KeyPartitions)) {
@@ -364,12 +656,8 @@ void TPartitioningCoordinator::DoComputationPartitioning(
             eraseRetiringSourcePartition(partitionId);
         }
 
-        auto makeDynamicPartitionSpec = [&] (const TKey& lower, const TKey& upper) {
-            auto blockedStreams = blockedStreamComputer->GetBlockedStreams(lower, upper);
-            if (blockedStreams.empty()) {
-                return trivialDynamicPartitionSpec;
-            }
-            return BuildRangeDynamicPartitionSpec(std::move(blockedStreams));
+        auto updateRangeSpec = [&] (const TPartitionId& partitionId, const TKey& lower, const TKey& upper) {
+            (*settings)[partitionId].BlockedOutputStreams = blockedStreamComputer->GetBlockedStreams(lower, upper);
         };
 
         // Rebuild invalid range coverage from scratch. Add every invalid partition to the blocker
@@ -486,7 +774,7 @@ void TPartitioningCoordinator::DoComputationPartitioning(
             for (const auto& [partitionId, range] : grouped.RangePartitions) {
                 if (context.RetainedPartitions.contains(partitionId)) {
                     retainedRanges.insert(range);
-                    UpdateDynamicPartitionSpec(flowView, partitionId, makeDynamicPartitionSpec(range.Lower, range.Upper), logger);
+                    updateRangeSpec(partitionId, range.Lower, range.Upper);
                     continue;
                 }
                 blockedStreamComputer->AddInterruptingPartition(partitionId);
@@ -496,13 +784,8 @@ void TPartitioningCoordinator::DoComputationPartitioning(
                 if (retainedRanges.contains({lower, upper})) {
                     continue;
                 }
-                CreateRangePartition(
-                    computationId,
-                    flowView,
-                    lower,
-                    upper,
-                    makeDynamicPartitionSpec(lower, upper),
-                    logger);
+                auto partitionId = CreateRangePartition(computationId, flowView, lower, upper);
+                updateRangeSpec(partitionId, lower, upper);
             }
             state.LastRepartitionTime = TInstant::Seconds(flowView->State->CurrentTimestamp.Underlying());
             if (context.NewRanges.size() != context.PartitionRanges.size()) {
@@ -513,11 +796,7 @@ void TPartitioningCoordinator::DoComputationPartitioning(
         } else {
             for (const auto& partitionId : GetKeys(grouped.RangePartitions)) {
                 const auto& partition = GetOrCrash(layout->Partitions, partitionId);
-                UpdateDynamicPartitionSpec(
-                    flowView,
-                    partitionId,
-                    makeDynamicPartitionSpec(*partition->LowerKey, *partition->UpperKey),
-                    logger);
+                updateRangeSpec(partitionId, *partition->LowerKey, *partition->UpperKey);
             }
         }
         if (initializeSinkTopologyVersion || (sinkTopologyChanged && context.RecreateNow)) {
@@ -527,7 +806,7 @@ void TPartitioningCoordinator::DoComputationPartitioning(
             state.PersistedState->LastAppliedSinkTopologyVersion =
                 rangeDescription->SinkTopologyVersion;
         }
-    } else if (auto* sourceDescription = std::get_if<IComputationController::TPartitioningDescription::TSource>(
+    } else if (auto* sourceDescription = std::get_if<TPartitioningDescription::TSource>(
         &description.Value))
     {
         for (const auto& partitionId : GetKeys(grouped.RangePartitions)) {
@@ -539,14 +818,43 @@ void TPartitioningCoordinator::DoComputationPartitioning(
             return;
         }
         auto expectedKeys = std::move(*sourceDescription->ExpectedKeys);
+        const auto& observations = *state.SourceObservations;
+        auto& persisted = *state.PersistedState;
+        if (!persisted.PendingLegacySuppressedGroups.empty()) {
+            // Resolve flat names only once both current owners and newly listed keys are known.
+            std::vector<TAvailabilityGroupOrigin> origins;
+            auto collectOrigin = [&] (const TKey& key) {
+                auto [streamId, sourceKey] = SplitUniversalPartitionKey(key);
+                if (const auto* source = observations.FindPtr(streamId); source && *source) {
+                    origins.push_back({.StreamId = streamId, .Group = GetOrCrash((*source)->Groups, sourceKey)});
+                }
+            };
+            for (const auto& [_, key] : grouped.KeyPartitions) {
+                collectOrigin(key);
+            }
+            for (const auto& [key, _] : expectedKeys) {
+                collectOrigin(key);
+            }
+            persisted.SuppressedGroups = MigrateLegacySuppressedAvailabilityGroups(persisted.PendingLegacySuppressedGroups, origins);
+            persisted.PendingLegacySuppressedGroups.clear();
+            ApplyGroupSuppression(state.Connectors, *persisted.SuppressedGroups);
+        }
 
-        auto makeDynamicPartitionSpec = [&] (
-            const TKey& sourceKey,
-            IMapNodePtr activeSourceSpec) {
-            return BuildSourceDynamicPartitionSpec(
-                std::move(activeSourceSpec),
-                blockedStreamComputer->GetBlockedStreams(sourceKey),
-                sourceDescription->UnavailableKeys.contains(sourceKey));
+        auto updateSourceSpec = [&] (const TPartitionId& partitionId, const TKey& key, IMapNodePtr activeSourceSpec) {
+            const auto& spec = flowView->EphemeralState->GetPartitionState(partitionId)->DynamicPartitionSpec;
+            spec->AvailabilityGroupUnavailable = false;
+            if (!observations.empty()) {
+                auto [streamId, sourceKey] = SplitUniversalPartitionKey(key);
+                if (const auto* source = observations.FindPtr(streamId); source && *source) {
+                    const auto* groups = persisted.SuppressedGroups ? persisted.SuppressedGroups->FindPtr(streamId) : nullptr;
+                    spec->AvailabilityGroupUnavailable = groups && groups->contains(GetOrCrash((*source)->Groups, sourceKey));
+                }
+            }
+            YT_VERIFY(activeSourceSpec);
+            (*settings)[partitionId] = {
+                .ActiveSource = std::move(activeSourceSpec),
+                .BlockedOutputStreams = blockedStreamComputer->GetBlockedStreams(key),
+            };
         };
 
         for (const auto& [partitionId, key] : grouped.KeyPartitions) {
@@ -577,11 +885,7 @@ void TPartitioningCoordinator::DoComputationPartitioning(
             }
 
             if (partition->State == EPartitionState::Executing && expectedIt != expectedKeys.end()) {
-                UpdateDynamicPartitionSpec(
-                    flowView,
-                    partitionId,
-                    makeDynamicPartitionSpec(key, std::move(expectedIt->second)),
-                    logger);
+                updateSourceSpec(partitionId, key, std::move(expectedIt->second));
                 expectedKeys.erase(expectedIt);
                 continue;
             }
@@ -596,11 +900,7 @@ void TPartitioningCoordinator::DoComputationPartitioning(
 
             // Ephemeral specs do not survive a restart. Keep publishing an empty active-source
             // spec while this partition owns the key through completion.
-            UpdateDynamicPartitionSpec(
-                flowView,
-                partitionId,
-                makeDynamicPartitionSpec(key, GetEphemeralNodeFactory()->CreateMap()),
-                logger);
+            updateSourceSpec(partitionId, key, GetEphemeralNodeFactory()->CreateMap());
             if (partition->State == EPartitionState::Executing) {
                 CompletePartition(flowView, partitionId);
             } else {
@@ -612,45 +912,12 @@ void TPartitioningCoordinator::DoComputationPartitioning(
         }
 
         for (auto& [key, activeSourceSpec] : expectedKeys) {
-            CreateSourcePartition(
-                computationId,
-                flowView,
-                key,
-                makeDynamicPartitionSpec(key, std::move(activeSourceSpec)),
-                logger);
+            auto partitionId = CreateSourcePartition(computationId, flowView, key);
+            updateSourceSpec(partitionId, key, std::move(activeSourceSpec));
         }
     } else {
         YT_ABORT();
     }
-}
-
-IComputationController::TPartitioningStatus TPartitioningCoordinator::BuildPartitioningStatus(
-    const TGroupedPartitions& grouped,
-    const TFlowViewPtr& flowView) const
-{
-    IComputationController::TPartitioningStatus status;
-
-    const auto& layout = flowView->State->ExecutionSpec->Layout;
-    for (const auto& [partitionId, sourceKey] : grouped.KeyPartitions) {
-        auto& sourceStatus = status.SourcePartitions[sourceKey];
-        const auto* jobStatus = flowView->Feedback->PartitionJobStatuses.FindPtr(partitionId);
-        if (!jobStatus) {
-            continue;
-        }
-
-        auto extendedStatus = New<TExtendedSourcePartitionStatus>();
-        if ((*jobStatus)->LastPartitionStatus) {
-            const auto partitionStatus = ConvertTo<TComputationPartitionStatusPtr>(
-                (*jobStatus)->LastPartitionStatus);
-            if (partitionStatus && partitionStatus->ActiveSourceStatus) {
-                extendedStatus->PartitionStatus = *partitionStatus->ActiveSourceStatus;
-            }
-        }
-        extendedStatus->PartitionState = GetOrCrash(layout->Partitions, partitionId)->State;
-        sourceStatus = std::move(extendedStatus);
-    }
-
-    return status;
 }
 
 TPartitioningCoordinator::TRangePartitioningParameters
@@ -678,28 +945,6 @@ TPartitioningCoordinator::BuildRangePartitioningParameters(
     return parameters;
 }
 
-IMapNodePtr TPartitioningCoordinator::BuildRangeDynamicPartitionSpec(
-    THashSet<TStreamId> blockedOutputStreams)
-{
-    YT_VERIFY(!blockedOutputStreams.empty());
-    auto spec = New<IComputation::TDynamicPartitionSpec>();
-    spec->BlockedOutputStreams = std::move(blockedOutputStreams);
-    return ConvertTo<IMapNodePtr>(spec);
-}
-
-IMapNodePtr TPartitioningCoordinator::BuildSourceDynamicPartitionSpec(
-    IMapNodePtr activeSourceSpec,
-    THashSet<TStreamId> blockedOutputStreams,
-    bool availabilityGroupUnavailable)
-{
-    YT_VERIFY(activeSourceSpec);
-    auto spec = New<IComputation::TDynamicPartitionSpec>();
-    spec->ActiveSource = std::move(activeSourceSpec);
-    spec->BlockedOutputStreams = std::move(blockedOutputStreams);
-    spec->AvailabilityGroupUnavailable = availabilityGroupUnavailable;
-    return ConvertTo<IMapNodePtr>(spec);
-}
-
 void TPartitioningCoordinator::InterruptPartition(
     const TFlowViewPtr& flowView,
     const TPartitionId& partitionId) const
@@ -722,12 +967,10 @@ void TPartitioningCoordinator::CompletePartition(
         TInstant::Now());
 }
 
-void TPartitioningCoordinator::CreateSourcePartition(
+TPartitionId TPartitioningCoordinator::CreateSourcePartition(
     const TComputationId& computationId,
     const TFlowViewPtr& flowView,
-    const TKey& sourceKey,
-    const IMapNodePtr& dynamicComputationPartitionSpec,
-    const NLogging::TLogger& logger) const
+    const TKey& sourceKey) const
 {
     auto partition = New<TPartition>();
     partition->PartitionId = TPartitionId(TPartitionId::TUnderlying::Create());
@@ -737,16 +980,14 @@ void TPartitioningCoordinator::CreateSourcePartition(
     partition->StateTimestamp = TInstant::Now();
     partition->SourceKey = sourceKey;
     flowView->State->ExecutionSpec->Layout->CreatePartition(partition);
-    UpdateDynamicPartitionSpec(flowView, partition->PartitionId, dynamicComputationPartitionSpec, logger);
+    return partition->PartitionId;
 }
 
-void TPartitioningCoordinator::CreateRangePartition(
+TPartitionId TPartitioningCoordinator::CreateRangePartition(
     const TComputationId& computationId,
     const TFlowViewPtr& flowView,
     const TKey& lowerKey,
-    const TKey& upperKey,
-    const IMapNodePtr& dynamicComputationPartitionSpec,
-    const NLogging::TLogger& logger) const
+    const TKey& upperKey) const
 {
     auto partition = New<TPartition>();
     partition->PartitionId = TPartitionId(TPartitionId::TUnderlying::Create());
@@ -757,30 +998,60 @@ void TPartitioningCoordinator::CreateRangePartition(
     partition->LowerKey = lowerKey;
     partition->UpperKey = upperKey;
     flowView->State->ExecutionSpec->Layout->CreatePartition(partition);
-    UpdateDynamicPartitionSpec(flowView, partition->PartitionId, dynamicComputationPartitionSpec, logger);
+    return partition->PartitionId;
 }
 
-void TPartitioningCoordinator::UpdateDynamicPartitionSpec(
+void TPartitioningCoordinator::ApplyDynamicPartitionSpecs(
     const TFlowViewPtr& flowView,
-    const TPartitionId& partitionId,
-    const IMapNodePtr& dynamicComputationPartitionSpec,
-    const NLogging::TLogger& logger) const
+    const TPartitionSettingsMap& settings) const
 {
-    const auto& spec = flowView->EphemeralState->GetPartitionState(partitionId)->DynamicPartitionSpec;
-    // The iteration owns a deep clone of the ephemeral state, so in-place mutation is safe;
-    // job-manager-owned fields are left untouched.
-    // TODO: Improve perf.
-    if (
-        spec->ComputationPartitionSpec &&
-        (spec->ComputationPartitionSpec == dynamicComputationPartitionSpec ||
-            AreNodesEqual(spec->ComputationPartitionSpec, dynamicComputationPartitionSpec)))
-    {
-        return;
+    const auto& layout = flowView->State->ExecutionSpec->Layout;
+    THashMap<TComputationId, std::vector<TPartitionPtr>> partitions;
+    for (const auto& [_, partition] : layout->Partitions) {
+        partitions[partition->ComputationId].push_back(partition);
     }
-    spec->ComputationPartitionSpec = dynamicComputationPartitionSpec;
-    YT_TLOG_EVENT(logger, NLogging::ELogLevel::Info, "Update dynamic partition spec")
-        .With("PartitionId", partitionId)
-        .With("NewDynamicPartitionSpec", ConvertToYsonString(spec, EYsonFormat::Text));
+    static const auto EmptySpec = GetEphemeralNodeFactory()->CreateMap();
+    for (const auto& computationId : ComputationOrder_) {
+        const auto& state = GetOrCrash(Computations_, computationId);
+        const auto& owned = partitions[computationId];
+        auto overrides = state.Controller->BuildDynamicPartitionSpec(owned);
+        for (const auto& [partitionId, node] : overrides) {
+            const auto* partition = layout->Partitions.FindPtr(partitionId);
+            THROW_ERROR_EXCEPTION_UNLESS(partition && (*partition)->ComputationId == computationId,
+                "Computation %v returned a dynamic spec for unknown partition %v",
+                computationId,
+                partitionId);
+            THROW_ERROR_EXCEPTION_UNLESS(node,
+                "Invalid custom dynamic spec for partition %v of computation %v",
+                partitionId,
+                computationId);
+        }
+        for (const auto& partition : owned) {
+            auto partitionId = partition->PartitionId;
+            const auto& spec = flowView->EphemeralState->GetPartitionState(partitionId)->DynamicPartitionSpec;
+            const auto* pending = settings.FindPtr(partitionId);
+            if (!pending && !state.Connectors.Sources.empty()) {
+                // Keep the last accepted settings until source discovery supplies the next listing.
+                continue;
+            }
+
+            const auto& custom = GetOrDefaultReference(overrides, partitionId, EmptySpec);
+            const auto& activeSource = pending && pending->ActiveSource ? pending->ActiveSource : spec->ActiveSource;
+            const auto& blocked = pending ? pending->BlockedOutputStreams : spec->BlockedOutputStreams;
+            if ((spec->ComputationPartitionSpec == custom || AreNodesEqual(spec->ComputationPartitionSpec, custom)) &&
+                (spec->ActiveSource == activeSource || AreNodesEqual(spec->ActiveSource, activeSource)) &&
+                spec->BlockedOutputStreams == blocked)
+            {
+                continue;
+            }
+            spec->ComputationPartitionSpec = custom;
+            spec->ActiveSource = activeSource;
+            spec->BlockedOutputStreams = blocked;
+            YT_TLOG_EVENT(state.Logger, NLogging::ELogLevel::Info, "Update dynamic partition spec")
+                .With("PartitionId", partitionId)
+                .With("NewDynamicPartitionSpec", ConvertToYsonString(spec, EYsonFormat::Text));
+        }
+    }
 }
 
 TPartitioningCoordinator::TThroughputSensors::TThroughputSensors(const NProfiling::TProfiler& profiler)

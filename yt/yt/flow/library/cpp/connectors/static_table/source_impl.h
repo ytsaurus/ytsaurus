@@ -320,13 +320,11 @@ public:
     void Sync() final;
     void Commit() final;
 
-    void ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) override;
+    void UpdatePartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) override;
     void CheckDistributionFinished();
 
     void UpdateMetrics();
-    std::optional<THashMap<TKey, NYTree::IMapNodePtr>> ListKeys() override;
-
-    std::optional<TStreamTraverseDataPtr> GetFutureKeysStreamTraverseData() override;
+    std::optional<TSourceObservation> ObservePartitions(const THashSet<TKey>& ownedKeys) override;
 
     static TSystemTimestamp CalculateEventWatermark(
         TSystemTimestamp tableEventTimestamp,
@@ -482,6 +480,9 @@ public:
     static void EnsureCurrentPresent(
         std::vector<TSourceControllerTablePtr>& tables,
         const TSourceControllerTablePtr& current);
+
+protected:
+    TFutureStreamInflight BuildFutureInflight(TSystemTimestamp now) const;
 
 private:
     bool CheckDistributingTable();

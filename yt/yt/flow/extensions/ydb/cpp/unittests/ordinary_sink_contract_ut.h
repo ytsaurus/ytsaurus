@@ -682,26 +682,19 @@ TYPED_TEST_P(TSinkHeartbeatContractTest, PeriodChangesSubsequentRealScheduling)
     this->ExpectNoMoreTicks();
 }
 
-TYPED_TEST_P(TSinkHeartbeatContractTest, InvalidHeartbeatTypePreservesAcceptedSchedule)
+TYPED_TEST_P(TSinkHeartbeatContractTest, InvalidHeartbeatPeriodStopsDispatch)
 {
     this->StartController(this->ShortPeriod);
     this->UpdateWatermarks();
-    EXPECT_TRUE(this->WaitForMoreTicks());
+    ASSERT_TRUE(this->WaitForMoreTicks());
 
     const auto acceptedContext = this->GetAcceptedContext();
-    EXPECT_THROW(
-        this->Controller->Reconfigure(this->MakeDynamicContext(NYTree::ConvertToNode("invalid"))),
-        std::exception);
-    EXPECT_EQ(this->GetAcceptedContext(), acceptedContext);
-    EXPECT_TRUE(this->WaitForMoreTicks());
+    this->Controller->Reconfigure(this->MakeDynamicContext(NYTree::ConvertToNode("invalid")));
 
-    this->Controller->Reconfigure(this->MakeDynamicContext(this->LongPeriod));
-    this->ExpectNoMoreTicks();
-    const auto stableContext = this->GetAcceptedContext();
-    EXPECT_THROW(
-        this->Controller->Reconfigure(this->MakeDynamicContext(NYTree::ConvertToNode(TError("invalid")))),
-        std::exception);
-    EXPECT_EQ(this->GetAcceptedContext(), stableContext);
+    auto error = this->Controller->GetStatus();
+    ASSERT_TRUE(error);
+    EXPECT_THROW_WITH_SUBSTRING(error->ThrowOnError(), "/flow_queue_meta_heartbeat_period");
+    EXPECT_EQ(this->GetAcceptedContext(), acceptedContext);
     this->ExpectNoMoreTicks();
 }
 
@@ -715,9 +708,6 @@ TYPED_TEST_P(TSinkHeartbeatContractTest, QueuedPeriodUpdatesApplyInAcceptanceOrd
     this->Controller->Reconfigure(this->MakeDynamicContext(this->ShortPeriod));
     const auto contextB = this->MakeDynamicContext(this->LongPeriod);
     this->Controller->Reconfigure(contextB);
-    EXPECT_THROW(
-        this->Controller->Reconfigure(this->MakeDynamicContext(NYTree::ConvertToNode("invalid"))),
-        std::exception);
     EXPECT_EQ(this->GetAcceptedContext(), contextB);
     this->Invoker->Resume();
     this->ExpectNoMoreTicks();
@@ -924,7 +914,7 @@ TYPED_TEST_P(TSinkHeartbeatContractTest, PartitionCountChangeReplacesEveryWriter
 REGISTER_TYPED_TEST_SUITE_P(
     TSinkHeartbeatContractTest,
     PeriodChangesSubsequentRealScheduling,
-    InvalidHeartbeatTypePreservesAcceptedSchedule,
+    InvalidHeartbeatPeriodStopsDispatch,
     QueuedPeriodUpdatesApplyInAcceptanceOrder,
     WritesCarryWatermarkUnderSavedProducerAndTimestampSeqNo,
     SeqNoAdvancesPastAFrozenClock,

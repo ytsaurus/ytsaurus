@@ -10,6 +10,8 @@ namespace NYT::NFlow::NController {
 
 namespace {
 
+constexpr char LegacyPartitioningStatePath[] = "/partitioning/v0";
+
 IYsonSerializable& AsSerializable(const IStateHolderPtr& state)
 {
     auto* serializable = dynamic_cast<IYsonSerializable*>(state.Get());
@@ -40,7 +42,25 @@ IInitContextPtr TStateManager::CreatePartitioningContext(std::string prefix)
     return CreateContext(TComputationId(PartitioningStateComputationId), std::move(prefix));
 }
 
-void TStateManager::Sync()
+bool TStateManager::HasLegacyPartitioningStateHolder(const TComputationId& computationId) const
+{
+    // A live holder owns the path even when its state serializes to nullopt.
+    const auto* holders = States_.FindPtr(computationId);
+    return holders && holders->contains(LegacyPartitioningStatePath);
+}
+
+THashMap<TComputationId, NYson::TYsonString> TStateManager::GetUnclaimedLegacyPartitioningStates() const
+{
+    THashMap<TComputationId, NYson::TYsonString> result;
+    for (const auto& [computationId, states] : RemoteState_->Computations) {
+        if (const auto* blob = states.FindPtr(LegacyPartitioningStatePath); blob && !HasLegacyPartitioningStateHolder(computationId)) {
+            result.emplace(computationId, *blob);
+        }
+    }
+    return result;
+}
+
+TJobManagerStatePtr TStateManager::Sync(const THashMap<TComputationId, NYson::TYsonString>& legacySinkStates)
 {
     for (auto& [computationId, states] : States_) {
         std::vector<std::string> badNames;
@@ -73,14 +93,28 @@ void TStateManager::Sync()
     EraseNodesIf(RemoteState_->Computations, [] (const auto& item) {
         return item.second.empty();
     });
+
+    auto snapshot = New<TJobManagerState>();
+    // Immutable YSON payloads can be shared; only the mutable maps need a snapshot.
+    snapshot->Computations = RemoteState_->Computations;
+    for (const auto& [computationId, blob] : legacySinkStates) {
+        if (!HasLegacyPartitioningStateHolder(computationId)) {
+            EmplaceOrCrash(snapshot->Computations[computationId], LegacyPartitioningStatePath, blob);
+            snapshot->ProjectedLegacySinkStates.insert(computationId);
+        }
+    }
+    return snapshot;
 }
 
 IStateHolderPtr TStateManager::CreateState(const TComputationId& computationId, const std::string& name, std::function<IStateHolderPtr()> ctor)
 {
     YT_VERIFY(!States_[computationId].contains(name) || States_[computationId][name].IsExpired());
     auto state = ctor();
-    if (auto iter = RemoteState_->Computations[computationId].find(name); iter != RemoteState_->Computations[computationId].end()) {
-        AsSerializable(state).Deserialize(iter->second);
+    auto& blobs = RemoteState_->Computations[computationId];
+    if (name == LegacyPartitioningStatePath && RemoteState_->ProjectedLegacySinkStates.erase(computationId)) {
+        blobs.erase(name);
+    } else if (const auto* blob = blobs.FindPtr(name)) {
+        AsSerializable(state).Deserialize(*blob);
     }
     States_[computationId][name] = state;
     return state;

@@ -3,9 +3,9 @@
 #include "public.h"
 
 #include "computation_controller.h"
+#include "controller_lifecycle.h"
 #include "source.h"
-
-#include <yt/yt/flow/library/cpp/misc/reconfigurable.h>
+#include "stream_inflight.h"
 
 #include <yt/yt/client/api/public.h>
 
@@ -35,11 +35,25 @@ DEFINE_REFCOUNTED_TYPE(TExtendedSourcePartitionStatus);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+inline constexpr char DefaultSourceAvailabilityGroup[] = "default-group";
+
+struct TSourceObservation
+{
+    THashMap<TKey, NYTree::IMapNodePtr> PartitionSpecs;
+    //! Listed and still-owned keys without a group use #DefaultSourceAvailabilityGroup.
+    THashMap<TKey, std::string> Groups;
+    THashSet<TKey> WaitingForOtherPartitions;
+    TErrorOr<std::optional<TFutureStreamInflight>> FutureInflight = std::optional<TFutureStreamInflight>{};
+};
+
+using TGetSourceGroupProfiler = TCallback<IStatusProfilerPtr(const std::string& group)>;
+
 struct TSourceControllerContextBase
     : public TComputationControllerContextBase
 {
     TStreamId SourceStreamId;
     TSourceSpecPtr SourceSpec;
+    TGetSourceGroupProfiler GetGroupProfiler;
 };
 
 struct TSourceControllerContext
@@ -63,10 +77,12 @@ DEFINE_REFCOUNTED_TYPE(TDynamicSourceControllerContext);
 ////////////////////////////////////////////////////////////////////////////////
 
 struct ISourceController
-    : public TRefCounted
+    : public IControllerLifecycle
     , public virtual TReconfigurable<TDynamicSourceControllerContext>
 {
 public:
+    using TPartitionStatuses = THashMap<TKey, TExtendedSourcePartitionStatusPtr>;
+
     // Provide TParameter[Ptr] and TDynamicParameter[Ptr] aliases. They are types of specs `Parameters` fields.
     // These types are used in source registration for future parsing.
     // They may be shadowed by macroses YT_FLOW_EXTEND_[DYNAMIC_]PARAMETERS in derived types.
@@ -77,26 +93,11 @@ public:
     virtual void Sync() = 0;
     virtual void Commit() = 0;
 
-    virtual void ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) = 0;
+    virtual void UpdatePartitionStatuses(const TPartitionStatuses& statuses) = 0;
 
-    //! Reports the groups of this source, as named by #GetGroup, that the controller has suppressed: it
-    //! no longer waits for them. Advisory: it exists so a source can stop reporting errors of something
-    //! already known to be down, and must not feed back into availability itself.
-    virtual void ProcessSuppressedGroups(const THashSet<std::string>& /*groups*/)
-    { }
-
-    virtual std::optional<THashMap<TKey, NYTree::IMapNodePtr>> ListKeys() = 0;
-    virtual std::string GetGroup(const TKey& key) = 0;
-
-    //! Whether new reads of |key| wait for other partitions of this source, so its event watermark must
-    //! not throttle their reads through the watermark alignment group. Its published watermarks are kept.
-    virtual bool IsExcludedFromReadAlignment(const TKey&) const
-    {
-        return false;
-    }
-
-    // TStreamTraverseData::Epoch is not filled by this method.
-    virtual std::optional<TStreamTraverseDataPtr> GetFutureKeysStreamTraverseData() = 0;
+    //! Lists desired partitions and the bound for work outside that listing. Null means the listing is unknown.
+    //! The returned partition specs are immutable snapshots, including across subsequent observations.
+    virtual std::optional<TSourceObservation> ObservePartitions(const THashSet<TKey>& ownedKeys) = 0;
 
     //! Fingerprint of the parameters that identify the physical source (cluster, path, topic, ...).
     //! It is embedded both in the partition keys and in the controller state path, so when it

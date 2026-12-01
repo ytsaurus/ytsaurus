@@ -215,8 +215,6 @@ private:
 
 private:
     NTables::TTransactionManagerPtr CreateTransactionManager() const;
-
-    static std::vector<TStreamId> BuildTopologicalStreamOrder(TComputationSpecPtr spec);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -532,9 +530,7 @@ protected:
     //! Call once per run iteration that had input to process, see #TComputationStatus::NonEmptyIterationCount.
     void NoteNonEmptyRunIteration();
 
-    TCheckOutputLimitsResult CheckOutputLimits(
-        const TDynamicComputationSpecPtr& dynamicSpec,
-        const IComputation::TDynamicPartitionSpecPtr& dynamicPartitionSpec);
+    TCheckOutputLimitsResult CheckOutputLimits(const TDynamicComputationSpecPtr& dynamicSpec);
     void InitBufferWarmupState();
     void RefreshBufferWarmupState();
 

@@ -1,16 +1,14 @@
 #include <yt/yt/core/test_framework/framework.h>
 
-#include <yt/yt/flow/library/cpp/computation/controller_base.h>
+#include <yt/yt/flow/library/cpp/controller/source_traverse.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/core/misc/collection_helpers.h>
 
-namespace NYT::NFlow {
+namespace NYT::NFlow::NController {
 namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-using namespace NLogging;
-using namespace NProfiling;
 using namespace NYTree;
 using namespace NYson;
 
@@ -113,12 +111,11 @@ protected:
         const std::vector<TNodeTraverseDataPtr>& nodes,
         const TComputationSpecPtr& spec) const
     {
+        TSourceWatermarkPolicyResult policy;
         return ApplyEventWatermarkComputeRule(
             {{TStreamId("source_stream"), {{"default", nodes}}}},
             spec,
-            TSensorsOwner(),
-            TLogger("Test"),
-            CreateSyncStatusProfiler()->ErrorState("/idle_partitions_watermark_stall"));
+            &policy);
     }
 
     i32 CountNodesWithWatermark(
@@ -189,7 +186,7 @@ TEST_P(TLateDataPartitionsParameterizedTest, Scenario)
 TEST_F(TLateDataPartitionsTestBase, MultipleSourcesAreProcessedIndependently)
 {
     auto spec = CreateSpec(TWatermarkPercentile(50.0), TDuration::Zero());
-    auto sourceSpec = spec->SourceStreams.at("source_stream");
+    auto sourceSpec = GetOrCrash(spec->SourceStreams, "source_stream");
     spec->SourceStreams.clear();
     spec->SourceStreams["first"] = sourceSpec;
     spec->SourceStreams["second"] = CloneYsonStruct(sourceSpec);
@@ -206,9 +203,9 @@ TEST_F(TLateDataPartitionsTestBase, MultipleSourcesAreProcessedIndependently)
         const TStreamId& foreignSource,
         TSystemTimestamp foreignWatermark) {
         for (const auto& node : nodes) {
-            node->Streams[activeSource] = node->Streams.at("source_stream");
+            node->Streams[activeSource] = GetOrCrash(node->Streams, "source_stream");
             node->Streams.erase("source_stream");
-            node->Streams[foreignSource] = CloneYsonStruct(node->Streams.at(activeSource));
+            node->Streams[foreignSource] = CloneYsonStruct(GetOrCrash(node->Streams, activeSource));
             node->Streams[foreignSource]->EventWatermark = foreignWatermark;
         }
     };
@@ -219,15 +216,14 @@ TEST_F(TLateDataPartitionsTestBase, MultipleSourcesAreProcessedIndependently)
         "first",
         TimestampWithOffset(TDuration::Minutes(10)));
 
+    TSourceWatermarkPolicyResult policy;
     auto result = ApplyEventWatermarkComputeRule(
         {
             {TStreamId("first"), {{"default", firstSourceNodes}}},
             {TStreamId("second"), {{"default", secondSourceNodes}}},
         },
         spec,
-        {},
-        TLogger("Test"),
-        CreateSyncStatusProfiler()->ErrorState("/idle_partitions_watermark_stall"));
+        &policy);
 
     EXPECT_EQ(CountNodesWithWatermark(result, TimestampWithOffset(TDuration::Minutes(10))), 2);
     EXPECT_EQ(CountNodesWithWatermark(result, Now()), 2);
@@ -381,4 +377,4 @@ INSTANTIATE_TEST_SUITE_P(
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace
-} // namespace NYT::NFlow
+} // namespace NYT::NFlow::NController

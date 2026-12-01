@@ -66,8 +66,6 @@ DEFINE_ENUM(EFailureHandlerMode,
     ((Enabled)     (2))
 );
 
-DECLARE_REFCOUNTED_STRUCT(TUniversalComputationControllerState);
-DECLARE_REFCOUNTED_STRUCT(TUniversalComputationControllerPartitioningState);
 DECLARE_REFCOUNTED_CLASS(TUniversalComputationController);
 
 DECLARE_REFCOUNTED_STRUCT(TKeyVisitorInterval);

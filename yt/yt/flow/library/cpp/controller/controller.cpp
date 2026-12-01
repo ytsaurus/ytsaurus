@@ -477,7 +477,8 @@ public:
                 if (pipelineState != EPipelineState::Paused && pipelineState != EPipelineState::Stopped && pipelineState != EPipelineState::Completed) {
                     flowState->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Pausing, VersionProvider_);
                 }
-                DoScheduling(flowView, committedFlowView);
+                JobManager_->BeginIteration(committedFlowView);
+                DoScheduling(flowView);
             } catch (const std::exception& ex) {
                 JobManager_ = nullptr;
                 throw;
@@ -488,8 +489,10 @@ public:
             YT_VERIFY(LeaseManager_);
             ValidateJobManager();
 
+            JobManager_->BeginIteration(committedFlowView);
             JobManager_->UpdateResourceControllers(flowView);
             JobManager_->CheckCompletedPartitions(flowView);
+            JobManager_->UpdatePartitionStatuses(flowView);
             SyncTraverseDataWithSpec(flowView);
             JobManager_->AggregateTraverseData(flowView);
             JobManager_->UpdateInputStreamsTraverse(flowView);
@@ -528,7 +531,7 @@ public:
                 }
             }
 
-            DoScheduling(flowView, committedFlowView);
+            DoScheduling(flowView);
 
             SyncJobManagerState(flowView);
             ValidateJobManager();
@@ -907,10 +910,8 @@ private:
         TFlowEphemeralStatePtr EphemeralState_;
     };
 
-    void DoScheduling(const TFlowViewPtr& flowView, const TFlowViewPtr& committedFlowView)
+    void DoScheduling(const TFlowViewPtr& flowView)
     {
-        JobManager_->BeginIteration(committedFlowView);
-
         auto checkLeases = [&] {
             LeaseManager_->CheckLeases(flowView);
         };

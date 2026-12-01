@@ -20,6 +20,8 @@
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
+#include <yt/yt/core/ytree/ephemeral_node_factory.h>
+
 #include <library/cpp/containers/absl/flat_hash_map.h>
 #include <library/cpp/iterator/zip.h>
 
@@ -138,7 +140,7 @@ void TSwiftOrderedSourceComputation::DoExecute(const IComputationRunContextPtr& 
         auto iterGuard = StartRunIteration(context);
         auto dynamicSpec = GetDynamicSpec();
 
-        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec, GetDynamicPartitionSpec());
+        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec);
         const auto partitionReadWatermark = WatermarkGenerator_->GetPartitionReadWatermark(OrderedSource_->GetReadEventWatermark());
         const bool alignmentCheck = !dynamicSpec->Draining
             ? watermarkAligner->IsAllowToRead(partitionReadWatermark, GetEpochWatermarkState())
@@ -483,7 +485,9 @@ TComputationStatusPtr TSwiftOrderedSourceComputation::GetStatus()
 {
     auto status = TOrderedSourceComputationBase::GetStatus();
     if (auto readDelay = ReadDelayStatus_.Acquire()) {
-        status->PartitionStatus->AddChild("read_delay", ConvertTo<IMapNodePtr>(readDelay));
+        auto& payload = status->PartitionStatus->ComputationStatus;
+        payload = GetEphemeralNodeFactory()->CreateMap();
+        payload->AddChild("read_delay", ConvertTo<IMapNodePtr>(readDelay));
     }
     return status;
 }

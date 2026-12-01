@@ -270,4 +270,13 @@ DEFINE_REFCOUNTED_TYPE(TPipelineTraverseData);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::optional<TSystemTimestamp> GetPartitionLastIdleTimestamp(
+    const TNodeTraverseDataPtr& traverseData,
+    const TComputationSpecPtr& spec,
+    const TStreamId& sourceStreamId,
+    // Return true even if emptiness is not stable.
+    bool relaxed = false);
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NFlow

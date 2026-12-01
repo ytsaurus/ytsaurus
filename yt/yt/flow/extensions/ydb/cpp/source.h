@@ -31,12 +31,10 @@ public:
     void Sync() override;
     void Commit() override;
 
-    void ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) override;
-    void ProcessSuppressedGroups(const THashSet<std::string>& groups) override;
-    std::optional<THashMap<TKey, NYTree::IMapNodePtr>> ListKeys() override;
+    void UpdatePartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) override;
+    std::optional<TSourceObservation> ObservePartitions(const THashSet<TKey>& ownedKeys) override;
     std::string GetGroup(const TKey& key) override;
-    bool IsExcludedFromReadAlignment(const TKey& key) const override;
-    std::optional<TStreamTraverseDataPtr> GetFutureKeysStreamTraverseData() override;
+    std::optional<TFutureStreamInflight> GetFutureInflight() override;
 
     std::string GetSourceIdentity() const override;
 
@@ -44,8 +42,6 @@ private:
     const TYdbTopicInfoControllerPtr Info_;
     const TYdbStateAccess<TYdbPartitionGraphSnapshot> PartitionGraphState_;
     const IStatusErrorStatePtr ResolvePartitionsErrorState_;
-    //! Keys of the latest #ListKeys whose reads wait for other partitions.
-    THashSet<TKey> ReadAlignmentExcludedKeys_;
 
     void SeedLegacyPartitions();
     void OnTopicDescribed(const std::string& endpoint, const NYdb::NTopic::TTopicDescription& description);

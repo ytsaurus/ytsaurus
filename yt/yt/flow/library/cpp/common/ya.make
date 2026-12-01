@@ -3,6 +3,7 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    availability_group.cpp
     column_evaluator_cache.cpp
     authenticator.cpp
     buffer_warmup.cpp
@@ -10,6 +11,7 @@ SRCS(
     checksum.cpp
     companion_state_adapter.cpp
     controller/channel_provider.cpp
+    controller_lifecycle.cpp
     computation_controller.cpp
     computation.cpp
     computation_statistics.cpp

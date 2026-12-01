@@ -45,6 +45,7 @@
 #include <yt/yt/flow/library/cpp/common/state_cache.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 #include <yt/yt/flow/library/cpp/common/timestamp_statistics.h>
+#include <yt/yt/flow/library/cpp/common/traverse.h>
 
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
@@ -59,7 +60,6 @@
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
-#include <yt/yt/core/misc/topological_ordering.h>
 
 #include <util/generic/scope.h>
 #include <util/string/join.h>
@@ -92,7 +92,7 @@ TComputationBase::TComputationBase(
     , JobThrottlerFactory_(Context_->ThrottlerFactory)
     , Parameters_(DynamicPointerCast<IComputation::TParameters>(
         TRegistry::Get()->ParseComputationParameters(Context_->ComputationSpec)))
-    , TopologicalStreamOrder_(BuildTopologicalStreamOrder(Context_->ComputationSpec))
+    , TopologicalStreamOrder_(BuildTopologicalStreamOrder(*Context_->ComputationSpec))
     , RetryableClient_(CreateRetryableClient(Context_->GetClient(), Context_->SerializedInvoker, Context_->StatusProfiler->WithPrefix("/retryable_client"), Logger))
     , TimeProvider_(CreateTimeProvider(RetryableClient_->GetTimestampProvider(), Context_->ClockClusterTag))
     , TransactionManager_(CreateTransactionManager())
@@ -475,29 +475,6 @@ NTables::TTransactionManagerPtr TComputationBase::CreateTransactionManager() con
     return New<NTables::TTransactionManager>(transactionContext, New<TDynamicRetryableRequestSpec>());
 }
 
-std::vector<TStreamId> TComputationBase::BuildTopologicalStreamOrder(TComputationSpecPtr spec)
-{
-    TIncrementalTopologicalOrdering<TStreamId> graph;
-    for (auto& streamId : spec->InputStreamIds) {
-        graph.AddVertex(streamId);
-    }
-    for (auto& streamId : GetKeys(spec->SourceStreams)) {
-        graph.AddVertex(streamId);
-    }
-    for (auto& streamId : GetKeys(spec->KeyVisitorStreams)) {
-        graph.AddVertex(streamId);
-    }
-    for (const auto& [streamId, parentStreams] : spec->StreamsDependency) {
-        for (const auto& parentStreamId : parentStreams) {
-            if (streamId == parentStreamId && spec->TimerStreams.contains(streamId) && spec->AllowTimerSelfDependency) {
-                continue;
-            }
-            graph.AddEdge(parentStreamId, streamId);
-        }
-    }
-    return graph.GetOrdering();
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 
 TRootOutputCollector::TRootOutputCollector(
@@ -767,8 +744,8 @@ TUniversalComputationBase::TUniversalComputationBase(
                 YT_VERIFY(ActiveSourceStreamId_);
                 auto dynamicSourceContext = New<TDynamicSourceContext>();
                 dynamicSourceContext->DynamicSourceSpec = GetPatchedDynamicSourceSpec(GetDynamicSpec(), *ActiveSourceStreamId_);
-                dynamicSourceContext->DynamicPartitionSpec = GetDynamicPartitionSpec()->ActiveSource;
-                dynamicSourceContext->AvailabilityGroupUnavailable = GetDynamicPartitionSpec()->AvailabilityGroupUnavailable;
+                dynamicSourceContext->DynamicPartitionSpec = GetDynamicContext()->DynamicPartitionSpec->ActiveSource;
+                dynamicSourceContext->AvailabilityGroupUnavailable = GetDynamicContext()->DynamicPartitionSpec->AvailabilityGroupUnavailable;
                 ActiveSource_->Reconfigure(dynamicSourceContext);
             }
         }),
@@ -807,7 +784,9 @@ TComputationStatusPtr TUniversalComputationBase::GetStatus()
     {
         auto partitionStatus = New<TComputationPartitionStatus>();
         if (ActiveSource_) {
-            partitionStatus->ActiveSourceStatus = ActiveSource_->GetPartitionStatus();
+            if (auto sourceStatus = ActiveSource_->GetPartitionStatus()) {
+                partitionStatus->ActiveSourceStatus = std::move(sourceStatus);
+            }
         }
         if (const auto sinks = SinkSnapshot_.Acquire()) {
             for (const auto& [sinkId, sink] : sinks->Sinks) {
@@ -816,7 +795,7 @@ TComputationStatusPtr TUniversalComputationBase::GetStatus()
                 }
             }
         }
-        status->PartitionStatus = ConvertTo<IMapNodePtr>(partitionStatus);
+        status->PartitionStatus = std::move(partitionStatus);
     }
 
     for (const auto& [partName, partState] : Tracer_->GetPartStates()) {
@@ -1086,8 +1065,8 @@ ISourcePtr TUniversalComputationBase::CreateActiveSource()
         context->TimeProvider = GetTimeProvider();
         auto dynamicSourceContext = New<TDynamicSourceContext>();
         dynamicSourceContext->DynamicSourceSpec = GetPatchedDynamicSourceSpec(GetDynamicSpec(), *ActiveSourceStreamId_);
-        dynamicSourceContext->DynamicPartitionSpec = GetDynamicPartitionSpec()->ActiveSource;
-        dynamicSourceContext->AvailabilityGroupUnavailable = GetDynamicPartitionSpec()->AvailabilityGroupUnavailable;
+        dynamicSourceContext->DynamicPartitionSpec = GetDynamicContext()->DynamicPartitionSpec->ActiveSource;
+        dynamicSourceContext->AvailabilityGroupUnavailable = GetDynamicContext()->DynamicPartitionSpec->AvailabilityGroupUnavailable;
         return TRegistry::Get()->CreateSource(context, dynamicSourceContext);
     }
     return nullptr;
@@ -1767,15 +1746,14 @@ void TUniversalComputationBase::FinishRunIteration()
     }
 }
 
-TUniversalComputationBase::TCheckOutputLimitsResult TUniversalComputationBase::CheckOutputLimits(
-    const TDynamicComputationSpecPtr& dynamicSpec,
-    const IComputation::TDynamicPartitionSpecPtr& dynamicPartitionSpec)
+TUniversalComputationBase::TCheckOutputLimitsResult TUniversalComputationBase::CheckOutputLimits(const TDynamicComputationSpecPtr& dynamicSpec)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
 
     NTracing::TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Accounting"));
     YT_VERIFY(GetContext()->PartitionBufferState);
 
+    const auto partitionSpec = GetDynamicContext()->DynamicPartitionSpec;
     std::vector<TBlockedTimeAccountant::TBlockedLimit> blockedLimits;
 
     if (ActiveSource_) {
@@ -1802,7 +1780,7 @@ TUniversalComputationBase::TCheckOutputLimitsResult TUniversalComputationBase::C
     THashSet<TStreamId> allowedOutputStreams(GetSpec()->OutputStreamIds.size());
     const auto streamsAllowedByLimits = GetStreamsWithinLimits(GetContext()->PartitionBufferState->GetOutputStreamLimitUsageStates());
     for (const auto& streamId : GetSpec()->OutputStreamIds) {
-        if (dynamicPartitionSpec && dynamicPartitionSpec->BlockedOutputStreams.contains(streamId)) {
+        if (partitionSpec->BlockedOutputStreams.contains(streamId)) {
             result.BlockedByController = true;
             blockedLimits.push_back({ControllerLimitType, streamId});
             YT_TLOG_INFO(
