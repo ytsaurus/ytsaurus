@@ -1063,8 +1063,28 @@ class TestErasureJournals(TestJournalsBase):
         check()
 
         chunk_ids = get("//tmp/j/@chunk_ids")
-        chunk_id = chunk_ids[-1]
-        replicas = get("#{}/@stored_replicas".format(chunk_id))
+        chunk_id = next(chunk_id for chunk_id in chunk_ids if get(f"#{chunk_id}/@row_count") > 0)
+        replicas_path = f"#{chunk_id}/@stored_replicas"
+        if erasure_codec == "none":
+            replicas = [get(replicas_path)[0]]
+        else:
+            part_indices = {
+                "isa_lrc_12_2_2": [0, 6],
+                "isa_reed_solomon_3_3": [0],
+                "isa_reed_solomon_6_3": [0],
+            }[erasure_codec]
+            replicas_by_index = {}
+
+            def have_selected_replicas():
+                nonlocal replicas_by_index
+                replicas_by_index = {replica.attributes["index"]: replica for replica in get(replicas_path)}
+                return all(index in replicas_by_index for index in part_indices)
+
+            wait(have_selected_replicas)
+            replicas = [replicas_by_index[index] for index in part_indices]
+
+        set("//sys/@config/chunk_manager/enable_chunk_replicator", False, recursive=True)
+        wait(lambda: not get("//sys/@chunk_replicator_enabled"))
         for replica in replicas:
             set_node_banned(replica, True)
             check()
