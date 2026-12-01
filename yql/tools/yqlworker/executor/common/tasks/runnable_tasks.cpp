@@ -625,6 +625,9 @@ public:
         }
         try {
             bool success = status == TProgram::TStatus::Ok;
+            if (success) {
+                GetPrimary()->SaveFlexibleStats();
+            }
             QContext_.GetWriter()->Put({GeneralInfoComponent, IsSuccessLabel}, success ? "1" : "0").GetValueSync();
             QContext_.GetWriter()->Put({GeneralInfoComponent, EndTimeLabel}, TInstant::Now().ToStringLocalUpToSeconds()).GetValueSync();
             QContext_.GetWriter()->Commit().GetValueSync();
