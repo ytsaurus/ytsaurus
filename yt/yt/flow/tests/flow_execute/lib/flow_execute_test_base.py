@@ -40,6 +40,10 @@ else:
     EVENT_COUNT = 1000
 
 
+NOT_A_FLOW_PIPELINE_ERROR_CODE = 3310
+UNSUPPORTED_FLOW_PIPELINE_FORMAT_ERROR_CODE = 3311
+
+
 def generate_data(event_count, tablet_count):
     result = []
     for i in range(event_count):
@@ -84,6 +88,7 @@ class FlowExecuteTestBase(FlowTestBase):
     CHECK_SPEC_VERSIONS = _env_flag("FLOW_EXECUTE_CHECK_SPEC_VERSIONS")
     TEST_FLOW_CORE_TARGET = _env_flag("FLOW_EXECUTE_TEST_FLOW_CORE_TARGET")
     TEST_LEGACY_SPEC_RECOVERY = _env_flag("FLOW_EXECUTE_TEST_LEGACY_SPEC_RECOVERY")
+    CHECK_PIPELINE_MARKER_ERRORS = _env_flag("FLOW_EXECUTE_CHECK_PIPELINE_MARKER_ERRORS")
 
     def setup_method(self, method):
         super(FlowExecuteTestBase, self).setup_method(method)
@@ -173,6 +178,19 @@ class FlowExecuteTestBase(FlowTestBase):
 
         with pytest.raises(YtResponseError, match="Cannot discover pipeline controller"):
             self.client.flow_execute(self.pipeline_path, flow_command="list")
+
+        if self.CHECK_PIPELINE_MARKER_ERRORS:
+            not_a_pipeline = f"{self.work_yt_path}/not_a_pipeline"
+            self.client.create("map_node", not_a_pipeline)
+            with pytest.raises(YtResponseError) as error:
+                self.client.get_pipeline_state(not_a_pipeline)
+            assert error.value.contains_code(NOT_A_FLOW_PIPELINE_ERROR_CODE)
+
+            future_pipeline = f"{self.work_yt_path}/future_pipeline"
+            self.client.create("map_node", future_pipeline, attributes={"pipeline_format_version": 2})
+            with pytest.raises(YtResponseError) as error:
+                self.client.get_pipeline_state(future_pipeline)
+            assert error.value.contains_code(UNSUPPORTED_FLOW_PIPELINE_FORMAT_ERROR_CODE)
 
         # Require the controller to validate the proxy signature on every
         # incoming RPC. Combined with `flow_proxy_signature_enabled` on the
