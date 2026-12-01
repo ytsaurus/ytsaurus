@@ -183,36 +183,28 @@ class TestErasure(TestErasureBase):
         set("//sys/@config/chunk_manager/enable_chunk_replicator", False, recursive=True)
         wait(lambda: not get("//sys/@chunk_replicator_enabled"))
 
-        try:
-            replica = replicas[3]
-            address_to_ban = str(replica)
-            set_node_banned(address_to_ban, True)
-            time.sleep(1)
+        replica = replicas[3]
+        address_to_ban = str(replica)
+        set_node_banned(address_to_ban, True)
+        time.sleep(1)
 
-            start = time.time()
-            data = read_table(
-                "//tmp/table",
-                table_reader={
-                    "block_rpc_timeout": 1000,
-                    "meta_rpc_timeout": 1000,
-                    # So much passes will take more than 1 seconds and we detect that reader is slow.
-                    "pass_count": 100,
-                    "replication_reader_timeout": 1000,
-                },
-                verbose=False,
-            )
-            end = time.time()
-            time_passed = end - start
-            set_node_banned(address_to_ban, False)
-            assert time_passed <= 10
-            assert data == correct_data
-        finally:
-            set(
-                "//sys/@config/chunk_manager/enable_chunk_replicator",
-                True,
-                recursive=True,
-            )
-            wait(lambda: get("//sys/@chunk_replicator_enabled"))
+        start = time.time()
+        data = read_table(
+            "//tmp/table",
+            table_reader={
+                "block_rpc_timeout": 1000,
+                "meta_rpc_timeout": 1000,
+                # So much passes will take more than 1 seconds and we detect that reader is slow.
+                "pass_count": 100,
+                "replication_reader_timeout": 1000,
+            },
+            verbose=False,
+        )
+        end = time.time()
+        time_passed = end - start
+        set_node_banned(address_to_ban, False)
+        assert time_passed <= 10
+        assert data == correct_data
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("erasure_codec", ["isa_lrc_12_2_2", "lrc_12_2_2"])
