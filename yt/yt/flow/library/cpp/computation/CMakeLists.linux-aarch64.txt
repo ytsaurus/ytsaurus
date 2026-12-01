@@ -60,6 +60,7 @@ target_sources(library-cpp-computation PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/controller_base.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/event_timestamp_assigner.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/external_state_manager_base.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/external_state_timestamp.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/key_visitor.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/static_table_key_visitor_joiner.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/key_visitor_store.cpp

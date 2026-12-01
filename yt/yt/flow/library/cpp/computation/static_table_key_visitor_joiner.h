@@ -161,7 +161,6 @@ private:
 
     struct TSchemaBundle
     {
-        NTableClient::TTableSchemaPtr TableSchema;
         TStateSchemaPtr StateSchema;
         int KeyCount = 0;
         std::vector<std::string> ColumnNames;
