@@ -3902,6 +3902,7 @@ TFuture<std::vector<TArtifactPtr>> TJob::DownloadArtifacts()
                         [this, this_ = MakeStrong(this), compressedDataSize, cacheEventState] {
                             UpdateFileArtifactStatistics(compressedDataSize, cacheEventState->CacheEventType);
                         }));
+
                     if (cacheEventState->CacheEventType == ECacheEventType::Miss) {
                         auto downloadCpuFinish = GetCpuInstant();
                         Invoker_->Invoke(BIND_NO_PROPAGATE(
