@@ -2106,11 +2106,13 @@ DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, Copy)
         : cypressManager->GetVersionedNode(trunkSourceNode, Transaction_);
 
     if (IsCompositeNodeType(sourceNode->GetType()) && sourceNode->GetLockMode() == ELockMode::Snapshot) {
-        YT_TLOG_ALERT("Copied a snapshot of a composite node")
-            .With("NodeId", sourceNode->GetVersionedId())
-            .With("ResolvedPath", sourceProxy->GetPath())
-            .With("OriginalPath", sourcePath)
-            .With("ChildCount", sourceProxy->AsComposite()->GetChildCount());
+        YT_LOG_ALERT(
+            "Copied a snapshot of a composite node"
+            "(NodeId: %v, ResolvedPath: %v, OriginalPath: %v, ChildCount: %v)",
+            sourceNode->GetVersionedId(),
+            sourceProxy->GetPath(),
+            sourcePath,
+            sourceProxy->AsComposite()->GetChildCount());
     }
 
     ValidateCopyFromSourcePermissions(sourceNode, mode);

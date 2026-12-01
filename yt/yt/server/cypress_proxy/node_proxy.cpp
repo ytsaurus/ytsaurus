@@ -1577,23 +1577,29 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
         // TODO(h0pless): prohibit this.
         if (resolvedSource->IsSnapshot()) {
             if (nodesToCopy.Nodes.empty()) {
-                YT_TLOG_ALERT("Snapshot-locked composite node resolved to a missing node during copy")
-                    .With("RequestedNodeId", resolvedSource->Id)
-                    .With("ResolvedPath", resolvedSource->Path)
-                    .With("OriginalPath", originalSourcePath);
+                YT_LOG_ALERT(
+                    "Snapshot-locked composite node resolved to a missing node during copy"
+                    "(RequestedNodeId: %v, ResolvedPath: %v, OriginalPath: %v)",
+                    resolvedSource->Id,
+                    resolvedSource->Path,
+                    originalSourcePath);
             } else if (resolvedSource->Id != nodesToCopy.Nodes[0].Id) {
-                YT_TLOG_ALERT("Snapshot-locked composite node resolved to a different node during copy")
-                    .With("RequestedNodeId", resolvedSource->Id)
-                    .With("ResolvedNodeId", nodesToCopy.Nodes[0].Id)
-                    .With("ResolvedPath", resolvedSource->Path)
-                    .With("OriginalPath", originalSourcePath)
-                    .With("IsResolvedNodeEmpty", nodesToCopy.Nodes.size() == 1);
+                YT_LOG_ALERT(
+                    "Snapshot-locked composite node resolved to a different node during copy"
+                    "(RequestedNodeId: %v, ResolvedNodeId: %v, ResolvedPath: %v, OriginalPath: %v, IsResolvedNodeEmpty: %v)",
+                    resolvedSource->Id,
+                    nodesToCopy.Nodes[0].Id,
+                    resolvedSource->Path,
+                    originalSourcePath,
+                    nodesToCopy.Nodes.size() == 1);
             } else {
-                YT_TLOG_ALERT("Copying a snapshot of a Sequoia composite node")
-                    .With("NodeId", resolvedSource->Id)
-                    .With("ResolvedPath", resolvedSource->Path)
-                    .With("OriginalPath", originalSourcePath)
-                    .With("IsEmpty", nodesToCopy.Nodes.size() == 1);
+                YT_LOG_ALERT(
+                    "Copying a snapshot of a Sequoia composite node "
+                    "(NodeId: %v, ResolvedPath: %v, OriginalPath: %v, IsEmpty: %v)",
+                    resolvedSource->Id,
+                    resolvedSource->Path,
+                    originalSourcePath,
+                    nodesToCopy.Nodes.size() == 1);
             }
         }
     } else {
