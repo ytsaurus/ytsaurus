@@ -143,6 +143,9 @@ struct TBundleControllerDynamicConfig
     // is scheduled for deallocation. Ignored in the without-allocations mode.
     std::optional<TDuration> DeallocateOfflineInstanceAfter;
 
+    // Across all bundles and instance types; zero disables retrying stuck allocations.
+    int MaxStuckAllocationsToRetry;
+
     int MaxConcurrentCypressWriteRequests;
 
     // Restricts maintenance removal to requests created by the current user.

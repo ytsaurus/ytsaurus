@@ -658,7 +658,10 @@ TEST_P(TBundleSchedulerTest, AllocationProgressTrackStaledAllocation)
 
     EXPECT_EQ(0, std::ssize(mutations.NewDeallocations));
     EXPECT_EQ(0, std::ssize(mutations.NewAllocations));
-    EXPECT_EQ(0u, mutations.ChangedStates.count("bigd"));
+
+    const auto& state = GetOrCrash(mutations.ChangedStates, bundleName);
+    EXPECT_TRUE(state->NodeAllocations.empty());
+    EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.NewStuckAllocations));
 
     EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.AlertsToFire));
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "stuck_instance_allocation");
@@ -1574,8 +1577,9 @@ TEST_P(TBundleSchedulerTest, ProxyAllocationProgressTrackStaledAllocation)
     EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.AlertsToFire));
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "stuck_instance_allocation");
 
-    // BundleController state did not change
-    EXPECT_EQ(0u, mutations.ChangedStates.count("bigd"));
+    const auto& state = GetOrCrash(mutations.ChangedStates, "bigd");
+    EXPECT_TRUE(state->ProxyAllocations.empty());
+    EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.NewStuckAllocations));
 }
 
 TEST_P(TBundleSchedulerTest, ProxyCreateNewDeallocations)

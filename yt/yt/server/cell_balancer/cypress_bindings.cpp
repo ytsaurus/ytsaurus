@@ -409,6 +409,16 @@ void TAllocationRequestState::Register(TRegistrar registrar)
         .Optional();
 }
 
+void TStuckAllocation::Register(TRegistrar registrar)
+{
+    registrar.Parameter("bundle_name", &TThis::BundleName)
+        .NonEmpty();
+    registrar.Parameter("instance_type", &TThis::InstanceType)
+        .NonEmpty();
+    registrar.Parameter("allocation_state", &TThis::AllocationState)
+        .DefaultNew();
+}
+
 void TDeallocationRequestState::Register(TRegistrar registrar)
 {
     registrar.Parameter("creation_time", &TThis::CreationTime)

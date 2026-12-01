@@ -624,6 +624,7 @@ private:
 
         CompleteHulkRequests(transaction, Config_->HulkAllocationsPath, mutations.CompletedAllocations);
         CypressSet(transaction, GetBundlesStatePath(), mutations.ChangedStates);
+        CypressSet(transaction, GetStuckAllocationsPath(), mutations.NewStuckAllocations);
 
         ChangedNodeAnnotationCounter_.Increment(mutations.ChangedNodeAnnotations.size());
         SetNodeAttributes(transaction, AttributeBundleControllerAnnotations, mutations.ChangedNodeAnnotations);
@@ -1362,6 +1363,10 @@ private:
             transaction,
             GetBundlesStatePath(),
             parseInvoker);
+        auto stuckAllocationsFuture = CypressListAsync<TStuckAllocation>(
+            transaction,
+            GetStuckAllocationsPath(),
+            parseInvoker);
         auto tabletNodesFuture = CypressListAsync<TTabletNodeInfo>(transaction, TabletNodesPath, parseInvoker);
         auto tabletCellsFuture = CypressListAsync<TTabletCellInfo>(transaction, TabletCellsPath, parseInvoker);
         auto rpcProxiesFuture = CypressGetAsync<TRpcProxyInfo>(transaction, RpcProxiesPath, parseInvoker);
@@ -1377,6 +1382,16 @@ private:
         inputState.Bundles = std::move(bundles.Result);
 
         inputState.BundleStates = WaitFor(bundleStatesFuture).ValueOrThrow().Result;
+
+        try {
+            inputState.StuckAllocations = WaitFor(stuckAllocationsFuture)
+                .ValueOrThrow().Result;
+        } catch (const TErrorException& ex) {
+            if (!ex.Error().FindMatching(NYTree::EErrorCode::ResolveError)) {
+                throw;
+            }
+        }
+
         inputState.TabletNodes = WaitFor(tabletNodesFuture).ValueOrThrow().Result;
         inputState.TabletCells = WaitFor(tabletCellsFuture).ValueOrThrow().Result;
         inputState.RpcProxies = WaitFor(rpcProxiesFuture).ValueOrThrow();
@@ -2213,6 +2228,13 @@ private:
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
         return Format("%v/bundles_state", Config_->RootPath);
+    }
+
+    TYPath GetStuckAllocationsPath() const
+    {
+        YT_ASSERT_THREAD_AFFINITY_ANY();
+
+        return Format("%v/stuck_allocations", Config_->RootPath);
     }
 
     NYTree::IYPathServicePtr CreateOrchidService() override
