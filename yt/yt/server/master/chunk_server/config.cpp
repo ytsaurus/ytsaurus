@@ -367,16 +367,12 @@ void TDynamicDataNodeTrackerConfig::Register(TRegistrar registrar)
         .Default(false);
     registrar.Parameter("flush_batched_incremental_heartbeats_on_throttling", &TThis::FlushBatchedIncrementalHeartbeatsOnThrottling)
         .Default(false);
-    registrar.Parameter("enable_location_indexes_in_data_node_heartbeats", &TThis::EnableLocationIndexesInDataNodeHeartbeats)
-        .Default(false);
     registrar.Parameter("use_location_indexes_in_sequoia_chunk_confirmation", &TThis::UseLocationIndexesInSequoiaChunkConfirmation)
         .Alias("enable_location_indexes_in_chunk_confirmation")
         .Default(false);
     registrar.Parameter("use_location_indexes_to_search_location_on_confirmation", &TThis::UseLocationIndexesToSearchLocationOnConfirmation)
         .Default(false);
     registrar.Parameter("check_location_convergence_by_index_and_uuid_on_confirmation", &TThis::CheckLocationConvergenceByIndexAndUuidOnConfirmation)
-        .Default(false);
-    registrar.Parameter("verify_all_locations_are_reported_in_full_heartbeats", &TThis::VerifyAllLocationsAreReportedInFullHeartbeats)
         .Default(false);
 
     registrar.Parameter("reject_simultaneous_full_heartbeats", &TThis::RejectSimultaneousFullHeartbeats)
@@ -393,21 +389,6 @@ void TDynamicDataNodeTrackerConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("testing", &TThis::Testing)
         .DefaultNew();
-
-    registrar.Postprocessor([] (TThis* config) {
-        if (!config->EnableLocationIndexesInDataNodeHeartbeats) {
-            if (config->UseLocationIndexesInSequoiaChunkConfirmation) {
-                THROW_ERROR_EXCEPTION("Location indices in chunk confirmation requires location indices in data node heartbeats to be enabled");
-            }
-            if (config->UseLocationIndexesToSearchLocationOnConfirmation) {
-                THROW_ERROR_EXCEPTION("Usage of location indices to search location in chunk confirmation requires location indices in data node heartbeats to be enabled");
-            }
-
-            if (config->CheckLocationConvergenceByIndexAndUuidOnConfirmation) {
-                THROW_ERROR_EXCEPTION("Location convergence by index and uuid check in chunk confirmation requires location indices in data node heartbeats to be enabled");
-            }
-        }
-    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -500,12 +481,10 @@ void TDynamicSequoiaChunkReplicasConfig::Register(TRegistrar registrar)
         .Default(1000);
 
     registrar.Parameter("confirm_period", &TThis::ConfirmPeriod)
-        .Default(TDuration::MilliSeconds(500))
-        .DontSerializeDefault();
+        .Default(TDuration::MilliSeconds(500));
 
     registrar.Parameter("confirm_batch_size", &TThis::ConfirmBatchSize)
-        .Default(5000)
-        .DontSerializeDefault();
+        .Default(5000);
 
     registrar.Parameter("batch_incremental_heartbeat", &TThis::BatchIncrementalHeartbeat)
         .Default(false);
@@ -575,8 +554,7 @@ void TDynamicSequoiaChunkReplicasConfig::Register(TRegistrar registrar)
         .Alias("allow_extra_master_replicas_during_validation");
 
     registrar.Parameter("batch_chunk_confirmation", &TThis::BatchChunkConfirmation)
-        .Default(false)
-        .DontSerializeDefault();
+        .Default(true);
 
     registrar.Parameter("enable_global_sequoia_chunk_refresh", &TThis::EnableGlobalSequoiaChunkRefresh)
         .Default(true);

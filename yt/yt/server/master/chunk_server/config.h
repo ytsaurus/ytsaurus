@@ -356,8 +356,6 @@ struct TDynamicDataNodeTrackerConfig
     bool EnableChunkReplicasThrottlingInHeartbeats;
     bool FlushBatchedIncrementalHeartbeatsOnThrottling;
 
-    bool EnableLocationIndexesInDataNodeHeartbeats;
-
     // COMPAT(cherepashka)
     bool UseLocationIndexesInSequoiaChunkConfirmation;
 
@@ -366,8 +364,6 @@ struct TDynamicDataNodeTrackerConfig
 
     // COMPAT(cherepashka)
     bool CheckLocationConvergenceByIndexAndUuidOnConfirmation;
-
-    bool VerifyAllLocationsAreReportedInFullHeartbeats;
 
     // COMPAT(aleksandra-zh): these are just in case.
     bool RejectSimultaneousFullHeartbeats;

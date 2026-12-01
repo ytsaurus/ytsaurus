@@ -3832,16 +3832,10 @@ private:
             } else if (location->GetState() != EChunkLocationState::Online) {
                 // All locations that are present in statistics must be already reported in per locations heartbeats.
                 // We should have already checked such locations in TDataNodeTracker::FinalizeFullHeartbeatSession.
-                if (GetDynamicConfig()->DataNodeTracker->VerifyAllLocationsAreReportedInFullHeartbeats ||
-                    location->GetState() == EChunkLocationState::Restarted) {
-                    THROW_ERROR_EXCEPTION(
-                        "Node has not reported all locations, location %v has %Qlv state",
-                        location->GetUuid(),
-                        location->GetState());
-                } else {
-                    // COMPAT(grphil) remove after all nodes are updated to fresh 25.3
-                    location->SetState(EChunkLocationState::Online);
-                }
+                THROW_ERROR_EXCEPTION(
+                    "Node has not reported all locations, location %v has %Qlv state",
+                    location->GetUuid(),
+                    location->GetState());
             }
         }
         if (node->GetLocalState() == ENodeState::Restarted) {

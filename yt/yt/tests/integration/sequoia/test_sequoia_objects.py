@@ -91,9 +91,6 @@ class TestSequoiaReplicas(YTEnvSetup):
                 "fetch_replicas_from_sequoia": True,
                 "validate_sequoia_replicas_fetch": True,
                 "batch_chunk_confirmation": True
-            },
-            "data_node_tracker": {
-                "enable_location_indexes_in_data_node_heartbeats": True
             }
         }
     }
@@ -1079,9 +1076,6 @@ class TestSequoiaReplicasNonBatchHeartbeats(TestSequoiaReplicas):
                 "validate_sequoia_replicas_fetch": True,
                 "batch_chunk_confirmation": True,
                 "batch_incremental_heartbeat": False,
-            },
-            "data_node_tracker": {
-                "enable_location_indexes_in_data_node_heartbeats": True
             }
         }
     }

@@ -465,16 +465,11 @@ public:
             } else if (location->GetState() != EChunkLocationState::Online) {
                 // All locations that are present in statistics must be already reported in per locations heartbeats.
                 // For these locations we verify that they are online.
-                // The restarted locations also should be turned into online state even for disabled flag VerifyAllLocationsAreReportedInFullHeartbeats.
 
-                // COMPAT(grphil) always throw error after all nodes are updated to fresh 25.3.
-                if (GetDynamicConfig()->VerifyAllLocationsAreReportedInFullHeartbeats ||
-                    location->GetState() == EChunkLocationState::Restarted) {
-                    THROW_ERROR_EXCEPTION(
-                        "Node has not reported all locations, location %v has %Qlv state",
-                        location->GetUuid(),
-                        location->GetState());
-                }
+                THROW_ERROR_EXCEPTION(
+                    "Node has not reported all locations, location %v has %Qlv state",
+                    location->GetUuid(),
+                    location->GetState());
             }
         }
 
@@ -812,9 +807,11 @@ public:
 
             dataNodeInfoExt->set_require_location_uuids(false);
             dataNodeInfoExt->set_per_location_full_heartbeats_enabled(true);
-            dataNodeInfoExt->set_location_indexes_in_heartbeats_enabled(
-                GetDynamicConfig()->EnableLocationIndexesInDataNodeHeartbeats
-                && request->location_indexes_in_heartbeats_supported());
+            YT_TLOG_ALERT_IF(
+                !request->location_indexes_in_heartbeats_supported(),
+                "Location indexes are not supported on node")
+                .With("NodeAddress", node->GetDefaultAddress());
+            dataNodeInfoExt->set_location_indexes_in_heartbeats_enabled(request->location_indexes_in_heartbeats_supported());
             if (dataNodeInfoExt->location_indexes_in_heartbeats_enabled()) {
                 SerializeLocationIndexes(this, chunkLocationUuids, dataNodeInfoExt->mutable_location_indexes());
             }

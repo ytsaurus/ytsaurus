@@ -257,58 +257,6 @@ class TestPerLocationFullHeartbeats(YTEnvSetup):
             assert exists(f"{table_path}/@media/{medium_name}")
             write_table(table_path, [{"key": "value"}])
 
-    @classmethod
-    def check_chunk_on_every_medium(cls):
-        for i, medium_name in enumerate(cls.MEDIUM_CONFIG):
-            assert get(f"//tmp/t{i}/@primary_medium") == medium_name
-
-    @classmethod
-    def remove_chunks_on_every_medium(cls):
-        for i, _ in enumerate(cls.MEDIUM_CONFIG):
-            remove(f"//tmp/t{i}")
-
-    @authors("grphil")
-    def test_empty_locations_are_reported(self):
-        nodes = ls("//sys/cluster_nodes")
-        assert len(nodes) == 1
-        node = nodes[0]
-        set("//sys/@config/chunk_manager/data_node_tracker/verify_all_locations_are_reported_in_full_heartbeats", True)
-
-        with Restarter(self.Env, NODES_SERVICE):
-            pass
-
-        wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
-
-        update_nodes_dynamic_config({
-            "data_node": {
-                "testing_options": {
-                    "ignore_empty_locations_in_full_heartbeats": True,
-                },
-            }
-        })
-
-        with Restarter(self.Env, NODES_SERVICE, sync=False):
-            wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "offline")
-            set("//sys/@config/node_tracker/max_locations_being_disposed", 0)
-
-        wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "being_disposed")
-        set("//sys/@config/node_tracker/max_locations_being_disposed", 20)
-
-        update_nodes_dynamic_config({
-            "data_node": {
-                "testing_options": {
-                    "ignore_empty_locations_in_full_heartbeats": False,
-                },
-            }
-        })
-
-        wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
-
-        with Restarter(self.Env, NODES_SERVICE, sync=False):
-            pass
-
-        wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
-
     @authors("danilalexeev")
     def test_interrupt_full_heartbeat_session(self):
         self.create_chunk_on_every_medium()
@@ -339,46 +287,18 @@ class TestPerLocationFullHeartbeats(YTEnvSetup):
 
     @authors("grphil")
     def test_location_indexes_in_heartbeats(self):
-        self.create_chunk_on_every_medium()
-
         nodes = ls("//sys/cluster_nodes")
         assert len(nodes) == 1
         node = nodes[0]
 
-        set("//sys/@config/chunk_manager/data_node_tracker/enable_location_indexes_in_data_node_heartbeats", True)
-
-        with Restarter(self.Env, NODES_SERVICE, sync=False):
-            pass
-
-        wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
-
         locations = get(f"//sys/cluster_nodes/{node}/orchid/data_node/location_manager/store_locations")
+        assert len(locations) > 0
         location_indexes = builtins.set()
         for location in locations:
             index = location["index"]
             assert index > 0
             assert index not in location_indexes
             location_indexes.add(index)
-
-        self.check_chunk_on_every_medium()
-        self.remove_chunks_on_every_medium()
-        self.create_chunk_on_every_medium()
-
-        set("//sys/@config/chunk_manager/data_node_tracker/check_location_convergence_by_index_and_uuid_on_confirmation", False)
-        set("//sys/@config/chunk_manager/data_node_tracker/use_location_indexes_to_search_location_on_confirmation", False)
-        set("//sys/@config/chunk_manager/data_node_tracker/use_location_indexes_in_sequoia_chunk_confirmation", False)
-        set("//sys/@config/chunk_manager/data_node_tracker/enable_location_indexes_in_data_node_heartbeats", False)
-
-        with Restarter(self.Env, NODES_SERVICE, sync=False):
-            pass
-
-        wait(lambda: get(f"//sys/cluster_nodes/{node}/@state") == "online")
-
-        locations = get(f"//sys/cluster_nodes/{node}/orchid/data_node/location_manager/store_locations")
-        for location in locations:
-            assert location["index"] == 0
-
-        self.check_chunk_on_every_medium()
 
 
 class TestLocationChunkConfirmation(YTEnvSetup):
@@ -401,36 +321,11 @@ class TestLocationChunkConfirmation(YTEnvSetup):
     def test_enable_location_indices_in_chunk_confirmation(self, enabling_flag_name):
         create("table", "//tmp/t")
 
-        assert get("//sys/@config/chunk_manager/data_node_tracker/enable_location_indexes_in_data_node_heartbeats")
         set(f"//sys/@config/chunk_manager/data_node_tracker/{enabling_flag_name}", False)
         self.write_and_check()
         set(f"//sys/@config/chunk_manager/data_node_tracker/{enabling_flag_name}", True)
         # Nodes already send indices to master, here we check that master-servers start to handle indices correctly.
         self.write_and_check()
-
-    @authors("cherepashka")
-    def test_enable_location_indices_in_chunk_confirmation_on_node_without_location_indices(self):
-        create("table", "//tmp/t")
-
-        self.write_and_check()
-
-        set("//sys/@config/chunk_manager/data_node_tracker/check_location_convergence_by_index_and_uuid_on_confirmation", False)
-        set("//sys/@config/chunk_manager/data_node_tracker/use_location_indexes_to_search_location_on_confirmation", False)
-        set("//sys/@config/chunk_manager/data_node_tracker/use_location_indexes_in_sequoia_chunk_confirmation", False)
-        set("//sys/@config/chunk_manager/data_node_tracker/enable_location_indexes_in_data_node_heartbeats", False)
-        with Restarter(self.Env, NODES_SERVICE):
-            pass
-        set("//sys/@config/chunk_manager/data_node_tracker/enable_location_indexes_in_data_node_heartbeats", True)
-
-        supressed_messages = [
-            "Chunk confirmation request does not have location index",
-            "Failed to find location via index, but succeeded to find via uuid",
-            "UUID and index for the same location points to different locations",
-        ]
-        set("//sys/@config/cell_master/logging/suppressed_messages", supressed_messages)
-        # Masters alert, but handle confirmation requests.
-        self.write_and_check()
-        set("//sys/@config/cell_master/logging/suppressed_messages", [])
 
 
 class TestAsyncTrashLoad(YTEnvSetup):
