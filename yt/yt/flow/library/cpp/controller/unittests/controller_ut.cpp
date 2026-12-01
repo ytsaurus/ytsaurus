@@ -3,6 +3,7 @@
 #include <yt/yt/flow/library/cpp/controller/controller_service.h>
 #include <yt/yt/flow/library/cpp/controller/flow_executor.h>
 #include <yt/yt/flow/library/cpp/controller/flow_executor_runtime.h>
+#include <yt/yt/flow/library/cpp/controller/state_access.h>
 #include <yt/yt/flow/library/cpp/controller/state_manager.h>
 #include <yt/yt/flow/library/cpp/controller/worker_tracker_service.h>
 
@@ -691,6 +692,39 @@ void AddStreamProducer(const TPipelineSpecPtr& spec, const TStreamId& streamId)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TControllerTest, ExternalStateResourcesReceivePipelinePathAndClientsCache)
+{
+    auto view = New<TFlowView>();
+    const auto& spec = view->CurrentSpec->GetValue();
+    auto computation = New<TComputationSpec>();
+    computation->RequiredResourceIds["resource"] = New<TResourceDescription>();
+    spec->Computations["computation"] = computation;
+    auto resource = New<TResourceSpec>();
+    resource->ResourceClassName = TypeName<TRecoveringResource>();
+    spec->Resources["resource"] = resource;
+    const auto& dynamicSpec = view->CurrentDynamicSpec->GetValue();
+    dynamicSpec->Computations["computation"] = New<TDynamicComputationSpec>();
+    dynamicSpec->Resources["resource"] = New<TDynamicResourceSpec>();
+
+    auto clientsCache = New<TFixedClientCache>(nullptr);
+    auto pipelinePath = NYPath::TRichYPath("<cluster=primary>//pipeline");
+    ExecuteViaControlQueue([&] {
+        auto bundle = BuildControllerExternalStateBundle(
+            view,
+            "computation",
+            clientsCache,
+            pipelinePath,
+            nullptr,
+            RootStatusProfiler,
+            {},
+            nullptr,
+            Logger());
+        auto context = bundle.ResourceManager->Get("resource")->As<TRecoveringResource>()->GetContext();
+        EXPECT_EQ(context->PipelinePath, pipelinePath);
+        EXPECT_EQ(context->ClientsCache, clientsCache);
+    });
+}
 
 TEST_F(TControllerTest, FatalResourceControllerFailureRecreatesJobManager)
 {
