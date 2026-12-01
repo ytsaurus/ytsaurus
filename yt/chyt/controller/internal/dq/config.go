@@ -67,5 +67,5 @@ func (c *Config) DefaultYTPrefixOrDefault() ypath.Path {
 	if c.DefaultYTPrefix != nil {
 		return *c.DefaultYTPrefix
 	}
-	return ypath.Path("//home/yql/dq_v2")
+	return ""
 }
