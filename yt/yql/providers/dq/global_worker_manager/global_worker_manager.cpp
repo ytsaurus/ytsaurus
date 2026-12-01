@@ -530,7 +530,7 @@ public:
             schedulerConfig.GetLimitRunningTasksPerUserPercent() > 0
                 ? ComputeTargetCapacity(resourceUploaderOptions)
                 : 0))
-        , Revision(ToString(GetProgramCommitId()))
+        , Revision(GetProgramHash())
         , ResourceUploaderOptions(resourceUploaderOptions)
         , ActorIdOptions(actorIdOptions)
         , WaitListSize(nullptr)

@@ -106,7 +106,7 @@ public:
     {
         if (!vanillaLitePath.empty()) {
             TString path = vanillaLitePath;
-            TString objectId = GetProgramCommitId();
+            TString objectId = GetProgramHash();
 
             const auto preparedFile = PrepareFile(path, objectId, vanillaLiteMd5);
 

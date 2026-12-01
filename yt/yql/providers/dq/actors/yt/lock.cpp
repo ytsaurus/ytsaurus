@@ -52,7 +52,7 @@ struct TLockRequest: public TActor<TLockRequest> {
         , InfoNodePath(NodePath + "/@")
         , LockNodePath(NodePath + ".lock")
         , Attributes(attributes)
-        , Revision(GetProgramCommitId())
+        , Revision(GetProgramHash())
         , YtWrapper(ytWrapper)
     { }
 

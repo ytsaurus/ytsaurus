@@ -161,7 +161,7 @@ public:
         if (!vanillaLitePath.empty()) {
             TString path;
             TString objectId;
-            std::tie(path, objectId) = GetPathAndObjectId(vanillaLitePath, GetProgramCommitId(), vanillaLiteMd5);
+            std::tie(path, objectId) = GetPathAndObjectId(vanillaLitePath, GetProgramHash(), vanillaLiteMd5);
 
             TFileResource vanillaLite;
             vanillaLite.SetLocalPath(path);

@@ -612,7 +612,7 @@ public:
         req.SetPort(1);
         req.SetRole("worker_node");
         req.SetAddress("Address");
-        req.SetRevision(ToString(GetProgramCommitId()));
+        req.SetRevision(GetProgramHash());
         req.SetRunningWorkers(1);
         req.SetClusterName("plato");
         req.MutableKnownNodes()->Add(NodeId());
@@ -1188,6 +1188,7 @@ public:
     UNIT_TEST(TestFollowerLeaderInfoUpdatedAfterShutdown)
     UNIT_TEST(TestFollowerAllocateUploadErrorDoesNotForward)
     UNIT_TEST(TestStopFilterMatchesExistingWorker)
+    UNIT_TEST(HashUpgradeStopsOnlyLegacyWorkers)
     UNIT_TEST(TestNonForcedStopDoesNotPoisonBusyWorker)
     UNIT_TEST(TestNonForcedStopDoesNotPoisonAllocatedWorkerBeforeHeartbeat)
     UNIT_TEST(TestForcedStopPoisonsBusyWorker)
@@ -1375,6 +1376,32 @@ public:
         UNIT_ASSERT(GetOnlyWorker().GetStopping());
     }
 
+    void HashUpgradeStopsOnlyLegacyWorkers()
+    {
+        BecomeLeader();
+        RegisterWorker(WorkerNodeId_, /*runningWorkers*/ 1, "21269087");
+        RegisterWorker(WorkerNodeId_ + 1);
+
+        SendJobStop(/*durationSeconds*/ 30, /*force*/ false, GetProgramHash());
+
+        const auto sender = Runtime_->AllocateEdgeActor();
+        Runtime_->Send(new IEventHandle(GwmActorId_, sender, new TEvClusterStatus()));
+        const auto response = Runtime_->GrabEdgeEvent<TEvClusterStatusResponse>(sender);
+        const auto& status = response->Get()->Record.GetResponse();
+        UNIT_ASSERT_VALUES_EQUAL(2, status.WorkerSize());
+        UNIT_ASSERT_VALUES_EQUAL(GetProgramHash(), status.GetRevision());
+        for (const auto& worker : status.GetWorker()) {
+            if (worker.GetNodeId() == WorkerNodeId_) {
+                UNIT_ASSERT_VALUES_EQUAL("21269087", worker.GetRevision());
+                UNIT_ASSERT(worker.GetStopping());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(GetProgramHash(), worker.GetRevision());
+                UNIT_ASSERT(!worker.GetStopping());
+                UNIT_ASSERT_VALUES_EQUAL(1, worker.GetEpoch());
+            }
+        }
+    }
+
     void TestNonForcedStopDoesNotPoisonBusyWorker() {
         BecomeLeader();
         RegisterWorker(WorkerNodeId_);
@@ -1543,14 +1570,14 @@ private:
         });
     }
 
-    void RegisterWorker(ui32 workerNodeId, int runningWorkers = 1) {
+    void RegisterWorker(ui32 workerNodeId, int runningWorkers = 1, const TString& revision = GetProgramHash()) {
         Yql::DqsProto::RegisterNodeRequest req;
         req.SetCapabilities(Yql::DqsProto::RegisterNodeRequest::ECAP_RUNEXE);
         req.SetNodeId(workerNodeId);
         req.SetPort(1);
         req.SetRole("worker_node");
         req.SetAddress("Address");
-        req.SetRevision(ToString(GetProgramCommitId()));
+        req.SetRevision(revision);
         req.SetRunningWorkers(runningWorkers);
         req.SetClusterName("plato");
         req.MutableKnownNodes()->Add(GwmNodeId_);
@@ -1569,9 +1596,9 @@ private:
         return SendJobStop(static_cast<i64>(duration.Seconds()), force);
     }
 
-    TEvJobStopResponse::TPtr SendJobStop(i64 durationSeconds, bool force = false) {
+    TEvJobStopResponse::TPtr SendJobStop(i64 durationSeconds, bool force = false, const TString& revision = "new-revision") {
         Yql::DqsProto::JobStopRequest request;
-        request.SetRevision("new-revision");
+        request.SetRevision(revision);
         request.SetNegativeRevision(true);
         request.SetClusterName("plato");
         request.SetTtlSeconds(durationSeconds);
@@ -1973,7 +2000,7 @@ private:
                     .Item(NCommonAttrs::ACTOR_NODEID_ATTR).Value(GwmNodeId_)
                     .Item(NCommonAttrs::HOSTNAME_ATTR).Value("localhost")
                     .Item(NCommonAttrs::GRPCPORT_ATTR).Value("1")
-                    .Item(NCommonAttrs::REVISION_ATTR).Value(ToString(GetProgramCommitId()))
+                    .Item(NCommonAttrs::REVISION_ATTR).Value(GetProgramHash())
                     .Item(NCommonAttrs::UPLOAD_EXECUTABLE_ATTR).Value("true")
                 .EndMap());
     }
@@ -1996,7 +2023,7 @@ private:
         req.SetPort(1);
         req.SetRole("worker_node");
         req.SetAddress("Address");
-        req.SetRevision(ToString(GetProgramCommitId()));
+        req.SetRevision(GetProgramHash());
         req.SetRunningWorkers(0);
         req.SetCapacity(400);
         req.SetZombie(zombie);
@@ -2125,7 +2152,7 @@ protected:
                     .Item(NCommonAttrs::ACTOR_NODEID_ATTR).Value(leaderNodeId)
                     .Item(NCommonAttrs::HOSTNAME_ATTR).Value("localhost")
                     .Item(NCommonAttrs::GRPCPORT_ATTR).Value("1")
-                    .Item(NCommonAttrs::REVISION_ATTR).Value(ToString(GetProgramCommitId()))
+                    .Item(NCommonAttrs::REVISION_ATTR).Value(GetProgramHash())
                     .Item(NCommonAttrs::UPLOAD_EXECUTABLE_ATTR).Value("true")
                 .EndMap());
     }
@@ -2155,7 +2182,7 @@ protected:
         req.SetPort(1);
         req.SetRole("worker_node");
         req.SetAddress("Address");
-        req.SetRevision(ToString(GetProgramCommitId()));
+        req.SetRevision(GetProgramHash());
         req.SetRunningWorkers(runningWorkers);
         req.SetCapacity(capacity);
         req.SetClusterName(clusterName);
