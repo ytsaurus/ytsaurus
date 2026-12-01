@@ -271,6 +271,10 @@ TFuture<void> TStrategyHost::UpdateLastMeteringLogTime(TInstant /*time*/)
 
 void TStrategyHost::CloseEventLogger()
 {
+    if (LocalEventLogWriter_) {
+        LocalEventLogWriter_->Flush();
+    }
+
     if (RemoteEventLogWriter_) {
         WaitFor(RemoteEventLogWriter_->Close())
             .ThrowOnError();
