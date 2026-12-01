@@ -18,6 +18,7 @@ GO_TEST_SRCS(
 
 IF (NOT OPENSOURCE)
     GO_TEST_SRCS(
+        dq_test.go
         metrics_test.go
     )
 ENDIF()

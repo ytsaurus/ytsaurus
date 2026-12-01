@@ -1,10 +1,10 @@
 package dq
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"path"
+	"sync"
 
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/discovery"
@@ -28,32 +28,67 @@ type Controller struct {
 	root    ypath.Path
 	cluster string
 	config  Config
+
+	// API requests may update and read controller state concurrently.
+	stateMu     sync.RWMutex
+	credentials *resolvedCredentials
+	snapshot    controllerSnapshot
 }
 
 func (c *Controller) UpdateState() (bool, error) {
-	return false, nil
-}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 
-func (c *Controller) GetControllerSnapshot() (yson.RawValue, error) {
-	// An empty byte slice is omitted from persistent state, causing Strawberry
-	// to add it and flush the state on every pass instead of tracking operation status.
-	return yson.Marshal(struct{}{})
-}
-
-func (c *Controller) IsControllerSnapshotOutdated(snapshot yson.RawValue, _ *strawberry.Oplet) (bool, error) {
-	current, err := c.GetControllerSnapshot()
+	credentials, err := c.config.loadCredentials(c.cluster)
 	if err != nil {
 		return false, err
 	}
-	return !bytes.Equal(snapshot, current), nil
+	previous := c.snapshot
+	if err := c.updateSnapshot(credentials); err != nil {
+		return false, err
+	}
+	return previous != c.snapshot, nil
+}
+
+func (c *Controller) GetControllerSnapshot() (yson.RawValue, error) {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	// An empty byte slice is omitted from persistent state, causing Strawberry
+	// to add it and flush the state on every pass instead of tracking operation status.
+	return yson.MarshalFormat(c.snapshot, yson.FormatBinary)
+}
+
+func (c *Controller) IsControllerSnapshotOutdated(snapshot yson.RawValue, _ *strawberry.Oplet) (bool, error) {
+	if len(snapshot) == 0 {
+		return true, nil
+	}
+	var previous controllerSnapshot
+	if err := yson.Unmarshal(snapshot, &previous); err != nil {
+		return false, fmt.Errorf("failed to parse stored DQ controller snapshot: %w", err)
+	}
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return previous != c.snapshot, nil
+}
+
+func (c *Controller) proxyAddress(speclet Speclet) (string, error) {
+	if speclet.YTProxy != nil {
+		return *speclet.YTProxy, nil
+	}
+	config := yt.Config{Proxy: c.cluster}
+	clusterURL, err := config.GetClusterURL()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve DQ cluster proxy: %w", err)
+	}
+	return clusterURL.Address, nil
 }
 
 // Application settings are passed through as YSON, without Go protobuf types.
-func (c *Controller) appendOperationConfigs(ctx context.Context, oplet *strawberry.Oplet, speclet Speclet) ([]ypath.Rich, error) {
+func (c *Controller) appendOperationConfigs(ctx context.Context, oplet *strawberry.Oplet, speclet Speclet, user string) ([]ypath.Rich, error) {
 	if err := c.ensureArtifactDir(ctx, oplet.Alias()); err != nil {
 		return nil, err
 	}
-	config, err := c.buildServiceConfig(speclet, oplet.Alias())
+	config, err := c.buildServiceConfig(speclet, oplet.Alias(), user)
 	if err != nil {
 		return nil, err
 	}
@@ -64,24 +99,48 @@ func (c *Controller) appendOperationConfigs(ctx context.Context, oplet *strawber
 	return []ypath.Rich{uploaded}, nil
 }
 
-func (c *Controller) buildServiceConfig(speclet Speclet, alias string) ([]byte, error) {
+func (c *Controller) buildServiceConfig(speclet Speclet, alias string, user string) ([]byte, error) {
+	proxy, err := c.proxyAddress(speclet)
+	if err != nil {
+		return nil, err
+	}
 	// Copy the application section before filling launcher-owned defaults.
 	service := make(map[string]any, len(speclet.Service)+1)
 	for key, value := range speclet.Service {
 		service[key] = value
 	}
 	service["clique_alias"] = alias
-	coordinator := make(map[string]any, len(speclet.Coordinator)+3)
+	coordinator := make(map[string]any, len(speclet.Coordinator)+4)
 	for key, value := range speclet.Coordinator {
 		coordinator[key] = value
 	}
-	for key, fallback := range map[string]string{
-		"cluster_name": c.cluster, "proxy_address": c.cluster,
-		"user":   c.config.DefaultYTUserOrDefault(),
-		"prefix": c.config.DefaultYTPrefixOrDefault().String(),
-	} {
-		if _, ok := coordinator[key]; !ok {
-			coordinator[key] = fallback
+	backend := make(map[string]any, len(speclet.Backend)+5)
+	for key, value := range speclet.Backend {
+		backend[key] = value
+	}
+	prefix := speclet.YTPrefixOrDefault(c.config.DefaultYTPrefixOrDefault().String())
+	coordinationPrefix := speclet.coordinatorPrefix(alias)
+	for _, section := range []map[string]any{coordinator, backend} {
+		for key, fallback := range map[string]string{
+			"cluster_name": c.cluster, "proxy_address": proxy,
+			"prefix": prefix,
+		} {
+			if _, ok := section[key]; !ok {
+				section[key] = fallback
+			}
+		}
+		// Keep the controller's user and vault token paired.
+		section["user"] = user
+		if speclet.YTProxy != nil {
+			section["proxy_address"] = proxy
+		}
+		if coordinationPrefix != "" {
+			section["prefix"] = coordinationPrefix
+		}
+	}
+	if coordinationPrefix != "" || speclet.YTPrefix != nil {
+		if _, ok := backend["upload_prefix"]; !ok {
+			backend["upload_prefix"] = prefix
 		}
 	}
 	config := make(map[string]any, len(speclet.RawConfig)+2)
@@ -90,6 +149,7 @@ func (c *Controller) buildServiceConfig(speclet Speclet, alias string) ([]byte, 
 	}
 	config["service"] = service
 	config["coordinator"] = coordinator
+	config["backend"] = backend
 	return yson.MarshalFormat(config, yson.FormatText)
 }
 
@@ -170,10 +230,14 @@ func (c *Controller) Prepare(ctx context.Context, oplet *strawberry.Oplet) (*str
 	alias := oplet.Alias()
 	speclet := oplet.ControllerSpeclet().(Speclet)
 	strawberrySpeclet := oplet.StrawberrySpeclet()
+	credentials, err := c.resolveCredentials()
+	if err != nil {
+		return nil, err
+	}
 
 	binaryPath := speclet.BinaryCypressPathOrDefault(c.config.DefaultBinaryCypressPathOrDefault().String())
 
-	configPaths, err := c.appendOperationConfigs(ctx, oplet, speclet)
+	configPaths, err := c.appendOperationConfigs(ctx, oplet, speclet, credentials.User)
 	if err != nil {
 		return nil, err
 	}
@@ -223,6 +287,9 @@ func (c *Controller) Prepare(ctx context.Context, oplet *strawberry.Oplet) (*str
 	}
 
 	result.RunAsUser = false
+	// TODO: Authorize use of controller credentials separately and restrict
+	// connection endpoints through controller config.
+	oplet.SetSecret(ytTokenVaultKey, credentials.Token)
 	return result, nil
 }
 
@@ -235,7 +302,7 @@ func (c *Controller) Root() ypath.Path {
 }
 
 func (c *Controller) ParseSpeclet(specletYson yson.RawValue) (any, error) {
-	speclet, err := parseSpeclet(specletYson)
+	speclet, err := c.parseSpecletWithDefaults(specletYson)
 	if err != nil {
 		return nil, yterrors.Err("failed to parse dq speclet", err)
 	}
@@ -304,6 +371,7 @@ func (c *Controller) ListDiscoveryInstances(ctx context.Context, alias string) (
 
 func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroupDescriptor {
 	speclet := parsedSpeclet.(Speclet)
+	defaults, _ := c.parseSpecletWithDefaults(nil) // Validated when loading the controller config.
 
 	return []strawberry.OptionGroupDescriptor{
 		{
@@ -314,7 +382,7 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 					Name:         "instance_count",
 					Type:         strawberry.TypeInt64,
 					CurrentValue: speclet.InstanceCount,
-					DefaultValue: DefaultInstanceCount,
+					DefaultValue: defaults.InstanceCountOrDefault(),
 					MinValue:     1,
 					MaxValue:     100,
 					Description:  "Number of dq_service_process instances.",
@@ -324,7 +392,7 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 					Name:         "cpu_limit",
 					Type:         strawberry.TypeInt64,
 					CurrentValue: speclet.CPULimit,
-					DefaultValue: DefaultCPULimit,
+					DefaultValue: defaults.CPULimitOrDefault(),
 					Description:  "CPU limit per instance.",
 				},
 				{
@@ -332,7 +400,7 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 					Name:         "memory_limit",
 					Type:         strawberry.TypeByteCount,
 					CurrentValue: speclet.MemoryLimit,
-					DefaultValue: DefaultMemoryLimit,
+					DefaultValue: defaults.MemoryLimitOrDefault(),
 					MinValue:     1 * gib,
 					MaxValue:     300 * gib,
 					Description:  "Memory limit per instance in bytes.",
@@ -347,21 +415,36 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 					Name:         "binary_cypress_path",
 					Type:         strawberry.TypePath,
 					CurrentValue: speclet.BinaryCypressPath,
-					DefaultValue: c.config.DefaultBinaryCypressPathOrDefault().String(),
+					DefaultValue: defaults.BinaryCypressPathOrDefault(c.config.DefaultBinaryCypressPathOrDefault().String()),
+				},
+				{
+					Title:        "YT prefix",
+					Name:         "yt_prefix",
+					Type:         strawberry.TypePath,
+					CurrentValue: speclet.YTPrefix,
+					DefaultValue: defaults.YTPrefixOrDefault(c.config.DefaultYTPrefixOrDefault().String()),
+				},
+				{
+					Title:        "YT coordinator prefix",
+					Name:         "yt_coordinator_prefix",
+					Type:         strawberry.TypePath,
+					CurrentValue: speclet.YTCoordinatorPrefix,
+					DefaultValue: defaults.YTCoordinatorPrefix,
+					Description:  "Coordination root. The controller appends the clique alias to this prefix.",
 				},
 				{
 					Title:        "Interconnect port",
 					Name:         "interconnect_port",
 					Type:         strawberry.TypeInt64,
 					CurrentValue: speclet.InterconnectPort,
-					DefaultValue: DefaultInterconnectPort,
+					DefaultValue: defaults.InterconnectPortOrDefault(),
 				},
 				{
 					Title:        "Same actor ports",
 					Name:         "same_actor_ports",
 					Type:         strawberry.TypeBool,
 					CurrentValue: speclet.SameActorPorts,
-					DefaultValue: DefaultSameActorPorts,
+					DefaultValue: defaults.SameActorPortsOrDefault(),
 				},
 			},
 		},
@@ -385,6 +468,21 @@ func parseConfig(rawConfig yson.RawValue) Config {
 	var controllerConfig Config
 	if rawConfig != nil {
 		if err := yson.Unmarshal(rawConfig, &controllerConfig); err != nil {
+			panic(err)
+		}
+	}
+	if err := controllerConfig.validateCredentials(); err != nil {
+		panic(err)
+	}
+	if err := controllerConfig.validatePathPrefixes(); err != nil {
+		panic(err)
+	}
+	if controllerConfig.DefaultSpeclet != nil {
+		rawDefaults, err := yson.Marshal(controllerConfig.DefaultSpeclet)
+		if err != nil {
+			panic(err)
+		}
+		if _, err := parseSpeclet(rawDefaults); err != nil {
 			panic(err)
 		}
 	}

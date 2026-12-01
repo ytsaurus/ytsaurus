@@ -26,7 +26,7 @@ func TestOpaqueConfigAndTask(t *testing.T) {
     }`))
 	require.NoError(t, err)
 	speclet := parsed.(Speclet)
-	content, err := c.buildServiceConfig(speclet, "clique")
+	content, err := c.buildServiceConfig(speclet, "clique", "robot-dq-test")
 	require.NoError(t, err)
 	var config map[string]any
 	require.NoError(t, yson.Unmarshal(content, &config))
@@ -77,6 +77,7 @@ func TestRejectsSecretsAndInvalidLauncherFields(t *testing.T) {
 		`{coordinator={token="secret";};}`,
 		`{backend={token_file="/secret";};}`,
 		`{yt_token_file="/secret";}`,
+		`{yt_user="explicit-user";}`,
 		`{secure_vault={YT_TOKEN="secret";};}`,
 		`{backend={future_option=<token="secret";>{};};}`,
 		`{disk_request={additional_spec_yson="{account=hidden;};";};}`,
@@ -114,7 +115,7 @@ func TestUploadsOneConfigArtifact(t *testing.T) {
 	parsed, err := c.ParseSpeclet(yson.RawValue(`{backend={worker_capacity=10;};scheduler={new_parameter=123;};}`))
 	require.NoError(t, err)
 	oplet := strawberry.NewOplet(strawberry.OpletOptions{Alias: "clique", Logger: &nop.Logger{}})
-	files, err := c.appendOperationConfigs(context.Background(), oplet, parsed.(Speclet))
+	files, err := c.appendOperationConfigs(context.Background(), oplet, parsed.(Speclet), "robot-dq-test")
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 	require.Equal(t, serviceConfigFile, files[0].FileName)
