@@ -76,6 +76,9 @@ namespace NYql {
     using TEvSetNode = TGenericYtCommand<TYtEvents::ES_SET_NODE, TString, NYT::NYson::TYsonString, NYT::NApi::TSetNodeOptions>;
     using TEvSetNodeResponse = TGenericYtResponse<TYtEvents::ES_SET_NODE_RESPONSE, NYT::TErrorOr<void>>;
 
+    using TEvMultisetAttributesNode = TGenericYtCommand<TYtEvents::ES_MULTISET_ATTRIBUTES_NODE, TString, NYT::NYTree::IMapNodePtr, NYT::NApi::TMultisetAttributesNodeOptions>;
+    using TEvMultisetAttributesNodeResponse = TGenericYtResponse<TYtEvents::ES_MULTISET_ATTRIBUTES_NODE_RESPONSE, NYT::TErrorOr<void>>;
+
     using TEvGetNode = TGenericYtCommand<TYtEvents::ES_GET_NODE, TString, NYT::NApi::TGetNodeOptions>;
     using TEvGetNodeResponse = TGenericYtResponse<TYtEvents::ES_GET_NODE_RESPONSE, NYT::TErrorOr<NYT::NYson::TYsonString>>;
 

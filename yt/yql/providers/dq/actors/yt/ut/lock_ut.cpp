@@ -7,13 +7,15 @@
 
 #include <yt/yt/client/unittests/mock/transaction.h>
 
-#include <yt/yt/core/ytree/public.h>
+#include <yt/yt/core/ytree/convert.h>
 
 #include <contrib/ydb/library/actors/testlib/test_runtime.h>
 
 #include <library/cpp/testing/gmock_in_unittest/gmock.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <library/cpp/svnversion/svnversion.h>
 
 #include <library/cpp/yson/node/node_io.h>
 
@@ -34,12 +36,19 @@ bool AllowScheduledEvents(
 }
 
 struct TLockTestRuntime {
-    TLockTestRuntime() {
+    explicit TLockTestRuntime(const TString& attributes = "{}")
+    {
         Runtime.SetScheduledEventFilter(AllowScheduledEvents);
         Runtime.Initialize();
         YtActor = Runtime.AllocateEdgeActor();
         ParentActor = Runtime.AllocateEdgeActor();
-        LockActor = Runtime.Register(CreateYtLock(YtActor, "//lock", "gwm", "{}", false));
+        LockActor = Runtime.Register(
+            CreateYtLock(YtActor, "//lock", "gwm", attributes, /*temporary*/ false),
+            /*nodeIndex*/ 0,
+            /*poolId*/ 0,
+            TMailboxType::Simple,
+            /*revolvingCounter*/ 0,
+            ParentActor);
         Runtime.EnableScheduleForActor(LockActor);
     }
 
@@ -51,10 +60,48 @@ struct TLockTestRuntime {
         Runtime.Send(new IEventHandle(LockActor, ParentActor, new TEvBecomeFollower()));
     }
 
+    auto StartLock()
+    {
+        auto prefix = GrabCreatePrefixRequest();
+        UNIT_ASSERT(prefix);
+        Runtime.Send(new IEventHandle(LockActor, YtActor, new TEvCreateNodeResponse(
+            prefix->Get()->RequestId,
+            NYT::TErrorOr<NYT::NCypressClient::TNodeId>(NYT::NCypressClient::TNodeId::Create()))));
+        auto start = Runtime.GrabEdgeEvent<TEvStartTransaction>(YtActor, TDuration::Seconds(5));
+        UNIT_ASSERT(start);
+
+        const auto lockNodeId = NYT::NCypressClient::TNodeId::Create();
+        auto transaction = NYT::New<NYT::NApi::TMockTransaction>();
+        EXPECT_CALL(*transaction, GetId())
+            .WillRepeatedly(::testing::Return(TransactionId));
+        EXPECT_CALL(*transaction, CreateNode("//lock/gwm.lock", ::testing::_, ::testing::_))
+            .WillOnce(::testing::Return(NYT::MakeFuture(lockNodeId)));
+        EXPECT_CALL(*transaction, LockNode("#" + ToString(lockNodeId), ::testing::_, ::testing::_))
+            .WillOnce(::testing::Return(NYT::MakeFuture(NYT::NApi::TLockNodeResult{})));
+        Runtime.Send(new IEventHandle(LockActor, YtActor, new TEvStartTransactionResponse(
+            start->Get()->RequestId, NYT::TErrorOr<NYT::NApi::ITransactionPtr>(transaction))));
+        return transaction;
+    }
+
+    void CheckAttributes(const TEvMultisetAttributesNode& request, ui32 epoch, int attributeCount)
+    {
+        UNIT_ASSERT_VALUES_EQUAL("//lock/gwm/@", std::get<0>(request));
+        const auto& prerequisites = std::get<2>(request).PrerequisiteTransactionIds;
+        UNIT_ASSERT_VALUES_EQUAL(1, prerequisites.size());
+        UNIT_ASSERT_VALUES_EQUAL(ToString(TransactionId), ToString(prerequisites.front()));
+        const auto& attributes = std::get<1>(request);
+        UNIT_ASSERT_VALUES_EQUAL(attributeCount, attributes->GetChildCount());
+        UNIT_ASSERT_VALUES_EQUAL(epoch,
+            NYT::NYTree::ConvertTo<ui32>(attributes->GetChildOrThrow(NCommonAttrs::EPOCH_ATTR)));
+        UNIT_ASSERT_VALUES_EQUAL(GetProgramCommitId(),
+            NYT::NYTree::ConvertTo<TString>(attributes->GetChildOrThrow(NCommonAttrs::REVISION_ATTR)));
+    }
+
     TTestActorRuntimeBase Runtime;
     TActorId YtActor;
     TActorId ParentActor;
     TActorId LockActor;
+    const NYT::NTransactionClient::TTransactionId TransactionId = NYT::NTransactionClient::TTransactionId::Create();
 };
 
 } // anonymous namespace
@@ -62,78 +109,98 @@ struct TLockTestRuntime {
 Y_UNIT_TEST_SUITE(TYtLockTest) {
 
     Y_UNIT_TEST(MissingInfoNodeRestartsLeadershipEpoch) {
-        TTestActorRuntimeBase runtime;
-        runtime.Initialize();
-        const auto ytActor = runtime.AllocateEdgeActor();
-        const auto parentActor = runtime.AllocateEdgeActor();
-        const auto lockActor = runtime.Register(
-            CreateYtLock(ytActor, "//lock", "gwm", "{}", false),
-            /*nodeIndex*/ 0,
-            /*poolId*/ 0,
-            TMailboxType::Simple,
-            /*revolvingCounter*/ 0,
-            parentActor);
-        runtime.EnableScheduleForActor(lockActor);
-
-        auto prefix = runtime.GrabEdgeEvent<TEvCreateNode>(ytActor, TDuration::Seconds(5));
-        UNIT_ASSERT(prefix);
-        runtime.Send(new IEventHandle(lockActor, ytActor, new TEvCreateNodeResponse(
-            prefix->Get()->RequestId,
-            NYT::TErrorOr<NYT::NCypressClient::TNodeId>(NYT::NCypressClient::TNodeId::Create()))));
-        auto start = runtime.GrabEdgeEvent<TEvStartTransaction>(ytActor, TDuration::Seconds(5));
-        UNIT_ASSERT(start);
-
-        const auto transactionId = NYT::NTransactionClient::TTransactionId::Create();
-        const auto lockNodeId = NYT::NCypressClient::TNodeId::Create();
-        auto transaction = NYT::New<NYT::NApi::TMockTransaction>();
-        EXPECT_CALL(*transaction, GetId())
-            .WillRepeatedly(::testing::Return(transactionId));
-        EXPECT_CALL(*transaction, CreateNode("//lock/gwm.lock", ::testing::_, ::testing::_))
-            .WillOnce(::testing::Return(NYT::MakeFuture(lockNodeId)));
-        EXPECT_CALL(*transaction, LockNode("#" + ToString(lockNodeId), ::testing::_, ::testing::_))
-            .WillOnce(::testing::Return(NYT::MakeFuture(NYT::NApi::TLockNodeResult{})));
+        TLockTestRuntime env;
+        auto transaction = env.StartLock();
         EXPECT_CALL(*transaction, SubscribeAborted(::testing::_)).Times(1);
-        runtime.Send(new IEventHandle(lockActor, ytActor, new TEvStartTransactionResponse(
-            start->Get()->RequestId, NYT::TErrorOr<NYT::NApi::ITransactionPtr>(transaction))));
 
-        auto epoch = runtime.GrabEdgeEvent<TEvGetNode>(ytActor, TDuration::Seconds(5));
+        auto epoch = env.Runtime.GrabEdgeEvent<TEvGetNode>(env.YtActor, TDuration::Seconds(5));
         UNIT_ASSERT(epoch);
         UNIT_ASSERT_VALUES_EQUAL("//lock/gwm/@" + NCommonAttrs::EPOCH_ATTR, std::get<0>(*epoch->Get()));
-        runtime.Send(new IEventHandle(epoch->Sender, ytActor, new TEvGetNodeResponse(
+        env.Runtime.Send(new IEventHandle(epoch->Sender, env.YtActor, new TEvGetNodeResponse(
             epoch->Get()->RequestId,
             NYT::TErrorOr<NYT::NYson::TYsonString>(
                 NYT::TError(NYT::NYTree::EErrorCode::ResolveError, "Info node is missing")))));
-        auto info = runtime.GrabEdgeEvent<TEvCreateNode>(ytActor, TDuration::Seconds(5));
+        auto info = env.GrabCreatePrefixRequest();
         UNIT_ASSERT(info);
         UNIT_ASSERT_VALUES_EQUAL("//lock/gwm", std::get<0>(*info->Get()));
         const auto& prerequisites = std::get<2>(*info->Get()).PrerequisiteTransactionIds;
         UNIT_ASSERT_VALUES_EQUAL(1, prerequisites.size());
-        UNIT_ASSERT_VALUES_EQUAL(ToString(transactionId), ToString(prerequisites.front()));
-        runtime.Send(new IEventHandle(info->Sender, ytActor, new TEvCreateNodeResponse(
+        UNIT_ASSERT_VALUES_EQUAL(ToString(env.TransactionId), ToString(prerequisites.front()));
+        env.Runtime.Send(new IEventHandle(info->Sender, env.YtActor, new TEvCreateNodeResponse(
             info->Get()->RequestId,
             NYT::TErrorOr<NYT::NCypressClient::TNodeId>(NYT::NCypressClient::TNodeId::Create()))));
 
-        bool epochWritten = false;
-        for (int attributeIndex = 0; attributeIndex < 2; ++attributeIndex) {
-            auto attribute = runtime.GrabEdgeEvent<TEvSetNode>(ytActor, TDuration::Seconds(5));
-            UNIT_ASSERT(attribute);
-            const auto& prerequisites = std::get<2>(*attribute->Get()).PrerequisiteTransactionIds;
-            UNIT_ASSERT_VALUES_EQUAL(1, prerequisites.size());
-            UNIT_ASSERT_VALUES_EQUAL(ToString(transactionId), ToString(prerequisites.front()));
-            if (std::get<0>(*attribute->Get()) == "//lock/gwm/@" + NCommonAttrs::EPOCH_ATTR) {
-                epochWritten = true;
-                UNIT_ASSERT_VALUES_EQUAL(1,
-                    NYT::NodeFromYsonString(std::get<1>(*attribute->Get()).ToString()).AsUint64());
-            }
-            runtime.Send(new IEventHandle(attribute->Sender, ytActor,
-                new TEvSetNodeResponse(attribute->Get()->RequestId, NYT::TErrorOr<void>())));
-        }
-        UNIT_ASSERT(epochWritten);
+        auto attributes = env.Runtime.GrabEdgeEvent<TEvMultisetAttributesNode>(env.YtActor, TDuration::Seconds(5));
+        UNIT_ASSERT(attributes);
+        env.CheckAttributes(*attributes->Get(), /*epoch*/ 1, /*attributeCount*/ 2);
+        env.Runtime.Send(new IEventHandle(attributes->Sender, env.YtActor,
+            new TEvMultisetAttributesNodeResponse(attributes->Get()->RequestId, NYT::TErrorOr<void>())));
 
-        auto leader = runtime.GrabEdgeEvent<TEvBecomeLeader>(parentActor, TDuration::Seconds(5));
+        auto leader = env.Runtime.GrabEdgeEvent<TEvBecomeLeader>(env.ParentActor, TDuration::Seconds(5));
         UNIT_ASSERT(leader);
         UNIT_ASSERT_VALUES_EQUAL(1, leader->Get()->LeaderEpoch);
-        UNIT_ASSERT_VALUES_EQUAL(ToString(transactionId), leader->Get()->LeaderTransaction);
+        UNIT_ASSERT_VALUES_EQUAL(ToString(env.TransactionId), leader->Get()->LeaderTransaction);
+    }
+
+    Y_UNIT_TEST(ExistingEpochAndCustomAttributesAreWrittenTogether) {
+        auto lockAttributes = NYT::TNode::CreateMap();
+        lockAttributes["host"] = "leader";
+        lockAttributes["weight"] = 2;
+        lockAttributes[NCommonAttrs::EPOCH_ATTR] = 999u;
+        lockAttributes[NCommonAttrs::REVISION_ATTR] = "old";
+        TLockTestRuntime env(NYT::NodeToYsonString(lockAttributes));
+        auto transaction = env.StartLock();
+        EXPECT_CALL(*transaction, SubscribeAborted(::testing::_)).Times(1);
+
+        auto epoch = env.Runtime.GrabEdgeEvent<TEvGetNode>(env.YtActor, TDuration::Seconds(5));
+        UNIT_ASSERT(epoch);
+        env.Runtime.Send(new IEventHandle(epoch->Sender, env.YtActor, new TEvGetNodeResponse(
+            epoch->Get()->RequestId, NYT::NYson::TYsonString(TStringBuf("41u")))));
+
+        auto attributes = env.Runtime.GrabEdgeEvent<TEvMultisetAttributesNode>(env.YtActor, TDuration::Seconds(5));
+        UNIT_ASSERT(attributes);
+        env.CheckAttributes(*attributes->Get(), /*epoch*/ 42, /*attributeCount*/ 4);
+        const auto& values = std::get<1>(*attributes->Get());
+        UNIT_ASSERT_VALUES_EQUAL("leader", NYT::NYTree::ConvertTo<TString>(values->GetChildOrThrow("host")));
+        UNIT_ASSERT_VALUES_EQUAL(2, NYT::NYTree::ConvertTo<int>(values->GetChildOrThrow("weight")));
+        env.Runtime.Send(new IEventHandle(attributes->Sender, env.YtActor,
+            new TEvMultisetAttributesNodeResponse(attributes->Get()->RequestId, NYT::TErrorOr<void>())));
+
+        auto leader = env.Runtime.GrabEdgeEvent<TEvBecomeLeader>(env.ParentActor, TDuration::Seconds(5));
+        UNIT_ASSERT(leader);
+        UNIT_ASSERT_VALUES_EQUAL(42, leader->Get()->LeaderEpoch);
+        UNIT_ASSERT_VALUES_EQUAL(ToString(env.TransactionId), leader->Get()->LeaderTransaction);
+    }
+
+    Y_UNIT_TEST(FailedAttributeWriteFollowsLeader) {
+        TLockTestRuntime env;
+        auto transaction = env.StartLock();
+        EXPECT_CALL(*transaction, SubscribeAborted(::testing::_)).Times(0);
+        EXPECT_CALL(*transaction, Abort(::testing::_)).WillOnce(::testing::Return(NYT::OKFuture));
+
+        auto epoch = env.Runtime.GrabEdgeEvent<TEvGetNode>(env.YtActor, TDuration::Seconds(5));
+        UNIT_ASSERT(epoch);
+        env.Runtime.Send(new IEventHandle(epoch->Sender, env.YtActor, new TEvGetNodeResponse(
+            epoch->Get()->RequestId, NYT::NYson::TYsonString(TStringBuf("41u")))));
+
+        auto attributes = env.Runtime.GrabEdgeEvent<TEvMultisetAttributesNode>(env.YtActor, TDuration::Seconds(5));
+        UNIT_ASSERT(attributes);
+        env.Runtime.Send(new IEventHandle(attributes->Sender, env.YtActor,
+            new TEvMultisetAttributesNodeResponse(attributes->Get()->RequestId,
+                NYT::TErrorOr<void>(NYT::TError("Attribute write failed")))));
+
+        auto info = env.Runtime.GrabEdgeEvent<TEvGetNode>(env.YtActor, TDuration::Seconds(5));
+        UNIT_ASSERT(info);
+        UNIT_ASSERT_VALUES_EQUAL("//lock/gwm/@", std::get<0>(*info->Get()));
+        env.Runtime.Send(new IEventHandle(info->Sender, env.YtActor, new TEvGetNodeResponse(
+            info->Get()->RequestId, NYT::NYson::TYsonString(TStringBuf("{host=other}")))));
+
+        TAutoPtr<IEventHandle> handle;
+        auto events = env.Runtime.GrabEdgeEvents<TEvBecomeLeader, TEvBecomeFollower>(
+            handle, TDuration::Seconds(5));
+        UNIT_ASSERT_C(!std::get<0>(events), "Failed attribute write must not announce leadership");
+        UNIT_ASSERT_C(std::get<1>(events), "Failed attribute write must follow leader");
+        UNIT_ASSERT(env.GrabCreatePrefixRequest());
     }
 
     Y_UNIT_TEST(FirstLockAttemptIsImmediate) {
