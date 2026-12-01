@@ -71,6 +71,8 @@ Y_UNIT_TEST_SUITE(TSchedulerTest) {
             TProcessedTasks Expected;
         };
         const TVector<TCase> cases = {
+            {0, 1, 100, {.TotalSlots = 100, .FreeSlots = 100, .LargeSlotsBudget = 100}, false, {0, 100, 0}},
+            {0, 1, 100, {.TotalSlots = 100, .FreeSlots = 100, .LargeSlotsBudget = 100}, true, {0, 0, 1}},
             {8, 1, 2, {.TotalSlots = 10, .FreeSlots = 10, .LargeSlotsBudget = 2}, false, {8, 2, 0}},
             {10, 25, 3, {.TotalSlots = 100, .FreeSlots = 100, .LargeSlotsBudget = 90}, true, {10, 75, 0}},
             {4, 1, 2, {.TotalSlots = 4, .FreeSlots = 4, .LargeSlotsBudget = 0}, true, {4, 0, 1}},
