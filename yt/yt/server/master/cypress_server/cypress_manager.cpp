@@ -1218,7 +1218,7 @@ private:
                 auto result = std::accumulate(resourceUsage.begin(), resourceUsage.end(), LocalCellResourceUsage_);
 
                 TStringStream output;
-                TYsonWriter writer(&output, EYsonFormat::Binary);
+                TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
                 SerializeRichClusterResources(result, &writer, Bootstrap_);
                 writer.Flush();
                 Promise_.Set(TYsonString(output.Str()));

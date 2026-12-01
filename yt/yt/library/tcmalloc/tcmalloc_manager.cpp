@@ -118,7 +118,7 @@ void DumpManifest(const TOomProfileManifestPtr& manifest, const std::string& fil
 
     // TODO(babenko): migrate to std::string
     TFileOutput output{TString(incompleteFileName)};
-    NYson::TYsonWriter writer(&output, NYson::EYsonFormat::Pretty);
+    NYson::TBufferedYsonWriter writer(&output, NYson::EYsonFormat::Pretty);
     Serialize(manifest, &writer);
     writer.Flush();
     output.Finish();

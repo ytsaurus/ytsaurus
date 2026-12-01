@@ -1872,7 +1872,7 @@ TEST_P(TFairShareHierarchicalTest, DISABLED_StressTest)
     ASSERT_TRUE(allWarm) << "Workload categories did not warm up before the deadline";
 
     TStringStream output;
-    NYson::TYsonWriter writer(&output, NYson::EYsonFormat::Pretty, NYson::EYsonType::MapFragment);
+    NYson::TBufferedYsonWriter writer(&output, NYson::EYsonFormat::Pretty, NYson::EYsonType::MapFragment);
     GetFairShareHierarchicalScheduler()->BuildOrchid(&writer);
     writer.Flush();
     YT_TLOG_DEBUG("Orchid built")

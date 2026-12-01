@@ -510,8 +510,9 @@ TOwnerRows MakeUnversionedNullableStringRows(
 std::string BinaryYsonFromTextYson(const std::string& ysonString) {
     TStringStream binaryYsonString;
 
-    TYsonWriter ysonWriter(&binaryYsonString, EYsonFormat::Binary);
+    TBufferedYsonWriter ysonWriter(&binaryYsonString, EYsonFormat::Binary);
     ParseYsonStringBuffer(ysonString, EYsonType::Node, &ysonWriter);
+    ysonWriter.Flush();
 
     return binaryYsonString.Str();
 }

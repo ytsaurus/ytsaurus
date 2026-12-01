@@ -864,7 +864,7 @@ TFuture<void> TSlotLocation::MakeConfig(int slotIndex, INodePtr config)
         try {
             TFile file(proxyConfigPath, CreateAlways | WrOnly | Seq | CloseOnExec);
             TUnbufferedFileOutput output(file);
-            TYsonWriter writer(&output, EYsonFormat::Pretty);
+            TBufferedYsonWriter writer(&output, EYsonFormat::Pretty);
             Serialize(config, &writer);
             writer.Flush();
         } catch (const std::exception& ex) {

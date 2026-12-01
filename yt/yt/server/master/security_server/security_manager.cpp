@@ -916,7 +916,7 @@ public:
         auto violatedResources = limits.GetViolatedBy(usage);
 
         TStringStream output;
-        TYsonWriter writer(&output, EYsonFormat::Binary);
+        TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
         SerializeViolatedClusterResourceLimitsInCompactFormat(violatedResources, &writer, Bootstrap_);
         writer.Flush();
 
@@ -929,7 +929,7 @@ public:
         const TViolatedClusterResourceLimits& violated)
     {
         TStringStream output;
-        TYsonWriter writer(&output, EYsonFormat::Binary);
+        TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
         SerializeViolatedClusterResourceLimitsInCompactFormat(violated, &writer, Bootstrap_);
         writer.Flush();
 

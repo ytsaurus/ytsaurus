@@ -1813,7 +1813,7 @@ private:
         try {
             TFile configFile(executorConfigPath, CreateAlways | WrOnly | Seq | CloseOnExec);
             TUnbufferedFileOutput output(configFile);
-            NYson::TYsonWriter writer(&output, EYsonFormat::Pretty);
+            NYson::TBufferedYsonWriter writer(&output, EYsonFormat::Pretty);
             Serialize(executorConfig, &writer);
             writer.Flush();
         } catch (const std::exception& ex) {

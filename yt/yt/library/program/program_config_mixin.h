@@ -228,23 +228,26 @@ private:
     {
         auto print = [] (const auto& config) {
             using namespace NYson;
-            TYsonWriter writer(&Cout, EYsonFormat::Pretty);
+            TBufferedYsonWriter writer(&Cout, EYsonFormat::Pretty);
             config->Save(&writer);
+            writer.Flush();
             Cout << Endl;
         };
 
         auto printNode = [] (const auto& node) {
             using namespace NYson;
-            TYsonWriter writer(&Cout, EYsonFormat::Pretty);
+            TBufferedYsonWriter writer(&Cout, EYsonFormat::Pretty);
             NYTree::Serialize(node, &writer);
+            writer.Flush();
             Cout << Endl;
         };
 
         auto printSchema = [] (const auto& config, const std::string& format) {
             if (format == YsonSchemaFormat_) {
                 using namespace NYson;
-                TYsonWriter writer(&Cout, EYsonFormat::Pretty);
+                TBufferedYsonWriter writer(&Cout, EYsonFormat::Pretty);
                 config->WriteSchema(&writer);
+                writer.Flush();
                 Cout << Endl;
             } else {
                 THROW_ERROR_EXCEPTION("Unknown schema format %Qv", format);
