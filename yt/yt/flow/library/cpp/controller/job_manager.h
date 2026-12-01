@@ -43,6 +43,8 @@ struct IJobManager
     virtual void CheckCompletedPartitions(const TFlowViewPtr& flowView) = 0;
     virtual void RemoveFailedJobs(const TFlowViewPtr& flowView) = 0;
 
+    virtual void UpdatePartitionStatuses(const TFlowViewPtr& flowView) = 0;
+
     // modify |flowView| inplace
     virtual void AggregateTraverseData(const TFlowViewPtr& flowView) = 0;
     virtual void UpdateInputStreamsTraverse(const TFlowViewPtr& flowView) = 0;

@@ -1,10 +1,10 @@
 #include <yt/yt/core/test_framework/framework.h>
 
-#include <yt/yt/flow/library/cpp/computation/controller_base.h>
+#include <yt/yt/flow/library/cpp/controller/source_traverse.h>
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
-namespace NYT::NFlow {
+namespace NYT::NFlow::NController {
 namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -81,17 +81,58 @@ TEST(TApplyEventWatermarkComputeRuleTest, Simple)
     otherNode->Streams["bigb__profile-hit-log"]->InflightMetrics->IdleDuration = TDuration::Seconds(10);
     ASSERT_TRUE(GetPartitionLastIdleTimestamp(node, spec, sourceStreamId));
     ASSERT_FALSE(GetPartitionLastIdleTimestamp(otherNode, spec, sourceStreamId));
+    TSourceWatermarkPolicyResult policy;
     auto preparedNodes = ApplyEventWatermarkComputeRule(
         {{sourceStreamId, {{"default", {node, otherNode}}}}},
         spec,
-        {},
-        NLogging::TLogger("Test"),
-        CreateSyncStatusProfiler()->ErrorState("/idle_partitions_watermark_stall"));
+        &policy);
     ASSERT_EQ(preparedNodes[0]->Streams["bigb_profile_hit"]->EventWatermark.Underlying(), 1729497503ull);
     ASSERT_EQ(preparedNodes[1]->Streams["bigb_profile_hit"]->EventWatermark.Underlying(), 1729243989ull);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST(TApplyEventWatermarkComputeRuleTest, SourceRulesOnlyAffectLocallyOwnedStreams)
+{
+    auto spec = New<TComputationSpec>();
+    spec->SourceStreams["active"] = New<TSourceSpec>();
+    spec->SourceStreams["sibling"] = New<TSourceSpec>();
+    spec->InputStreamIds.insert("upstream");
+    spec->OutputStreamIds.insert("output");
+    spec->TimerStreams["timer"] = New<TTimerSpec>();
+    spec->KeyVisitorStreams["visitor"] = New<TKeyVisitorStreamSpec>();
+
+    EXPECT_TRUE(IsAffectedBySourceWatermarkRules(spec, "active", "active"));
+    EXPECT_TRUE(IsAffectedBySourceWatermarkRules(spec, "active", "output"));
+    EXPECT_TRUE(IsAffectedBySourceWatermarkRules(spec, "active", "timer"));
+    EXPECT_TRUE(IsAffectedBySourceWatermarkRules(spec, "active", "visitor"));
+    EXPECT_FALSE(IsAffectedBySourceWatermarkRules(spec, "active", "sibling"));
+    EXPECT_FALSE(IsAffectedBySourceWatermarkRules(spec, "active", "upstream"));
+}
+
+TEST(TApplyEventWatermarkComputeRuleTest, WeakerRulePreservesPriorAdvance)
+{
+    auto spec = New<TWatermarkGeneratorSpec>();
+    spec->UnavailablePartitionGroups = New<TUnavailablePartitionGroupsSpec>();
+    spec->UnavailablePartitionGroups->MaxUnavailableGroups = 1;
+    spec->UnavailablePartitionGroups->MinAvailableGroups = 0;
+    spec->IdlePartitions = New<TIdlePartitionsSpec>();
+    spec->IdlePartitions->MaxRatio = 1.0;
+    spec->OutOfOrdernessBound = TDuration::Seconds(5);
+
+    std::vector<TSourceWatermarkPartition> partitions;
+    for (auto timestamp : {60, 95, 110}) {
+        partitions.push_back({
+            .Origin = {.StreamId = "source", .Group = "unavailable"},
+            .EventWatermark = TSystemTimestamp(timestamp),
+            .IdleTimestamp = TSystemTimestamp(70),
+            .UnavailableTimestamp = TSystemTimestamp(100),
+        });
+    }
+    TSourceWatermarkPolicyResult result;
+    const auto watermarks = ComputePartitionEventWatermarks("source", partitions, spec, &result);
+    EXPECT_THAT(watermarks, ::testing::ElementsAre(TSystemTimestamp(95), TSystemTimestamp(95), TSystemTimestamp(110)));
+}
 
 // When the idle fraction exceeds |MaxRatio| but stays below 100%, the excess idle partitions keep
 // gating the watermark; the stall error state must be raised, then cleared once it no longer holds.
@@ -150,16 +191,17 @@ TEST(TApplyEventWatermarkComputeRuleTest, PartialIdleStall)
     ASSERT_TRUE(GetPartitionLastIdleTimestamp(idleNode, spec, sourceStreamId));
     ASSERT_FALSE(GetPartitionLastIdleTimestamp(activeNode, spec, sourceStreamId));
 
+    TSourceWatermarkPolicyResult policy;
     auto errorState = CreateSyncStatusProfiler(NLogging::TLogger("TestPublic"))
         ->ErrorState("/idle_partitions_watermark_stall");
+    const TSourceWatermarkDiagnostics diagnostics{.Logger = NLogging::TLogger("Test"), .IdleStall = errorState};
 
     // 1 of 2 partitions idle: IgnoreLimit = floor(0.4 * 2) = 0 < 1 idle < 2 total, so the stall is raised.
     ApplyEventWatermarkComputeRule(
         {{sourceStreamId, {{"default", {idleNode, activeNode}}}}},
         spec,
-        {},
-        NLogging::TLogger("Test"),
-        errorState);
+        &policy);
+    diagnostics.Publish(policy, spec);
     ASSERT_TRUE(errorState->GetStatus().IsOK == false);
 
     // Raising MaxRatio to 1.0 lets the idle partition be ignored, so the stall clears.
@@ -167,9 +209,8 @@ TEST(TApplyEventWatermarkComputeRuleTest, PartialIdleStall)
     ApplyEventWatermarkComputeRule(
         {{sourceStreamId, {{"default", {idleNode, activeNode}}}}},
         spec,
-        {},
-        NLogging::TLogger("Test"),
-        errorState);
+        &policy);
+    diagnostics.Publish(policy, spec);
     ASSERT_TRUE(errorState->GetStatus().IsOK == true);
 }
 
@@ -234,8 +275,10 @@ TEST(TApplyEventWatermarkComputeRuleTest, MultipleSourcesAreProcessedIndependent
     auto activeFirst = makeNode("first", false);
     auto activeSecond1 = makeNode("second", false);
     auto activeSecond2 = makeNode("second", false);
+    TSourceWatermarkPolicyResult policy;
     auto errorState = CreateSyncStatusProfiler(NLogging::TLogger("TestPublic"))
         ->ErrorState("/idle_partitions_watermark_stall");
+    const TSourceWatermarkDiagnostics diagnostics{.Logger = NLogging::TLogger("Test"), .IdleStall = errorState};
 
     auto preparedNodes = ApplyEventWatermarkComputeRule(
         {
@@ -243,9 +286,8 @@ TEST(TApplyEventWatermarkComputeRuleTest, MultipleSourcesAreProcessedIndependent
             {TStreamId("second"), {{"default", {activeSecond1, activeSecond2}}}},
         },
         spec,
-        {},
-        NLogging::TLogger("Test"),
-        errorState);
+        &policy);
+    diagnostics.Publish(policy, spec);
 
     int outdatedNodes = 0;
     for (const auto& node : preparedNodes) {
@@ -261,9 +303,8 @@ TEST(TApplyEventWatermarkComputeRuleTest, MultipleSourcesAreProcessedIndependent
             {TStreamId("second"), {{"default", {activeSecond1, activeSecond2}}}},
         },
         spec,
-        {},
-        NLogging::TLogger("Test"),
-        errorState);
+        &policy);
+    diagnostics.Publish(policy, spec);
 
     // A fully idle source still gates the merged watermark, but is not a partial-idle stall.
     auto mergedTraverseData = MergeNodeTraverseData(preparedNodes);
@@ -274,4 +315,4 @@ TEST(TApplyEventWatermarkComputeRuleTest, MultipleSourcesAreProcessedIndependent
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace
-} // namespace NYT::NFlow
+} // namespace NYT::NFlow::NController

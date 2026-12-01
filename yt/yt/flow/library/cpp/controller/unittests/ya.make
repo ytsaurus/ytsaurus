@@ -15,6 +15,9 @@ SRCS(
     job_manager_ut.cpp
     lease_manager_ut.cpp
     lineage_aggregator_ut.cpp
+    idle_partition_ut.cpp
+    availability_groups_ut.cpp
+    late_data_partitions_ut.cpp
     partitioning_ut.cpp
     resource_balancer_ut.cpp
     resource_instances_ut.cpp

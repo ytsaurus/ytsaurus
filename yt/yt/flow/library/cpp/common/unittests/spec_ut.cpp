@@ -1,4 +1,4 @@
-#include <yt/yt/flow/library/cpp/common/unittests/mock/computation_controller.h>
+#include <yt/yt/flow/library/cpp/common/unittests/mock/controller.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/resource.h>
 
 #include <yt/yt/flow/library/cpp/common/computation.h>
@@ -19,6 +19,7 @@
 
 #include <yt/yt/core/ytree/ypath_client.h>
 
+#include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
 
 namespace NYT::NFlow {
@@ -64,7 +65,7 @@ struct TNullComputation
     TComputationStatusPtr GetStatus() override
     {
         auto status = New<TComputationStatus>();
-        status->PartitionStatus = GetEphemeralNodeFactory()->CreateMap();
+        status->PartitionStatus = New<TComputationPartitionStatus>();
         return status;
     }
 
@@ -87,48 +88,16 @@ struct TNullComputation
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TNullComputationController
-    : public TComputationControllerMockBase
+    : public TControllerMockBase<IComputationController>
 {
+    THashMap<TPartitionId, NYTree::IMapNodePtr> BuildDynamicPartitionSpec(const std::vector<TPartitionPtr>&) const override
+    {
+        return {};
+    }
+
     TNullComputationController(
         TComputationControllerContextPtr /*context*/,
         TDynamicComputationControllerContextPtr /*dynamicContext*/)
-    { }
-
-    double ComputePartitionWeight(const TPartitionId& /*partitionId*/, const TFlowViewPtr& /*flowView*/) override
-    {
-        return 1.0;
-    }
-
-    TProcessPartitionTraverseDataResultPtr ProcessPartitionTraverseData(
-        const THashMap<TPartitionId, TNodeTraverseDataPtr>& /*traverseData*/,
-        const TNodeTraverseDataPtr& /*currentTraverseData*/,
-        const TFlowViewPtr& /*flowView*/) override
-    {
-        return New<TProcessPartitionTraverseDataResult>();
-    }
-
-    TPartitioningTopology DescribePartitioningTopology() override
-    {
-        return {.Value = TPartitioningTopology::TRange{}};
-    }
-
-    TPartitioningDescription DescribePartitioning(
-        const TPartitioningStatus& /*status*/) override
-    {
-        return {
-            .Value = TPartitioningDescription::TRange{
-                .SinkTopologyVersion = TVersion(0),
-            },
-        };
-    }
-
-    void Init(IInitContextPtr /*initContext*/) override
-    { }
-
-    void Sync() override
-    { }
-
-    void Commit() override
     { }
 
     void UpdateWatermarkState(TWatermarkStatePtr /*watermarkState*/) override
@@ -150,36 +119,14 @@ YT_FLOW_DEFINE_COMPUTATION(TNullComputation);
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TNullSourceController
-    : public ISourceController
+    : public TControllerMockBase<ISourceController>
 {
     TNullSourceController(TSourceControllerContextPtr /*context*/, TDynamicSourceControllerContextPtr /*dynamicContext*/)
     { }
 
-    std::optional<THashMap<TKey, NYTree::IMapNodePtr>> ListKeys() override
+    std::optional<TSourceObservation> ObservePartitions(const THashSet<TKey>& /*ownedKeys*/) override
     {
-        return {};
-    }
-
-    std::string GetGroup(const TKey& /*key*/) override
-    {
-        return "default";
-    }
-
-    void Init(IInitContextPtr /*initContext*/) override
-    { }
-
-    void Sync() override
-    { }
-
-    void Commit() override
-    { }
-
-    void ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& /*statuses*/) override
-    { }
-
-    std::optional<TStreamTraverseDataPtr> GetFutureKeysStreamTraverseData() override
-    {
-        return {};
+        return std::nullopt;
     }
 
     TParametersPtr GetParametersBase() const override
@@ -265,24 +212,12 @@ YT_FLOW_DEFINE_SOURCE(TNullSource);
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TNullSinkController
-    : public ISinkController
+    : public TControllerMockBase<ISinkController>
 {
     TNullSinkController(TSinkControllerContextPtr /*context*/, TDynamicSinkControllerContextPtr /*dynamicContext*/)
     { }
 
-    void Init(IInitContextPtr /*initContext*/) override
-    { }
-
-    void Sync() override
-    { }
-
-    void Commit() override
-    { }
-
     void UpdateWatermarkState(TWatermarkStatePtr /*watermarkState*/) override
-    { }
-
-    void UpdatePartitionStatuses(const TSinkPartitionStatuses& /*statuses*/) override
     { }
 
     std::optional<i64> GetReceiverChannelCount() override
@@ -356,6 +291,27 @@ TEST(TSpecTest, LargeLocalMessagesStayInTheProducerJob)
     consumer->InputStreamIds.insert(TStreamId("out"));
     spec->Computations.emplace(TComputationId("consumer"), consumer);
     EXPECT_THROW_WITH_SUBSTRING(ValidatePipelineSpec(spec), "cannot be consumed");
+}
+
+TEST(TSpecTest, RangePartitioningPreconditions)
+{
+    auto spec = New<TComputationSpec>();
+    spec->GroupBySchema = New<NTableClient::TTableSchema>();
+    EXPECT_NO_THROW(spec->ValidateRangePartitioning());
+    spec->InputStreamIds.insert("input");
+    EXPECT_THROW_WITH_SUBSTRING(spec->ValidateRangePartitioning(), "non-empty group-by schema");
+
+    auto key = NTableClient::TColumnSchema("key", NTableClient::EValueType::String).SetRequired(true);
+    spec->GroupBySchema = New<NTableClient::TTableSchema>(std::vector{key});
+    EXPECT_THROW_WITH_SUBSTRING(spec->ValidateRangePartitioning(), "First column in GroupBySchema");
+    spec->ExperimentalEnableNonUintKey = true;
+    EXPECT_NO_THROW(spec->ValidateRangePartitioning());
+
+    for (const auto* expression : {"bigb_hash(x)", "x % 4"}) {
+        key.SetExpression(expression);
+        spec->GroupBySchema = New<NTableClient::TTableSchema>(std::vector{key});
+        EXPECT_THROW_WITH_SUBSTRING(spec->ValidateRangePartitioning(), "not allowed for usage in expression");
+    }
 }
 
 TEST(TSpecTest, ValidateInputOrdering)
@@ -2779,6 +2735,15 @@ TEST(TSpecTest, KeyVisitorStreamsRequireUintFirstColumn)
     EXPECT_THROW_WITH_SUBSTRING(
         { ValidatePipelineSpec(spec); },
         "Uint64 as the first column");
+}
+
+TEST(TSpecTest, TopologicalOrderIncludesIsolatedOutput)
+{
+    auto spec = New<TComputationSpec>();
+    spec->OutputStreamIds.insert("output");
+    spec->StreamsDependency["output"] = {};
+
+    EXPECT_EQ(BuildTopologicalStreamOrder(*spec), std::vector<TStreamId>{TStreamId("output")});
 }
 
 TEST(TSpecTest, KeyVisitorStreamsAreNotInAutoDependencyGraph)

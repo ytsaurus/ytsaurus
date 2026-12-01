@@ -1964,7 +1964,7 @@ double TSourceController::GetDesiredRangeRowsPerSecond(
         dynamicParameters->DesiredPartitionBytesPerSecond / estimatedRowByteSize);
 }
 
-void TSourceController::ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses)
+void TSourceController::UpdatePartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses)
 {
     for (const auto& [key, status] : statuses) {
         YT_VERIFY(status->PartitionState != EPartitionState::Interrupting);
@@ -2119,12 +2119,14 @@ TSystemTimestamp TSourceController::CalculateEventWatermark(
     return TSystemTimestamp(std::max(tableEventTimestamp.Underlying(), idleWatermark));
 }
 
-std::optional<THashMap<TKey, IMapNodePtr>> TSourceController::ListKeys()
+std::optional<TSourceObservation> TSourceController::ObservePartitions(const THashSet<TKey>& ownedKeys)
 {
     if (!CheckDistributingTable()) {
         return std::nullopt;
     }
 
+    auto now = WaitFor(GetContext()->TimeProvider->GetTimestamp(/*barrier*/ false))
+        .ValueOrThrow();
     UpdateMetrics();
 
     const auto& distributingTable = State_->DistributingTable;
@@ -2133,12 +2135,10 @@ std::optional<THashMap<TKey, IMapNodePtr>> TSourceController::ListKeys()
         return TRangeId(GetContext()->TimeProvider->GenerateSeqNo());
     };
 
-    auto now = WaitFor(GetContext()->TimeProvider->GetTimestamp(/*barrier*/ false))
-        .ValueOrThrow();
-    THashMap<TKey, IMapNodePtr> result;
+    TSourceObservation observation;
     auto emit = [&] (const THashMap<TRangeId, IMapNodePtr>& specs) {
         for (const auto& [rangeId, spec] : specs) {
-            result[GenerateRangeKey(rangeId)] = spec;
+            observation.PartitionSpecs[GenerateRangeKey(rangeId)] = spec;
         }
     };
     emit(DoDistributing(
@@ -2158,10 +2158,16 @@ std::optional<THashMap<TKey, IMapNodePtr>> TSourceController::ListKeys()
             rangeRate * GetDynamicParameters()->MaxPartitionCount);
         emit(BuildPartitionSpecs(table, totalRate, rangeRate, GetParameters()->UsePlannedTimestamps));
     }
-    return result;
+    observation.Groups = GetPartitionGroups(observation.PartitionSpecs, ownedKeys);
+    try {
+        observation.FutureInflight = std::optional(BuildFutureInflight(now));
+    } catch (const std::exception& ex) {
+        observation.FutureInflight = TError(ex);
+    }
+    return observation;
 }
 
-std::optional<TStreamTraverseDataPtr> TSourceController::GetFutureKeysStreamTraverseData()
+TFutureStreamInflight TSourceController::BuildFutureInflight(TSystemTimestamp now) const
 {
     const auto& distributingTable = State_->DistributingTable;
     i64 notDistributedCount = distributingTable->GetNotDistributedRows() + State_->PendingCount;
@@ -2175,15 +2181,10 @@ std::optional<TStreamTraverseDataPtr> TSourceController::GetFutureKeysStreamTrav
 
     bool noFuturePartitions = GetParameters()->Finite && State_->Inited && notDistributedCount == 0 &&
         !hasUnreported && State_->PendingCleanupTables.empty() && State_->ClusterProgress->ByCluster.empty();
-    auto now = WaitFor(GetContext()->TimeProvider->GetTimestamp(/*barrier*/ false))
-        .ValueOrThrow();
     bool isIdle = State_->Inited && notDistributedCount == 0 && !hasUnreported;
 
-    auto sourceStream = New<TStreamTraverseData>();
-    sourceStream->Epoch = -1; // Will be fixed in universal controller.
-    sourceStream->State = noFuturePartitions ? EStreamState::Completed : EStreamState::Drained;
-    sourceStream->SystemWatermark = isIdle ? now : distributingTable->SystemTimestamp;
-    sourceStream->EventWatermark = CalculateEventWatermark(
+    auto systemWatermark = isIdle ? now : distributingTable->SystemTimestamp;
+    auto eventWatermark = CalculateEventWatermark(
         distributingTable->EventTimestamp,
         now,
         isIdle,
@@ -2193,25 +2194,31 @@ std::optional<TStreamTraverseDataPtr> TSourceController::GetFutureKeysStreamTrav
         for (const auto& table : State_->PendingCleanupTables) {
             plannedTimestamp = std::min(plannedTimestamp, CalculateFutureTimestamp(*table, CommittedOffsetsExclusive_, now));
         }
-        sourceStream->SystemWatermark = plannedTimestamp;
-        sourceStream->EventWatermark = plannedTimestamp;
+        systemWatermark = plannedTimestamp;
+        eventWatermark = plannedTimestamp;
     } else {
         for (const auto& table : State_->PendingCleanupTables) {
             if (hasUnreportedRanges(table)) {
-                sourceStream->SystemWatermark = std::min(sourceStream->SystemWatermark, table->SystemTimestamp);
-                sourceStream->EventWatermark = std::min(sourceStream->EventWatermark, table->EventTimestamp);
+                systemWatermark = std::min(systemWatermark, table->SystemTimestamp);
+                eventWatermark = std::min(eventWatermark, table->EventTimestamp);
             }
         }
     }
 
-    auto inflightMetrics = sourceStream->InflightMetrics;
+    auto inflightMetrics = New<TInflightMetrics>();
     inflightMetrics->Count = notDistributedCount;
     double notDistributedRatio = distributingTable->RowCount > 0
         ? static_cast<double>(distributingTable->GetNotDistributedRows()) / distributingTable->RowCount
         : 0;
     inflightMetrics->ByteSize = notDistributedRatio * distributingTable->ByteSize + State_->PendingBytes;
 
-    return sourceStream;
+    TFutureStreamInflight result;
+    result.Bounds.Empty = noFuturePartitions;
+    result.Bounds.Suspended = true;
+    result.Bounds.MinSystemTimestamp = systemWatermark;
+    result.Bounds.MinEventTimestamp = eventWatermark;
+    result.Metrics = std::move(inflightMetrics);
+    return result;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

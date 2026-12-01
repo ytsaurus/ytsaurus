@@ -3016,7 +3016,9 @@ TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
 
         ephemeralState->WorkerIncarnationsJobs[worker->IncarnationId].insert(job->JobId);
         const auto& dynamicPartitionSpec = ephemeralState->GetPartitionState(partition->PartitionId)->DynamicPartitionSpec;
+        dynamicPartitionSpec->BlockedOutputStreams.insert(TStreamId("output"));
         dynamicPartitionSpec->FinishAfterCurrentEpoch = worker == lateWorker;
+        dynamicPartitionSpec->AvailabilityGroupUnavailable = worker == lateWorker;
         dynamicPartitionSpec->ComputationPartitionSpec = GetEphemeralNodeFactory()->CreateMap();
         dynamicPartitionSpec->ComputationPartitionSpec->AddChild("worker_address", ConvertToNode(worker->RpcAddress));
         return job->JobId;
@@ -3072,7 +3074,9 @@ TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
     const auto& jobSpec = response->jobs_dynamic_computation_partition_specs(0);
     EXPECT_EQ(FromProto<TJobId>(jobSpec.job_id()), lateJobId);
     auto deliveredSpec = ConvertTo<TDynamicPartitionSpecPtr>(TYsonStringBuf(jobSpec.spec()));
+    EXPECT_EQ(deliveredSpec->BlockedOutputStreams, THashSet<TStreamId>{TStreamId("output")});
     EXPECT_TRUE(deliveredSpec->FinishAfterCurrentEpoch);
+    EXPECT_TRUE(deliveredSpec->AvailabilityGroupUnavailable);
     ASSERT_TRUE(deliveredSpec->ComputationPartitionSpec);
     EXPECT_EQ(
         deliveredSpec->ComputationPartitionSpec->GetChildValueOrThrow<std::string>("worker_address"),

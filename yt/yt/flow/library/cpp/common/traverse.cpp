@@ -3,6 +3,8 @@
 #include "message.h"
 #include "spec.h"
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <library/cpp/iterator/concatenate.h>
 
 #include <array>
@@ -623,6 +625,49 @@ void TPipelineTraverseData::Register(TRegistrar registrar)
 
     registrar.Parameter("input_system_watermark", &TThis::InputSystemWatermark)
         .Default(ZeroSystemTimestamp);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::optional<TSystemTimestamp> GetPartitionLastIdleTimestamp(
+    const TNodeTraverseDataPtr& traverseData,
+    const TComputationSpecPtr& spec,
+    const TStreamId& sourceStreamId,
+    bool relaxed)
+{
+    const auto& watermarkSpec = spec->WatermarkStrategy->WatermarkGenerator;
+
+    // 1) all streams should have zero inflight.
+    // 2) Input streams should be completed.
+    // 3) Source streams should have zero inflight for some time.
+    for (const auto& [streamId, stream] : traverseData->Streams) {
+        if (spec->SourceStreams.contains(streamId) && streamId != sourceStreamId) {
+            continue;
+        }
+        if (stream->InflightMetrics->Count != 0) {
+            return std::nullopt;
+        }
+    }
+
+    for (const auto& streamId : spec->InputStreamIds) {
+        auto stream = GetOrCrash(traverseData->Streams, streamId);
+        if (stream->State != EStreamState::Completed) {
+            return std::nullopt;
+        }
+    }
+
+    TSystemTimestamp idleTimestamp = traverseData->ReportTime;
+
+    const auto& inflightMetrics = GetOrCrash(traverseData->Streams, sourceStreamId)->InflightMetrics;
+    if (inflightMetrics->IdleDuration && watermarkSpec->IdlePartitions) {
+        THROW_ERROR_EXCEPTION_UNLESS(inflightMetrics->LastIdleTimestamp, "LastIdleTimestamp must not be nullopt if IdleDuration is set");
+        idleTimestamp = std::min(idleTimestamp, *inflightMetrics->LastIdleTimestamp);
+        if (!relaxed && *inflightMetrics->IdleDuration < watermarkSpec->IdlePartitions->Duration) {
+            return std::nullopt;
+        }
+    }
+
+    return idleTimestamp;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

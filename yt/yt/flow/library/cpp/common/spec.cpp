@@ -18,6 +18,7 @@
 
 #include <yt/yt/core/concurrency/config.h>
 #include <yt/yt/core/misc/configurable_singleton_def.h>
+#include <yt/yt/core/misc/topological_ordering.h>
 #include <yt/yt/core/rpc/config.h>
 #include <yt/yt/core/yson/consumer.h>
 
@@ -505,6 +506,42 @@ void TKeyCountPartitioningSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool TComputationSpec::UsesRangePartitioning() const
+{
+    return SourceStreams.empty() && (!InputStreamIds.empty() || !KeyVisitorStreams.empty());
+}
+
+void TComputationSpec::ValidateRangePartitioning() const
+{
+    if (!UsesRangePartitioning()) {
+        return;
+    }
+
+    if (GroupBySchema->GetColumnCount() < 1) {
+        THROW_ERROR_EXCEPTION("Range-partitioned computation should have non-empty group-by schema");
+    }
+    const auto& firstColumn = GroupBySchema->Columns()[0];
+    if (!ExperimentalEnableNonUintKey.value_or(ExperimentalEnableNonUintKeyDefault)) {
+        const auto requiredType = SimpleLogicalType(ESimpleLogicalValueType::Uint64);
+        if (*firstColumn.LogicalType() != *requiredType) {
+            THROW_ERROR_EXCEPTION("First column in GroupBySchema is expected to have type %Qv but it has %Qv",
+                *requiredType,
+                *firstColumn.LogicalType());
+        }
+    }
+    if (const auto& expression = firstColumn.Expression()) {
+        static const THashSet<std::string> forbiddenTokens = {
+            "bigb_hash",
+            "%",
+        };
+        for (const auto& token : forbiddenTokens) {
+            if (expression->find(token) != std::string::npos) {
+                THROW_ERROR_EXCEPTION("%Qv is not allowed for usage in expression of the first column", token);
+            }
+        }
+    }
+}
+
 void TComputationSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("computation_class_name", &TThis::ComputationClassName);
@@ -646,6 +683,30 @@ void TComputationSpec::Register(TRegistrar registrar)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::vector<TStreamId> BuildTopologicalStreamOrder(const TComputationSpec& spec)
+{
+    TIncrementalTopologicalOrdering<TStreamId> graph;
+    for (const auto& streamId : spec.InputStreamIds) {
+        graph.AddVertex(streamId);
+    }
+    for (const auto& [streamId, _] : spec.SourceStreams) {
+        graph.AddVertex(streamId);
+    }
+    for (const auto& [streamId, _] : spec.KeyVisitorStreams) {
+        graph.AddVertex(streamId);
+    }
+    for (const auto& [streamId, parentStreams] : spec.StreamsDependency) {
+        for (const auto& parentStreamId : parentStreams) {
+            if (streamId == parentStreamId && spec.TimerStreams.contains(streamId) && spec.AllowTimerSelfDependency) {
+                continue;
+            }
+            graph.AddEdge(parentStreamId, streamId);
+        }
+        graph.AddVertex(streamId);
+    }
+    return graph.GetOrdering();
+}
 
 THashSet<TStreamId> ComputeAllowedInputStreams(
     const THashSet<TStreamId>& allowedOutputStreams,

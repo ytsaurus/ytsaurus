@@ -185,7 +185,7 @@ void TSwiftStableBatchSourceComputation::DoExecute(const IComputationRunContextP
         auto iterGuard = StartRunIteration(context);
         auto dynamicSpec = GetDynamicSpec();
 
-        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec, GetDynamicPartitionSpec());
+        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec);
         const auto partitionReadWatermark = WatermarkGenerator_->GetPartitionReadWatermark(OrderedSource_->GetReadEventWatermark());
         const bool alignmentCheck = dynamicSpec->Draining ||
             watermarkAligner->IsAllowToRead(partitionReadWatermark, GetEpochWatermarkState());

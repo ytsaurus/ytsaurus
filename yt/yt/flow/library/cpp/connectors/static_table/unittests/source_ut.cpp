@@ -701,6 +701,8 @@ class TReadScheduleController
 public:
     using TSourceController::TSourceController;
 
+    using TSourceController::BuildFutureInflight;
+
     TListedTables GetTables(
         const TTableSourceParametersPtr& /*sourceSpec*/,
         const TDynamicTableSourceParametersPtr& /*dynamicSourceSpec*/,
@@ -796,9 +798,9 @@ protected:
     {
         return Run([&] {
             THashMap<TRangeId, TDynamicTableSourcePartitionSpecPtr> specs;
-            auto keys = Controller_->ListKeys();
-            YT_VERIFY(keys);
-            for (const auto& [key, node] : *keys) {
+            auto observation = Controller_->ObservePartitions({});
+            YT_VERIFY(observation);
+            for (const auto& [key, node] : observation->PartitionSpecs) {
                 specs.emplace(FromUnversionedValue<TRangeId>(key.Underlying()[0]), ConvertTo<TDynamicTableSourcePartitionSpecPtr>(node));
             }
             return specs;
@@ -813,14 +815,14 @@ protected:
             auto partitionStatus = New<TPartitionStatus>();
             partitionStatus->CommittedOffsetExclusive = offset;
             status->PartitionStatus = ConvertTo<IMapNodePtr>(partitionStatus);
-            Controller_->ProcessPartitionStatuses({{MakeKey(rangeId.Underlying()), status}});
+            Controller_->UpdatePartitionStatuses({{MakeKey(rangeId.Underlying()), status}});
         });
     }
 
-    TStreamTraverseDataPtr Traverse()
+    TFutureStreamInflight FutureInflight()
     {
         return Run([&] {
-            return *Controller_->GetFutureKeysStreamTraverseData();
+            return Controller_->BuildFutureInflight(Clock_->Now);
         });
     }
 
@@ -922,28 +924,69 @@ TEST_F(TReadScheduleTest, UnreportedLastRangesHoldWatermarkBeforeAndAfterRestart
 {
     Parameters_->DesiredTableProcessTime = TDuration::Seconds(600);
     Reconfigure();
+    auto inflight = FutureInflight();
+    ASSERT_TRUE(inflight.Metrics);
+    EXPECT_EQ(inflight.Metrics->Count, 6000);
+    EXPECT_EQ(inflight.Metrics->ByteSize, 6000);
     auto specs = List();
     ASSERT_EQ(specs.size(), 10u);
     Clock_->Now = TSystemTimestamp(1500);
-    // Repeat traversal before publishing the newly issued specs.
-    EXPECT_EQ(Traverse()->SystemWatermark, TSystemTimestamp(1000));
-    EXPECT_EQ(Traverse()->State, EStreamState::Drained);
+    inflight = FutureInflight();
+    EXPECT_EQ(inflight.Bounds.MinSystemTimestamp, TSystemTimestamp(1000));
+    EXPECT_FALSE(inflight.Bounds.Empty);
+    EXPECT_TRUE(inflight.Bounds.Suspended);
+    ASSERT_TRUE(inflight.Metrics);
+    EXPECT_EQ(inflight.Metrics->Count, 0);
+    EXPECT_EQ(inflight.Metrics->ByteSize, 0);
     auto saved = Save();
     ASSERT_EQ(saved->DistributingTable->GetNotDistributedRows(), 0);
     Restore(saved);
-    EXPECT_EQ(Traverse()->SystemWatermark, TSystemTimestamp(1000));
+    EXPECT_EQ(FutureInflight().Bounds.MinSystemTimestamp, TSystemTimestamp(1000));
     for (const auto& [rangeId, spec] : specs) {
         Report(rangeId, EPartitionState::Executing, GetRowIndexRange(spec->Table).first);
     }
-    EXPECT_EQ(Traverse()->State, EStreamState::Completed);
+    inflight = FutureInflight();
+    EXPECT_TRUE(inflight.Bounds.Empty);
+    EXPECT_TRUE(inflight.Bounds.Suspended);
 
     Restore(saved, /*usePlannedTimestamps*/ false);
-    EXPECT_EQ(Traverse()->State, EStreamState::Drained);
-    EXPECT_EQ(Traverse()->SystemWatermark, TSystemTimestamp(100));
-    EXPECT_EQ(Traverse()->EventWatermark, TSystemTimestamp(100));
+    inflight = FutureInflight();
+    EXPECT_FALSE(inflight.Bounds.Empty);
+    EXPECT_TRUE(inflight.Bounds.Suspended);
+    EXPECT_EQ(inflight.Bounds.MinSystemTimestamp, TSystemTimestamp(100));
+    EXPECT_EQ(inflight.Bounds.MinEventTimestamp, TSystemTimestamp(100));
 }
 
-TEST_F(TReadScheduleTest, TrunkRangesInitializeBeforeFirstTraverse)
+TEST_F(TReadScheduleTest, FutureBoundIncludesRangesDistributedInTheSameObservation)
+{
+    auto observation = Run([&] {
+        return Controller_->ObservePartitions({});
+    });
+    ASSERT_TRUE(observation);
+    ASSERT_FALSE(observation->PartitionSpecs.empty());
+    const auto& future = observation->FutureInflight.ValueOrThrow();
+    ASSERT_TRUE(future);
+    EXPECT_EQ(future->Bounds.MinSystemTimestamp, Clock_->Now);
+    EXPECT_FALSE(future->Bounds.Empty);
+}
+
+TEST_F(TReadScheduleTest, ObservationIncludesGroupsForListedAndOwnedPartitions)
+{
+    auto ownedKey = MakeKey(42);
+    auto observation = Run([&] {
+        return Controller_->ObservePartitions({ownedKey});
+    });
+    ASSERT_TRUE(observation);
+    ASSERT_FALSE(observation->PartitionSpecs.empty());
+    ASSERT_FALSE(observation->PartitionSpecs.contains(ownedKey));
+    EXPECT_EQ(GetOrCrash(observation->Groups, ownedKey), DefaultSourceAvailabilityGroup);
+    for (const auto& [key, spec] : observation->PartitionSpecs) {
+        EXPECT_TRUE(spec);
+        EXPECT_EQ(GetOrCrash(observation->Groups, key), DefaultSourceAvailabilityGroup);
+    }
+}
+
+TEST_F(TReadScheduleTest, TrunkRangesInitializeBeforeFirstInflight)
 {
     for (bool usePlannedTimestamps : {false, true}) {
         SCOPED_TRACE(usePlannedTimestamps);
@@ -968,7 +1011,7 @@ TEST_F(TReadScheduleTest, TrunkRangesInitializeBeforeFirstTraverse)
         restored->DistributingTable = CloneYsonStruct(restored->DistributingTable);
         Restore(restored);
         Clock_->Now = TSystemTimestamp(1500);
-        EXPECT_EQ(Traverse()->SystemWatermark, TSystemTimestamp(100));
+        EXPECT_EQ(FutureInflight().Bounds.MinSystemTimestamp, TSystemTimestamp(100));
         auto specs = List();
         ASSERT_EQ(specs.size(), 5u);
         EXPECT_EQ(Save()->DistributingTable->ReadState->NextRowIndex, 3000);
@@ -1007,7 +1050,7 @@ TEST_F(TReadScheduleTest, RestoresCombinedRangePlans)
             {TRangeId(102), {600, 1200}},
                                                                    }));
     Restore(parsed);
-    EXPECT_EQ(Traverse()->SystemWatermark, TSystemTimestamp(700));
+    EXPECT_EQ(FutureInflight().Bounds.MinSystemTimestamp, TSystemTimestamp(700));
     auto specs = List();
     ASSERT_TRUE(specs.contains(TRangeId(101)));
     ASSERT_TRUE(specs.contains(TRangeId(102)));
@@ -1185,7 +1228,7 @@ TEST_F(TReadScheduleTest, SavedReplicaKeepsMigratedPlanWhenMovedToCleanup)
     EXPECT_EQ(GetRowIndexRange(spec->Table), (std::pair<i64, i64>(600, 600)));
     EXPECT_EQ(spec->PlannedTimestamp, TSystemTimestamp(100));
     EXPECT_EQ(spec->PlannedReadDuration, TDuration::Zero());
-    EXPECT_EQ(Traverse()->SystemWatermark, TSystemTimestamp(100));
+    EXPECT_EQ(FutureInflight().Bounds.MinSystemTimestamp, TSystemTimestamp(100));
     Report(TRangeId(101), EPartitionState::Completed);
     EXPECT_TRUE(List().empty());
     EXPECT_TRUE(Save()->PendingCleanupTables.empty());
@@ -1201,7 +1244,7 @@ TEST_F(TReadScheduleTest, CleanupKeepsPlanAndDoesNotIssueSuccessor)
     state->DistributionFinished = true;
     Restore(state);
     Clock_->Now = TSystemTimestamp(1800);
-    EXPECT_EQ(Traverse()->SystemWatermark, TSystemTimestamp(1000));
+    EXPECT_EQ(FutureInflight().Bounds.MinSystemTimestamp, TSystemTimestamp(1000));
     auto cleanup = List();
     ASSERT_EQ(cleanup.size(), 5u);
     for (const auto& table : Save()->PendingCleanupTables) {

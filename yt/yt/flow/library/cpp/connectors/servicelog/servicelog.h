@@ -50,8 +50,8 @@ public:
     //! Rebuilds ranges when needed and looks for missing ranges (happen after ranges traversal completes and partition dies).
     void EnsurePartitionsPresent();
     std::optional<THashMap<TKey, NYTree::IMapNodePtr>> ListKeys() final;
-    void ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) final;
-    std::optional<TStreamTraverseDataPtr> GetFutureKeysStreamTraverseData() override;
+    void UpdatePartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) final;
+    std::optional<TFutureStreamInflight> GetFutureInflight() override;
 
 protected:
     NLogging::TLogger Logger;

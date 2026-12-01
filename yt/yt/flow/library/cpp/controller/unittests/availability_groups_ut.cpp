@@ -1,16 +1,14 @@
 #include <yt/yt/core/test_framework/framework.h>
 
-#include <yt/yt/flow/library/cpp/computation/controller_base.h>
-#include <yt/yt/flow/library/cpp/computation/universal_controller.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/controller/source_traverse.h>
 
-namespace NYT::NFlow {
+#include <yt/yt/core/misc/collection_helpers.h>
+
+namespace NYT::NFlow::NController {
 namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-using namespace NLogging;
-using namespace NProfiling;
 using namespace NYTree;
 using namespace NYson;
 
@@ -25,8 +23,8 @@ TEST(TAvailabilityGroupHelpersTest, MigratesLegacySuppressionBySource)
             {.StreamId = "second", .Group = "vla"},
         });
 
-    EXPECT_EQ(groupsByStream.at("first"), THashSet<std::string>{"down"});
-    EXPECT_EQ(groupsByStream.at("second"), THashSet<std::string>{"vla"});
+    EXPECT_EQ(GetOrCrash(groupsByStream, "first"), THashSet<std::string>{"down"});
+    EXPECT_EQ(GetOrCrash(groupsByStream, "second"), THashSet<std::string>{"vla"});
 }
 
 TEST(TAvailabilityGroupHelpersTest, IgnoresAmbiguousLegacySuppression)
@@ -47,10 +45,27 @@ TEST(TAvailabilityGroupHelpersTest, DuplicateOriginsAreNotAmbiguous)
         {"first-down"},
         {origin, origin});
 
-    EXPECT_EQ(groupsByStream.at("first"), THashSet<std::string>{"down"});
+    EXPECT_EQ(GetOrCrash(groupsByStream, "first"), THashSet<std::string>{"down"});
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::vector<TNodeTraverseDataPtr> ApplyAvailabilityGroupsEventWatermarkComputeRule(
+    const TNodesByAvailabilityGroup& groups,
+    const TStreamId& source,
+    const TComputationSpecPtr& spec,
+    THashSet<std::string>* suppressedGroups = nullptr)
+{
+    TSourceWatermarkPolicyResult policy;
+    auto result = ApplyEventWatermarkComputeRule(
+        {{source, groups}},
+        spec,
+        &policy);
+    if (suppressedGroups) {
+        *suppressedGroups = GetOrDefault(policy.SuppressedGroups, source);
+    }
+    return result;
+}
 
 TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
 {
@@ -117,9 +132,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
         auto availablePartitionNodes = ApplyAvailabilityGroupsEventWatermarkComputeRule(
             {{"default", {defaultNode, unavailableNode}}},
             sourceStreamId,
-            spec,
-            TSensorsOwner(),
-            TLogger("Test"));
+            spec);
         ASSERT_EQ(availablePartitionNodes.size(), 2u);
         ASSERT_EQ(availablePartitionNodes[0], defaultNode);
         ASSERT_EQ(availablePartitionNodes[1], unavailableNode);
@@ -131,9 +144,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
         auto availablePartitionNodes = ApplyAvailabilityGroupsEventWatermarkComputeRule(
             {{"default", {unavailableNode, unavailableNode}}},
             sourceStreamId,
-            spec,
-            TSensorsOwner(),
-            TLogger("Test"));
+            spec);
         ASSERT_EQ(availablePartitionNodes.size(), 2u);
         for (const auto& node : availablePartitionNodes) {
             ASSERT_EQ(ConvertToYsonString(node), ConvertToYsonString(unavailableNode));
@@ -149,8 +160,6 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
             {{"default", {unavailableNode, unavailableNode}}},
             sourceStreamId,
             zeroMinSpec,
-            TSensorsOwner(),
-            TLogger("Test"),
             &suppressedGroups);
         ASSERT_EQ(availablePartitionNodes.size(), 2u);
         for (const auto& node : availablePartitionNodes) {
@@ -168,8 +177,6 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
             {{"default", {unavailableNode, unavailableNode}}},
             sourceStreamId,
             spec,
-            TSensorsOwner(),
-            TLogger("Test"),
             &suppressedGroups);
         ASSERT_EQ(availablePartitionNodes.size(), 2u);
         ASSERT_TRUE(suppressedGroups.empty());
@@ -182,8 +189,6 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
             {{"default", {defaultNode, unavailableNode}}},
             sourceStreamId,
             spec,
-            TSensorsOwner(),
-            TLogger("Test"),
             &suppressedGroups);
         ASSERT_TRUE(suppressedGroups.empty());
     }
@@ -196,9 +201,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
                 {"vla", {defaultNode, unavailableNode}},
             },
             sourceStreamId,
-            spec,
-            TSensorsOwner(),
-            TLogger("Test"));
+            spec);
         ASSERT_EQ(availablePartitionNodes.size(), 4u);
     }
 
@@ -210,9 +213,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
                 {"vla", {unavailableNode, unavailableNode}},
             },
             sourceStreamId,
-            spec,
-            TSensorsOwner(),
-            TLogger("Test"));
+            spec);
         ASSERT_EQ(availablePartitionNodes.size(), 4u);
         for (const auto& node : availablePartitionNodes) {
             if (node != defaultNode) {
@@ -229,9 +230,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
                 {"vla", {unavailableNode, unavailableNode}},
             },
             sourceStreamId,
-            spec,
-            TSensorsOwner(),
-            TLogger("Test"));
+            spec);
         ASSERT_EQ(availablePartitionNodes.size(), 4u);
         for (const auto& node : availablePartitionNodes) {
             ASSERT_EQ(ConvertToYsonString(node), ConvertToYsonString(unavailableNode));
@@ -271,9 +270,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
                 {"klg", {unavailableNode, unavailableNode}},
             },
             sourceStreamId,
-            explicitDefaultSpec,
-            TSensorsOwner(),
-            TLogger("Test"));
+            explicitDefaultSpec);
         ASSERT_EQ(availablePartitionNodes.size(), 6u);
         for (const auto& node : availablePartitionNodes) {
             if (node != defaultNode) {
@@ -287,9 +284,7 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, Simple)
         auto availablePartitionNodes = ApplyAvailabilityGroupsEventWatermarkComputeRule(
             {{"default", {unavailableNode, unavailableNode}}},
             sourceStreamId,
-            explicitDefaultSpec,
-            TSensorsOwner(),
-            TLogger("Test"));
+            explicitDefaultSpec);
         ASSERT_EQ(availablePartitionNodes.size(), 2u);
         for (const auto& node : availablePartitionNodes) {
             ASSERT_EQ(ConvertToYsonString(node), ConvertToYsonString(unavailableNode));
@@ -362,16 +357,13 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, MultipleSources)
             },
         },
     };
-    TSuppressedAvailabilityGroupsBySource suppressedGroupsBySource;
+    TSourceWatermarkPolicyResult policy;
     auto preparedNodes = ApplyEventWatermarkComputeRule(
         nodesByAvailabilityGroupBySource,
         spec,
-        TSensorsOwner(),
-        TLogger("Test"),
-        CreateSyncStatusProfiler()->ErrorState("/idle_partitions_watermark_stall"),
-        &suppressedGroupsBySource);
-    ASSERT_EQ(suppressedGroupsBySource.at("first"), THashSet<std::string>{"down"});
-    ASSERT_EQ(suppressedGroupsBySource.at("second"), THashSet<std::string>{"down"});
+        &policy);
+    ASSERT_EQ(GetOrCrash(policy.SuppressedGroups, "first"), THashSet<std::string>{"down"});
+    ASSERT_EQ(GetOrCrash(policy.SuppressedGroups, "second"), THashSet<std::string>{"down"});
     ASSERT_EQ(preparedNodes.size(), 4u);
     for (const auto& node : preparedNodes) {
         EXPECT_EQ(node->Streams["output"]->EventWatermark, now);
@@ -381,4 +373,4 @@ TEST(TApplyAvailabilityGroupsEventWatermarkComputeRuleTest, MultipleSources)
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace
-} // namespace NYT::NFlow
+} // namespace NYT::NFlow::NController

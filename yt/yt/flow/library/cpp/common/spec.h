@@ -738,6 +738,9 @@ struct TComputationSpec
     ETimerStoreBackend TimerStoreBackend{};
     NYTree::TSize TimerPageSize;
 
+    bool UsesRangePartitioning() const;
+    void ValidateRangePartitioning() const;
+
     REGISTER_YSON_STRUCT(TComputationSpec);
 
     static void Register(TRegistrar registrar);
@@ -746,6 +749,8 @@ struct TComputationSpec
 DEFINE_REFCOUNTED_TYPE(TComputationSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::vector<TStreamId> BuildTopologicalStreamOrder(const TComputationSpec& spec);
 
 THashSet<TStreamId> ComputeAllowedInputStreams(
     const THashSet<TStreamId>& allowedOutputStreams,

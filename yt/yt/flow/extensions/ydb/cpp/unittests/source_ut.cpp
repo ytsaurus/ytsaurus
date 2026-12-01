@@ -118,17 +118,38 @@ TEST(TYdbSourceControllerTest, KeysRetainThreeColumnShape)
     EXPECT_EQ(UnpackYdbTopicKey(key), std::pair(std::string("localhost:2135"), 3));
 }
 
+class TPendingFirstTimestampProvider
+    : public NOrdinarySinkContract::TControlledTimeProvider
+{
+public:
+    const TPromise<void> FirstRequest = NewPromise<void>();
+    const TPromise<TSystemTimestamp> FirstTimestamp = NewPromise<TSystemTimestamp>();
+
+    TFuture<TSystemTimestamp> GetTimestamp(bool barrier) const override
+    {
+        if (FirstRequest.TrySet()) {
+            return FirstTimestamp.ToFuture();
+        }
+        return TControlledTimeProvider::GetTimestamp(barrier);
+    }
+};
+
 class TYdbSourceControllerLifecycleTest
     : public ::testing::Test
 {
 protected:
+    using TGraphPredicate = std::function<bool(const TYdbPartitionGraph&)>;
+
     NOrdinarySinkContract::TFakeTopicServer Server;
     const TActionQueuePtr Queue = New<TActionQueue>("SourceController");
     const IInvokerPtr Invoker = CreateSerializedInvoker(Queue->GetInvoker());
+    ITimeProviderPtr TimeProvider = New<NOrdinarySinkContract::TControlledTimeProvider>();
     TStateManagerMockPtr StateManager = New<TStateManagerMock>();
     const NOrdinarySinkContract::TTopicServerResourcePtr Resource =
         NOrdinarySinkContract::CreateTopicServerResource(TypeName<TYdbTopicDriver>(), Server.GetEndpoint());
     const std::string SourceIdentity = MakeSourceIdentity({"ydb-topic/v1", "/Root", "topic"});
+
+    std::optional<TSourceObservation> Observation;
 
     template <class TFunction>
     auto Run(TFunction function)
@@ -139,8 +160,6 @@ protected:
             .BlockingGet()
             .ValueOrThrow();
     }
-
-    using TGraphPredicate = std::function<bool(const TYdbPartitionGraph&)>;
 
     static bool IsTopologyKnown(const TYdbPartitionGraph& graph)
     {
@@ -166,7 +185,7 @@ protected:
         // clang-format on
         context->SourceStreamId = TStreamId("input");
         context->ComputationSpec = New<TComputationSpec>();
-        context->TimeProvider = New<NOrdinarySinkContract::TControlledTimeProvider>();
+        context->TimeProvider = TimeProvider;
         context->Invoker = Invoker;
         context->Logger = TestLogger;
         context->StatusProfiler = CreateSyncStatusProfiler(TestLogger);
@@ -223,6 +242,7 @@ protected:
         auto storage = StateManager->GetStorage();
         StateManager = New<TStateManagerMock>();
         StateManager->SetStorage(std::move(storage));
+        Observation.reset();
         return StartController(finite, std::move(isDescribed));
     }
 
@@ -256,41 +276,95 @@ protected:
                 status->PartitionStatus = ConvertTo<IMapNodePtr>(sourceStatus);
                 statuses[MakePartitionKey(partitionId)] = std::move(status);
             }
-            controller->ProcessPartitionStatuses(statuses);
+            controller->UpdatePartitionStatuses(statuses);
             THashMap<i64, TYdbSourcePartitionSpecPtr> partitions;
-            auto keys = controller->ListKeys();
-            if (!keys) {
+            Observation = controller->ObservePartitions({});
+            if (!Observation) {
                 ADD_FAILURE() << "The controller listed no keys";
                 return partitions;
             }
-            for (const auto& [key, spec] : *keys) {
+            for (const auto& [key, spec] : Observation->PartitionSpecs) {
                 partitions[UnpackYdbTopicKey(key).second] = ConvertTo<TYdbSourcePartitionSpecPtr>(spec);
             }
             return partitions;
         });
     }
 
-    bool IsExcludedFromReadAlignment(const ISourceControllerPtr& controller, i64 partitionId)
+    bool IsWaiting(i64 partitionId)
     {
-        return Run([&] {
-            return controller->IsExcludedFromReadAlignment(MakePartitionKey(partitionId));
-        });
+        return Observation && Observation->WaitingForOtherPartitions.contains(MakePartitionKey(partitionId));
     }
 
-    EStreamState GetFutureKeysState(const ISourceControllerPtr& controller)
+    TFutureStreamInflight GetFutureInflight()
     {
-        return Run([&] {
-            return (*controller->GetFutureKeysStreamTraverseData())->State;
-        });
-    }
-
-    TSystemTimestamp GetFutureKeysEventWatermark(const ISourceControllerPtr& controller)
-    {
-        return Run([&] {
-            return (*controller->GetFutureKeysStreamTraverseData())->EventWatermark;
-        });
+        return Observation.value().FutureInflight.ValueOrThrow().value();
     }
 };
+
+TEST_F(TYdbSourceControllerLifecycleTest, ExhaustedParentDoesNotChangePendingObservation)
+{
+    auto clock = New<TPendingFirstTimestampProvider>();
+    clock->Now = 20;
+    TimeProvider = clock;
+    Server.SetPartitions({
+        {.Id = 10, .Active = false, .ChildIds = {20}, .EndOffset = 5},
+        {.Id = 20, .ParentIds = {10}},
+    });
+    auto controller = StartController(/*finite*/ true);
+    auto futureFirstObservation = BIND([controller] {
+        return controller->ObservePartitions({});
+    })
+        .AsyncVia(Invoker)
+        .Run();
+    auto releaseTimestamp = Finally([&] {
+        clock->FirstTimestamp.TrySet(TError("Test finished"));
+    });
+    ASSERT_TRUE(WaitFor(clock->FirstRequest.ToFuture().WithTimeout(TDuration::Seconds(10))).IsOK());
+
+    auto partitions = ListPartitions(controller, /*states*/ {}, /*inputExhausted*/ {10});
+    EXPECT_FALSE(futureFirstObservation.IsSet());
+    clock->FirstTimestamp.Set(TSystemTimestamp(10));
+    auto previous = WaitFor(futureFirstObservation)
+        .ValueOrThrow();
+
+    ASSERT_TRUE(previous);
+    EXPECT_EQ(previous->PartitionSpecs.size(), 1u);
+    EXPECT_TRUE(previous->PartitionSpecs.contains(MakePartitionKey(10)));
+    EXPECT_TRUE(previous->WaitingForOtherPartitions.empty());
+    const auto& previousBound = previous->FutureInflight.ValueOrThrow().value().Bounds;
+    EXPECT_FALSE(previousBound.Empty);
+    EXPECT_EQ(previousBound.MinEventTimestamp, TSystemTimestamp(10));
+
+    ASSERT_EQ(partitions.size(), 2u);
+    EXPECT_TRUE(partitions.contains(10));
+    EXPECT_TRUE(partitions.contains(20));
+    EXPECT_TRUE(IsWaiting(20));
+    const auto currentBound = GetFutureInflight().Bounds;
+    EXPECT_TRUE(currentBound.Empty);
+    EXPECT_EQ(currentBound.MinEventTimestamp, TSystemTimestamp(20));
+}
+
+TEST_F(TYdbSourceControllerLifecycleTest, TimestampFailurePreservesTheListingAndRecovers)
+{
+    auto clock = New<TPendingFirstTimestampProvider>();
+    clock->FirstTimestamp.Set(TError("Injected timestamp failure"));
+    clock->Now = 20;
+    TimeProvider = clock;
+    Server.SetPartitions({{.Id = 10}});
+    auto controller = StartController(/*finite*/ true);
+
+    const auto failed = ListPartitions(controller);
+    ASSERT_TRUE(Observation);
+    ASSERT_TRUE(failed.contains(10));
+    EXPECT_FALSE(Observation->FutureInflight.IsOK());
+    EXPECT_THROW_WITH_SUBSTRING(Observation->FutureInflight.ValueOrThrow(), "Injected timestamp failure");
+
+    const auto recovered = ListPartitions(controller);
+    ASSERT_TRUE(recovered.contains(10));
+    const auto bound = GetFutureInflight().Bounds;
+    EXPECT_TRUE(bound.Empty);
+    EXPECT_EQ(bound.MinSystemTimestamp, TSystemTimestamp(20));
+}
 
 TEST_F(TYdbSourceControllerLifecycleTest, LegacyPartitionsAreKeptWhenTheFirstDescriptionArrivesFirst)
 {
@@ -308,8 +382,8 @@ TEST_F(TYdbSourceControllerLifecycleTest, LegacyPartitionsAreKeptWhenTheFirstDes
     EXPECT_TRUE(partitions[2]->Retired);
     EXPECT_TRUE(partitions[0]->ReadBlocked);
     EXPECT_TRUE(partitions[1]->ReadBlocked);
-    EXPECT_TRUE(IsExcludedFromReadAlignment(controller, 0));
-    EXPECT_FALSE(IsExcludedFromReadAlignment(controller, 2));
+    EXPECT_TRUE(IsWaiting(0));
+    EXPECT_FALSE(IsWaiting(2));
 
     partitions = ListPartitions(controller, {{2, EPartitionState::Executing}, {0, EPartitionState::Executing}});
     EXPECT_TRUE(partitions[0]->ReadBlocked);
@@ -319,7 +393,7 @@ TEST_F(TYdbSourceControllerLifecycleTest, LegacyPartitionsAreKeptWhenTheFirstDes
     ASSERT_EQ(partitions.size(), 2u);
     EXPECT_FALSE(partitions[0]->ReadBlocked);
     EXPECT_FALSE(partitions[1]->ReadBlocked);
-    EXPECT_FALSE(IsExcludedFromReadAlignment(controller, 0));
+    EXPECT_FALSE(IsWaiting(0));
 }
 
 TEST_F(TYdbSourceControllerLifecycleTest, PartitionDescribedOnlyOnItsOwnIsReadBeforeItsChild)
@@ -345,7 +419,7 @@ TEST_F(TYdbSourceControllerLifecycleTest, PartitionDescribedOnlyOnItsOwnIsReadBe
     ASSERT_EQ(partitions.size(), 1u);
     EXPECT_TRUE(partitions[10]->ReadBlocked);
     EXPECT_FALSE(partitions[10]->Retired);
-    EXPECT_FALSE(IsExcludedFromReadAlignment(controller, 10));
+    EXPECT_FALSE(IsWaiting(10));
 
     partitions = ListPartitions(controller, {{10, EPartitionState::Completed}});
     ASSERT_EQ(partitions.size(), 1u);
@@ -365,12 +439,17 @@ TEST_F(TYdbSourceControllerLifecycleTest, ChildrenStartOnlyAfterTheirParentCompl
     auto partitions = ListPartitions(controller);
     ASSERT_EQ(partitions.size(), 1u);
     EXPECT_FALSE(partitions[10]->ReadBlocked);
-    EXPECT_EQ(GetFutureKeysState(controller), EStreamState::Drained);
+    auto inflight = GetFutureInflight();
+    EXPECT_FALSE(inflight.Bounds.Empty);
+    EXPECT_TRUE(inflight.Bounds.Suspended);
+    ASSERT_TRUE(inflight.Metrics);
+    EXPECT_EQ(inflight.Metrics->Count, 0);
+    EXPECT_EQ(inflight.Metrics->ByteSize, 0);
 
     for (auto state : {EPartitionState::Executing, EPartitionState::Completing}) {
         partitions = ListPartitions(controller, {{10, state}});
         EXPECT_EQ(partitions.size(), 1u);
-        EXPECT_EQ(GetFutureKeysState(controller), EStreamState::Drained);
+        EXPECT_FALSE(GetFutureInflight().Bounds.Empty);
     }
 
     controller = RestartController(/*finite*/ true);
@@ -380,16 +459,19 @@ TEST_F(TYdbSourceControllerLifecycleTest, ChildrenStartOnlyAfterTheirParentCompl
     EXPECT_FALSE(partitions[20]->ReadBlocked);
     EXPECT_EQ(partitions[20]->FinalOffsetExclusive, 9);
     EXPECT_FALSE(partitions[30]->ReadBlocked);
-    EXPECT_EQ(GetFutureKeysState(controller), EStreamState::Drained);
+    EXPECT_FALSE(GetFutureInflight().Bounds.Empty);
 
     controller = RestartController(/*finite*/ true);
     partitions = ListPartitions(controller, {{20, EPartitionState::Completed}});
     ASSERT_EQ(partitions.size(), 2u);
     EXPECT_FALSE(partitions[40]->ReadBlocked);
-    EXPECT_EQ(GetFutureKeysState(controller), EStreamState::Completed);
+    inflight = GetFutureInflight();
+    EXPECT_TRUE(inflight.Bounds.Empty);
+    EXPECT_TRUE(inflight.Bounds.Suspended);
 
     controller = RestartController(/*finite*/ false);
-    EXPECT_EQ(GetFutureKeysState(controller), EStreamState::Drained);
+    ListPartitions(controller);
+    EXPECT_FALSE(GetFutureInflight().Bounds.Empty);
 }
 
 TEST_F(TYdbSourceControllerLifecycleTest, OwnedChildKeepsItsKeyWhileItsParentDrains)
@@ -405,19 +487,19 @@ TEST_F(TYdbSourceControllerLifecycleTest, OwnedChildKeepsItsKeyWhileItsParentDra
     ASSERT_EQ(partitions.size(), 2u);
     EXPECT_FALSE(partitions[0]->ReadBlocked);
     EXPECT_TRUE(partitions[1]->ReadBlocked);
-    EXPECT_FALSE(IsExcludedFromReadAlignment(controller, 0));
-    EXPECT_TRUE(IsExcludedFromReadAlignment(controller, 1));
+    EXPECT_FALSE(IsWaiting(0));
+    EXPECT_TRUE(IsWaiting(1));
 
     controller = RestartController();
-    EXPECT_FALSE(IsExcludedFromReadAlignment(controller, 1));
+    EXPECT_FALSE(IsWaiting(1));
     partitions = ListPartitions(controller, {{0, EPartitionState::Completing}});
     EXPECT_TRUE(partitions[1]->ReadBlocked);
-    EXPECT_TRUE(IsExcludedFromReadAlignment(controller, 1));
+    EXPECT_TRUE(IsWaiting(1));
 
     partitions = ListPartitions(controller, {{0, EPartitionState::Completed}});
     ASSERT_EQ(partitions.size(), 1u);
     EXPECT_FALSE(partitions[1]->ReadBlocked);
-    EXPECT_FALSE(IsExcludedFromReadAlignment(controller, 1));
+    EXPECT_FALSE(IsWaiting(1));
 }
 
 TEST_F(TYdbSourceControllerLifecycleTest, BlockedPartitionsAreUnavailableOnlyWhileTheTopicFailsToBeDescribed)
@@ -464,12 +546,12 @@ TEST_F(TYdbSourceControllerLifecycleTest, ExhaustedParentCompletesOnlyAfterItsCh
         {.Id = 20, .ParentIds = {10}},
     });
     auto controller = StartController();
-    EXPECT_EQ(GetFutureKeysEventWatermark(controller), ZeroSystemTimestamp);
+    EXPECT_FALSE(Observation);
 
     auto partitions = ListPartitions(controller);
     ASSERT_EQ(partitions.size(), 1u);
     EXPECT_FALSE(partitions[10]->CompletionAllowed);
-    EXPECT_GT(GetFutureKeysEventWatermark(controller), ZeroSystemTimestamp);
+    EXPECT_GT(GetFutureInflight().Bounds.MinEventTimestamp, ZeroSystemTimestamp);
 
     partitions = ListPartitions(controller, {{10, EPartitionState::Executing}});
     ASSERT_EQ(partitions.size(), 1u);
@@ -479,7 +561,7 @@ TEST_F(TYdbSourceControllerLifecycleTest, ExhaustedParentCompletesOnlyAfterItsCh
     ASSERT_EQ(partitions.size(), 2u);
     EXPECT_TRUE(partitions[10]->CompletionAllowed);
     EXPECT_TRUE(partitions[20]->ReadBlocked);
-    EXPECT_TRUE(IsExcludedFromReadAlignment(controller, 20));
+    EXPECT_TRUE(IsWaiting(20));
 
     controller = RestartController();
     partitions = ListPartitions(controller, {{10, EPartitionState::Completing}});

@@ -149,7 +149,7 @@ void TSwiftMapComputation::DoExecute(const IComputationRunContextPtr& context, T
         // Generated timestamp can be less than timestamps of input messages of this epoch. This is OK.
         auto generateReportTimeFuture = GetTimeProvider()->GenerateGlobalUniqueSeqNo();
 
-        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec, GetDynamicPartitionSpec());
+        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec);
 
         std::vector<TInputMessageConstPtr> inputs;
         std::vector<TInputTimerConstPtr> inputTimers;

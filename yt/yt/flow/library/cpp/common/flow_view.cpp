@@ -1,5 +1,6 @@
 #include "flow_view.h"
 
+#include "computation.h"
 #include "computation_statistics.h"
 
 #include "private.h"
@@ -1330,6 +1331,9 @@ void TJobManagerState::Register(TRegistrar registrar)
 {
     registrar.Parameter("computations", &TThis::Computations)
         .Default();
+    registrar.Parameter("projected_legacy_sink_states", &TThis::ProjectedLegacySinkStates)
+        .Default()
+        .DontSerializeDefault();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1412,6 +1416,12 @@ void TDynamicPartitionSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("finish_after_current_epoch", &TThis::FinishAfterCurrentEpoch)
         .Default(false);
+    registrar.Parameter("blocked_output_streams", &TThis::BlockedOutputStreams)
+        .Default();
+    registrar.Parameter("availability_group_unavailable", &TThis::AvailabilityGroupUnavailable)
+        .Default(false);
+    registrar.Parameter("active_source", &TThis::ActiveSource)
+        .Default();
     registrar.Parameter("computation_partition_spec", &TThis::ComputationPartitionSpec)
         .Default();
 }

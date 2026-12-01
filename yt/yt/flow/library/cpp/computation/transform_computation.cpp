@@ -213,7 +213,7 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
             };
         }();
 
-        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec, GetDynamicPartitionSpec());
+        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec);
         const auto& allowedInputStreams = outputLimitsCheckResult.AllowedInputStreams;
 
         // The results have a batch of their own and, like the timers, wait while an output of their stream
