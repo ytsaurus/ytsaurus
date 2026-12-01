@@ -914,6 +914,7 @@ class TestSequoiaInternals(YTEnvSetup):
 
 class TestSequoiaResolve(TestSequoiaInternals):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 2
     DELTA_CYPRESS_PROXY_DYNAMIC_CONFIG = {
         "object_service": {
             "allow_bypass_master_resolve": True,
