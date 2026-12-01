@@ -81,8 +81,9 @@ std::optional<TYsonString> SanitizeQuerySettingsForLogging(const TYsonString& se
             taskData.ClearGatewaysConfigPatch();
 
             TStringStream taskDataYson;
-            TYsonWriter writer(&taskDataYson);
+            TBufferedYsonWriter writer(&taskDataYson);
             WriteProtobufMessage(&writer, taskData);
+            writer.Flush();
 
             settingsMap->RemoveChild("yql_task_data");
             settingsMap->AddChild("yql_task_data", ConvertToNode(TYsonString(taskDataYson.Str())));

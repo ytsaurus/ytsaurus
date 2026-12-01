@@ -944,7 +944,7 @@ std::string ConvertToYsonTextStringStable(const INodePtr& node, bool binary = fa
 {
     TStdStringStream out;
     auto format = binary ? EYsonFormat::Binary : EYsonFormat::Text;
-    TYsonWriter writer(&out, format);
+    TBufferedYsonWriter writer(&out, format);
     VisitTree(node, &writer, true, TAttributeFilter());
     writer.Flush();
     return out.Str();
