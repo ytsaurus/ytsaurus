@@ -251,6 +251,7 @@ DEFINE_ENUM(EMasterReign,
     ((ValidateHunkChunksRemovalDuringPrepare)                       (3375))  // akozhikhov
     ((TransactionSupervisorCausalTimestamps_26_2)                   (3376))  // danilalexeev
     ((CleanupCrossCellCopyCompats)                                  (3377))  // h0pless
+    ((RemoveChunkWiseAccountingMigrationAccount)                    (3378))  // theevilbird
 
     // 27.1 starts here.
     ((Start_27_1)                                                   (3400))  // ermolovd
@@ -262,6 +263,7 @@ DEFINE_ENUM(EMasterReign,
     ((FilteredDataNodeMediumDirectory)                              (3406))  // aleksandra-zh
     ((ForbidNonExternalSequoiaChunkOwners)                          (3407))  // babenko
     ((FixSecondaryIndexMovementFlag)                                (3408))  // sabdenovch
+    ((RemoveChunkWiseAccountingMigrationAccount_27_1)               (3409))  // theevilbird
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");

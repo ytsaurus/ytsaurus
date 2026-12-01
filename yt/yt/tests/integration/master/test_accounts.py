@@ -77,7 +77,6 @@ class AccountsTestSuiteBase(YTEnvSetup):
         "sys",
         "tmp",
         "intermediate",
-        "chunk_wise_accounting_migration",
         "sequoia",
     ]
     _builtin_accounts = [_root_account_name] + _non_root_builtin_accounts
@@ -2167,8 +2166,6 @@ class TestAccounts(AccountsTestSuiteBase):
     @authors("shakurov")
     @flaky(max_runs=3)
     def test_totals(self):
-        self._set_account_zero_limits("chunk_wise_accounting_migration")
-
         def add_resource_limits(*resources):
             result = {
                 "disk_space_per_medium": {"default": 0},

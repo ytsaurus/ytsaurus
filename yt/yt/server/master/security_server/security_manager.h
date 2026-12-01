@@ -122,15 +122,6 @@ struct ISecurityManager
     //! Returns "intermediate" built-in account.
     virtual TAccount* GetIntermediateAccount() = 0;
 
-    //! Return "chunk_wise_accounting_migration" built-in account ID.
-    /*!
-     *  When migrating to chunk-wise accounting, all the chunks will belong to
-     *  this account for some time.
-     *
-     *  The account will be deprecated shortly after the migration.
-     */
-    virtual TAccount* GetChunkWiseAccountingMigrationAccount() = 0;
-
     //! Sets |resourceLimits| as |account|'s resource limits for all master cell groups.
     //! Throws if that would violate the invariants.
     virtual void TrySetResourceLimits(TAccount* account, const TCellGroupToResourceLimits& resourceLimits) = 0;

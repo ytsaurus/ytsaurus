@@ -1311,7 +1311,6 @@ public:
     {
         YT_VERIFY(HasMutationContext());
 
-        auto isErasure = IsErasureChunkType(chunkType);
         auto isJournal = IsJournalChunkType(chunkType);
 
         auto* chunk = hintId ? DoCreateChunk(hintId) : DoCreateChunk(chunkType);
@@ -1329,7 +1328,7 @@ public:
 
         UpdateChunkCount(chunk, +1);
 
-        YT_ASSERT(chunk->GetLocalRequisitionIndex() == (isErasure ? MigrationErasureChunkRequisitionIndex : MigrationChunkRequisitionIndex));
+        YT_ASSERT(chunk->GetLocalRequisitionIndex() == EmptyChunkRequisitionIndex);
 
         int mediumIndex = medium->GetIndex();
         TChunkRequisition requisition(
@@ -5761,12 +5760,6 @@ private:
                 chunk = DoCreateChunk(chunkId);
                 chunk->SetForeign();
 
-                // COMPAT(theevilbird)
-                if (GetDynamicConfig()->SetEmptyRequisitionIndexOnImport) {
-                    const auto& objectManager = Bootstrap_->GetObjectManager();
-                    chunk->SetLocalRequisitionIndex(EmptyChunkRequisitionIndex, GetChunkRequisitionRegistry(), objectManager, /*forceAggregatedRequisitionUpdate*/ true);
-                }
-
                 if (importData.has_chunk_schema_id()) {
                     auto chunkSchemaId = FromProto<TMasterTableSchemaId>(importData.chunk_schema_id());
                     auto* existingChunkSchema = tableManager->GetMasterTableSchema(chunkSchemaId);
@@ -7000,9 +6993,7 @@ private:
         const auto& objectManager = Bootstrap_->GetObjectManager();
 
         // Chunk requisition registry
-        ChunkRequisitionRegistry_.EnsureBuiltinRequisitionsInitialized(
-            securityManager->GetChunkWiseAccountingMigrationAccount(),
-            objectManager);
+        ChunkRequisitionRegistry_.EnsureBuiltinRequisitionsInitialized(objectManager);
 
         // Media
 
