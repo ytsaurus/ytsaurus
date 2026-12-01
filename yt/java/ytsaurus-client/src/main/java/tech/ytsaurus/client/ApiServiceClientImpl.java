@@ -151,7 +151,6 @@ import tech.ytsaurus.client.request.TablePartitionCookie;
 import tech.ytsaurus.client.request.TableReplicaMode;
 import tech.ytsaurus.client.request.TableReq;
 import tech.ytsaurus.client.request.TabletInfo;
-import tech.ytsaurus.client.request.TabletInfoReplica;
 import tech.ytsaurus.client.request.TransactionType;
 import tech.ytsaurus.client.request.TransactionalOptions;
 import tech.ytsaurus.client.request.TrimTable;
@@ -1030,21 +1029,9 @@ public class ApiServiceClientImpl implements ApiServiceClient, Closeable {
     public CompletableFuture<List<TabletInfo>> getTabletInfos(GetTabletInfos req) {
         return onStarted(req, RpcUtil.apply(
                 sendRequest(req, ApiServiceMethodTable.GET_TABLET_INFOS.createRequestBuilder(rpcOptions)),
-                response ->
-                        response.body().getTabletsList()
-                                .stream()
-                                .map(x -> {
-                                    List<TabletInfoReplica> replicas = x.getReplicasList().stream()
-                                            .map(o -> new TabletInfoReplica(
-                                                    RpcUtil.fromProto(o.getReplicaId()),
-                                                    o.getLastReplicationTimestamp(),
-                                                    ETableReplicaMode.forNumber(o.getMode()))
-                                            )
-                                            .collect(Collectors.toList());
-                                    return new TabletInfo(x.getTotalRowCount(), x.getTrimmedRowCount(),
-                                            x.getLastWriteTimestamp(), replicas);
-                                })
-                                .collect(Collectors.toList())));
+                response -> response.body().getTabletsList().stream()
+                        .map(TabletInfo::fromProto)
+                        .collect(Collectors.toList())));
     }
 
     @Override
