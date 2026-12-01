@@ -169,7 +169,7 @@ bool TCompositeElementMock::ShouldDistributeFreeVolumeAmongChildren() const
     return IntegralGuaranteesConfig_->ShouldDistributeFreeVolumeAmongChildren;
 }
 
-bool TCompositeElementMock::ShouldComputePromisedGuaranteeFairShare() const
+bool TCompositeElementMock::IsPromisedGuaranteeFairShareComputationEnabled() const
 {
     return PromisedGuaranteeFairShareComputationEnabled_;
 }

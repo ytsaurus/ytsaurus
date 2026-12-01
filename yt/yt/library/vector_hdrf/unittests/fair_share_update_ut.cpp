@@ -200,6 +200,8 @@ protected:
                     testOptions.EnableImprovedFairShareByFitFactorComputationDistributionGap,
                 .EnableFastFifoFairShareByFitFactorComputation =
                     testOptions.EnableFastFifoFairShareByFitFactorComputation,
+                .EnablePromisedGuaranteeFairShareForLeafPoolsComputation =
+                    testOptions.EnablePromisedGuaranteeFairShareForLeafPoolsComputation,
             },
             totalResourceLimits,
             testOptions.Now,
@@ -243,6 +245,7 @@ class TFairShareUpdateParametrizedTest
     : public TFairShareUpdateTest
     , public testing::WithParamInterface<bool>
 {
+protected:
     TTestFairShareUpdateOptions GetOptions() override
     {
         auto options = TTestFairShareUpdateOptions{};
@@ -810,6 +813,101 @@ TEST_P(TFairShareUpdateParametrizedTest, NestedPromisedGuaranteeFairSharePools)
         auto context = DoFairShareUpdate(totalResourceLimits, rootElement);
         EXPECT_FALSE(checkErrors(context.Errors));
     }
+}
+
+TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareForLeafPools)
+{
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+
+    auto rootElement = CreateRootElement();
+    auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
+    auto poolB = CreateSimplePool("poolB", /*strongGuaranteeCpu*/ 40.0);
+    auto poolB1 = CreateSimplePool("poolB1", /*strongGuaranteeCpu*/ 10.0);
+    auto poolC = CreateSimplePool("poolC", /*strongGuaranteeCpu*/ 20.0);
+    poolA->AttachParent(rootElement.Get());
+    poolB->AttachParent(rootElement.Get());
+    poolB1->AttachParent(poolB.Get());
+    poolC->AttachParent(rootElement.Get());
+
+    auto largeResourceDemand = totalResourceLimits;
+    auto operationA = CreateOperation(poolA.Get(), largeResourceDemand);
+    auto operationB1 = CreateOperation(poolB1.Get(), largeResourceDemand);
+
+    auto options = GetOptions();
+    options.EnablePromisedGuaranteeFairShareForLeafPoolsComputation = true;
+    DoFairShareUpdate(totalResourceLimits, rootElement, options);
+
+    const TResourceVector unit = {1.0, 1.0, 0.0, 1.0, 0.0};
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.3), poolA->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.3), operationA->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.1), poolB1->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.1), operationB1->Attributes().PromisedGuaranteeFairShare.Total);
+
+    // An empty pool is a leaf.
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.0), poolC->Attributes().PromisedGuaranteeFairShare.Total);
+
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.0), poolB->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.0), rootElement->Attributes().PromisedGuaranteeFairShare.Total);
+}
+
+TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareForLeafPoolsDisabledByDefault)
+{
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+
+    auto rootElement = CreateRootElement();
+    auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
+    poolA->AttachParent(rootElement.Get());
+
+    auto operationA = CreateOperation(poolA.Get(), totalResourceLimits);
+
+    TFairShareUpdateContext context(
+        TFairShareUpdateOptions{
+            .IntegralPoolCapacitySaturationPeriod = TDuration::Days(1),
+            .IntegralSmoothPeriod = TDuration::Minutes(1),
+            .EnableImprovedFairShareByFitFactorComputation = GetParam(),
+        },
+        totalResourceLimits,
+        TInstant::Now(),
+        std::nullopt);
+
+    rootElement->PreUpdate(totalResourceLimits);
+
+    TFairShareUpdateExecutor updateExecutor(rootElement, &context);
+    updateExecutor.Run();
+
+    const TResourceVector unit = {1.0, 1.0, 0.0, 1.0, 0.0};
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.0), poolA->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.0), operationA->Attributes().PromisedGuaranteeFairShare.Total);
+}
+
+TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareLeafPoolUnderMarkedPool)
+{
+    auto totalResourceLimits = CreateTotalResourceLimitsWith100CPU();
+
+    auto rootElement = CreateRootElement();
+    auto poolA = CreateSimplePool("poolA", /*strongGuaranteeCpu*/ 30.0);
+    auto poolA1 = CreateSimplePool("poolA1", /*strongGuaranteeCpu*/ 10.0);
+    poolA->AttachParent(rootElement.Get());
+    poolA1->AttachParent(poolA.Get());
+
+    poolA->SetPromisedGuaranteeFairShareComputationEnabled(true);
+
+    auto operationA1 = CreateOperation(poolA1.Get(), totalResourceLimits);
+
+    auto options = GetOptions();
+    options.EnablePromisedGuaranteeFairShareForLeafPoolsComputation = true;
+    auto context = DoFairShareUpdate(totalResourceLimits, rootElement, options);
+
+    // A leaf pool under an explicitly marked pool is covered by the subtree computation
+    // and must not be reported as a nested promised guarantee fair share pool.
+    for (const auto& error : context.Errors) {
+        EXPECT_FALSE(error.FindMatching(NVectorHdrf::EErrorCode::NestedPromisedGuaranteeFairSharePools));
+    }
+
+    const TResourceVector unit = {1.0, 1.0, 0.0, 1.0, 0.0};
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.3), poolA->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.3), poolA1->Attributes().PromisedGuaranteeFairShare.Total);
+    EXPECT_RV_NEAR(TResourceVector(unit * 0.3), operationA1->Attributes().PromisedGuaranteeFairShare.Total);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

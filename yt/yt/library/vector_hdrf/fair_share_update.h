@@ -219,7 +219,7 @@ public:
     virtual bool CanAcceptFreeVolume() const = 0;
     virtual bool ShouldDistributeFreeVolumeAmongChildren() const = 0;
 
-    virtual bool ShouldComputePromisedGuaranteeFairShare() const = 0;
+    virtual bool IsPromisedGuaranteeFairShareComputationEnabled() const = 0;
 
     virtual bool IsPriorityStrongGuaranteeAdjustmentEnabled() const = 0;
     virtual bool IsPriorityStrongGuaranteeAdjustmentDonorshipEnabled() const = 0;
@@ -231,6 +231,8 @@ private:
     std::vector<TElement*> SortedChildren_;
 
     std::optional<std::vector<TVectorPiecewiseLinearFunction>> ChildFairSharesByFitFactor_;
+
+    bool IsLeaf_ = false;
 
     void PrepareFairShareFunctions(TFairShareUpdateContext* context) override;
     void PrepareFairShareByFitFactor(TFairShareUpdateContext* context) override;
@@ -255,6 +257,7 @@ private:
     void ComputeAndSetFairShare(double suggestion, EFairShareType fairShareType, TFairShareUpdateContext* context) override;
     void ComputeAndSetFairShare(TResourceVector suggestedFairShare, EFairShareType fairShareType, TFairShareUpdateContext* context) override;
 
+    bool ShouldComputePromisedGuaranteeFairShare(const TFairShareUpdateContext* context) const;
     void ComputePromisedGuaranteeFairShare(TFairShareUpdateContext* context) override;
 
     void PrepareFifoPool();
@@ -387,6 +390,7 @@ struct TFairShareUpdateOptions
     bool EnableImprovedFairShareByFitFactorComputation = false;
     bool EnableImprovedFairShareByFitFactorComputationDistributionGap = false;
     bool EnableFastFifoFairShareByFitFactorComputation = false;
+    bool EnablePromisedGuaranteeFairShareForLeafPoolsComputation = false;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
