@@ -20,14 +20,12 @@ using NQueryClient::EBinaryOp;
 
 namespace {
 
-TOptionalLiteralValueWrapper TryCastToLiteralValue(const TExpressionList& exprList) noexcept
+TOptionalLiteralValueWrapper TryCastToLiteralValue(const TExpressionList& exprList)
 {
-    if (exprList.size() == 1) {
-        if (auto* typedExpr = exprList[0]->As<TLiteralExpression>()) {
-            return TOptionalLiteralValueWrapper(typedExpr->Value);
-        }
+    if (auto literal = TryExtractSingleLiteralValue(exprList)) {
+        return TOptionalLiteralValueWrapper(std::move(*literal));
     }
-    return TOptionalLiteralValueWrapper{};
+    return {};
 }
 
 ////////////////////////////////////////////////////////////////////////////////

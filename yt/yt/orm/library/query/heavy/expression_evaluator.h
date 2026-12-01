@@ -24,6 +24,9 @@ struct IExpressionEvaluator
     virtual TErrorOr<NQueryClient::TValue> Evaluate(
         const TNonOwningAttributePayload& attributePayload,
         const NTableClient::TRowBufferPtr& rowBuffer Y_LIFETIME_BOUND) const = 0;
+
+    //! A function context can retain state between evaluations.
+    virtual bool UsesFunctionContext() const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IExpressionEvaluator)
@@ -37,13 +40,15 @@ IExpressionEvaluatorPtr CreateExpressionEvaluator(
 IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(
     std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
     std::vector<TTypedAttributePath> typedAttributePaths,
-    EExpressionEvaluatorMode mode = EExpressionEvaluatorMode::SingleThread);
+    EExpressionEvaluatorMode mode = EExpressionEvaluatorMode::SingleThread,
+    const TExpressionFunctionRegistry* functions = nullptr);
 
 //! Shortcut for paths of type Any.
 IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(
     std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
     std::vector<NYPath::TYPath> attributePaths = {""},
-    EExpressionEvaluatorMode mode = EExpressionEvaluatorMode::SingleThread);
+    EExpressionEvaluatorMode mode = EExpressionEvaluatorMode::SingleThread,
+    const TExpressionFunctionRegistry* functions = nullptr);
 
 ////////////////////////////////////////////////////////////////////////////////
 

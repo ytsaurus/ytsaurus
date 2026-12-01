@@ -95,23 +95,27 @@ private:
 IFilterMatcherPtr CreateFilterMatcher(
     std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
     std::vector<TTypedAttributePath> typedAttributePaths,
-    EExpressionEvaluatorMode mode)
+    EExpressionEvaluatorMode mode,
+    const TExpressionFunctionRegistry* functions)
 {
     return New<TFilterMatcher>(CreateOrmExpressionEvaluator(
         std::move(parsedQuery),
         std::move(typedAttributePaths),
-        mode));
+        mode,
+        functions));
 }
 
 IFilterMatcherPtr CreateFilterMatcher(
     std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
     std::vector<TYPath> attributePaths,
-    EExpressionEvaluatorMode mode)
+    EExpressionEvaluatorMode mode,
+    const TExpressionFunctionRegistry* functions)
 {
     return New<TFilterMatcher>(CreateOrmExpressionEvaluator(
         std::move(parsedQuery),
         std::move(attributePaths),
-        mode));
+        mode,
+        functions));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
