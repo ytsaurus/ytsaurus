@@ -1015,7 +1015,7 @@ class TestErasureJournals(TestJournalsBase):
         set("//sys/@config/chunk_manager/enable_chunk_sealer", False)
 
         create("journal", "//tmp/j", attributes=self.JOURNAL_ATTRIBUTES["isa_lrc_12_2_2"])
-        write_journal("//tmp/j", PAYLOAD, journal_writer={"dont_close": True})
+        write_journal("//tmp/j", PAYLOAD, journal_writer={"dont_close": True, "dont_preallocate": True})
 
         chunk_ids = get("//tmp/j/@chunk_ids")
         chunk_id = chunk_ids[-1]
