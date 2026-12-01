@@ -238,6 +238,15 @@ class TestQueriesChyt(ClickHouseTestBase):
                 query.track()
             assert query.get_state() == "failed"
 
+    @authors("buyval01")
+    def test_empty_query(self, query_tracker):
+        with Clique(1, alias="*ch_alias"):
+            settings = {"clique": "ch_alias", "cluster": "primary"}
+            query = start_query("chyt", "", settings=settings)
+            with raises_yt_error("Query is empty"):
+                query.track()
+            assert query.get_state() == "failed"
+
     @authors("ivanzhukov", "gudqeit")
     def test_types(self, query_tracker):
         schema = [

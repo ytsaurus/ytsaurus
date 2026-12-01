@@ -315,6 +315,9 @@ private:
         if (!parseRes.second) {
             THROW_ERROR_EXCEPTION("Cannot parse and execute query part %Qv", parseRes.first);
         }
+        if (queries.empty()) {
+            THROW_ERROR_EXCEPTION("Query is empty");
+        }
 
         return queries;
     }

@@ -712,7 +712,7 @@ public:
         if (DB::CurrentThread::isInitialized()) {
             auto& status = DB::CurrentThread::get();
             const auto& context = status.getQueryContext();
-            if (context) {
+            if (context && context->getHostContext()) {
                 const auto* queryContext = GetQueryContext(context);
                 WriteToStderr("*** Current user: ");
                 WriteToStderr(queryContext->User);
