@@ -409,13 +409,17 @@ void TCompositeElement::UpdateCumulativeAttributes(TFairShareUpdateContext* cont
     Attributes().ResourceFlowRatio = GetSpecifiedResourceFlowRatio();
     Attributes().TotalResourceFlowRatio = Attributes().ResourceFlowRatio;
 
+    bool allChildrenAreOperations = true;
     for (int childIndex = 0; childIndex < GetChildCount(); ++childIndex) {
         auto* child = GetChild(childIndex);
         child->UpdateCumulativeAttributes(context);
 
         Attributes().TotalResourceFlowRatio += child->Attributes().TotalResourceFlowRatio;
         Attributes().TotalBurstRatio += child->Attributes().TotalBurstRatio;
+
+        allChildrenAreOperations &= child->IsOperation();
     }
+    IsLeaf_ = !IsRoot() && allChildrenAreOperations;
 
     TElement::UpdateCumulativeAttributes(context);
 
@@ -1263,9 +1267,15 @@ void TCompositeElement::ComputeAndSetFairShare(TResourceVector suggestedFairShar
     CheckFairShareFeasibility(fairShareType);
 }
 
+bool TCompositeElement::ShouldComputePromisedGuaranteeFairShare(const TFairShareUpdateContext* context) const
+{
+    return IsPromisedGuaranteeFairShareComputationEnabled() ||
+        (context->Options.EnablePromisedGuaranteeFairShareForLeafPoolsComputation && IsLeaf_);
+}
+
 void TCompositeElement::ComputePromisedGuaranteeFairShare(TFairShareUpdateContext* context)
 {
-    if (ShouldComputePromisedGuaranteeFairShare()) {
+    if (ShouldComputePromisedGuaranteeFairShare(context)) {
         if (context->Options.EnableImprovedFairShareByFitFactorComputation) {
             ComputeAndSetFairShare(FairShareBySuggestion_->ValueAt(0.0), EFairShareType::PromisedGuarantee, context);
         } else {
@@ -1300,10 +1310,10 @@ void TCompositeElement::ValidatePoolConfigs(TFairShareUpdateContext* context)
     // Restore flag.
     context->HasPriorityStrongGuaranteeAdjustmentDonorAncestor = hasDonorAncestor;
 
-    if (ShouldComputePromisedGuaranteeFairShare()) {
+    if (IsPromisedGuaranteeFairShareComputationEnabled()) {
         TCompositeElement* element = this;
         while (auto* parent = element->GetParentElement()) {
-            if (parent->ShouldComputePromisedGuaranteeFairShare()) {
+            if (parent->IsPromisedGuaranteeFairShareComputationEnabled()) {
                 context->NestedPromisedGuaranteeFairSharePools.push_back(this);
                 break;
             }

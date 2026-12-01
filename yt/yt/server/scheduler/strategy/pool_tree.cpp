@@ -2044,6 +2044,8 @@ private:
                                 config->EnableImprovedFairShareByFitFactorComputationDistributionGap,
                             .EnableFastFifoFairShareByFitFactorComputation =
                                 config->EnableFastFifoFairShareByFitFactorComputation,
+                            .EnablePromisedGuaranteeFairShareForLeafPoolsComputation =
+                                config->EnablePromisedGuaranteeFairShareForLeafPoolsComputation,
                         },
                         fairShareUpdateResult.ResourceLimits,
                         now,
@@ -3641,6 +3643,10 @@ private:
             .Item("probing").Value(element->GetRuntimeParameters()->Probing)
             .Item("offloading").Value(element->GetRuntimeParameters()->Offloading)
             .Item("starving_since").Value(element->GetStarvingSince())
+            .Item("below_fair_share_since").Value(element->GetBelowFairShareSince())
+            .Item("below_promised_guarantee_share_since").Value(element->GetBelowPromisedGuaranteeShareSince())
+            .Item("below_fair_share_without_tolerance_since").Value(element->GetBelowFairShareWithoutToleranceSince())
+            .Item("below_promised_guarantee_share_without_tolerance_since").Value(element->GetBelowPromisedGuaranteeShareWithoutToleranceSince())
             .Item("lightweight").Value(element->IsLightweight())
             .Item("is_gang").Value(element->IsGang())
             .Item("disk_request_media").DoListFor(element->DiskRequestMedia(), [&] (TFluentList fluent, int mediumIndex) {
@@ -3669,6 +3675,7 @@ private:
         // Also rethink which scalar fields should be exported to Orchid.
         fluent
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "scheduling_status", element->GetStatus())
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "scheduling_status_without_tolerance", element->GetStatusWithoutTolerance())
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "starvation_status", element->GetStarvationStatus())
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(
                 filter,
@@ -3763,6 +3770,11 @@ private:
                 filter,
                 "detailed_dominant_promised_guarantee_fair_share",
                 std::bind(&SerializeDominant, std::cref(attributes.PromisedGuaranteeFairShare), std::placeholders::_1))
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "promised_guarantee_deficit_share", element->PostUpdateAttributes().PromisedGuaranteeDeficitShare)
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(
+                filter,
+                "promised_guarantee_deficit_resources",
+                element->GetTotalResourceLimits() * element->PostUpdateAttributes().PromisedGuaranteeDeficitShare)
 
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "estimated_guarantee_share", attributes.EstimatedGuaranteeShare)
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "dominant_estimated_guarantee_share", MaxComponent(attributes.EstimatedGuaranteeShare))

@@ -5156,6 +5156,207 @@ class TestGuaranteePriorityScheduling(YTEnvSetup):
 ##################################################################
 
 
+class TestPromisedGuaranteeFairShareForLeafPools(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 1
+
+    DELTA_SCHEDULER_CONFIG = {
+        "scheduler": {
+            "fair_share_update_period": 100,
+        }
+    }
+
+    DELTA_NODE_CONFIG = {
+        "job_resource_manager": {
+            "resource_limits": {
+                "user_slots": 4,
+                "cpu": 4,
+            }
+        }
+    }
+
+    def setup_method(self, method):
+        super(TestPromisedGuaranteeFairShareForLeafPools, self).setup_method(method)
+        # Tests rely on the guaranteed operation staying pending with zero usage; pin the
+        # starvation timeout so preemption never hands it the guarantee mid-test.
+        update_pool_tree_config_option("default", "fair_share_starvation_timeout", 100000)
+
+    @authors("yaishenka")
+    def test_leaf_pools(self):
+        update_pool_tree_config_option(
+            "default", "compute_promised_guarantee_fair_share_for_leaf_pools", True,
+        )
+
+        create_pool("leaf", attributes={"strong_guarantee_resources": {"cpu": 3.0}})
+        create_pool("parent", attributes={"strong_guarantee_resources": {"cpu": 1.0}})
+        create_pool(
+            "child", parent_name="parent", attributes={"strong_guarantee_resources": {"cpu": 1.0}},
+        )
+
+        leaf_op = run_sleeping_vanilla(
+            job_count=4, task_patch={"cpu_limit": 1.0}, spec={"pool": "leaf"},
+        )
+        child_op = run_sleeping_vanilla(
+            job_count=2, task_patch={"cpu_limit": 1.0}, spec={"pool": "child"},
+        )
+
+        def promised_total_cpu(path):
+            return get(path + "/detailed_promised_guarantee_fair_share/total/cpu", default=None)
+
+        # Leaf pools and their operations get the promised guarantee fair share.
+        wait(lambda: are_almost_equal(promised_total_cpu(scheduler_orchid_pool_path("leaf")), 0.75))
+        wait(
+            lambda: are_almost_equal(
+                promised_total_cpu(scheduler_orchid_operation_path(leaf_op.id)), 0.75,
+            )
+        )
+        wait(
+            lambda: are_almost_equal(promised_total_cpu(scheduler_orchid_pool_path("child")), 0.25)
+        )
+        wait(
+            lambda: are_almost_equal(
+                promised_total_cpu(scheduler_orchid_operation_path(child_op.id)), 0.25,
+            )
+        )
+
+        # A non-leaf pool without the explicit mark is not covered.
+        wait(
+            lambda: are_almost_equal(promised_total_cpu(scheduler_orchid_pool_path("parent")), 0.0)
+        )
+
+    @authors("yaishenka")
+    def test_promised_guarantee_deficit_share(self):
+        update_pool_tree_config_option(
+            "default", "compute_promised_guarantee_fair_share_for_leaf_pools", True,
+        )
+
+        create_pool("leaf", attributes={"strong_guarantee_resources": {"cpu": 3.0}})
+        create_pool("other")
+
+        # Fill the node so that the guaranteed operation stays pending with zero usage.
+        greedy_op = run_sleeping_vanilla(
+            job_count=4, task_patch={"cpu_limit": 1.0}, spec={"pool": "other"},
+        )
+        wait(
+            lambda: get(
+                scheduler_orchid_operation_path(greedy_op.id) + "/resource_usage/cpu", default=None,
+            ) == 4.0
+        )
+
+        leaf_op = run_sleeping_vanilla(
+            job_count=4, task_patch={"cpu_limit": 1.0}, spec={"pool": "leaf"},
+        )
+
+        def deficit_cpu(path):
+            return get(path + "/promised_guarantee_deficit_share/cpu", default=None)
+
+        # The pending operation's deficit equals its whole promised guarantee share.
+        wait(
+            lambda: are_almost_equal(deficit_cpu(scheduler_orchid_operation_path(leaf_op.id)), 0.75)
+        )
+        wait(lambda: are_almost_equal(deficit_cpu(scheduler_orchid_pool_path("leaf")), 0.75))
+
+        # The greedy operation has no promised guarantee, hence no deficit.
+        wait(lambda: are_almost_equal(deficit_cpu(scheduler_orchid_pool_path("other")), 0.0))
+        wait(
+            lambda: are_almost_equal(
+                deficit_cpu(scheduler_orchid_operation_path(greedy_op.id)), 0.0,
+            )
+        )
+
+    @authors("yaishenka")
+    def test_below_promised_guarantee_share_status(self):
+        update_pool_tree_config_option(
+            "default", "compute_promised_guarantee_fair_share_for_leaf_pools", True,
+        )
+
+        create_pool("leaf", attributes={"strong_guarantee_resources": {"cpu": 3.0}})
+        create_pool("other")
+
+        # Fill the node so that the guaranteed operation stays pending with zero usage.
+        greedy_op = run_sleeping_vanilla(
+            job_count=4, task_patch={"cpu_limit": 1.0}, spec={"pool": "other"},
+        )
+        wait(
+            lambda: get(
+                scheduler_orchid_operation_path(greedy_op.id) + "/resource_usage/cpu", default=None,
+            ) == 4.0
+        )
+
+        leaf_op = run_sleeping_vanilla(
+            job_count=4, task_patch={"cpu_limit": 1.0}, spec={"pool": "leaf"},
+        )
+
+        leaf_op_path = scheduler_orchid_operation_path(leaf_op.id)
+
+        # The new status is disabled by default: the pending operation is merely below fair share.
+        wait(lambda: get(leaf_op_path + "/scheduling_status", default=None) == "below_fair_share")
+        wait(
+            lambda: get(leaf_op_path + "/scheduling_status_without_tolerance", default=None)
+            == "below_fair_share"
+        )
+        wait(lambda: isinstance(get(leaf_op_path + "/below_fair_share_since", default=None), str))
+        wait(
+            lambda: isinstance(
+                get(leaf_op_path + "/below_fair_share_without_tolerance_since", default=None), str,
+            )
+        )
+        assert not isinstance(get(leaf_op_path + "/below_promised_guarantee_share_since"), str)
+        assert not isinstance(
+            get(leaf_op_path + "/below_promised_guarantee_share_without_tolerance_since"), str,
+        )
+
+        update_pool_tree_config_option("default", "use_below_promised_guarantee_share_status", True)
+
+        wait(
+            lambda: get(leaf_op_path + "/scheduling_status", default=None)
+            == "below_promised_guarantee_share"
+        )
+        wait(
+            lambda: get(leaf_op_path + "/scheduling_status_without_tolerance", default=None)
+            == "below_promised_guarantee_share"
+        )
+        wait(lambda: isinstance(get(leaf_op_path + "/below_fair_share_since", default=None), str))
+        wait(
+            lambda: isinstance(
+                get(leaf_op_path + "/below_promised_guarantee_share_since", default=None), str,
+            )
+        )
+        wait(
+            lambda: isinstance(
+                get(
+                    leaf_op_path + "/below_promised_guarantee_share_without_tolerance_since",
+                    default=None,
+                ),
+                str,
+            )
+        )
+        wait(
+            lambda: get(
+                scheduler_orchid_pool_path("leaf") + "/scheduling_status_without_tolerance",
+                default=None,
+            ) == "below_promised_guarantee_share"
+        )
+
+        # The greedy operation is not below its promised guarantee: its usage meets its demand
+        # and it has no promised guarantee fair share.
+        greedy_op_path = scheduler_orchid_operation_path(greedy_op.id)
+        wait(lambda: get(greedy_op_path + "/scheduling_status", default=None) == "normal")
+        wait(
+            lambda: get(greedy_op_path + "/scheduling_status_without_tolerance", default=None)
+            == "normal"
+        )
+        assert not isinstance(get(greedy_op_path + "/below_promised_guarantee_share_since"), str)
+        assert not isinstance(
+            get(greedy_op_path + "/below_promised_guarantee_share_without_tolerance_since"), str,
+        )
+
+
+##################################################################
+
+
 class TestMinSpareResources(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1
