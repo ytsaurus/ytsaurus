@@ -586,8 +586,6 @@ struct TSortedDynamicRowRef
     TLockMask LockMask;
 };
 
-using TOrderedDynamicRowRef = TDynamicRowRef<TOrderedDynamicStore, TOrderedStoreManager, TOrderedDynamicRow>;
-
 ////////////////////////////////////////////////////////////////////////////////
 
 DEFINE_ENUM(EWritePhase,
