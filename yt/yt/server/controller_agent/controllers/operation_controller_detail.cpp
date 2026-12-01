@@ -7974,9 +7974,11 @@ void TOperationControllerBase::GetUserFilesAttributes()
     if (validateBaseLayerMedium) {
         auto req = TYPathProxy::Get(BaseLayer_->GetObjectIdPath() + "/@");
         SetTransactionId(req, *BaseLayer_->TransactionId);
-        ToProto(req->mutable_attributes()->mutable_keys(), std::vector<std::string>{
-            "primary_medium",
-        });
+        ToProto(
+            req->mutable_attributes()->mutable_keys(),
+            std::vector<std::string>{
+                "primary_medium",
+            });
         batchReq->AddRequest(req, "get_base_layer_attributes");
     }
 
