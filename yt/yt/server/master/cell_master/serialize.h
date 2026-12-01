@@ -261,6 +261,7 @@ DEFINE_ENUM(EMasterReign,
     ((CleanupCrossCellCopyCompats_27_1)                             (3405))  // h0pless
     ((FilteredDataNodeMediumDirectory)                              (3406))  // aleksandra-zh
     ((ForbidNonExternalSequoiaChunkOwners)                          (3407))  // babenko
+    ((FixSecondaryIndexMovementFlag)                                (3408))  // sabdenovch
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");
