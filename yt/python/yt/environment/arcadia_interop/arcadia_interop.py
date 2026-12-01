@@ -8,6 +8,7 @@ import os
 import fcntl
 import time
 import shutil
+import sys
 import logging
 import subprocess
 
@@ -189,7 +190,9 @@ def prepare_yt_binaries(destination,
         if copy_ytserver_all:
             os.link(ytserver_all, dst_path)
         else:
-            os.symlink(ytserver_all, dst_path)
+            packaged = os.path.join(os.path.dirname(ytserver_all), os.path.basename(dst_path))
+            use_packaged = sys.platform == "darwin" and component in ("exec", "job-proxy", "tools")
+            os.symlink(packaged if use_packaged and os.path.isfile(packaged) else ytserver_all, dst_path)
 
     if need_suid:
         insert_sudo_wrapper(destination, binary_root=binary_root)

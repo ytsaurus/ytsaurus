@@ -9,7 +9,8 @@ from yt.environment.helpers import (
 )
 from yt.wrapper.constants import LOCAL_MODE_URL_PATTERN
 from yt.wrapper.common import generate_uuid, GB, MB
-from yt.common import YtError, require, is_process_alive, get_fqdn
+from yt.common import YtError, require, is_process_alive
+from .platform_config import apply_platform_defaults
 
 
 import yt.yson as yson
@@ -239,7 +240,7 @@ def start(master_count=1,
     sandbox_path = os.path.join(path, sandbox_id)
     sandbox_tmpfs_path = os.path.join(tmpfs_path, sandbox_id) if tmpfs_path else None
 
-    watcher_config = _load_config(watcher_config)
+    watcher_config = dict(_load_config(watcher_config))
 
     if jobs_resource_limits is None:
         jobs_resource_limits = {
@@ -327,7 +328,7 @@ def start(master_count=1,
         jobs_resource_limits=jobs_resource_limits,
         node_port_set_size=node_port_set_size,
         listen_port_pool=listen_port_pool,
-        fqdn=fqdn or get_fqdn(),
+        fqdn=fqdn,
         optimize_config=True,
         node_memory_limit_addition=500*MB + 200*MB + 500*MB,
         primary_cell_tag=cell_tag,
@@ -349,6 +350,8 @@ def start(master_count=1,
         enable_multidaemon=enable_multidaemon,
         tcmalloc_profile_sampling_rate=tcmalloc_profile_sampling_rate,
     )
+
+    apply_platform_defaults(yt_config, watcher_config)
 
     environment = YTInstance(
         sandbox_path,
