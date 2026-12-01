@@ -6,6 +6,8 @@
 
 #include <contrib/ydb/library/actors/testlib/test_runtime.h>
 
+#include <library/cpp/svnversion/svnversion.h>
+
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <library/cpp/yson/node/node_io.h>
@@ -14,6 +16,28 @@ using namespace NActors;
 using namespace NYql;
 
 Y_UNIT_TEST_SUITE(TCoordinationHelperTest) {
+    Y_UNIT_TEST(RevisionUsesProgramHashUnlessOverridden)
+    {
+        for (const TString& revision : {TString{}, TString{"debug-revision"}}) {
+            NProto::TDqConfig::TYtCoordinator config;
+            config.SetLockType("dummy");
+            if (!revision.empty()) {
+                config.SetRevision(revision);
+            }
+            const auto coordinator = CreateCoordiantionHelper(
+                config,
+                /*schedulerConfig*/ {},
+                /*role*/ "worker_node",
+                /*interconnectPort*/ 31002,
+                "qtworker.example.test",
+                "192.0.2.1");
+
+            UNIT_ASSERT_VALUES_EQUAL(
+                coordinator->GetRevision(),
+                revision.empty() ? TString{GetProgramHash()} : revision);
+        }
+    }
+
     Y_UNIT_TEST(LockUsesHostnameByDefaultAndIpWhenRequested) {
         for (const auto& [ip, grpcHost] : TVector<std::pair<TString, TString>>{
                  {"2001:db8::1", "[2001:db8::1]"},

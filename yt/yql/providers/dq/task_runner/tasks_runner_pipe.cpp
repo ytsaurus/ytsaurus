@@ -2267,7 +2267,7 @@ public:
         , Env(options.Env)
         , Revision(options.Revision
             ? *options.Revision
-            : GetProgramCommitId())
+            : GetProgramHash())
         , Counters(std::make_shared<TPipeFactoryCounters>(
               options.Counters ? options.Counters : MakeIntrusive<NMonitoring::TDynamicCounters>()))
         , ProcessHolder(Counters)
