@@ -3791,6 +3791,8 @@ void TTablet::OnDynamicConfigChanged(
         store->OnDynamicConfigChanged(oldConfig, newConfig);
     }
 
+    HunkLockManager_->OnDynamicConfigChanged(oldConfig, newConfig);
+
     if (Settings_.MountConfig->ProfilingMode == EDynamicTableProfilingMode::Tag &&
         oldConfig->ProfilingTagExportMode != newConfig->ProfilingTagExportMode)
     {
