@@ -41,7 +41,7 @@ public:
 
     void UpdateCommittedStoreRowCount() override;
 
-    TOrderedDynamicRowRef WriteRow(
+    void WriteRow(
         TUnversionedRow row,
         TWriteContext* context);
 
