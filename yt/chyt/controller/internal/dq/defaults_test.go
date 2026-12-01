@@ -128,10 +128,12 @@ func TestDefaultSpecletSnapshotYSONNumbers(t *testing.T) {
 }
 
 func TestCoordinatorAndArtifactPrefixes(t *testing.T) {
-	controller := &Controller{cluster: "pythia", config: defaultSpecletConfig()}
+	controller := &Controller{root: "//sys/strawberry/dq", cluster: "pythia", config: defaultSpecletConfig()}
 	for _, tc := range []struct{ options, coordinatorPrefix, backendPrefix, uploadPrefix string }{
-		{`{yt_coordinator_prefix="";}`, "//dq/artifacts", "//dq/artifacts", "//dq/artifacts"},
-		{`{yt_prefix="//custom/artifacts"; yt_coordinator_prefix=""; coordinator={prefix="//custom/coordination";};}`, "//custom/coordination", "//custom/artifacts", "//custom/artifacts"},
+		{`{}`, "//dq/cliques/alias", "//dq/cliques/alias", "//dq/artifacts"},
+		{`{yt_prefix=#;}`, "//dq/cliques/alias", "//dq/cliques/alias", ""},
+		{`{yt_coordinator_prefix="";}`, "//sys/strawberry/dq/alias", "//sys/strawberry/dq/alias", "//dq/artifacts"},
+		{`{yt_prefix="//custom/artifacts"; yt_coordinator_prefix=""; coordinator={prefix="//custom/coordination";};}`, "//custom/coordination", "//sys/strawberry/dq/alias", "//custom/artifacts"},
 		{`{backend={upload_prefix="//custom/uploads";};}`, "//dq/cliques/alias", "//dq/cliques/alias", "//custom/uploads"},
 		{`{yt_prefix=#; yt_coordinator_prefix=#; coordinator={prefix="//coordinator";}; backend={prefix="//backend";};}`, "//coordinator", "//backend", ""},
 	} {
@@ -145,12 +147,30 @@ func TestCoordinatorAndArtifactPrefixes(t *testing.T) {
 		backend := config["backend"].(map[string]any)
 		require.Equal(t, tc.coordinatorPrefix, coordinator["prefix"])
 		require.Equal(t, tc.backendPrefix, backend["prefix"])
-		if tc.uploadPrefix == "" {
-			require.NotContains(t, backend, "upload_prefix")
-		} else {
-			require.Equal(t, tc.uploadPrefix, backend["upload_prefix"])
+		require.Equal(t, tc.uploadPrefix, backend["upload_prefix"])
+	}
+}
+
+func TestDefaultCoordinatorPrefix(t *testing.T) {
+	controller := &Controller{root: "//custom/strawberry/dq", cluster: "pythia"}
+	parsed, err := controller.ParseSpeclet(yson.RawValue(`{}`))
+	require.NoError(t, err)
+	content, err := controller.buildServiceConfig(parsed.(Speclet), "clique", "robot-dq")
+	require.NoError(t, err)
+	var config map[string]any
+	require.NoError(t, yson.Unmarshal(content, &config))
+	require.Equal(t, "//custom/strawberry/dq/clique", config["coordinator"].(map[string]any)["prefix"])
+	require.Equal(t, "//custom/strawberry/dq/clique", config["backend"].(map[string]any)["prefix"])
+	require.Equal(t, "", config["backend"].(map[string]any)["upload_prefix"])
+	for _, group := range controller.DescribeOptions(parsed) {
+		for _, option := range group.Options {
+			if option.Name == "yt_coordinator_prefix" {
+				require.Equal(t, "//custom/strawberry/dq", option.DefaultValue)
+				return
+			}
 		}
 	}
+	t.Fatal("yt_coordinator_prefix option is missing")
 }
 
 func TestDefaultSpecletValidation(t *testing.T) {
