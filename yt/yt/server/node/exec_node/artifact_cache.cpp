@@ -609,6 +609,7 @@ public:
                         YT_TLOG_WARNING("Error extracting registered chunk")
                             .With(optionalDescriptor);
                     }
+
                     cacheEventState->CacheEventType = ECacheEventType::Miss;
                     DoDownloadArtifact(std::move(cookie), key, artifactDownloadContext, chunkReadOptions, Logger);
                 }
