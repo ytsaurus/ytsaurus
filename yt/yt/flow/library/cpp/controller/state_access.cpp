@@ -162,6 +162,8 @@ TControllerExternalStateBundle BuildControllerExternalStateBundle(
 
     auto resourceManagerContext = New<TResourceManagerContext>();
     resourceManagerContext->PipelineAuthenticator = authenticator;
+    resourceManagerContext->ClientsCache = clientsCache;
+    resourceManagerContext->PipelinePath = pipelinePath;
     resourceManagerContext->Logger = logger;
     resourceManagerContext->Profiler = NProfiling::TProfiler{};
     resourceManagerContext->StatusProfiler = statusProfiler;
