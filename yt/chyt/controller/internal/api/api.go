@@ -337,7 +337,15 @@ func (a *API) validateDiskRequestOption(ctx context.Context, value any) error {
 		if err := validateString(value); err != nil {
 			return err
 		}
-		return a.CheckPermissionToAccount(ctx, value.(string))
+		if err := a.CheckPermissionToAccount(ctx, value.(string)); err != nil {
+			return err
+		}
+	}
+	if value := request["medium_name"]; value != nil {
+		if err := validateString(value); err != nil {
+			return err
+		}
+		return a.CheckPermissionToMedium(ctx, value.(string))
 	}
 	return nil
 }
@@ -346,11 +354,21 @@ func (a *API) CheckPermissionToAccount(ctx context.Context, account string) erro
 	if account == "" {
 		return fmt.Errorf("account must not be empty")
 	}
+	return a.checkResourceUsePermission(ctx, "account", account, ypath.Path("//sys/accounts").Child(account))
+}
+
+func (a *API) CheckPermissionToMedium(ctx context.Context, medium string) error {
+	if medium == "" {
+		return fmt.Errorf("disk_request.medium_name must not be empty")
+	}
+	return a.checkResourceUsePermission(ctx, "medium", medium, ypath.Path("//sys/media").Child(medium))
+}
+
+func (a *API) checkResourceUsePermission(ctx context.Context, resource, name string, path ypath.Path) error {
 	user, err := getUser(ctx)
 	if err != nil {
 		return err
 	}
-	path := ypath.Path("//sys/accounts").Child(account)
 	users := []string{user}
 	if a.cfg.RobotUsername != "" && a.cfg.RobotUsername != user {
 		users = append(users, a.cfg.RobotUsername)
@@ -361,7 +379,7 @@ func (a *API) CheckPermissionToAccount(ctx context.Context, account string) erro
 			return err
 		}
 		if response.Action != yt.ActionAllow {
-			return yterrors.Err(fmt.Sprintf("use permission to account %q denied for user %q", account, subject), yterrors.CodeAuthorizationError)
+			return yterrors.Err(fmt.Sprintf("use permission to %s %q denied for user %q", resource, name, subject), yterrors.CodeAuthorizationError)
 		}
 	}
 	return nil
