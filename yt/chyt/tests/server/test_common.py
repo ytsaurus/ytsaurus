@@ -48,7 +48,9 @@ class TestClickHouseCommon(ClickHouseTestBase):
         def match(row):
             return row["initial_query_id"] == query_id and row["is_initial_query"] == 0 and row["type"] == "QueryFinish"
 
-        wait(lambda: len([r for r in read_table(query_log_path) if match(r)]) > 0)
+        wait(
+            lambda: sum(match(row) for row in read_table(query_log_path)) >= expected_queries_count
+        )
 
         rows = [r for r in read_table(query_log_path) if match(r)]
         assert (len(rows) == expected_queries_count)
@@ -862,7 +864,7 @@ class TestClickHouseCommon(ClickHouseTestBase):
     @authors("max42", "dakovalkov", "evgenstf")
     @pytest.mark.parametrize("remove_method", ["yt", "chyt"])
     def test_schema_caching(self, remove_method):
-        patch = get_object_attribute_cache_config(2000, 2000, None, None)
+        patch = get_object_attribute_cache_config(10_000, 10_000, None, None)
 
         with Clique(1, config_patch=patch) as clique:
             create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -879,9 +881,7 @@ class TestClickHouseCommon(ClickHouseTestBase):
             assert cached_description == old_description
             create("table", "//tmp/t", attributes={"schema": [{"name": "b", "type": "int64"}]})
             write_table("//tmp/t", [{"b": 1}])
-            time.sleep(5)
-            new_description = clique.make_query('describe "//tmp/t"')
-            assert new_description[0]["name"] == "b"
+            wait(lambda: clique.make_query('describe "//tmp/t"')[0]["name"] == "b")
 
     @authors("dakovalkov")
     def test_cache_auto_update(self):

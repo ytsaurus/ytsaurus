@@ -8,6 +8,10 @@ IF (SANITIZER_TYPE)
     REQUIREMENTS(
         cpu:24
     )
+ELSE()
+    REQUIREMENTS(
+        ram:24
+    )
 ENDIF()
 
 PEERDIR(

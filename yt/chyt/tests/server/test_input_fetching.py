@@ -2234,4 +2234,4 @@ class TestInferReadRangeSequoia(TestInferReadRange):
 
 @enable_sequoia
 class TestInputFetchingYPathSequoia(TestInputFetchingYPath):
-    pass
+    NUM_TEST_PARTITIONS = 3

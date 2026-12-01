@@ -294,4 +294,4 @@ class TestQueryLog(ClickHouseTestBase):
 
 @enable_sequoia
 class TestQueryLogSequoia(TestQueryLog):
-    pass
+    NUM_TEST_PARTITIONS = 2

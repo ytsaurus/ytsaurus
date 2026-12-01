@@ -522,9 +522,7 @@ class TestChytEngineProgress(ClickHouseTestBase):
         return self.QUERY_QUEUE.get()
 
     @authors("buyval01")
-    # TODO(buyval01): CHYT-1369
-    # @pytest.mark.parametrize("wait_progress_finish", [True, False])
-    @pytest.mark.parametrize("wait_progress_finish", [False])
+    @pytest.mark.parametrize("wait_progress_finish", [True, False])
     @pytest.mark.parametrize("enable_pull_mode", [False, True])
     def test_simple(self, query_tracker, wait_progress_finish, enable_pull_mode):
         create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -551,6 +549,7 @@ class TestChytEngineProgress(ClickHouseTestBase):
             assert not self.QUERY_FAILED.is_set()
 
             while True:
+                query_finished = self.QUERY_FINISHED.is_set()
                 progress = query.get(attributes=["progress"])["progress"]
                 assert progress.get("queries_count") == 1
                 progress = progress["progress"][0]
@@ -566,12 +565,13 @@ class TestChytEngineProgress(ClickHouseTestBase):
                     updates_count += 1
 
                 previous_total_progress = total_progress
-                if self.QUERY_FINISHED.is_set():
+                if query_finished:
                     break
                 time.sleep(0.5)
 
             if wait_progress_finish:
                 wait(lambda: self.get_query_progress(query)["progress"][0]["total_progress"]["finished"])
+                previous_total_progress = self.get_query_progress(query)["progress"][0]["total_progress"]
 
             assert updates_count > 0
             assert previous_total_progress["read_rows"] == previous_total_progress["total_rows_to_read"]

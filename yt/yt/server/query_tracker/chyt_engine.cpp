@@ -342,7 +342,12 @@ private:
             YT_UNUSED_FUTURE(progressPollerExecutor->Stop());
         }));
 
-        return WaitFor(rsp).ValueOrThrow();
+        auto result = WaitFor(rsp);
+        WaitFor(progressPollerExecutor->Stop())
+            .ThrowOnError();
+        PollQueryProgress(proxy, instanceChannel->GetEndpointDescription());
+
+        return result.ValueOrThrow();
     }
 
     void PollQueryProgress(TQueryServiceProxy coordinator, std::string endpoint)

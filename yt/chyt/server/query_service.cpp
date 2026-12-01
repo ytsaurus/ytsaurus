@@ -151,6 +151,10 @@ private:
             BuildPipeline(TString(queries[i]));
             ProcessPipeline();
         }
+
+        if (!queries.empty()) {
+            GetQueryContext(QueryContext_)->Finish();
+        }
     }
 
     void SetNextQueryId(TQueryId queryId)
