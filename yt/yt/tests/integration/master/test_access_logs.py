@@ -719,9 +719,11 @@ class TestAccessLog(YTEnvSetup):
         # Reads new logs and adds them to LOADED_LOGS.
         self._validate_entries_against_log([])
 
-        # Cleaning LOADED_LOGS is used as a barrier to previous logs
+        # Dropping loaded lines is used as a barrier to previous logs
         # to check that Revise is logged after the insert.
-        self.LOADED_LOGS = {}
+        # NB: partial tails must be kept since log file offsets are shared across tests.
+        for loaded_log in self.LOADED_LOGS.values():
+            loaded_log["lines"] = []
 
         old_content_revision = get(f"#{table_id}/@content_revision", driver=driver)
         insert_rows("//tmp/access_log/table", [{"key": 0, "value": "0"}])
