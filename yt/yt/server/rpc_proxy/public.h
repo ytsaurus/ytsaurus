@@ -1,6 +1,6 @@
 #pragma once
 
-#include <yt/yt/server/lib/rpc_proxy/public.h>
+#include <yt/yt/server/lib/api_service/public.h>
 
 namespace NYT::NRpcProxy {
 

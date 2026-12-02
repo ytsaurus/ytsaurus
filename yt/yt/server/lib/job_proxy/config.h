@@ -4,7 +4,7 @@
 
 #include <yt/yt/server/lib/misc/config.h>
 
-#include <yt/yt/server/lib/rpc_proxy/config.h>
+#include <yt/yt/server/lib/api_service/config.h>
 
 #include <yt/yt/ytlib/auth/config.h>
 

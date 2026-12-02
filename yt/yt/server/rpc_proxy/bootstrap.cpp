@@ -7,10 +7,10 @@
 #include "dynamic_config_manager.h"
 #include "query_corpus_reporter.h"
 
-#include <yt/yt/server/lib/rpc_proxy/api_service.h>
-#include <yt/yt/server/lib/rpc_proxy/profilers.h>
-#include <yt/yt/server/lib/rpc_proxy/private.h>
-#include <yt/yt/server/lib/rpc_proxy/proxy_coordinator.h>
+#include <yt/yt/server/lib/api_service/api_service.h>
+#include <yt/yt/server/lib/api_service/profilers.h>
+#include <yt/yt/server/lib/api_service/private.h>
+#include <yt/yt/server/lib/api_service/proxy_coordinator.h>
 
 #include <yt/yt/server/lib/shuffle_server/shuffle_service.h>
 
