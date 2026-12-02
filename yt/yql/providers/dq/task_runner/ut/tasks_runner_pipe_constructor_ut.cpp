@@ -7,8 +7,11 @@
 #include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_serialization.h>
 
+#include <yql/essentials/utils/failure_injector/failure_injector.h>
+
 #include <util/datetime/base.h>
 
+#include <util/folder/path.h>
 #include <util/folder/tempdir.h>
 
 #include <util/generic/scope.h>
@@ -23,6 +26,7 @@
 
 #include <cerrno>
 #include <csignal>
+#include <exception>
 #include <stdexcept>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -198,6 +202,53 @@ void CheckConstructorCleanup(
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPipeTaskRunnerConstructorTest) {
+#ifdef _linux_
+    SIMPLE_UNIT_FORKED_TEST(FailedStreamSetupClosesPipesBeforeFork)
+    {
+        const TTempDir directory;
+        auto factory = CreatePipeFactory(TPipeFactoryOptions{
+            .ExecPath = "/bin/true",
+            .FileCache = MakeIntrusive<TStartedExecutorFileCache>(directory.Name(), directory.Path() / "pid"),
+            .MaxProcesses = 0,
+        });
+        const auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__);
+        NDqProto::TDqTask task;
+
+        TFailureInjector::Activate();
+        TFailureInjector::Set("dq_pipe_runner_stream_setup", /*skip*/ 0, /*countOfFails*/ 1);
+
+        const TFsPath fdDirectory("/proc/self/fd");
+        TVector<TString> openFdsBefore;
+        fdDirectory.ListNames(openFdsBefore);
+
+        std::exception_ptr launchError;
+        try {
+            factory->GetOld(alloc, NDq::TDqTaskSettings(&task));
+        } catch (...) {
+            launchError = std::current_exception();
+        }
+
+        int status = 0;
+        pid_t childPid;
+        do {
+            childPid = waitpid(-1, &status, 0);
+        } while (childPid == -1 && errno == EINTR);
+        const int waitError = errno;
+
+        TVector<TString> openFdsAfter;
+        fdDirectory.ListNames(openFdsAfter);
+
+        UNIT_ASSERT(launchError);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            std::rethrow_exception(launchError),
+            yexception,
+            "Injected pipe runner stream setup failure");
+        UNIT_ASSERT_VALUES_EQUAL(openFdsAfter.size(), openFdsBefore.size());
+        UNIT_ASSERT_VALUES_EQUAL(childPid, -1);
+        UNIT_ASSERT_VALUES_EQUAL(waitError, ECHILD);
+    }
+#endif
+
     Y_UNIT_TEST(TaskMetaFailureKillsAndReapsExecutor)
     {
         NDqProto::TDqTask task;
