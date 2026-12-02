@@ -266,6 +266,19 @@ DEFINE_REFCOUNTED_TYPE(IPersistentChunkPool)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct IChunkPoolWithRemainingInputAccess
+    : public virtual IChunkPool
+{
+    //! Teleports all remaining input, then discards it from the pool.
+    //! Mapped slices must be teleportable. Sampling must be disabled.
+    //! Previously issued input cookies remain valid for Suspend() and Resume().
+    virtual void TeleportRemainingChunks(const TInputChunkMappingPtr& chunkMapping) = 0;
+};
+
+DEFINE_REFCOUNTED_TYPE(IChunkPoolWithRemainingInputAccess)
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct IMultiChunkPool
     : public virtual IMultiChunkPoolInput
     , public virtual IMultiChunkPoolOutput

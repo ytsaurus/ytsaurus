@@ -787,6 +787,9 @@ struct TAutoMergeConfig
 
     ESingleChunkTeleportStrategy SingleChunkTeleportStrategy;
 
+    //! On forced completion, teleport unmerged chunks to output tables.
+    bool EnableTeleportRemainingChunks;
+
     REGISTER_YSON_STRUCT(TAutoMergeConfig);
 
     static void Register(TRegistrar registrar);

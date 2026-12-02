@@ -135,6 +135,9 @@ public:
     NTableClient::TChunkStripeStatisticsVector GetApproximateStripeStatistics() const;
 
     const TChunkStripeListPtr& GetStripeList(IChunkPoolOutput::TCookie cookie) const;
+    bool IsRemainingInput(IChunkPoolInput::TCookie inputCookie) const;
+
+    void DiscardPendingJobs();
 
     void InvalidateAllJobs();
 

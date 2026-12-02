@@ -1,6 +1,7 @@
 #include "unordered_chunk_pool.h"
 
 #include "helpers.h"
+#include "input_chunk_mapping.h"
 #include "job_size_adjuster.h"
 #include "job_manager.h"
 
@@ -13,6 +14,8 @@
 #include <yt/yt/ytlib/chunk_client/input_chunk.h>
 
 #include <yt/yt/library/random/bernoulli_sampler.h>
+
+#include <yt/yt/core/concurrency/context_switch.h>
 
 #include <yt/yt/core/logging/logger_owner.h>
 
@@ -49,7 +52,7 @@ DEFINE_ENUM(EFinishAddingStripesReason,
 class TUnorderedChunkPool
     : public TChunkPoolInputBase
     , public TChunkPoolOutputWithCountersBase
-    , public IPersistentChunkPool
+    , public IUnorderedChunkPool
     , public TJobSplittingBase
     , public virtual TLoggerOwner
 {
@@ -215,16 +218,7 @@ public:
 
         if (!ExtractedStripes_.contains(cookie)) {
             Register(cookie);
-            const auto& statistics = suspendableStripe.GetStatistics();
-
-            FreeDataWeightCounter_->AddSuspended(-statistics.DataWeight);
-            YT_VERIFY(FreeDataWeightCounter_->GetSuspended() >= 0);
-
-            FreeCompressedDataSizeCounter_->AddSuspended(-statistics.CompressedDataSize);
-            YT_VERIFY(FreeCompressedDataSizeCounter_->GetSuspended() >= 0);
-
-            FreeRowCounter_->AddSuspended(-statistics.RowCount);
-            YT_VERIFY(FreeRowCounter_->GetSuspended() >= 0);
+            SubtractSuspendedStripeStatistics(suspendableStripe.GetStatistics());
         }
 
         JobManager_->Resume(cookie);
@@ -392,6 +386,22 @@ public:
         CheckCompleted();
     }
 
+    void TeleportRemainingChunks(const TInputChunkMappingPtr& chunkMapping) override
+    {
+        YT_VERIFY(Finished);
+        YT_VERIFY(JobCounter_->GetRunning() == 0);
+        YT_VERIFY(!JobSizeConstraints_->GetSamplingRate());
+
+        // Teleportation and input discard must be atomic.
+        NConcurrency::TForbidContextSwitchGuard guard;
+
+        for (const auto& dataSlice : GetRemainingInput(chunkMapping)) {
+            YT_VERIFY(TryTeleportChunk(dataSlice));
+        }
+
+        DiscardRemainingInput();
+    }
+
 private:
     //! A mapping between input cookies (that are returned and used by controllers) and internal smaller
     //! stripe cookies that are obtained by slicing the input stripes.
@@ -450,6 +460,63 @@ private:
     ESingleChunkTeleportStrategy SingleChunkTeleportStrategy_ = ESingleChunkTeleportStrategy::Disabled;
 
     bool BuildFirstJobOnFinishedInput_ = false;
+
+    std::vector<TDataSlicePtr> GetRemainingInput(const TInputChunkMappingPtr& chunkMapping) const
+    {
+        YT_VERIFY(chunkMapping);
+
+        std::vector<TDataSlicePtr> slices;
+        for (const auto& [stripeIndex, stripe] : SEnumerate(Stripes_)) {
+            if (ExtractedStripes_.contains(stripeIndex) && !JobManager_->IsRemainingInput(stripeIndex)) {
+                continue;
+            }
+            auto mappedStripe = chunkMapping->GetMappedStripe(stripe.GetStripe());
+            std::ranges::copy(mappedStripe.Stripe->DataSlices(), std::back_inserter(slices));
+        }
+        return slices;
+    }
+
+    void DiscardRemainingInput()
+    {
+        YT_VERIFY(Finished);
+        YT_VERIFY(JobCounter_->GetRunning() == 0);
+
+        for (const auto& [stripeIndex, stripe] : SEnumerate(Stripes_)) {
+            if (ExtractedStripes_.contains(stripeIndex)) {
+                continue;
+            }
+
+            if (stripe.IsSuspended()) {
+                SubtractSuspendedStripeStatistics(stripe.GetStatistics());
+            } else {
+                Unregister(stripeIndex);
+            }
+
+            EmplaceOrCrash(ExtractedStripes_, stripeIndex);
+        }
+
+        for (const auto& counter : {FreeDataWeightCounter_, FreeCompressedDataSizeCounter_, FreeRowCounter_}) {
+            YT_VERIFY(counter->GetPending() == 0);
+            YT_VERIFY(counter->GetSuspended() == 0);
+        }
+
+        JobManager_->DiscardPendingJobs();
+        UpdateFreeJobCounter();
+        CheckCompleted();
+        YT_VERIFY(IsCompleted());
+    }
+
+    void SubtractSuspendedStripeStatistics(const TChunkStripeStatistics& statistics)
+    {
+        FreeDataWeightCounter_->AddSuspended(-statistics.DataWeight);
+        YT_VERIFY(FreeDataWeightCounter_->GetSuspended() >= 0);
+
+        FreeCompressedDataSizeCounter_->AddSuspended(-statistics.CompressedDataSize);
+        YT_VERIFY(FreeCompressedDataSizeCounter_->GetSuspended() >= 0);
+
+        FreeRowCounter_->AddSuspended(-statistics.RowCount);
+        YT_VERIFY(FreeRowCounter_->GetSuspended() >= 0);
+    }
 
     void ConsiderAdjustingJobSize()
     {
@@ -1054,7 +1121,7 @@ PHOENIX_DEFINE_TYPE(TUnorderedChunkPool::TLocalityEntry);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-IPersistentChunkPoolPtr CreateUnorderedChunkPool(
+IUnorderedChunkPoolPtr CreateUnorderedChunkPool(
     const TUnorderedChunkPoolOptions& options,
     TInputStreamDirectory directory)
 {
