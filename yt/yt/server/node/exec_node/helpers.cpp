@@ -353,6 +353,27 @@ const TVolumeResultPtr& GetNonRootVolumeResultByVolumeId(const std::string& volu
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::optional<i64> ComputeTotalDiskSpaceLimit(const TUserSandboxOptions& sandboxOptions)
+{
+    auto diskSpaceLimit = sandboxOptions.RootVolumeParams
+        ? sandboxOptions.RootVolumeParams->Size
+        : sandboxOptions.DiskSpaceLimit;
+    if (!diskSpaceLimit) {
+        return std::nullopt;
+    }
+
+    for (const auto& volumeParams : sandboxOptions.NonRootVolumeParams) {
+        if (volumeParams->VolumeType == EVolumeType::LocalDisk) {
+            YT_VERIFY(volumeParams->Size);
+            *diskSpaceLimit += *volumeParams->Size;
+        }
+    }
+
+    return diskSpaceLimit;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void FromProto(TSandboxNbdRootVolumeSpec* nbd, const NScheduler::NProto::TNbdDiskRequest& protoNbd)
 {
     nbd->DeviceSize = protoNbd.disk_request().storage_request_common_parameters().disk_space();

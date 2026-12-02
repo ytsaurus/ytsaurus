@@ -37,6 +37,8 @@ public:
 
     const std::string& GetPath() const override final;
 
+    std::vector<std::string> GetMountPaths() const override;
+
     TFuture<void> Link(
         TGuid tag,
         const std::string& target) override final;
@@ -189,6 +191,8 @@ public:
         IVolumePtr volumeForUpperLayer);
 
     ~TOverlayVolume() override;
+
+    std::vector<std::string> GetMountPaths() const override;
 
 private:
     // Holds volumes and layers (so that they are not destroyed) while they are needed.
