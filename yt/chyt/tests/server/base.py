@@ -29,6 +29,8 @@ if is_tsan_build():
 
 from gdb_helpers import attach_gdb
 
+from collections import defaultdict
+from contextlib import contextmanager
 from threading import Thread
 import os
 import errno
@@ -429,6 +431,34 @@ class Clique(object):
             assert min <= block_rows <= max
 
         return result.json()["data"]
+
+    @contextmanager
+    def batch_prewhered_row_count_checks(self):
+        """Return query results immediately and validate exact row counts on exit."""
+        assert self.query_log_table_path is not None
+        query_checks = {}
+
+        def query_with_row_count_check(query, exact, **kwargs):
+            result = self.make_query(query, full_response=True, **kwargs)
+            query_checks[result.headers["X-ClickHouse-Query-Id"]] = (query, exact)
+            return result.json()["data"]
+
+        yield query_with_row_count_check
+
+        block_rows_by_query = defaultdict(int)
+        for row in self.wait_and_get_query_log_rows_batch(list(query_checks)):
+            block_rows_by_query[row["initial_query_id"]] += (
+                row.get("chyt_query_statistics", {})
+                .get("secondary_query_source", {})
+                .get("block_rows", {})
+                .get("sum", 0)
+            )
+
+        for query_id, (query, expected_rows) in query_checks.items():
+            block_rows = block_rows_by_query[query_id]
+            assert block_rows == expected_rows, (
+                f"{query}: expected {expected_rows} rows, got {block_rows}"
+            )
 
     def _print_progress(self):
         print_debug(self.op.build_progress(), "(active instance count: {})".format(self.get_active_instance_count()))
