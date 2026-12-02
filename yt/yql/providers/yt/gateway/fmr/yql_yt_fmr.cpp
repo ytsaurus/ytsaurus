@@ -1564,7 +1564,7 @@ public:
 
                             // Decode YT table-format rows to YQL result format via codec
                             TScopedAlloc alloc(__LOCATION__);
-                            TMemoryUsageInfo memInfo("FmrPull");
+                            TMemoryUsageHolder memInfo("FmrPull");
                             TTypeEnvironment env(alloc);
                             THolderFactory holderFactory(alloc.Ref(), memInfo, functionRegistry);
                             NCommon::TCodecContext codecCtx(env, *functionRegistry, &holderFactory);

@@ -266,7 +266,7 @@ public:
         const NYT::TNode& item,
         const TVector<TString>& columns) override
     {
-        TMemoryUsageInfo memInfo("DqResOrPull");
+        TMemoryUsageHolder memInfo("DqResOrPull");
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo, state->FunctionRegistry);
         TTypeEnvironment env(alloc);

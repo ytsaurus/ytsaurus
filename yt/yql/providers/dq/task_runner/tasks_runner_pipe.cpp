@@ -1918,7 +1918,7 @@ private:
             , HolderFactory(alloc.Ref(), MemInfo) {}
 
         NKikimr::NMiniKQL::TTypeEnvironment TypeEnv;
-        NKikimr::NMiniKQL::TMemoryUsageInfo MemInfo;
+        NKikimr::NMiniKQL::TMemoryUsageHolder MemInfo;
         NKikimr::NMiniKQL::THolderFactory HolderFactory;
     };
 
