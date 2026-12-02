@@ -169,6 +169,16 @@ public:
 | `GetThrottlerOrThrow(throttlerId)` | Gets a distributed throttler |
 | `TryGetThrottler(throttlerId)` | Same, but returns `nullptr` if the throttler is not declared |
 
+### Measuring part of an epoch {#epoch-part-tracing}
+
+When a C++ process function runs inside a worker computation, `GetComputationTracer()` returns that computation’s tracer. You can access it during initialization and message processing, including in prefixed initialization contexts and graph nodes. If you wrap a context, forward `GetComputationTracer()` to the underlying context so the function can use its tracer. The C++ companion, the static table export sink, and standalone test contexts return `nullptr` by default.
+
+To measure an operation in a synchronous handler, include `yt/yt/flow/library/cpp/common/computation_tracer.h` and `yt/yt/core/tracing/trace_context.h` and call `CreateEpochPartTraceContext` on the tracer. Pass the returned context to an `NTracing::TTraceContextGuard` and keep the guard alive for the duration of the operation. Start and finish the measurement on the computation’s serialized invoker within the same active epoch. When the tracer is absent, process the input as usual.
+
+Choose a stable part name. The `epoch_part_times` field in the computation status reports the wall time accumulated under that name, in seconds. Older contributions decay exponentially, so the value decreases while the part is idle.
+
+The [`NodeSharesHostComputationTracer` test]({{source-root}}/yt/yt/flow/library/cpp/process_function/unittests/graph_ut.cpp) shows how a graph node records an epoch part that the hosting computation can see.
+
 ## States
 
 Typed state clients (`TMutableStateKeyClient<T>` and others) are stored as function fields and initialized in `Init` via `IRuntimeInitContext` (`common/runtime_init_context.h`):

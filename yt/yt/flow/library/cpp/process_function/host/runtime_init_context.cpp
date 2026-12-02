@@ -18,7 +18,8 @@ TRuntimeInitContext::TRuntimeInitContext(
     NProfiling::TProfiler profiler,
     NHttp::IClientPtr httpClient,
     NHttp::IClientPtr httpsClient,
-    TCallback<IRuntimeContextPtr()> resultHandlerContextProvider)
+    TCallback<IRuntimeContextPtr()> resultHandlerContextProvider,
+    IComputationTracerPtr tracer)
     : Underlying_(std::move(underlying))
     , StateManager_(std::move(stateManager))
     , ComputationId_(std::move(computationId))
@@ -29,6 +30,7 @@ TRuntimeInitContext::TRuntimeInitContext(
     , Profiler_(std::move(profiler))
     , HttpClient_(std::move(httpClient))
     , HttpsClient_(std::move(httpsClient))
+    , Tracer_(std::move(tracer))
     , ResultHandlerContextProvider_(std::move(resultHandlerContextProvider))
 { }
 
@@ -65,7 +67,8 @@ IRuntimeInitContextPtr TRuntimeInitContext::WithPrefix(TStringBuf prefix) const
         Profiler_,
         HttpClient_,
         HttpsClient_,
-        ResultHandlerContextProvider_);
+        ResultHandlerContextProvider_,
+        Tracer_);
 }
 
 const std::string& TRuntimeInitContext::GetPrefix() const
@@ -95,6 +98,11 @@ IResourcePtr TRuntimeInitContext::GetStaticResource(const TResourceId& resourceI
 NProfiling::TProfiler TRuntimeInitContext::GetProfiler() const
 {
     return Profiler_;
+}
+
+IComputationTracerPtr TRuntimeInitContext::GetComputationTracer() const
+{
+    return Tracer_;
 }
 
 NHttp::IClientPtr TRuntimeInitContext::GetHttpClient() const

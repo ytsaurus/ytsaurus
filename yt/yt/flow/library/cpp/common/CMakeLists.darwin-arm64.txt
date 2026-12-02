@@ -77,6 +77,7 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/computation_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/computation.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/computation_statistics.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/computation_tracer.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/stream_statistics.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/describe_traits.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/distributing_tracker.cpp

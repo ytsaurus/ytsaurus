@@ -139,6 +139,11 @@ public:
         return Underlying_->GetProfiler().WithPrefix(ProfilerPrefix_);
     }
 
+    IComputationTracerPtr GetComputationTracer() const override
+    {
+        return Underlying_->GetComputationTracer();
+    }
+
     NHttp::IClientPtr GetHttpClient() const override
     {
         return Underlying_->GetHttpClient();
@@ -343,6 +348,11 @@ public:
             localState,
             dynamicParameters,
             Swift_ ? std::nullopt : std::optional(outer->GetEpochUniqueSeqNo()));
+    }
+
+    IComputationTracerPtr GetComputationTracer() const override
+    {
+        return Outer_->GetComputationTracer();
     }
 
     NConcurrency::IThroughputThrottlerPtr GetThrottlerOrThrow(const TThrottlerId& throttlerId) override

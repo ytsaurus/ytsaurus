@@ -110,6 +110,11 @@ public:
         return Underlying_->GetProfiler();
     }
 
+    IComputationTracerPtr GetComputationTracer() const override
+    {
+        return Underlying_->GetComputationTracer();
+    }
+
     NHttp::IClientPtr GetHttpClient() const override
     {
         return Underlying_->GetHttpClient();

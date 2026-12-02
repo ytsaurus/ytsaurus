@@ -15,6 +15,7 @@ SRCS(
     computation_controller.cpp
     computation.cpp
     computation_statistics.cpp
+    computation_tracer.cpp
     stream_statistics.cpp
     describe_traits.cpp
     distributing_tracker.cpp

@@ -1,9 +1,13 @@
+#include "adapter_test_context.h"
+
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
 #include <yt/yt/flow/library/cpp/computation/event_timestamp_assigner.h>
 #include <yt/yt/flow/library/cpp/computation/meta_setter.h>
 #include <yt/yt/flow/library/cpp/computation/swift_map_computation.h>
 
 #include <yt/yt/flow/library/cpp/computation/stores/timer_store.h>
+
+#include <yt/yt/flow/library/cpp/process_function/host/computation.h>
 
 #include <yt/yt/flow/library/cpp/process_function/testing/entity_builders.h>
 #include <yt/yt/flow/library/cpp/process_function/testing/in_memory_external_state_manager.h>
@@ -12,6 +16,7 @@
 #include <yt/yt/flow/library/cpp/process_function/testing/test_runtime_context.h>
 #include <yt/yt/flow/library/cpp/process_function/testing/test_state_environment.h>
 
+#include <yt/yt/flow/library/cpp/common/computation_tracer.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
@@ -19,8 +24,13 @@
 
 #include <yt/yt/flow/library/cpp/tables/unittests/mock/timers.h>
 
+#include <yt/yt/core/concurrency/action_queue.h>
+
 #include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/core/test_framework/framework.h>
+
+#include <yt/yt/core/tracing/trace_context.h>
 
 #include <yt/yt/core/yson/string.h>
 
@@ -136,6 +146,32 @@ public:
 class TGraphDiscardFunction
     : public IProcessFunction
 { };
+
+class TGraphTracerProbeFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& context) override
+    {
+        InitTracer_ = context->GetComputationTracer();
+        EXPECT_EQ(InitTracer_, context->WithPrefix("child")->GetComputationTracer());
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& /*message*/,
+        const IOutputCollectorPtr& /*output*/,
+        const IRuntimeContextPtr& context) override
+    {
+        auto tracer = context->GetComputationTracer();
+        ASSERT_TRUE(tracer);
+        ASSERT_EQ(InitTracer_, tracer);
+        ASSERT_TRUE(tracer->GetPartStates().contains("HostProcess"));
+        NTracing::TTraceContextGuard part(tracer->CreateEpochPartTraceContext("NodeProcess"));
+    }
+
+private:
+    IComputationTracerPtr InitTracer_;
+};
 
 class TGraphRelayFunction
     : public IProcessFunction
@@ -751,6 +787,7 @@ YT_FLOW_DEFINE_PROCESS_FUNCTION(
     TGraphCounterDynamicParameters);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphBatchFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphDiscardFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphTracerProbeFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphRelayFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphChangingKeyFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphBatchMapFunction);
@@ -798,6 +835,7 @@ std::string SubstituteFunctions(TStringBuf yson)
     SubstGlobal(result, "$batch_map", TypeName<TGraphBatchMapFunction>());
     SubstGlobal(result, "$batch", TypeName<TGraphBatchFunction>());
     SubstGlobal(result, "$discard", TypeName<TGraphDiscardFunction>());
+    SubstGlobal(result, "$tracer", TypeName<TGraphTracerProbeFunction>());
     SubstGlobal(result, "$relay", TypeName<TGraphRelayFunction>());
     SubstGlobal(result, "$changing_key", TypeName<TGraphChangingKeyFunction>());
     SubstGlobal(result, "$repeated_batch", TypeName<TGraphRepeatedBatchFunction>());
@@ -982,6 +1020,55 @@ TInputMessageConstPtr MakeKeyMessage(TStringBuf streamId, ui64 key, std::optiona
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST(TProcessFunctionGraphTest, NodeSharesHostComputationTracer)
+{
+    class TTestComputation
+        : public TProcessFunctionSwiftMapComputation
+    {
+    public:
+        using TProcessFunctionSwiftMapComputation::ApplyPendingStates;
+        using TProcessFunctionSwiftMapComputation::TProcessFunctionSwiftMapComputation;
+        using TProcessFunctionSwiftMapComputation::Tracer_;
+    };
+
+    TTestStateEnvironment environment;
+    auto pipeline = MakePipeline(
+        environment.GetComputationId(),
+        R"({
+            computation_class_name = "NYT::NFlow::TProcessFunctionSwiftMapComputation";
+            input_stream_ids = [in];
+            process_function_graph = {
+                nodes = {probe = {processing_function = "$tracer"; input_stream_ids = [in];};};
+            };
+        })",
+        {"in"});
+    ResolveProcessFunctionGraphs(pipeline);
+    auto queue = New<NConcurrency::TActionQueue>("GraphTracerTest");
+    auto invoker = queue->GetInvoker();
+    auto context = MakeAdapterTestComputationContext(
+        invoker,
+        GetOrCrash(pipeline->Computations, environment.GetComputationId()));
+    NConcurrency::WaitFor(
+        BIND([&] {
+            auto computation = New<TTestComputation>(context, MakeAdapterTestDynamicComputationContext());
+            computation->DoInit(environment.GetStateManager()->CreateContext());
+            computation->UpdateWatermarkState(New<TWatermarkState>());
+            computation->ApplyPendingStates();
+            {
+                auto& tracer = computation->Tracer_;
+                NTracing::TTraceContextGuard epoch(tracer->StartEpochTraceContext(1));
+                NTracing::TTraceContextGuard part(tracer->CreateEpochPartTraceContext("HostProcess"));
+                computation->DoProcess(
+                    New<TInputContext>(std::vector{MakeKeyMessage("in", 1)}, std::vector<TInputTimerConstPtr>{}),
+                    New<TRecordingOutputCollector>());
+            }
+
+            EXPECT_TRUE(computation->Tracer_->GetPartStates().contains("NodeProcess"));
+        }).AsyncVia(invoker)
+            .Run())
+        .ThrowOnError();
+}
 
 TEST(TProcessFunctionGraphSpecTest, ResolvesGraphIntoComputationFields)
 {

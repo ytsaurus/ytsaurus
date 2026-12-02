@@ -25,12 +25,14 @@ TComputationRuntimeContext::TComputationRuntimeContext(
     TTableSchemaPtr keySchema,
     IPayloadConverterCachePtr converterCache,
     NDistributedThrottler::IJobThrottlerFactoryPtr throttlerFactory,
-    TYsonStructPtr parameters)
+    TYsonStructPtr parameters,
+    IComputationTracerPtr tracer)
     : Spec_(std::move(spec))
     , StreamSpecs_(std::move(streamSpecs))
     , KeySchema_(std::move(keySchema))
     , ConverterCache_(std::move(converterCache))
     , ThrottlerFactory_(std::move(throttlerFactory))
+    , Tracer_(std::move(tracer))
     , ParametersNode_(Spec_->ProcessingFunctionParameters
             ? Spec_->ProcessingFunctionParameters
             : GetEphemeralNodeFactory()->CreateMap())
@@ -54,6 +56,11 @@ void TComputationRuntimeContext::RefreshEpochState(
             : nullptr;
     }
     EpochUniqueSeqNo_ = epochUniqueSeqNo;
+}
+
+IComputationTracerPtr TComputationRuntimeContext::GetComputationTracer() const
+{
+    return Tracer_;
 }
 
 TSystemTimestamp TComputationRuntimeContext::GetWatermark(const TStreamId& streamId) const
