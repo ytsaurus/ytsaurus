@@ -3136,6 +3136,7 @@ protected:
                 .OperationId = OperationId_,
                 .PartitionCount = partitionCount,
                 .TransactionId = OutputTransaction_->GetId(),
+                .CellTags = TNonEmpty(GetIntermediateStreamDescriptorTemplate()->CellTags),
                 .Spec = Spec_,
                 .PushBasedShuffleOptions = Options_->PushBasedShuffle,
             },
