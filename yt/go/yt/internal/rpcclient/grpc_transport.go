@@ -147,6 +147,7 @@ func (t *grpcTransport) getConn(ctx context.Context, addr string) (*grpc.ClientC
 		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, addr)
 		}),
+		grpc.WithDisableRetry(),
 		grpc.WithDefaultCallOptions(
 			// YT packs body and rowset attachments into a single message, so the default 4MiB limit is too small.
 			grpc.MaxCallRecvMsgSize(math.MaxInt32),
