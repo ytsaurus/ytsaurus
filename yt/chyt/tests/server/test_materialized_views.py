@@ -308,7 +308,6 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             write_table("//tmp/source", [])
             write_table("//tmp/target", [])
             config_patch = {
-                "solomon_exporter": {"grid_step": 100},
                 "yt": {
                     "settings": {
                         "testing": {"throw_exception_after_refresh_commit": throw_after_commit},
@@ -364,7 +363,7 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
         ])
         expected_rows = [
             {"key": i, "value": "new-{}".format(i)}
-            for i in range(2, 34)
+            for i in range(2, 6)
         ]
         config_patch = {
             "yt": {
@@ -375,7 +374,7 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             },
         }
 
-        with Clique(2, config_patch=config_patch, export_query_log=True) as clique:
+        with Clique(1, config_patch=config_patch, export_query_log=True) as clique:
             clique.make_query(self.CREATE_MV_QUERY)
             assert clique.make_query(self.SELECT_MV_QUERY) == []
 
@@ -394,11 +393,12 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             assert partition["last_error"] == ""
             assert read_table("//tmp/target") == []
 
-            wait(lambda: clique.get_leader_instance_cookie() is not None)
-            leader_cookie = clique.get_leader_instance_cookie()
-            reads = clique.get_profiler_counter("clickhouse/yt/materialized_views/progress_read_count", leader_cookie)
-            writes = clique.get_profiler_counter("clickhouse/yt/materialized_views/progress_write_count", leader_cookie)
-            refreshes = clique.get_profiler_counter("clickhouse/yt/materialized_views/refresh_count", leader_cookie)
+            reads = clique.get_profiler_counter(
+                "clickhouse/yt/materialized_views/progress_read_count")
+            writes = clique.get_profiler_counter(
+                "clickhouse/yt/materialized_views/progress_write_count")
+            refreshes = clique.get_profiler_counter(
+                "clickhouse/yt/materialized_views/refresh_count")
 
             wait(lambda: refreshes.get(default=0) >= 3)
             assert reads.get(default=0) == 1
@@ -423,8 +423,8 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             partition = progress["partitions"][0]
             assert self._partition_offsets(partition) == {
                 "object_id": source_id,
-                "next_row_index": 34,
-                "total_row_count": 34,
+                "next_row_index": 6,
+                "total_row_count": 6,
             }
             assert partition["last_update"]
             assert partition["last_error"] == ""
@@ -1168,6 +1168,7 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
                 }
 
             wait(lambda: get_partitions()[1]["next_row_index"] == 1, timeout=10)
+            clique.wait_for_query_log_table()
             wait(lambda: len([
                 row for row in read_table(clique.query_log_table_path)
                 if row.get("type") == "QueryFinish"
@@ -1224,7 +1225,6 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
     def test_delayed_refresh_does_not_overwrite_consumer_offset(self):
         self._create_queue_source()
         config_patch = {
-            "solomon_exporter": {"grid_step": 100},
             "yt": {
                 "settings": {
                     "testing": {

@@ -291,8 +291,11 @@ def parametrize_external(func):
     index = spec.args.index("external")
 
     def wrapper(func, self, *args, **kwargs):
-        if self.NUM_SECONDARY_MASTER_CELLS == 0 and args[index - 1] is True:
+        external = args[index - 1]
+        if external is True and self.NUM_SECONDARY_MASTER_CELLS == 0:
             pytest.skip("No secondary cells")
+        if external is False and self.ENABLE_TMP_ROOTSTOCK:
+            pytest.skip("Non-external nodes are not supported in Sequoia")
         return func(self, *args, **kwargs)
 
     return pytest.mark.parametrize("external", [False, True])(decorator.decorate(func, wrapper))
@@ -357,6 +360,7 @@ class YTEnvSetup(object):
     DEFER_SECONDARY_CELL_START = False
     ENABLE_SECONDARY_CELLS_CLEANUP = True
     MASTER_CELL_DESCRIPTORS = {}
+    CHUNK_HOST_CELL_TAGS = []
     NUM_NODES = 5
     DEFER_NODE_START = False
     NUM_CHAOS_NODES = 0
@@ -1136,6 +1140,12 @@ class YTEnvSetup(object):
     def setup_class(cls, test_name=None, run_id=None):
         logging.basicConfig(level=logging.INFO)
 
+        cls.CHUNK_HOST_CELL_TAGS = sorted(
+            int(cell_tag)
+            for cell_tag, descriptor in cls.MASTER_CELL_DESCRIPTORS.items()
+            if "chunk_host" in descriptor["roles"]
+        )
+
         # COMPAT(kvk1920): drop when compat tests version will become >= 25.2.
         cls._maybe_skip_compat_tests_for_sequoia()
 
@@ -1505,7 +1515,7 @@ class YTEnvSetup(object):
                 if not cls.get_param("USE_SEQUOIA", cluster_index):
                     config["skip_sequoia_initialization"] = True
                 cls.update_timestamp_provider_config(config, cluster_index)
-                cls.update_sequoia_connection_config(config, cluster_index)
+                cls.update_sequoia_connection_config(config["cluster_connection"], cluster_index)
                 cls.update_transaction_supervisor_config(config, cluster_index)
                 cls.update_master_replication_card_cache_config(
                     config,
@@ -1650,7 +1660,7 @@ class YTEnvSetup(object):
                 config["flavors"] = cls.DELTA_NODE_FLAVORS[index]
 
             cls.update_timestamp_provider_config(config, cluster_index)
-            cls.update_sequoia_connection_config(config, cluster_index)
+            cls.update_sequoia_connection_config(config["cluster_connection"], cluster_index)
             cls.assign_store_location_media(config, cluster_index, index)
             cls.modify_node_config(config, cluster_index)
 
@@ -1703,13 +1713,14 @@ class YTEnvSetup(object):
             if not cls.get_param("USE_SEQUOIA", cluster_index):
                 config["skip_sequoia_initialization"] = True
             cls.update_timestamp_provider_config(config, cluster_index)
-            cls.update_sequoia_connection_config(config, cluster_index)
+            cls.update_sequoia_connection_config(config["cluster_connection"], cluster_index)
             cls.modify_cypress_proxy_config(config, cluster_index)
             multidaemon_config["daemons"][f"cypress_proxy_{index}"]["config"] = config
 
         for key, config in configs["driver"].items():
             cls._apply_effective_config_patch(config, "DELTA_DRIVER_CONFIG", cluster_index)
             cls.update_timestamp_provider_config(config, cluster_index)
+            cls.update_sequoia_connection_config(config, cluster_index)
             cls.modify_driver_config(config)
 
         cls._apply_effective_config_patch(configs["rpc_driver"], "DELTA_RPC_DRIVER_CONFIG", cluster_index)
@@ -1745,7 +1756,7 @@ class YTEnvSetup(object):
             return
 
         ground_cluster_name = cls.get_cluster_name(cluster_index + cls.get_ground_index_offset())
-        update_inplace(config["cluster_connection"], {
+        update_inplace(config, {
             "sequoia_connection": {
                 "ground_cluster_name": ground_cluster_name,
                 "ground_cluster_connection_update_period": 500,
@@ -2103,14 +2114,24 @@ class YTEnvSetup(object):
 
         yt_commands._zombie_responses[:] = []
 
-        for cluster_index, env in enumerate([self.Env] + self.remote_envs + self.ground_envs):
-            if env is None:
-                continue
+        envs = [self.Env] + self.remote_envs + self.ground_envs
+        try:
+            for cluster_index, env in enumerate(envs):
+                if env is None:
+                    continue
 
-            env.check_liveness(callback_func=emergency_exit_within_tests)
+                env.check_liveness(callback_func=emergency_exit_within_tests)
 
-            driver = yt_commands.get_driver(cluster=self.get_cluster_name(cluster_index))
-            self._master_exit_read_only_sync(env, driver=driver)
+                driver = yt_commands.get_driver(cluster=self.get_cluster_name(cluster_index))
+                self._master_exit_read_only_sync(env, driver=driver)
+
+                # Node registration can precede RPC readiness needed by cleanup.
+                if wait_for_nodes:
+                    env.synchronize(component="node")
+        finally:
+            for env in envs:
+                if env is not None:
+                    env.discard_pending_waits()
 
         for cluster_index, env in enumerate([self.Env] + self.remote_envs):
             self.teardown_cluster(method, cluster_index, wait_for_nodes)
@@ -2140,6 +2161,9 @@ class YTEnvSetup(object):
             self._wait_for_jobs_to_vanish(driver=driver)
 
         self._abort_transactions(driver=driver)
+
+        # The upcoming gc_collect() calls wait for the zombie queue to drain.
+        yt_commands.set("//sys/@config/object_manager/gc_sweep_period", 10, driver=driver)
 
         if self.get_param("USE_SEQUOIA", cluster_index):
             scions = yt_commands.ls("//sys/scions", driver=driver)

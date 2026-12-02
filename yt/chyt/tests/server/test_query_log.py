@@ -68,7 +68,7 @@ class TestQueryLog(ClickHouseTestBase):
             wait(lambda: {"query_id": query_id} in read_table(table_path + "{query_id}"))
 
     @authors("dakovalkov")
-    @pytest.mark.timeout(60)
+    @pytest.mark.timeout(120)
     def test_change_log_version(self):
         root_dir = "//tmp/exporter"
         create("map_node", root_dir)

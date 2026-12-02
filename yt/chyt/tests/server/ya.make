@@ -4,13 +4,18 @@ SET(YT_SPLIT_FACTOR 30)
 
 INCLUDE(${ARCADIA_ROOT}/yt/yt/tests/integration/YaMakeBoilerplateForTests.txt)
 
+REQUIREMENTS(ram_disk:16)
+
 IF (SANITIZER_TYPE)
     REQUIREMENTS(
         cpu:36
         ram:48
     )
 ELSE()
+    # A clique on top of a full (Sequoia: 4-cell + ground) cluster does not fit the
+    # boilerplate default of cpu:10; cf. cpu:28 in yt/yt/tests/integration/size_l.
     REQUIREMENTS(
+        cpu:28
         ram:24
     )
 ENDIF()

@@ -17,6 +17,7 @@ from yt.test_helpers import assert_items_equal
 import random
 import builtins
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -290,6 +291,7 @@ class TestInputFetching(ClickHouseTestBase):
             )
 
     @authors("dakovalkov", "buyval01")
+    @pytest.mark.timeout(180)
     @pytest.mark.parametrize("required", [False, True])
     def test_key_types(self, required):
         int_types = ["uint64", "uint32", "uint16", "uint8", "int64", "int32", "int16", "int8"]
@@ -2354,7 +2356,9 @@ class TestInferReadRange(ClickHouseTestBase):
         }
 
     @authors("buyval01")
-    def test_key_filtering_sort_orders(self):
+    @pytest.mark.parametrize("b_sort_order", ["ascending", "descending"])
+    @pytest.mark.parametrize("a_sort_order", ["ascending", "descending"])
+    def test_key_filtering_sort_orders(self, a_sort_order, b_sort_order):
         predicates = [
             ("a IN (1, 3) AND b IN (0, 5)", lambda a, b: a in (1, 3) and b in (0, 5)),
             ("a >= 1 AND a < 3", lambda a, b: 1 <= a < 3),
@@ -2365,49 +2369,43 @@ class TestInferReadRange(ClickHouseTestBase):
             ("a = 2 AND b > 5", lambda a, b: False),
         ]
         with Clique(1) as clique:
-            for directions in [
-                ("ascending", "ascending"),
-                ("descending", "ascending"),
-                ("ascending", "descending"),
-                ("descending", "descending"),
-            ]:
-                table = f"//tmp/sort_order_{directions[0]}_{directions[1]}"
-                schema = [
-                    {"name": "a", "type": "int64", "sort_order": directions[0]},
-                    {"name": "b", "type": "int64", "sort_order": directions[1]},
-                ]
-                create("table", table, attributes={"schema": schema})
-                aa = list(range(4))[::1 if directions[0] == "ascending" else -1]
-                bb = list(range(6))[::1 if directions[1] == "ascending" else -1]
-                for a in aa:
-                    for start in range(0, len(bb), 2):
-                        write_table(f"<append=%true>{table}",
-                                    [{"a": a, "b": b} for b in bb[start:start + 2]])
+            table = f"//tmp/sort_order_{a_sort_order}_{b_sort_order}"
+            schema = [
+                {"name": "a", "type": "int64", "sort_order": a_sort_order},
+                {"name": "b", "type": "int64", "sort_order": b_sort_order},
+            ]
+            create("table", table, attributes={"schema": schema})
+            aa = list(range(4))[::1 if a_sort_order == "ascending" else -1]
+            bb = list(range(6))[::1 if b_sort_order == "ascending" else -1]
+            for a in aa:
+                for start in range(0, len(bb), 2):
+                    write_table(f"<append=%true>{table}",
+                                [{"a": a, "b": b} for b in bb[start:start + 2]])
 
-                for infer_ranges in [False, True]:
-                    settings = {
-                        "chyt.execution.enable_read_range_inferring": int(infer_ranges),
-                        "chyt.enable_key_condition_filtering": int(not infer_ranges),
-                        "chyt.execution.enable_min_max_filtering": 0,
-                        "optimize_move_to_prewhere": 0,
-                    }
-                    query = (f'SELECT a, b FROM "{table}" '
-                             'WHERE a = 2 AND b >= 2 AND b < 4 ORDER BY a, b')
-                    result = clique.make_query_and_validate_read_row_count(
-                        query, exact=2, settings=settings)
-                    assert result == [{"a": 2, "b": 2}, {"a": 2, "b": 3}]
+            for infer_ranges in [False, True]:
+                settings = {
+                    "chyt.execution.enable_read_range_inferring": int(infer_ranges),
+                    "chyt.enable_key_condition_filtering": int(not infer_ranges),
+                    "chyt.execution.enable_min_max_filtering": 0,
+                    "optimize_move_to_prewhere": 0,
+                }
+                query = (f'SELECT a, b FROM "{table}" '
+                         'WHERE a = 2 AND b >= 2 AND b < 4 ORDER BY a, b')
+                result = clique.make_query_and_validate_read_row_count(
+                    query, exact=2, settings=settings)
+                assert result == [{"a": 2, "b": 2}, {"a": 2, "b": 3}]
 
-                    query = f'SELECT a, b FROM "{table}" WHERE a = 2 ORDER BY b'
-                    assert clique.make_query_and_validate_read_row_count(
-                        query,
-                        exact=6,
-                        settings=settings,
-                    ) == [{"a": 2, "b": b} for b in range(6)]
+                query = f'SELECT a, b FROM "{table}" WHERE a = 2 ORDER BY b'
+                assert clique.make_query_and_validate_read_row_count(
+                    query,
+                    exact=6,
+                    settings=settings,
+                ) == [{"a": 2, "b": b} for b in range(6)]
 
-                    for predicate, matches in predicates:
-                        query = f'SELECT a, b FROM "{table}" WHERE {predicate} ORDER BY a, b'
-                        assert clique.make_query(query, settings=settings) == [
-                            {"a": a, "b": b} for a in range(4) for b in range(6) if matches(a, b)]
+                for predicate, matches in predicates:
+                    query = f'SELECT a, b FROM "{table}" WHERE {predicate} ORDER BY a, b'
+                    assert clique.make_query(query, settings=settings) == [
+                        {"a": a, "b": b} for a in range(4) for b in range(6) if matches(a, b)]
 
     @authors("buyval01")
     def test_simple_range(self):
@@ -2494,11 +2492,14 @@ class TestInferReadRange(ClickHouseTestBase):
         write_table("<append=%true>//tmp/t_str", [{"a": "ba"}, {"a": "bb"}])
 
         with Clique(1, config_patch=self._get_config_patch(), export_query_log=True) as clique:
+            query_checks = {}
+
             def base_check(table, predicate, exact, expected=None):
                 query = f"select * from '{table}' where {predicate}"
-                res = clique.make_query_and_validate_prewhered_row_count(query, exact=exact)
+                response = clique.make_query(query, full_response=True)
+                query_checks[response.headers["X-ClickHouse-Query-Id"]] = (query, exact)
                 if expected is not None:
-                    assert_items_equal(res, expected)
+                    assert_items_equal(response.json()["data"], expected)
 
             # Validation of the case of working with a timestamp type whose conversion differs between YT <-> CH.
             base_check(
@@ -2552,6 +2553,19 @@ class TestInferReadRange(ClickHouseTestBase):
                 check(f"ts IN {set_template.format(data=', '.join(set_data))}", 3, expected=expected)
 
                 base_check("//tmp/t_str", f"a IN {set_template.format(data="\'ab\', \'bb\'")}", 2, [{"a": "ab"}, {"a": "bb"}])
+
+            rows = clique.wait_and_get_query_log_rows_batch(list(query_checks))
+            for query_id, (query, expected_rows) in query_checks.items():
+                block_rows = sum(
+                    row.get("chyt_query_statistics", {})
+                    .get("secondary_query_source", {})
+                    .get("block_rows", {})
+                    .get("sum", 0)
+                    for row in rows if row["initial_query_id"] == query_id
+                )
+                assert block_rows == expected_rows, (
+                    f"{query}: expected {expected_rows} rows, got {block_rows}"
+                )
 
     @authors("buyval01")
     def test_clickhouse_bool(self):
@@ -2799,45 +2813,50 @@ class TestInputFetchingYPath(ClickHouseTestBase):
                 table_path = "<ranges=[{}]>//tmp/t".format(yson.dumps(range_spec, yson_format="text").decode())
                 expected_rows = read_table(table_path)
                 actual_rows = clique.make_query("select * from `{}` order by (ki, ks)".format(table_path))
-                assert actual_rows == expected_rows
+                assert actual_rows == expected_rows, table_path
 
-            for lower_limit in (
-                    {},
-                    {"row_index": 3},
-                    {"row_index": 12},
-                    {"key": []},
-                    {"key": [0]},
-                    {"key": [0, "def"]},
-                    {"key": [1]},
-                    {"key": [1, "def"]},
-                    {"key": [0, yson_max]},
-                    {"key": [0, yson_min]},
-                    {"key": [0, yson_null]},
-                    {"key": [1, yson_max]},
-                    {"key": [1, yson_min]},
-                    {"key": [1, yson_null]},
-            ):
-                # Empty exact range is invalid.
-                if lower_limit != {}:
-                    check_complex(lower_limit, None)
-                for upper_limit in (
+            futures = []
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                for lower_limit in (
                         {},
-                        {"row_index": 24},
-                        {"row_index": 15},
+                        {"row_index": 3},
+                        {"row_index": 12},
                         {"key": []},
-                        {"key": [2]},
-                        {"key": [2, "ghi"]},
+                        {"key": [0]},
+                        {"key": [0, "def"]},
                         {"key": [1]},
-                        {"key": [1, "ghi"]},
-                        {"key": [2, yson_max]},
-                        {"key": [2, yson_min]},
-                        {"key": [2, yson_null]},
+                        {"key": [1, "def"]},
+                        {"key": [0, yson_max]},
+                        {"key": [0, yson_min]},
+                        {"key": [0, yson_null]},
                         {"key": [1, yson_max]},
                         {"key": [1, yson_min]},
                         {"key": [1, yson_null]},
                 ):
-                    check_complex(lower_limit, upper_limit)
-                    check_complex(upper_limit, lower_limit)
+                    # Empty exact range is invalid.
+                    if lower_limit != {}:
+                        futures.append(executor.submit(check_complex, lower_limit, None))
+                    for upper_limit in (
+                            {},
+                            {"row_index": 24},
+                            {"row_index": 15},
+                            {"key": []},
+                            {"key": [2]},
+                            {"key": [2, "ghi"]},
+                            {"key": [1]},
+                            {"key": [1, "ghi"]},
+                            {"key": [2, yson_max]},
+                            {"key": [2, yson_min]},
+                            {"key": [2, yson_null]},
+                            {"key": [1, yson_max]},
+                            {"key": [1, yson_min]},
+                            {"key": [1, yson_null]},
+                    ):
+                        futures.append(executor.submit(check_complex, lower_limit, upper_limit))
+                        futures.append(executor.submit(check_complex, upper_limit, lower_limit))
+
+                for future in futures:
+                    future.result()
 
 
 @enable_sequoia

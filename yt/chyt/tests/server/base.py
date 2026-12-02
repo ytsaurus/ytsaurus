@@ -35,6 +35,7 @@ import copy
 import re
 import string
 import pathlib
+from typing import List
 
 HOST_PATHS = get_host_paths(arcadia_interop, ["ytserver-clickhouse", "clickhouse-trampoline", "ytserver-log-tailer"])
 
@@ -175,8 +176,8 @@ class Clique(object):
                     "election_manager": {
                         "lock_path": self.election_lock_path,
                         "lock_acquisition_period": 300,
-                        "transaction_timeout": 5,
-                        "transaction_ping_period": 1,
+                        "transaction_timeout": 5000,
+                        "transaction_ping_period": 1000,
                     },
                 },
             }
@@ -515,7 +516,7 @@ class Clique(object):
         return YtError("ClickHouse request failed:\n" + "\n".join(result))
 
     def make_request(self, url, query, headers, format="JSON", params=None, verbose=False,
-                     only_rows=True, full_response=False, timeout=None, method="POST", auth=None):
+                     only_rows=True, full_response=False, timeout=None, method="POST", auth=None, proxies=None):
         if params is None:
             params = {}
         # Make some improvements to query: strip trailing semicolon, add format if needed.
@@ -543,7 +544,9 @@ class Clique(object):
         params["output_format_json_quote_64bit_integers"] = 0
         params["output_format_json_quote_denormals"] = 1
 
-        result = requests.request(method=method, url=url, data=query, headers=headers, params=params, timeout=timeout, verify=False, auth=auth)
+        result = requests.request(
+            method=method, url=url, data=query, headers=headers, params=params,
+            timeout=timeout, verify=False, auth=auth, proxies=proxies)
 
         inner_errors = []
 
@@ -605,6 +608,10 @@ class Clique(object):
     ):
         host = instance.attributes["host"]
         port = instance.attributes["http_port"]
+        proxies = None
+        if host == "localhost":
+            host = "[::1]"
+            proxies = {"no_proxy": "::1"}
 
         query_id = parts_to_uuid(random.randint(0, 2 ** 64 - 1), (Clique.clique_index << 32) | Clique.query_index)
         Clique.query_index += 1
@@ -633,6 +640,7 @@ class Clique(object):
                 full_response=full_response,
                 headers=headers,
                 timeout=timeout,
+                proxies=proxies,
             )
         except requests.ConnectionError as err:
             print_debug("Caught network level error: ", err)
@@ -827,6 +835,11 @@ class Clique(object):
 
         wait(check)
 
+    def wait_for_query_log_table(self):
+        assert self.query_log_table_path is not None
+        wait(lambda: exists(self.query_log_table_path))
+        wait(lambda: get(self.query_log_table_path + "/@tablet_state") == "mounted")
+
     def get_query_log_rows(self, query_id, include_secondary_queries=True):
         query = f'* from [{self.query_log_table_path}] where [initial_query_id] = "{query_id}" and [type] = "QueryFinish"'
         if not include_secondary_queries:
@@ -835,36 +848,52 @@ class Clique(object):
         return select_rows(query, verbose=True)
 
     def wait_and_get_query_log_rows(self, query_id, include_secondary_queries=True):
-        def validate_query_log_rows(rows):
-            initial_queries = [row for row in rows if row["is_initial_query"] == 1]
-            if len(initial_queries) == 0:
-                return False
+        return self.wait_and_get_query_log_rows_batch(
+            [query_id], include_secondary_queries=include_secondary_queries,
+        )
 
-            assert len(initial_queries) == 1
+    def wait_and_get_query_log_rows_batch(
+        self,
+        query_ids: List[str],
+        include_secondary_queries: bool = True,
+    ) -> List[dict]:
+        """Wait for initial query finish entries and their declared secondary queries."""
+        if not query_ids:
+            return []
 
-            if not include_secondary_queries:
-                assert len(rows) == 1
-                return True
+        self.wait_for_query_log_table()
 
-            secondary_query_count = len(initial_queries[0]["chyt_secondary_query_ids"])
-            assert len(rows) <= secondary_query_count + 1
+        def wait_for_entries(ids, is_initial):
+            ids = set(ids)
+            if not ids:
+                return []
+            id_list = ", ".join(f'"{query_id}"' for query_id in sorted(ids))
+            rows = []
 
-            return len(rows) == secondary_query_count + 1
+            def check():
+                nonlocal rows
+                rows = select_rows(
+                    f"* from [{self.query_log_table_path}] "
+                    f"where [query_id] in ({id_list}) "
+                    f'and [is_initial_query] = {int(is_initial)} and [type] = "QueryFinish"',
+                    verbose=False,
+                )
+                actual_ids = {row["query_id"] for row in rows}
+                assert len(rows) == len(actual_ids)
+                return actual_ids == ids
 
-        result = []
+            wait(check)
+            return rows
 
-        def get_and_validate_query_log_rows():
-            nonlocal result
-            result = self.get_query_log_rows(query_id, include_secondary_queries)
-            return validate_query_log_rows(result)
-
-        # Query log table is created on the first flush.
-        wait(lambda: exists(self.query_log_table_path))
-        wait(lambda: get(self.query_log_table_path + "/@tablet_state") == "mounted")
-
-        wait(get_and_validate_query_log_rows)
-
-        return result
+        initial_rows = wait_for_entries(query_ids, is_initial=True)
+        if not include_secondary_queries:
+            return initial_rows
+        secondary_ids = {
+            query_id
+            for row in initial_rows
+            for query_id in row["chyt_secondary_query_ids"]
+        }
+        return initial_rows + wait_for_entries(secondary_ids, is_initial=False)
 
     def attach_gdb(self, ex, instance_cookie=0, autoresume=True):
         instances = self.get_active_instances()
@@ -900,6 +929,14 @@ class ClickHouseTestBase(YTEnvSetup):
         }
     }
 
+    DELTA_CONTROLLER_AGENT_CONFIG = {
+        "controller_agent": {
+            "job_tracker": {
+                "node_disconnection_timeout": 10_000,
+            },
+        },
+    }
+
     DELTA_HTTP_PROXY_CONFIG = {
         "clickhouse": {
             "discovery_cache": {
@@ -915,6 +952,7 @@ class ClickHouseTestBase(YTEnvSetup):
     }
 
     DELTA_CHYT_CONFIG = {
+        "solomon_exporter": {"grid_step": 100},
         "yt" : {
             "enable_schema_id_fetching": "1",
         }

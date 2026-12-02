@@ -1840,7 +1840,8 @@ for row in sys.stdin.buffer:
         )
 
         jobs = wait_breakpoint(op)
-        interrupt_job(jobs[0])
+        # The deadline also covers collecting Porto statistics before reporting the result.
+        interrupt_job(jobs[0], interrupt_timeout=60_000)
         release_breakpoint()
         op.track()
 
@@ -3209,8 +3210,6 @@ class TestSchedulerMapCommandsMulticell(TestSchedulerMapCommands):
         "12": {"roles": ["chunk_host"]},
     }
 
-    CHUNK_HOST_CELL_TAGS = [11, 12]
-
     @authors("babenko")
     def test_multicell_input_fetch(self):
         create("table", "//tmp/t1", attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[0]})
@@ -3218,7 +3217,7 @@ class TestSchedulerMapCommandsMulticell(TestSchedulerMapCommands):
         create("table", "//tmp/t2", attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[1]})
         write_table("//tmp/t2", [{"a": 2}])
 
-        create("table", "//tmp/t_in", attributes={"external": False})
+        create("table", "//tmp/t_in")
         merge(mode="ordered", in_=["//tmp/t1", "//tmp/t2"], out="//tmp/t_in")
 
         create("table", "//tmp/t_out")
@@ -3259,8 +3258,6 @@ class TestSchedulerMapCommandsSysOperationsRootstock(TestSchedulerMapCommandsSha
     ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
     NUM_TEST_PARTITIONS = 24
     ENABLE_SYS_OPERATIONS_ROOTSTOCK = True
-
-    CHUNK_HOST_CELL_TAGS = [12, 14]
 
     MASTER_CELL_DESCRIPTORS = {
         "10": {"roles": ["cypress_node_host"]},
@@ -3347,7 +3344,7 @@ class TestWriterTimingStatistics(YTEnvSetup):
         job_id, = op.list_jobs()
         wait(lambda: "running" in get_job_phase_durations(get_job(op.id, job_id).get("events", [])))
         phase_durations = get_job_phase_durations(get_job(op.id, job_id)["events"])
-        running_time_ms = phase_durations["running"].total_seconds() * 1000
+        writer_lifetime_ms = (phase_durations["preparing_job"] + phase_durations["running"]).total_seconds() * 1000
 
         eps_ms = 20
         # The empty writer's Close() shares the single-threaded ChunkWriter queue with the two
@@ -3356,7 +3353,7 @@ class TestWriterTimingStatistics(YTEnvSetup):
 
         def assert_total_time(total_time):
             # Not very precise :(.
-            assert abs(running_time_ms - total_time) < 1000
+            assert abs(writer_lifetime_ms - total_time) < 1000
 
         for table_index in [0, 1]:
             wait_time = extract_statistic_v2(statistics, f"chunk_writer_statistics.{table_index}.wait_time")
