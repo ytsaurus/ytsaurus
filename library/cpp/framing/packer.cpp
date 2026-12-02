@@ -43,6 +43,16 @@ namespace {
         return cursor - target;
     }
 
+    size_t PackTransparentFrameToArray(TStringBuf data, char* buffer) {
+        if (data.empty()) {
+            return 0;
+        }
+        ui8* target = reinterpret_cast<ui8*>(buffer);
+        ui8* cursor = target;
+        cursor = WriteStringToArray(data, cursor);
+        return cursor - target;
+    }
+
     size_t PackProtoseqFrameToArray(const google::protobuf::Message& message, char* buffer) {
         ui32 messageSize = message.GetCachedSize();
         ui8* target = reinterpret_cast<ui8*>(buffer);
@@ -71,6 +81,16 @@ namespace {
         return cursor - target;
     }
 
+    size_t PackTransparentFrameToArray(const google::protobuf::Message& message, char* buffer) {
+        if (message.GetCachedSize() == 0) {
+            return 0;
+        }
+        ui8* target = reinterpret_cast<ui8*>(buffer);
+        ui8* cursor = target;
+        cursor = message.SerializeWithCachedSizesToArray(cursor);
+        return cursor - target;
+    }
+
     inline void DoResize(TBuffer& buffer, size_t size) {
         buffer.Resize(size);
     }
@@ -82,6 +102,10 @@ namespace {
     template <class I, class O>
     void DoPack(NFraming::EFormat format, const I& data, size_t dataSize, O& out) {
         switch (format) {
+            case NFraming::EFormat::Transparent:
+                DoResize(out, dataSize);
+                DoResize(out, PackTransparentFrameToArray(data, const_cast<char*>(out.data())));
+                break;
             case NFraming::EFormat::Auto:
             case NFraming::EFormat::Protoseq:
                 DoResize(out, GetProtoseqFrameSize(dataSize));
