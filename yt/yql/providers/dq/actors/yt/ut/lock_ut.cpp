@@ -70,6 +70,7 @@ struct TLockTestRuntime {
         auto start = Runtime.GrabEdgeEvent<TEvStartTransaction>(YtActor, TDuration::Seconds(5));
         UNIT_ASSERT(start);
 
+        TransactionId = NYT::NTransactionClient::TTransactionId::Create();
         const auto lockNodeId = NYT::NCypressClient::TNodeId::Create();
         auto transaction = NYT::New<NYT::NApi::TMockTransaction>();
         EXPECT_CALL(*transaction, GetId())
@@ -93,7 +94,7 @@ struct TLockTestRuntime {
         UNIT_ASSERT_VALUES_EQUAL(attributeCount, attributes->GetChildCount());
         UNIT_ASSERT_VALUES_EQUAL(epoch,
             NYT::NYTree::ConvertTo<ui32>(attributes->GetChildOrThrow(NCommonAttrs::EPOCH_ATTR)));
-        UNIT_ASSERT_VALUES_EQUAL(GetProgramCommitId(),
+        UNIT_ASSERT_VALUES_EQUAL(GetProgramHash(),
             NYT::NYTree::ConvertTo<TString>(attributes->GetChildOrThrow(NCommonAttrs::REVISION_ATTR)));
     }
 
@@ -101,8 +102,102 @@ struct TLockTestRuntime {
     TActorId YtActor;
     TActorId ParentActor;
     TActorId LockActor;
-    const NYT::NTransactionClient::TTransactionId TransactionId = NYT::NTransactionClient::TTransactionId::Create();
+    NYT::NTransactionClient::TTransactionId TransactionId;
 };
+
+void ReplyToAttributeWrite(TLockTestRuntime& env, IEventHandle& request, const NYT::TErrorOr<void>& result)
+{
+    IEventBase* response = nullptr;
+    if (request.GetTypeRewrite() == TEvSetNode::EventType) {
+        response = new TEvSetNodeResponse(request.Get<TEvSetNode>()->RequestId, result);
+    } else {
+        UNIT_ASSERT_VALUES_EQUAL(TEvMultisetAttributesNode::EventType, request.GetTypeRewrite());
+        response = new TEvMultisetAttributesNodeResponse(request.Get<TEvMultisetAttributesNode>()->RequestId, result);
+    }
+    env.Runtime.Send(new IEventHandle(request.Sender, env.YtActor, response));
+}
+
+void CheckAttributePublicationFailure(bool firstReplyFails, bool secondReplyFails)
+{
+    UNIT_ASSERT(firstReplyFails || secondReplyFails);
+    TLockTestRuntime env;
+    auto transaction = env.StartLock();
+    const auto failedTransactionId = env.TransactionId;
+    bool aborted = false;
+    EXPECT_CALL(*transaction, SubscribeAborted(::testing::_)).Times(0);
+    EXPECT_CALL(*transaction, Abort(::testing::_))
+        .WillOnce([&] (const auto&) {
+            aborted = true;
+            return NYT::OKFuture;
+        });
+
+    auto epoch = env.Runtime.GrabEdgeEvent<TEvGetNode>(env.YtActor, TDuration::Seconds(5));
+    UNIT_ASSERT(epoch);
+    env.Runtime.Send(new IEventHandle(epoch->Sender, env.YtActor, new TEvGetNodeResponse(
+        epoch->Get()->RequestId, NYT::NYson::TYsonString(TStringBuf("41u")))));
+
+    // Accept both publication protocols so the same test reproduces the old
+    // crash: fail one outstanding SetNode, then deliver the remaining reply
+    // before answering the leader-info read. A multiset has just one reply.
+    size_t attributeIndex = 0;
+    while (true) {
+        TAutoPtr<IEventHandle> request;
+        auto [set, multiset, info] = env.Runtime.GrabEdgeEvents<TEvSetNode, TEvMultisetAttributesNode, TEvGetNode>(
+            request, TDuration::Seconds(5));
+        UNIT_ASSERT(request);
+        if (info) {
+            UNIT_ASSERT_VALUES_EQUAL("//lock/gwm/@", std::get<0>(*info));
+            env.Runtime.Send(new IEventHandle(request->Sender, env.YtActor, new TEvGetNodeResponse(
+                info->RequestId, NYT::NYson::TYsonString(TStringBuf("{host=other}")))));
+            break;
+        }
+        UNIT_ASSERT(set || multiset);
+        const bool fails = multiset || (attributeIndex++ == 0 ? firstReplyFails : secondReplyFails);
+        ReplyToAttributeWrite(env, *request,
+            fails ? NYT::TErrorOr<void>(NYT::TError("Attribute write failed")) : NYT::TErrorOr<void>());
+    }
+
+    TAutoPtr<IEventHandle> handle;
+    auto events = env.Runtime.GrabEdgeEvents<TEvBecomeLeader, TEvBecomeFollower>(
+        handle, TDuration::Seconds(5));
+    UNIT_ASSERT_C(!std::get<0>(events), "Failed attribute write must not announce leadership");
+    UNIT_ASSERT_C(std::get<1>(events), "Failed attribute write must follow leader");
+
+    auto retryTransaction = env.StartLock();
+    UNIT_ASSERT_C(aborted, "A failed publication retained its lock transaction");
+    UNIT_ASSERT_UNEQUAL(ToString(failedTransactionId), ToString(env.TransactionId));
+    bool retryAborted = false;
+    EXPECT_CALL(*retryTransaction, SubscribeAborted(::testing::_)).Times(1);
+    EXPECT_CALL(*retryTransaction, Abort(::testing::_))
+        .WillOnce([&] (const auto&) {
+            retryAborted = true;
+            return NYT::OKFuture;
+        });
+
+    epoch = env.Runtime.GrabEdgeEvent<TEvGetNode>(env.YtActor, TDuration::Seconds(5));
+    UNIT_ASSERT(epoch);
+    env.Runtime.Send(new IEventHandle(epoch->Sender, env.YtActor, new TEvGetNodeResponse(
+        epoch->Get()->RequestId, NYT::NYson::TYsonString(TStringBuf("41u")))));
+
+    TActorId retryRequestActor;
+    while (true) {
+        auto [set, multiset, leader] = env.Runtime.GrabEdgeEvents<TEvSetNode, TEvMultisetAttributesNode, TEvBecomeLeader>(
+            handle, TDuration::Seconds(5));
+        UNIT_ASSERT(handle);
+        if (leader) {
+            UNIT_ASSERT_VALUES_EQUAL(42, leader->LeaderEpoch);
+            UNIT_ASSERT_VALUES_EQUAL(ToString(env.TransactionId), leader->LeaderTransaction);
+            break;
+        }
+        UNIT_ASSERT(set || multiset);
+        retryRequestActor = handle->Sender;
+        ReplyToAttributeWrite(env, *handle, NYT::TErrorOr<void>());
+    }
+
+    env.Runtime.Send(new IEventHandle(retryRequestActor, env.YtActor, new TEvents::TEvPoison()));
+    UNIT_ASSERT(env.GrabCreatePrefixRequest());
+    UNIT_ASSERT(retryAborted);
+}
 
 } // anonymous namespace
 
@@ -172,35 +267,16 @@ Y_UNIT_TEST_SUITE(TYtLockTest) {
         UNIT_ASSERT_VALUES_EQUAL(ToString(env.TransactionId), leader->Get()->LeaderTransaction);
     }
 
-    Y_UNIT_TEST(FailedAttributeWriteFollowsLeader) {
-        TLockTestRuntime env;
-        auto transaction = env.StartLock();
-        EXPECT_CALL(*transaction, SubscribeAborted(::testing::_)).Times(0);
-        EXPECT_CALL(*transaction, Abort(::testing::_)).WillOnce(::testing::Return(NYT::OKFuture));
+    Y_UNIT_TEST(FailedAttributeWriteWithPendingSuccessfulReply) {
+        CheckAttributePublicationFailure(/*firstReplyFails*/ true, /*secondReplyFails*/ false);
+    }
 
-        auto epoch = env.Runtime.GrabEdgeEvent<TEvGetNode>(env.YtActor, TDuration::Seconds(5));
-        UNIT_ASSERT(epoch);
-        env.Runtime.Send(new IEventHandle(epoch->Sender, env.YtActor, new TEvGetNodeResponse(
-            epoch->Get()->RequestId, NYT::NYson::TYsonString(TStringBuf("41u")))));
+    Y_UNIT_TEST(FailedAttributeWriteWithPendingFailedReply) {
+        CheckAttributePublicationFailure(/*firstReplyFails*/ true, /*secondReplyFails*/ true);
+    }
 
-        auto attributes = env.Runtime.GrabEdgeEvent<TEvMultisetAttributesNode>(env.YtActor, TDuration::Seconds(5));
-        UNIT_ASSERT(attributes);
-        env.Runtime.Send(new IEventHandle(attributes->Sender, env.YtActor,
-            new TEvMultisetAttributesNodeResponse(attributes->Get()->RequestId,
-                NYT::TErrorOr<void>(NYT::TError("Attribute write failed")))));
-
-        auto info = env.Runtime.GrabEdgeEvent<TEvGetNode>(env.YtActor, TDuration::Seconds(5));
-        UNIT_ASSERT(info);
-        UNIT_ASSERT_VALUES_EQUAL("//lock/gwm/@", std::get<0>(*info->Get()));
-        env.Runtime.Send(new IEventHandle(info->Sender, env.YtActor, new TEvGetNodeResponse(
-            info->Get()->RequestId, NYT::NYson::TYsonString(TStringBuf("{host=other}")))));
-
-        TAutoPtr<IEventHandle> handle;
-        auto events = env.Runtime.GrabEdgeEvents<TEvBecomeLeader, TEvBecomeFollower>(
-            handle, TDuration::Seconds(5));
-        UNIT_ASSERT_C(!std::get<0>(events), "Failed attribute write must not announce leadership");
-        UNIT_ASSERT_C(std::get<1>(events), "Failed attribute write must follow leader");
-        UNIT_ASSERT(env.GrabCreatePrefixRequest());
+    Y_UNIT_TEST(LastAttributeWriteFails) {
+        CheckAttributePublicationFailure(/*firstReplyFails*/ false, /*secondReplyFails*/ true);
     }
 
     Y_UNIT_TEST(FirstLockAttemptIsImmediate) {
