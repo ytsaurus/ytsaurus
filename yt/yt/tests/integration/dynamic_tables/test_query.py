@@ -4010,7 +4010,14 @@ class TestQueryRpcProxy(TestQuery):
             schema.insert(0, {
                 "name": "bucket", "type": "int64", "sort_order": "ascending", "expression": "prefix % 2",
             })
-        create("table", path, attributes={"dynamic": True, "schema": schema, "optimize_for": optimize_for})
+        # Rotation during insertion can duplicate locked rows across stores,
+        # inflating rows_read when merge_versioned_rows is false.
+        create("table", path, attributes={
+            "dynamic": True,
+            "schema": schema,
+            "optimize_for": optimize_for,
+            "enable_store_rotation": False,
+        })
         sync_mount_table(path)
         insert_rows(path, [
             {"prefix": prefix, "suffix": suffix, "payload": "x" * 128}
