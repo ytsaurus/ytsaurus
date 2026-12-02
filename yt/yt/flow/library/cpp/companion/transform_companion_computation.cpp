@@ -52,13 +52,9 @@ void TTransformCompanionComputation::DoInit(IJobInitContextPtr initContext)
         ValidateCompanionStateFormat(adapter->Describe());
         ExternalStateAdapters_[stateName] = std::move(adapter);
     }
-    for (const auto& stateName : GetKeys(GetSpec()->ExternalStateJoiners)) {
-        YT_TLOG_DEBUG("Initializing JoinedStateAdapter")
-            .With("StateName", stateName);
-        auto adapter = initContext->CreateJoinedCompanionStateAdapter(stateName);
-        ValidateCompanionStateFormat(adapter->Describe());
-        JoinedStateAdapters_[stateName] = std::move(adapter);
-    }
+
+    JoinedStateAdapters_ = CreateJoinedStateAdapters(initContext);
+
     YT_TLOG_DEBUG("DoInit finished");
 }
 

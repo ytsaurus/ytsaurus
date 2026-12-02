@@ -20,11 +20,20 @@ void TSwiftMapCompanionComputation::ValidateSpec(const TComputationSpec& spec)
         "TSwiftMapCompanionComputation does not support \"timer_streams\"");
     THROW_ERROR_EXCEPTION_UNLESS(spec.KeyVisitorStreams.empty(),
         "TSwiftMapCompanionComputation does not support \"key_visitor_streams\"");
+
+    for (const auto& [name, joinerSpec] : spec.ExternalStateJoiners) {
+        THROW_ERROR_EXCEPTION_UNLESS(joinerSpec->AutoPreload, "External state joiner %Qv must enable \"auto_preload\" for TSwiftMapCompanionComputation", name);
+
+        auto visitorDriven = TRegistry::Get()->IsExternalStateJoinerVisitorDriven(joinerSpec->ExternalStateJoinerClassName);
+
+        THROW_ERROR_EXCEPTION_IF(visitorDriven, "External state joiner %Qv uses visitor-driven class %Qv, which requires key visits. TSwiftMapCompanionComputation supports message-driven joiners", name, joinerSpec->ExternalStateJoinerClassName);
+    }
 }
 
-void TSwiftMapCompanionComputation::DoInit(IJobInitContextPtr /*initContext*/)
+void TSwiftMapCompanionComputation::DoInit(IJobInitContextPtr initContext)
 {
     InitCompanionJob();
+    JoinedStateAdapters_ = CreateJoinedStateAdapters(initContext);
 }
 
 void TSwiftMapCompanionComputation::AddWatermarks(
@@ -54,6 +63,7 @@ void TSwiftMapCompanionComputation::DoProcess(IInputContextPtr input, IOutputCol
         messageMap[message->MessageId] = message;
     }
 
+    AddJoinedExternalStates(request, JoinedStateAdapters_, input);
     AddWatermarks(request, *GetSpec(), GetEpochWatermarkState());
 
     // Request to Companion.

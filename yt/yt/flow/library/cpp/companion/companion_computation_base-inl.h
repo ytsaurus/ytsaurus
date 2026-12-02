@@ -6,6 +6,8 @@
     #include "companion_computation_base.h"
 #endif
 
+#include <yt/yt/flow/library/cpp/computation/job_state/job_init_context.h>
+
 #include <algorithm>
 
 namespace NYT::NFlow::NCompanion {
@@ -281,6 +283,22 @@ void TCompanionComputationBaseAdapter<TBase>::InitCompanionJob()
     PutRequiredCompanionResourcesToCompanionWithReconfigure();
 
     PutJobInfoToCompanionWithReconfigure();
+}
+
+template <class TBase>
+THashMap<std::string, ICompanionStateAdapterPtr> TCompanionComputationBaseAdapter<TBase>::CreateJoinedStateAdapters(
+    const IJobInitContextPtr& initContext)
+{
+    THashMap<std::string, ICompanionStateAdapterPtr> adapters;
+    for (const auto& [stateName, _] : this->GetSpec()->ExternalStateJoiners) {
+        YT_TLOG_EVENT(this->Logger, NLogging::ELogLevel::Debug, "Initializing JoinedStateAdapter")
+            .With("StateName", stateName);
+
+        auto adapter = initContext->CreateJoinedCompanionStateAdapter(stateName);
+        ValidateCompanionStateFormat(adapter->Describe());
+        adapters.emplace(stateName, std::move(adapter));
+    }
+    return adapters;
 }
 
 template <class TBase>
