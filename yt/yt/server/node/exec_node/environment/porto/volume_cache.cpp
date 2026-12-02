@@ -75,8 +75,6 @@ static constexpr auto ProfilingPeriod = TDuration::Seconds(1);
 
 namespace {
 
-//! Checks whether the insertion cookie has already resolved to a value inserted by
-//! another insertion, i.e. the artifact is already in the cache.
 template <class TValue>
 bool IsAlreadyInCache(const TFuture<TValue>& value)
 {
