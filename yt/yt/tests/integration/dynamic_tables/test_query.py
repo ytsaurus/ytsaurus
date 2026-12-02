@@ -3480,6 +3480,7 @@ class TestQuery(DynamicTablesBase):
 
 class TestQueryRpcProxy(TestQuery):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 3
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
 
