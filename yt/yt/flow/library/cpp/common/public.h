@@ -389,6 +389,16 @@ DECLARE_REFCOUNTED_STRUCT(TComputationStatus);
 DECLARE_REFCOUNTED_STRUCT(TProcessingObservation);
 DECLARE_REFCOUNTED_STRUCT(TDynamicComputationContext);
 DECLARE_REFCOUNTED_STRUCT(IComputation);
+DECLARE_REFCOUNTED_CLASS(IComputationTracer);
+
+DEFINE_ENUM(EEpochPartKind,
+    // Work on available input, including I/O and throttling.
+    ((Processing)       (0))
+    // Pipeline coordination or unclassified waiting.
+    ((Waiting)          (1))
+    ((WaitingForInput)  (2))
+    ((WaitingForOutput) (3))
+);
 
 DECLARE_REFCOUNTED_STRUCT(IProcessFunctionBase);
 DECLARE_REFCOUNTED_STRUCT(IProcessFunction);

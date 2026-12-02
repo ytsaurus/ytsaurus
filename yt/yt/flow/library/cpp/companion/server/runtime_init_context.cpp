@@ -96,6 +96,11 @@ NProfiling::TProfiler TCompanionRuntimeInitContext::GetProfiler() const
     return Profiler_;
 }
 
+IComputationTracerPtr TCompanionRuntimeInitContext::GetComputationTracer() const
+{
+    return nullptr;
+}
+
 NHttp::IClientPtr TCompanionRuntimeInitContext::GetHttpClient() const
 {
     THROW_ERROR_EXCEPTION_UNLESS(ServerContext_ && ServerContext_->HttpClient,

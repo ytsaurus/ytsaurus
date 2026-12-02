@@ -53,8 +53,6 @@ DECLARE_REFCOUNTED_CLASS(TSwiftPassthroughOrderedSourceComputation);
 DECLARE_REFCOUNTED_STRUCT(IOrderedSource);
 DECLARE_REFCOUNTED_STRUCT(TOrderedSourcePartitionState);
 
-DECLARE_REFCOUNTED_CLASS(IComputationTracer);
-
 DEFINE_ENUM(EProcessingMode,
     ((ExactlyOnce)              (0))
     ((AtLeastOnceConsistent)    (1))

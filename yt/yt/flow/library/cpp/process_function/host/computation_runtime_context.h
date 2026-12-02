@@ -24,7 +24,8 @@ public:
         NTableClient::TTableSchemaPtr keySchema,
         IPayloadConverterCachePtr converterCache,
         NDistributedThrottler::IJobThrottlerFactoryPtr throttlerFactory,
-        NYTree::TYsonStructPtr parameters = nullptr);
+        NYTree::TYsonStructPtr parameters = nullptr,
+        IComputationTracerPtr tracer = nullptr);
 
     //! Installs the per-batch state: the watermark snapshot, the latest dynamic
     //! `function_parameters` node (empty if absent) and the epoch's sequence number
@@ -33,6 +34,8 @@ public:
         TWatermarkStatePtr watermarkState,
         NYTree::IMapNodePtr dynamicParametersNode,
         std::optional<TUniqueSeqNo> epochUniqueSeqNo = std::nullopt);
+
+    IComputationTracerPtr GetComputationTracer() const override;
 
     TSystemTimestamp GetWatermark(const TStreamId& streamId) const override;
     TSystemTimestamp GetInputEventWatermark() const override;
@@ -68,6 +71,7 @@ private:
     const NTableClient::TTableSchemaPtr KeySchema_;
     const IPayloadConverterCachePtr ConverterCache_;
     const NDistributedThrottler::IJobThrottlerFactoryPtr ThrottlerFactory_;
+    const IComputationTracerPtr Tracer_;
     const NYTree::IMapNodePtr ParametersNode_;
     //! Stable empty map returned when a dispatch carries no dynamic parameters; the fixed pointer
     //! keeps the parameters node memoizable.

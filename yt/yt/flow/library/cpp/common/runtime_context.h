@@ -29,6 +29,10 @@ namespace NYT::NFlow {
 struct IRuntimeContext
     : public TRefCounted
 {
+    //! The owning computation's tracer, or null when the host provides none.
+    //! Create epoch parts only on the computation's serialized invoker during an active epoch.
+    virtual IComputationTracerPtr GetComputationTracer() const = 0;
+
     //! Event-time watermark of |streamId|.
     virtual TSystemTimestamp GetWatermark(const TStreamId& streamId) const = 0;
     //! Minimal event-time watermark across all input streams.

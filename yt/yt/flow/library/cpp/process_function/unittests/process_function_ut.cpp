@@ -621,6 +621,14 @@ TEST(TProcessFunctionTest, EpochUniqueSeqNoThrowsWhenNotPublished)
         "was not published for this epoch");
 }
 
+TEST(TProcessFunctionTest, StandaloneContextsHaveNoComputationTracer)
+{
+    TTestStateEnvironment environment;
+    EXPECT_FALSE(environment.GetInitContext()->GetComputationTracer());
+    EXPECT_FALSE(environment.GetInitContext()->WithPrefix("child")->GetComputationTracer());
+    EXPECT_FALSE(TTestRuntimeContextBuilder().Build()->GetComputationTracer());
+}
+
 TEST(TProcessFunctionTest, HarnessRecordsFailedMessagesPerEpoch)
 {
     class TFailingFunction

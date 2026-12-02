@@ -97,6 +97,10 @@ public:
     //! The computation profiler, tagged with |computation_id| and stable across hosting modes.
     virtual NProfiling::TProfiler GetProfiler() const = 0;
 
+    //! The owning computation's tracer, or null when the host provides none.
+    //! Creating an epoch part requires an active epoch on the computation's serialized invoker.
+    virtual IComputationTracerPtr GetComputationTracer() const = 0;
+
     //! The hosting process' shared plain-HTTP client, running on its HTTP poller
     //! (the worker's in process, the companion's out of process). Throws where no
     //! client was configured.
