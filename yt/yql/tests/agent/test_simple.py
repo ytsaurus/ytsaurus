@@ -1325,6 +1325,39 @@ class TestQueriesYqlAuth(TestQueriesYqlAuthBase):
         self._test_simple_query("select a + 1 as b from primary.`//tmp/t`;", [{"b": 43}], authenticated_user="allowed_user")
 
 
+class TestYqlQlFilterColumnOmission(TestQueriesYqlAuthBase):
+    YQL_AGENT_INITIAL_DYNAMIC_CONFIG = {
+        "gateways": {
+            "yt": {
+                "default_settings": [{"name": "_EnableQLFilter", "value": "true"}],
+            },
+        },
+    }
+
+    @authors("lucius")
+    @pytest.mark.timeout(180)
+    def test_omit_inaccessible_columns(self, query_tracker, yql_agent):
+        create("table", "//tmp/ql_filter_omission", attributes={
+            "schema": [
+                {"name": "id", "type": "int64", "required": True},
+                {"name": "hidden", "type": "int64", "required": False},
+            ],
+            "optimize_for": "scan",
+            "acl": [
+                make_ace("allow", "allowed_user", "read"),
+                make_ace("deny", "allowed_user", "read", columns="hidden"),
+            ],
+        })
+        write_table("//tmp/ql_filter_omission", [{"id": 1, "hidden": 1}])
+
+        self._test_simple_query("""
+            PRAGMA yt.UseQLFilter;
+            PRAGMA yt.OperationSpec = '{omit_inaccessible_columns=%true}';
+
+            SELECT id FROM primary.`//tmp/ql_filter_omission` WHERE hidden IS NULL;
+        """, [{"id": 1}], authenticated_user="allowed_user")
+
+
 class TestQueriesYqlWithSecrets(TestQueriesYqlAuthBase):
     @authors("ngc224")
     @pytest.mark.timeout(180)
