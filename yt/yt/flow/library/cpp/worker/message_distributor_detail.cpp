@@ -10,8 +10,6 @@
 
 #include <library/cpp/iterator/zip.h>
 
-#include <util/digest/multi.h>
-
 #include <ranges>
 
 namespace NYT::NFlow::NWorker {
@@ -27,23 +25,6 @@ using NYT::FromProto;
 
 // Small, because the pool wakes another thread only when a busy one comes back for a task.
 constexpr i64 TaskRouteBatchSize = 128;
-
-//! (sourceJobId, destinationComputationId, destinationKey) — the granularity of head-of-line blocking.
-using TOrderingKey = std::tuple<TJobId, TComputationId, std::optional<TKey>>;
-
-//! Transparent so the set can be probed with a std::tie tuple of references (no key copy on lookup);
-//! pairs with std::equal_to<> for the equality. There is no ready THash for tuple/optional.
-struct TOrderingKeyHash
-{
-    using is_transparent = void;
-
-    template <class T>
-    size_t operator()(const T& key) const
-    {
-        const auto& [sourceJobId, computationId, destinationKey] = key;
-        return MultiHash(sourceJobId, computationId, destinationKey ? THash<TKey>()(*destinationKey) : size_t(0));
-    }
-};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -85,6 +66,12 @@ struct TDistributorPerStreamSensors
 
 TMessageDistributor::TDestinationWorkerState::TDestinationWorkerState(TWorkerConnectionPtr connection)
     : Connection(std::move(connection))
+{ }
+
+////////////////////////////////////////////////////////////////////////////////
+
+TMessageDistributor::TDestinationJobState::TDestinationJobState(i64 routingGateGeneration)
+    : RoutingGateGeneration(routingGateGeneration)
 { }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -871,6 +858,7 @@ bool TMessageDistributor::DoProcessUnknownTasks() noexcept
     // order is the only thing that preserves per-(sourceJob, computation, key) ordering.
     TForbidContextSwitchGuard contextSwitchGuard;
 
+    const auto completedRoutingGateGeneration = CompletedRoutingGateGeneration_;
     UnknownTaskQueueSizeGauge_.Update(UnknownTaskCount_);
 
     if (UnknownTasks_.empty()) {
@@ -880,9 +868,6 @@ bool TMessageDistributor::DoProcessUnknownTasks() noexcept
     auto latestSnapshot = JobDirectory_->GetSnapshot();
     auto routingSnapshot = RoutingSnapshot_;
 
-    // Usually empty (everything routes); the !empty() short-circuit keeps the common path free of a
-    // lookup, and the transparent hash/eq let the rare lookup use std::tie without copying the key.
-    absl::flat_hash_set<TOrderingKey, TOrderingKeyHash, std::equal_to<>> blockedOrderingKeys;
     std::vector<TTask> rejected;
     std::vector<TDestinationWorkerState*> workersWithPendingTasks;
     bool routedAny = false;
@@ -910,18 +895,10 @@ bool TMessageDistributor::DoProcessUnknownTasks() noexcept
             continue;
         }
 
-        if (!blockedOrderingKeys.empty() &&
-            blockedOrderingKeys.contains(std::tie(task.SourceJobId, task.ComputationId, taskRoute.Key)))
-        {
-            rejected.push_back(std::move(task));
-            continue;
-        }
-
-        if (TryRouteTask(task, taskRoute, &workersWithPendingTasks)) {
+        if (TryRouteTask(task, taskRoute, completedRoutingGateGeneration, &workersWithPendingTasks)) {
             routedAny = true;
             --UnknownTaskCount_;
         } else {
-            blockedOrderingKeys.emplace(task.SourceJobId, task.ComputationId, taskRoute.Key);
             rejected.push_back(std::move(task));
         }
     }
@@ -939,6 +916,11 @@ bool TMessageDistributor::DoProcessUnknownTasks() noexcept
 
     // Retry rejected tasks first next time, but behind anything returned from a connection meanwhile.
     if (!rejected.empty()) {
+        YT_TLOG_DEBUG("MessageLifeCycle.Distributor: could not route messages; will retry")
+            .With("RejectedTaskCount", std::ssize(rejected))
+            .With("FirstMessageId", rejected.front().Message->MessageId)
+            .With("FirstSourceJobId", rejected.front().SourceJobId);
+
         UnknownTasks_.push_front(std::move(rejected));
     }
 
@@ -1006,33 +988,21 @@ std::vector<TMessageDistributor::TTaskRoute> TMessageDistributor::ComputeTaskRou
 bool TMessageDistributor::TryRouteTask(
     TTask& task,
     const TTaskRoute& taskRoute,
+    i64 completedRoutingGateGeneration,
     std::vector<TDestinationWorkerState*>* workersWithPendingTasks) noexcept
 {
     YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
 
-    if (!taskRoute.Key) {
-        // Unknown computation; retry later.
-        return false;
-    }
-
     const auto* messageRoute = taskRoute.Route;
     if (!messageRoute) {
-        YT_TLOG_DEBUG("MessageLifeCycle.Distributor: could not find route for message. Will try later")
-            .With("MessageId", task.Message->MessageId)
-            .With("SourceJobId", task.SourceJobId);
         return false;
     }
 
-    auto& destinationJobState = DestinationJobStates_[messageRoute->JobId];
-    if (!destinationJobState.CanRouteFuture) {
-        destinationJobState.CanRouteFuture = CanRouteToNewJobsFuture_;
-    }
-    if (!destinationJobState.CanRouteFuture.IsSet()) {
-        YT_TLOG_DEBUG("MessageLifeCycle.Distributor: could not route message before revision of messages in old connections is completed")
-            .With("MessageId", task.Message->MessageId)
-            .With("SourceJobId", task.SourceJobId)
-            .With("DestinationJobId", messageRoute->JobId)
-            .With("DestinationAddress", messageRoute->WorkerAddress);
+    auto& destinationJobState = DestinationJobStates_.try_emplace(
+        messageRoute->JobId,
+        RoutingGateGeneration_)
+        .first->second;
+    if (destinationJobState.RoutingGateGeneration > completedRoutingGateGeneration) {
         return false;
     }
 
@@ -1119,7 +1089,6 @@ void TMessageDistributor::DoOnSnapshotPublished(const TJobDirectorySnapshotPtr& 
     // Stop removed jobs and re-enqueue their tasks. The gate future resolves only once that is done,
     // so added jobs are not routed to until the returned tasks are back ahead of any later message.
     std::vector<TFuture<void>> gateFutures;
-    gateFutures.push_back(CanRouteToNewJobsFuture_);
     for (auto jobId : diff.RemovedJobs) {
         auto it = DestinationJobStates_.find(jobId);
         if (it == DestinationJobStates_.end()) {
@@ -1140,13 +1109,8 @@ void TMessageDistributor::DoOnSnapshotPublished(const TJobDirectorySnapshotPtr& 
         DestinationJobStates_.erase(it);
     }
 
-    if (gateFutures.size() > 1) {
-        CanRouteToNewJobsFuture_ = AllSet<void>(
-            std::move(gateFutures),
-            TFutureCombinerOptions{
-                .PropagateCancelationToInput = false,
-                .CancelInputOnShortcut = false})
-            .AsVoid();
+    if (!gateFutures.empty()) {
+        UpdateRoutingGate(std::move(gateFutures));
     }
 
     // Removed workers: tear down their (now job-less) connections.
@@ -1156,6 +1120,29 @@ void TMessageDistributor::DoOnSnapshotPublished(const TJobDirectorySnapshotPtr& 
 
     // Publish only after the gate is established, so new jobs are never routed to before it.
     RoutingSnapshot_ = newSnapshot;
+}
+
+void TMessageDistributor::UpdateRoutingGate(std::vector<TFuture<void>> gateFutures) noexcept
+{
+    YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
+
+    const auto generation = ++RoutingGateGeneration_;
+    // Include publication in the dependency: a future becomes set before its observers run.
+    gateFutures.push_back(CanRouteToNewJobsFuture_);
+    CanRouteToNewJobsFuture_ = AllSet<void>(
+        std::move(gateFutures),
+        TFutureCombinerOptions{
+            .PropagateCancelationToInput = false,
+            .CancelInputOnShortcut = false,
+        })
+        .AsVoid()
+        .Apply(BIND([weakThis = MakeWeak(this), generation] (const TError& /*error*/) {
+            if (auto this_ = weakThis.Lock()) {
+                YT_VERIFY(this_->CompletedRoutingGateGeneration_ + 1 == generation);
+
+                this_->CompletedRoutingGateGeneration_ = generation;
+            }
+        }).AsyncVia(SerializedInvoker_));
 }
 
 void TMessageDistributor::DoReconfigure() noexcept

@@ -2,20 +2,103 @@
 
 #include <yt/yt/flow/library/cpp/common/distributing_tracker.h>
 #include <yt/yt/flow/library/cpp/common/job_directory.h>
+#include <yt/yt/flow/library/cpp/common/key.h>
+#include <yt/yt/flow/library/cpp/common/payload_converter.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
+#include <yt/yt/flow/library/cpp/common/stream_spec_storage_state.h>
 
 #include <util/string/join.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/core/concurrency/suspendable_invoker.h>
+
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/rpc/null_channel.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <array>
 #include <atomic>
 
 namespace NYT::NFlow::NWorker {
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TMessageDistributorTestPeer
+{
+public:
+    static IInvokerPtr GetInvoker(const TMessageDistributorPtr& distributor)
+    {
+        return distributor->SerializedInvoker_;
+    }
+
+    static void AddWorkerConnection(
+        const TMessageDistributorPtr& distributor,
+        const std::string& address,
+        const TWorkerConnectionPtr& connection)
+    {
+        EmplaceOrCrash(
+            distributor->DestinationWorkerStates_,
+            address,
+            New<TMessageDistributor::TDestinationWorkerState>(connection));
+    }
+
+    static void PublishSnapshot(const TMessageDistributorPtr& distributor, const TJobDirectorySnapshotPtr& snapshot)
+    {
+        distributor->DoOnSnapshotPublished(snapshot);
+    }
+
+    static bool ProcessUnknownTasks(const TMessageDistributorPtr& distributor)
+    {
+        return distributor->DoProcessUnknownTasks();
+    }
+
+    static void UpdateRoutingGate(const TMessageDistributorPtr& distributor, std::vector<TFuture<void>> futures)
+    {
+        distributor->UpdateRoutingGate(std::move(futures));
+    }
+
+    static TFuture<void> GetRoutingGate(const TMessageDistributorPtr& distributor)
+    {
+        return distributor->CanRouteToNewJobsFuture_;
+    }
+
+    static i64 GetCompletedGeneration(const TMessageDistributorPtr& distributor)
+    {
+        return distributor->CompletedRoutingGateGeneration_;
+    }
+
+    static bool TryRouteTask(
+        const TMessageDistributorPtr& distributor,
+        TTask* task,
+        const TMessageRoute& route,
+        i64 completedGeneration)
+    {
+        TMessageDistributor::TTaskRoute taskRoute{
+            .SourceJobAlive = true,
+            .Route = &route,
+        };
+        std::vector<TMessageDistributor::TDestinationWorkerState*> workers;
+        return distributor->TryRouteTask(*task, taskRoute, completedGeneration, &workers);
+    }
+
+    static std::vector<TTaskId> GetPendingTaskIds(const TMessageDistributorPtr& distributor)
+    {
+        std::vector<TTaskId> taskIds;
+        for (const auto& [address, worker] : distributor->DestinationWorkerStates_) {
+            for (const auto& task : worker->PendingTasks) {
+                taskIds.push_back(task.Task.Id);
+            }
+        }
+
+        return taskIds;
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 namespace {
 
 using namespace NConcurrency;
@@ -112,8 +195,7 @@ TSourceJobTaskQueues FixStream(TSourceJobTaskQueues&& queues)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Minimal IJobDirectory whose only meaningful behavior is a fixed set of alive jobs.
-//! Enough for TWorkerConnection, which only consults GetSnapshot()->IsJobAlive() while deduping.
+//! Test job directory with explicitly supplied snapshots.
 class TFixedJobDirectory
     : public IJobDirectory
 {
@@ -129,12 +211,21 @@ public:
             NLogging::TLogger()))
     { }
 
+    explicit TFixedJobDirectory(TJobDirectorySnapshotPtr snapshot)
+        : Snapshot_(std::move(snapshot))
+    { }
+
+    void SetSnapshot(TJobDirectorySnapshotPtr snapshot)
+    {
+        Snapshot_.Store(std::move(snapshot));
+    }
+
     void Reconfigure(const TFlowLayoutPtr& /*flowLayout*/, const TPipelineSpecPtr& /*pipelineSpec*/) override
     { }
 
     TJobDirectorySnapshotPtr GetSnapshot() const override
     {
-        return Snapshot_;
+        return Snapshot_.Acquire();
     }
 
     i64 GetPartitionCount(const TComputationId& /*computationId*/) const override
@@ -150,8 +241,220 @@ public:
     DEFINE_SIGNAL_OVERRIDE(TSnapshotPublishedSignature, SnapshotPublished);
 
 private:
-    const TJobDirectorySnapshotPtr Snapshot_;
+    TAtomicIntrusivePtr<TJobDirectorySnapshot> Snapshot_;
 };
+
+////////////////////////////////////////////////////////////////////////////////
+
+TMessageDistributorPtr MakeDistributor()
+{
+    return New<TMessageDistributor>(
+        New<TFixedJobDirectory>(THashSet<TJobId>{}),
+        NRpc::GetNullChannelFactory(),
+        New<TStreamSpecStorage>(New<TVersionedStreamSpecStorageState>(), /*converterCache*/ nullptr));
+}
+
+void RunOnRoutingInvoker(const TMessageDistributorPtr& distributor, const TClosure& callback)
+{
+    WaitFor(BIND(callback).AsyncVia(TMessageDistributorTestPeer::GetInvoker(distributor)).Run())
+        .ThrowOnError();
+}
+
+TEST(TMessageDistributorTest, SnapshotTransitionWaitsForOldJobReturn)
+{
+    const auto sourceJobId = TJobId(TGuid(0, 1));
+    const auto oldJobId = TJobId(TGuid(0, 2));
+    const auto replacementJobId = TJobId(TGuid(0, 3));
+    const TComputationId computationId("computation");
+    const std::string oldAddress("old-worker");
+    const std::string replacementAddress("replacement-worker");
+    auto converterCache = CreatePayloadConverterCache(/*evaluatorCache*/ nullptr);
+    auto groupBySchema = ConvertTo<NTableClient::TTableSchemaPtr>(TYsonString(TStringBuf(
+        R"([{name=data;type=string;sort_order=ascending}])")));
+    auto makeSnapshot = [&] (TJobId destinationJobId, const std::string& address) {
+        auto range = UniversalKeyRange();
+        THashMap<TComputationId, TJobDirectorySnapshot::TComputationRouting> computations;
+        computations[computationId].UpperKeyToRoute.emplace_back(
+            range.Upper,
+            TMessageRoute(TPartitionId(TGuid(0, 4)), destinationJobId, address, range));
+        return New<TJobDirectorySnapshot>(
+            THashMap<TComputationId, NTableClient::TTableSchemaPtr>{{computationId, groupBySchema}},
+            converterCache,
+            std::move(computations),
+            THashSet<TJobId>{destinationJobId},
+            THashSet<TJobId>{sourceJobId, destinationJobId},
+            THashSet<std::string>{oldAddress, replacementAddress},
+            NLogging::TLogger());
+    };
+    auto jobDirectory = New<TFixedJobDirectory>(makeSnapshot(oldJobId, oldAddress));
+    auto streamSpecStorage = New<TStreamSpecStorage>(New<TVersionedStreamSpecStorageState>(), converterCache);
+    auto distributor = New<TMessageDistributor>(jobDirectory, NRpc::GetNullChannelFactory(), streamSpecStorage);
+    auto connectionState = New<TMessageDistributorState>(jobDirectory);
+    auto actionQueue = New<TActionQueue>("SnapshotReturnTest");
+    auto oldInvoker = CreateSuspendableInvoker(CreateSerializedInvoker(actionQueue->GetInvoker()));
+    auto replacementInvoker = CreateSerializedInvoker(actionQueue->GetInvoker());
+    auto makeConnection = [&] (const std::string& address, const IInvokerPtr& invoker) {
+        return New<TWorkerConnection>(
+            connectionState,
+            NRpc::CreateNullChannel(address),
+            address,
+            streamSpecStorage,
+            invoker,
+            actionQueue->GetInvoker(),
+            NProfiling::TSensorsOwner());
+    };
+    // Leave the connections unstarted so handoffs remain observable without RPC traffic.
+    auto oldConnection = makeConnection(oldAddress, oldInvoker);
+    auto replacementConnection = makeConnection(replacementAddress, replacementInvoker);
+    RunOnRoutingInvoker(distributor, BIND([distributor, oldAddress, replacementAddress, oldConnection, replacementConnection] {
+        TMessageDistributorTestPeer::AddWorkerConnection(distributor, oldAddress, oldConnection);
+        TMessageDistributorTestPeer::AddWorkerConnection(distributor, replacementAddress, replacementConnection);
+    }));
+
+    auto enqueueMessage = [&] (const TMessageId& messageId) {
+        std::deque<TDistributorOutputMessage> messages;
+        messages.push_back({
+            .ComputationId = computationId,
+            .Message = MakeRoutedTask({.MessageId = messageId}, {DefaultSystemTimestamp, 0}).Task.Message,
+        });
+        distributor->DistributeOutputMessages(sourceJobId, std::move(messages));
+    };
+    enqueueMessage(TMessageId("older"));
+    RunOnRoutingInvoker(distributor, BIND([distributor] {
+        EXPECT_TRUE(TMessageDistributorTestPeer::ProcessUnknownTasks(distributor));
+    }));
+    WaitFor(BIND([] {
+    }).AsyncVia(oldInvoker)
+            .Run())
+        .ThrowOnError();
+    WaitFor(oldInvoker->Suspend())
+        .ThrowOnError();
+    auto resumeGuard = Finally([oldInvoker] {
+        if (oldInvoker->IsSuspended()) {
+            oldInvoker->Resume();
+        }
+    });
+
+    auto replacementSnapshot = makeSnapshot(replacementJobId, replacementAddress);
+    RunOnRoutingInvoker(distributor, BIND([distributor, jobDirectory, replacementSnapshot] {
+        jobDirectory->SetSnapshot(replacementSnapshot);
+        TMessageDistributorTestPeer::PublishSnapshot(distributor, replacementSnapshot);
+    }));
+    enqueueMessage(TMessageId("newer"));
+    RunOnRoutingInvoker(distributor, BIND([distributor] {
+        EXPECT_FALSE(TMessageDistributorTestPeer::GetRoutingGate(distributor).IsSet());
+        EXPECT_FALSE(TMessageDistributorTestPeer::ProcessUnknownTasks(distributor));
+    }));
+    auto futureBeforeReturn = replacementConnection->StopJob(replacementJobId);
+    WaitFor(futureBeforeReturn.AsVoid())
+        .ThrowOnError();
+    EXPECT_TRUE(futureBeforeReturn.AsUnique().GetOrCrash().ValueOrThrow().empty());
+
+    oldInvoker->Resume();
+    WaitFor(BIND([distributor] {
+        return TMessageDistributorTestPeer::GetRoutingGate(distributor);
+    }).AsyncVia(TMessageDistributorTestPeer::GetInvoker(distributor))
+            .Run())
+        .ThrowOnError();
+    RunOnRoutingInvoker(distributor, BIND([distributor] {
+        EXPECT_TRUE(TMessageDistributorTestPeer::ProcessUnknownTasks(distributor));
+    }));
+    auto futureAfterReturn = replacementConnection->StopJob(replacementJobId);
+    WaitFor(futureAfterReturn.AsVoid())
+        .ThrowOnError();
+    auto returnedTasks = futureAfterReturn.AsUnique().GetOrCrash().ValueOrThrow();
+    ASSERT_EQ(returnedTasks.size(), 2u);
+    EXPECT_EQ(returnedTasks[0].Message->MessageId, TMessageId("older"));
+    EXPECT_EQ(returnedTasks[1].Message->MessageId, TMessageId("newer"));
+}
+
+TEST(TMessageDistributorTest, RoutingGenerationCutoffPreservesSameKeyOrder)
+{
+    auto distributor = MakeDistributor();
+    auto gatePromise = NewPromise<void>();
+    auto tasks = std::make_shared<std::array<TTask, 2>>();
+    (*tasks)[0] = std::move(MakeRoutedTask({}, {DefaultSystemTimestamp, 0}).Task);
+    (*tasks)[1] = std::move(MakeRoutedTask({}, {DefaultSystemTimestamp, 1}).Task);
+    TMessageRoute route(TPartitionId(TGuid(0, 1)), TJobId(TGuid(0, 2)), "worker", UniversalKeyRange());
+
+    auto cutoff = std::make_shared<i64>();
+    WaitFor(BIND([distributor, tasks, gatePromise, route, cutoff] {
+        TMessageDistributorTestPeer::UpdateRoutingGate(distributor, {gatePromise.ToFuture()});
+        *cutoff = TMessageDistributorTestPeer::GetCompletedGeneration(distributor);
+        EXPECT_FALSE(TMessageDistributorTestPeer::TryRouteTask(distributor, &(*tasks)[0], route, *cutoff));
+
+        gatePromise.Set();
+
+        return TMessageDistributorTestPeer::GetRoutingGate(distributor);
+    }).AsyncVia(TMessageDistributorTestPeer::GetInvoker(distributor))
+            .Run())
+        .ThrowOnError();
+
+    RunOnRoutingInvoker(distributor, BIND([distributor, tasks, route, cutoff] {
+        const auto nextCutoff = TMessageDistributorTestPeer::GetCompletedGeneration(distributor);
+        EXPECT_EQ(nextCutoff, 1);
+        EXPECT_FALSE(TMessageDistributorTestPeer::TryRouteTask(distributor, &(*tasks)[1], route, *cutoff));
+        EXPECT_TRUE(TMessageDistributorTestPeer::GetPendingTaskIds(distributor).empty());
+
+        EXPECT_TRUE(TMessageDistributorTestPeer::TryRouteTask(distributor, &(*tasks)[0], route, nextCutoff));
+        EXPECT_TRUE(TMessageDistributorTestPeer::TryRouteTask(distributor, &(*tasks)[1], route, nextCutoff));
+        EXPECT_THAT(TMessageDistributorTestPeer::GetPendingTaskIds(distributor), ::testing::ElementsAre(0, 1));
+    }));
+}
+
+TEST(TMessageDistributorTest, OlderDestinationRetainsCompletedGeneration)
+{
+    auto distributor = MakeDistributor();
+    auto newerGatePromise = NewPromise<void>();
+    auto tasks = std::make_shared<std::array<TTask, 2>>();
+    (*tasks)[0] = std::move(MakeRoutedTask({}, {DefaultSystemTimestamp, 0}).Task);
+    (*tasks)[1] = std::move(MakeRoutedTask({}, {DefaultSystemTimestamp, 1}).Task);
+    TMessageRoute olderRoute(TPartitionId(TGuid(0, 1)), TJobId(TGuid(0, 2)), "worker", UniversalKeyRange());
+    TMessageRoute newerRoute(TPartitionId(TGuid(0, 3)), TJobId(TGuid(0, 4)), "worker", UniversalKeyRange());
+
+    RunOnRoutingInvoker(distributor, BIND([distributor, tasks, olderRoute] {
+        TMessageDistributorTestPeer::UpdateRoutingGate(distributor, {OKFuture});
+        EXPECT_FALSE(TMessageDistributorTestPeer::TryRouteTask(distributor, &(*tasks)[0], olderRoute, /*completedGeneration*/ 0));
+    }));
+
+    RunOnRoutingInvoker(distributor, BIND([distributor, tasks, olderRoute, newerRoute, newerGatePromise] {
+        TMessageDistributorTestPeer::UpdateRoutingGate(distributor, {newerGatePromise.ToFuture()});
+        const auto cutoff = TMessageDistributorTestPeer::GetCompletedGeneration(distributor);
+        EXPECT_EQ(cutoff, 1);
+        EXPECT_TRUE(TMessageDistributorTestPeer::TryRouteTask(distributor, &(*tasks)[0], olderRoute, cutoff));
+        EXPECT_FALSE(TMessageDistributorTestPeer::TryRouteTask(distributor, &(*tasks)[1], newerRoute, cutoff));
+        EXPECT_THAT(TMessageDistributorTestPeer::GetPendingTaskIds(distributor), ::testing::ElementsAre(0));
+        newerGatePromise.Set();
+    }));
+}
+
+TEST(TMessageDistributorTest, RoutingGatePublicationPrecedesSuccessorCompletion)
+{
+    auto distributor = MakeDistributor();
+    auto intermediateChecked = NewPromise<void>();
+    auto futureFailedGate = MakeFuture<void>(TError("Stopped job failed"));
+
+    RunOnRoutingInvoker(distributor, BIND([distributor, intermediateChecked, futureFailedGate] {
+        TMessageDistributorTestPeer::UpdateRoutingGate(distributor, {OKFuture});
+        EXPECT_FALSE(TMessageDistributorTestPeer::GetRoutingGate(distributor).IsSet());
+        TMessageDistributorTestPeer::UpdateRoutingGate(distributor, {futureFailedGate});
+        EXPECT_EQ(TMessageDistributorTestPeer::GetCompletedGeneration(distributor), 0);
+
+        // The first input is ready, but its queued publication is still a dependency of the second gate.
+        TMessageDistributorTestPeer::GetInvoker(distributor)->Invoke(BIND([distributor, intermediateChecked] {
+            EXPECT_EQ(TMessageDistributorTestPeer::GetCompletedGeneration(distributor), 1);
+            EXPECT_FALSE(TMessageDistributorTestPeer::GetRoutingGate(distributor).IsSet());
+            intermediateChecked.Set();
+        }));
+    }));
+
+    WaitFor(intermediateChecked.ToFuture())
+        .ThrowOnError();
+    RunOnRoutingInvoker(distributor, BIND([distributor] {
+        EXPECT_EQ(TMessageDistributorTestPeer::GetCompletedGeneration(distributor), 2);
+        EXPECT_TRUE(TMessageDistributorTestPeer::GetRoutingGate(distributor).IsSet());
+    }));
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
