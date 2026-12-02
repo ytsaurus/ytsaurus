@@ -241,42 +241,45 @@ class TestClickHouseCommon(ClickHouseTestBase):
                 },
             }
         }
-        with Clique(1, config_patch=patch, export_query_log=True) as clique:
+        with (
+            Clique(1, config_patch=patch, export_query_log=True) as clique,
+            clique.batch_prewhered_row_count_checks() as query_with_row_count_check,
+        ):
             def send_simple_distinct_queries(table_name):
                 # Queries that are optimized by simple distinct optimization.
-                assert clique.make_query_and_validate_prewhered_row_count(f"select distinct a from {table_name}", exact=3) == [{"a": 1}, {"a": 2}, {"a": None}]
+                assert query_with_row_count_check(f"select distinct a from {table_name}", exact=3) == [{"a": 1}, {"a": 2}, {"a": None}]
 
-                assert clique.make_query_and_validate_prewhered_row_count(f"select distinct b from {table_name}", exact=4) == [{"b": "a"}, {"b": "b"}, {"b": "c"}, {"b": None}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select uniqExact(a) from {table_name}", exact=3) == [{"uniqExact(a)": 2}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select uniq(a) from {table_name}", exact=3) == [{"uniq(a)": 2}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select uniqCombined(a) from {table_name}", exact=3) == [{"uniqCombined(a)": 2}]
+                assert query_with_row_count_check(f"select distinct b from {table_name}", exact=4) == [{"b": "a"}, {"b": "b"}, {"b": "c"}, {"b": None}]
+                assert query_with_row_count_check(f"select uniqExact(a) from {table_name}", exact=3) == [{"uniqExact(a)": 2}]
+                assert query_with_row_count_check(f"select uniq(a) from {table_name}", exact=3) == [{"uniq(a)": 2}]
+                assert query_with_row_count_check(f"select uniqCombined(a) from {table_name}", exact=3) == [{"uniqCombined(a)": 2}]
 
                 # These test cases conflict with minimum/maximum optimization. Disable it explicitly.
                 settings = {"chyt.execution.enable_min_max_optimization": 0}
-                assert clique.make_query_and_validate_prewhered_row_count(f"select max(b) from {table_name}", exact=4, settings=settings) == [{"max(b)": "c"}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select min(b) from {table_name}", exact=4, settings=settings) == [{"min(b)": "a"}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select max(b), min(b) from {table_name}", exact=4, settings=settings) == [{"max(b)": "c", "min(b)": "a"}]
+                assert query_with_row_count_check(f"select max(b) from {table_name}", exact=4, settings=settings) == [{"max(b)": "c"}]
+                assert query_with_row_count_check(f"select min(b) from {table_name}", exact=4, settings=settings) == [{"min(b)": "a"}]
+                assert query_with_row_count_check(f"select max(b), min(b) from {table_name}", exact=4, settings=settings) == [{"max(b)": "c", "min(b)": "a"}]
 
-                assert clique.make_query_and_validate_prewhered_row_count(
+                assert query_with_row_count_check(
                     f"select distinct a, a * a, abs(a) from {table_name}",
                     exact=3,
                 ) == [{"a": 1, "multiply(a, a)": 1, "abs(a)": 1}, {"a": 2, "multiply(a, a)": 4, "abs(a)": 2}, {"a": None, "multiply(a, a)": None, "abs(a)": None}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select max(abs(a)) from {table_name}", exact=3) == [{"max(abs(a))": 2}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select distinct a from {table_name} where a < 2", exact=3) == [{"a": 1}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select max(b) from {table_name} where b < 'c'", exact=4) == [{"max(b)": 'b'}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select distinct b from {table_name} prewhere a = 1", exact=2) == [{"b": "a"}, {"b": "b"}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select distinct b from {table_name} prewhere a >= 1 and a <= 2", exact=3) == [{"b": "a"}, {"b" : "b"}, {"b": "c"}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select distinct b from {table_name} prewhere a in (1, 2)", exact=3) == [{"b": "a"}, {"b": "b"}, {"b": "c"}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select distinct b from {table_name} prewhere a = c", exact=1) == [{"b": "a"}]
-                assert clique.make_query_and_validate_prewhered_row_count(f"select distinct b from {table_name} prewhere c = 4", exact=1) == [{"b": None}]
-                assert clique.make_query_and_validate_prewhered_row_count(
+                assert query_with_row_count_check(f"select max(abs(a)) from {table_name}", exact=3) == [{"max(abs(a))": 2}]
+                assert query_with_row_count_check(f"select distinct a from {table_name} where a < 2", exact=3) == [{"a": 1}]
+                assert query_with_row_count_check(f"select max(b) from {table_name} where b < 'c'", exact=4) == [{"max(b)": 'b'}]
+                assert query_with_row_count_check(f"select distinct b from {table_name} prewhere a = 1", exact=2) == [{"b": "a"}, {"b": "b"}]
+                assert query_with_row_count_check(f"select distinct b from {table_name} prewhere a >= 1 and a <= 2", exact=3) == [{"b": "a"}, {"b" : "b"}, {"b": "c"}]
+                assert query_with_row_count_check(f"select distinct b from {table_name} prewhere a in (1, 2)", exact=3) == [{"b": "a"}, {"b": "b"}, {"b": "c"}]
+                assert query_with_row_count_check(f"select distinct b from {table_name} prewhere a = c", exact=1) == [{"b": "a"}]
+                assert query_with_row_count_check(f"select distinct b from {table_name} prewhere c = 4", exact=1) == [{"b": None}]
+                assert query_with_row_count_check(
                     f"select distinct a from {table_name} group by a having a < 2",
                     exact=3,
                 ) == [{"a": 1}]
 
                 # Queries that are not optimized by simple distinct optimization.
 
-                assert clique.make_query_and_validate_prewhered_row_count(
+                assert query_with_row_count_check(
                     f"select distinct b from {table_name} where a = 2",
                     exact=400,
                 ) == [{"b" : "c"}]
@@ -284,7 +287,7 @@ class TestClickHouseCommon(ClickHouseTestBase):
                 assert len(clique.make_query(f"select a from {table_name}")) == 400
                 assert len(clique.make_query(f"select a * a from {table_name}")) == 400
                 assert clique.make_query(f"select count(a) from {table_name}") == [{"count(a)": 300}]
-                assert clique.make_query_and_validate_prewhered_row_count(
+                assert query_with_row_count_check(
                     f"select distinct a, b from {table_name}",
                     exact=400,
                 ) == [{"a": 1, "b": "a"}, {"a": 1, "b": "b"}, {"a": 2, "b": "c"}, {"a": None, "b": None}]
@@ -297,7 +300,7 @@ class TestClickHouseCommon(ClickHouseTestBase):
             send_simple_distinct_queries('"//tmp/dictionary_encoded_table"')
             send_simple_distinct_queries('"//tmp/rle_encoded_table"')
 
-            assert clique.make_query_and_validate_prewhered_row_count(
+            assert query_with_row_count_check(
                 'select distinct a from concatYtTables("//tmp/dictionary_encoded_table", "//tmp/dictionary_encoded_table")',
                 exact=6,
             ) == [{"a": 1}, {"a": 2}, {"a": None}]
@@ -313,15 +316,15 @@ class TestClickHouseCommon(ClickHouseTestBase):
                 == [{"a": 1}, {"a": 2}, {"a": None}]
             )
 
-            assert clique.make_query_and_validate_prewhered_row_count(
+            assert query_with_row_count_check(
                 'select distinct a from "//tmp/t_read_part_block[#0:#100]"',
                 exact=100,
             ) == [{"a": 1}]
-            assert clique.make_query_and_validate_prewhered_row_count(
+            assert query_with_row_count_check(
                 'select distinct a from "//tmp/t_read_part_block[#100:#200]"',
                 exact=100,
             ) == [{"a": 2}]
-            assert clique.make_query_and_validate_prewhered_row_count(
+            assert query_with_row_count_check(
                 'select distinct a from "//tmp/t_read_part_block[#200:#300]"',
                 exact=100,
             ) == [{"a": 3}]
@@ -484,60 +487,63 @@ class TestClickHouseCommon(ClickHouseTestBase):
                 },
             }
         }
-        with Clique(1, config_patch=patch, export_query_log=True, disable_chunk_spec_cache=True) as clique:
+        with (
+            Clique(1, config_patch=patch, export_query_log=True, disable_chunk_spec_cache=True) as clique,
+            clique.batch_prewhered_row_count_checks() as query_with_row_count_check,
+        ):
             assert clique.make_query("select min(a) from '//tmp/t/empty'") == [{"min(a)": None}]
-            assert clique.make_query_and_validate_prewhered_row_count("select min(a) from '//tmp/t/1'", exact=2) == [{"min(a)": 0}]
-            assert clique.make_query_and_validate_prewhered_row_count("select max(a) from '//tmp/t/1'", exact=2) == [{"max(a)": 4}]
-            assert clique.make_query_and_validate_prewhered_row_count("select min(b) from '//tmp/t/1'", exact=2) == [{"min(b)": "0"}]
-            assert clique.make_query_and_validate_prewhered_row_count("select max(b) from '//tmp/t/1'", exact=2) == [{"max(b)": "4"}]
-            assert clique.make_query_and_validate_prewhered_row_count("select min(c) from '//tmp/t/1'", exact=2) == [{"min(c)": 0}]
-            assert clique.make_query_and_validate_prewhered_row_count("select max(c) from '//tmp/t/1'", exact=2) == [{"max(c)": 4}]
-            assert clique.make_query_and_validate_prewhered_row_count("select min(a), max(a) from '//tmp/t/1'", exact=2) == [{"min(a)": 0, "max(a)": 4}]
-            assert clique.make_query_and_validate_prewhered_row_count("select min(b), max(b) from '//tmp/t/1'", exact=2) == [{"min(b)": "0", "max(b)": "4"}]
-            assert clique.make_query_and_validate_prewhered_row_count("select min(a), max(b) from '//tmp/t/1'", exact=2) == [{"min(a)": 0, "max(b)": "4"}]
-            assert clique.make_query_and_validate_prewhered_row_count("select min(b), max(a) from '//tmp/t/1'", exact=2) == [{"min(b)": "0", "max(a)": 4}]
-            assert clique.make_query_and_validate_prewhered_row_count("select max(a), min(c) from '//tmp/t/1'", exact=2) == [{"max(a)": 4, "min(c)": 0}]
-            assert clique.make_query_and_validate_prewhered_row_count("select max(b), min(c) from '//tmp/t/1'", exact=2) == [{"max(b)": "4", "min(c)": 0}]
-            assert clique.make_query_and_validate_prewhered_row_count("select max(c), min(a) from '//tmp/t/1'", exact=2) == [{"max(c)": 4, "min(a)": 0}]
-            assert clique.make_query_and_validate_prewhered_row_count(
+            assert query_with_row_count_check("select min(a) from '//tmp/t/1'", exact=2) == [{"min(a)": 0}]
+            assert query_with_row_count_check("select max(a) from '//tmp/t/1'", exact=2) == [{"max(a)": 4}]
+            assert query_with_row_count_check("select min(b) from '//tmp/t/1'", exact=2) == [{"min(b)": "0"}]
+            assert query_with_row_count_check("select max(b) from '//tmp/t/1'", exact=2) == [{"max(b)": "4"}]
+            assert query_with_row_count_check("select min(c) from '//tmp/t/1'", exact=2) == [{"min(c)": 0}]
+            assert query_with_row_count_check("select max(c) from '//tmp/t/1'", exact=2) == [{"max(c)": 4}]
+            assert query_with_row_count_check("select min(a), max(a) from '//tmp/t/1'", exact=2) == [{"min(a)": 0, "max(a)": 4}]
+            assert query_with_row_count_check("select min(b), max(b) from '//tmp/t/1'", exact=2) == [{"min(b)": "0", "max(b)": "4"}]
+            assert query_with_row_count_check("select min(a), max(b) from '//tmp/t/1'", exact=2) == [{"min(a)": 0, "max(b)": "4"}]
+            assert query_with_row_count_check("select min(b), max(a) from '//tmp/t/1'", exact=2) == [{"min(b)": "0", "max(a)": 4}]
+            assert query_with_row_count_check("select max(a), min(c) from '//tmp/t/1'", exact=2) == [{"max(a)": 4, "min(c)": 0}]
+            assert query_with_row_count_check("select max(b), min(c) from '//tmp/t/1'", exact=2) == [{"max(b)": "4", "min(c)": 0}]
+            assert query_with_row_count_check("select max(c), min(a) from '//tmp/t/1'", exact=2) == [{"max(c)": 4, "min(a)": 0}]
+            assert query_with_row_count_check(
                 "select max(c), min(b), max(a) from '//tmp/t/1'",
                 exact=2,
             ) == [{"max(c)": 4, "min(b)": "0", "max(a)": 4}]
-            assert clique.make_query_and_validate_prewhered_row_count(
+            assert query_with_row_count_check(
                 "select max(a), min(b), max(c) from '//tmp/t/1'",
                 exact=2,
             ) == [{"max(a)": 4, "min(b)": "0", "max(c)": 4}]
-            assert clique.make_query_and_validate_prewhered_row_count(
+            assert query_with_row_count_check(
                 "select max(c), min(a), max(b) from '//tmp/t/1'",
                 exact=2,
             ) == [{"max(c)": 4, "min(a)": 0, "max(b)": "4"}]
-            assert clique.make_query_and_validate_prewhered_row_count(
+            assert query_with_row_count_check(
                 "select min(a), max(b), max(a), min(c), max(c), min(b) from '//tmp/t/1'",
                 exact=2,
             ) == [{"min(a)": 0, "max(b)": "4", "max(a)": 4, "min(c)": 0, "max(c)": 4, "min(b)": "0"}]
 
-            assert clique.make_query_and_validate_prewhered_row_count(
+            assert query_with_row_count_check(
                 "select min(a), max(a) from concatYtTables('//tmp/t/1', '//tmp/t/2')",
                 exact=2,
             ) == [{"min(a)": 0, "max(a)": 9}]
-            assert clique.make_query_and_validate_prewhered_row_count(
+            assert query_with_row_count_check(
                 "select min(a), max(a) from concatYtTablesRange('//tmp/t', '1', '2')",
                 exact=2,
             ) == [{"min(a)": 0, "max(a)": 9}]
 
-            assert clique.make_query_and_validate_prewhered_row_count("select min(a), count(a) from '//tmp/t/1'", exact=6) == [{"min(a)": 0, "count(a)": 5}]
-            assert clique.make_query_and_validate_prewhered_row_count("select min(a) from '//tmp/t/1' where a > 0", exact=5) == [{"min(a)": 1}]
-            assert clique.make_query_and_validate_prewhered_row_count("select min(a) from '//tmp/t/1' group by a having a < 1", exact=5) == [{"min(a)": 0}]
+            assert query_with_row_count_check("select min(a), count(a) from '//tmp/t/1'", exact=6) == [{"min(a)": 0, "count(a)": 5}]
+            assert query_with_row_count_check("select min(a) from '//tmp/t/1' where a > 0", exact=5) == [{"min(a)": 1}]
+            assert query_with_row_count_check("select min(a) from '//tmp/t/1' group by a having a < 1", exact=5) == [{"min(a)": 0}]
 
-            assert clique.make_query_and_validate_prewhered_row_count("select min($table_name) from '//tmp/t/1'", exact=6) == [{"min($table_name)": "1"}]
+            assert query_with_row_count_check("select min($table_name) from '//tmp/t/1'", exact=6) == [{"min($table_name)": "1"}]
 
             settings = {"chyt.execution.allow_string_min_max_optimization": 0}
-            assert clique.make_query_and_validate_prewhered_row_count("select max(b) from '//tmp/t/1'", exact=6, settings=settings) == [{"max(b)": "4"}]
+            assert query_with_row_count_check("select max(b) from '//tmp/t/1'", exact=6, settings=settings) == [{"max(b)": "4"}]
 
             write_table("<append=%true>//tmp/t/1", {"a": 3, "b": "z" * 200, "c": 3})
 
             # Need to full scan because max string is shortened for statistics.
-            assert clique.make_query_and_validate_prewhered_row_count("select max(b) from '//tmp/t/1'", exact=7) == [{"max(b)": "z" * 200}]
+            assert query_with_row_count_check("select max(b) from '//tmp/t/1'", exact=7) == [{"max(b)": "z" * 200}]
 
     @authors("ivanzhukov", "evgenstf")
     def test_orchid_nodes(self):
