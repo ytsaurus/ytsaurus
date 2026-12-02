@@ -29,7 +29,8 @@ class TControlledInstanceResource
     : public TResourceMockBase
 {
 public:
-    TControlledInstanceResource(TResourceContextPtr, TDynamicResourceContextPtr)
+    TControlledInstanceResource(TResourceContextPtr context, TDynamicResourceContextPtr)
+        : IsController(context->IsController)
     {
         SubscribeReconfigured(BIND([this] (const TDynamicResourceContextPtr&) {
             if (FailReconfigure) {
@@ -37,6 +38,8 @@ public:
             }
         }));
     }
+
+    const bool IsController;
 
     TPromise<void> Started = NewPromise<void>();
     TPromise<void> Completion = NewPromise<void>();
@@ -1226,6 +1229,21 @@ TEST_F(TResourceInstanceManagerTest, RemovalCancelsWaitForRetainedPredecessor)
     EXPECT_FALSE(resource->Started.IsSet());
     oldResource.Reset();
     EXPECT_FALSE(WaitFor(loaded).IsOK());
+}
+
+TEST_F(TResourceInstanceManagerTest, ResourceContextPropagatesIsController)
+{
+    auto workerId = Add();
+    Reconfigure();
+    EXPECT_FALSE(Get(workerId)->IsController);
+
+    auto controllerContext = New<TResourceManagerContext>();
+    controllerContext->Invoker = Queue_->GetInvoker();
+    controllerContext->StatusProfiler = CreateSyncStatusProfiler();
+    controllerContext->IsController = true;
+    auto controllerManager = CreateResourceManager(std::move(controllerContext));
+    controllerManager->ReconfigureInstances(Specs_, Instances_, DynamicSpecs_);
+    EXPECT_TRUE(DynamicPointerCast<TControlledInstanceResource>(controllerManager->Get(workerId))->IsController);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
