@@ -6,7 +6,6 @@
 #include "controller.h"
 #include "persisted_state_manager.h"
 #include "state_access.h"
-#include "supported_features.h"
 #include "yt_connector.h"
 
 #include <yt/yt/flow/library/cpp/common/authenticator.h>
@@ -18,6 +17,7 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/state.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
+#include <yt/yt/flow/library/cpp/common/supported_features.h>
 
 #include <yt/yt/flow/library/cpp/controller/describe/describe_computation.h>
 #include <yt/yt/flow/library/cpp/controller/describe/describe_computations.h>
@@ -77,10 +77,15 @@ DEFINE_REFCOUNTED_TYPE(IFlowExecutorRuntime);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// The state rule allows Stopped, Paused with force=true, and Unknown (controller has not yet
-// observed the pipeline, e.g. first-time spec set). A dynamic-only change is allowed in any state.
+// The state rule allows Stopped, Unknown (controller has not yet observed the pipeline, e.g.
+// first-time spec set), and any other state but Completed with force=true, which outside Paused
+// also requires FlowCoreTarget to be set. A dynamic-only change is allowed in any state.
 // TODO(pechatnov): Tighten Unknown handling once the pipeline-creation flow is clarified.
-void ValidatePipelineSafeForSpecUpdate(const TObservedPipelineState& observed, bool staticSpecChanged, bool force)
+void ValidatePipelineSafeForSpecUpdate(
+    const TObservedPipelineState& observed,
+    bool staticSpecChanged,
+    bool force,
+    const TFlowCoreTarget& flowCoreTarget)
 {
     THROW_ERROR_EXCEPTION_UNLESS(observed.Synced, "FlowView is not synced");
 
@@ -93,20 +98,25 @@ void ValidatePipelineSafeForSpecUpdate(const TObservedPipelineState& observed, b
         return;
     }
 
-    if (state == EPipelineState::Paused && force) {
-        return;
-    }
-
     if (state == EPipelineState::Completed) {
         THROW_ERROR_EXCEPTION("Cannot modify pipeline spec in %Qlv state; recreate the pipeline to recover",
             state);
     }
 
-    THROW_ERROR_EXCEPTION("Cannot modify pipeline spec while pipeline is %Qlv; stop the pipeline first%v",
-        state,
-        state == EPipelineState::Paused
-            ? " (or pass force=true to apply on a paused pipeline)"
-            : "");
+    if (!force) {
+        THROW_ERROR_EXCEPTION("Cannot modify pipeline spec while pipeline is %Qlv; stop the pipeline first%v",
+            state,
+            state == EPipelineState::Paused
+                ? " (or pass force=true to apply on a paused pipeline)"
+                : " (or pass force=true to restart its jobs with the new spec if FlowCoreTarget is set)");
+    }
+
+    // Jobs may be running, and only a controller that stops them before applying the new spec may
+    // schedule it. The target pins scheduling to this controller version; an older leader never
+    // schedules the new spec, although its iterations may fail until a matching one takes over.
+    THROW_ERROR_EXCEPTION_IF(state != EPipelineState::Paused && flowCoreTarget.Underlying().empty(),
+        "Cannot force a pipeline spec update while pipeline is %Qlv and FlowCoreTarget is not set; pause the pipeline first",
+        state);
 }
 
 void ValidatePipelineSafeForFlowCoreTargetUpdate(const TObservedPipelineState& observed, bool allowOnPause)
@@ -926,7 +936,7 @@ TSetPipelineSpecResult TLiveFlowExecutorRuntime::SetPipelineSpec(const TSetPipel
     specsArg.DynamicSpec = std::nullopt;
     specsArg.ExpectedSpecVersion = argument.ExpectedVersion;
     specsArg.ExpectedDynamicSpecVersion = std::nullopt;
-    specsArg.AllowSpecUpdateOnPause = argument.Force;
+    specsArg.AllowSpecUpdateWithoutStop = argument.Force;
     specsArg.ValidateStrict = false;
 
     auto specsResult = SetPipelineSpecs(specsArg);
@@ -1062,7 +1072,7 @@ TSetPipelineSpecsResult TLiveFlowExecutorRuntime::SetPipelineSpecs(const TSetPip
             // Node parameters of graphs are validated for the resulting pair of specs, regardless of strict validation.
             ValidateProcessFunctionGraphDynamicSpec(spec->GetValue(), dynamicSpec->GetValue());
 
-            ValidatePipelineSafeForSpecUpdate(observed, specChanged, argument.AllowSpecUpdateOnPause);
+            ValidatePipelineSafeForSpecUpdate(observed, specChanged, argument.AllowSpecUpdateWithoutStop, targetValue);
 
             if (argument.ValidateStrict) {
                 std::vector<TError> errors;

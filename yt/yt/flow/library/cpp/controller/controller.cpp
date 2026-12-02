@@ -460,6 +460,7 @@ public:
 
         LineageAggregator_.Update(flowView);
 
+        const bool staticSpecChanged = flowState->ExecutionSpec->PipelineSpec->GetVersion() != spec->GetVersion();
         if (!UpdateSpecs(flowView, spec, dynamicSpec)) {
             YT_TLOG_WARNING("No job manager, fast stop");
             auto context = New<TJobManagerContext>();
@@ -488,6 +489,17 @@ public:
             YT_VERIFY(JobManager_);
             YT_VERIFY(LeaseManager_);
             ValidateJobManager();
+
+            // A static spec change accepted with force while jobs run: the layout built for the
+            // previous spec must not reach anything that reads it with the new one. The leases are
+            // attached first, or a fresh leader could not revoke those of the dropped jobs.
+            if (staticSpecChanged) {
+                YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Info, "Static spec changed, resetting job layout")
+                    .With("JobCount", flowState->ExecutionSpec->Layout->Jobs.size());
+
+                LeaseManager_->CheckLeases(flowView);
+                ResetLayout(flowView);
+            }
 
             JobManager_->BeginIteration(committedFlowView);
             JobManager_->UpdateResourceControllers(flowView);
@@ -910,30 +922,38 @@ private:
         TFlowEphemeralStatePtr EphemeralState_;
     };
 
+    void ResetLayout(const TFlowViewPtr& flowView)
+    {
+        flowView->State->ExecutionSpec->ResourceTargetRevisions->TrySetValue({}, VersionProvider_);
+        JobManager_->StopAllJobs(flowView);
+        LeaseManager_->TerminateStrayLeases(flowView);
+        const auto& layout = flowView->State->ExecutionSpec->Layout;
+        std::vector<TResourceInstanceId> instanceIds;
+        for (const auto& [instanceId, _] : layout->ResourceInstances) {
+            instanceIds.push_back(instanceId);
+        }
+
+        for (auto instanceId : instanceIds) {
+            layout->ResourceInstances.erase(instanceId);
+        }
+
+        std::vector<std::string> addresses;
+        for (const auto& [address, _] : layout->WorkerSpecs) {
+            addresses.push_back(address);
+        }
+
+        for (const auto& address : addresses) {
+            layout->WorkerSpecs.erase(address);
+        }
+    }
+
     void DoScheduling(const TFlowViewPtr& flowView)
     {
         auto checkLeases = [&] {
             LeaseManager_->CheckLeases(flowView);
         };
         auto finishPipeline = [&] (EPipelineState newState) {
-            flowView->State->ExecutionSpec->ResourceTargetRevisions->TrySetValue({}, VersionProvider_);
-            JobManager_->StopAllJobs(flowView);
-            LeaseManager_->TerminateStrayLeases(flowView);
-            const auto& layout = flowView->State->ExecutionSpec->Layout;
-            std::vector<TResourceInstanceId> instanceIds;
-            for (const auto& [instanceId, _] : layout->ResourceInstances) {
-                instanceIds.push_back(instanceId);
-            }
-            for (auto instanceId : instanceIds) {
-                layout->ResourceInstances.erase(instanceId);
-            }
-            std::vector<std::string> addresses;
-            for (const auto& [address, _] : layout->WorkerSpecs) {
-                addresses.push_back(address);
-            }
-            for (const auto& address : addresses) {
-                layout->WorkerSpecs.erase(address);
-            }
+            ResetLayout(flowView);
             flowView->State->ExecutionSpec->PipelineState->TrySetValue(newState, VersionProvider_);
         };
         auto manageJobs = [&] {

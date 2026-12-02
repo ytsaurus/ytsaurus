@@ -2754,7 +2754,8 @@ class YtClient(ClientState):
         :param pipeline_path: path to pipeline.
         :param spec_path: path inside pipeline spec yson struct, starting with /.
         :param expected_version: current spec expected version.
-        :param force: if true, remove spec even if pipeline is paused.
+        :param force: if true, remove spec even if pipeline is not stopped, restarting its jobs;
+        rejected for a completed pipeline, and outside paused requires FlowCoreTarget to be set.
         """
         return client_api.remove_pipeline_spec(
             pipeline_path,
@@ -3546,7 +3547,8 @@ class YtClient(ClientState):
         :param value: new pipeline spec.
         :param spec_path: path inside pipeline spec yson struct, starting with /.
         :param expected_version: current spec expected version.
-        :param force: if true, update spec even if pipeline is paused.
+        :param force: if true, update spec even if pipeline is not stopped, restarting its jobs;
+        rejected for a completed pipeline, and outside paused requires FlowCoreTarget to be set.
         """
         return client_api.set_pipeline_spec(
             pipeline_path, value,

@@ -2923,7 +2923,7 @@ def add_flow_set_pipeline_spec_parser(add_parser):
     parser.add_argument("--expected-version", type=int,
                         help="Pipeline spec expected version")
     parser.add_argument("--force", action="store_true",
-                        help="Set spec even if pipeline is paused")
+                        help="Set spec even if pipeline is not stopped, restarting its jobs")
     parser.add_argument("--spec-path", help="Path inside pipeline spec yson struct, starting with /")
     add_hybrid_argument(parser, "value", group_required=False,
                         help="New spec attribute value; if it is not set, it will be read from stdin")
@@ -2936,7 +2936,7 @@ def add_flow_remove_pipeline_spec_parser(add_parser):
     parser.add_argument("--expected-version", type=int,
                         help="Pipeline spec expected version")
     parser.add_argument("--force", action="store_true",
-                        help="Remove spec even if pipeline is paused")
+                        help="Remove spec even if pipeline is not stopped, restarting its jobs")
     parser.add_argument("--spec-path", help="Path inside pipeline spec yson struct, starting with /")
 
 

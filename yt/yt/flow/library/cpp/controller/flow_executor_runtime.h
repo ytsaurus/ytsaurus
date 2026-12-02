@@ -14,7 +14,11 @@ namespace NYT::NFlow::NController {
 ////////////////////////////////////////////////////////////////////////////////
 
 //! Throws unless a spec change is allowed in |observed|; the state rule applies only to static changes.
-void ValidatePipelineSafeForSpecUpdate(const TObservedPipelineState& observed, bool staticSpecChanged, bool force);
+void ValidatePipelineSafeForSpecUpdate(
+    const TObservedPipelineState& observed,
+    bool staticSpecChanged,
+    bool force,
+    const TFlowCoreTarget& flowCoreTarget);
 
 //! Throws unless a FlowCoreTarget change is allowed in |observed|.
 void ValidatePipelineSafeForFlowCoreTargetUpdate(const TObservedPipelineState& observed, bool allowOnPause);
