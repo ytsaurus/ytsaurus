@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-tests-key_visitor-cpp-pipeline_visitor_loop PROPERTY
 target_link_libraries(yt-flow-tests-key_visitor-cpp-pipeline_visitor_loop PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   key_visitor-cpp-lib
   cpp-process_function-host

@@ -18,7 +18,7 @@ add_executable(data_node)
 target_link_libraries(data_node PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
   ytserver

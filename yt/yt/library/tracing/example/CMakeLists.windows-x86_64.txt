@@ -18,7 +18,7 @@ add_executable(tracing-example)
 target_link_libraries(tracing-example PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   library-tracing-jaeger
 )

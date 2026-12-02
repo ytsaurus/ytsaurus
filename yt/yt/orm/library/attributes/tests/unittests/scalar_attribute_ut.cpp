@@ -28,10 +28,11 @@ NYTree::INodePtr MessageToNode(const TProtoMessage& message)
 {
     TString newYsonString;
     TStringOutput newYsonOutputStream(newYsonString);
-    NYson::TYsonWriter ysonWriter(&newYsonOutputStream, NYson::EYsonFormat::Pretty);
+    NYson::TBufferedYsonWriter ysonWriter(&newYsonOutputStream, NYson::EYsonFormat::Pretty);
     TProtoStringType protobufString = message.SerializeAsString();
     google::protobuf::io::ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
     NYson::ParseProtobuf(&ysonWriter, &protobufInput, NYson::ReflectProtobufMessageType<TProtoMessage>());
+    ysonWriter.Flush();
     return NYTree::ConvertToNode(NYson::TYsonString(newYsonString));
 }
 
@@ -1253,12 +1254,15 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(TScalarAttributeEqualityTest, RepeatedYsonString)
 {
-    const std::vector<NYson::TYsonString> lhs{
-        NYson::TYsonString(TStringBuf("{value=1;}")),
-        NYson::TYsonString(TStringBuf("[2;3;]")),
+    auto makeValues = [] {
+        return std::vector<NYson::TYsonString>{
+            NYson::TYsonString(TStringBuf("{value=1;}")),
+            NYson::TYsonString(TStringBuf("[2;3;]")),
+        };
     };
-    const auto equal = lhs;
-    auto different = lhs;
+    const auto lhs = makeValues();
+    const auto equal = makeValues();
+    auto different = makeValues();
     different[1] = NYson::TYsonString(TStringBuf("[2;4;]"));
 
     EXPECT_TRUE(AreScalarAttributesEqual(lhs, equal));

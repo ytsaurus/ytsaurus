@@ -2,6 +2,8 @@ from yt_commands import (create, create_access_control_object, create_access_con
                          write_file, ls, start_op, get, exists, create_user, sync_create_cells, print_debug,
                          get_driver, remove, make_ace, set as yt_set, select_rows, patch_op_spec)
 
+from helpers import get_disabled_cache_config
+
 from yt.clickhouse import get_clique_spec_builder
 from yt.clickhouse.test_helpers import get_host_paths, get_clickhouse_server_config
 
@@ -20,6 +22,8 @@ import yt.packages.requests as requests
 
 import yt.yson as yson
 
+import pytest
+
 if is_tsan_build():
     import yatest.common
 
@@ -35,6 +39,7 @@ import copy
 import re
 import string
 import pathlib
+from typing import List
 
 HOST_PATHS = get_host_paths(arcadia_interop, ["ytserver-clickhouse", "clickhouse-trampoline", "ytserver-log-tailer"])
 
@@ -140,7 +145,7 @@ class Clique(object):
                     "version": 2,
                     "heartbeat_period": 400,
                     "attribute_update_period": 2000,
-                    "lease_timeout": 1000,
+                    "lease_timeout": 5000,
                 },
                 "user_defined_sql_objects_storage": {
                     "update_period": 300,
@@ -175,6 +180,8 @@ class Clique(object):
                     "election_manager": {
                         "lock_path": self.election_lock_path,
                         "lock_acquisition_period": 300,
+                        "transaction_timeout": 5000,
+                        "transaction_ping_period": 1000,
                     },
                 },
             }
@@ -222,7 +229,17 @@ class Clique(object):
                 "acl": [ace],
             })
             create("map_node", self.materialized_views_path, recursive=True, ignore_existing=True, attributes={
-                "acl": [ace, materialized_views_ace],
+                "acl": [
+                    ace,
+                    materialized_views_ace,
+                    # Creating nodes with explicit ACLs requires administer on their parent maps.
+                    make_ace(
+                        "allow",
+                        "chyt-sql-objects",
+                        "administer",
+                        inheritance_mode="immediate_descendants_only",
+                    ),
+                ],
             })
 
         spec = {"pool": None}
@@ -289,7 +306,7 @@ class Clique(object):
             core_dump_destination=core_dump_destination,
             trampoline_log_file=os.path.join(self.log_root, "trampoline-$YT_JOB_INDEX.debug.log"),
             stderr_file=os.path.join(self.stderr_root, "stderr.clickhouse-$YT_JOB_INDEX"),
-            ytserver_readiness_timeout=15,
+            ytserver_readiness_timeout=40,
             tvm_secret=Clique.tvm_secret,
             client=self.yt_client,
             **kwargs
@@ -463,7 +480,6 @@ class Clique(object):
 
     def __exit__(self, exc_type, exc_value, traceback):
         print_debug("Exiting clique", self.op.id)
-        time.sleep(2)
         try:
             self.op.complete()
 
@@ -513,7 +529,7 @@ class Clique(object):
         return YtError("ClickHouse request failed:\n" + "\n".join(result))
 
     def make_request(self, url, query, headers, format="JSON", params=None, verbose=False,
-                     only_rows=True, full_response=False, timeout=None, method="POST", auth=None):
+                     only_rows=True, full_response=False, timeout=None, method="POST", auth=None, proxies=None):
         if params is None:
             params = {}
         # Make some improvements to query: strip trailing semicolon, add format if needed.
@@ -541,7 +557,9 @@ class Clique(object):
         params["output_format_json_quote_64bit_integers"] = 0
         params["output_format_json_quote_denormals"] = 1
 
-        result = requests.request(method=method, url=url, data=query, headers=headers, params=params, timeout=timeout, verify=False, auth=auth)
+        result = requests.request(
+            method=method, url=url, data=query, headers=headers, params=params,
+            timeout=timeout, verify=False, auth=auth, proxies=proxies)
 
         inner_errors = []
 
@@ -603,6 +621,10 @@ class Clique(object):
     ):
         host = instance.attributes["host"]
         port = instance.attributes["http_port"]
+        proxies = None
+        if host == "localhost":
+            host = "[::1]"
+            proxies = {"no_proxy": "::1"}
 
         query_id = parts_to_uuid(random.randint(0, 2 ** 64 - 1), (Clique.clique_index << 32) | Clique.query_index)
         Clique.query_index += 1
@@ -631,6 +653,7 @@ class Clique(object):
                 full_response=full_response,
                 headers=headers,
                 timeout=timeout,
+                proxies=proxies,
             )
         except requests.ConnectionError as err:
             print_debug("Caught network level error: ", err)
@@ -825,6 +848,11 @@ class Clique(object):
 
         wait(check)
 
+    def wait_for_query_log_table(self):
+        assert self.query_log_table_path is not None
+        wait(lambda: exists(self.query_log_table_path))
+        wait(lambda: get(self.query_log_table_path + "/@tablet_state") == "mounted")
+
     def get_query_log_rows(self, query_id, include_secondary_queries=True):
         query = f'* from [{self.query_log_table_path}] where [initial_query_id] = "{query_id}" and [type] = "QueryFinish"'
         if not include_secondary_queries:
@@ -833,36 +861,52 @@ class Clique(object):
         return select_rows(query, verbose=True)
 
     def wait_and_get_query_log_rows(self, query_id, include_secondary_queries=True):
-        def validate_query_log_rows(rows):
-            initial_queries = [row for row in rows if row["is_initial_query"] == 1]
-            if len(initial_queries) == 0:
-                return False
+        return self.wait_and_get_query_log_rows_batch(
+            [query_id], include_secondary_queries=include_secondary_queries,
+        )
 
-            assert len(initial_queries) == 1
+    def wait_and_get_query_log_rows_batch(
+        self,
+        query_ids: List[str],
+        include_secondary_queries: bool = True,
+    ) -> List[dict]:
+        """Wait for initial query finish entries and their declared secondary queries."""
+        if not query_ids:
+            return []
 
-            if not include_secondary_queries:
-                assert len(rows) == 1
-                return True
+        self.wait_for_query_log_table()
 
-            secondary_query_count = len(initial_queries[0]["chyt_secondary_query_ids"])
-            assert len(rows) <= secondary_query_count + 1
+        def wait_for_entries(ids, is_initial):
+            ids = set(ids)
+            if not ids:
+                return []
+            id_list = ", ".join(f'"{query_id}"' for query_id in sorted(ids))
+            rows = []
 
-            return len(rows) == secondary_query_count + 1
+            def check():
+                nonlocal rows
+                rows = select_rows(
+                    f"* from [{self.query_log_table_path}] "
+                    f"where [query_id] in ({id_list}) "
+                    f'and [is_initial_query] = {int(is_initial)} and [type] = "QueryFinish"',
+                    verbose=False,
+                )
+                actual_ids = {row["query_id"] for row in rows}
+                assert len(rows) == len(actual_ids)
+                return actual_ids == ids
 
-        result = []
+            wait(check)
+            return rows
 
-        def get_and_validate_query_log_rows():
-            nonlocal result
-            result = self.get_query_log_rows(query_id, include_secondary_queries)
-            return validate_query_log_rows(result)
-
-        # Query log table is created on the first flush.
-        wait(lambda: exists(self.query_log_table_path))
-        wait(lambda: get(self.query_log_table_path + "/@tablet_state") == "mounted")
-
-        wait(get_and_validate_query_log_rows)
-
-        return result
+        initial_rows = wait_for_entries(query_ids, is_initial=True)
+        if not include_secondary_queries:
+            return initial_rows
+        secondary_ids = {
+            query_id
+            for row in initial_rows
+            for query_id in row["chyt_secondary_query_ids"]
+        }
+        return initial_rows + wait_for_entries(secondary_ids, is_initial=False)
 
     def attach_gdb(self, ex, instance_cookie=0, autoresume=True):
         instances = self.get_active_instances()
@@ -870,6 +914,11 @@ class Clique(object):
         for inst in instances:
             if inst.attributes['job_cookie'] == instance_cookie:
                 attach_gdb(inst.attributes['pid'], ex, autoresume=autoresume)
+
+
+def with_tablet_cell(test):
+    test.requires_tablet_cell = True
+    return test
 
 
 class ClickHouseTestBase(YTEnvSetup):
@@ -898,6 +947,14 @@ class ClickHouseTestBase(YTEnvSetup):
         }
     }
 
+    DELTA_CONTROLLER_AGENT_CONFIG = {
+        "controller_agent": {
+            "job_tracker": {
+                "node_disconnection_timeout": 10_000,
+            },
+        },
+    }
+
     DELTA_HTTP_PROXY_CONFIG = {
         "clickhouse": {
             "discovery_cache": {
@@ -913,6 +970,7 @@ class ClickHouseTestBase(YTEnvSetup):
     }
 
     DELTA_CHYT_CONFIG = {
+        "solomon_exporter": {"grid_step": 100},
         "yt" : {
             "enable_schema_id_fetching": "1",
         }
@@ -944,7 +1002,7 @@ class ClickHouseTestBase(YTEnvSetup):
         result = {}
         for base in cls.__mro__[::-1]:
             patch = base.__dict__.get("DELTA_CHYT_CONFIG", {})
-            update_inplace(result, patch)
+            update_inplace(result, copy.deepcopy(patch))
         return result
 
     @classmethod
@@ -1029,8 +1087,36 @@ class ClickHouseTestBase(YTEnvSetup):
         create_user("chyt-sql-objects")
         yt_set("//sys/accounts/sys/@acl/end", make_ace("allow", "chyt-sql-objects", "use"))
 
-        sync_create_cells(1)
+        if getattr(method, "requires_tablet_cell", False) or getattr(type(self), "requires_tablet_cell", False):
+            sync_create_cells(1)
         create_access_control_object_namespace(name="chyt")
+
+
+class ClickHouseTestBaseWithSharedClique(ClickHouseTestBase):
+    @pytest.fixture(scope="class", autouse=True)
+    def _shared_clique_environment(self):
+        super().setup_method(None)
+        try:
+            yield
+        finally:
+            super().teardown_method(None)
+
+    @pytest.fixture(scope="class")
+    def clique(self, _shared_clique_environment):
+        """Keep the default Clique alive until class-scoped environment cleanup."""
+        # Per-test Cypress writes bypass CHYT cache invalidation.
+        config_patch = update(get_disabled_cache_config(), self._collect_delta_chyt_config())
+        with Clique(1, config_patch=config_patch) as clique:
+            yield clique
+
+    def setup_method(self, method):
+        # The class-scoped fixture initializes the environment once.
+        pass
+
+    def teardown_method(self, method):
+        # Base teardown would abort the shared Clique operation.
+        # Full cleanup runs after the Clique fixture exits.
+        remove("//tmp/*", recursive=True, force=True)
 
 
 def enable_sequoia(test_class):

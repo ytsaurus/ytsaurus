@@ -24,7 +24,7 @@ set_property(TARGET yt-flow-examples-cpp-file_resource PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-examples-cpp-file_resource PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-file_resource-lib
   library-cpp-computation

@@ -1,3 +1,4 @@
+from .access_log_base import DynamicTableAccessLogBase, make_access_log_rule_and_writer
 from .proxy_format_config import _TestProxyFormatConfigBase
 
 from yt_env_setup import (
@@ -151,6 +152,12 @@ class TestHttpProxy(HttpProxyTestBase):
         rsp = requests.get(self._get_proxy_address() + "/ping")
         rsp.raise_for_status()
 
+    @authors("shamteev")
+    def test_pull_rows_requires_root(self):
+        create_user("careless_ai_user")
+        with raises_yt_error("PullRows is only allowed", code=yt_error_codes.AuthorizationErrorCode):
+            self._execute_command("POST", "pull_rows", params={}, user="careless_ai_user")
+
     @authors("prime")
     def test_version(self):
         rsp = requests.get(self._get_proxy_address() + "/version")
@@ -166,12 +173,18 @@ class TestHttpProxy(HttpProxyTestBase):
     def test_hosts(self):
         proxy = ls("//sys/http_proxies")[0]
 
-        def get_yson(url):
-            return yson.loads(requests.get(url).content)
+        def get_discovered_proxies(role=None):
+            params = {"role": role} if role is not None else None
+            return yson.loads(requests.get(self._get_proxy_address() + "/hosts", params=params).content)
 
-        assert get_yson(self._get_proxy_address() + "/hosts") == [proxy]
-        assert get_yson(self._get_proxy_address() + "/hosts?role=data") == [proxy]
-        assert get_yson(self._get_proxy_address() + "/hosts?role=control") == []
+        def check_initial_role():
+            return (
+                get_discovered_proxies() == [proxy]
+                and get_discovered_proxies("data") == [proxy]
+                and get_discovered_proxies("control") == []
+            )
+
+        wait(check_initial_role)
 
         def make_failing_request_and_check_counter(counter):
             url = self._get_proxy_address() + "/api/v3/find_meaning_of_life"
@@ -186,9 +199,11 @@ class TestHttpProxy(HttpProxyTestBase):
         set("//sys/http_proxies/" + proxy + "/@role", "control")
 
         def check_role_updated():
-            return get_yson(self._get_proxy_address() + "/hosts") == [] and \
-                get_yson(self._get_proxy_address() + "/hosts?role=data") == [] and \
-                get_yson(self._get_proxy_address() + "/hosts?role=control") == [proxy]
+            return (
+                get_discovered_proxies() == []
+                and get_discovered_proxies("data") == []
+                and get_discovered_proxies("control") == [proxy]
+            )
 
         # Wait until the proxy entry will be updated on the coordinator.
         wait(check_role_updated)
@@ -773,6 +788,9 @@ class TestHttpProxyMemoryDrop(HttpProxyTestBase):
             "X-YT-Parameters": yson.dumps({"path": path}),
             "X-YT-Header-Format": "<format=text>yson",
             "X-YT-User-Name": "root",
+            # Identity, otherwise compressed output might fit into the socket buffer,
+            # so the response would finish before the client reads it.
+            "Accept-Encoding": "identity",
         }
         rsp = requests.get(
             f"{self._get_proxy_address()}/api/v4/read_file",
@@ -785,13 +803,11 @@ class TestHttpProxyMemoryDrop(HttpProxyTestBase):
     @authors("achains")
     @pytest.mark.timeout(180)
     def test_heavy_request_memory_reservation(self):
-        # https://st.yandex-team.ru/YT-30254
-        return
         proxy_name = ls("//sys/http_proxies")[0]
         reservation = 300 * 10**6
 
         create("file", "//tmp/file")
-        write_file("//tmp/file", b"x" * (128 * 2**20))
+        write_file("//tmp/file", b"x" * (64 * 2**20))
 
         set("//sys/http_proxies/@config", {
             "api": {
@@ -2830,3 +2846,44 @@ class TestHttpProxyDiscoveryBalancers(YTEnvSetup):
     def test_invalid_network_name(self):
         proxies = discover_proxies(type_="http", driver=self.driver, network_name="invalid")
         assert len(proxies) == 0
+
+
+##################################################################
+
+
+class TestHttpProxyDynamicTableAccessLog(HttpProxyTestBase, DynamicTableAccessLogBase):
+    USE_DYNAMIC_TABLES = True
+    ENABLE_MULTIDAEMON = False  # Checks structured logs.
+
+    def setup_method(self, method):
+        super().setup_method(method)
+        remove("//sys/http_proxies/@config/access_logger", force=True)
+        proxy = ls("//sys/http_proxies")[0]
+        logger_path = f"//sys/http_proxies/{proxy}/orchid/dynamic_config_manager/applied_config/access_logger"
+        wait(lambda: get(logger_path, default={}) == {})
+
+    @classmethod
+    def modify_http_proxy_config(cls, config, cluster_index, multidaemon_config, proxy_index):
+        rule, writer = make_access_log_rule_and_writer(
+            os.path.join(cls.path_to_run, f"logs/http-proxy-{proxy_index}.access.yson.log"))
+
+        config["logging"]["flush_period"] = 100
+        config["logging"]["rules"].append(dict(rule, writers=["access"]))
+        config["logging"]["writers"]["access"] = writer
+
+    def _get_access_log_file(self):
+        return self.path_to_run + "/logs/http-proxy-0.access.yson.log"
+
+    def _enable_access_logger(self):
+        set("//sys/http_proxies/@config", {"access_logger": {"enable": True}})
+
+    def _create_client(self, user):
+        client = self.Env.create_client()
+        client.config["impersonation_user"] = user
+        return client
+
+    def _lookup_rows(self, path, keys, authenticated_user="root"):
+        self._create_client(authenticated_user).lookup_rows(path, keys)
+
+    def _select_rows(self, query, authenticated_user="root"):
+        self._create_client(authenticated_user).select_rows(query)

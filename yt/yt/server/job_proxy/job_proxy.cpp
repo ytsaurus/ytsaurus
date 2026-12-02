@@ -111,6 +111,7 @@
 #include <yt/yt/core/bus/server.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
 #include <yt/yt/core/concurrency/thread_pool_poller.h>
 #include <yt/yt/core/concurrency/throughput_throttler.h>
@@ -446,7 +447,9 @@ void TJobProxy::SendHeartbeat()
         }
     }
 
-    LastHeartbeatFuture_ = req->Invoke().AsVoid().Apply(BIND(&TJobProxy::OnHeartbeatResponse, MakeWeak(this)));
+    LastHeartbeatFuture_ = req->Invoke().AsVoid()
+        .Apply(BIND(&TJobProxy::OnHeartbeatResponse, MakeWeak(this)))
+        .ToImmediatelyCancelable(/*propagateCancelation*/ false);
 }
 
 void TJobProxy::OnHeartbeatResponse(const TError& error)
@@ -652,8 +655,15 @@ void TJobProxy::DoRun()
         YT_TLOG_INFO("CPU monitor stopped");
     }
 
+    if (auto abortFuture = AbortFuture_.Load()) {
+        WaitFor(abortFuture)
+            .ThrowOnError();
+    }
+
     if (GetJobSpecHelper()->HasSidecars()) {
-        FindJobProxyEnvironment()->ShutdownSidecars();
+        auto environment = FindJobProxyEnvironment();
+        YT_VERIFY(environment);
+        environment->ShutdownSidecars();
     }
 
     if (RpcServer_) {
@@ -689,6 +699,10 @@ void TJobProxy::DoRun()
             .WithTimeout(RpcServerShutdownTimeout));
         YT_TLOG_ERROR_UNLESS(error.IsOK(), "Error stopping public RPC server")
             .With(error);
+    }
+
+    if (auto delay = Config_->JobTestingOptions->DelayBeforeReportResult) {
+        TDelayedExecutor::WaitForDuration(*delay);
     }
 
     FillJobResult(&result);
@@ -938,11 +952,16 @@ TJobResult TJobProxy::RunJob()
             JobThread_->GetInvoker(),
             GetPreparationPath(),
             GetSlotPath(),
-            /*failedSidecarCallback*/ [this] (TError sidecarError) {
+            /*failedSidecarCallback*/ [this, weakThis = MakeWeak(this)] (TError sidecarError) {
+                auto this_ = weakThis.Lock();
+                if (!this_) {
+                    return;
+                }
+
                 auto job = FindJob();
                 if (!job) {
                     YT_TLOG_FATAL("Job is missing within sidecar failure")
-                        .With("SidecarError", sidecarError);
+                        .With(sidecarError);
                 }
                 job->Fail(std::move(sidecarError));
             });
@@ -954,8 +973,9 @@ TJobResult TJobProxy::RunJob()
         TrafficMeter_->Start();
 
         JobIoMeter_ = New<TJobIoMeter>(
-            Config_->JobIoMeterMaxHistoryDuration,
-            Config_->EnableJobIoStatistics);
+            std::min(Config_->IOConsumedReportWindow, Config_->JobIoMeterMaxHistoryDuration),
+            Config_->EnableJobIoStatistics,
+            JobId_.Underlying());
 
         YT_VERIFY(Config_->BusServer->UnixDomainSocketPath);
         YT_VERIFY(Config_->PrivateBusServer->UnixDomainSocketPath);
@@ -2084,8 +2104,7 @@ void TJobProxy::CheckMemoryUsage()
         HeartbeatExecutor_->ScheduleOutOfBand();
         auto error = WaitFor(executedEvent);
         if (error.IsOK()) {
-            auto heartbeatFuture = LastHeartbeatFuture_;
-            error = WaitFor(heartbeatFuture);
+            error = WaitFor(LastHeartbeatFuture_);
         }
         YT_TLOG_ERROR_UNLESS(error.IsOK(), "Failed to send heartbeat before memory reserve increase")
             .With(error);
@@ -2124,8 +2143,7 @@ void TJobProxy::FillJobResult(TJobResult* jobResult)
     PatchInterruptDescriptor(ChunkIdToOriginalSpec_, interruptDescriptor);
 
     if (!interruptDescriptor.UnreadDataSliceDescriptors.empty()) {
-        auto inputStatistics = job->GetStatistics().TotalInputStatistics.DataStatistics;
-        if (inputStatistics.row_count() > 0) {
+        if (job->GetReadRowCount() > 0) {
             // NB(psushin): although we definitely have read some of the rows, the job may have made no progress,
             // since all of these row are from foreign tables, and therefor the ReadDataSliceDescriptors is empty.
             // Still we would like to treat such a job as interrupted, otherwise it may lead to an infinite sequence
@@ -2194,6 +2212,22 @@ void TJobProxy::FillStderrResult(TJobResult* jobResult)
 }
 
 void TJobProxy::Abort(EJobProxyExitCode exitCode)
+{
+    auto abortFuture = AbortFuture_.Transform([&] (TFuture<void>& future) {
+        if (!future) {
+            future = BIND(&TJobProxy::DoAbort, MakeStrong(this), exitCode)
+                .AsyncVia(JobThread_->GetInvoker())
+                .Run()
+                .ToUncancelable();
+        }
+        return future;
+    });
+
+    WaitFor(abortFuture)
+        .ThrowOnError();
+}
+
+void TJobProxy::DoAbort(EJobProxyExitCode exitCode)
 {
     if (Config_->SendHeartbeatBeforeAbort) {
         auto error = WaitFor(HeartbeatExecutor_->GetExecutedEvent());

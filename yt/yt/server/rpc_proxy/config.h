@@ -12,6 +12,8 @@
 
 #include <yt/yt/ytlib/api/native/config.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
+
 #include <yt/yt/ytlib/node_tracker_client/public.h>
 
 #include <yt/yt/ytlib/security_client/config.h>
@@ -189,6 +191,8 @@ struct TProxyDynamicConfig
     NTracing::TSamplerConfigPtr Tracing;
 
     TAccessCheckerDynamicConfigPtr AccessChecker;
+
+    NDynamicTableAccessLog::TAccessLoggerConfigPtr AccessLogger;
 
     NApi::NNative::TConnectionDynamicConfigPtr ClusterConnection;
 

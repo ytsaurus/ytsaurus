@@ -1,8 +1,9 @@
 #include "test_coordination_helper.h"
 
+#include <yt/yql/providers/dq/actors/events/events.h>
+
 #include <contrib/ydb/library/actors/core/actor.h>
 #include <contrib/ydb/library/actors/core/hfunc.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/events/events.h>
 
 using namespace NActors;
 using namespace NYql;
@@ -160,12 +161,14 @@ NActors::TActorId TTestCoordinationHelper::GetWrapper(
     NActors::TActorSystem* actorSystem,
     const TString& cluster,
     const TString& user,
-    const TString& token)
+    const TString& token,
+    const TString& jobProxySocketPath)
 {
     Y_UNUSED(actorSystem);
     Y_UNUSED(cluster);
     Y_UNUSED(user);
     Y_UNUSED(token);
+    Y_UNUSED(jobProxySocketPath);
     return NActors::TActorId();
 }
 

@@ -18,7 +18,7 @@ add_executable(logslice)
 target_link_libraries(logslice PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   tools-logslice-lib
   cpp-getopt-small

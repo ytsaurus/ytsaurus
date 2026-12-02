@@ -2,6 +2,8 @@
 
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/payload.h>
+#include <yt/yt/flow/library/cpp/common/timestamp_filter.h>
+#include <yt/yt/flow/library/cpp/common/yt_path_option.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_client_spec.h>
@@ -19,6 +21,8 @@
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <ranges>
@@ -33,7 +37,8 @@ using namespace NConcurrency;
 
 void TStaticTableKeyVisitorJoinerSpec::Register(TRegistrar registrar)
 {
-    registrar.Parameter("path", &TThis::Path);
+    registrar.Parameter("path", &TThis::Path)
+        .AddOption(EYTPathOwnership::ReadOnly);
     registrar.Parameter("unavailable_source_policy", &TThis::UnavailableSourcePolicy)
         .Default(EUnavailableSourcePolicy::Retry);
 }
@@ -222,7 +227,8 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
         this,
         strongThis = MakeStrong(this),
         lowerKey = std::move(filter.LowerKey),
-        upperKey = std::move(filter.UpperKey)
+        upperKey = std::move(filter.UpperKey),
+        timestampUpperBound = filter.TimestampUpperBound
     ] () -> TListedStates {
         auto lower = lowerKey.value_or(MinKey());
         auto upper = upperKey.value_or(MaxKey());
@@ -247,6 +253,18 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
 
         if (!bundle) {
             bundle = FetchSchemaBundle();
+        }
+
+        auto timeFilter = BuildTimestampFilter(GetContext()->ExternalStateJoinerSpec->Timestamp, timestampUpperBound);
+        int timestampColumnIndex = -1;
+        if (timeFilter) {
+            try {
+                ValidateTimestampFilterColumn(*timeFilter, *bundle->StateSchema);
+                timestampColumnIndex = bundle->StateSchema->GetColumnIndexOrThrow(timeFilter->Column);
+            } catch (const std::exception& ex) {
+                THROW_ERROR_EXCEPTION(NTableClient::EErrorCode::SchemaViolation, "Invalid state timestamp column")
+                    .With(ex);
+            }
         }
 
         if (reopen) {
@@ -298,6 +316,13 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
                 newServableFrom = upper;
                 break;
             }
+            if (timeFilter) {
+                const auto& timestamp = row.Payload.Underlying()[timestampColumnIndex];
+                if (!MatchesTimestampFilter(timestamp, *timeFilter)) {
+                    overshoot.pop_front();
+                    continue;
+                }
+            }
             listed.Keys.push_back(row.Key);
             listed.Payloads.push_back(std::move(row.Payload));
             overshoot.pop_front();
@@ -325,6 +350,12 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
     i64 limit,
     std::optional<TKey> offsetExclusive)
 {
+    try {
+        BuildTimestampFilter(GetContext()->ExternalStateJoinerSpec->Timestamp, filter.TimestampUpperBound);
+    } catch (const std::exception& ex) {
+        return MakeFuture<TListResult>(TError(ex));
+    }
+
     // The visitor always lists each throttled range from scratch, never continuing from an offset;
     // the covered-range bookkeeping below relies on this.
     YT_VERIFY(!offsetExclusive);
@@ -386,6 +417,10 @@ TFuture<IExternalStateJoiner::TListResult> TStaticTableKeyVisitorJoiner::List(
         .Apply(BIND([this, strongThis = MakeStrong(this), lower, upper] (const TErrorOr<TListResult>& result) {
             if (result.IsOK()) {
                 return result.Value();
+            }
+            // A configuration error must not become a successfully swept empty range.
+            if (result.FindMatching(NTableClient::EErrorCode::SchemaViolation)) {
+                result.ThrowOnError();
             }
             auto backoff = GetDynamicParameters()->UnavailableSourceBackoff;
             {
@@ -450,9 +485,7 @@ TFuture<void> TStaticTableKeyVisitorJoiner::PreloadKeyStates(const THashSet<TKey
 
     for (const auto& key : keys) {
         if (auto it = Listed_.find(key); it != Listed_.end()) {
-            auto state = New<TStateHolder>();
-            state->Get().Payload = std::move(it->second.Payload);
-            state->Get().Schema = std::move(it->second.Schema);
+            auto state = New<TStateHolder>(it->second.Payload, it->second.Schema, GetSpec()->Timestamp);
             // Consumed rows are dropped right away: a later visit of the same key is always
             // preceded by its own List, which re-caches the row.
             Listed_.erase(it);
@@ -460,7 +493,7 @@ TFuture<void> TStaticTableKeyVisitorJoiner::PreloadKeyStates(const THashSet<TKey
         } else if (!IsInListedRange(key)) {
             States_[key] = nullptr;
         } else {
-            States_[key] = New<TStateHolder>();
+            States_[key] = New<TStateHolder>(TPayload{}, nullptr, GetSpec()->Timestamp);
         }
     }
 

@@ -109,10 +109,6 @@ def get_dynamic_master_config():
             }
         },
 
-        "chunk_service": {
-            "use_lazy_transaction_externalization": True,
-        },
-
         "node_tracker": {
             "master_cache_manager": {
                 "update_period": 1000,
@@ -120,7 +116,6 @@ def get_dynamic_master_config():
             "timestamp_provider_manager": {
                 "update_period": 1000,
             },
-            "full_node_states_gossip_period": 1000,
             "node_statistics_gossip_period": 1000,
             "total_node_statistics_update_period": 1000,
             "enable_node_cpu_statistics": True,
@@ -162,7 +157,6 @@ def get_dynamic_master_config():
             "forbid_transaction_actions_for_cypress_transactions": True,
             "profiling_period": 100,
             "alert_flush_period": 100,
-            "enable_lazy_transaction_externalization": True,
         },
         "table_manager": {
             "enable_column_constraints_for_tables": True,
@@ -221,6 +215,8 @@ def get_dynamic_master_config():
             "wrap_object_service_execute_into_sequoia_transaction": True,
             "enable_sequoia_revisions": True,
             "enable_prelock_tracker": True,
+            "use_coarse_grained_ordering_tags": False,
+            "use_fine_grained_ordering_tags": True,
         },
 
         "cell_master": {
@@ -449,8 +445,6 @@ def get_controller_agent_config():
                 "duration_before_job_considered_disappeared_from_node": 1000,
                 "node_disconnection_timeout": 2000,
             },
-
-            "use_lazy_transaction_externalization": True,
         },
     }
 

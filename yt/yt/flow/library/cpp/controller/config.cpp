@@ -29,7 +29,15 @@ void TLeaseManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("lease_ping_period", &TThis::LeasePingPeriod)
         .Default(TDuration::Seconds(30));
     registrar.Parameter("max_concurrent_requests", &TThis::MaxConcurrentRequests)
-        .Default(500);
+        .Default(500)
+        .GreaterThan(0)
+        .LessThanOrEqual(std::numeric_limits<int>::max());
+    registrar.Parameter("termination_backoff", &TThis::TerminationBackoff)
+        .Default(TExponentialBackoffOptions{
+            .InvocationCount = 5,
+            .MinBackoff = TDuration::MilliSeconds(500),
+            .MaxBackoff = TDuration::Seconds(5),
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -97,8 +105,6 @@ void TControllerServiceConfig::Register(TRegistrar registrar)
         .Default(3);
     registrar.Parameter("set_spec_retry_period", &TThis::SetSpecRetryPeriod)
         .Default(TDuration::Seconds(5));
-    registrar.Parameter("enable_paged_timer_store", &TThis::EnablePagedTimerStore)
-        .Default(false);
     registrar.Parameter("tables_throttler", &TThis::TablesThrottler)
         .DefaultNew();
 }

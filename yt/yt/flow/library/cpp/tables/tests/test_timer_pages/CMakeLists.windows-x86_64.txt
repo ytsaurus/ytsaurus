@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-library-cpp-tables-tests-test_timer_pages PROPERTY O
 target_link_libraries(yt-flow-library-cpp-tables-tests-test_timer_pages PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

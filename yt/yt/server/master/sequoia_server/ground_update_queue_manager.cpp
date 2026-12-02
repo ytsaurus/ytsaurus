@@ -17,6 +17,8 @@
 
 #include <yt/yt/server/master/sequoia_server/proto/ground_update_queue_manager.pb.h>
 
+#include <yt/yt/server/master/sequoia_server/sequoia_manager.h>
+
 #include <yt/yt/server/lib/hydra/mutation_context.h>
 
 #include <yt/yt/ytlib/transaction_client/action.h>
@@ -27,6 +29,8 @@
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
 
 #include <yt/yt/client/table_client/unversioned_row.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
@@ -62,16 +66,19 @@ struct TTableUpdateQueueRecord
     EGroundUpdateAction Action;
     TPromise<void> SyncPromise;
 
-    void Persist(const NCellMaster::TPersistenceContext& context)
-    {
-        using NYT::Persist;
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
 
-        Persist(context, Table);
-        Persist(context, Row);
-        Persist(context, SequenceNumber);
-        Persist(context, Action);
+    PHOENIX_DECLARE_TYPE(TTableUpdateQueueRecord, 0x8da78285)
+    {
+        PHOENIX_REGISTER_FIELD(1, Table);
+        PHOENIX_REGISTER_FIELD(2, Row);
+        PHOENIX_REGISTER_FIELD(3, SequenceNumber);
+        PHOENIX_REGISTER_FIELD(4, Action);
     }
 };
+
+PHOENIX_DEFINE_TYPE(TTableUpdateQueueRecord);
 
 struct TTableUpdateQueueState
 {
@@ -85,16 +92,19 @@ struct TTableUpdateQueueState
         return !Records.empty() && !OngoingFlushTransactionId;
     }
 
-    void Persist(const NCellMaster::TPersistenceContext& context)
-    {
-        using NYT::Persist;
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
 
-        Persist(context, Records);
-        Persist(context, OngoingFlushTransactionId);
-        Persist(context, NextRecordSequenceNumber);
-        Persist(context, LastFlushedSequenceNumber);
+    PHOENIX_DECLARE_TYPE(TTableUpdateQueueState, 0xba6eb808)
+    {
+        PHOENIX_REGISTER_FIELD(1, Records);
+        PHOENIX_REGISTER_FIELD(2, OngoingFlushTransactionId);
+        PHOENIX_REGISTER_FIELD(3, NextRecordSequenceNumber);
+        PHOENIX_REGISTER_FIELD(4, LastFlushedSequenceNumber);
     }
 };
+
+PHOENIX_DEFINE_TYPE(TTableUpdateQueueState);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -431,7 +441,10 @@ private:
         Y_UNUSED(WaitFor(Bootstrap_
             ->GetSequoiaConnection()
             ->CreateClient(NRpc::GetRootAuthenticationIdentity())
-            ->StartTransaction(ESequoiaTransactionType::GroundUpdateQueueFlush)
+            ->StartTransaction(
+                ESequoiaTransactionType::GroundUpdateQueueFlush,
+                /*options*/ {},
+                TSequoiaTransactionOptions{.Features = Bootstrap_->GetSequoiaManager()->GetSequoiaTransactionFeatures()})
             .Apply(BIND([queue, this, this_ = MakeStrong(this)] (const ISequoiaTransactionPtr& transaction) {
                 auto& queueState = QueueStates_[queue];
 
@@ -494,7 +507,15 @@ private:
                     NTransactionClient::MakeTransactionActionData(request));
 
                 transaction->AddBarrierTags({NApi::NNative::SequoiaCypressOrderingTag});
-                transaction->AddStrongOrderingTags({NApi::NNative::SequoiaCypressOrderingTag});
+
+                const auto& features = transaction->GetFeatures();
+                if (features.UseCoarseGrainedOrderingTags.value_or(true)) {
+                    transaction->AddStrongOrderingTags({NApi::NNative::SequoiaCypressOrderingTag});
+                }
+                if (features.UseFineGrainedOrderingTags.value_or(false)) {
+                    transaction->AddStrongOrderingTags({NApi::NNative::GroundUpdateQueueOrderingTag});
+                }
+
                 NApi::TTransactionCommitOptions commitOptions{
                     .CoordinatorCellId = Bootstrap_->GetCellId(),
                     .CoordinatorPrepareMode = NApi::ETransactionCoordinatorPrepareMode::Late,

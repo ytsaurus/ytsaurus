@@ -1,6 +1,8 @@
 RECURSE(
     add_message_distribute_flag
     arrival_order_table_sink
+    async_processor
+    async_processor/pipeline
     at_most_once_sink
     companion
     computation_cycles_and_buffers
@@ -10,7 +12,9 @@ RECURSE(
     dyntable_conflicts
     dyntable_leases
     epoch_seqno_sync
+    extension_registry
     external_joiner
+    failed_messages
     flow_execute
     ipv4_support
     keep_order_mode
@@ -46,6 +50,8 @@ RECURSE(
     stream_lags
     swift_map_batching
     swift_map_batching/pipeline
+    swift_stable_batch_source
+    swift_stable_batch_source/pipeline
     table_injector
     test_distributed_throttler
     test_distributed_throttler/pipeline

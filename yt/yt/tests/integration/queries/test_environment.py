@@ -71,6 +71,7 @@ class TestEnvironment(QueriesTestBase):
 
 
 class TestMigration(QueriesTestBase):
+    NUM_TEST_PARTITIONS = 2
     NUM_QUERY_TRACKERS = 1
     NUM_SCHEDULERS = 1
     NUM_MASTERS = 1
@@ -168,7 +169,8 @@ class TestMigration(QueriesTestBase):
             "finished_queries",
             "finished_query_results",
             "active_queries",
-            "query_progresses",
+            "active_query_progresses",
+            "finished_query_progresses",
             "queries_by_user_and_mutation_id",
         ]
 

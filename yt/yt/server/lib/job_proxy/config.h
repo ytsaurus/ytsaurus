@@ -360,7 +360,7 @@ struct TCriJobEnvironmentConfig
     //! if sidecars are to be spawned as part of the user job. If nothing is specified, it implies
     //! that the process, running inside the sidecar, has access to the socket; for instance,
     //! it's a root.
-    std::string ContainerUserGroupName;
+    std::optional<std::string> ContainerUserGroupName;
 
     NContainers::NCri::TCriPodDescriptorPtr PodDescriptor;
     NContainers::NCri::TCriPodSpecPtr PodSpec;
@@ -461,6 +461,9 @@ struct TJobProxyInternalConfig
     //! When disabled, neither io_consumed nor io_fair_share_weight is sent,
     //! including an explicitly configured reader or writer weight.
     bool EnableJobIoStatistics;
+
+    //! Sliding window for reporting disk I/O in jobs started by this exec node.
+    TDuration IOConsumedReportWindow;
 
     //! Time span over which the job I/O meter retains accounted I/O history.
     TDuration JobIoMeterMaxHistoryDuration;
@@ -609,6 +612,9 @@ struct TJobProxyDynamicConfig
     NTracing::TJaegerTracerDynamicConfigPtr Jaeger;
 
     bool EnableJobIoStatistics;
+
+    //! Sliding window for reporting disk I/O in jobs started by this exec node.
+    TDuration IOConsumedReportWindow;
 
     bool EnableJobShellSeccopm;
 

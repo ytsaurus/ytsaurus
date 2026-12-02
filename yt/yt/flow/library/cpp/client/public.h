@@ -42,6 +42,9 @@ YT_DEFINE_ERROR_ENUM(
     ((AbandonedJob)                    (3306))
     ((TimerStoreLimitExceeded)         (3307))
     ((PartitionKeyLimitExceeded)       (3308))
+    ((PersistedStateSnapshotOutdated)   (3309))
+    ((NotAFlowPipeline)                (3310))
+    ((UnsupportedFlowPipelineFormat)   (3311))
 );
 
 YT_DEFINE_STRONG_TYPEDEF(TVersion, i64);

@@ -37,6 +37,7 @@ PEERDIR(
     yql/essentials/sql/pg
     yql/essentials/utils/log
     yql/essentials/core/file_storage/proto
+    yql/essentials/core/file_storage/impl
 )
 
 RESOURCE(

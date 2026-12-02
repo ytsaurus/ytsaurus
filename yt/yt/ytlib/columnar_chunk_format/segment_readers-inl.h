@@ -170,7 +170,7 @@ TRange<TTimestamp> TScanTimestampExtractor::GetDeleteTimestamps(
     return TRange(DeleteTimestamps_.GetData() + begin, DeleteTimestamps_.GetData() + end);
 }
 
-size_t TScanTimestampExtractor::GetMemoryUsage() const
+i64 TScanTimestampExtractor::ComputeMemoryUsage() const
 {
     return WriteTimestampOffsets_.GetSize() +
         WriteTimestamps_.GetSize() +
@@ -189,7 +189,7 @@ void TScanIntegerExtractor<T>::Extract(TUnversionedValue* value, ui32 position) 
 }
 
 template <class T>
-size_t TScanIntegerExtractor<T>::DoGetMemoryUsage() const
+i64 TScanIntegerExtractor<T>::DoComputeMemoryUsage() const
 {
     return Items_.GetSize() + ValuesDict_.capacity() * sizeof(typename decltype(ValuesDict_)::value_type);
 }
@@ -201,7 +201,7 @@ void TScanDataExtractor<EValueType::Double>::Extract(TUnversionedValue* value, u
     ReadUnversionedValueData(value, Items_[position]);
 }
 
-size_t TScanDataExtractor<EValueType::Double>::DoGetMemoryUsage() const
+i64 TScanDataExtractor<EValueType::Double>::DoComputeMemoryUsage() const
 {
     return Holder_.GetSize();
 }
@@ -213,7 +213,7 @@ void TScanDataExtractor<EValueType::Boolean>::Extract(TUnversionedValue* value, 
     ReadUnversionedValueData(value, Items_[position]);
 }
 
-size_t TScanDataExtractor<EValueType::Boolean>::DoGetMemoryUsage() const
+i64 TScanDataExtractor<EValueType::Boolean>::DoComputeMemoryUsage() const
 {
     return Holder_.GetSize();
 }
@@ -231,7 +231,7 @@ void TScanBlobExtractor::Extract(TUnversionedValue* value, ui32 position) const
     ReadUnversionedValueData(value, TStringBuf(Data_ + begin, Data_ + end));
 }
 
-size_t TScanBlobExtractor::DoGetMemoryUsage() const
+i64 TScanBlobExtractor::DoComputeMemoryUsage() const
 {
     return Items_.GetSize() + OffsetsDict_.capacity() * sizeof(typename decltype(OffsetsDict_)::value_type);
 }
@@ -323,6 +323,12 @@ void TScanVersionExtractor<Aggregate>::ExtractVersion(TVersionedValue* value, co
     value->Timestamp = timestamps[WriteTimestampIds_[position]];
 }
 
+template <bool Aggregate>
+i64 TScanVersionExtractor<Aggregate>::DoComputeMemoryUsage() const
+{
+    return WriteTimestampIds_.GetSize();
+}
+
 ui32 TScanMultiValueIndexExtractor::GetSegmentRowLimit() const
 {
     return SegmentRowLimit_;
@@ -349,7 +355,7 @@ ui32 TScanMultiValueIndexExtractor::GetValueCount() const
     return RowToValue_[IndexCount_].ValueOffset;
 }
 
-size_t TScanMultiValueIndexExtractor::DoGetMemoryUsage() const
+i64 TScanMultiValueIndexExtractor::DoComputeMemoryUsage() const
 {
     return RowToValue_.GetSize();
 }

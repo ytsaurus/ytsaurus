@@ -18,7 +18,7 @@ add_executable(batch_request)
 target_link_libraries(batch_request PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-mapreduce-client
 )

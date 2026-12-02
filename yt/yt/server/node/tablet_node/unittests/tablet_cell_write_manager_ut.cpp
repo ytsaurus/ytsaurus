@@ -15,6 +15,7 @@ using namespace testing;
 
 using namespace NConcurrency;
 using namespace NTableClient;
+using namespace NTabletClient;
 
 using NTransactionClient::operator""_ts;
 
@@ -28,7 +29,7 @@ using NTransactionClient::operator""_ts;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TTestSortedTabletCellWriteManager
+class TSortedTabletCellWriteManagerTest
     : public TTabletCellWriteManagerTestBase
 {
 protected:
@@ -83,9 +84,9 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-using TTestSortedTabletWriteBasic = TTestSortedTabletCellWriteManager;
+using TSortedTabletWriteBasicTest = TSortedTabletCellWriteManagerTest;
 
-TEST_F(TTestSortedTabletWriteBasic, TestSimple)
+TEST_F(TSortedTabletWriteBasicTest, Simple)
 {
     auto versionedTxId = MakeTabletTransactionId(0x40_ts);
 
@@ -132,7 +133,7 @@ TEST_F(TTestSortedTabletWriteBasic, TestSimple)
     ExpectFullyUnlocked();
 }
 
-TEST_F(TTestSortedTabletWriteBasic, TestConflictWithPrelockedRow)
+TEST_F(TSortedTabletWriteBasicTest, ConflictWithPrelockedRow)
 {
     auto txId1 = MakeTabletTransactionId(0x10_ts);
 
@@ -153,7 +154,7 @@ TEST_F(TTestSortedTabletWriteBasic, TestConflictWithPrelockedRow)
     HydraManager()->ApplyAll();
 }
 
-TEST_F(TTestSortedTabletWriteBasic, TestConflictWithLockedRowByLeader)
+TEST_F(TSortedTabletWriteBasicTest, ConflictWithLockedRowByLeader)
 {
     auto txId1 = MakeTabletTransactionId(0x10_ts);
 
@@ -173,7 +174,7 @@ TEST_F(TTestSortedTabletWriteBasic, TestConflictWithLockedRowByLeader)
         ThrowsMessage<std::exception>(HasSubstr("lock conflict due to concurrent write")));
 }
 
-TEST_F(TTestSortedTabletWriteBasic, TestConflictWithLockedRowByFollower)
+TEST_F(TSortedTabletWriteBasicTest, ConflictWithLockedRowByFollower)
 {
     auto txId1 = MakeTabletTransactionId(0x10_ts);
 
@@ -193,7 +194,7 @@ TEST_F(TTestSortedTabletWriteBasic, TestConflictWithLockedRowByFollower)
         ThrowsMessage<std::exception>(HasSubstr("lock conflict due to concurrent write")));
 }
 
-TEST_F(TTestSortedTabletWriteBasic, TestDelayedWriteAfterCommit2PC)
+TEST_F(TSortedTabletWriteBasicTest, DelayedWriteAfterCommit2PC)
 {
     auto txId = MakeTabletTransactionId(0x10_ts);
 
@@ -247,7 +248,7 @@ TEST_F(TTestSortedTabletWriteBasic, TestDelayedWriteAfterCommit2PC)
     HydraManager()->ApplyAll();
 }
 
-TEST_F(TTestSortedTabletWriteBasic, TestDelayedWriteBeforeCommit2PC)
+TEST_F(TSortedTabletWriteBasicTest, DelayedWriteBeforeCommit2PC)
 {
     auto txId = MakeTabletTransactionId(0x10_ts);
 
@@ -327,9 +328,193 @@ TEST_F(TTestSortedTabletWriteBasic, TestDelayedWriteBeforeCommit2PC)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-using TTestSortedTabletWriteBarrier = TTestSortedTabletCellWriteManager;
+using TTestSortedTabletReplicationFence = TSortedTabletCellWriteManagerTest;
 
-TEST_F(TTestSortedTabletWriteBarrier, TestWriteBarrierUnversionedPrepared)
+TEST_F(TTestSortedTabletReplicationFence, DifferentStreamsInOneTransactionNotSupported)
+{
+    auto firstReplicationStreamId = TGuid::Create();
+    auto secondReplicationStreamId = TGuid::Create();
+    auto transactionId = MakeTabletTransactionId(0x40_ts);
+
+    WaitFor(WriteVersionedRows(
+        transactionId,
+        {BuildVersionedRow(1, {{0x25_ts, 1}})},
+        /*signature*/ InitialTransactionSignature,
+        firstReplicationStreamId))
+        .ThrowOnError();
+
+    EXPECT_THAT(
+        [&] {
+            WaitFor(WriteVersionedRows(
+                transactionId,
+                {BuildVersionedRow(2, {{0x26_ts, 2}})},
+                /*signature*/ FinalTransactionSignature,
+                secondReplicationStreamId))
+                .ThrowOnError();
+        },
+        ThrowsMessage<std::exception>(HasSubstr("Cannot have two different replication streams")));
+
+    EXPECT_EQ(transactionId, FindReplicationStreamFence(firstReplicationStreamId));
+    EXPECT_FALSE(FindReplicationStreamFence(secondReplicationStreamId));
+
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+
+    auto asyncAbort = AbortTransaction(transactionId, /*force*/ false);
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+    WaitForFast(asyncAbort)
+        .ThrowOnError();
+
+    EXPECT_FALSE(FindReplicationStreamFence(firstReplicationStreamId));
+}
+
+TEST_F(TTestSortedTabletReplicationFence, TestLeaderRecovery)
+{
+    auto replicationStreamId = TGuid::Create();
+    auto transactionId = MakeTabletTransactionId(0x40_ts);
+
+    WaitFor(WriteVersionedRows(
+        transactionId,
+        {BuildVersionedRow(1, {{0x25_ts, 1}})},
+        /*signature*/ InitialTransactionSignature,
+        replicationStreamId))
+        .ThrowOnError();
+
+    EXPECT_EQ(transactionId, FindReplicationStreamFence(replicationStreamId));
+
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+
+    EXPECT_EQ(transactionId, FindReplicationStreamFence(replicationStreamId));
+
+    WaitFor(WriteVersionedRows(
+        transactionId,
+        {BuildVersionedRow(2, {{0x26_ts, 2}})},
+        /*signature*/ FinalTransactionSignature))
+        .ThrowOnError();
+
+    EXPECT_EQ(transactionId, FindReplicationStreamFence(replicationStreamId));
+
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+
+    EXPECT_EQ(transactionId, FindReplicationStreamFence(replicationStreamId));
+
+    HydraManager()->SaveLoad();
+
+    EXPECT_EQ(transactionId, FindReplicationStreamFence(replicationStreamId));
+
+    auto asyncAbort = AbortTransaction(transactionId, /*force*/ false);
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+    WaitForFast(asyncAbort)
+        .ThrowOnError();
+
+    EXPECT_FALSE(FindReplicationStreamFence(replicationStreamId));
+}
+
+TEST_F(TTestSortedTabletReplicationFence, TestFollowerRecovery)
+{
+    auto replicationStreamId = TGuid::Create();
+    auto transactionId = MakeTabletTransactionId(0x40_ts);
+
+    WaitFor(WriteVersionedRows(
+        transactionId,
+        {BuildVersionedRow(1, {{0x25_ts, 1}})},
+        /*signature*/ InitialTransactionSignature,
+        replicationStreamId))
+        .ThrowOnError();
+
+    WaitFor(WriteVersionedRows(
+        transactionId,
+        {BuildVersionedRow(2, {{0x26_ts, 2}})},
+        /*signature*/ FinalTransactionSignature))
+        .ThrowOnError();
+
+    EXPECT_EQ(2, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll(/*recovery*/ true);
+
+    EXPECT_EQ(transactionId, FindReplicationStreamFence(replicationStreamId));
+
+    HydraManager()->SaveLoad();
+
+    EXPECT_EQ(transactionId, FindReplicationStreamFence(replicationStreamId));
+
+    auto asyncAbort = AbortTransaction(transactionId, /*force*/ false);
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll(/*recovery*/ true);
+    WaitForFast(asyncAbort)
+        .ThrowOnError();
+
+    EXPECT_FALSE(FindReplicationStreamFence(replicationStreamId));
+}
+
+TEST_F(TTestSortedTabletReplicationFence, TestTransientResetReleasesFence)
+{
+    auto blockingReplicationStreamId = TGuid::Create();
+    auto replicationStreamId = TGuid::Create();
+    auto blockingTransactionId = MakeTabletTransactionId(0x40_ts);
+    auto fencedTransactionId = MakeTabletTransactionId(0x50_ts);
+
+    WaitFor(WriteUnversionedRows(
+        blockingTransactionId,
+        {BuildRow(1, 1)},
+        /*signature*/ FinalTransactionSignature,
+        /*generation*/ InitialTransactionGeneration,
+        blockingReplicationStreamId))
+        .ThrowOnError();
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+
+    // Simulate the transaction having already been made persistent by another tablet in the cell.
+    // Transaction persistence must not affect whether the replication fence on this tablet is transient.
+    RunInAutomaton([&] {
+        TransactionManager()->GetOrCreateTransactionOrThrow(
+            fencedTransactionId,
+            TimestampFromTransactionId(fencedTransactionId),
+            TDuration::Max(),
+            /*transient*/ true);
+        TransactionManager()->MakeTransactionPersistentOrThrow(fencedTransactionId);
+    });
+
+    // Force the write to fail after acquiring the replication fence but before a Hydra mutation
+    // is committed. This is an artificial case used for simplicity, but the same transient state can
+    // occur if leadership is lost while a submitted mutation is awaiting commit.
+    EXPECT_THAT(
+        [&] {
+            WaitFor(WriteUnversionedRows(
+                fencedTransactionId,
+                {BuildRow(1, 2)},
+                /*signature*/ FinalTransactionSignature,
+                /*generation*/ InitialTransactionGeneration,
+                replicationStreamId))
+                .ThrowOnError();
+        },
+        ThrowsMessage<std::exception>(HasSubstr("lock conflict due to concurrent write")));
+
+    EXPECT_EQ(0, HydraManager()->GetPendingMutationCount());
+    EXPECT_EQ(fencedTransactionId, FindReplicationStreamFence(replicationStreamId));
+
+    auto asyncAbort = AbortTransaction(blockingTransactionId, /*force*/ false);
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+    WaitForFast(asyncAbort)
+        .ThrowOnError();
+
+    EXPECT_EQ(fencedTransactionId, FindReplicationStreamFence(replicationStreamId));
+
+    // Transient reset is called here.
+    HydraManager()->FireStopLeading();
+
+    EXPECT_FALSE(FindReplicationStreamFence(replicationStreamId));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+using TSortedTabletWriteBarrierTest = TSortedTabletCellWriteManagerTest;
+
+TEST_F(TSortedTabletWriteBarrierTest, WriteBarrierUnversionedPrepared)
 {
     auto unversionedTxId = MakeTabletTransactionId(0x10_ts);
 
@@ -363,7 +548,7 @@ TEST_F(TTestSortedTabletWriteBarrier, TestWriteBarrierUnversionedPrepared)
         ThrowsMessage<std::exception>(HasSubstr("user writes are still pending")));
 }
 
-TEST_F(TTestSortedTabletWriteBarrier, TestWriteBarrierUnversionedActive)
+TEST_F(TSortedTabletWriteBarrierTest, WriteBarrierUnversionedActive)
 {
     auto unversionedTxId = MakeTabletTransactionId(0x10_ts);
 
@@ -392,7 +577,7 @@ TEST_F(TTestSortedTabletWriteBarrier, TestWriteBarrierUnversionedActive)
         ThrowsMessage<std::exception>(HasSubstr("user writes are still pending")));
 }
 
-TEST_F(TTestSortedTabletWriteBarrier, TestWriteBarrierUnversionedInFlight)
+TEST_F(TSortedTabletWriteBarrierTest, WriteBarrierUnversionedInFlight)
 {
     auto unversionedTxId = MakeTabletTransactionId(0x10_ts);
 
@@ -418,9 +603,9 @@ TEST_F(TTestSortedTabletWriteBarrier, TestWriteBarrierUnversionedInFlight)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-using TTestSortedTabletWriteSignature = TTestSortedTabletCellWriteManager;
+using TSortedTabletWriteSignatureTest = TSortedTabletCellWriteManagerTest;
 
-TEST_F(TTestSortedTabletWriteSignature, TestSignaturesSuccess)
+TEST_F(TSortedTabletWriteSignatureTest, SignaturesSuccess)
 {
     auto txId = MakeTabletTransactionId(0x10_ts);
 
@@ -455,7 +640,7 @@ TEST_F(TTestSortedTabletWriteSignature, TestSignaturesSuccess)
     HydraManager()->ApplyAll();
 }
 
-TEST_F(TTestSortedTabletWriteSignature, TestSignaturesFailure)
+TEST_F(TSortedTabletWriteSignatureTest, SignaturesFailure)
 {
     GTEST_SKIP();
     auto txId = MakeTabletTransactionId(0x10_ts);
@@ -481,8 +666,8 @@ TEST_F(TTestSortedTabletWriteSignature, TestSignaturesFailure)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TTestSortedTabletWriteGenerationSimple
-    : public TTestSortedTabletCellWriteManager
+class TSortedTabletWriteGenerationSimpleTest
+    : public TSortedTabletCellWriteManagerTest
     , public testing::WithParamInterface<TStringBuf>
 { };
 
@@ -508,9 +693,9 @@ constexpr TStringBuf OneBatchExecutionPlans[] = {
     "W0_R_A0_W1_A1",
 };
 
-using TTestSortedTabletWriteGenerationOneBatch = TTestSortedTabletWriteGenerationSimple;
+using TSortedTabletWriteGenerationOneBatchTest = TSortedTabletWriteGenerationSimpleTest;
 
-TEST_P(TTestSortedTabletWriteGenerationOneBatch, OneBatchRetry)
+TEST_P(TSortedTabletWriteGenerationOneBatchTest, OneBatchRetry)
 {
     const auto& executionPlan = GetParam();
     auto txId = MakeTabletTransactionId(0x10_ts);
@@ -575,7 +760,7 @@ TEST_P(TTestSortedTabletWriteGenerationOneBatch, OneBatchRetry)
     HydraManager()->ApplyAll();
 }
 
-INSTANTIATE_TEST_SUITE_P(Executions, TTestSortedTabletWriteGenerationOneBatch, testing::ValuesIn(OneBatchExecutionPlans), FormatParameter);
+INSTANTIATE_TEST_SUITE_P(Executions, TSortedTabletWriteGenerationOneBatchTest, testing::ValuesIn(OneBatchExecutionPlans), FormatParameter);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -601,9 +786,9 @@ constexpr TStringBuf TwoBatchExecutionPlans[] = {
     "W0a_R_A0_W1b_W0b_R_A1_W1a_A2",
 };
 
-using TTestSortedTabletWriteGenerationTwoBatch = TTestSortedTabletWriteGenerationSimple;
+using TSortedTabletWriteGenerationTwoBatchTest = TSortedTabletWriteGenerationSimpleTest;
 
-TEST_P(TTestSortedTabletWriteGenerationTwoBatch, TwoBatchRetry)
+TEST_P(TSortedTabletWriteGenerationTwoBatchTest, TwoBatchRetry)
 {
     const auto& executionPlan = GetParam();
     auto txId = MakeTabletTransactionId(0x10_ts);
@@ -677,11 +862,11 @@ TEST_P(TTestSortedTabletWriteGenerationTwoBatch, TwoBatchRetry)
     HydraManager()->ApplyAll();
 }
 
-INSTANTIATE_TEST_SUITE_P(Executions, TTestSortedTabletWriteGenerationTwoBatch, testing::ValuesIn(TwoBatchExecutionPlans), FormatParameter);
+INSTANTIATE_TEST_SUITE_P(Executions, TSortedTabletWriteGenerationTwoBatchTest, testing::ValuesIn(TwoBatchExecutionPlans), FormatParameter);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TTestOrderedTabletCellWriteManager
+class TOrderedTabletCellWriteManagerTest
     : public TTabletCellWriteManagerTestBase
 {
 protected:
@@ -731,11 +916,157 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TTestOrderedTabletWriteBasic
-    : public TTestOrderedTabletCellWriteManager
+class TTestReplicationStreamsWithSerialization
+    : public TOrderedTabletCellWriteManagerTest
+{
+protected:
+    void SetUp() override
+    {
+        TOrderedTabletCellWriteManagerTest::SetUp();
+
+        TransactionManager()->SubscribeTransactionCoarselySerialized(BIND([this] (TTransaction* transaction) {
+            EXPECT_EQ(ETransactionState::Serialized, transaction->GetPersistentState());
+            CoarselySerializedTransactionIds_.push_back(transaction->GetId());
+        }));
+    }
+
+    TTabletOptions GetOptions() const override
+    {
+        auto options = TOrderedTabletCellWriteManagerTest::GetOptions();
+        options.CommitOrdering = ECommitOrdering::Strong;
+        return options;
+    }
+
+    void ExpectTransactionWaitingForSerialization(TTransactionId transactionId)
+    {
+        auto tabletId = TabletSlot_->TabletManager()->GetTablet()->GetId();
+        RunInAutomaton([&] {
+            auto* transaction = TransactionManager()->GetPersistentTransaction(transactionId);
+            EXPECT_EQ(ETransactionState::Committed, transaction->GetPersistentState());
+            EXPECT_TRUE(transaction->CoarseSerializingTabletIds().contains(tabletId));
+        });
+    }
+
+    std::vector<TTransactionId> CoarselySerializedTransactionIds_;
+};
+
+TEST_F(TTestReplicationStreamsWithSerialization, DoNotConflictWithCommitted)
+{
+    auto replicationStreamId = TGuid::Create();
+    auto firstTransactionId = MakeTabletTransactionId(0x10_ts);
+    auto secondTransactionId = MakeTabletTransactionId(0x30_ts);
+
+    WaitFor(WriteUnversionedRows(
+        firstTransactionId,
+        {BuildRow(1)},
+        /*signature*/ FinalTransactionSignature,
+        /*generation*/ InitialTransactionGeneration,
+        replicationStreamId))
+        .ThrowOnError();
+
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+
+    EXPECT_EQ(firstTransactionId, FindReplicationStreamFence(replicationStreamId));
+
+    auto asyncCommit = PrepareAndCommitTransaction(firstTransactionId, /*persistent*/ true, 0x20_ts);
+
+    EXPECT_EQ(2, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+    WaitForFast(asyncCommit)
+        .ThrowOnError();
+
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    ExpectTransactionWaitingForSerialization(firstTransactionId);
+    EXPECT_FALSE(FindReplicationStreamFence(replicationStreamId));
+    EXPECT_TRUE(ReadRows(0).empty());
+
+    WaitFor(WriteUnversionedRows(
+        secondTransactionId,
+        {BuildRow(2)},
+        /*signature*/ FinalTransactionSignature,
+        /*generation*/ InitialTransactionGeneration,
+        replicationStreamId))
+        .ThrowOnError();
+
+    EXPECT_EQ(secondTransactionId, FindReplicationStreamFence(replicationStreamId));
+    EXPECT_EQ(2, HydraManager()->GetPendingMutationCount());
+
+    HydraManager()->ApplyAll();
+
+    EXPECT_THAT(CoarselySerializedTransactionIds_, ElementsAre(firstTransactionId));
+    EXPECT_FALSE(TransactionManager()->FindPersistentTransaction(firstTransactionId));
+    EXPECT_EQ(secondTransactionId, FindReplicationStreamFence(replicationStreamId));
+
+    auto asyncAbort = AbortTransaction(secondTransactionId, /*force*/ false);
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+    WaitForFast(asyncAbort)
+        .ThrowOnError();
+
+    auto result = ReadRows(0);
+    ASSERT_EQ(1u, result.size());
+    EXPECT_EQ(ToString(BuildRow(1)), ToString(result[0]));
+    EXPECT_FALSE(FindReplicationStreamFence(replicationStreamId));
+
+    ExpectFullyUnlocked();
+}
+
+TEST_F(TTestReplicationStreamsWithSerialization, DoNotRestoreCommittedFence)
+{
+    auto replicationStreamId = TGuid::Create();
+    auto transactionId = MakeTabletTransactionId(0x10_ts);
+
+    WaitFor(WriteUnversionedRows(
+        transactionId,
+        {BuildRow(1)},
+        /*signature*/ FinalTransactionSignature,
+        /*generation*/ InitialTransactionGeneration,
+        replicationStreamId))
+        .ThrowOnError();
+
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+
+    EXPECT_EQ(transactionId, FindReplicationStreamFence(replicationStreamId));
+
+    auto asyncCommit = PrepareAndCommitTransaction(transactionId, /*persistent*/ true, 0x20_ts);
+
+    EXPECT_EQ(2, HydraManager()->GetPendingMutationCount());
+    HydraManager()->ApplyAll();
+    WaitForFast(asyncCommit)
+        .ThrowOnError();
+
+    EXPECT_EQ(1, HydraManager()->GetPendingMutationCount());
+    ExpectTransactionWaitingForSerialization(transactionId);
+    EXPECT_FALSE(FindReplicationStreamFence(replicationStreamId));
+    EXPECT_TRUE(ReadRows(0).empty());
+
+    HydraManager()->SaveLoad();
+
+    ExpectTransactionWaitingForSerialization(transactionId);
+    EXPECT_FALSE(FindReplicationStreamFence(replicationStreamId));
+    EXPECT_TRUE(ReadRows(0).empty());
+
+    HydraManager()->ApplyAll();
+
+    EXPECT_THAT(CoarselySerializedTransactionIds_, ElementsAre(transactionId));
+    EXPECT_FALSE(TransactionManager()->FindPersistentTransaction(transactionId));
+
+    auto result = ReadRows(0);
+    ASSERT_EQ(1u, result.size());
+    EXPECT_EQ(ToString(BuildRow(1)), ToString(result[0]));
+
+    ExpectFullyUnlocked();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TOrderedTabletWriteBasicTest
+    : public TOrderedTabletCellWriteManagerTest
 { };
 
-TEST_F(TTestOrderedTabletWriteBasic, TestSimple)
+TEST_F(TOrderedTabletWriteBasicTest, Simple)
 {
     auto txId = MakeTabletTransactionId(0x10_ts);
 
@@ -766,7 +1097,7 @@ TEST_F(TTestOrderedTabletWriteBasic, TestSimple)
     EXPECT_TRUE(TabletSlot_->GetTotalMutationWaitTime() > TDuration::Zero());
 }
 
-TEST_F(TTestOrderedTabletWriteBasic, TestAbortCommittingTransaction)
+TEST_F(TOrderedTabletWriteBasicTest, AbortCommittingTransaction)
 {
     GTEST_SKIP();
     auto txId = MakeTabletTransactionId(0x10_ts);

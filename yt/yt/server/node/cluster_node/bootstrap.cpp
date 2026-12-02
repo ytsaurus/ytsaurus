@@ -914,8 +914,8 @@ private:
         try {
             HugePageManager_ = CreateHugePageManager(
                 Config_->HugePageManager,
-                ClusterNodeProfiler().WithPrefix("/huge_page_manager"),
-                NodeMemoryUsageTracker_->WithCategory(EMemoryCategory::HugePage));
+                NodeMemoryUsageTracker_->WithCategory(EMemoryCategory::HugePage),
+                ClusterNodeProfiler().WithPrefix("/huge_page_manager"));
         } catch (const std::exception& ex) {
             YT_TLOG_WARNING("Failed to initialize huge page manager")
                 .With(ex);
@@ -1399,8 +1399,11 @@ private:
         std::optional<i64> netRxLimit)
     {
         {
-            auto throttlerConfig = New<TFairThrottlerConfig>();
+            auto throttlerConfig = CloneYsonStruct(Config_->InThrottler);
             throttlerConfig->TotalLimit = GetNetworkThrottlerLimit(newConfig, netRxLimit);
+            if (!newConfig->EnableNetworkThrottlerIpc) {
+                throttlerConfig->IpcPath.reset();
+            }
 
             THashMap<std::string, TFairThrottlerBucketConfigPtr> inBucketsConfig;
             for (const auto& bucket : EnabledInThrottlers_) {
@@ -1412,8 +1415,11 @@ private:
             InThrottler_->Reconfigure(throttlerConfig, inBucketsConfig);
         }
         {
-            auto throttlerConfig = New<TFairThrottlerConfig>();
+            auto throttlerConfig = CloneYsonStruct(Config_->OutThrottler);
             throttlerConfig->TotalLimit = GetNetworkThrottlerLimit(newConfig, netTxLimit);
+            if (!newConfig->EnableNetworkThrottlerIpc) {
+                throttlerConfig->IpcPath.reset();
+            }
             THashMap<std::string, TFairThrottlerBucketConfigPtr> outBucketsConfig;
             for (const auto& bucket : EnabledOutThrottlers_) {
                 outBucketsConfig[bucket] = Config_->OutThrottlers[bucket];

@@ -13,9 +13,9 @@
 # changes in this file.
 
 add_subdirectory(proto)
+add_subdirectory(testing)
 add_subdirectory(unittests)
 add_subdirectory(benchmarks)
-add_subdirectory(testing)
 
 add_library(library-cpp-misc)
 
@@ -35,6 +35,7 @@ target_link_libraries(library-cpp-misc PUBLIC
   yutil
   contrib-libs-eigen
   contrib-libs-openssl
+  contrib-libs-pdqsort
   library-cpp-build_info
   cpp-yt-error
   cpp-yt-memory
@@ -53,9 +54,9 @@ target_sources(library-cpp-misc PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/decayed_sum.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/debug_build_warning.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/destruction_context.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/deploy_info.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/deploy_url_provider.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/identifier.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/cow_tree.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/crash_recorder.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/cpu_accounting.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/indexed_yson_string.cpp
@@ -95,6 +96,7 @@ target_link_libraries(library-cpp-misc.global PUBLIC
   yutil
   contrib-libs-eigen
   contrib-libs-openssl
+  contrib-libs-pdqsort
   library-cpp-build_info
   cpp-yt-error
   cpp-yt-memory

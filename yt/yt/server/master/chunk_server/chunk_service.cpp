@@ -139,6 +139,8 @@ public:
             .SetHeavy(true));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(UnstageChunkTree)
             .SetHeavy(true));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(UnstageChunkTrees)
+            .SetHeavy(true));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(AttachChunkTrees)
             .SetHeavy(true));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(DetachChunkTrees)
@@ -707,7 +709,7 @@ private:
 
         const auto& transactionManager = Bootstrap_->GetTransactionManager();
         if (!transactionManager->FindTransaction(transactionId)) {
-            YT_TLOG_ALERT_IF(
+            YT_TLOG_DEBUG_IF(
                 !GetDynamicConfig()->UseLazyTransactionExternalization,
                 "Unexpected lazy transaction replication during chunk export")
                 .With("RequestId", context->GetRequestId())
@@ -761,7 +763,7 @@ private:
 
         const auto& transactionManager = Bootstrap_->GetTransactionManager();
         if (!transactionManager->FindTransaction(transactionId)) {
-            YT_TLOG_ALERT_IF(
+            YT_TLOG_DEBUG_IF(
                 !GetDynamicConfig()->UseLazyTransactionExternalization,
                 "Unexpected lazy transaction replication during chunk import")
                 .With("RequestId", context->GetRequestId())
@@ -832,6 +834,11 @@ private:
 
         ValidateClusterInitialized();
         ValidatePeer(EPeerKind::Leader);
+
+        YT_TLOG_ALERT_IF(
+            GetDynamicConfig()->AlertOnChunkServiceExecuteBatch,
+            "Chunk service ExecuteBatch request is received")
+            .With("RequestId", context->GetRequestId());
 
         const auto& chunkManager = Bootstrap_->GetChunkManager();
         // NB: Supporting lazy transaction replication here is required for (at
@@ -935,6 +942,21 @@ private:
 
         const auto& chunkManager = Bootstrap_->GetChunkManager();
         auto mutation = chunkManager->CreateUnstageChunkTreeMutation(context);
+        mutation->SetCurrentTraceContext();
+        YT_UNUSED_FUTURE(mutation->CommitAndReply(context));
+    }
+
+    DECLARE_RPC_SERVICE_METHOD(NChunkClient::NProto, UnstageChunkTrees)
+    {
+        context->AnnotateRequest()
+            .With("ChunkTreeCount", request->chunk_tree_ids_size())
+            .With("Recursive", request->recursive());
+
+        ValidateClusterInitialized();
+        ValidatePeer(EPeerKind::Leader);
+
+        const auto& chunkManager = Bootstrap_->GetChunkManager();
+        auto mutation = chunkManager->CreateUnstageChunkTreesMutation(context);
         mutation->SetCurrentTraceContext();
         YT_UNUSED_FUTURE(mutation->CommitAndReply(context));
     }

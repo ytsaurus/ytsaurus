@@ -183,7 +183,7 @@ TSortedDynamicRowRef TSortedStoreManager::ModifyRow(
     switch (modificationType) {
         case ERowModificationType::Write:
         case ERowModificationType::WriteAndLock: {
-            if (Tablet_->GetAtomicity() == EAtomicity::None) {
+            if (!atomic) {
                 break;
             }
             const auto& columnIndexToLockIndex = Tablet_->ColumnIndexToLockIndex();

@@ -222,14 +222,15 @@ class YtClient(ClientState):
         component, address, type, comment
     ):
         """
-        Adds maintenance request for a given node.
+        Adds maintenance request for a given component.
 
-        :param component: component type. There are 4 component types: `cluster_node`, `http_proxy`,
-        `rpc_proxy`, `host`. Note that `host` type is "virtual" since hosts do not support maintenance
+        :param component: component type. There are 5 component types: `chunk_location`, `cluster_node`,
+        `http_proxy`, `rpc_proxy`, `host`. Note that `host` type is "virtual" since hosts do not support maintenance
         flags. Instead command is applied to all nodes on the given host.
         :param address: component address.
         :param type: maintenance type. There are 6 maintenance types: ban, decommission,
         disable_scheduler_jobs, disable_write_sessions, disable_tablet_cells, pending_restart.
+        Chunk locations support only decommission and disable_write_sessions.
         :param comment: any string with length not larger than 512 characters.
         :return: YSON map-node with maintenance IDs for each target. Maintenance IDs are unique
         per target.
@@ -435,6 +436,22 @@ class YtClient(ClientState):
         """
         return client_api.batch_apply(
             function, data,
+            client=self
+        )
+
+    def cancel_pipeline_dynamic_spec_patch(
+        self,
+        pipeline_path, patch, expected_version
+    ):
+        """
+        Cancel a DynamicSpec patch.
+
+        :param pipeline_path: path to pipeline.
+        :param patch: ID of the patch to cancel.
+        :param expected_version: required current dynamic spec state version.
+        """
+        return client_api.cancel_pipeline_dynamic_spec_patch(
+            pipeline_path, patch, expected_version,
             client=self
         )
 
@@ -1385,18 +1402,38 @@ class YtClient(ClientState):
     def get_pipeline_dynamic_spec(
         self,
         pipeline_path,
-        spec_path=None, format=None
+        spec_path=None, format=None, view="effective", blame=False
     ):
         """
         Get YT Flow pipeline dynamic spec.
 
         :param pipeline_path: path to pipeline.
         :param spec_path: path inside pipeline dynamic spec yson struct, starting with /.
+        :param view: effective or base.
+        :param blame: include patch provenance for changed fields.
         """
         return client_api.get_pipeline_dynamic_spec(
             pipeline_path,
             client=self,
-            spec_path=spec_path, format=format
+            spec_path=spec_path, format=format, view=view, blame=blame
+        )
+
+    def get_pipeline_dynamic_spec_patches(
+        self,
+        pipeline_path,
+        patch=None, format=None
+    ):
+        """
+        Get active DynamicSpec patches and the current state version.
+
+        :param pipeline_path: path to pipeline.
+        :param patch: optional ID of a single active patch.
+        :param format: optional serialized output format.
+        """
+        return client_api.get_pipeline_dynamic_spec_patches(
+            pipeline_path,
+            client=self,
+            patch=patch, format=format
         )
 
     def get_pipeline_spec(
@@ -1671,21 +1708,6 @@ class YtClient(ClientState):
             client=self,
             update=update, aggregate=aggregate, atomicity=atomicity, durability=durability, require_sync_replica=require_sync_replica,  # noqa
             lock_type=lock_type, format=format, raw=raw
-        )
-
-    def internalize(
-        self,
-        path: Union[str, YPath]
-    ):
-        """
-        Internalize cypress node
-
-        :param path: path.
-        :type path: str or :class:`YPath <yt.wrapper.ypath.YPath>`
-        """
-        return client_api.internalize(
-            path,
-            client=self
         )
 
     def is_empty(
@@ -2164,6 +2186,29 @@ class YtClient(ClientState):
             operation_id=operation_id, patches=patches, operation_alias=operation_alias
         )
 
+    def patch_pipeline_dynamic_spec(
+        self,
+        pipeline_path,
+        set=None, patch=None, comment=None, expected_version=None, format=None, set_changes=None
+    ):
+        """
+        Create or update a durable DynamicSpec patch.
+
+        :param pipeline_path: path to pipeline.
+        :param set: pair of a DynamicSpec path and its new value.
+        :param set_changes: sequence of path/value pairs to set in one patch.
+        :param patch: optional ID of an existing patch to update.
+        :param comment: reason for the change.
+        :param expected_version: required current state version.
+        :param format: input format for a serialized set value.
+        """
+        return client_api.patch_pipeline_dynamic_spec(
+            pipeline_path,
+            client=self,
+            set=set, patch=patch, comment=comment, expected_version=expected_version, format=format,
+            set_changes=set_changes
+        )
+
     def pause_pipeline(
         self,
         pipeline_path
@@ -2638,9 +2683,10 @@ class YtClient(ClientState):
         id=None, ids=None, type=None, user=None, mine=False, all=False
     ):
         """
-        Removes maintenance requests from given node by id or filter.
+        Removes maintenance requests from given component by id or filter.
 
-        :param component: component type. There are 4 component types: `cluster_node`, `http_proxy`, `rpc_proxy`, `host`.
+        :param component: component type. There are 5 component types: `chunk_location`, `cluster_node`,
+        `http_proxy`, `rpc_proxy`, `host`.
         :param address: component address.
         :param id: single maintenance id. The same as `ids` but accepts single id instead of list.
         Cannot be used at the same time with `ids`.
@@ -2648,10 +2694,11 @@ class YtClient(ClientState):
         :param type: maintenance type. If set only maintenance requests with given type will be removed.
         There are 6 maintenance types: ban, decommission, disable_scheduler_jobs, disable_write_sessions,
         disable_tablet_cell, pending_restart.
+        Chunk locations support only decommission and disable_write_sessions.
         :param user: only maintenance requests with this user will be removed.
         :param mine: only maintenance requests with authenticated user will be removed.
         Cannot be used with `user`.
-        :param all: all maintenance requests from given node will be removed.
+        :param all: all maintenance requests from given component will be removed.
         Cannot be used with other options.
         :return: two-level YSON map-node: {target -> {maintenance_type -> count}}.
         """
@@ -2733,6 +2780,21 @@ class YtClient(ClientState):
             producer_path, queue_path, session_id,
             client=self,
             format=format
+        )
+
+    def reset_pipeline_dynamic_spec(
+        self,
+        pipeline_path, expected_version
+    ):
+        """
+        Cancel all DynamicSpec patches and inherit the release base.
+
+        :param pipeline_path: path to pipeline.
+        :param expected_version: current dynamic spec expected version.
+        """
+        return client_api.reset_pipeline_dynamic_spec(
+            pipeline_path, expected_version,
+            client=self
         )
 
     def reshard_table(

@@ -243,7 +243,7 @@ void TMasterMetadataApiService::InitContext(TApiServiceContext<TRequestMessage, 
     if (shouldEmit(config->StructuredLoggingMainTopic)) {
         std::string requestYson;
         TStdStringOutput requestOutput(requestYson);
-        NYson::TYsonWriter requestYsonWriter(&requestOutput, NYson::EYsonFormat::Text);
+        NYson::TBufferedYsonWriter requestYsonWriter(&requestOutput, NYson::EYsonFormat::Text);
         NYson::TProtobufParserOptions parserOptions{
             .SkipUnknownFields = true,
             .Utf8Check = NYson::EUtf8Check::Disable,
@@ -268,6 +268,8 @@ void TMasterMetadataApiService::InitContext(TApiServiceContext<TRequestMessage, 
         } else {
             requestYsonWriter.OnEntity();
         }
+
+        requestYsonWriter.Flush();
 
         context->SetupMainMessage(NYson::TYsonString(std::move(requestYson)));
     }

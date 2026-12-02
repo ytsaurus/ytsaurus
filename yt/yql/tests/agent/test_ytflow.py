@@ -39,7 +39,7 @@ from yt.yql.tests.common.test_framework.test_utils import (
 )
 
 from yt_commands import (
-    authors, create, mount_table, insert_rows, select_rows,
+    abort_op, authors, create, mount_table, insert_rows, select_rows,
     list_queue_consumer_registrations,
     raises_yt_error, get, get_driver, wait,
 )
@@ -102,6 +102,15 @@ class TestYtflowBase(TestQueueAgentBase):
     DELTA_SCHEDULER_CONFIG = {
         "scheduler": {
             "fair_share_update_period": 10,
+        },
+    }
+
+    # Tolerate heartbeat delays without restarting runtime jobs.
+    DELTA_CONTROLLER_AGENT_CONFIG = {
+        "controller_agent": {
+            "job_tracker": {
+                "node_disconnection_timeout": 10000,
+            },
         },
     }
 
@@ -242,6 +251,17 @@ class TestYtflowBase(TestQueueAgentBase):
             self.set_operations_archive_prepared(True)
 
     def teardown_method(self, method):
+        # Stop the runtime operation before cleaning cross-cluster pipeline metadata.
+        vanilla_info = get(
+            f"{self.PIPELINE_PATH}/@_yql_ytflow_vanilla_info",
+            default=None,
+        )
+
+        if vanilla_info is not None and "operation_id" in vanilla_info:
+            driver = get_driver(cluster=vanilla_info["runtime_cluster"])
+            abort_op(vanilla_info["operation_id"], driver=driver)
+            self._wait_for_jobs_to_vanish(driver=driver)
+
         super(TestYtflowBase, self).teardown_method(method)
 
         if self.REMOVE_OPERATIONS_ARCHIVE_ON_TEARDOWN:
@@ -265,7 +285,7 @@ class TestYtflowBase(TestQueueAgentBase):
                            'cache_period=100;feedback_period=10;'
                            'publish_retry_period=1000;'
                            'publish_request_timeout=10000;'
-                           'election_manager={transaction_timeout=1000;transaction_ping_period=100;'
+                           'election_manager={transaction_timeout=10000;transaction_ping_period=100;'
                            'lock_acquisition_period=100;leader_cache_update_period=100;};'
                            'controller_service={set_spec_retry_period=100};}'),
                 dict(name='_ControllerConnectorConfig',
@@ -673,6 +693,122 @@ pragma Ytflow.WorkerMemoryLimit = "1G";
             {"name": "$timestamp", "type": "uint64"},
             {"name": "$cumulative_data_weight", "type": "int64"},
         ] + schema
+
+
+class TestYtflowPipelineOwnership(TestYtflowBase):
+    PIPELINE_PATH = "//tmp/ownership/pipelines/owned"
+
+    @authors("spreis")
+    @pytest.mark.timeout(300)
+    @with_ytflow_default_settings(_RunVanillaOperation="false")
+    def test_pipeline_ownership(self, query_tracker, yql_agent):
+        schema = self._make_queue_schema(
+            [
+                {"name": "value", "type": "int64"},
+            ]
+        )
+        input_path = self._create_yt_table(dict(schema=schema))
+        output_path = self._create_yt_table(dict(schema=schema))
+        self._write_yt_table(input_path, [{"value": 1}])
+        client = self.Env.create_client()
+        prefix = "//tmp/ownership/"
+
+        with PortManager() as ports:
+            pragmas = "\n".join(
+                f'pragma Ytflow.{name} = "{ports.get_port()}";'
+                for name in (
+                    "ControllerRpcPort",
+                    "ControllerMonitoringPort",
+                    "WorkerRpcPort",
+                    "WorkerMonitoringPort",
+                )
+            )
+
+            def deploy(path, expected_error=None):
+                query = start_query(
+                    "yql",
+                    f"""
+use primary;
+pragma Engine = "ytflow";
+pragma Ytflow.Cluster = "primary";
+pragma Ytflow.PipelinePath = "{path}";
+pragma Ytflow.ControllerCount = "1";
+pragma Ytflow.ControllerCpuLimit = "1.0";
+pragma Ytflow.ControllerMemoryLimit = "1G";
+pragma Ytflow.WorkerCount = "1";
+pragma Ytflow.WorkerCpuLimit = "1.0";
+pragma Ytflow.WorkerMemoryLimit = "1G";
+{pragmas}
+insert into `{output_path}` select * from `{input_path}`;
+""",
+                    settings={"yql_version": self.MAX_YQL_VERSION},
+                )
+                if expected_error is not None:
+                    with raises_yt_error(expected_error):
+                        query.track()
+                else:
+                    query.track()
+                    assert "operation_id" not in client.get(path + "/@_yql_ytflow_vanilla_info")
+
+            path = self.PIPELINE_PATH
+            deploy(path)
+            node_id = client.get(path + "/@id")
+            assert client.get(path + "/yql_ytflow/@type") == "map_node"
+            assert client.get(path + "/@pipeline_format_version") == 1
+            deploy(path)
+            assert client.get(path + "/@id") == node_id
+            # Legacy roots have the same ownership marker without a format attribute.
+            client.remove(path + "/@pipeline_format_version")
+            deploy(path)
+            assert client.get(path + "/@id") == node_id
+            assert client.get(path + "/@pipeline_format_version") == 1
+
+            for name, version, marker, error in [
+                ("ordinary", None, False, "no YQL pipeline marker"),
+                ("flow_without_yql", 1, False, "no YQL pipeline marker"),
+                ("future_flow_without_yql", 2, False, "no YQL pipeline marker"),
+                ("future_yql", 2, True, "unsupported YQL pipeline format version"),
+                ("invalid_yql", 0, True, "unsupported YQL pipeline format version"),
+            ]:
+                path = prefix + "pipelines/" + name
+                attributes = {"sentinel": "keep"}
+                if version is not None:
+                    attributes["pipeline_format_version"] = version
+                client.create("map_node", path, recursive=True, attributes=attributes)
+                client.create("document", path + "/payload")
+                if marker:
+                    client.create("map_node", path + "/yql_ytflow")
+                node_id = client.get(path + "/@id")
+                contents = client.get(path)
+                deploy(path, error)
+                assert client.get(path + "/@id") == node_id
+                assert client.get(path) == contents
+                assert client.get(path + "/@sentinel") == "keep"
+                assert client.get_attribute(path, "pipeline_format_version", None) == version
+                assert not client.exists(path + "/yql_ytflow/master_lock")
+
+            owned_path = self.PIPELINE_PATH
+            owned_contents = client.get(owned_path)
+            client.link(owned_path, prefix + "root_alias")
+            deploy(prefix + "root_alias", "must not contain Cypress links")
+            client.link(prefix + "pipelines", prefix + "parent_alias")
+            deploy(prefix + "parent_alias/owned", "must not contain Cypress links")
+            assert client.get(owned_path) == owned_contents
+            deploy(prefix + "parent_alias/new", "must not contain Cypress links")
+            assert not client.exists(prefix + "pipelines/new")
+
+            marker_target = prefix + "marker_target"
+            client.create("map_node", marker_target)
+            path = prefix + "pipelines/linked_marker"
+            client.create("map_node", path, attributes={"pipeline_format_version": 1})
+            client.link(marker_target, path + "/yql_ytflow")
+            deploy(path, "YQL pipeline marker must be a map node")
+            assert client.get(marker_target) == {}
+
+            # Equivalent literal escaping is allowed, including non-ASCII names.
+            path = prefix + "pipelines/пайплайн"
+            deploy(path)
+            assert client.get(path + "/yql_ytflow/@type") == "map_node"
 
 
 class TestYtflow(TestYtflowBase):

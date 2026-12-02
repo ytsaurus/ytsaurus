@@ -295,7 +295,7 @@ private:
 
 ### TSimpleExternalStateJoiner {#simple-external-state-joiner}
 
-`TSimpleExternalStateJoiner` — стандартная реализация external state joiner'а. По интерфейсу аналогична `TSimpleExternalStateManager`: читает строки одной динамической таблицы, ключи которой совпадают с `group_by_schema`. `GetState` отдаёт read-only аксессор поверх `TSimpleExternalState`, который содержит `TPayload` и схему value-колонок таблицы; колонки достаются через `GetColumn[Value]<T>` по имени или индексу.
+`TSimpleExternalStateJoiner` — стандартная реализация джойнера внешнего стейта. По интерфейсу он аналогичен `TSimpleExternalStateManager` и читает строки одной динамической таблицы. Схема ключа таблицы должна соответствовать `join_on/key_schema_override`, если задано переопределение, или `group_by_schema` компьютейшена в остальных случаях. `GetState` возвращает аксессор для чтения `TSimpleExternalState`, который содержит `TPayload` и схему неключевых колонок таблицы. Для чтения колонок по имени или индексу используйте `GetColumn[Value]<T>`.
 
 Регистрировать `TSimpleExternalStateJoiner` в `register.cpp` не нужно: он уже зарегистрирован в самой библиотеке Flow.
 

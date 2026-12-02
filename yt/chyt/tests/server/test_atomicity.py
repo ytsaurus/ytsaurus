@@ -9,7 +9,7 @@ from yt.common import wait, update as config_update
 
 from yt.test_helpers import assert_items_equal
 
-from base import ClickHouseTestBase, Clique, QueryFailedError, enable_sequoia
+from base import ClickHouseTestBase, Clique, QueryFailedError, enable_sequoia, with_tablet_cell
 
 import yt.yson as yson
 
@@ -35,7 +35,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
             },
         }
 
-    @authors("gudqeit", "dakovalkov")
+    @authors("ivanzhukov", "gudqeit", "dakovalkov")
     @pytest.mark.parametrize("table_read_lock_mode", ["none", "sync"])
     def test_read_for_static_table(self, table_read_lock_mode):
         create("table", "//tmp/t_in", attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -67,7 +67,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
 
             thread.join()
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_read_and_write_transactions(self):
         create("table", "//tmp/t_in", attributes={"schema": [{"name": "a", "type": "int64"}]})
         rows = [{"a": i} for i in range(100)]
@@ -98,7 +98,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
             clique.make_query(query, settings=settings)
             assert_items_equal(read_table("//tmp/s_out", verbose=False), rows)
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_join_with_locks(self):
         create(
             "table",
@@ -172,7 +172,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
 
             thread.join()
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_read_for_link(self):
         create("table", "//tmp/t_in1", attributes={"schema": [{"name": "a", "type": "int64"}]})
         rows = [{"a": i} for i in range(10)]
@@ -206,7 +206,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
 
             thread.join()
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_yt_tables_function(self):
         create("map_node", "//tmp/dir")
 
@@ -247,7 +247,8 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
 
             thread.join()
 
-    @authors("gudqeit")
+    @with_tablet_cell
+    @authors("ivanzhukov", "gudqeit")
     @pytest.mark.parametrize("table_read_lock_mode", ["none", "sync"])
     def test_read_for_dynamic_table(self, table_read_lock_mode):
         with Clique(1, config_patch=self.get_config_for_dynamic_table_tests()) as clique:
@@ -298,7 +299,8 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
 
             thread.join()
 
-    @authors("gudqeit")
+    @with_tablet_cell
+    @authors("ivanzhukov", "gudqeit")
     @pytest.mark.parametrize("table_read_lock_mode", ["best_effort", "sync"])
     def test_locks_and_chunk_removing(self, table_read_lock_mode):
         create(
@@ -355,7 +357,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
 
             thread.join()
 
-    @authors("gudqeit", "kvk1920")
+    @authors("ivanzhukov", "gudqeit", "kvk1920")
     @pytest.mark.parametrize("table_read_lock_mode", ["none", "sync"])
     def test_concat_tables_range_function(self, table_read_lock_mode):
         create("map_node", "//tmp/test_dir")
@@ -401,7 +403,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
 
             thread.join()
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     @pytest.mark.parametrize("table_read_lock_mode", ["none", "sync"])
     def test_yt_list_nodes(self, table_read_lock_mode):
         create("map_node", "//tmp/test_dir")
@@ -499,7 +501,7 @@ class TestQueryWithExternalTransaction(ClickHouseTestBase):
         def __exit__(self, type, value, traceback):
             abort_transaction(self.tx)
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_read(self):
         create("table", "//tmp/t", attributes={"schema": [{"name": "i", "type": "int64"}]})
         write_table("//tmp/t", [{"i": 1}])
@@ -513,7 +515,7 @@ class TestQueryWithExternalTransaction(ClickHouseTestBase):
                 # There are no hanging locks left.
                 assert get(f"#{node_id}/@lock_count") == 1
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_write(self):
         create("table", "//tmp/t", attributes={"schema": [{"name": "i", "type": "int64"}]})
         write_table("//tmp/t", [{"i": 1}])
@@ -521,26 +523,33 @@ class TestQueryWithExternalTransaction(ClickHouseTestBase):
         create("table", "//tmp/tt", attributes={"schema": [{"name": "i", "type": "int64"}]})
 
         with Clique(2) as clique:
-            instances = clique.get_active_instances()
+            cached_instances = set()
 
             # Mutating queries within an external transaction should not invalidate clique's cache.
             # After each such query, we need to check the cache on every instance.
-            def check_cache_hit(hit=True):
-                for inst in instances:
-                    cache_hit_counter = clique.get_profiler_counter("clickhouse/yt/object_attribute_cache/hit", instance_id=inst.attributes["job_cookie"])
-                    cache_miss_counter = clique.get_profiler_counter("clickhouse/yt/object_attribute_cache/miss", instance_id=inst.attributes["job_cookie"])
+            def check_cache_hit():
+                clique.wait_instance_count(2)
+                for inst in clique.get_active_instances():
+                    for _ in range(1 if str(inst) in cached_instances else 2):
+                        cache_hit_counter = clique.get_profiler_counter(
+                            "clickhouse/yt/object_attribute_cache/hit",
+                            instance_id=inst.attributes["job_cookie"],
+                        )
+                        cache_miss_counter = clique.get_profiler_counter(
+                            "clickhouse/yt/object_attribute_cache/miss",
+                            instance_id=inst.attributes["job_cookie"],
+                        )
 
-                    clique.make_direct_query(inst, "select * from `//tmp/t`")
+                        clique.make_direct_query(inst, "select * from `//tmp/t`")
 
-                    if hit:
-                        wait(lambda: cache_miss_counter.get_delta() != 0 or cache_hit_counter.get_delta() > 0)
-                        assert cache_miss_counter.get_delta() == 0
-                    else:
-                        wait(lambda: cache_hit_counter.get_delta() != 0 or cache_miss_counter.get_delta() > 0)
-                        assert cache_hit_counter.get_delta() == 0
+                        wait(lambda: cache_miss_counter.get_delta() != 0 or
+                             cache_hit_counter.get_delta() > 0)
+                        if str(inst) in cached_instances:
+                            assert cache_miss_counter.get_delta() == 0
+                        cached_instances.add(str(inst))
 
             # Populate cache.
-            check_cache_hit(hit=False)
+            check_cache_hit()
 
             with self.ChytParentTransaction() as (tx, tx_settings):
                 query = "insert into `//tmp/tt` select * from `//tmp/t`"

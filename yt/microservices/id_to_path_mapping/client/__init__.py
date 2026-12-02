@@ -1,3 +1,5 @@
+from yt.wrapper.retries import run_with_retries
+
 import logging
 import threading
 import functools
@@ -12,6 +14,15 @@ BATCH_SIZE = 1000
 MAX_CONCURRENT_BATCHES = 4
 QUEUE_LIMIT_MULTIPLICATOR = 25
 LOOKUP_RETRY_COUNT = 10
+LOOKUP_RETRY_BACKOFF_CONFIG = {
+    "policy": "exponential",
+    "exponential_policy": {
+        "start_timeout": 50,
+        "base": 2,
+        "max_timeout": 3000,
+        "decay_factor_bound": 0.3,
+    },
+}
 
 
 def get_node_id(path: str) -> str | None:
@@ -72,12 +83,12 @@ class NodeIdResolver:
         return self.resolve(*args, **kwargs)
 
     def _retried_lookup(self, request, retries):
-        for i in range(retries):
-            try:
-                return self._client.lookup_rows(self._id_path_resolve_table, request, keep_missing_rows=True)
-            except Exception:
-                if i == (retries-1):
-                    raise
+        return run_with_retries(
+            lambda: self._client.lookup_rows(self._id_path_resolve_table, request, keep_missing_rows=True),
+            retry_count=retries,
+            backoff_config=LOOKUP_RETRY_BACKOFF_CONFIG,
+            exceptions=(Exception,),
+        )
 
     def _async_resolve(self, request):
         with self._lock:
@@ -88,8 +99,10 @@ class NodeIdResolver:
                     self._logger.debug(f"Lookup result: {r}->{result}")
                     key = (r["cluster"], r["node_id"])
                     future = self._pending_requests[key]
-                    self._cache[key] = future
-                    future.set_result(result["path"] if result else None)
+                    path = result["path"] if result else None
+                    # Cache the path, not the future: a finished future keeps its done callbacks.
+                    self._cache[key] = path
+                    future.set_result(path)
                     del self._pending_requests[key]
             except Exception as e:
                 for row in request:
@@ -111,7 +124,9 @@ class NodeIdResolver:
         with self._lock:
             if key in self._cache:
                 self._logger.debug(f"Resolve({key}): return from cache.")
-                return self._cache[key]
+                future = futures.Future()
+                future.set_result(self._cache[key])
+                return future
             elif key in self._pending_requests:
                 self._logger.debug(f"Resolve({key}): already in queue.")
                 return self._pending_requests[key]

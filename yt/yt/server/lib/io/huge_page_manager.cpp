@@ -8,6 +8,9 @@
 
 #include <library/cpp/yt/system/spin_lock.h>
 
+#include <util/system/align.h>
+#include <util/system/info.h>
+
 #ifdef _linux_
 #include <sys/mman.h>
 #endif
@@ -27,6 +30,8 @@ std::optional<int> ReadParamFromMeminfo(std::string_view prefix)
             return std::stoul(std::string(removedPrefix));
         }
     }
+#else
+    Y_UNUSED(prefix);
 #endif
     return std::nullopt;
 }
@@ -64,11 +69,11 @@ class THugePageAllocatorBase
     : public IHugePageAllocator
 {
 public:
-    THugePageAllocatorBase(IMemoryUsageTrackerPtr memoryTracker)
+    explicit THugePageAllocatorBase(IMemoryUsageTrackerPtr memoryTracker)
         : MemoryTracker_(std::move(memoryTracker))
     { }
 
-    TErrorOr<TMutableRef> AllocateHugePageBlob(int pageCount, const IHugePageManager& hugePageManager)
+    TErrorOr<TMutableRef> AllocateHugePageBlob(int pageCount, const IHugePageManager& hugePageManager) final
     {
         auto result = DoAllocateHugePageBlob(pageCount, hugePageManager);
         if (result.IsOK()) {
@@ -78,17 +83,18 @@ public:
         return result;
     }
 
-    void DeallocateHugePageBlob(TMutableRef hugePageBlob)
+    void DeallocateHugePageBlob(TMutableRef hugePageBlob) final
     {
         auto hugePageBlobSize = hugePageBlob.Size();
-        DoDeallocateHugePageBlob(std::move(hugePageBlob));
+        DoDeallocateHugePageBlob(hugePageBlob);
         MemoryTracker_->Release(hugePageBlobSize);
     }
+
 private:
+    const IMemoryUsageTrackerPtr MemoryTracker_;
+
     virtual TErrorOr<TMutableRef> DoAllocateHugePageBlob(int pageCount, const IHugePageManager& hugePageManager) = 0;
     virtual void DoDeallocateHugePageBlob(TMutableRef hugePageBlob) = 0;
-
-    const IMemoryUsageTrackerPtr MemoryTracker_;
 };
 
 class THugePageManager
@@ -97,8 +103,8 @@ class THugePageManager
 public:
     THugePageManager(
         THugePageManagerConfigPtr config,
-        NProfiling::TProfiler profiler,
-        IHugePageAllocatorPtr hugePageAllocator)
+        IHugePageAllocatorPtr hugePageAllocator,
+        NProfiling::TProfiler profiler)
         : StaticConfig_(std::move(config))
         , DynamicConfig_(New<THugePageManagerDynamicConfig>())
         , Profiler_(std::move(profiler))
@@ -294,8 +300,8 @@ class TPreallocatedHugePageAllocator
 public:
     TPreallocatedHugePageAllocator(
         i64 hugePageCount,
-        const NProfiling::TProfiler& profiler,
-        IMemoryUsageTrackerPtr memoryUsageTracker)
+        IMemoryUsageTrackerPtr memoryUsageTracker,
+        const NProfiling::TProfiler& profiler)
         : THugePageAllocatorBase(std::move(memoryUsageTracker))
         , HugePageCount_(hugePageCount)
     {
@@ -328,11 +334,12 @@ private:
             return TError("Failed to allocate huge page")
                 .With(TSystemError());
         }
-#else
-        YT_UNIMPLEMENTED();
-#endif
 
         return TMutableRef(page, pageCount * hugePageSize);
+#else
+        Y_UNUSED(hugePageSize);
+        YT_UNIMPLEMENTED();
+#endif
     }
 
     void DoDeallocateHugePageBlob(TMutableRef hugePageBlob) override
@@ -348,6 +355,7 @@ private:
                 .With(TSystemError());
         }
 #else
+        Y_UNUSED(hugePageBlob);
         YT_UNIMPLEMENTED();
 #endif
     }
@@ -364,6 +372,7 @@ class TTransparentHugePageAllocator
 {
 public:
     using THugePageAllocatorBase::THugePageAllocatorBase;
+
 private:
     TErrorOr<TMutableRef> DoAllocateHugePageBlob(int pageCount, const IHugePageManager& hugePageManager) override
     {
@@ -376,30 +385,53 @@ private:
                 .With("used_huge_page_memory", GetHugePageMemory(hugePageManager));
         }
 #ifdef _linux_
-        void* page = ::aligned_malloc(pageCount * hugePageSize, hugePageSize);
+        YT_VERIFY(hugePageSize % 4_KB == 0);
 
-        if (!page) {
-            return TError("Failed to allocate aligned huge page")
+        auto blobSize = pageCount * hugePageSize;
+        auto mappingSize = blobSize + hugePageSize;
+        void* page = ::mmap(
+            nullptr,
+            mappingSize,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0);
+
+        if (page == MAP_FAILED) {
+            return TError("Failed to mmap huge page blob")
                 .With(TSystemError());
         }
 
-        if (::madvise(page, pageCount * hugePageSize, MADV_HUGEPAGE) != 0) {
-            return TError("Failed to mark memory MADV_HUGEPAGE")
-                .With(TSystemError(errno));
+        auto* alignedPage = AlignUp(static_cast<char*>(page), hugePageSize);
+        auto prefixSize = alignedPage - static_cast<char*>(page);
+        auto suffixSize = mappingSize - prefixSize - blobSize;
+        if (prefixSize > 0) {
+            ::munmap(page, prefixSize);
         }
-#else
-        YT_UNIMPLEMENTED();
-#endif
+        ::munmap(alignedPage + blobSize, suffixSize);
+
+        page = alignedPage;
+
+        if (::madvise(page, pageCount * hugePageSize, MADV_HUGEPAGE) != 0) {
+            int error = errno;
+            ::munmap(page, pageCount * hugePageSize);
+            return TError("Failed to mark memory MADV_HUGEPAGE")
+                .With(TSystemError(error));
+        }
 
         return TMutableRef(page, pageCount * hugePageSize);
+#else
+        Y_UNUSED(hugePageSize);
+        YT_UNIMPLEMENTED();
+#endif
     }
 
     void DoDeallocateHugePageBlob(TMutableRef hugePageBlob) override
     {
 #ifdef _linux_
-        ::madvise(hugePageBlob.Begin(), hugePageBlob.Size(), MADV_DONTNEED);
-        ::free(hugePageBlob.Begin());
+        ::munmap(hugePageBlob.Begin(), hugePageBlob.Size());
 #else
+        Y_UNUSED(hugePageBlob);
         YT_UNIMPLEMENTED();
 #endif
     }
@@ -421,16 +453,16 @@ class TDynamicHugePageManager
 public:
     TDynamicHugePageManager(
         THugePageManagerConfigPtr config,
-        NProfiling::TProfiler profiler,
-        IMemoryUsageTrackerPtr memoryUsageTracker)
+        IMemoryUsageTrackerPtr memoryUsageTracker,
+        NProfiling::TProfiler profiler)
         : StaticConfig_(std::move(config))
         , DynamicConfig_(New<THugePageManagerDynamicConfig>())
         , Profiler_(std::move(profiler))
         , PreallocatedHugePageAllocator_(
             New<TPreallocatedHugePageAllocator>(
                 GetPreallocatedHugePageSize(),
-                Profiler_,
-                memoryUsageTracker))
+                memoryUsageTracker,
+                Profiler_))
         , TransparentHugePageAllocator_(New<TTransparentHugePageAllocator>(memoryUsageTracker))
         , HugePageManager_(CreateHugePageManager(GetCurrentType()))
     {
@@ -501,7 +533,7 @@ private:
 
     IHugePageManagerPtr CreateHugePageManager(EHugeManagerType type)
     {
-        return New<THugePageManager>(StaticConfig_, Profiler_, CreateHugePageAllocator(type));
+        return New<THugePageManager>(StaticConfig_, CreateHugePageAllocator(type), Profiler_);
     }
 
     IHugePageAllocatorPtr CreateHugePageAllocator(EHugeManagerType type)
@@ -523,10 +555,13 @@ private:
 
 IHugePageManagerPtr CreateHugePageManager(
     THugePageManagerConfigPtr config,
-    NProfiling::TProfiler profiler,
-    IMemoryUsageTrackerPtr memoryUsageTracker)
+    IMemoryUsageTrackerPtr memoryUsageTracker,
+    NProfiling::TProfiler profiler)
 {
-    return New<TDynamicHugePageManager>(std::move(config), std::move(profiler), std::move(memoryUsageTracker));
+    return New<TDynamicHugePageManager>(
+        std::move(config),
+        std::move(memoryUsageTracker),
+        std::move(profiler));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

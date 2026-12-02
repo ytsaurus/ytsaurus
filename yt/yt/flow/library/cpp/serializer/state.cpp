@@ -132,7 +132,7 @@ TStateSchemaPtr BuildYsonStateSchema(std::function<TYsonStructPtr()> ctor)
                 StateFormatColumn);
         }
         TStringStream parameterSchema;
-        TYsonWriter consumer(&parameterSchema);
+        TBufferedYsonWriter consumer(&parameterSchema);
         parameter->WriteTypeSchema(&consumer, {});
         consumer.Flush();
         auto logicalType = ConvertTo<TTypeV3LogicalTypeWrapper>(TYsonStringBuf(parameterSchema.Str())).LogicalType;
@@ -290,7 +290,7 @@ i64 TState::GetSize() const
     }
 
     size += UncompressedPackableTableColumns_.size() * sizeof(decltype(*UncompressedPackableTableColumns_.begin()));
-    for (const auto& state : GetValues(UncompressedPackableTableColumns_)) {
+    for (const auto& [_, state] : UncompressedPackableTableColumns_) {
         if (state) {
             size += std::ssize(state->Base.ToStringBuf()) + std::ssize(state->Patch.ToStringBuf());
         }

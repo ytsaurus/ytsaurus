@@ -648,7 +648,7 @@ class TestSchedulerFunctionality(YTEnvSetup, PrepareTables):
         for i in range(2):
             job_id, = wait_breakpoint(op)
             op.suspend(abort_running_jobs=True)
-            wait(lambda: op.get_job_count("aborted") == i + 1)
+            wait(lambda: op.get_job_count("aborted/scheduled/operation_suspended") == i + 1)
             # NB: Aborted job's breakpoint file persists; drop it.
             release_breakpoint(job_id=job_id)
             op.resume()
@@ -658,7 +658,6 @@ class TestSchedulerFunctionality(YTEnvSetup, PrepareTables):
             op.suspend()
             op.resume()
         assert job_id in op.get_running_jobs()
-        assert op.get_job_count("aborted") == 2
 
         # Suspend right after resume to race with job scheduling.
         for i in range(5):

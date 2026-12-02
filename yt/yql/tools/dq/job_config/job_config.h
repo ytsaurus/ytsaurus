@@ -10,6 +10,7 @@ extern const TString CoordinatorConfigFile;
 extern const TString BackendConfigFile;
 extern const TString YtTokenVaultKey;
 
+TString ReadProtoConfigText(const TString& fileName);
 TString ReadProtoConfigText(const TString& vaultKey, const TString& fileName);
 
 void ApplyTokenFromVault(

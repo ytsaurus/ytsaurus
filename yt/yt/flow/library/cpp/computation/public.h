@@ -16,6 +16,7 @@ DECLARE_REFCOUNTED_STRUCT(IMessageFilter);
 DECLARE_REFCOUNTED_STRUCT(IOutputCollector);
 
 DECLARE_REFCOUNTED_CLASS(TRootOutputCollector);
+DECLARE_REFCOUNTED_CLASS(TAsyncProcessorManager);
 DECLARE_REFCOUNTED_STRUCT(IOutputCollector);
 
 DECLARE_REFCOUNTED_STRUCT(TOffsetStoreContext);
@@ -59,8 +60,12 @@ DEFINE_ENUM(EProcessingMode,
     ((AtLeastOnceConsistent)    (1))
 );
 
-DECLARE_REFCOUNTED_STRUCT(TUniversalComputationControllerState);
-DECLARE_REFCOUNTED_STRUCT(TUniversalComputationControllerPartitioningState);
+DEFINE_ENUM(EFailureHandlerMode,
+    ((Unsupported) (0))
+    ((Disabled)    (1))
+    ((Enabled)     (2))
+);
+
 DECLARE_REFCOUNTED_CLASS(TUniversalComputationController);
 
 DECLARE_REFCOUNTED_STRUCT(TKeyVisitorInterval);

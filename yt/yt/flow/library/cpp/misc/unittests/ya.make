@@ -9,7 +9,10 @@ SRCS(
     compact_unversioned_owning_row_ut.cpp
     cow_tree_ut.cpp
     cpu_accounting_ut.cpp
+    cow_tree_node_ut.cpp
+    cow_tree_value_ut.cpp
     debug_build_warning_ut.cpp
+    deploy_info_ut.cpp
     destruction_context_ut.cpp
     linear_system_ut.cpp
     crash_recorder_ut.cpp
@@ -24,6 +27,7 @@ SRCS(
     mutable_unversioned_row_ut.cpp
     ordered_memory_ut.cpp
     prefetch_ut.cpp
+    reconfigurable_ut.cpp
     retryable_client_ut.cpp
     retryable_transaction_ut.cpp
     self_signed_certificate_ut.cpp
@@ -39,6 +43,7 @@ PEERDIR(
     yt/yt/client/unittests/mock
     yt/yt/flow/library/cpp/common/unittests/mock
     yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/misc/testing
 )
 
 SIZE(SMALL)

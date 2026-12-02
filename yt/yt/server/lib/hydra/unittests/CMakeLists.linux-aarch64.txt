@@ -31,7 +31,7 @@ target_link_libraries(unittester-hydra PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   server-lib-hydra
@@ -55,6 +55,7 @@ target_link_options(unittester-hydra PRIVATE
 )
 
 target_sources(unittester-hydra PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/hydra/unittests/causal_state_registry_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/hydra/unittests/checkpointable_stream_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/hydra/unittests/file_changelog_index_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/hydra/unittests/hydra_janitor_helpers_ut.cpp

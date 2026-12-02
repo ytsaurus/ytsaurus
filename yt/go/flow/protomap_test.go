@@ -290,8 +290,8 @@ func TestProcessBatchFromProtoDecodesTimersAndVisits(t *testing.T) {
 func TestProcessBatchFromProtoComputesMinWatermark(t *testing.T) {
 	runtime, _ := processBatch(t, &companion.TReqProcessBatch{
 		Watermarks: []*companion.TWatermark{
-			{StreamId: proto.String("clicks"), Watermark: proto.Uint64(500)},
-			{StreamId: proto.String("shows"), Watermark: proto.Uint64(300)},
+			{StreamId: proto.String("clicks"), Watermark: proto.Uint64(500), SystemWatermark: proto.Uint64(510)},
+			{StreamId: proto.String("shows"), Watermark: proto.Uint64(300), SystemWatermark: proto.Uint64(310)},
 		},
 	})
 
@@ -301,11 +301,35 @@ func TestProcessBatchFromProtoComputesMinWatermark(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(500), watermark)
 
+	watermark, ok = runtime.SystemWatermark("clicks")
+	require.True(t, ok)
+	require.Equal(t, uint64(510), watermark)
+
 	_, ok = runtime.Watermark("unknown")
+	require.False(t, ok)
+
+	_, ok = runtime.SystemWatermark("unknown")
 	require.False(t, ok)
 
 	runtime, _ = processBatch(t, &companion.TReqProcessBatch{})
 	require.Zero(t, runtime.MinWatermark())
+}
+
+func TestProcessBatchFromProtoTakesMinWatermarkOverInputStreams(t *testing.T) {
+	info := protoJobInfo(t)
+	info.Spec = []byte(`{input_stream_ids = ["clicks"]}`)
+	job, err := jobFromProto(protoJobID, "counter", info)
+	require.NoError(t, err)
+
+	runtime, _, err := processBatchFromProto(&companion.TReqProcessBatch{
+		Watermarks: []*companion.TWatermark{
+			{StreamId: proto.String("clicks"), Watermark: proto.Uint64(500)},
+			{StreamId: proto.String("timers"), Watermark: proto.Uint64(300)},
+		},
+	}, job)
+	require.NoError(t, err)
+
+	require.Equal(t, uint64(500), runtime.MinWatermark())
 }
 
 func TestProcessBatchFromProtoLoadsStatesWithoutMarkingThemModified(t *testing.T) {

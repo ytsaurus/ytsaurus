@@ -40,6 +40,7 @@ PEERDIR(
     library/cpp/getopt
 
     yt/yt/library/dynamic_config
+    yt/yt/library/monitoring
     yt/yt/library/orchid
     yt/yt/library/server_program
 
@@ -52,6 +53,7 @@ PEERDIR(
     yt/yt/server/lib/rpc_proxy
     yt/yt/server/lib/security_server
     yt/yt/server/lib/sequoia
+    yt/yt/server/lib/table_server
     yt/yt/server/lib/cross_cluster_replicated_state
 )
 

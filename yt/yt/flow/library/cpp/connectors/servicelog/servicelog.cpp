@@ -95,6 +95,7 @@ void TServiceLogSourceController::EnsurePartitionsPresent()
         .With("RangeCount", State_->Ranges.size());
     auto dynamicSpec = GetDynamicParameters();
     if (State_->CachedPartitionCount != dynamicSpec->DesiredPartitionCount) {
+        State_->WasPreviouslyFinite = GetParameters()->Finite;
         RebuildRanges(dynamicSpec->DesiredPartitionCount);
         return;
     }
@@ -132,7 +133,7 @@ std::optional<THashMap<TKey, NYTree::IMapNodePtr>> TServiceLogSourceController::
     return result;
 }
 
-void TServiceLogSourceController::ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses)
+void TServiceLogSourceController::UpdatePartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses)
 {
     for (const auto& [key, status] : statuses) {
         YT_VERIFY(status->PartitionState != EPartitionState::Interrupting);
@@ -155,24 +156,18 @@ void TServiceLogSourceController::ProcessPartitionStatuses(const THashMap<TKey, 
         .With("RemainingRanges", State_->Ranges.size());
 }
 
-std::optional<TStreamTraverseDataPtr> TServiceLogSourceController::GetFutureKeysStreamTraverseData()
+std::optional<TFutureStreamInflight> TServiceLogSourceController::GetFutureInflight()
 {
     auto now = NConcurrency::WaitFor(GetContext()->TimeProvider->GetTimestamp(/*barrier*/ false)).ValueOrThrow();
 
-    auto sourceStream = New<TStreamTraverseData>();
-    sourceStream->Epoch = -1; // Will be fixed in universal controller.
-
-    // Servicelog is generally supposed to be "infinite" (except in tests), thus we will need a "future" draining stream.
-    // That is because the logic of traversedata merge will not allow resulting streams to be in completed state if draining states are present among its parents.
-    // When, nonetheless, we want a finite source, a completed stream will not block completion of other streams.
-    sourceStream->State = GetParameters()->Finite ? EStreamState::Completed : EStreamState::Drained;
-    sourceStream->SystemWatermark = now;
-    sourceStream->EventWatermark = now;
-    auto inflightMetrics = sourceStream->InflightMetrics;
-    inflightMetrics->Count = 0;
-    inflightMetrics->ByteSize = 0;
-
-    return sourceStream;
+    TFutureStreamInflight result;
+    result.Bounds.Suspended = true;
+    result.Bounds.Empty = GetParameters()->Finite;
+    result.Bounds.MinSystemTimestamp = now;
+    result.Bounds.MinEventTimestamp = now;
+    result.Metrics = New<TInflightMetrics>();
+    result.Metrics->ByteSize = 0;
+    return result;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -190,7 +185,7 @@ TServiceLogSource::TServiceLogSource(
             GetContext()->StatusProfiler->WithPrefix("/joiner"),
             GetContext()->ClientsCache,
             GetParameters()->TableJoiner))
-    , Throttler_(CreateReconfigurableThroughputThrottler(MakeThrottleConfig(), Logger, GetContext()->Profiler))
+    , Throttler_(CreateReconfigurableThroughputThrottler(MakeThrottleConfig(), Logger, GetContext()->Profiler.WithMemOnly()))
     , Finished_(false)
     , MinNextBatchOffset_(MakeKey())
     , NextOffset_(MakeKey())

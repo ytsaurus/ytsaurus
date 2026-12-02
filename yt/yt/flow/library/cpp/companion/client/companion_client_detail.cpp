@@ -110,6 +110,14 @@ void AddCompanionResourcesToJobInfo(
     }
 }
 
+template <typename TJobInfoPtr>
+void AddPartitionIdToJobInfo(TJobInfoPtr jobInfo, const std::optional<TPartitionId>& partitionId)
+{
+    if (partitionId) {
+        ToProto(jobInfo->mutable_partition_id(), *partitionId);
+    }
+}
+
 template <typename TMutableStatesPtr, typename TStatePayload>
 void AddStatesToRequest(
     TMutableStatesPtr mutableStates,
@@ -169,12 +177,14 @@ TCompanionClient::TCompanionClient(
     const std::string& address,
     const TDuration& timeout,
     const TExponentialBackoffOptions& backoffOptions,
-    const IStatusProfilerPtr& statusProfiler)
+    const IStatusProfilerPtr& statusProfiler,
+    NProfiling::TProfiler profiler)
     : Timeout_(timeout)
     , BackoffOptions_(backoffOptions)
     , Logger(CompanionLogger().WithTag("Client", "Companion"))
     , CompanionProxy_(CreateCompanionProxy(address))
     , StatusProfiler_(statusProfiler)
+    , Profiler_(profiler.WithPrefix("/companion_client"))
 { }
 
 TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
@@ -227,6 +237,7 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
         AddCompanionResourcesToJobInfo(
             jobInfo,
             companionRequest->CompanionResources);
+        AddPartitionIdToJobInfo(jobInfo, companionRequest->PartitionId);
         YT_TLOG_DEBUG("JobInfo added to process batch request");
     }
 
@@ -267,10 +278,19 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     for (const auto& watermark : companionRequest->Watermarks) {
         auto addWatermarkPtr = request->add_watermarks();
         addWatermarkPtr->set_stream_id(ToProto<TProtobufString>(watermark.StreamId));
-        addWatermarkPtr->set_watermark(watermark.Watermark.Underlying());
+        addWatermarkPtr->set_watermark(watermark.EventWatermark.Underlying());
+        addWatermarkPtr->set_system_watermark(watermark.SystemWatermark.Underlying());
     }
     YT_TLOG_DEBUG("Watermarks added to process batch request")
         .With("Size", request->watermarks_size());
+
+    // Epoch state.
+    if (companionRequest->CurrentTimestamp) {
+        request->set_current_timestamp(companionRequest->CurrentTimestamp->Underlying());
+    }
+    if (companionRequest->EpochUniqueSeqNo) {
+        request->set_epoch_unique_seq_no(companionRequest->EpochUniqueSeqNo->Underlying());
+    }
 
     auto reqReqId = request->request_id();
     // Request itself with retry logic.
@@ -410,6 +430,7 @@ TCompanionPutJobResponsePtr TCompanionClient::PutJob(
     AddCompanionResourcesToJobInfo(
         jobInfo,
         companionRequest->CompanionResources);
+    AddPartitionIdToJobInfo(jobInfo, companionRequest->PartitionId);
     auto responseFuture = ExecuteWithRetry(BIND([request, this_ = MakeStrong(this)] () {
         return request->Invoke();
     }),
@@ -522,6 +543,7 @@ TFuture<TResponse> TCompanionClient::ExecuteWithRetry(
         if (!backoffStrategy.Next()) {
             resultOrError.ThrowOnError();
         }
+        ProfileRetry(operationName);
         auto backoff = backoffStrategy.GetBackoff();
         YT_TLOG_WARNING("Operation failed, retrying")
             .With("Operation", operationName)
@@ -530,6 +552,21 @@ TFuture<TResponse> TCompanionClient::ExecuteWithRetry(
             .With(resultOrError);
         NConcurrency::TDelayedExecutor::WaitForDuration(backoff);
     }
+}
+
+void TCompanionClient::ProfileRetry(const std::string& operationName)
+{
+    auto guard = Guard(RetryCountersLock_);
+    auto it = RetryCounters_.find(operationName);
+    if (it == RetryCounters_.end()) {
+        it = RetryCounters_.emplace(
+            operationName,
+            Profiler_
+                .WithTag("operation", operationName)
+                .Counter("/retry_count"))
+            .first;
+    }
+    it->second.Increment();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

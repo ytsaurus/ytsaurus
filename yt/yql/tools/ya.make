@@ -2,6 +2,7 @@ RECURSE(
     fmrrun
     mrjob
     mrjob/impl
+    qtworker
     ytflowrun
     ytflow_worker
     ytrun
@@ -13,6 +14,7 @@ IF (NOT OPENSOURCE)
         dqrun
         dqrun_light
         experimental
+        qt_ban
         qt_release_helper
         qt_stress
         qt_e2e
@@ -23,7 +25,6 @@ IF (NOT OPENSOURCE)
         ytfilerun
         ytfilerun/impl
         ytflowrun/full
-        qtworker
         qtworker/full
     )
 ENDIF()

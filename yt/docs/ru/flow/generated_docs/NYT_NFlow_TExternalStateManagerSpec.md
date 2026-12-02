@@ -5,6 +5,8 @@
 
 #|
 || **Параметр** | **Описание** ||
+|| `timestamp` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TExternalStateTimestampSpec](./all_yson_structs#NYT_NFlow_TExternalStateTimestampSpec)`>`
+Расположение и единицы timestamp состояния во внешней таблице. Необязательная настройка; сама по себе не меняет чтение и запись состояний. ||
 || `external_state_manager_class_name` | **Тип**: `std::string`
 **Значение по умолчанию**: `NYT::NFlow::TSimpleExternalStateManager`
 Полное имя класса external state manager'а. Должен быть зарегистрирован макросом `YT_FLOW_DEFINE_EXTERNAL_STATE_MANAGER` (или быть библиотечной реализацией, как `NYT::NFlow::TSimpleExternalStateManager`). ||

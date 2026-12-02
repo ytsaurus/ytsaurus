@@ -295,7 +295,7 @@ Here is a `Computation` spec with `TSimpleExternalStateJoiner` attached:
 
 ### TSimpleExternalStateJoiner {#simple-external-state-joiner}
 
-`TSimpleExternalStateJoiner` is the standard implementation of an external state joiner. Its interface is similar to `TSimpleExternalStateManager`: it reads rows from a single dynamic table whose keys match the `group_by_schema`. The `GetState` method returns a read-only accessor over `TSimpleExternalState`, which contains `TPayload` and the schema of the table’s value columns. You retrieve columns via `GetColumn[Value]<T>` by name or index.
+`TSimpleExternalStateJoiner` is the standard implementation of an external state joiner. Its interface is similar to `TSimpleExternalStateManager`. It reads rows from a single dynamic table. The table’s key schema must match `join_on/key_schema_override` if set or the computation’s `group_by_schema` otherwise. The `GetState` method returns a read-only accessor over `TSimpleExternalState`, which contains `TPayload` and the schema of the table’s value columns. You retrieve columns via `GetColumn[Value]<T>` by name or index.
 
 You don’t need to register `TSimpleExternalStateJoiner` in `register.cpp`; it’s already registered in the Flow library.
 

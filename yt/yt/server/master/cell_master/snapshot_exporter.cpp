@@ -158,7 +158,7 @@ static const std::vector<std::string> PresetKeys = {
 void ExportUsers(TBootstrap* bootstrap)
 {
     TFileOutput os(TFile(GetOutputTableFD(1)));
-    auto writer = std::make_unique<TYsonWriter>(&os, EYsonFormat::Binary, EYsonType::ListFragment);
+    auto writer = std::make_unique<TBufferedYsonWriter>(&os, EYsonFormat::Binary, EYsonType::ListFragment);
     const auto& securityManager = bootstrap->GetSecurityManager();
     BuildYsonListFragmentFluently(writer.get())
         .DoFor(securityManager->Users(), [](TFluentList fluent, const auto& item) {
@@ -173,6 +173,7 @@ void ExportUsers(TBootstrap* bootstrap)
                         })
                 .EndMap();
         });
+    writer->Flush();
 }
 
 void ExportNode(
@@ -336,7 +337,7 @@ void DoExportSnapshot(
     }
 
     TFileOutput os(TFile(GetOutputTableFD(0)));
-    auto writer = std::make_unique<TYsonWriter>(
+    auto writer = std::make_unique<TBufferedYsonWriter>(
         &os,
         EYsonFormat::Binary,
         EYsonType::ListFragment);
@@ -398,6 +399,7 @@ void DoExportSnapshot(
 
     } while (nodeIdx < sortedNodesSize &&
             (nodeIdx < *upperIndex || !sortedNodes[nodeIdx - 1]->IsTrunk()));
+    writer->Flush();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -18,7 +18,7 @@ add_executable(dummy-logger)
 target_link_libraries(dummy-logger PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
 )
 

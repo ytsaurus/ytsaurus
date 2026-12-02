@@ -269,7 +269,7 @@ struct TExecutionContext
     // Limit from LIMIT clause.
     i64 Limit = std::numeric_limits<i64>::max();
 
-    EScanOrder ScanOrder = EScanOrder::Unordered;
+    EScanOrder ScanOrder = EScanOrder::Ordered;
     bool IsMerge = false;
 
     IMemoryChunkProviderPtr MemoryChunkProvider;
@@ -327,6 +327,7 @@ public:
 
     TRange<void*> GetOpaqueData() const;
     TRange<size_t> GetOpaqueDataSizes() const;
+    bool HasFunctionContext() const;
 
     void Clear();
 
@@ -338,6 +339,7 @@ private:
     TObjectsHolder Holder_;
     std::vector<void*> OpaquePointers_;
     std::vector<size_t> OpaquePointeeSizes_;
+    bool HasFunctionContext_ = false;
     std::vector<TOwningValue> OwningLiteralValues_;
     mutable std::unique_ptr<TPIValue[]> LiteralValues_;
 

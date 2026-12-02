@@ -3,16 +3,18 @@ GTEST()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    async_processor_manager_ut.cpp
+    async_processor_ut.cpp
+    failed_messages_ut.cpp
     read_delay_ut.cpp
-    availability_groups_ut.cpp
     compact_output_store_ut.cpp
     key_count_observer_ut.cpp
     key_count_computation_ut.cpp
     computation_base_ut.cpp
+    computation_test_harness.cpp
     computation_tracer_ut.cpp
     processing_observation_accumulator_ut.cpp
     event_timestamp_assigner_ut.cpp
-    idle_partition_ut.cpp
     input_store_ut.cpp
     simple_external_state_joiner_ut.cpp
     simple_external_state_manager_ut.cpp
@@ -21,7 +23,6 @@ SRCS(
     key_visitor_store_ut.cpp
     key_visitor_ut.cpp
     lineage_accumulator_ut.cpp
-    late_data_partitions_ut.cpp
     message_filter_ut.cpp
     meta_setter_ut.cpp
     registry_ut.cpp
@@ -30,6 +31,8 @@ SRCS(
     state_client_ut.cpp
     state_providers_ut.cpp
     swift_map_validation_ut.cpp
+    swift_map_computation_ut.cpp
+    swift_timer_spec_validation_ut.cpp
     paged_timer_store_differential_ut.cpp
     paged_timer_store_ut.cpp
     timer_page_catalogue_ut.cpp
@@ -46,6 +49,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/common/unittests/mock
     yt/yt/flow/library/cpp/connectors/common
     yt/yt/flow/library/cpp/connectors/random
+    yt/yt/flow/library/cpp/distributed_throttler
     yt/yt/flow/library/cpp/tables/unittests/mock
     yt/yt/library/profiling/solomon
     yt/yt/library/query/engine

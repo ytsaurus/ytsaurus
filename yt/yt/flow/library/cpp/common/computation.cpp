@@ -94,7 +94,12 @@ void TComputationStatus::Register(TRegistrar registrar)
 
 void TComputationPartitionStatus::Register(TRegistrar registrar)
 {
+    registrar.Parameter("computation_status", &TThis::ComputationStatus)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("active_source_status", &TThis::ActiveSourceStatus)
+        .Default();
+    registrar.Parameter("sink_statuses", &TThis::SinkStatuses)
         .Default();
 }
 
@@ -110,15 +115,8 @@ void IComputation::TDynamicParametersBase::Register(TRegistrar /*registrar*/)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void IComputation::TDynamicPartitionSpecBase::Register(TRegistrar registrar)
-{
-    registrar.Parameter("active_source", &TThis::ActiveSource)
-        .Default();
-    registrar.Parameter("blocked_output_streams", &TThis::BlockedOutputStreams)
-        .Default();
-    registrar.Parameter("availability_group_unavailable", &TThis::AvailabilityGroupUnavailable)
-        .Default(false);
-}
+void IComputation::TDynamicPartitionSpecBase::Register(TRegistrar /*registrar*/)
+{ }
 
 ////////////////////////////////////////////////////////////////////////////////
 

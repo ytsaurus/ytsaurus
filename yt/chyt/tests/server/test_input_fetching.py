@@ -4,7 +4,8 @@ from yt_commands import (create, authors, write_table, insert_rows, get, sync_re
 
 from yt_type_helpers import optional_type
 
-from base import ClickHouseTestBase, Clique, QueryFailedError, enable_sequoia
+from base import (ClickHouseTestBase, ClickHouseTestBaseWithSharedClique, Clique,
+                  QueryFailedError, enable_sequoia, with_tablet_cell)
 
 from helpers import get_disabled_cache_config
 
@@ -16,15 +17,16 @@ from yt.test_helpers import assert_items_equal
 
 import random
 import builtins
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import pytest
 
 
 class TestInputFetching(ClickHouseTestBase):
-    NUM_TEST_PARTITIONS = 10
+    NUM_TEST_PARTITIONS = 14
 
-    @authors("max42", "evgenstf")
+    @authors("ivanzhukov", "max42", "evgenstf")
     @pytest.mark.parametrize("where_prewhere", ["where", "prewhere"])
     def test_chunk_filter(self, where_prewhere):
         create("table", "//tmp/t", attributes={"schema": [{"name": "i", "type": "int64", "sort_order": "ascending"}]})
@@ -57,7 +59,7 @@ class TestInputFetching(ClickHouseTestBase):
                 'select * from "//tmp/t" {} i in (-1, 2, 8, 8, 15)'.format(where_prewhere), exact=2
             )
 
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     @pytest.mark.parametrize("enable_computed_column_deduction", [False, True])
     def test_computed_column_chunk_filter(self, enable_computed_column_deduction):
         # See also: computed_columns_ut.cpp.
@@ -111,7 +113,8 @@ class TestInputFetching(ClickHouseTestBase):
             # This case should not be optimized.
             clique.make_query_and_validate_read_row_count('select * from "//tmp/t" where 5 <= i and i <= 8', exact=10)
 
-    @authors("max42")
+    @with_tablet_cell
+    @authors("ivanzhukov", "max42")
     def test_dynamic_table_farm_hash(self):
         create(
             "table",
@@ -168,7 +171,8 @@ class TestInputFetching(ClickHouseTestBase):
                 {"key": "k1", "value": "v1"}
             ]
 
-    @authors("max42")
+    @with_tablet_cell
+    @authors("ivanzhukov", "max42")
     def test_dynamic_table_farm_hash_two_components(self):
         create(
             "table",
@@ -240,7 +244,7 @@ class TestInputFetching(ClickHouseTestBase):
                 == 1
             )
 
-    @authors("dakovalkov")
+    @authors("ivanzhukov", "dakovalkov")
     def test_common_schema_sorted(self):
         create(
             "table",
@@ -289,7 +293,8 @@ class TestInputFetching(ClickHouseTestBase):
                 'select * from concatYtTables("//tmp/t1", "//tmp/t3") where a > 18', exact=2
             )
 
-    @authors("dakovalkov", "buyval01")
+    @authors("ivanzhukov", "dakovalkov", "buyval01")
+    @pytest.mark.timeout(180)
     @pytest.mark.parametrize("required", [False, True])
     def test_key_types(self, required):
         int_types = ["uint64", "uint32", "uint16", "uint8", "int64", "int32", "int16", "int8"]
@@ -384,7 +389,7 @@ class TestInputFetching(ClickHouseTestBase):
             for type in interval_types:
                 clique.make_query_and_validate_read_row_count(query.format(type), exact=1)
 
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     @pytest.mark.xfail(run="False", reason="Chunk slicing is temporarily not supported")
     def test_chunk_slicing(self):
         create(
@@ -451,7 +456,7 @@ class TestInputFetching(ClickHouseTestBase):
             clique.make_query_and_validate_read_row_count('select i from "//tmp/t" where 5 <= i and i <= 8', exact=10)
             clique.make_query_and_validate_read_row_count('select i from "//tmp/t" where i in (-1, 2, 8, 8, 15)', exact=10)
 
-    @authors("max42", "gritukan")
+    @authors("ivanzhukov", "max42", "gritukan")
     @pytest.mark.parametrize("use_block_sampling", [False, True])
     def test_sampling(self, use_block_sampling):
         create(
@@ -484,7 +489,7 @@ class TestInputFetching(ClickHouseTestBase):
             clique.make_query_and_validate_read_row_count('select a from "//tmp/t" sample 1/100000000000', exact=0,
                                                           verbose=False, settings=settings)
 
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     def test_chyt_143(self):
         # Issues with chunk name table ids, read schema ids and unversioned value row indices.
         create(
@@ -504,7 +509,7 @@ class TestInputFetching(ClickHouseTestBase):
             assert len(result) == 2
             assert len(result[0]) == 2
 
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     def test_duplicating_table_functions(self):
         # CHYT-194.
         create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -515,7 +520,7 @@ class TestInputFetching(ClickHouseTestBase):
             )
             assert result == [{"a": 42}, {"a": 42}]
 
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     def disabled_test_min_data_weight_per_thread(self):
         create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "string"}]})
         write_table("//tmp/t", [{"a": "x" * 100} for _ in range(30)])
@@ -559,7 +564,7 @@ class TestInputFetching(ClickHouseTestBase):
                 assert delta_stat[0] == (1 if instance == initial_instance else 0)
                 assert delta_stat[1] == (1 if instance == initial_instance else 0)
 
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     def test_duplicating_tables(self):
         create("map_node", "//tmp/d")
         create("table", "//tmp/d/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -572,7 +577,8 @@ class TestInputFetching(ClickHouseTestBase):
             assert clique.make_query("select * from concatYtTables(`//tmp/d/t1`, `//tmp/d/t1`, `//tmp/d/t2`, "
                                      "`//tmp/d/t2`, `//tmp/d/t2`)") == [{"a": 1}] * 5
 
-    @authors("gudqeit")
+    @with_tablet_cell
+    @authors("ivanzhukov", "gudqeit")
     def test_reading_multiple_dynamic_tables(self):
         foo_data = [{"key": i, "value": "foo" + str(i)} for i in range(10)]
 
@@ -611,7 +617,8 @@ class TestInputFetching(ClickHouseTestBase):
             query = "select * from `//tmp/dt_1` as a join `//tmp/dt_2` as b using key where key = 0"
             assert_items_equal(clique.make_query(query), [{'key': 0, 'value': 'foo0', 'b.value': 'bar0'}])
 
-    @authors("gudqeit")
+    @with_tablet_cell
+    @authors("ivanzhukov", "gudqeit")
     def test_reading_dynamic_and_static_tables(self):
         data = [{"key": 0, "value": "foo"}]
 
@@ -654,7 +661,7 @@ class TestInputFetching(ClickHouseTestBase):
             assert_items_equal(clique.make_query(query), [{'key': 0, 'value': 'foo', 'b.value': 'foo'}])
 
     # CHYT-647
-    @authors("dakovalkov")
+    @authors("ivanzhukov", "dakovalkov")
     def test_long_chunk_key(self):
         create(
             "table",
@@ -685,7 +692,7 @@ class TestInputFetching(ClickHouseTestBase):
             query = 'select a from "//tmp/t0" where a = 1 order by a'
             assert clique.make_query(query) == [{"a": 1}]
 
-    @authors("levysotsky")
+    @authors("ivanzhukov", "levysotsky")
     def test_renamed_columns_ascending(self):
         sort_order = "ascending"
 
@@ -783,7 +790,7 @@ class TestInputFetching(ClickHouseTestBase):
                 {"b": "z", "d": 12},
             ]
 
-    @authors("levysotsky")
+    @authors("ivanzhukov", "levysotsky")
     def test_renamed_columns_descending(self):
         sort_order = "descending"
 
@@ -884,7 +891,7 @@ class TestInputFetching(ClickHouseTestBase):
                 {"b": "z", "d": 12},
             ]
 
-    @authors("levysotsky")
+    @authors("ivanzhukov", "levysotsky")
     @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
     def test_renamed_columns_several_tables(self, sort_order):
         create(
@@ -917,7 +924,7 @@ class TestInputFetching(ClickHouseTestBase):
                 {"a": 42, "b": "x", "c_new": 3.14},
             ]
 
-    @authors("levysotsky")
+    @authors("ivanzhukov", "levysotsky")
     @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
     def test_different_stable_names(self, sort_order):
         create(
@@ -949,7 +956,7 @@ class TestInputFetching(ClickHouseTestBase):
             with raises_yt_error(code=QueryFailedError):
                 clique.make_query('select * from concatYtTables("//tmp/t1", "//tmp/t2") where a > 18')
 
-    @authors("levysotsky")
+    @authors("ivanzhukov", "levysotsky")
     def test_different_names_same_stable_names(self):
         create(
             "table",
@@ -981,7 +988,7 @@ class TestInputFetching(ClickHouseTestBase):
                 {"a": 42, "b_1": 12, "b_2": None},
             ]
 
-    @authors("denvid")
+    @authors("ivanzhukov", "denvid")
     def test_chyt_banned(self):
         schema = [{"name": "a", "type": "int64"}]
         create(
@@ -1027,7 +1034,7 @@ class TestInputFetching(ClickHouseTestBase):
             assert clique.make_query('select * from "//tmp/table_banned"') == data
             assert clique.make_query('exists "//tmp/table_banned"') == [{'result': 1}]
 
-    @authors("denvid")
+    @authors("ivanzhukov", "denvid")
     def test_min_max_filtering(self):
         schema = [
             {"name": "a", "type": "int64"},
@@ -1086,7 +1093,7 @@ class TestInputFetching(ClickHouseTestBase):
             clique.make_query_and_validate_read_row_count(f'select b from "{table_path}" where e is null', exact=1)
             clique.make_query_and_validate_read_row_count(f'select b from "{table_path}" where e is not null', exact=4)
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_min_max_filtering_optional_tagged_string(self):
         create("table", "//tmp/t", attributes={"schema": [
             {"name": "key", "type": "int64"},
@@ -1109,7 +1116,7 @@ class TestInputFetching(ClickHouseTestBase):
                 'settings optimize_move_to_prewhere = 0', exact=1
             ) == [{"key": 1}]
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_predicate_pushdown_through_subquery(self):
         table_path = "//tmp/t"
         create("table", table_path, attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -1141,7 +1148,7 @@ class TestInputFetching(ClickHouseTestBase):
                 result = clique.make_query_and_validate_read_row_count(query, exact=10)
                 assert_items_equal([row["a"] for row in result], [20, 30, 31, 32, 33, 34])
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_predicate_pushdown_through_join(self):
         # A predicate pushed into a joined table's read must reference that table by the alias
         # used in the re-serialized secondary query, not the coordinator-level one. See CHYT-1446.
@@ -1217,7 +1224,7 @@ class TestInputFetching(ClickHouseTestBase):
                 for e in clique.make_query(explain_query)
             ), "predicate was not pushed down into the read"
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_explain_predicate_pushdown(self):
         table_path = "//tmp/t"
         create("table", table_path, attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -1237,7 +1244,7 @@ class TestInputFetching(ClickHouseTestBase):
             query = f'explain plan actions = 1 select a from (select * from \'{table_path}\') t where t.a > 19'
             assert any(expl["explain"].strip().startswith("Pushed filter:") for expl in clique.make_query(query))
 
-    @authors("ivanzhukov")
+    @authors("ivanzhukov", "ivanzhukov")
     def test_explain_distributed(self):
         table_path = "//tmp/t"
         create("table", table_path, attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -1257,7 +1264,7 @@ class TestInputFetching(ClickHouseTestBase):
             assert output_last_line_no_dist.endswith("ReadFromYTRemote (Tables: [//tmp/t, ] )")
             assert output_last_line_dist.endswith("ReadFromPreparedSource (Read from NullSource)")
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_timestamp_key_filtering(self):
         create(
             "table",
@@ -1315,7 +1322,8 @@ class TestInputFetching(ClickHouseTestBase):
                     {"ts": "2024-10-10 00:00:00.000000"},
                 ])
 
-    @authors("achulkov2")
+    @with_tablet_cell
+    @authors("ivanzhukov", "achulkov2")
     def test_queue_many_stores_yt_11825(self):
         create("table", "//tmp/t", attributes={"dynamic": True, "schema": [{"name": "a", "type": "int64"}], "enable_dynamic_store_read": True})
         sync_mount_table("//tmp/t")
@@ -1348,6 +1356,8 @@ class TestInputFetching(ClickHouseTestBase):
 
 
 class TestReadInOrder(ClickHouseTestBase):
+    NUM_TEST_PARTITIONS = 6
+
     @staticmethod
     def make_query(clique, query, **kwargs):
         kwargs["full_response"] = True
@@ -1400,7 +1410,7 @@ class TestReadInOrder(ClickHouseTestBase):
             read_in_order_modes[log_message["query_id"]] = log_message["chyt_query_runtime_variables"].get("read_in_order_mode", "none")
         return read_in_order_modes
 
-    @authors("achulkov2")
+    @authors("ivanzhukov", "achulkov2")
     @pytest.mark.skipif(True, reason="CHYT-1470")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_optimize_read_in_order_optimizes(self, instance_count):
@@ -1502,7 +1512,7 @@ class TestReadInOrder(ClickHouseTestBase):
                 settings={"chyt.execution.input_streams_per_secondary_query": 8}, verbose=False)
             assert [r["ts"] for r in result] == sorted(ts_column, reverse=True)
 
-    @authors("ivanzhukov")
+    @authors("ivanzhukov", "ivanzhukov")
     def test_sort_description_gets_noticed_by_CH(self):
         sorted_table_path = "//tmp/t_sorted"
         unsorted_table_path = "//tmp/t_unsorted"
@@ -1568,7 +1578,8 @@ class TestReadInOrder(ClickHouseTestBase):
         for query_id, query_and_expected_result in expected_read_in_order_modes.items():
             assert read_in_order_modes[query_id] == query_and_expected_result[1], f"Mode differs from expected for query {query_and_expected_result[0]}"
 
-    @authors("achulkov2")
+    @with_tablet_cell
+    @authors("ivanzhukov", "achulkov2")
     def test_optimize_read_in_order_nulls_and_nans(self):
         # TODO(ivanzhukov): (CHYT-1470) bring back after read-in-order for concatYtTables(...) is supported
         # table_count = 3
@@ -1749,7 +1760,8 @@ class TestReadInOrder(ClickHouseTestBase):
 
             self._check_read_in_order_modes(log_table, expected_read_in_order_modes)
 
-    @authors("achulkov2")
+    @with_tablet_cell
+    @authors("ivanzhukov", "achulkov2")
     @pytest.mark.parametrize("instance_count", [1, 2])
     @pytest.mark.parametrize("second_sort_order", ["ascending", "descending"])
     def test_optimize_read_in_order_disabled(self, instance_count, second_sort_order):
@@ -1945,7 +1957,8 @@ class TestReadInOrder(ClickHouseTestBase):
             },
         }
 
-    @authors("ivanzhukov")
+    @with_tablet_cell
+    @authors("ivanzhukov", "ivanzhukov")
     @pytest.mark.timeout(300)
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_read_in_order_result_is_sorted(self, instance_count):
@@ -1953,7 +1966,15 @@ class TestReadInOrder(ClickHouseTestBase):
         rows = self._create_table_for_read_in_order(table_path)
         row_count = len(rows)
 
-        with Clique(instance_count, disable_logging=True, export_query_log=True, config_patch=self._get_read_in_order_config_patch(instance_count)) as clique:
+        with Clique(
+            instance_count,
+            disable_logging=True,
+            export_query_log=True,
+            config_patch={
+                "clickhouse": {"settings": {"max_concurrent_queries_for_user": 20}},
+                **self._get_read_in_order_config_patch(instance_count),
+            },
+        ) as clique:
             log_table = clique.query_log_table_path
             expected_read_in_order_modes = {}
 
@@ -1974,7 +1995,12 @@ class TestReadInOrder(ClickHouseTestBase):
                     for sort_description in secondary_sort_descriptions
                 ), f"Secondary sort description ({secondary_sort_descriptions}) differs from expected {explain_message}"
 
-            def run_query(query, read_in_order_mode, settings=None, coordinator_sort_description=None, secondary_sort_description=None):
+            def _run(query, read_in_order_mode, settings=None, coordinator_sort_description=None, secondary_sort_description=None):
+                """Runs EXPLAIN and the query itself, returning everything needed for main-thread assertions.
+
+                The returned dict is fed to |_check_sort_description| on the main thread; this function itself performs
+                no assertions and mutates no shared state, so it is safe to call from a worker thread.
+                """
                 query_settings = {"chyt.execution.input_streams_per_secondary_query": 8}
                 query_settings.update(settings or {})
 
@@ -1985,14 +2011,20 @@ class TestReadInOrder(ClickHouseTestBase):
                     row["explain"]
                     for row in clique.make_query(f"EXPLAIN PLAN sorting=1, distributed=1 {query}", settings=query_settings)
                 ]
-                _check_sort_description(query, explain, coordinator_sort_description, secondary_sort_description)
 
-                return self._register_query_check(
-                    expected_read_in_order_modes, clique, query,
-                    expected_read_in_order_mode=read_in_order_mode, query_settings=query_settings
-                )
+                result, query_id = self.make_query(clique, query, settings=query_settings)
 
-            def check_query(order_by, read_in_order_mode, where_sql=None, where=None, limit=None, offset=0, settings=None, prewhere=False):
+                return {
+                    "query": query,
+                    "read_in_order_mode": read_in_order_mode,
+                    "query_id": query_id,
+                    "result": result,
+                    "explain": explain,
+                    "coordinator_sort_description": coordinator_sort_description,
+                    "secondary_sort_description": secondary_sort_description,
+                }
+
+            def _build_and_run(order_by, read_in_order_mode, where_sql=None, where=None, limit=None, offset=0, settings=None, prewhere=False):
                 query = f'select * from "{table_path}"'
                 if where_sql is not None:
                     query += f' {"prewhere" if prewhere else "where"} {where_sql}'
@@ -2001,132 +2033,167 @@ class TestReadInOrder(ClickHouseTestBase):
                     query += f" limit {limit}"
                 if offset:
                     query += f" offset {offset}"
-                result = run_query(
+                run = _run(
                     query, read_in_order_mode, settings,
                     coordinator_sort_description=order_by if read_in_order_mode != "none" else None,
                     secondary_sort_description=order_by if read_in_order_mode == "forward" else None)
                 limit = limit if limit else settings["limit"]
-                self._check_ordered_result(result, rows, order_by, where=where, limit=limit, offset=offset)
+                return {"run": run, "order_by": order_by, "where": where, "limit": limit, "offset": offset}
 
-            asc_cols = [(column, False) for column in self.KEY_COLUMNS]
-            desc_cols = [(column, True) for column in self.KEY_COLUMNS]
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                def build_and_run(*args, **kwargs):
+                    runs.append(executor.submit(_build_and_run, *args, **kwargs))
 
-            # Forward reads.
-            for limit in [1, 5, 10, 11, 37, row_count - 1, row_count, row_count + 1, 10000]:
-                check_query(asc_cols[:1], "forward", limit=limit)
-            check_query(asc_cols[:2], "forward", limit=23)
-            check_query(asc_cols, "forward", limit=10000)
-            check_query(asc_cols, "forward", limit=15, offset=42)
-            check_query(asc_cols, "forward", limit=10000, offset=row_count - 3)
-            check_query(asc_cols, "forward", where_sql="value % 3 = 0", where=lambda row: row["value"] % 3 == 0, limit=30)
-            check_query(asc_cols[:2], "forward", where_sql="k1 between 3 and 6", where=lambda row: 3 <= row["k1"] <= 6, limit=50)
-            check_query(asc_cols[:1], "forward", where_sql="k3 = 'c'", where=lambda row: row["k3"] == "c", limit=25, prewhere=True)
-            check_query(asc_cols, "forward", where_sql="k2 = 4 and value > 50", where=lambda row: row["k2"] == 4 and row["value"] > 50, limit=10000)
-            check_query(asc_cols, "forward", where_sql="value < 0", where=lambda row: row["value"] < 0, limit=10)
-            # LIMIT set via settings instead of the query itself.
-            check_query(asc_cols, "forward", settings={"limit": 17})
-            check_query(asc_cols, "forward", limit=row_count - 5, settings={"chyt.execution.input_streams_per_secondary_query": 1})
+                def run(*args, **kwargs):
+                    future = executor.submit(_run, *args, **kwargs)
+                    runs.append(future)
+                    return future
 
-            # Backward reads.
-            for limit in [1, 10, 37, row_count, 10000]:
-                check_query(desc_cols[:1], "backward", limit=limit)
-            check_query(desc_cols, "backward", limit=10000)
-            check_query(desc_cols, "backward", limit=9, offset=100)
-            check_query(desc_cols[:2], "backward", where_sql="value % 2 = 1", where=lambda row: row["value"] % 2 == 1, limit=40)
+                runs = []
+                expected_results = {}
 
-            # Mixed directions are not optimized, but still must be sorted.
-            check_query([("k1", False), ("k2", True)], "none", limit=50)
-            check_query([("k1", True), ("k2", False), ("k3", True)], "none", limit=10000)
+                asc_cols = [(column, False) for column in self.KEY_COLUMNS]
+                desc_cols = [(column, True) for column in self.KEY_COLUMNS]
 
-            # Positional arguments.
-            result = run_query(f'select k1, k2, k3, value from "{table_path}" order by 1, 2, 3 limit 31', "forward",
-                               coordinator_sort_description=asc_cols, secondary_sort_description=asc_cols)
-            assert result == [{column: row[column] for column in ["k1", "k2", "k3", "value"]} for row in rows[:31]]
-            result = run_query(f'select k3, k2, k1, value from "{table_path}" order by k1, k2, k3 limit 31', "forward",
-                               coordinator_sort_description=asc_cols, secondary_sort_description=asc_cols)
-            assert result == [{column: row[column] for column in ["k3", "k2", "k1", "value"]} for row in rows[:31]]
+                # Forward reads.
+                for limit in [1, 5, 10, 11, 37, row_count - 1, row_count, row_count + 1, 10000]:
+                    build_and_run(asc_cols[:1], "forward", limit=limit)
+                build_and_run(asc_cols[:2], "forward", limit=23)
+                build_and_run(asc_cols, "forward", limit=10000)
+                build_and_run(asc_cols, "forward", limit=15, offset=42)
+                build_and_run(asc_cols, "forward", limit=10000, offset=row_count - 3)
+                build_and_run(asc_cols, "forward", where_sql="value % 3 = 0", where=lambda row: row["value"] % 3 == 0, limit=30)
+                build_and_run(asc_cols[:2], "forward", where_sql="k1 between 3 and 6", where=lambda row: 3 <= row["k1"] <= 6, limit=50)
+                build_and_run(asc_cols[:1], "forward", where_sql="k3 = 'c'", where=lambda row: row["k3"] == "c", limit=25, prewhere=True)
+                build_and_run(asc_cols, "forward", where_sql="k2 = 4 and value > 50", where=lambda row: row["k2"] == 4 and row["value"] > 50, limit=10000)
+                build_and_run(asc_cols, "forward", where_sql="value < 0", where=lambda row: row["value"] < 0, limit=10)
+                # LIMIT set via settings instead of the query itself.
+                build_and_run(asc_cols, "forward", settings={"limit": 17})
+                build_and_run(asc_cols, "forward", limit=row_count - 5, settings={"chyt.execution.input_streams_per_secondary_query": 1})
 
-            # Selecting only a part of the sorting key. The coordinator is able to merge streams only by the longest
-            # prefix of the sorting key that is present in the output, but the result must be sorted by the whole key anyway.
-            # Secondary nodes still read data sorted by the whole key.
-            for columns in [["value"], ["k1", "value"], ["k1", "k2", "value"], ["k3", "k1", "value"], ["k1", "k3", "value"], ["k2", "k3", "value"]]:
-                for limit in [50, 10000]:
-                    result = run_query(
-                        f'select {", ".join(columns)} from "{table_path}" order by k1, k2, k3 limit {limit}', "forward",
-                        coordinator_sort_description=self._get_coordinator_sort_description(asc_cols, columns),
-                        secondary_sort_description=asc_cols)
-                    assert result == [{column: row[column] for column in columns} for row in rows[:limit]]
+                # Backward reads.
+                for limit in [1, 10, 37, row_count, 10000]:
+                    build_and_run(desc_cols[:1], "backward", limit=limit)
+                build_and_run(desc_cols, "backward", limit=10000)
+                build_and_run(desc_cols, "backward", limit=9, offset=100)
+                build_and_run(desc_cols[:2], "backward", where_sql="value % 2 = 1", where=lambda row: row["value"] % 2 == 1, limit=40)
 
-                    result = run_query(
-                        f'select {", ".join(columns)} from "{table_path}" order by k1 desc, k2 desc, k3 desc limit {limit}', "backward",
-                        coordinator_sort_description=self._get_coordinator_sort_description(desc_cols, columns))
-                    assert result == [{column: row[column] for column in columns} for row in rows[::-1][:limit]]
+                # Mixed directions are not optimized, but still must be sorted.
+                build_and_run([("k1", False), ("k2", True)], "none", limit=50)
+                build_and_run([("k1", True), ("k2", False), ("k3", True)], "none", limit=10000)
 
-            result = run_query(f'select payload from "{table_path}" where value % 5 = 0 order by k1, k2, k3 limit 10000', "forward",
-                               secondary_sort_description=asc_cols)
-            assert result == [{"payload": row["payload"]} for row in rows if row["value"] % 5 == 0]
+                # Positional arguments.
+                future = run(f'select k1, k2, k3, value from "{table_path}" order by 1, 2, 3 limit 31', "forward",
+                             coordinator_sort_description=asc_cols, secondary_sort_description=asc_cols)
+                expected_results[future] = [{column: row[column] for column in ["k1", "k2", "k3", "value"]} for row in rows[:31]]
+                future = run(f'select k3, k2, k1, value from "{table_path}" order by k1, k2, k3 limit 31', "forward",
+                             coordinator_sort_description=asc_cols, secondary_sort_description=asc_cols)
+                expected_results[future] = [{column: row[column] for column in ["k3", "k2", "k1", "value"]} for row in rows[:31]]
 
-            # Aliases. Sort columns are matched against the output columns by name, so the coordinator
-            # doesn't get a sort description for aliased columns. Secondary nodes are not affected by that.
-            result = run_query(f'select k1 as x, k2 as y, value from "{table_path}" order by x, y, k3 limit 10000', "forward",
-                               secondary_sort_description=asc_cols)
-            assert result == [{"x": row["k1"], "y": row["k2"], "value": row["value"]} for row in rows]
+                # Selecting only a part of the sorting key. The coordinator is able to merge streams only by the longest
+                # prefix of the sorting key that is present in the output, but the result must be sorted by the whole key anyway.
+                # Secondary nodes still read data sorted by the whole key.
+                for columns in [["value"], ["k1", "value"], ["k1", "k2", "value"], ["k3", "k1", "value"], ["k1", "k3", "value"], ["k2", "k3", "value"]]:
+                    for limit in [50, 10000]:
+                        future = run(
+                            f'select {", ".join(columns)} from "{table_path}" order by k1, k2, k3 limit {limit}', "forward",
+                            coordinator_sort_description=self._get_coordinator_sort_description(asc_cols, columns),
+                            secondary_sort_description=asc_cols)
+                        expected_results[future] = [{column: row[column] for column in columns} for row in rows[:limit]]
 
-            result = run_query(f'select k2 as k1, k1 as k2, k3, value from "{table_path}" order by k2, k1, k3 limit 10000', "none")
-            assert result == [
-                {"k1": row["k1"], "k2": row["k2"], "k3": row["k3"], "value": row["value"]}
-                for row in sorted(rows, key=lambda x: (x["k2"], x["k1"], x["k3"]))
-            ]
-            # Here ORDER BY k2, k1 means ORDER BY k2, k2, which is not a prefix of the sorting key.
-            result = run_query(f'select k2 as k1, k3, value from "{table_path}" order by k2, k1, k3 limit 10000', "none")
-            assert [(row["k1"], row["k3"]) for row in result] == sorted((row["k2"], row["k3"]) for row in rows)
-            assert sorted(row["value"] for row in result) == sorted(row["value"] for row in rows)
+                        future = run(
+                            f'select {", ".join(columns)} from "{table_path}" order by k1 desc, k2 desc, k3 desc limit {limit}', "backward",
+                            coordinator_sort_description=self._get_coordinator_sort_description(desc_cols, columns))
+                        expected_results[future] = [{column: row[column] for column in columns} for row in rows[::-1][:limit]]
 
-            # With the distinct read optimization secondary nodes don't read rows in key order, so they don't get a sort description.
-            distinct_settings = {"chyt.execution.enable_distinct_read_optimization": 1}
-            for limit in [3, 100]:
-                result = run_query(f'select distinct k1 from "{table_path}" order by k1 limit {limit}', "forward", settings=distinct_settings,
-                                   coordinator_sort_description=asc_cols[:1])
-                assert result == [{"k1": k1} for k1 in sorted(builtins.set(row["k1"] for row in rows))[:limit]]
-                result = run_query(f'select distinct k1 from "{table_path}" order by k1, k2, k3 limit {limit}', "forward", settings=distinct_settings,
-                                   coordinator_sort_description=asc_cols[:1])
-                assert result == [{"k1": k1} for k1 in sorted(builtins.set(row["k1"] for row in rows))[:limit]]
-                result = run_query(f'select distinct k1 from "{table_path}" order by k1 desc limit {limit}', "backward", settings=distinct_settings,
-                                   coordinator_sort_description=desc_cols[:1])
-                assert result == [{"k1": k1} for k1 in sorted(builtins.set(row["k1"] for row in rows), reverse=True)[:limit]]
-            result = run_query(f'select distinct k3 from "{table_path}" where k1 = 3 order by k3 limit 100', "none", settings=distinct_settings)
-            assert result == [{"k3": k3} for k3 in sorted(builtins.set(row["k3"] for row in rows if row["k1"] == 3))]
+                future = run(f'select payload from "{table_path}" where value % 5 = 0 order by k1, k2, k3 limit 10000', "forward",
+                             secondary_sort_description=asc_cols)
+                expected_results[future] = [{"payload": row["payload"]} for row in rows if row["value"] % 5 == 0]
 
-            # Randomized queries.
-            rng = random.Random(1470 + instance_count)
-            filters = [
-                (None, None),
-                ("value % 3 = 0", lambda row: row["value"] % 3 == 0),
-                ("value % 7 != 1", lambda row: row["value"] % 7 != 1),
-                ("k1 between 2 and 7", lambda row: 2 <= row["k1"] <= 7),
-                ("k1 = 5", lambda row: row["k1"] == 5),
-                ("k2 >= 3", lambda row: row["k2"] >= 3),
-                ("k3 in ('a', 'e')", lambda row: row["k3"] in ("a", "e")),
-                ("k1 > 4 and k3 != 'b'", lambda row: row["k1"] > 4 and row["k3"] != "b"),
-            ]
-            for _ in range(40):
-                prefix_length = rng.randint(1, len(self.KEY_COLUMNS))
-                descending = rng.choice([False, True])
-                order_by = [(column, descending) for column in self.KEY_COLUMNS[:prefix_length]]
-                where_sql, where = rng.choice(filters)
-                check_query(
-                    order_by,
-                    "backward" if descending else "forward",
-                    where_sql=where_sql,
-                    where=where,
-                    limit=rng.choice([1, 2, 7, 10, 19, 50, 133, 10000]),
-                    offset=rng.choice([0, 0, 0, 3, 25]),
-                    settings={"chyt.execution.input_streams_per_secondary_query": rng.choice([1, 2, 3, 8, 64])},
-                    prewhere=where_sql is not None and rng.choice([False, True]))
+                # Aliases. Sort columns are matched against the output columns by name, so the coordinator
+                # doesn't get a sort description for aliased columns. Secondary nodes are not affected by that.
+                future = run(f'select k1 as x, k2 as y, value from "{table_path}" order by x, y, k3 limit 10000', "forward",
+                             secondary_sort_description=asc_cols)
+                expected_results[future] = [{"x": row["k1"], "y": row["k2"], "value": row["value"]} for row in rows]
+
+                future = run(f'select k2 as k1, k1 as k2, k3, value from "{table_path}" order by k2, k1, k3 limit 10000', "none")
+                expected_results[future] = [
+                    {"k1": row["k1"], "k2": row["k2"], "k3": row["k3"], "value": row["value"]}
+                    for row in sorted(rows, key=lambda x: (x["k2"], x["k1"], x["k3"]))
+                ]
+                # Here ORDER BY k2, k1 means ORDER BY k2, k2, which is not a prefix of the sorting key.
+                future = run(f'select k2 as k1, k3, value from "{table_path}" order by k2, k1, k3 limit 10000', "none")
+                expected_results[future] = "check_k1_k3_value"
+
+                # With the distinct read optimization secondary nodes don't read rows in key order, so they don't get a sort description.
+                distinct_settings = {"chyt.execution.enable_distinct_read_optimization": 1}
+                for limit in [3, 100]:
+                    future = run(f'select distinct k1 from "{table_path}" order by k1 limit {limit}', "forward", settings=distinct_settings,
+                                 coordinator_sort_description=asc_cols[:1])
+                    expected_results[future] = [{"k1": k1} for k1 in sorted(builtins.set(row["k1"] for row in rows))[:limit]]
+                    future = run(f'select distinct k1 from "{table_path}" order by k1, k2, k3 limit {limit}', "forward", settings=distinct_settings,
+                                 coordinator_sort_description=asc_cols[:1])
+                    expected_results[future] = [{"k1": k1} for k1 in sorted(builtins.set(row["k1"] for row in rows))[:limit]]
+                    future = run(f'select distinct k1 from "{table_path}" order by k1 desc limit {limit}', "backward", settings=distinct_settings,
+                                 coordinator_sort_description=desc_cols[:1])
+                    expected_results[future] = [{"k1": k1} for k1 in sorted(builtins.set(row["k1"] for row in rows), reverse=True)[:limit]]
+                future = run(f'select distinct k3 from "{table_path}" where k1 = 3 order by k3 limit 100', "none", settings=distinct_settings)
+                expected_results[future] = [{"k3": k3} for k3 in sorted(builtins.set(row["k3"] for row in rows if row["k1"] == 3))]
+
+                # Randomized queries.
+                rng = random.Random(1470 + instance_count)
+                filters = [
+                    (None, None),
+                    ("value % 3 = 0", lambda row: row["value"] % 3 == 0),
+                    ("value % 7 != 1", lambda row: row["value"] % 7 != 1),
+                    ("k1 between 2 and 7", lambda row: 2 <= row["k1"] <= 7),
+                    ("k1 = 5", lambda row: row["k1"] == 5),
+                    ("k2 >= 3", lambda row: row["k2"] >= 3),
+                    ("k3 in ('a', 'e')", lambda row: row["k3"] in ("a", "e")),
+                    ("k1 > 4 and k3 != 'b'", lambda row: row["k1"] > 4 and row["k3"] != "b"),
+                ]
+                for _ in range(40):
+                    prefix_length = rng.randint(1, len(self.KEY_COLUMNS))
+                    descending = rng.choice([False, True])
+                    order_by = [(column, descending) for column in self.KEY_COLUMNS[:prefix_length]]
+                    where_sql, where = rng.choice(filters)
+                    build_and_run(
+                        order_by,
+                        "backward" if descending else "forward",
+                        where_sql=where_sql,
+                        where=where,
+                        limit=rng.choice([1, 2, 7, 10, 19, 50, 133, 10000]),
+                        offset=rng.choice([0, 0, 0, 3, 25]),
+                        settings={"chyt.execution.input_streams_per_secondary_query": rng.choice([1, 2, 3, 8, 64])},
+                        prewhere=where_sql is not None and rng.choice([False, True]))
+
+                # Collect all results on the main thread: register expected read-in-order modes and verify results.
+                for future in runs:
+                    outcome = future.result()
+                    run = outcome["run"] if "run" in outcome else outcome
+                    _check_sort_description(
+                        run["query"], run["explain"],
+                        run["coordinator_sort_description"], run["secondary_sort_description"])
+
+                    if "run" in outcome:
+                        self._check_ordered_result(
+                            run["result"], rows,
+                            outcome["order_by"], where=outcome["where"], limit=outcome["limit"], offset=outcome["offset"])
+                    else:
+                        result = outcome["result"]
+                        expected = expected_results[future]
+                        if expected == "check_k1_k3_value":
+                            assert [(row["k1"], row["k3"]) for row in result] == sorted((row["k2"], row["k3"]) for row in rows)
+                            assert sorted(row["value"] for row in result) == sorted(row["value"] for row in rows)
+                        else:
+                            assert result == expected
+
+                    expected_read_in_order_modes[run["query_id"]] = (run["query"], run["read_in_order_mode"])
 
             self._check_read_in_order_modes(log_table, expected_read_in_order_modes)
 
-    @authors("ivanzhukov")
+    @with_tablet_cell
+    @authors("ivanzhukov", "ivanzhukov")
     @pytest.mark.timeout(300)
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_read_in_order_distinct_truncates_pool_key(self, instance_count):
@@ -2232,7 +2299,8 @@ class TestReadInOrder(ClickHouseTestBase):
 
             self._check_read_in_order_modes(log_table, expected_read_in_order_modes)
 
-    @authors("ivanzhukov")
+    @with_tablet_cell
+    @authors("ivanzhukov", "ivanzhukov")
     def test_read_in_order_not_applicable_but_sorted(self):
         table_path = "//tmp/t"
         rows = self._create_table_for_read_in_order(table_path)
@@ -2280,7 +2348,8 @@ class TestReadInOrder(ClickHouseTestBase):
 
             self._check_read_in_order_modes(log_table, expected_read_in_order_modes)
 
-    @authors("ivanzhukov")
+    @with_tablet_cell
+    @authors("ivanzhukov", "ivanzhukov")
     @pytest.mark.parametrize("enable_dynamic_store_read", [False, True])
     def test_read_in_order_dynamic_table(self, enable_dynamic_store_read):
         table_path = "//tmp/dt"
@@ -2338,6 +2407,8 @@ class TestReadInOrder(ClickHouseTestBase):
 
 
 class TestInferReadRange(ClickHouseTestBase):
+    NUM_TEST_PARTITIONS = 2
+
     def _get_config_patch(self):
         return {
             "yt": {
@@ -2349,8 +2420,10 @@ class TestInferReadRange(ClickHouseTestBase):
             }
         }
 
-    @authors("buyval01")
-    def test_key_filtering_sort_orders(self):
+    @authors("ivanzhukov", "buyval01")
+    @pytest.mark.parametrize("b_sort_order", ["ascending", "descending"])
+    @pytest.mark.parametrize("a_sort_order", ["ascending", "descending"])
+    def test_key_filtering_sort_orders(self, a_sort_order, b_sort_order):
         predicates = [
             ("a IN (1, 3) AND b IN (0, 5)", lambda a, b: a in (1, 3) and b in (0, 5)),
             ("a >= 1 AND a < 3", lambda a, b: 1 <= a < 3),
@@ -2361,51 +2434,46 @@ class TestInferReadRange(ClickHouseTestBase):
             ("a = 2 AND b > 5", lambda a, b: False),
         ]
         with Clique(1) as clique:
-            for directions in [
-                ("ascending", "ascending"),
-                ("descending", "ascending"),
-                ("ascending", "descending"),
-                ("descending", "descending"),
-            ]:
-                table = f"//tmp/sort_order_{directions[0]}_{directions[1]}"
-                schema = [
-                    {"name": "a", "type": "int64", "sort_order": directions[0]},
-                    {"name": "b", "type": "int64", "sort_order": directions[1]},
-                ]
-                create("table", table, attributes={"schema": schema})
-                aa = list(range(4))[::1 if directions[0] == "ascending" else -1]
-                bb = list(range(6))[::1 if directions[1] == "ascending" else -1]
-                for a in aa:
-                    for start in range(0, len(bb), 2):
-                        write_table(f"<append=%true>{table}",
-                                    [{"a": a, "b": b} for b in bb[start:start + 2]])
+            table = f"//tmp/sort_order_{a_sort_order}_{b_sort_order}"
+            schema = [
+                {"name": "a", "type": "int64", "sort_order": a_sort_order},
+                {"name": "b", "type": "int64", "sort_order": b_sort_order},
+            ]
+            create("table", table, attributes={"schema": schema})
+            aa = list(range(4))[::1 if a_sort_order == "ascending" else -1]
+            bb = list(range(6))[::1 if b_sort_order == "ascending" else -1]
+            for a in aa:
+                for start in range(0, len(bb), 2):
+                    write_table(f"<append=%true>{table}",
+                                [{"a": a, "b": b} for b in bb[start:start + 2]])
 
-                for infer_ranges in [False, True]:
-                    settings = {
-                        "chyt.execution.enable_read_range_inferring": int(infer_ranges),
-                        "chyt.enable_key_condition_filtering": int(not infer_ranges),
-                        "chyt.execution.enable_min_max_filtering": 0,
-                        "optimize_move_to_prewhere": 0,
-                    }
-                    query = (f'SELECT a, b FROM "{table}" '
-                             'WHERE a = 2 AND b >= 2 AND b < 4 ORDER BY a, b')
-                    result = clique.make_query_and_validate_read_row_count(
-                        query, exact=2, settings=settings)
-                    assert result == [{"a": 2, "b": 2}, {"a": 2, "b": 3}]
+            for infer_ranges in [False, True]:
+                settings = {
+                    "chyt.execution.enable_read_range_inferring": int(infer_ranges),
+                    "chyt.enable_key_condition_filtering": int(not infer_ranges),
+                    "chyt.execution.enable_min_max_filtering": 0,
+                    "optimize_move_to_prewhere": 0,
+                }
+                query = (f'SELECT a, b FROM "{table}" '
+                         'WHERE a = 2 AND b >= 2 AND b < 4 ORDER BY a, b')
+                result = clique.make_query_and_validate_read_row_count(
+                    query, exact=2, settings=settings)
+                assert result == [{"a": 2, "b": 2}, {"a": 2, "b": 3}]
 
-                    query = f'SELECT a, b FROM "{table}" WHERE a = 2 ORDER BY b'
-                    assert clique.make_query_and_validate_read_row_count(
-                        query,
-                        exact=6,
-                        settings=settings,
-                    ) == [{"a": 2, "b": b} for b in range(6)]
+                query = f'SELECT a, b FROM "{table}" WHERE a = 2 ORDER BY b'
+                assert clique.make_query_and_validate_read_row_count(
+                    query,
+                    exact=6,
+                    settings=settings,
+                ) == [{"a": 2, "b": b} for b in range(6)]
 
-                    for predicate, matches in predicates:
-                        query = f'SELECT a, b FROM "{table}" WHERE {predicate} ORDER BY a, b'
-                        assert clique.make_query(query, settings=settings) == [
-                            {"a": a, "b": b} for a in range(4) for b in range(6) if matches(a, b)]
+                for predicate, matches in predicates:
+                    query = f'SELECT a, b FROM "{table}" WHERE {predicate} ORDER BY a, b'
+                    assert clique.make_query(query, settings=settings) == [
+                        {"a": a, "b": b} for a in range(4) for b in range(6) if matches(a, b)]
 
-    @authors("buyval01")
+    @with_tablet_cell
+    @authors("ivanzhukov", "buyval01")
     def test_simple_range(self):
         schema = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
@@ -2432,7 +2500,8 @@ class TestInferReadRange(ClickHouseTestBase):
                 [{"key": i} for i in range(chunks_count * rows_per_chunk)]
             )
 
-    @authors("buyval01")
+    @with_tablet_cell
+    @authors("ivanzhukov", "buyval01")
     def test_supported_ranges(self):
         create(
             "table",
@@ -2490,11 +2559,14 @@ class TestInferReadRange(ClickHouseTestBase):
         write_table("<append=%true>//tmp/t_str", [{"a": "ba"}, {"a": "bb"}])
 
         with Clique(1, config_patch=self._get_config_patch(), export_query_log=True) as clique:
+            query_checks = {}
+
             def base_check(table, predicate, exact, expected=None):
                 query = f"select * from '{table}' where {predicate}"
-                res = clique.make_query_and_validate_prewhered_row_count(query, exact=exact)
+                response = clique.make_query(query, full_response=True)
+                query_checks[response.headers["X-ClickHouse-Query-Id"]] = (query, exact)
                 if expected is not None:
-                    assert_items_equal(res, expected)
+                    assert_items_equal(response.json()["data"], expected)
 
             # Validation of the case of working with a timestamp type whose conversion differs between YT <-> CH.
             base_check(
@@ -2549,7 +2621,21 @@ class TestInferReadRange(ClickHouseTestBase):
 
                 base_check("//tmp/t_str", f"a IN {set_template.format(data="\'ab\', \'bb\'")}", 2, [{"a": "ab"}, {"a": "bb"}])
 
-    @authors("buyval01")
+            rows = clique.wait_and_get_query_log_rows_batch(list(query_checks))
+            for query_id, (query, expected_rows) in query_checks.items():
+                block_rows = sum(
+                    row.get("chyt_query_statistics", {})
+                    .get("secondary_query_source", {})
+                    .get("block_rows", {})
+                    .get("sum", 0)
+                    for row in rows if row["initial_query_id"] == query_id
+                )
+                assert block_rows == expected_rows, (
+                    f"{query}: expected {expected_rows} rows, got {block_rows}"
+                )
+
+    @with_tablet_cell
+    @authors("ivanzhukov", "buyval01")
     def test_clickhouse_bool(self):
         create(
             "table",
@@ -2586,7 +2672,7 @@ class TestInferReadRange(ClickHouseTestBase):
             check('(key != 0) IN (0, 1)', 3, [{"key": 0}, {"key": 1},])
 
     # CHYT-1387
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_sorted_pool(self):
         create("table", "//tmp/t", attributes={
             "schema": [{"name": "id", "type": "int64", "required": True, "sort_order": "ascending"}]
@@ -2618,7 +2704,7 @@ class TestInferReadRange(ClickHouseTestBase):
             res = clique.make_query("select id, count(*) as cnt from `//tmp/t` where id between 1 and 2 group by id")
             assert_items_equal(res, [{"id": 1, "cnt": value_cnt}, {"id": 2, "cnt": value_cnt}])
 
-    @authors("a-dyu")
+    @authors("ivanzhukov", "a-dyu")
     def test_optional_list_sort_key(self):
         create(
             "table",
@@ -2662,7 +2748,8 @@ class TestInferReadRange(ClickHouseTestBase):
             res = clique.make_query("select value from \"//tmp/t\" where key = 1 order by value")
             assert res == [{"value": "v1"}, {"value": "v2"}]
 
-    @authors("buyval01")
+    @with_tablet_cell
+    @authors("ivanzhukov", "buyval01")
     def test_low_cardinality_key(self):
         create(
             "table",
@@ -2698,7 +2785,9 @@ class TestInferReadRange(ClickHouseTestBase):
             assert_items_equal(res, [{"value": 1}, {"value": 4}])
 
 
-class TestInputFetchingYPath(ClickHouseTestBase):
+class TestInputFetchingYPath(ClickHouseTestBaseWithSharedClique):
+    NUM_TEST_PARTITIONS = 2
+
     def _create_table(self):
         create(
             "table",
@@ -2719,32 +2808,31 @@ class TestInputFetchingYPath(ClickHouseTestBase):
                 write_table("<append=%true>//tmp/t", rows)
                 rows = []
 
-    @authors("max42", "dakovalkov")
+    @authors("ivanzhukov", "max42", "dakovalkov")
     @pytest.mark.timeout(250)
-    def test_ypath_simple(self):
+    def test_ypath_simple(self, clique):
         self._create_table()
 
-        with Clique(1) as clique:
-            # Simple form.
-            def check_simple(lower_limit, upper_limit):
-                if upper_limit is not None:
-                    range_spec = "{}:{}".format(lower_limit, upper_limit)
-                else:
-                    range_spec = lower_limit
-                table_path = "//tmp/t[{}]".format(range_spec)
-                expected_rows = read_table(table_path)
-                actual_rows = clique.make_query("select * from `{}` order by (ki, ks)".format(table_path))
-                assert actual_rows == expected_rows
+        # Simple form.
+        def check_simple(lower_limit, upper_limit):
+            if upper_limit is not None:
+                range_spec = "{}:{}".format(lower_limit, upper_limit)
+            else:
+                range_spec = lower_limit
+            table_path = "//tmp/t[{}]".format(range_spec)
+            expected_rows = read_table(table_path)
+            actual_rows = clique.make_query("select * from `{}` order by (ki, ks)".format(table_path))
+            assert actual_rows == expected_rows
 
-            for lower_limit in ("", "#3", "#12", "()", "(0)", '(0, "def")', "(1)", '(1, "def")'):
-                check_simple(lower_limit, None)
-                for upper_limit in ("", "#24", "#15", "()", "(2)", '(2, "ghi")', "(1)", '(1, "ghi")'):
-                    check_simple(lower_limit, upper_limit)
-                    check_simple(upper_limit, lower_limit)
+        for lower_limit in ("", "#3", "#12", "()", "(0)", '(0, "def")', "(1)", '(1, "def")'):
+            check_simple(lower_limit, None)
+            for upper_limit in ("", "#24", "#15", "()", "(2)", '(2, "ghi")', "(1)", '(1, "ghi")'):
+                check_simple(lower_limit, upper_limit)
+                check_simple(upper_limit, lower_limit)
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("dynamic_ranges", [False, True], ids=["explicit", "dynamic"])
-    def test_ypath_group_by_unordered_ranges(self, dynamic_ranges):
+    def test_ypath_group_by_unordered_ranges(self, clique, dynamic_ranges):
         self._create_table()
 
         if dynamic_ranges:
@@ -2768,33 +2856,33 @@ class TestInputFetchingYPath(ClickHouseTestBase):
         else:
             source = "`//tmp/t[(6),(1)]`"
 
-        with Clique(1) as clique:
-            assert_items_equal(
-                clique.make_query(f"select ki, count() as count from {source} group by ki"),
-                [{"ki": 1, "count": 3}, {"ki": 6, "count": 3}],
-            )
+        assert_items_equal(
+            clique.make_query(f"select ki, count() as count from {source} group by ki"),
+            [{"ki": 1, "count": 3}, {"ki": 6, "count": 3}],
+        )
 
-    @authors("max42", "dakovalkov")
+    @authors("ivanzhukov", "max42", "dakovalkov")
     @pytest.mark.timeout(500)
-    def test_ypath_complex(self):
+    def test_ypath_complex(self, clique):
         self._create_table()
 
         yson_max = yson.to_yson_type(None, attributes={"type": "max"})
         yson_min = yson.to_yson_type(None, attributes={"type": "min"})
         yson_null = yson.to_yson_type(None)
 
-        with Clique(1) as clique:
-            # Complex form.
-            def check_complex(lower_limit, upper_limit):
-                if upper_limit is None:
-                    range_spec = {"exact": lower_limit}
-                else:
-                    range_spec = {"lower": lower_limit, "upper": upper_limit}
-                table_path = "<ranges=[{}]>//tmp/t".format(yson.dumps(range_spec, yson_format="text").decode())
-                expected_rows = read_table(table_path)
-                actual_rows = clique.make_query("select * from `{}` order by (ki, ks)".format(table_path))
-                assert actual_rows == expected_rows
+        # Complex form.
+        def check_complex(lower_limit, upper_limit):
+            if upper_limit is None:
+                range_spec = {"exact": lower_limit}
+            else:
+                range_spec = {"lower": lower_limit, "upper": upper_limit}
+            table_path = "<ranges=[{}]>//tmp/t".format(yson.dumps(range_spec, yson_format="text").decode())
+            expected_rows = read_table(table_path)
+            actual_rows = clique.make_query("select * from `{}` order by (ki, ks)".format(table_path))
+            assert actual_rows == expected_rows, table_path
 
+        futures = []
+        with ThreadPoolExecutor(max_workers=4) as executor:
             for lower_limit in (
                     {},
                     {"row_index": 3},
@@ -2813,7 +2901,7 @@ class TestInputFetchingYPath(ClickHouseTestBase):
             ):
                 # Empty exact range is invalid.
                 if lower_limit != {}:
-                    check_complex(lower_limit, None)
+                    futures.append(executor.submit(check_complex, lower_limit, None))
                 for upper_limit in (
                         {},
                         {"row_index": 24},
@@ -2830,8 +2918,11 @@ class TestInputFetchingYPath(ClickHouseTestBase):
                         {"key": [1, yson_min]},
                         {"key": [1, yson_null]},
                 ):
-                    check_complex(lower_limit, upper_limit)
-                    check_complex(upper_limit, lower_limit)
+                    futures.append(executor.submit(check_complex, lower_limit, upper_limit))
+                    futures.append(executor.submit(check_complex, upper_limit, lower_limit))
+
+            for future in futures:
+                future.result()
 
 
 @enable_sequoia

@@ -23,7 +23,7 @@ from yt_commands import (
     assert_statistics, assert_statistics_v2, extract_statistic_v2,
     heal_exec_node,
     make_random_string, raises_yt_error, update_controller_agent_config,
-    remove_default_layer_path, update_scheduler_config,
+    update_scheduler_config,
     get_supported_erasure_codecs)
 
 from yt_operations_archive_helpers import get_job_from_archive
@@ -87,15 +87,15 @@ class TestSandboxPath(YTEnvSetup):
     }
 
     @authors("krasovav")
-    @pytest.mark.parametrize("has_root_fs", [False, True])
-    def test_sandbox_path(self, has_root_fs):
+    def test_sandbox_path(self):
         create("table", "//tmp/t_input")
         create("table", "//tmp/t_output")
-        write_table("//tmp/t_input", {"foo": "bar"})
-
-        if not has_root_fs:
-            # TODO(pogorelov): Remove rootless cases once every job has a root volume.
-            remove_default_layer_path()
+        write_table(
+            "//tmp/t_input",
+            {
+                "foo": "bar",
+            },
+        )
 
         op = map(
             command="[ -d tmpfs ] && findmnt -o FSTYPE -T tmpfs | grep tmpfs >&2",
@@ -950,7 +950,8 @@ class TestSandboxDiskUsage(YTEnvSetup):
     }
 
     @authors("abodrov")
-    def test_error_message(self):
+    @pytest.mark.parametrize("delay_before_report_result", [0, 5000])
+    def test_error_message(self, delay_before_report_result):
         update_nodes_dynamic_config({
             "exec_node": {
                 "slot_manager": {
@@ -959,19 +960,27 @@ class TestSandboxDiskUsage(YTEnvSetup):
             },
         })
 
-        with raises_yt_error("Disk usage overdraft occurred"):
-            run_test_vanilla(
-                track=True,
-                command=" ; ".join([
-                    "dd if=/dev/zero of=local_file  bs=2M  count=1; sleep 5",
-                ]),
-                task_patch={
-                    "disk_request": {
-                        "disk_space": 1000 ** 2,
-                    },
+        op = run_test_vanilla(
+            command=with_breakpoint("dd if=/dev/zero of=local_file bs=2M count=1; BREAKPOINT"),
+            task_patch={
+                "disk_request": {
+                    "disk_space": 1000 ** 2,
                 },
-                spec={"max_failed_job_count": 1},
-            )
+            },
+            spec={
+                "max_failed_job_count": 1,
+                "job_testing_options": {
+                    "delay_before_report_result": delay_before_report_result,
+                },
+            },
+        )
+        wait(lambda: op.get_job_count("failed") > 0 or op.get_job_count("aborted") > 0)
+        assert op.get_job_count("aborted") == 0
+
+        with raises_yt_error("Disk usage overdraft occurred"):
+            op.track()
+
+        assert op.get_job_count("failed") == 1
 
 ##################################################################
 
@@ -1364,8 +1373,7 @@ class TestArtifactCacheBypass(YTEnvSetup):
 
     @pytest.mark.skip("Disk quota cannot be applied in CI due to running in tmpfs")
     @authors("krasovav")
-    @pytest.mark.parametrize("has_root_volume", [True, False])
-    def test_insufficient_rootfs_for_files(self, has_root_volume):
+    def test_insufficient_rootfs_for_files(self):
         """
         Test that map operation fails when rootfs size is insufficient
         for copying files from file_paths with copy_files=true.
@@ -1377,7 +1385,12 @@ class TestArtifactCacheBypass(YTEnvSetup):
         # Create input and output tables
         create("table", "//tmp/t_input")
         create("table", "//tmp/t_output")
-        write_table("//tmp/t_input", {"foo": "bar"})
+        write_table(
+            "//tmp/t_input",
+            {
+                "foo": "bar",
+            },
+        )
 
         # Create a file that's larger than the rootfs we'll allocate.
         # File size: 20 MB
@@ -1397,9 +1410,6 @@ class TestArtifactCacheBypass(YTEnvSetup):
             },
         }
 
-        if not has_root_volume:
-            remove_default_layer_path()
-
         with raises_yt_error('Failed to build file "large_file" in sandbox "user": disk space limit is too small'):
             map(
                 command="cat",
@@ -1409,11 +1419,16 @@ class TestArtifactCacheBypass(YTEnvSetup):
                     "mapper": {
                         "copy_files": True,
                         "volumes": volumes,
-                        "job_volume_mounts": [{"volume_id": "root", "mount_path": "/"}],
+                        "job_volume_mounts": [
+                            {
+                                "volume_id": "root",
+                                "mount_path": "/",
+                            },
+                        ],
                         "file_paths": ["//tmp/large_file"],
                     },
                     "max_failed_job_count": 1,
-                }
+                },
             )
 
         # Verify that no slot location was disabled.
@@ -1426,8 +1441,7 @@ class TestArtifactCacheBypass(YTEnvSetup):
 
     @authors("yuryalekseev", "krasovav")
     @pytest.mark.parametrize("volume_type", ["tmpfs", "local_disk"])
-    @pytest.mark.parametrize("has_root_volume", [True, False])
-    def test_insufficient_non_root_volume_for_files(self, has_root_volume, volume_type):
+    def test_insufficient_non_root_volume_for_files(self, volume_type):
         """
         Test that map operation fails when non-root volume size is insufficient
         for copying files from file_paths with copy_files=true.
@@ -1439,7 +1453,12 @@ class TestArtifactCacheBypass(YTEnvSetup):
         # Create input and output tables
         create("table", "//tmp/t_input")
         create("table", "//tmp/t_output")
-        write_table("//tmp/t_input", {"foo": "bar"})
+        write_table(
+            "//tmp/t_input",
+            {
+                "foo": "bar",
+            },
+        )
 
         # Create a file that's larger than the non-root volume we'll allocate.
         # File size: 20 MB
@@ -1460,14 +1479,17 @@ class TestArtifactCacheBypass(YTEnvSetup):
             },
         }
 
-        non_root_path = "/slot/sandbox" if has_root_volume else "/sandbox"
-        job_volume_mounts = [{"volume_id": "non-root", "mount_path": non_root_path}]
-
-        if has_root_volume:
-            volumes["root"] = {}
-            job_volume_mounts.append({"volume_id": "root", "mount_path": "/"})
-        else:
-            remove_default_layer_path()
+        volumes["root"] = {}
+        job_volume_mounts = [
+            {
+                "volume_id": "non-root",
+                "mount_path": "/slot/sandbox",
+            },
+            {
+                "volume_id": "root",
+                "mount_path": "/",
+            },
+        ]
 
         with raises_yt_error(code=yt_error_codes.VolumeSizeLimitExceeded):
             map(
@@ -1482,7 +1504,7 @@ class TestArtifactCacheBypass(YTEnvSetup):
                         "file_paths": ["//tmp/large_file"],
                     },
                     "max_failed_job_count": 1,
-                }
+                },
             )
 
         # Verify that no slot location was disabled.
@@ -1607,7 +1629,7 @@ assert hashlib.sha256(data.encode()).hexdigest() == '{hash_}'
                         },
                     },
                     "job_common": {
-                        "job_prepare_time_limit": 5000,
+                        "job_prepare_time_limit": 30000,
                     },
                 },
             },
@@ -1618,7 +1640,7 @@ assert hashlib.sha256(data.encode()).hexdigest() == '{hash_}'
 
         from_barrier = self.write_log_barrier(self.get_node_address())
 
-        with raises_yt_error("Failed to prepare job within timeout"):
+        with raises_yt_error("Failed to prepare job within timeout") as errors:
             vanilla(
                 spec={
                     "tasks": {
@@ -1631,6 +1653,11 @@ assert hashlib.sha256(data.encode()).hexdigest() == '{hash_}'
                 },
             )
 
+        timeout_error = errors[0].find_matching_error(
+            predicate=lambda error: error.message == "Failed to prepare job within timeout",
+        )
+        assert timeout_error.attributes["job_phase"] == "preparing_artifacts"
+
         raw_events = self.wait_for_raw_events(
             count=2,
             from_barrier=from_barrier,
@@ -1638,7 +1665,9 @@ assert hashlib.sha256(data.encode()).hexdigest() == '{hash_}'
         )
 
         # One pipe's worth of data was transferred.
-        assert all(event['bytes'] == 65536 for event in raw_events)
+        # NB: Linux's default pipe capacity is 64 KiB, but it might be reduced to 8 KiB if
+        # pipe-user-pages-soft was exceeded.
+        assert all(event["bytes"] in (8192, 65536) for event in raw_events), raw_events
 
 
 class TestUserJobIsolation(YTEnvSetup):
@@ -3537,6 +3566,9 @@ class TestHealExecNode(YTEnvSetup):
                 "slot_manager": {
                     "enable_job_environment_resurrection": True
                 },
+                "job_controller": {
+                    "job_proxy_build_info_update_period": 1000,
+                },
                 "scheduler_connector": {
                     "heartbeat_executor": {
                         "period": 200,  # 200 msec
@@ -4103,12 +4135,14 @@ class TestIdleSlots(YTEnvSetup):
         op = self._run_idle_operation(cpu_limit=1, breakpoint_id="1")
 
         wait_breakpoint(op, "1")
-        job_id, _ = self._get_job_info(op)
+        job_id, node = self._get_job_info(op)
         release_breakpoint("1")
         op.track()
         assert self._get_actual_cpu_policy(op, job_id) == "idle"
 
         self._update_cpu_fraction(fraction=0.04)
+        # Applied dynamic config does not imply the job environment has recomputed its idle CPU limit.
+        wait(lambda: get(f"//sys/cluster_nodes/{node}/orchid/exec_node/slot_manager/idle_cpu_limit") < 1)
         op = self._run_idle_operation(cpu_limit=1, breakpoint_id="2")
         wait_breakpoint(op, "2")
         job_id, _ = self._get_job_info(op)

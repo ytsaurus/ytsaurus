@@ -312,7 +312,7 @@ void TDqManager::Start()
 
         if (!rmOptions.Files.empty()) {
             // uploader
-            rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + ToString(GetProgramCommitId());
+            rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + GetProgramHash();
             rmOptions.LockName = TString("ytuploader.") + rmOptions.YtBackend.GetClusterName();
             rmOptions.Counters = MetricsRegistry_->GetSensors()->GetSubgroup("counters", "uploader");
             ActorSystem_->Register(CreateResourceUploader(rmOptions, Coordinator_));
@@ -347,7 +347,7 @@ void TDqManager::Start()
                 rmOptions.Files.pop_back(); // don't need lite version for operation start
             }
             rmOptions.LockName = TString("ytrm.") + rmOptions.YtBackend.GetClusterName();
-            rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + ToString(GetProgramCommitId());
+            rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + GetProgramHash();
             rmOptions.Counters = MetricsRegistry_->GetSensors()->GetSubgroup("counters", "ytrm")->GetSubgroup("ytname", rmOptions.YtBackend.GetClusterName());
             rmOptions.ForceIPv4 = Config_->UseIPv4;
             rmOptions.AddressResolverConfig = ConvertToYsonString(Config_->AddressResolver, EYsonFormat::Text);

@@ -1,17 +1,23 @@
-from base import ClickHouseTestBase, Clique, enable_sequoia
+from base import ClickHouseTestBase, Clique, enable_sequoia, with_tablet_cell
 
 from yt_commands import (authors, abort_transaction, create, exists, lock, read_table, start_transaction,
-                         sync_unmount_table, get, alter_table, write_table, print_debug, raises_yt_error)
+                         sync_unmount_table, unmount_table, get, alter_table, write_table,
+                         print_debug, raises_yt_error, update_nodes_dynamic_config)
 
 from yt.common import wait, update
 
 import yt.yson as yson
 
+from contextlib import ExitStack
 from pathlib import Path
 import time
 
+import pytest
+
 
 class TestQueryLog(ClickHouseTestBase):
+    NUM_TEST_PARTITIONS = 3
+
     @staticmethod
     def _get_query_log_patch(root_dir=None, max_rows_to_keep=None, log_queries=True):
         return {
@@ -32,7 +38,7 @@ class TestQueryLog(ClickHouseTestBase):
             },
         }
 
-    @authors("dakovalkov")
+    @authors("ivanzhukov", "dakovalkov")
     def test_query_log_rotation(self):
         with Clique(1, config_patch=self._get_query_log_patch(max_rows_to_keep=10)) as clique:
             for i in range(11):
@@ -43,7 +49,8 @@ class TestQueryLog(ClickHouseTestBase):
                 log_size = len(clique.make_query("select query_id from system.query_log"))
                 assert 0 < log_size and log_size <= 10
 
-    @authors("dakovalkov")
+    @with_tablet_cell
+    @authors("ivanzhukov", "dakovalkov")
     def test_query_log_exporter_simple(self):
         root_dir = "//tmp/exporter"
 
@@ -63,7 +70,47 @@ class TestQueryLog(ClickHouseTestBase):
             wait(lambda: get(table_path + "/@tablet_state") == "mounted")
             wait(lambda: {"query_id": query_id} in read_table(table_path + "{query_id}"))
 
-    @authors("dakovalkov")
+    @with_tablet_cell
+    @authors("buyval01")
+    def test_query_log_exporter_unmounting(self):
+        root_dir = "//tmp/exporter"
+        create("map_node", root_dir)
+        table_path = root_dir + "/query_log/0"
+        patch = self._get_query_log_patch(root_dir, log_queries=False)
+
+        with ExitStack() as stack:
+            try:
+                update_nodes_dynamic_config({"tablet_node": {"store_flusher": {"enable": False}}})
+                with Clique(1, config_patch=patch) as clique:
+                    query_id = clique.make_query(
+                        "select queryID() as query_id", settings={"log_queries": 1},
+                    )[0]["query_id"]
+                    wait(lambda: exists(table_path))
+                    wait(lambda: get(table_path + "/@tablet_state") == "mounted")
+                    wait(lambda: {"query_id": query_id} in read_table(table_path + "{query_id}"))
+
+                unmount_table(table_path)
+                wait(lambda: get(table_path + "/@tablets/0/state") == "unmounting")
+
+                clique = stack.enter_context(Clique(1, config_patch=patch))
+                query_id = clique.make_query(
+                    "select queryID() as query_id", settings={"log_queries": 1},
+                )[0]["query_id"]
+                mount_retries = clique.get_profiler().counter(
+                    "system_log_table_exporter/mount_retry_count",
+                    tags={"table_name": "query_log"},
+                )
+                wait(lambda: mount_retries.get(default=0) > 0)
+                assert get(table_path + "/@tablets/0/state") == "unmounting"
+            finally:
+                update_nodes_dynamic_config({"tablet_node": {"store_flusher": {"enable": True}}})
+
+            wait(lambda: get(table_path + "/@tablet_state") == "mounted")
+            wait(lambda: {"query_id": query_id} in read_table(table_path + "{query_id}"))
+
+    @with_tablet_cell
+    @authors("ivanzhukov", "dakovalkov")
+    @pytest.mark.timeout(120)
     def test_change_log_version(self):
         root_dir = "//tmp/exporter"
         create("map_node", root_dir)
@@ -114,7 +161,8 @@ class TestQueryLog(ClickHouseTestBase):
             wait(lambda: exists(table_path_2))
             assert get(table_path_2 + "/@tablet_count") == 2
 
-    @authors("dakovalkov")
+    @with_tablet_cell
+    @authors("ivanzhukov", "dakovalkov")
     def test_log_table_extender(self):
         root_dir = "//tmp/exporter"
         create("map_node", root_dir)
@@ -162,7 +210,8 @@ class TestQueryLog(ClickHouseTestBase):
             assert 'storage_subquery' in secondary_query_entry["chyt_query_statistics"]
             assert 'secondary_query_source' in secondary_query_entry["chyt_query_statistics"]
 
-    @authors("a-dyu")
+    @with_tablet_cell
+    @authors("ivanzhukov", "a-dyu")
     def test_http_header_logs(self):
         root_dir = "//tmp/exporter"
         create("map_node", root_dir)
@@ -207,7 +256,8 @@ class TestQueryLog(ClickHouseTestBase):
         assert get_headers(query_headers, "X-Clickhouse-User") is None
         assert get_headers(query_headers, "Allowed-Header") == "some value"
 
-    @authors("buyval01")
+    @with_tablet_cell
+    @authors("ivanzhukov", "buyval01")
     def test_multiple_instances(self):
         create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
         write_table("//tmp/t", [{"a": 1}])
@@ -222,7 +272,7 @@ class TestQueryLog(ClickHouseTestBase):
             wait(lambda: get(table_path + "/@tablet_state") == "mounted")
             assert not read_table(table_path)
 
-            sync_unmount_table(table_path)
+            unmount_table(table_path)
 
             result = clique.make_query(
                 'select a from "//tmp/t" order by a',
@@ -247,7 +297,8 @@ class TestQueryLog(ClickHouseTestBase):
             assert len([r for r in query_log_rows if match(r, filter, 1)]) == 1
             assert len([r for r in query_log_rows if match(r, filter, 0)]) == 2
 
-    @authors("denmogielevec")
+    @with_tablet_cell
+    @authors("ivanzhukov", "denmogielevec")
     def test_failed_statistics(self):
         create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
         write_table("//tmp/t", [{"a": 1}])
@@ -268,7 +319,8 @@ class TestQueryLog(ClickHouseTestBase):
             for row in rows:
                 assert yson.dumps(row["chyt_query_statistics"]) != b'#'
 
-    @authors("denmogielevec")
+    @with_tablet_cell
+    @authors("ivanzhukov", "denmogielevec")
     def test_output_tables(self):
         create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
         write_table("//tmp/t", [{"a": 1}])
@@ -279,7 +331,8 @@ class TestQueryLog(ClickHouseTestBase):
             for row in rows:
                 assert row["chyt_query_runtime_variables"]["output_table"] == 'YT.`//tmp/t`'
 
-    @authors("buyval01")
+    @with_tablet_cell
+    @authors("ivanzhukov", "buyval01")
     def test_secondary_query_runtime_variables(self):
         create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
         write_table("//tmp/t", [{"a": 1}])
@@ -301,7 +354,8 @@ class TestQueryLog(ClickHouseTestBase):
                 assert key in secondary_rows[0]['chyt_query_runtime_variables']
                 assert secondary_rows[0]['chyt_query_runtime_variables'][key] == value
 
-    @authors("buyval01")
+    @with_tablet_cell
+    @authors("ivanzhukov", "buyval01")
     def test_log_table_is_created_by_leader(self):
         clique = Clique(
             1,
@@ -331,7 +385,8 @@ class TestQueryLog(ClickHouseTestBase):
             )[0]["query_id"]
             wait(lambda: {"query_id": query_id} in read_table(clique.query_log_table_path + "{query_id}"))
 
-    @authors("denmogilevec")
+    @with_tablet_cell
+    @authors("ivanzhukov", "denmogilevec")
     def test_insert_statistics(self):
         create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
         with Clique(1, export_query_log=True) as clique:

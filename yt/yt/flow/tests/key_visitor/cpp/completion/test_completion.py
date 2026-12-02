@@ -20,6 +20,63 @@ class Test(KeyVisitorTestBase):
     def _reviser_partition_states(self):
         return self.partition_states("reviser_like")
 
+    @pytest.mark.authors(["mikari"])
+    @pytest.mark.parametrize("timestamp_format", ["seconds", "milli_seconds"])
+    def test_external_timestamp_filter_on_final_pass(self, timestamp_format):
+        self.run_yt_sync(with_external_state=True)
+        self.client.insert_rows(
+            self.user_state,
+            [
+                {"key": "old_negative", "payload": "old", "visit_index": -1},
+                {"key": "old_positive", "payload": "old", "visit_index": 10},
+                {"key": "future", "payload": "future", "visit_index": 2**62},
+                {"key": "missing", "payload": "missing"},
+            ],
+        )
+        config = get_yson_config(
+            self.prepare_pipeline_keyvisitor_only_config(period_ms=1000, desired_partition_count=1, finite=True)
+        )
+        computation = config["spec"]["computations"]["reviser_like"]
+        computation["external_state_managers"]["/user-state"]["timestamp"] = {
+            "column": "visit_index",
+            "format": timestamp_format,
+        }
+        computation["key_visitor_streams"]["visit_iter"]["time_filter"] = {"time_type": "current_time"}
+        config["dynamic_spec"]["computations"]["reviser_like"]["key_visitor_streams"]["visit_iter"][
+            "max_scan_rows_per_iteration"
+        ] = 2
+        path = self.dump_config_to_log_dir(config, "timestamp_filter.yson")
+        with self.start_flow_process_federation(
+            binary_path=pipeline_binary("pipeline_keyvisitor_only"),
+            pipeline_binary_args={"--config": path},
+        ):
+            self.wait_pipeline_state("completed", timeout=240)
+            assert {row["key"] for row in self.get_output()} == {"old_negative", "old_positive", "missing"}
+
+    @pytest.mark.authors(["mikari"])
+    def test_external_timestamp_filter_invalid_schema_fails_job(self):
+        self.run_yt_sync(with_external_state=True)
+        config = get_yson_config(
+            self.prepare_pipeline_keyvisitor_only_config(period_ms=1000, desired_partition_count=1)
+        )
+        computation = config["spec"]["computations"]["reviser_like"]
+        computation["external_state_managers"]["/user-state"]["timestamp"] = {"column": "payload"}
+        computation["key_visitor_streams"]["visit_iter"]["time_filter"] = {"time_type": "current_time"}
+        with self.start_flow_process_federation(
+            binary_path=pipeline_binary("pipeline_keyvisitor_only"),
+            pipeline_binary_args={"--config": self.dump_config_to_log_dir(config, "invalid_timestamp.yson")},
+        ):
+
+            def job_failed():
+                partitions = self.client.get_flow_view(
+                    self.pipeline_path, view_path="/ephemeral_state/partitions", cache=False
+                )
+                return any(
+                    "must have an integer type" in str(p.get("previous_job_fail_error")) for p in partitions.values()
+                )
+
+            wait(job_failed, timeout=120, ignore_exceptions=True)
+
     # A computation whose only work-source is key_visitor_streams (no inputs, no
     # sources) must be accepted, range-partitioned into the requested count, and
     # produce a visit per key seeded directly into the external state. Standalone,

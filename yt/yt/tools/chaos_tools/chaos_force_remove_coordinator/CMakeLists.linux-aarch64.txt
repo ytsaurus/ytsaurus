@@ -21,7 +21,7 @@ target_link_libraries(chaos_force_remove_coordinator PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   yt-yt-ytlib
 )
 

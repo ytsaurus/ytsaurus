@@ -7,6 +7,7 @@
 #include <contrib/ydb/library/yql/dq/comp_nodes/ut/join_perf/construct_join_graph.h>
 #include <contrib/ydb/library/yql/dq/comp_nodes/dq_block_hash_join.h>
 #include <contrib/ydb/library/yql/dq/comp_nodes/dq_join_common.h>
+#include <yql/essentials/minikql/codegen/codegen.h>
 #include <yql/essentials/minikql/comp_nodes/ut/mkql_computation_node_ut.h>
 #include <yql/essentials/minikql/computation/mock_spiller_factory_ut.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
@@ -14,8 +15,7 @@
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 
-// MiniKQL filters the true twin under sanitizers because that variant normally enables LLVM.
-// BlockJoin is not an LLVM toggle, so use the generic YDB helper that registers both variants.
+// BlockJoin is not an LLVM toggle; register both twins under sanitizers.
 #undef Y_UNIT_TEST_TWIN
 #undef Y_UNIT_TEST_QUAD
 #include <contrib/ydb/library/testlib/helpers.h>
@@ -24,9 +24,8 @@
 
 #include <bit>
 #include <limits>
+#include <map>
 #include <numeric>
-
-#include <util/system/cpu_id.h>
 
 namespace NKikimr::NMiniKQL {
 
@@ -85,7 +84,7 @@ struct TJoinTestData {
 void FilterRenamesForSemiAndOnlyJoins(TJoinTestData& td) {
     std::erase_if(td.Renames, [&](const auto& indexAndSide) {
         return RightSemiOrOnly(td.Kind) && indexAndSide.Side == EJoinSide::kLeft ||
-               LeftSemiOrOnly(td.Kind) && indexAndSide.Side == EJoinSide::kRight;
+               LeftSemiOrOnly(td.Kind) && !td.JoinSettings.Mark && indexAndSide.Side == EJoinSide::kRight;
     });
 }
 
@@ -273,6 +272,40 @@ TJoinTestData EmptyRightInnerTestData() {
     td.Result =
         ConvertVectorsToTuples(setup, expectedKeysLeft, expectedValuesLeft, expectedKeysRight, expectedValuesRight);
 
+    td.Kind = EJoinKind::Left;
+    return td;
+}
+
+[[maybe_unused]] TJoinTestData LeftJoinNullColumnTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TProgramBuilder& pb = *setup.PgmBuilder;
+    TType* keyType = pb.NewDataType(NUdf::TDataType<ui64>::Id);
+    TType* nullType = pb.NewNullType();
+    TType* optKeyType = pb.NewOptionalType(keyType);
+
+    const auto key = [&](ui64 value) { return pb.NewDataLiteral<ui64>(value); };
+    const auto optKey = [&](std::optional<ui64> value) {
+        return value ? pb.NewOptional(key(*value)) : pb.NewEmptyOptional(optKeyType);
+    };
+    const auto makeList = [&](TType* rowType, TRuntimeNode::TList items) {
+        const auto list = pb.NewList(rowType, items);
+        return TypeAndValue{list.GetStaticType(), setup.BuildGraph(list)->GetValue()};
+    };
+
+    td.Left = makeList(pb.NewTupleType({keyType, keyType}), {
+        pb.NewTuple({key(1), key(10)}),
+        pb.NewTuple({key(2), key(20)}),
+    });
+    td.Right = makeList(pb.NewTupleType({keyType, nullType}), {
+        pb.NewTuple({key(1), pb.NewNull()}),
+        pb.NewTuple({key(1), pb.NewNull()}),
+    });
+    td.Result = makeList(pb.NewTupleType({keyType, keyType, optKeyType, nullType}), {
+        pb.NewTuple({key(1), key(10), optKey(1), pb.NewNull()}),
+        pb.NewTuple({key(1), key(10), optKey(1), pb.NewNull()}),
+        pb.NewTuple({key(2), key(20), optKey(std::nullopt), pb.NewNull()}),
+    });
     td.Kind = EJoinKind::Left;
     return td;
 }
@@ -870,6 +903,476 @@ TJoinTestData SerializedListKeySpillingTestData() {
     auto td = LeftSemiOrOnlySpillingTestData(EJoinKind::LeftOnly);
     td.JoinSettings.BuildSide = NMiniKQL::EBuildSide::Left;
     return td;
+}
+
+void AsMarkJoin(TJoinTestData& td, TVector<ui32> markKeys) {
+    td.Kind = EJoinKind::LeftSemi;
+    td.JoinSettings.Mark = true;
+    td.JoinSettings.MarkKeys = std::move(markKeys);
+}
+
+TJoinTestData MarkJoinTwoValuedTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftKeys = {1, 2, 3, 4, 4};
+    TVector<TString> leftValues = {"a", "b", "c", "d", "e"};
+    TVector<ui64> rightKeys = {2, 4, 4, 6};
+
+    TVector<std::optional<bool>> expectedMarks = {false, true, false, true, true};
+
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftValues);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys);
+    td.Result = ConvertVectorsToTuples(setup, leftKeys, leftValues, expectedMarks);
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    AsMarkJoin(td, {});
+    return td;
+}
+
+TJoinTestData MarkJoinThreeValuedTestData(bool rightHasNull) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<std::optional<ui64>> leftKeys = {1, 2, std::nullopt, 5, 2};
+    TVector<ui64> leftIds = {1, 2, 3, 4, 5};
+    TVector<std::optional<ui64>> rightKeys = {2, 7};
+    if (rightHasNull) {
+        rightKeys.push_back(std::nullopt);
+    }
+
+    const std::optional<bool> unknown = std::nullopt;
+    const std::optional<bool> missing = rightHasNull ? unknown : std::optional<bool>(false);
+    TVector<std::optional<bool>> expectedMarks = {missing, true, unknown, missing, true};
+
+    td.Left = ConvertVectorsToTuples(setup, leftIds, leftKeys);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys);
+    td.Result = ConvertVectorsToTuples(setup, leftIds, leftKeys, expectedMarks);
+    td.LeftKeyColmns = {1};
+    td.RightKeyColmns = {0};
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    AsMarkJoin(td, {0});
+    return td;
+}
+
+TJoinTestData MarkJoinTaggedKeyTestData() {
+    auto td = MarkJoinThreeValuedTestData(false);
+    TProgramBuilder& pb = *td.Setup->PgmBuilder;
+    const auto tagColumn = [&](TType* listType, ui32 column) {
+        const auto elements = AS_TYPE(TTupleType, AS_TYPE(TListType, listType)->GetItemType())->GetElements();
+        TVector<TType*> types(elements.begin(), elements.end());
+        types[column] = pb.NewTaggedType(types[column], "key");
+        return pb.NewListType(pb.NewTupleType(types));
+    };
+    td.Left.Type = tagColumn(td.Left.Type, 1);
+    td.Right.Type = tagColumn(td.Right.Type, 0);
+    td.Result.Type = tagColumn(td.Result.Type, 1);
+    return td;
+}
+
+TJoinTestData MarkJoinEmptyRightTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<std::optional<ui64>> leftKeys = {1, std::nullopt};
+    TVector<std::optional<ui64>> rightKeys;
+
+    TVector<std::optional<bool>> expectedMarks = {false, false};
+
+    td.Left = ConvertVectorsToTuples(setup, leftKeys);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys);
+    td.Result = ConvertVectorsToTuples(setup, leftKeys, expectedMarks);
+    td.Renames = {{0, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    AsMarkJoin(td, {0});
+    return td;
+}
+
+TJoinTestData MarkJoinCorrelatedTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<TString> leftValues = {"a", "b", "c", "d", "e", "f", "g", "h"};
+    TVector<ui64> leftGroups = {1, 1, 1, 2, 2, 2, 3, 3};
+    TVector<std::optional<ui64>> leftKeys = {10, 20, std::nullopt, 20, 30, std::nullopt, std::nullopt, 10};
+
+    TVector<ui64> rightGroups = {1, 2, 2};
+    TVector<std::optional<ui64>> rightKeys = {10, 20, std::nullopt};
+
+    const std::optional<bool> unknown = std::nullopt;
+    TVector<std::optional<bool>> expectedMarks = {true, false, unknown, true, unknown, unknown, false, false};
+
+    td.Left = ConvertVectorsToTuples(setup, leftValues, leftGroups, leftKeys);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightGroups);
+    td.Result = ConvertVectorsToTuples(setup, leftValues, leftGroups, leftKeys, expectedMarks);
+    td.LeftKeyColmns = {2, 1};
+    td.RightKeyColmns = {0, 1};
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {2, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    AsMarkJoin(td, {0});
+    return td;
+}
+
+TJoinTestData MarkJoinCorrelatedRequiredProbeTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftGroups = {1, 1, 2, 2, 3};
+    TVector<ui64> leftKeys = {10, 20, 10, 30, 10};
+
+    TVector<ui64> rightGroups = {1, 1, 2};
+    TVector<std::optional<ui64>> rightKeys = {10, std::nullopt, 30};
+
+    TVector<std::optional<bool>> expectedMarks = {true, std::nullopt, false, true, false};
+
+    td.Left = ConvertVectorsToTuples(setup, leftGroups, leftKeys);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightGroups);
+    td.Result = ConvertVectorsToTuples(setup, leftGroups, leftKeys, expectedMarks);
+    td.LeftKeyColmns = {1, 0};
+    td.RightKeyColmns = {0, 1};
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    AsMarkJoin(td, {0});
+    return td;
+}
+
+TJoinTestData MarkJoinCorrelatedEqualNullsTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<std::optional<ui64>> leftGroups = {std::nullopt, std::nullopt, 1, std::nullopt, 2};
+    TVector<std::optional<TString>> leftKeys = {"x", "y", "z", std::nullopt, std::nullopt};
+
+    TVector<std::optional<ui64>> rightGroups = {std::nullopt, 1};
+    TVector<std::optional<TString>> rightKeys = {"x", std::nullopt};
+
+    const std::optional<bool> unknown = std::nullopt;
+    TVector<std::optional<bool>> expectedMarks = {true, false, unknown, unknown, false};
+
+    td.Left = ConvertVectorsToTuples(setup, leftGroups, leftKeys);
+    td.Right = ConvertVectorsToTuples(setup, rightGroups, rightKeys);
+    td.Result = ConvertVectorsToTuples(setup, leftGroups, leftKeys, expectedMarks);
+    td.LeftKeyColmns = {0, 1};
+    td.RightKeyColmns = {0, 1};
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    td.JoinSettings.EqualNullsKeys = {0};
+    AsMarkJoin(td, {1});
+    return td;
+}
+
+TJoinTestData MarkJoinBigStringGroupsTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    const TString longPrefix(300, 'p');
+    TVector<TString> leftGroups = {longPrefix + "a", longPrefix + "a", longPrefix + "b", longPrefix + "c"};
+    TVector<std::optional<ui64>> leftKeys = {1, 2, 2, 3};
+
+    TVector<TString> rightGroups = {longPrefix + "a", longPrefix + "b", longPrefix + "b"};
+    TVector<std::optional<ui64>> rightKeys = {1, 5, std::nullopt};
+
+    const std::optional<bool> unknown = std::nullopt;
+    TVector<std::optional<bool>> expectedMarks = {true, false, unknown, false};
+
+    td.Left = ConvertVectorsToTuples(setup, leftGroups, leftKeys);
+    td.Right = ConvertVectorsToTuples(setup, rightGroups, rightKeys);
+    td.Result = ConvertVectorsToTuples(setup, leftGroups, leftKeys, expectedMarks);
+    td.LeftKeyColmns = {0, 1};
+    td.RightKeyColmns = {0, 1};
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    AsMarkJoin(td, {1});
+    return td;
+}
+
+TJoinTestData MarkJoinSpillingTestData(bool rightHasNull = false) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+
+    constexpr int leftSize = 200000;
+    TVector<std::optional<ui64>> leftKeys(leftSize);
+    TVector<ui64> leftValues(leftSize);
+    for (int i = 0; i < leftSize; ++i) {
+        if (i % 10 != 9) {
+            leftKeys[i] = i;
+        }
+        leftValues[i] = i * 3;
+    }
+
+    constexpr int rightSize = 100000;
+    TVector<std::optional<ui64>> rightKeys(rightSize);
+    for (int i = 0; i < rightSize; ++i) {
+        rightKeys[i] = 2 * i;
+    }
+    const ui64 maxRightKey = 2 * (rightSize - 1);
+    if (rightHasNull) {
+        rightKeys.push_back(std::nullopt);
+    }
+
+    TVector<std::optional<bool>> expectedMarks(leftSize);
+    for (int i = 0; i < leftSize; ++i) {
+        if (leftKeys[i]) {
+            const bool found = *leftKeys[i] % 2 == 0 && *leftKeys[i] <= maxRightKey;
+            if (found || !rightHasNull) {
+                expectedMarks[i] = found;
+            }
+        }
+    }
+
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftValues);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys);
+    td.Result = ConvertVectorsToTuples(setup, leftKeys, leftValues, expectedMarks);
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    AsMarkJoin(td, {0});
+
+    constexpr int packedTupleSize = 2 * 8 + 5;
+    constexpr ui64 joinMemory = packedTupleSize * static_cast<ui64>(0.3 * leftSize);
+    td.JoinMemoryConstraint = joinMemory;
+    return td;
+}
+
+TJoinTestData MarkJoinCorrelatedSpillingTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+
+    constexpr ui64 leftGroupsNum = 4000;
+    constexpr ui64 rightGroupsNum = 3000;
+    constexpr int rightSize = 100000;
+    const auto groupHasNull = [](ui64 group) {
+        return group < rightGroupsNum && group % 5 == 0;
+    };
+
+    TVector<std::optional<ui64>> rightKeys;
+    TVector<ui64> rightGroups;
+    for (int i = 0; i < rightSize; ++i) {
+        rightKeys.push_back(i);
+        rightGroups.push_back(i % rightGroupsNum);
+    }
+    for (ui64 group = 0; group < rightGroupsNum; ++group) {
+        if (groupHasNull(group)) {
+            rightKeys.push_back(std::nullopt);
+            rightGroups.push_back(group);
+        }
+    }
+
+    constexpr int leftSize = 200000;
+    TVector<ui64> leftValues(leftSize);
+    TVector<ui64> leftGroups(leftSize);
+    TVector<std::optional<ui64>> leftKeys(leftSize);
+    TVector<std::optional<bool>> expectedMarks(leftSize);
+    for (int i = 0; i < leftSize; ++i) {
+        const ui64 group = i % leftGroupsNum;
+        leftValues[i] = i * 3;
+        leftGroups[i] = group;
+        if (i % 10 != 9) {
+            leftKeys[i] = i;
+        }
+        const bool groupExists = group < rightGroupsNum;
+        if (leftKeys[i] && *leftKeys[i] < rightSize && *leftKeys[i] % rightGroupsNum == group) {
+            expectedMarks[i] = true;
+        } else if (groupExists && (!leftKeys[i] || groupHasNull(group))) {
+            expectedMarks[i] = std::nullopt;
+        } else {
+            expectedMarks[i] = false;
+        }
+    }
+
+    td.Left = ConvertVectorsToTuples(setup, leftValues, leftGroups, leftKeys);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightGroups);
+    td.Result = ConvertVectorsToTuples(setup, leftValues, leftGroups, leftKeys, expectedMarks);
+    td.LeftKeyColmns = {2, 1};
+    td.RightKeyColmns = {0, 1};
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {2, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    AsMarkJoin(td, {0});
+
+    constexpr int packedTupleSize = 3 * 8 + 5;
+    constexpr ui64 joinMemory = packedTupleSize * static_cast<ui64>(0.3 * leftSize);
+    td.JoinMemoryConstraint = joinMemory;
+    return td;
+}
+
+using TMarkKeyRow = TVector<std::optional<ui64>>;
+
+std::optional<bool> ReferenceMark(const TMarkKeyRow& probe, const TVector<const TMarkKeyRow*>& group,
+                                  const TVector<ui32>& markKeys) {
+    bool unknown = false;
+    for (const TMarkKeyRow* build : group) {
+        bool rowFalse = false;
+        bool rowUnknown = false;
+        for (ui32 key : markKeys) {
+            if (!probe[key] || !(*build)[key]) {
+                rowUnknown = true;
+            } else if (*probe[key] != *(*build)[key]) {
+                rowFalse = true;
+            }
+        }
+        if (rowFalse) {
+            continue;
+        }
+        if (!rowUnknown) {
+            return true;
+        }
+        unknown = true;
+    }
+    return unknown ? std::nullopt : std::optional<bool>(false);
+}
+
+TVector<std::optional<bool>> ReferenceMarks(const TVector<TMarkKeyRow>& probe, const TVector<TMarkKeyRow>& build,
+                                            const TVector<ui32>& markKeys, const TVector<ui32>& equalNullsKeys) {
+    const auto isMark = [&](ui32 key) {
+        return std::find(markKeys.begin(), markKeys.end(), key) != markKeys.end();
+    };
+    const auto isEqualNulls = [&](ui32 key) {
+        return std::find(equalNullsKeys.begin(), equalNullsKeys.end(), key) != equalNullsKeys.end();
+    };
+    const auto groupOf = [&](const TMarkKeyRow& row) -> std::optional<TMarkKeyRow> {
+        TMarkKeyRow group;
+        for (ui32 key = 0; key < row.size(); ++key) {
+            if (isMark(key)) {
+                continue;
+            }
+            if (!row[key] && !isEqualNulls(key)) {
+                return std::nullopt;
+            }
+            group.push_back(row[key]);
+        }
+        return group;
+    };
+    std::map<TMarkKeyRow, TVector<const TMarkKeyRow*>> groups;
+    for (const auto& row : build) {
+        if (auto group = groupOf(row)) {
+            groups[*group].push_back(&row);
+        }
+    }
+    TVector<std::optional<bool>> marks;
+    for (const auto& row : probe) {
+        const auto group = groupOf(row);
+        const auto it = group ? groups.find(*group) : groups.end();
+        marks.push_back(it == groups.end() ? std::optional<bool>(false) : ReferenceMark(row, it->second, markKeys));
+    }
+    return marks;
+}
+
+TJoinTestData MarkJoinMultiKeyTestData(bool rightHasNull) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftIds = {1, 2, 3, 4, 5, 6, 7};
+    TVector<std::optional<ui64>> leftA = {1, 1, std::nullopt, 9, 1, std::nullopt, 3};
+    TVector<std::optional<ui64>> leftB = {2, std::nullopt, 7, std::nullopt, 7, std::nullopt, 9};
+    TVector<std::optional<ui64>> rightC = {1, 5};
+    TVector<std::optional<ui64>> rightD = {2, 7};
+    if (rightHasNull) {
+        rightC.push_back(3);
+        rightD.push_back(std::nullopt);
+    }
+
+    const std::optional<bool> unknown = std::nullopt;
+    TVector<std::optional<bool>> expectedMarks = {true, unknown, unknown, false, false, unknown,
+                                                  rightHasNull ? unknown : std::optional<bool>(false)};
+
+    td.Left = ConvertVectorsToTuples(setup, leftIds, leftA, leftB);
+    td.Right = ConvertVectorsToTuples(setup, rightC, rightD);
+    td.Result = ConvertVectorsToTuples(setup, leftIds, leftA, leftB, expectedMarks);
+    td.LeftKeyColmns = {1, 2};
+    td.RightKeyColmns = {0, 1};
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {2, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    AsMarkJoin(td, {0, 1});
+    return td;
+}
+
+struct TMarkJoinRandomCase {
+    int LeftRows = 0;
+    int RightRows = 0;
+    ui64 Groups = 0;
+    ui64 Values = 0;
+    int NullPercent = 0;
+    bool EqualNullsGroup = false;
+    bool TwoMarks = false;
+    bool Spilling = false;
+};
+
+TJoinTestData MarkJoinRandomTestData(const TMarkJoinRandomCase& testCase) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    ui64 state = 0x9E3779B97F4A7C15ull;
+    const auto next = [&]() {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return state >> 33;
+    };
+    const auto value = [&](ui64 range) -> std::optional<ui64> {
+        if (static_cast<int>(next() % 100) < testCase.NullPercent) {
+            return std::nullopt;
+        }
+        return next() % range;
+    };
+    const bool correlated = testCase.Groups > 0;
+    const bool twoMarks = !correlated || testCase.TwoMarks;
+    const auto makeRows = [&](int count) {
+        TVector<TMarkKeyRow> rows;
+        for (int i = 0; i < count; ++i) {
+            TMarkKeyRow row;
+            row.push_back(correlated ? value(testCase.Groups) : value(testCase.Values));
+            row.push_back(value(testCase.Values));
+            if (correlated && twoMarks) {
+                row.push_back(value(testCase.Values));
+            }
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    };
+    const TVector<TMarkKeyRow> left = makeRows(testCase.LeftRows);
+    const TVector<TMarkKeyRow> right = makeRows(testCase.RightRows);
+    TVector<ui32> markKeys = correlated ? TVector<ui32>{1} : TVector<ui32>{0, 1};
+    if (correlated && twoMarks) {
+        markKeys = {1, 2};
+    }
+    const TVector<ui32> equalNullsKeys = testCase.EqualNullsGroup ? TVector<ui32>{0} : TVector<ui32>{};
+    const auto expectedMarks = ReferenceMarks(left, right, markKeys, equalNullsKeys);
+
+    const auto column = [](const TVector<TMarkKeyRow>& rows, ui32 index) {
+        TVector<std::optional<ui64>> values;
+        for (const auto& row : rows) {
+            values.push_back(row[index]);
+        }
+        return values;
+    };
+    TVector<ui64> leftIds(testCase.LeftRows);
+    std::iota(leftIds.begin(), leftIds.end(), 0);
+    if (correlated && twoMarks) {
+        td.Left = ConvertVectorsToTuples(setup, leftIds, column(left, 0), column(left, 1), column(left, 2));
+        td.Right = ConvertVectorsToTuples(setup, column(right, 0), column(right, 1), column(right, 2));
+        td.Result = ConvertVectorsToTuples(setup, leftIds, column(left, 0), column(left, 1), column(left, 2),
+                                           expectedMarks);
+        td.LeftKeyColmns = {1, 2, 3};
+        td.RightKeyColmns = {0, 1, 2};
+        td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {2, EJoinSide::kLeft},
+                      {3, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    } else {
+        td.Left = ConvertVectorsToTuples(setup, leftIds, column(left, 0), column(left, 1));
+        td.Right = ConvertVectorsToTuples(setup, column(right, 0), column(right, 1));
+        td.Result = ConvertVectorsToTuples(setup, leftIds, column(left, 0), column(left, 1), expectedMarks);
+        td.LeftKeyColmns = {1, 2};
+        td.RightKeyColmns = {0, 1};
+        td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {2, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    }
+    td.JoinSettings.EqualNullsKeys = equalNullsKeys;
+    AsMarkJoin(td, markKeys);
+    if (testCase.Spilling) {
+        td.JoinMemoryConstraint = 1_MB;
+        td.ExpectsSpilling = true;
+    }
+    return td;
+}
+
+TMarkJoinRandomCase MarkJoinCorrelatedCase(bool spilling, bool twoMarks = false) {
+    return {.LeftRows = 20000, .RightRows = 8000, .Groups = 500, .Values = 40, .NullPercent = 15,
+            .TwoMarks = twoMarks, .Spilling = spilling};
+}
+
+TMarkJoinRandomCase MarkJoinBigGroupsCase(bool spilling, bool twoMarks = false) {
+    return {.LeftRows = 20000, .RightRows = 8000, .Groups = 3, .Values = 3000, .NullPercent = 5,
+            .TwoMarks = twoMarks, .Spilling = spilling};
+}
+
+TMarkJoinRandomCase MarkJoinEqualNullsGroupCase(bool spilling, bool twoMarks = false) {
+    return {.LeftRows = 10000, .RightRows = 4000, .Groups = 50, .Values = 30, .NullPercent = 20,
+            .EqualNullsGroup = true, .TwoMarks = twoMarks, .Spilling = spilling};
+}
+
+TMarkJoinRandomCase MarkJoinUncorrelatedCase(bool spilling) {
+    return {.LeftRows = 5000, .RightRows = 1500, .Values = 200, .NullPercent = 10, .Spilling = spilling};
+}
+
+TMarkJoinRandomCase MarkJoinBigUncorrelatedCase() {
+    return {.LeftRows = 6000, .RightRows = 6000, .Values = 3000, .NullPercent = 10, .Spilling = true};
 }
 
 [[maybe_unused]] TJoinTestData RightOnlyTestData() {
@@ -2768,6 +3271,62 @@ Y_UNIT_TEST_SUITE(TDqHashJoinPgTypesTest) {
     }
 }
 
+Y_UNIT_TEST_SUITE(TDqHashJoinResourceKeyTest) {
+    template <bool BlockJoin>
+    TRuntimeNode MakeHashJoin(TDqSetup<false>& setup, TVector<TType*> leftColumns, TVector<TType*> rightColumns,
+                              const TVector<ui32>& leftKeys, const TVector<ui32>& rightKeys, TType* returnItemType) {
+        auto& pb = setup.GetDqProgramBuilder();
+        auto source = [&](TVector<TType*> columns) {
+            if constexpr (BlockJoin) {
+                for (auto*& type : columns) {
+                    type = pb.NewBlockType(type, TBlockType::EShape::Many);
+                }
+                columns.push_back(pb.LastScalarIndexBlock());
+            }
+            auto* multi = pb.NewMultiType(columns);
+            // ExternalNode is a stream node. Scalar hash join needs a wide flow, which ToFlow
+            // produces from a wide stream. A flow-typed ExternalNode is not IComputationWideFlowNode.
+            TCallableBuilder builder(*setup.Env, "ExternalNode", pb.NewStreamType(multi));
+            TRuntimeNode stream(builder.Build(), false);
+            if constexpr (BlockJoin) {
+                return stream;
+            }
+            return pb.ToFlow(stream, {});
+        };
+        auto* returnType = BlockJoin
+            ? pb.NewStreamType(pb.NewMultiType({pb.NewBlockType(returnItemType, TBlockType::EShape::Many),
+                                                pb.LastScalarIndexBlock()}))
+            : pb.NewFlowType(pb.NewMultiType({returnItemType}));
+        const auto lhs = source(std::move(leftColumns));
+        const auto rhs = source(std::move(rightColumns));
+        if constexpr (BlockJoin) {
+            return pb.DqBlockHashJoin(lhs, rhs, EJoinKind::Inner, leftKeys, rightKeys, {0, 0}, {}, returnType);
+        } else {
+            return pb.DqScalarHashJoin(lhs, rhs, EJoinKind::Inner, leftKeys, rightKeys, {0, 0}, {}, returnType);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(RejectResourceKey, BlockJoin) {
+        TDqSetup<false> setup;
+        auto& pb = setup.GetDqProgramBuilder();
+        auto* intType = pb.NewDataType(NUdf::EDataSlot::Int64);
+        auto* resourceType = pb.NewResourceType("Test.Resource");
+        const auto join = MakeHashJoin<BlockJoin>(setup, {resourceType, intType}, {resourceType, intType}, {0}, {0}, intType);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(setup.BuildGraph(join), yexception,
+            "Resource types are not supported as hash join keys");
+    }
+
+    Y_UNIT_TEST_TWIN(AllowResourcePayload, BlockJoin) {
+        TDqSetup<false> setup;
+        auto& pb = setup.GetDqProgramBuilder();
+        auto* intType = pb.NewDataType(NUdf::EDataSlot::Int64);
+        auto* resourceType = pb.NewResourceType("Test.Resource");
+        const auto join = MakeHashJoin<BlockJoin>(setup, {intType, resourceType}, {intType, resourceType}, {0}, {0}, intType);
+        auto graph = setup.BuildGraph(join);
+        UNIT_ASSERT(graph.Get() != nullptr);
+    }
+}
+
 Y_UNIT_TEST_SUITE(TDqHashJoinDispatchTest) {
     Y_UNIT_TEST(InnerAndCrossKeepPreservedSide) {
         const auto inner = DispatchPhysicalJoin(EJoinKind::Inner, ESide::Build, false);
@@ -2788,59 +3347,72 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     }
 
     Y_UNIT_TEST_TWIN(TestBasicPassthrough, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(BasicInnerJoinTestData(), BlockJoin);
     }
 
-    Y_UNIT_TEST_TWIN(TestOutputRowsOperatorStat, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
+    // FromFlow compiles its input. Without a codegen stub on the join this throws TNoCodegen.
+    Y_UNIT_TEST_LLVM(ScalarHashJoinUnderCodegen) {
+        TDqSetup<LLVM> setup;
+        const TVector<ui64> leftKeys = {1, 2, 3};
+        const TVector<TString> leftValues = {"a", "b", "c"};
+        const TVector<ui64> rightKeys = {2, 3, 4};
+        const TVector<TString> rightValues = {"B", "C", "D"};
+        const TVector<ui64> expectedKeys = {2, 3};
+        const TVector<TString> expectedLeft = {"b", "c"};
+        const TVector<TString> expectedRight = {"B", "C"};
+
+        const auto left = ConvertVectorsToTuples(setup, leftKeys, leftValues);
+        const auto right = ConvertVectorsToTuples(setup, rightKeys, rightValues);
+        const auto expected = ConvertVectorsToTuples(setup, expectedKeys, expectedLeft, expectedKeys, expectedRight);
+
+        auto& pb = setup.GetDqProgramBuilder();
+        const auto leftColumns = AS_TYPE(TTupleType, AS_TYPE(TListType, left.Type)->GetItemType())->GetElements();
+        const auto rightColumns = AS_TYPE(TTupleType, AS_TYPE(TListType, right.Type)->GetItemType())->GetElements();
+        const auto leftArg = pb.Arg(left.Type);
+        const auto rightArg = pb.Arg(right.Type);
+        const ui32 leftRenames[] = {0, 0, 1, 1};
+        const ui32 rightRenames[] = {0, 2, 1, 3};
+        const auto join = pb.FromFlow(pb.DqScalarHashJoin(
+            ToWideFlow(pb, leftArg), ToWideFlow(pb, rightArg), EJoinKind::Inner, {0}, {0}, leftRenames, rightRenames,
+            pb.NewFlowType(pb.NewMultiType({leftColumns[0], leftColumns[1], rightColumns[0], rightColumns[1]}))));
+
+        auto graph = setup.BuildGraph(join, {leftArg.GetNode(), rightArg.GetNode()});
+        if (NYql::NCodegen::ICodegen::IsCodegenAvailable()) {
+            const auto expectedStatus = LLVM ? ECompileStatus::Compiled : ECompileStatus::NoCompilationStarted;
+            UNIT_ASSERT_C(setup.Pattern->GetCompileStatus() == expectedStatus,
+                static_cast<int>(setup.Pattern->GetCompileStatus()));
         }
+        graph->GetEntryPoint(0, false)->SetValue(graph->GetContext(), NUdf::TUnboxedValue(left.Value));
+        graph->GetEntryPoint(1, false)->SetValue(graph->GetContext(), NUdf::TUnboxedValue(right.Value));
+        CompareListAndStreamIgnoringOrder(expected, *graph);
+    }
+
+    Y_UNIT_TEST_TWIN(TestOutputRowsOperatorStat, BlockJoin) {
         TestOutputRowsOperatorStat(BasicInnerJoinTestData(), BlockJoin);
         TestOutputRowsOperatorStat(EmptyInnerJoinTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestCrossPassthrough, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestMixedKeysPassthrough, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(MixedKeysInnerTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinIntAndOptionalIntKey, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinIntAndOptionalIntKeyTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinEqualNulls, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinEqualNullsTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinEqualNullsAfterTupleKey, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinEqualNullsAfterTupleKeyTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinEqualNullsAfterTupleKeyLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinEqualNullsAfterTupleKeyLeftIsBuildTestData(), BlockJoin);
     }
 
@@ -2848,9 +3420,6 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     // poison leftover so hash/equality cannot
     // rely on that and must canonicalize EqualNulls NULLs
     Y_UNIT_TEST(TestInnerJoinEqualNullsDistinctNullSlotData) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         TJoinTestData td = InnerJoinEqualNullsTestData();
         auto descr = MakeJoinDescription(td);
         auto dummy = td.Setup->BuildGraph(td.Setup->PgmBuilder->NewDataLiteral<ui64>(0));
@@ -2869,796 +3438,604 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinEqualNullsNullVsZero, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinEqualNullsNullVsZeroTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinEqualNullsCompositeKey, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinEqualNullsCompositeKeyTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftJoinEqualNulls, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinEqualNullsTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinEqualNullsSecondKeyOnly, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinEqualNullsSecondKeyOnlyTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinEqualNullsSecondKeyOnlyLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinEqualNullsSecondKeyOnlyLeftIsBuildTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinNullKeysDoNotMatchByDefault, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinNullKeysDoNotMatchByDefaultTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinDoubleKeys, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinDoubleKeysTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinOptionalFloatAndIntKeys, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinOptionalFloatAndIntKeysTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestEmptyFlows, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(EmptyInnerJoinTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestEmptyLeft, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(EmptyLeftInnerTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestEmptyRight, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(EmptyRightInnerTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftKind, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftJoinNarrowRowWithFlags, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinNarrowRowWithFlagsTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftJoinWithMatches, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinWithMatchesTestData(), BlockJoin);
     }
 
+    Y_UNIT_TEST_TWIN(TestLeftJoinNullColumn, BlockJoin) {
+        Test(LeftJoinNullColumnTestData(), BlockJoin);
+    }
+
     Y_UNIT_TEST_TWIN(TestLeftJoinSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftJoinSpillingTwoKeys, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinSpillingTwoKeysTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftJoinSpillingMultiKey, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinSpillingMultiKeyTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftKindLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftJoinWithMatchesLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinWithMatchesTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftJoinInplaceBuildRowLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinInplaceBuildRowLeftIsBuildTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftJoinSpillingLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinSpillingTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftJoinSpillingTwoKeysLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinSpillingTwoKeysTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftJoinSpillingMultiKeyLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinSpillingMultiKeyTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLargeBothSidesLeftSpillingLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LargeBothSidesLeftSpillingTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST(TestSlicedBlocksLeftSpillingLeftIsBuild) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(SlicedBlocksLeftSpillingTestDataLeftIsBuild(), true);
     }
 
     Y_UNIT_TEST(TestLargeBothSidesInnerSpilling) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LargeBothSidesInnerSpillingTestData(), true);
     }
 
     Y_UNIT_TEST_TWIN(TestLargeBothSidesLeftSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LargeBothSidesLeftSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST(TestSlicedBlocksInnerSpilling) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(SlicedBlocksInnerSpillingTestData(), true);
     }
 
     Y_UNIT_TEST(TestSlicedBlocksLeftSpilling) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(SlicedBlocksLeftSpillingTestData(), true);
     }
 
     // Y_UNIT_TEST_TWIN(FullBehavesAsLeftIfRightEmpty, BlockJoin) {
-    //     if (!NX86::HaveAVX2()) {
-    //         return;
-    //     }
     //     Test(FullBehavesAsLeftIfRightEmptyTestData(), BlockJoin);
     // }
 
     // Y_UNIT_TEST_TWIN(TestRightKind, BlockJoin) {
-    //     if (!NX86::HaveAVX2()) {
-    //         return;
-    //     }
     //     Test(RightJoinTestData(), BlockJoin);
     // }
 
     // Y_UNIT_TEST_TWIN(TestFullKindBehavesAsRightIfLeftIsEmpty, BlockJoin) {
-    //     if (!NX86::HaveAVX2()) {
-    //         return;
-    //     }
     //     Test(FullBehavesAsRightIfLeftEmptyTestData(), BlockJoin);
     // }
 
     // Y_UNIT_TEST_TWIN(TestFullKind, BlockJoin) {
-    //     if (!NX86::HaveAVX2()) {
-    //         return;
-    //     }
     //     Test(FullTestData(), BlockJoin);
     // }
 
     // Y_UNIT_TEST_TWIN(TestExclusionKind, BlockJoin) {
-    //     if (!NX86::HaveAVX2()) {
-    //         return;
-    //     }
     //     Test(ExclusionTestData(), BlockJoin);
     // }
 
     Y_UNIT_TEST_TWIN(TestLeftSemiKind, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftSemiTestData(), BlockJoin);
     }
 
     // Y_UNIT_TEST_TWIN(TestRightSemiKind, BlockJoin) {
-    //     if (!NX86::HaveAVX2()) {
-    //         return;
-    //     }
     //     Test(RightSemiTestData(), BlockJoin);
     // }
 
     Y_UNIT_TEST_TWIN(TestLeftOnlyKind, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftOnlyTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftSemiKindLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftSemiTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftOnlyKindLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftOnlyTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftSemiDuplicateKeys, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftSemiDuplicateKeysTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftSemiDuplicateKeysLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftSemiDuplicateKeysTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestSwappedKeyColumnsLeftSemiLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(SwappedKeyColumnsLeftSemiTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftSemiSpillingLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftSemiSpillingTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestLeftOnlySpillingLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftOnlySpillingTestDataLeftIsBuild(), BlockJoin);
     }
 
+    Y_UNIT_TEST_TWIN(TestMarkJoinTwoValued, BlockJoin) {
+        Test(MarkJoinTwoValuedTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinThreeValued, BlockJoin) {
+        Test(MarkJoinThreeValuedTestData(false), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinThreeValuedRightHasNull, BlockJoin) {
+        Test(MarkJoinThreeValuedTestData(true), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinTaggedKey, BlockJoin) {
+        Test(MarkJoinTaggedKeyTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinEmptyRight, BlockJoin) {
+        Test(MarkJoinEmptyRightTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinCorrelated, BlockJoin) {
+        Test(MarkJoinCorrelatedTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinCorrelatedRequiredProbe, BlockJoin) {
+        Test(MarkJoinCorrelatedRequiredProbeTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinCorrelatedEqualNulls, BlockJoin) {
+        Test(MarkJoinCorrelatedEqualNullsTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinBigStringGroups, BlockJoin) {
+        Test(MarkJoinBigStringGroupsTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinSpilling, BlockJoin) {
+        Test(MarkJoinSpillingTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinSpillingSlowSpiller, BlockJoin) {
+        TestWithSlowSpiller(MarkJoinSpillingTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinSpillingRightHasNull, BlockJoin) {
+        Test(MarkJoinSpillingTestData(true), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinSpillingRightHasNullSlowSpiller, BlockJoin) {
+        TestWithSlowSpiller(MarkJoinSpillingTestData(true), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinCorrelatedSpilling, BlockJoin) {
+        Test(MarkJoinCorrelatedSpillingTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinCorrelatedSpillingSlowSpiller, BlockJoin) {
+        TestWithSlowSpiller(MarkJoinCorrelatedSpillingTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinMultiKey, BlockJoin) {
+        Test(MarkJoinMultiKeyTestData(false), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinMultiKeyRightHasNull, BlockJoin) {
+        Test(MarkJoinMultiKeyTestData(true), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinRandomCorrelated, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinCorrelatedCase(false)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinRandomCorrelatedSpilling, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinCorrelatedCase(true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinRandomCorrelatedSlowSpiller, BlockJoin) {
+        TestWithSlowSpiller(MarkJoinRandomTestData(MarkJoinCorrelatedCase(true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinRandomBigGroupsSpilling, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinBigGroupsCase(true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinRandomEqualNullsGroup, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinEqualNullsGroupCase(false)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinRandomEqualNullsGroupSpilling, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinEqualNullsGroupCase(true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinMultiKeyUncorrelated, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinUncorrelatedCase(false)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinMultiKeyUncorrelatedSpilling, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinUncorrelatedCase(true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinMultiKeyUncorrelatedSlowSpiller, BlockJoin) {
+        TestWithSlowSpiller(MarkJoinRandomTestData(MarkJoinUncorrelatedCase(true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinRejectsEqualNullsMarkKey, BlockJoin) {
+        auto td = MarkJoinMultiKeyTestData(false);
+        td.JoinSettings.EqualNullsKeys = {1};
+        auto descr = MakeJoinDescription(td);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            ConstructJoinGraphStream(td.Kind, BlockJoin ? ETestedJoinAlgo::kBlockHash : ETestedJoinAlgo::kScalarHash,
+                                     descr, true, td.JoinSettings),
+            yexception, "mark key must not use EqualNulls");
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinTwoMarksCorrelated, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinCorrelatedCase(false, true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinTwoMarksCorrelatedSpilling, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinCorrelatedCase(true, true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinTwoMarksCorrelatedSlowSpiller, BlockJoin) {
+        TestWithSlowSpiller(MarkJoinRandomTestData(MarkJoinCorrelatedCase(true, true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinTwoMarksBigGroupsSpilling, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinBigGroupsCase(true, true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinTwoMarksEqualNullsGroup, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinEqualNullsGroupCase(false, true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinTwoMarksEqualNullsGroupSpilling, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinEqualNullsGroupCase(true, true)), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinMultiKeyBigUncorrelatedSpilling, BlockJoin) {
+        Test(MarkJoinRandomTestData(MarkJoinBigUncorrelatedCase()), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestMarkJoinMultiKeyBigUncorrelatedSlowSpiller, BlockJoin) {
+        TestWithSlowSpiller(MarkJoinRandomTestData(MarkJoinBigUncorrelatedCase()), BlockJoin);
+    }
+
     // Y_UNIT_TEST_TWIN(TestRightOnlyKind, BlockJoin) {
-    //     if (!NX86::HaveAVX2()) {
-    //         return;
-    //     }
     //     Test(RightOnlyTestData(), BlockJoin);
     // }
     Y_UNIT_TEST_TWIN(TestInnerRenamesKind, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(InnerJoinRenamesTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestSwappedKeyColumnsInner, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(SwappedKeyColumnsInnerTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestSwappedKeyColumnsLeftSemi, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(SwappedKeyColumnsLeftSemiTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST(TestBlockJoinScalarColumn) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(ScalarPayloadInnerJoinTestData(), true);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftFilterInnerTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashRightFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(RightFilterInnerTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCommonFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CommonFilterInnerTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCommonFilterReversed, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CommonFilterReversedInnerTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashAllFilters, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(AllFiltersInnerTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftJoinLeftFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinLeftFilterTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftJoinCommonFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinCommonFilterTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftSemiJoinLeftFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftSemiLeftFilterTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftSemiJoinCommonFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftSemiCommonFilterTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftOnlyJoinLeftFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftOnlyLeftFilterTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftOnlyJoinCommonFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftOnlyCommonFilterTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftJoinLeftFilterLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinLeftFilterTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftJoinCommonFilterLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftJoinCommonFilterTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftSemiJoinLeftFilterLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftSemiLeftFilterTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftSemiJoinCommonFilterLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftSemiCommonFilterTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftOnlyJoinLeftFilterLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftOnlyLeftFilterTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashLeftOnlyJoinCommonFilterLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(LeftOnlyCommonFilterTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessLeftJoinCommonFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(KeylessJoinCommonFilterTestData(EJoinKind::Left), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessLeftJoinCommonFilterLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(KeylessLeftJoinCommonFilterTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessLeftSemiJoinCommonFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(KeylessJoinCommonFilterTestData(EJoinKind::LeftSemi), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessLeftOnlyJoinCommonFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(KeylessJoinCommonFilterTestData(EJoinKind::LeftOnly), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessLeftJoinEmptyRight, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(KeylessLeftJoinEmptyRightTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessLeftJoinSpillingRightIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(KeylessPreservedProbeSpillingTestData(EJoinKind::Left), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessLeftJoinSpillingSlowSpiller, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         TestWithSlowSpiller(KeylessPreservedProbeSpillingTestData(EJoinKind::Left), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessLeftSemiJoinSpillingRightIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(KeylessPreservedProbeSpillingTestData(EJoinKind::LeftSemi), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessLeftOnlyJoinSpillingRightIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(KeylessPreservedProbeSpillingTestData(EJoinKind::LeftOnly), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessLeftJoinSpillingLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(KeylessLeftJoinSpillingLeftIsBuildTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessInnerJoin, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(TrueKeylessInnerJoinTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashKeylessInnerJoinCommonFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(KeylessJoinCommonFilterTestData(EJoinKind::Inner), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoin, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(TrueCrossJoinTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinEmptyLeft, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(EmptyLeftCrossJoinTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinEmptyRight, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(EmptyRightCrossJoinTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinCommonFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinCommonFilterTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinLeftFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinLeftFilterTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinRightFilter, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinRightFilterTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinFilterRejectsAll, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinFilterRejectsAllTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinAllFilters, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinAllFiltersTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(TrueCrossJoinTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinZeroWidthRight, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinZeroWidthRightTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinZeroWidthLeft, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinZeroWidthLeftTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinZeroWidthBothEmptyOutput, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinZeroWidthBothEmptyOutputTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinSpillingLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinSpillingTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinManyBucketsSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinManyBucketsSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinManyBucketsSpillingLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinManyBucketsSpillingTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinEmptyProbeSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinEmptyProbeSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinEmptyProbeSpillingLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinEmptyProbeSpillingTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinEmptyBuildSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinEmptyBuildSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinEmptyBuildSpillingLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinEmptyBuildSpillingTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinCommonFilterSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinCommonFilterSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinBothSidesSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinBothSidesSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinBothSidesSpillingLeftIsBuild, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinBothSidesSpillingTestDataLeftIsBuild(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinLeftFilterSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinLeftFilterSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinRightFilterSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinRightFilterSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinAllFiltersSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinAllFiltersSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinFilterRejectsAllSpilling, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(CrossJoinFilterRejectsAllSpillingTestData(), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestHashCrossJoinSpillingSlowSpiller, BlockJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         TestWithSlowSpiller(CrossJoinSpillingTestData(), BlockJoin);
     }
 
-    Y_UNIT_TEST(TestBlockSpilling) { 
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
+    Y_UNIT_TEST(TestBlockSpilling) {
         Test(SpillingTestData(), true);
     }
     Y_UNIT_TEST(TestFinalDumpSpillingIsBatched) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         RunFinalDumpSpillingIsBatchedTest();
     }
 
     Y_UNIT_TEST(TestBlockJoinWithoutSpilling) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(BasicInnerJoinTestData(), true, false);
     }
-    Y_UNIT_TEST(TestBigStrings) { 
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
+    Y_UNIT_TEST(TestBigStrings) {
         Test(BigStringsTestData(), true);
     }
-    Y_UNIT_TEST(TestSmallStrings) { 
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
+    Y_UNIT_TEST(TestSmallStrings) {
         Test(SmallStringsTestData(), true);
     }
     Y_UNIT_TEST(TestOutputBufferBounded) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         auto td = OutputBufferBoundedTestData();
         AssertOutputBufferBounded(MeasureOutputBlocks(td), 200 * 200);
     }
 
     Y_UNIT_TEST(TestHighFanoutInnerJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         Test(HighFanoutInnerJoinTestData(), true);
     }
 
     Y_UNIT_TEST(TestOutputBufferBoundedHighFanout) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         auto td = HighFanoutInnerJoinTestData();
         AssertOutputBufferBounded(MeasureOutputBlocks(td), HighFanoutBuildRows);
     }
@@ -3667,9 +4044,6 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     // A row-based limit cannot do both: it would either fragment the narrow case or let the wide
     // case grow a block to tens of megabytes.
     Y_UNIT_TEST(TestOutputBufferBoundedNarrowRows) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         auto td = NarrowRowsHighFanoutTestData();
         const auto stats = MeasureOutputBlocks(td);
         AssertOutputBufferBounded(stats, NarrowRowsFanout);
@@ -3677,9 +4051,6 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     }
 
     Y_UNIT_TEST(TestOutputBufferBoundedWideRows) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         auto td = WideRowsHighFanoutTestData();
         const auto stats = MeasureOutputBlocks(td);
         AssertOutputBufferBounded(stats, WideRowsFanout);
@@ -3687,41 +4058,26 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     }
 
     Y_UNIT_TEST(TestOutputBufferBoundedLeftSemiLeftIsBuild) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         auto td = OutputBufferBoundedLeftIsBuildTestData(EJoinKind::LeftSemi);
         AssertOutputBufferBounded(MeasureOutputBlocks(td), OutputBufferBoundedLeftIsBuildRows);
     }
 
     Y_UNIT_TEST(TestOutputBufferBoundedLeftOnlyLeftIsBuild) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         auto td = OutputBufferBoundedLeftIsBuildTestData(EJoinKind::LeftOnly);
         AssertOutputBufferBounded(MeasureOutputBlocks(td), OutputBufferBoundedLeftIsBuildRows);
     }
 
     Y_UNIT_TEST(TestOutputBufferBoundedLeftSemiSpillingLeftIsBuild) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         auto td = LeftSemiSpillingTestDataLeftIsBuild();
         AssertOutputBufferBounded(MeasureOutputBlocks(td), 100000);
     }
 
     Y_UNIT_TEST(TestOutputBufferBoundedCrossJoin) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         auto td = CrossJoinOutputBufferBoundedTestData();
         AssertOutputBufferBounded(MeasureOutputBlocks(td), CrossJoinOutputBufferBoundedRows);
     }
 
     Y_UNIT_TEST(TestOutputBufferBoundedCrossJoinSpilling) {
-        if (!NX86::HaveAVX2()) {
-            return;
-        }
         auto td = CrossJoinOutputBufferBoundedSpillingTestData();
         AssertOutputBufferBounded(MeasureOutputBlocks(td), 8 * 20000);
     }
@@ -3755,6 +4111,24 @@ Y_UNIT_TEST_SUITE(TDqHashJoinSettingsCompatibilityTest) {
 
         const auto parsed = ParseHashJoinSettingsTuple(newSettings);
         UNIT_ASSERT_VALUES_EQUAL(parsed.EqualNullsKeys, keys);
+    }
+
+    Y_UNIT_TEST(RuntimeReadsMarkSettings) {
+        TDqSetup<false> setup;
+        auto& pb = setup.GetDqProgramBuilder();
+        const TVector<ui32> keys = {0};
+        const auto markSettings = pb.NewTuple({
+            pb.NewDataLiteral(static_cast<ui32>(EBuildSide::Right)),
+            pb.AsTuple(keys),
+            pb.NewDataLiteral<bool>(true),
+            pb.AsTuple(TVector<ui32>{1, 2}),
+        });
+
+        const auto parsed = ParseHashJoinSettingsTuple(markSettings);
+        UNIT_ASSERT_EQUAL(parsed.BuildSide, EBuildSide::Right);
+        UNIT_ASSERT_VALUES_EQUAL(parsed.EqualNullsKeys, keys);
+        UNIT_ASSERT(parsed.Mark);
+        UNIT_ASSERT_VALUES_EQUAL(parsed.MarkKeys, (TVector<ui32>{1, 2}));
     }
 }
 } // namespace NKikimr::NMiniKQL

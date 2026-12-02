@@ -32,6 +32,7 @@ PEERDIR(
     contrib/libs/aws-sdk-cpp/aws-cpp-sdk-s3
     contrib/libs/cctz
     contrib/libs/cctz/tzdata
+    contrib/libs/cppkafka
     contrib/libs/croaring
     contrib/libs/double-conversion
     contrib/libs/farmhash
@@ -39,6 +40,7 @@ PEERDIR(
     contrib/libs/icu
     contrib/libs/libc_compat
     contrib/libs/libdivide
+    contrib/libs/librdkafka
     contrib/libs/lz4
     contrib/libs/metrohash
     contrib/libs/miniselect
@@ -106,10 +108,13 @@ ADDINCL(
     contrib/clickhouse/contrib/pdqsort
     contrib/clickhouse/includes/configs
     contrib/libs/apache/avro/include/avro
+    contrib/libs/cppkafka/include
     contrib/libs/double-conversion
     contrib/libs/fastops
     contrib/libs/libc_compat/include
     contrib/libs/libdivide
+    contrib/libs/librdkafka/include
+    contrib/libs/librdkafka/src
     contrib/libs/lz4
     contrib/libs/miniselect/include
     contrib/libs/msgpack/include
@@ -2260,6 +2265,16 @@ SRCS(
     Storages/IStorageCluster.cpp
     Storages/IndicesDescription.cpp
     Storages/KVStorageUtils.cpp
+    Storages/Kafka/KafkaConfigLoader.cpp
+    Storages/Kafka/KafkaConsumer.cpp
+    Storages/Kafka/KafkaConsumer2.cpp
+    Storages/Kafka/KafkaProducer.cpp
+    Storages/Kafka/KafkaSettings.cpp
+    Storages/Kafka/KafkaSource.cpp
+    Storages/Kafka/StorageKafka.cpp
+    Storages/Kafka/StorageKafka2.cpp
+    Storages/Kafka/StorageKafkaUtils.cpp
+    Storages/Kafka/parseSyslogLevel.cpp
     Storages/KeyDescription.cpp
     Storages/LiveView/StorageLiveView.cpp
     Storages/MarkCache.cpp

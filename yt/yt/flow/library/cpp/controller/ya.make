@@ -14,14 +14,18 @@ SRCS(
     job_balancer_resource_queue.cpp
     job_balancer_result.cpp
     job_manager.cpp
+    partition_traverse.cpp
+    source_traverse.cpp
     lease_manager.cpp
     lineage_aggregator.cpp
     persisted_state_manager.cpp
     private.cpp
+    resource_instances.cpp
     state_access.cpp
     state_manager.cpp
     stream_metrics.cpp
     throttler_host.cpp
+    watermark.cpp
     worker_coef_estimator.cpp
     worker_tracker_service.cpp
     worker_tracker.cpp
@@ -47,6 +51,7 @@ PEERDIR(
     yt/yt/library/cypress_election
     yt/yt/library/lock_election
     yt/yt/library/orchid
+    yt/yt/library/profiling/sensors_owner
     yt/yt/library/profiling/solomon
     yt/yt/library/query/engine_api
     yt/yt/server/lib/chaos_election

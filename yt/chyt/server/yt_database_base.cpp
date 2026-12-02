@@ -211,15 +211,26 @@ void TYtDatabaseBase::renameTable(
 
         auto tmpPath = TYPath(Format("//tmp/tmp_exchange_table_%v", transaction->GetId()));
 
-        WaitFor(transaction->MoveNode(srcPath, tmpPath))
-            .ThrowOnError();
-        WaitFor(transaction->MoveNode(dstPath, srcPath))
-            .ThrowOnError();
-        WaitFor(transaction->MoveNode(tmpPath, dstPath))
-            .ThrowOnError();
+        try {
+            WaitFor(transaction->MoveNode(srcPath, tmpPath))
+                .ThrowOnError();
+            WaitFor(transaction->MoveNode(dstPath, srcPath))
+                .ThrowOnError();
+            WaitFor(transaction->MoveNode(tmpPath, dstPath))
+                .ThrowOnError();
 
-        WaitFor(transaction->Commit())
-            .ThrowOnError();
+            WaitFor(transaction->Commit())
+                .ThrowOnError();
+        } catch (const std::exception&) {
+            auto abortError = WaitFor(transaction->Abort()
+                .ToImmediatelyCancelable(/*propagateCancelation*/ false));
+            if (!abortError.IsOK()) {
+                YT_TLOG_WARNING("Failed to abort table exchange transaction")
+                    .With("TransactionId", transaction->GetId())
+                    .With(abortError);
+            }
+            throw;
+        }
 
         if (invalidateCache) {
             srcRefreshRevision = GetRefreshRevision(client, srcPath);

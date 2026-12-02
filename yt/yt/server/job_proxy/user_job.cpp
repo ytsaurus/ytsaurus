@@ -607,6 +607,16 @@ public:
         return UserJobReadController_->GetInterruptDescriptor();
     }
 
+    i64 GetReadRowCount() const override
+    {
+        if (!HasInput()) {
+            return 0;
+        }
+
+        auto dataStatistics = UserJobReadController_->GetDataStatistics();
+        return dataStatistics ? dataStatistics->row_count() : 0;
+    }
+
 private:
     const NLogging::TLogger Logger;
 
@@ -1195,6 +1205,12 @@ private:
         int jobDescriptor = 0;
         InputPipePath_= CreateNamedPipePath();
 
+#ifndef _linux_
+        if (JobIOConfig_->UseDeliveryFencedPipeWriter) {
+            THROW_ERROR_EXCEPTION("Delivery-fenced pipe writes are not supported on this platform");
+        }
+#endif
+
         EDeliveryFencedMode deliveryFencedMode = EDeliveryFencedMode::None;
         if (JobIOConfig_->UseDeliveryFencedPipeWriter) {
             deliveryFencedMode = Config_->UseNewDeliveryFencedConnection
@@ -1250,6 +1266,10 @@ private:
             bool throwOnFailure = UserJobSpec_.check_input_fully_consumed();
 
             try {
+#ifdef _darwin_
+                // The child can consume the FIFO EOF notification. Signal EOF again for the final read.
+                BlinkInputPipe();
+#endif
                 auto buffer = TSharedMutableRef::Allocate(1, {.InitializeStorage = false});
                 auto future = reader->Read(buffer);
                 auto result = WaitFor(future);
@@ -1797,7 +1817,7 @@ private:
         try {
             TFile configFile(executorConfigPath, CreateAlways | WrOnly | Seq | CloseOnExec);
             TUnbufferedFileOutput output(configFile);
-            NYson::TYsonWriter writer(&output, EYsonFormat::Pretty);
+            NYson::TBufferedYsonWriter writer(&output, EYsonFormat::Pretty);
             Serialize(executorConfig, &writer);
             writer.Flush();
         } catch (const std::exception& ex) {
@@ -1956,12 +1976,12 @@ private:
             CleanupUserProcesses();
         }
 
+        Host_->SetUserJobMemoryUsage(memoryUsage);
+
         if (UserJobSpec_.has_memory_reserve() && Config_->OomScoreAdjOnExceededMemoryReserve.has_value()) {
             int targetOomScore = memoryUsage > UserJobSpec_.memory_reserve() ? *Config_->OomScoreAdjOnExceededMemoryReserve : 0;
             SetOomScoreAdj(targetOomScore);
         }
-
-        Host_->SetUserJobMemoryUsage(memoryUsage);
 
         if (Config_->CheckUserJobOomKill) {
             if (auto oomKillCount = UserJobEnvironment_->GetJobOomKillCount(); oomKillCount.value_or(0)) {

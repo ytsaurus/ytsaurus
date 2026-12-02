@@ -59,6 +59,7 @@ TPipelineDescription UnrollPipelineDescription(const TPipelineDescription& origi
     result.Sources = original.Sources;
     result.Sinks = original.Sinks;
     result.ReadDelayEdges = original.ReadDelayEdges;
+    result.Edges = original.Edges;
 
     for (const auto& [computationId, computation] : original.Computations) {
         if (computation.StreamsDependency.empty()) {
@@ -86,6 +87,7 @@ TPipelineDescription UnrollPipelineDescription(const TPipelineDescription& origi
             subCopy.OutputStreams = {outId};
             subCopy.SourceStreams.clear();
             subCopy.TimerStreams.clear();
+            subCopy.KeyVisitorStreams.clear();
             subCopy.StreamsDependency.clear();
             subCopy.InputLimitStats = KeepLimitStatsForId(computation.InputLimitStats, inId);
             subCopy.OutputLimitStats = KeepLimitStatsForId(computation.OutputLimitStats, outId);
@@ -93,6 +95,7 @@ TPipelineDescription UnrollPipelineDescription(const TPipelineDescription& origi
             subCopy.ExtendedOutputStreams = KeepStreamEdgesForId(computation.ExtendedOutputStreams, outId);
             subCopy.ExtendedSourceStreams.clear();
             subCopy.ExtendedTimerStreams.clear();
+            subCopy.ExtendedKeyVisitorStreams.clear();
             // Keep Messages and Status only on the first sub-copy to avoid duplicating
             // the same warning across all N unrolled sub-nodes.
             if (index > 1) {

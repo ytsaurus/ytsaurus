@@ -1059,12 +1059,11 @@ protected:
 
         auto bytesReadFromDisk =
             protoChunkReaderStatistics.data_bytes_read_from_disk() +
-            protoChunkReaderStatistics.wasted_data_bytes_read_from_disk() +
             protoChunkReaderStatistics.meta_bytes_read_from_disk();
         TotalBytesReadFromDisk_.fetch_add(bytesReadFromDisk, std::memory_order::relaxed);
 
         if (const auto& jobIoMeter = SessionOptions_.JobIoMeter) {
-            jobIoMeter->AccountRead(bytesReadFromDisk);
+            jobIoMeter->Account(protoChunkReaderStatistics.io_consumed());
         }
     }
 
@@ -1313,7 +1312,10 @@ protected:
         const std::optional<TPeer>& backupPeer,
         const std::optional<THedgingChannelOptions>& hedgingOptions)
     {
-        if (backupPeer && hedgingOptions) {
+        // Hedging reuses the primary replica spec, so offshore peers require separate requests.
+        if (backupPeer && hedgingOptions &&
+            !primaryPeer.Id.IsOffshore && !backupPeer->Id.IsOffshore)
+        {
             return CreateHedgingChannel(
                 GetChannel(primaryPeer.Id),
                 GetChannel(backupPeer->Id),
@@ -3190,7 +3192,7 @@ private:
 
             future = RequestBatcher_->GetBlockSet(
                 IRequestBatcher::TRequest{
-                    .Channel = GetChannel(primaryPeerId),
+                    .Channel = channel,
                     .BlockIndexes = blockIndexes,
                     .Session = MakeStrong(this),
                     .Barriers = FillP2PBarriers(peers, blockIndexes),
@@ -3512,8 +3514,7 @@ private:
         req->SetMultiplexingBand(SessionOptions_.MultiplexingBand);
         req->SetMultiplexingParallelism(SessionOptions_.MultiplexingParallelism);
         SetRequestWorkloadDescriptor(req, WorkloadDescriptor_);
-        SetRequestIoConsumed(req, SessionOptions_, ReaderConfig_->IoConsumedReportWindow);
-        SetRequestIoFairShareWeight(req, SessionOptions_, ReaderConfig_->IoFairShareWeight);
+        SetRequestReadIOFairShareState(req, SessionOptions_, ReaderConfig_->IoFairShareWeight);
         ToProto(req->mutable_chunk_id(), ChunkId_);
         req->set_first_block_index(FirstBlockIndex_);
         req->set_block_count(BlockCount_);
@@ -3828,8 +3829,7 @@ private:
         req->SetMultiplexingBand(SessionOptions_.MultiplexingBand);
         req->SetMultiplexingParallelism(SessionOptions_.MultiplexingParallelism);
         SetRequestWorkloadDescriptor(req, WorkloadDescriptor_);
-        SetRequestIoConsumed(req, SessionOptions_, ReaderConfig_->IoConsumedReportWindow);
-        SetRequestIoFairShareWeight(req, SessionOptions_, ReaderConfig_->IoFairShareWeight);
+        SetRequestReadIOFairShareState(req, SessionOptions_, ReaderConfig_->IoFairShareWeight);
         req->set_enable_throttling(true);
         ToProto(req->mutable_chunk_id(), ChunkId_);
         req->set_all_extension_tags(!ExtensionTags_);
@@ -4707,7 +4707,7 @@ public:
 
     TFuture<TGetBlocksResult> GetBlockSet(const TRequest& request, bool hedgingEnabled) override
     {
-        if (!hedgingEnabled && ReaderConfig_->UseReadBlocksBatcher) {
+        if (!hedgingEnabled && ReaderConfig_->UseReadBlocksBatcher && !HasIoFairShareState(request)) {
             return ExecuteRequest<TGetBlocksResult>(request);
         } else {
             // NB: This branch is required to be thread-safe as it is called from hedging session.
@@ -4759,6 +4759,19 @@ private:
 
     THashMap<TPeerId, TNodeState<TPeerResponsePtr>> ProbeBlocksStates_;
     THashMap<TPeerId, TNodeState<TGetBlocksResult>> GetBlocksStates_;
+
+    bool HasIoFairShareState(const TRequest& request) const
+    {
+        // Keep each job's fair-share state and I/O accounting in its own request.
+        const auto& options = request.Session->SessionOptions_;
+        if (const auto& state = options.ForwardedIOFairShareState) {
+            return state->IOConsumed.has_value() && state->IOFairShareWeight.has_value();
+        }
+
+        return options.JobIoMeter &&
+            options.JobIoMeter->IsEnabled() &&
+            GetEffectiveIoFairShareWeight(ReaderConfig_->IoFairShareWeight, options.JobIoMeter).has_value();
+    }
 
     template <class TResponse>
     TRequestBatch<TResponse> BuildRequestBatch(const TRequest& request)
@@ -4884,8 +4897,7 @@ private:
         req->SetMultiplexingBand(queuedBatch.Session->SessionOptions_.MultiplexingBand);
         req->SetMultiplexingParallelism(queuedBatch.Session->SessionOptions_.MultiplexingParallelism);
         SetRequestWorkloadDescriptor(req, queuedBatch.Session->SessionOptions_.WorkloadDescriptor);
-        SetRequestIoConsumed(req, queuedBatch.Session->SessionOptions_, ReaderConfig_->IoConsumedReportWindow);
-        SetRequestIoFairShareWeight(req, queuedBatch.Session->SessionOptions_, ReaderConfig_->IoFairShareWeight);
+        SetRequestReadIOFairShareState(req, queuedBatch.Session->SessionOptions_, ReaderConfig_->IoFairShareWeight);
         ToProto(req->mutable_chunk_id(), ChunkId_);
 
         auto blockIndexes = std::vector(queuedBatch.BlockIds.begin(), queuedBatch.BlockIds.end());

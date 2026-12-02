@@ -18,7 +18,7 @@ add_executable(yson_struct)
 target_link_libraries(yson_struct PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gbenchmark
   yt-yt-core

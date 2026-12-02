@@ -1,5 +1,7 @@
 from .test_sorted_dynamic_tables import TestSortedDynamicTablesBase
 
+from yt_dynamic_tables_base import map_in_parallel
+
 from yt.sequoia_tools.descriptors import DESCRIPTORS
 
 from yt_env_setup import is_sanitizer_build, Restarter, NODES_SERVICE
@@ -30,6 +32,7 @@ from yt_driver_bindings import Driver
 
 import pytest
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from random import randint, choice, sample, shuffle
 import random
@@ -398,15 +401,23 @@ class TestLookup(TestSortedDynamicTablesBase):
         if enable_hash_chunk_index:
             self._enable_hash_chunk_index("//tmp/actual")
         sync_mount_table("//tmp/expected")
-        sync_mount_table("//tmp/actual")
         sync_compact_table("//tmp/actual")
 
-        for i in range(lookup_iters):
-            keys = [_random_key() for i in range(5)]
-            ts = random.choice(timestamps)
-            for versioned in True, False:
-                expected = lookup_rows("//tmp/expected", keys, versioned=versioned, timestamp=ts)
-                actual = lookup_rows("//tmp/actual", keys, versioned=versioned, timestamp=ts)
+        def _lookup(request):
+            table, keys, versioned, timestamp = request
+            return lookup_rows(table, keys, versioned=versioned, timestamp=timestamp)
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for _ in range(lookup_iters):
+                keys = [_random_key() for _ in range(5)]
+                ts = random.choice(timestamps)
+                requests = [
+                    (table, keys, versioned, ts)
+                    for versioned in (True, False)
+                    for table in ("//tmp/expected", "//tmp/actual")
+                ]
+                expected_versioned, actual_versioned, expected, actual = executor.map(_lookup, requests)
+                assert expected_versioned == actual_versioned
                 assert expected == actual
 
     @authors("ifsmirnov")
@@ -1387,10 +1398,15 @@ class TestLookup(TestSortedDynamicTablesBase):
             return True
 
         def _make_lookup_queries():
+            lookup_queries = []
             for _ in range(100):
                 lookup_keys = [{"key": row["key"]} for row in rows]
                 random.shuffle(lookup_keys)
-                lookup_rows("//tmp/t", lookup_keys, versioned=is_versioned, verbose=False)
+                lookup_queries.append(lookup_keys)
+
+            map_in_parallel(
+                lambda lookup_keys: lookup_rows("//tmp/t", lookup_keys, versioned=is_versioned, verbose=False),
+                lookup_queries)
 
         sync_create_cells(1)
 
@@ -2350,6 +2366,7 @@ class TestLookupCache(TestSortedDynamicTablesBase):
     @pytest.mark.parametrize("hunks", [False, True])
     @pytest.mark.parametrize("peer_count", [1, 2])
     def test_lookup_cache_stress2(self, hunks, peer_count):
+        set("//sys/@config/chunk_manager/chunk_prolongator/enable", True)
         self._setup_cell(peer_count)
 
         def _make_value(i):
@@ -2595,7 +2612,7 @@ class TestLookupCache(TestSortedDynamicTablesBase):
 
 class TestLookupMulticell(TestLookup):
     ENABLE_MULTIDAEMON = True
-    NUM_TEST_PARTITIONS = 3
+    NUM_TEST_PARTITIONS = 4
     NUM_SECONDARY_MASTER_CELLS = 2
 
     MASTER_CELL_DESCRIPTORS = {
@@ -2606,6 +2623,7 @@ class TestLookupMulticell(TestLookup):
 
 class TestLookupRpcProxy(TestLookup):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 4
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
 
@@ -2705,7 +2723,7 @@ class TestLookupSequoia(TestLookup):
     ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
     ENABLE_TMP_ROOTSTOCK = True
     NUM_SECONDARY_MASTER_CELLS = 2
-    NUM_TEST_PARTITIONS = 4
+    NUM_TEST_PARTITIONS = 6
 
     MASTER_CELL_DESCRIPTORS = {
         "10": {"roles": ["cypress_node_host"]},

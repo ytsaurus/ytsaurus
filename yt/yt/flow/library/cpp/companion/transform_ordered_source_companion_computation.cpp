@@ -38,14 +38,19 @@ void TTransformOrderedSourceCompanionComputation::DoInit(IJobInitContextPtr init
         }
     }
 
-    for (const auto& stateName : GetKeys(GetSpec()->ExternalStateJoiners)) {
-        YT_TLOG_DEBUG("Initializing JoinedStateAdapter")
-            .With("StateName", stateName);
-        auto adapter = initContext->CreateJoinedCompanionStateAdapter(stateName);
-        ValidateCompanionStateFormat(adapter->Describe());
-        JoinedStateAdapters_[stateName] = std::move(adapter);
-    }
+    JoinedStateAdapters_ = CreateJoinedStateAdapters(initContext);
+
     YT_TLOG_DEBUG("DoInit finished");
+}
+
+void TTransformOrderedSourceCompanionComputation::AddWatermarks(
+    const TCompanionProcessRequestPtr& request,
+    const TComputationSpec& spec,
+    const TWatermarkStatePtr& watermarkState)
+{
+    for (const auto& streamId : GetKeys(spec.SourceStreams)) {
+        request->Watermarks.push_back(MakeStreamWatermark(watermarkState, streamId));
+    }
 }
 
 void TTransformOrderedSourceCompanionComputation::DoProcess(
@@ -104,12 +109,7 @@ void TTransformOrderedSourceCompanionComputation::DoProcess(
         GetSpec()->OutputStreamIds,
         GetContext()->StreamSpecStorage->GetStreamSpecs());
 
-    for (const auto& streamId : GetKeys(GetSpec()->SourceStreams)) {
-        request->Watermarks.push_back(TStreamWatermark{
-            .StreamId = streamId,
-            .Watermark = GetEpochEventWatermark(streamId),
-        });
-    }
+    AddWatermarks(request, *GetSpec(), GetEpochWatermarkState());
 
     auto response = DoProcessWithCompanion(request);
 

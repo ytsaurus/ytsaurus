@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -17,10 +19,14 @@ import (
 
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/log/zap"
+	"go.ytsaurus.tech/library/go/httputil/swaggerui"
+	"go.ytsaurus.tech/yt/go/mapreduce"
+	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/ythttp"
 	"go.ytsaurus.tech/yt/go/yterrors"
+	"go.ytsaurus.tech/yt/microservices/access_log_viewer/http_service/docs"
 	"go.ytsaurus.tech/yt/microservices/lib/go/ytmsvc"
 )
 
@@ -30,7 +36,23 @@ const (
 
 var logger *zap.Logger
 
-var ClustersVisibleRanges = make(map[string]VisibleTimeRangeResponse)
+type clusterState struct {
+	VisibleRange *VisibleTimeRangeResponse
+	Export       ExportClusterStatus
+}
+
+func (cs clusterState) status() ClusterStatus {
+	status := ClusterStatus{Export: cs.Export}
+	if cs.VisibleRange != nil {
+		status.AccessLog.Available = true
+	} else {
+		status.AccessLog.Reason = "chyt_unavailable"
+	}
+	return status
+}
+
+// TODO(ilyaibraev): Synchronize cluster-state publication and reads.
+var clusterStates map[string]clusterState
 
 func GetLivenessHandler() ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
@@ -40,10 +62,12 @@ func GetLivenessHandler() ytmsvc.HTTPHandlerE {
 
 func GetReadinessHandler() ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
-		if len(ClustersVisibleRanges) == 0 {
-			return nil, yterrors.Err("not ready")
+		for _, state := range clusterStates {
+			if state.VisibleRange != nil || state.Export.InputTablesAvailable {
+				return ytmsvc.ResponseStatusOK, nil
+			}
 		}
-		return ytmsvc.ResponseStatusOK, nil
+		return nil, yterrors.Err("not ready")
 	}
 }
 
@@ -53,33 +77,41 @@ func GetInfoHandler() ytmsvc.HTTPHandlerE {
 	}
 }
 
+// @Accept json
+// @Produce json
+// @Param request body WhoamiRequest true "Request body"
+// @Success 200 {object} WhoamiResponse
+// @Failure 400 {object} yterrors.Error
+// @Router /whoami [post]
 func GetWhoamiHandler(authorizer *Authorizer) ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
-		var reqData struct {
-			Cluster string `json:"cluster"`
-		}
+		var reqData WhoamiRequest
 		if err := json.NewDecoder(req.Body).Decode(&reqData); err != nil {
 			return nil, err
-		}
-		type Response struct {
-			User string `json:"user"`
 		}
 		user, ticket, err := authorizer.getUser(req, reqData.Cluster)
 		_ = ticket
 		if err != nil {
 			return nil, err
 		}
-		return Response{
+		return WhoamiResponse{
 			User: user.Login,
 		}, nil
 	}
 }
 
+// @Produce json
+// @Success 200 {object} ServedClustersResponse
+// @Router /served-clusters [post]
 func GetServedClustersHandler() ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
-		response := ServedClustersResponse{}
-		for cluster := range ClustersVisibleRanges {
-			response.Clusters = append(response.Clusters, cluster)
+		response := ServedClustersResponse{Clusters: []string{}, Statuses: make(map[string]ClusterStatus)}
+		for cluster, state := range clusterStates {
+			status := state.status()
+			if status.AccessLog.Available {
+				response.Clusters = append(response.Clusters, cluster)
+			}
+			response.Statuses[cluster] = status
 		}
 		return response, nil
 	}
@@ -90,9 +122,11 @@ func GetMetricsHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		now := time.Now().Unix()
 		reg := ytmsvc.GetNewRegistry(map[string]string{"host": host})
-		for cluster, visibleRange := range ClustersVisibleRanges {
-			subreg := reg.WithTags(map[string]string{"served_cluster": cluster})
-			subreg.IntGauge("data_lag").Set(now - visibleRange.Latests)
+		for cluster, state := range clusterStates {
+			if state.VisibleRange != nil {
+				subreg := reg.WithTags(map[string]string{"served_cluster": cluster})
+				subreg.IntGauge("data_lag").Set(now - state.VisibleRange.Latests)
+			}
 		}
 		ytmsvc.StreamRegistry(reg, w, req)
 	}
@@ -130,9 +164,38 @@ func DoClickhouseHTTPRequestWithRedirectAndPreserveAuthorization(urlStr string, 
 		}
 		return DoClickhouseHTTPRequestWithRedirectAndPreserveAuthorization(location.String(), data, ytTokenEnvVariable)
 	}
+	if httpResp.StatusCode != http.StatusOK {
+		defer httpResp.Body.Close()
+		err = yterrors.Err("could not execute the CHYT query", yterrors.Attr("status_code", httpResp.StatusCode), ReadClickhouseError(httpResp))
+		err = explainDataNotReady(err)
+		return
+	}
 
 	result = httpResp.Body
 	return
+}
+
+func ReadClickhouseError(httpResp *http.Response) error {
+	// The HTTP proxy reports its own errors in X-YT-Error and forwards errors of the CHYT instance in the body.
+	if header := httpResp.Header.Get("X-YT-Error"); header != "" {
+		proxyError := &yterrors.Error{}
+		if err := json.Unmarshal([]byte(header), proxyError); err != nil {
+			return yterrors.Err("could not parse the X-YT-Error header", err)
+		}
+		return proxyError
+	}
+	body, err := io.ReadAll(httpResp.Body)
+	if err != nil {
+		return yterrors.Err("could not read the response body", err)
+	}
+	// ClickHouse writes an exception as a JSONEachRow row; errors raised before the output format is created are plain text.
+	var exceptionRow struct {
+		Exception string `json:"exception"`
+	}
+	if json.Unmarshal(body, &exceptionRow) == nil && exceptionRow.Exception != "" {
+		return yterrors.Err(exceptionRow.Exception)
+	}
+	return yterrors.Err(string(body))
 }
 
 func buildChytUrl(chytClusterProxy, chytAlias, paramsStr string) (string, error) {
@@ -174,6 +237,14 @@ func GetQueryPriority() string {
 	return fmt.Sprintf("%d", priority)
 }
 
+// CHYT reports these errors when no processed log tables cover the requested time range.
+func explainDataNotReady(err error) error {
+	if strings.Contains(err.Error(), "No tables to read from") || strings.Contains(err.Error(), "Both table name and UUID are empty") {
+		return yterrors.Err("Data is not ready yet. Please try again later or select other dates.")
+	}
+	return err
+}
+
 func ReadClickhouseResponse[T any](input io.ReadCloser) (result []T, err error) {
 	defer func() { _ = input.Close() }()
 	result = []T{}
@@ -193,13 +264,7 @@ func ReadClickhouseResponse[T any](input io.ReadCloser) (result []T, err error) 
 					return // Can't read from ClickHouse
 				}
 				// ClickHouse return error in answer
-				err = yterrors.Err(string(data))
-				if strings.Contains(err.Error(), "No tables to read from") || strings.Contains(err.Error(), "Both table name and UUID are empty") {
-					err = yterrors.Err(
-						"Data is not ready yet. Please try again later or select other dates.",
-						err,
-					)
-				}
+				err = explainDataNotReady(yterrors.Err(string(data)))
 				return
 			}
 			// Empty ClickHouse answer
@@ -209,6 +274,12 @@ func ReadClickhouseResponse[T any](input io.ReadCloser) (result []T, err error) 
 	}
 }
 
+// @Accept json
+// @Produce json
+// @Param request body AccessLogRequest true "Request body"
+// @Success 200 {object} AccessLogResponse
+// @Failure 400 {object} yterrors.Error
+// @Router /access-log [post]
 func GetAccessLogHandler(chytCluster, chytAlias, snapshotRoot string, authorizer *Authorizer, ytTokenEnvVariable, logsTimezone string) ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
 		request, err := ReadAccessLogRequest(req)
@@ -219,7 +290,7 @@ func GetAccessLogHandler(chytCluster, chytAlias, snapshotRoot string, authorizer
 		if err != nil {
 			return
 		}
-		if _, ok := ClustersVisibleRanges[request.Cluster]; !ok {
+		if clusterStates[request.Cluster].VisibleRange == nil {
 			err = fmt.Errorf("cluster '%s' not served", request.Cluster)
 			return
 		}
@@ -267,6 +338,12 @@ func ReadAccessLogRequest(req *http.Request) (request AccessLogRequest, err erro
 	return
 }
 
+// @Accept json
+// @Produce json
+// @Param request body AccessLogRequest true "Request body"
+// @Success 200 {object} ClickHouseQueryResponse
+// @Failure 400 {object} yterrors.Error
+// @Router /chquery [post]
 func GetClickHouseQueryHandler(snapshotRoot, logsTimezone string, authorizer *Authorizer) ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
 		request, err := ReadAccessLogRequest(req)
@@ -277,7 +354,7 @@ func GetClickHouseQueryHandler(snapshotRoot, logsTimezone string, authorizer *Au
 		if err != nil {
 			return
 		}
-		if _, ok := ClustersVisibleRanges[request.Cluster]; !ok {
+		if clusterStates[request.Cluster].VisibleRange == nil {
 			err = fmt.Errorf("cluster '%s' not served", request.Cluster)
 			return
 		}
@@ -293,6 +370,12 @@ func GetClickHouseQueryHandler(snapshotRoot, logsTimezone string, authorizer *Au
 	}
 }
 
+// @Accept json
+// @Produce json
+// @Param request body AccessLogRequest true "Request body"
+// @Success 200 {object} QTAccessLogResponse
+// @Failure 400 {object} yterrors.Error
+// @Router /qt-access-log [post]
 func GetQueryTrackerHandler(chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, logsTimezone string, authorizer *Authorizer) ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
 		request, err := ReadAccessLogRequest(req)
@@ -303,7 +386,7 @@ func GetQueryTrackerHandler(chytCluster, chytAlias, snapshotRoot, ytTokenEnvVari
 		if err != nil {
 			return
 		}
-		if _, ok := ClustersVisibleRanges[request.Cluster]; !ok {
+		if clusterStates[request.Cluster].VisibleRange == nil {
 			err = fmt.Errorf("cluster '%s' not served", request.Cluster)
 			return
 		}
@@ -354,6 +437,12 @@ func GetVisibleTimeRange(chytCluster, chytAlias, snapshotRoot, cluster, ytTokenE
 	return
 }
 
+// @Accept json
+// @Produce json
+// @Param request body VisibleTimeRangeRequest true "Request body"
+// @Success 200 {object} VisibleTimeRangeResponse
+// @Failure 400 {object} yterrors.Error
+// @Router /visible-time-range [post]
 func GetVisibleTimeRangeHandler(chytCluster, chytAlias, snapshotRoot string) ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
 		decoder := json.NewDecoder(req.Body)
@@ -362,17 +451,42 @@ func GetVisibleTimeRangeHandler(chytCluster, chytAlias, snapshotRoot string) ytm
 		if err != nil {
 			return
 		}
-		if visibleRange, ok := ClustersVisibleRanges[request.Cluster]; !ok {
+		if visibleRange := clusterStates[request.Cluster].VisibleRange; visibleRange == nil {
 			err = fmt.Errorf("cluster '%s' not served", request.Cluster)
 			return
 		} else {
-			return visibleRange, nil
+			return *visibleRange, nil
 		}
 	}
 }
 
-func GetRouterHandler(chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, logsTimezone string, authorizer *Authorizer, corsConfig *ytmsvc.CORSConfig) http.Handler {
+// serveSwaggerUI serves the Swagger UI for the API under the version prefix of the request, such as /v1 or /testing.
+func serveSwaggerUI(spec map[string]any) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		basePath := "/" + chi.URLParam(r, "api_version")
+		requestSpec := maps.Clone(spec)
+		requestSpec["basePath"] = basePath
+		specJSON, err := json.Marshal(requestSpec)
+		if err != nil {
+			ytmsvc.WriteError(w, r, yterrors.Err("could not encode the Swagger specification", err))
+			return
+		}
+		ui := http.FileServer(swaggerui.NewFileSystem(swaggerui.WithJSONScheme(specJSON)))
+		http.StripPrefix(path.Join(basePath, "swagger"), ui).ServeHTTP(w, r)
+	}
+}
+
+func GetRouterHandler(chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, logsTimezone string, authorizer *Authorizer, exporter *AccessLogExporter, corsConfig *ytmsvc.CORSConfig) http.Handler {
+	var swaggerSpec map[string]any
+	ytmsvc.Must0(json.Unmarshal(docs.SwaggerJSON, &swaggerSpec))
 	apiV1 := func(r chi.Router) {
+		if exporter != nil {
+			exporter.routes(r)
+		}
+		r.Get("/swagger", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
+		})
+		r.Get("/swagger/*", serveSwaggerUI(swaggerSpec))
 		r.Get("/ready", func(w http.ResponseWriter, r *http.Request) { _, _ = fmt.Fprintf(w, "true") })
 		r.Post("/info", ytmsvc.FormatResponse(GetInfoHandler()))
 		r.Post("/whoami", ytmsvc.FormatResponse(GetWhoamiHandler(authorizer)))
@@ -393,11 +507,12 @@ func GetRouterHandler(chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, 
 	return r
 }
 
-func UpdateClusters(ctx context.Context, chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, logsTimezone string, ytClient yt.Client, cmd *cobra.Command) {
+func UpdateClusters(ctx context.Context, chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, logsTimezone string, ytClient yt.Client, exporter *AccessLogExporter, cmd *cobra.Command) {
 	includeArr := ytmsvc.Must(cmd.Flags().GetStringSlice("include"))
 	excludeArr := ytmsvc.Must(cmd.Flags().GetStringSlice("exclude"))
 	useClusterDirectory := ytmsvc.Must(cmd.Flags().GetString("proxy")) != ""
 	timer := time.NewTimer(0)
+	defer timer.Stop()
 	delay := time.Duration(30 * time.Second)
 	for {
 		select {
@@ -405,21 +520,28 @@ func UpdateClusters(ctx context.Context, chytCluster, chytAlias, snapshotRoot, y
 			return
 		case <-timer.C:
 			if clusters := ytmsvc.GetClusters(ctx, ytClient, includeArr, excludeArr, useClusterDirectory); clusters != nil {
-				newClustersVisibleRanges := make(map[string]VisibleTimeRangeResponse)
+				states := make(map[string]clusterState)
 				for cluster := range clusters {
+					state := clusterState{Export: ExportClusterStatus{Reason: "disabled"}}
 					response, err := GetVisibleTimeRange(chytCluster, chytAlias, snapshotRoot, cluster, ytTokenEnvVariable, logsTimezone)
 					if err != nil {
 						ytmsvc.Logger.Error(err.Error())
-						continue
+					} else {
+						state.VisibleRange = &response
 					}
-					newClustersVisibleRanges[cluster] = response
+					if exporter != nil {
+						state.Export = exporter.getClusterStatus(ctx, cluster)
+					}
+					states[cluster] = state
 				}
-				ClustersVisibleRanges = newClustersVisibleRanges
+				clusterStates = states
 			}
 			timer.Reset(delay)
 		}
 	}
 }
+
+const exportClientTimeout = 30 * time.Second
 
 func RunServer(cmd *cobra.Command, args []string) {
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -430,10 +552,24 @@ func RunServer(cmd *cobra.Command, args []string) {
 	chytAlias := ytmsvc.Must(cmd.Flags().GetString("chyt-alias"))
 	snapshotRoot := ytmsvc.Must(cmd.Flags().GetString("snapshot-root"))
 	logsTimezone := ytmsvc.Must(cmd.Flags().GetString("logs-timezone"))
-	go UpdateClusters(ctx, chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, logsTimezone, ytClient, cmd)
-
 	authorizerConfig := newAuthorizerConfigFromCmd(cmd)
 	authorizer := newAuthorizer(logger, authorizerConfig)
+
+	exportOperationCluster := ytmsvc.Must(cmd.Flags().GetString("export-operation-cluster"))
+	var exporter *AccessLogExporter
+	if exportOperationCluster != "" {
+		operationClusterClient := ytmsvc.Must(newYTClient(exportOperationCluster, ytTokenEnvVariable, logger, exportClientTimeout))
+		exporter = ytmsvc.Must(NewAccessLogExporter(AccessLogExporterConfig{
+			OperationCluster:   exportOperationCluster,
+			SnapshotRoot:       ypath.Path(snapshotRoot),
+			LogsTimezone:       logsTimezone,
+			TokenEnvVariable:   ytTokenEnvVariable,
+			DefaultPool:        ytmsvc.Must(cmd.Flags().GetString("export-default-pool")),
+			PoolTree:           ytmsvc.Must(cmd.Flags().GetString("export-pool-tree")),
+			MaxInputTableCount: ytmsvc.Must(cmd.Flags().GetInt("export-max-input-tables")),
+		}, operationClusterClient, authorizer, logger))
+	}
+	go UpdateClusters(ctx, chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, logsTimezone, ytClient, exporter, cmd)
 
 	port := ytmsvc.Must(cmd.Flags().GetUint16("port"))
 
@@ -444,12 +580,15 @@ func RunServer(cmd *cobra.Command, args []string) {
 		host = "127.0.0.1"
 	}
 	addr := fmt.Sprintf("%s:%v", host, port)
-	router := GetRouterHandler(chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, logsTimezone, authorizer, corsConfig)
+	router := GetRouterHandler(chytCluster, chytAlias, snapshotRoot, ytTokenEnvVariable, logsTimezone, authorizer, exporter, corsConfig)
 
 	ytmsvc.Must0(http.ListenAndServe(addr, router))
 }
 
 func main() {
+	if mapreduce.InsideJob() {
+		os.Exit(mapreduce.JobMain())
+	}
 	//logger = ytlog.Must()
 	logger = ytmsvc.Must(zap.NewDeployLogger(log.DebugLevel))
 	logger.Info("start")

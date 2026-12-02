@@ -380,7 +380,14 @@ void TCompositeElement::DetermineImplicitInferredStrongGuaranteeResources(
         for (int childIndex = 0; childIndex < GetChildCount(); ++childIndex) {
             auto* child = GetChild(childIndex);
             if (const auto& childImplicitGuarantee = implicitGuarantees[childIndex]) {
-                SetResource(child->Attributes().InferredStrongGuaranteeResources, resourceType, *childImplicitGuarantee);
+                auto& resources = child->Attributes().InferredStrongGuaranteeResources;
+                if (resourceType == EJobResourceType::Cpu) {
+                    // Round down to avoid overcommitting the parent's CPU guarantee through rounding.
+                    // Otherwise, adjusting strong guarantees would also reduce GPU guarantees.
+                    resources.SetCpu(TCpuResource::FromDoubleWithFloor(*childImplicitGuarantee));
+                } else {
+                    SetResource(resources, resourceType, *childImplicitGuarantee);
+                }
             }
         }
     };
@@ -402,13 +409,17 @@ void TCompositeElement::UpdateCumulativeAttributes(TFairShareUpdateContext* cont
     Attributes().ResourceFlowRatio = GetSpecifiedResourceFlowRatio();
     Attributes().TotalResourceFlowRatio = Attributes().ResourceFlowRatio;
 
+    bool allChildrenAreOperations = true;
     for (int childIndex = 0; childIndex < GetChildCount(); ++childIndex) {
         auto* child = GetChild(childIndex);
         child->UpdateCumulativeAttributes(context);
 
         Attributes().TotalResourceFlowRatio += child->Attributes().TotalResourceFlowRatio;
         Attributes().TotalBurstRatio += child->Attributes().TotalBurstRatio;
+
+        allChildrenAreOperations &= child->IsOperation();
     }
+    IsLeaf_ = !IsRoot() && allChildrenAreOperations;
 
     TElement::UpdateCumulativeAttributes(context);
 
@@ -466,7 +477,7 @@ void TCompositeElement::ReorderFifoChildrenForGuaranteeUtilization(TFairShareUpd
         return;
     }
 
-    auto reorderedChildren = GetReorderedFifoChildrenForGuaranteeUtilization();
+    auto reorderedChildren = GetReorderedFifoChildrenForGuaranteeUtilization(context);
     if (reorderedChildren == SortedChildren_) {
         return;
     }
@@ -488,7 +499,8 @@ void TCompositeElement::ReorderFifoChildrenForGuaranteeUtilization(TFairShareUpd
 
 //! Walks the children in their FIFO order and greedily accepts those fitting into the strong guarantee,
 //! deferring pending gangs that do not fit.
-std::vector<TElement*> TCompositeElement::GetReorderedFifoChildrenForGuaranteeUtilization() const
+std::vector<TElement*> TCompositeElement::GetReorderedFifoChildrenForGuaranteeUtilization(
+    const TFairShareUpdateContext* context) const
 {
     YT_VERIFY(GetMode() == ESchedulingMode::Fifo);
 
@@ -527,7 +539,9 @@ std::vector<TElement*> TCompositeElement::GetReorderedFifoChildrenForGuaranteeUt
 
         // A running gang is never deferred: it is accepted even when it does not fit.
         bool running = child->GetResourceUsageAtUpdate() != TJobResources();
-        bool fits = Dominates(guaranteeShare + TResourceVector::Epsilon(), acceptedDemandShare + limitedDemandShare);
+        bool fits = Dominates(
+            guaranteeShare + context->AdaptiveEpsilon,
+            acceptedDemandShare + limitedDemandShare);
         bool shouldDefer = reorderingStopped || (operation->IsGangLike() && !running && !fits);
 
         if (shouldDefer) {
@@ -1253,9 +1267,15 @@ void TCompositeElement::ComputeAndSetFairShare(TResourceVector suggestedFairShar
     CheckFairShareFeasibility(fairShareType);
 }
 
+bool TCompositeElement::ShouldComputePromisedGuaranteeFairShare(const TFairShareUpdateContext* context) const
+{
+    return IsPromisedGuaranteeFairShareComputationEnabled() ||
+        (context->Options.EnablePromisedGuaranteeFairShareForLeafPoolsComputation && IsLeaf_);
+}
+
 void TCompositeElement::ComputePromisedGuaranteeFairShare(TFairShareUpdateContext* context)
 {
-    if (ShouldComputePromisedGuaranteeFairShare()) {
+    if (ShouldComputePromisedGuaranteeFairShare(context)) {
         if (context->Options.EnableImprovedFairShareByFitFactorComputation) {
             ComputeAndSetFairShare(FairShareBySuggestion_->ValueAt(0.0), EFairShareType::PromisedGuarantee, context);
         } else {
@@ -1290,10 +1310,10 @@ void TCompositeElement::ValidatePoolConfigs(TFairShareUpdateContext* context)
     // Restore flag.
     context->HasPriorityStrongGuaranteeAdjustmentDonorAncestor = hasDonorAncestor;
 
-    if (ShouldComputePromisedGuaranteeFairShare()) {
+    if (IsPromisedGuaranteeFairShareComputationEnabled()) {
         TCompositeElement* element = this;
         while (auto* parent = element->GetParentElement()) {
-            if (parent->ShouldComputePromisedGuaranteeFairShare()) {
+            if (parent->IsPromisedGuaranteeFairShareComputationEnabled()) {
                 context->NestedPromisedGuaranteeFairSharePools.push_back(this);
                 break;
             }
@@ -1722,6 +1742,7 @@ TFairShareUpdateContext::TFairShareUpdateContext(
     const std::optional<TInstant> previousUpdateTime)
     : Options(options)
     , TotalResourceLimits(totalResourceLimits)
+    , AdaptiveEpsilon(TResourceVector::ComputeAdaptiveEpsilon(TotalResourceLimits))
     , Now(now)
     , PreviousUpdateTime(previousUpdateTime)
 { }

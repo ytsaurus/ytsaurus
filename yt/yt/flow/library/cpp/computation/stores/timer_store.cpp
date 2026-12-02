@@ -27,6 +27,8 @@
 #include <util/digest/multi.h>
 #include <util/generic/hash.h>
 
+#include <ranges>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -85,49 +87,6 @@ struct TCompareTimerByTriggerTimestampAndMessageId
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::vector<std::vector<TStreamId>> BuildTimerStreamGroups(const TTimerTriggerConditions& conditions)
-{
-    THashMap<std::pair<ETimeType, TStreamId>, TStreamId> firstTimerByCondition;
-    THashMap<TStreamId, std::vector<TStreamId>> neighbours;
-    for (const auto& [timerId, condition] : conditions) {
-        neighbours[timerId];
-        auto addCondition = [&] (const TStreamId& inputId) {
-            auto [it, inserted] = firstTimerByCondition.emplace(std::pair(condition.TimeType, inputId), timerId);
-            if (!inserted && it->second != timerId) {
-                neighbours[timerId].push_back(it->second);
-                neighbours[it->second].push_back(timerId);
-            }
-        };
-        if (condition.TimeType == ETimeType::CurrentTime) {
-            addCondition(TStreamId());
-        } else {
-            for (const auto& [inputId, delay] : condition.StreamsWithDelays) {
-                addCondition(inputId);
-            }
-        }
-    }
-
-    std::vector<std::vector<TStreamId>> groups;
-    THashSet<TStreamId> visited;
-    for (const auto& [timerId, adjacent] : neighbours) {
-        if (!visited.insert(timerId).second) {
-            continue;
-        }
-        auto& group = groups.emplace_back();
-        group.push_back(timerId);
-        for (int index = 0; index < std::ssize(group); ++index) {
-            for (const auto& neighbour : GetOrCrash(neighbours, group[index])) {
-                if (visited.insert(neighbour).second) {
-                    group.push_back(neighbour);
-                }
-            }
-        }
-    }
-    return groups;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
 class TTimerStore
     : public ITimerStore
 {
@@ -164,6 +123,7 @@ public:
         using TPriority = std::pair<TSystemTimestamp, const TMessageId&>;
         std::vector<std::pair<TSortedByTriggerTimestampTimerSet*, std::function<TPriority()>>> triggeredTimers;
         triggeredTimers.reserve(TriggeredTimers_.size());
+        i64 reserveSize = 0;
         for (const auto& group : TimerStreamGroups_) {
             bool groupAllowed = std::all_of(group.begin(), group.end(), [&] (const TStreamId& streamId) {
                 return allowedStreams.contains(streamId);
@@ -177,6 +137,7 @@ public:
                     continue;
                 }
                 auto* timers = &it->second;
+                reserveSize += std::min<i64>(std::ssize(*timers), maxRows - reserveSize);
                 triggeredTimers.emplace_back(timers, [timers] () -> TPriority {
                     YT_ASSERT(!timers->empty());
                     const auto& t = *timers->begin();
@@ -186,7 +147,7 @@ public:
         }
 
         std::vector<TInputTimerConstPtr> timers;
-        timers.reserve(maxRows);
+        timers.reserve(reserveSize);
         TMessageBatchLimiter limiter(maxRows, maxByteSize);
         MergingExtractBatch(
             std::move(triggeredTimers),
@@ -200,6 +161,7 @@ public:
                 // do not evict an already-extracted timer.
                 UnregisterTimerKeyIndex(timer);
                 InflightStore_->MarkTaken(*timer);
+                TakenTimers_[timer->StreamId].insert(timer);
                 timers.push_back(timer);
             });
 
@@ -212,7 +174,7 @@ public:
         TriggerTimers();
     }
 
-    void RegisterTimerKeyIndex(const TInputTimerConstPtr& timer)
+    void RegisterTimerKeyIndex(const TInputTimerConstPtr& timer, bool restored)
     {
         if (!GetOrCrash(Context_->TimerSpecs, timer->StreamId)->DeduplicateEqualTimestamps) {
             return;
@@ -221,6 +183,11 @@ public:
         auto [it, emplaced] = TimerDeduplicationState_.emplace(timer);
 
         if (emplaced) {
+            return;
+        }
+        // Both equal timers were persisted, since one was taken before the other was registered.
+        if (restored) {
+            RestoredEqualTimers_[*it].push_back(timer);
             return;
         }
 
@@ -241,10 +208,30 @@ public:
         // during extract in GetNextBatch), do nothing.
         // Do not check DeduplicateEqualTimestamps, because erasing from empty map is cheap and no-op.
         auto it = TimerDeduplicationState_.find(timer);
-        if (it == TimerDeduplicationState_.end() || (*it)->MessageId != timer->MessageId) {
+        if (it == TimerDeduplicationState_.end()) {
+            return;
+        }
+        auto restoredIt = RestoredEqualTimers_.find(timer);
+        if ((*it)->MessageId != timer->MessageId) {
+            if (restoredIt != RestoredEqualTimers_.end()) {
+                std::erase_if(restoredIt->second, [&] (const TInputTimerConstPtr& restoredTimer) {
+                    return restoredTimer->MessageId == timer->MessageId;
+                });
+                if (restoredIt->second.empty()) {
+                    RestoredEqualTimers_.erase(restoredIt);
+                }
+            }
             return;
         }
         TimerDeduplicationState_.erase(it);
+        if (restoredIt != RestoredEqualTimers_.end()) {
+            // A restored equal timer is still pending, so it deduplicates the timers registered from now on.
+            TimerDeduplicationState_.emplace(std::move(restoredIt->second.back()));
+            restoredIt->second.pop_back();
+            if (restoredIt->second.empty()) {
+                RestoredEqualTimers_.erase(restoredIt);
+            }
+        }
     }
 
     void Register(std::vector<TTimer>&& timers) override
@@ -260,13 +247,22 @@ public:
                     timer.StreamId);
             }
 
+            if (!restored) {
+                // Same as for a restored timer, since the timers table does not keep the alignment timestamp.
+                timer.AlignmentTimestamp = timer.SystemTimestamp;
+            }
             auto inputTimer = New<TInputTimer>(std::move(timer), Context_->KeySchema);
             if (restored) {
                 InflightStore_->Restore(inputTimer);
-            } else {
-                InflightStore_->Register(inputTimer);
+            } else if (!InflightStore_->TryRegister(inputTimer)) {
+                // A Swift computation adds the timer again when the upstream replays its committed input.
+                YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer is already registered")
+                    .With("MessageId", inputTimer->MessageId)
+                    .With("StreamId", inputTimer->StreamId);
+                continue;
             }
 
+            Deduplicated_.erase(inputTimer);
             SortedTimers_[inputTimer->StreamId].insert(inputTimer);
 
             YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was registered")
@@ -274,7 +270,7 @@ public:
                 .With("StreamId", inputTimer->StreamId);
             ModificationQueue_.emplace_back(inputTimer, true);
 
-            RegisterTimerKeyIndex(inputTimer);
+            RegisterTimerKeyIndex(inputTimer, restored);
         }
         InflightStore_->SyncCounters();
     }
@@ -300,6 +296,7 @@ public:
             UnregisterTimerKeyIndex(timer);
             SortedTimers_[timer->StreamId].erase(timer);
             TriggeredTimers_[timer->StreamId].erase(timer);
+            TakenTimers_[timer->StreamId].erase(timer);
             YT_TLOG_DEBUG("MessageLifeCycle.TimerStore: timer was unregistered")
                 .With("MessageId", timer->MessageId)
                 .With("StreamId", timer->StreamId);
@@ -461,19 +458,29 @@ private:
 
     // Used only if deduplication is enabled.
     absl::flat_hash_set<TInputTimerConstPtr, TMessageHashMapOpsByStreamAndKeyAndTriggerTs, TMessageHashMapOpsByStreamAndKeyAndTriggerTs> TimerDeduplicationState_;
+    //! Restored timers that are equal to a timer of #TimerDeduplicationState_ and are not taken yet.
+    absl::flat_hash_map<
+        TInputTimerConstPtr,
+        std::vector<TInputTimerConstPtr>,
+        TMessageHashMapOpsByStreamAndKeyAndTriggerTs,
+        TMessageHashMapOpsByStreamAndKeyAndTriggerTs>
+        RestoredEqualTimers_;
 
     THashMap<TStreamId, TSortedByTriggerTimestampTimerSet> SortedTimers_;
     THashMap<TStreamId, TSortedByTriggerTimestampTimerSet> TriggeredTimers_;
+    // Taken by #GetNextBatch() and not unregistered yet; they still count in the minimum trigger timestamp.
+    THashMap<TStreamId, TSortedByTriggerTimestampTimerSet> TakenTimers_;
 
+    // The timers the deduplication unregistered in the epoch, by id: a caller may unregister such a timer through
+    // another object. A timer registered again loses the mark, so its own deduplication still unregisters it.
     TTimerSet Deduplicated_;
     std::deque<std::pair<TInputTimerConstPtr, bool>> ModificationQueue_;
 
 private:
-    // Taken timers are not tracked: callers unregister a taken batch before building inflights.
     std::optional<TSystemTimestamp> GetMinTriggerTimestamp(const TStreamId& streamId) const
     {
         std::optional<TSystemTimestamp> result;
-        for (const auto* timerSets : {&SortedTimers_, &TriggeredTimers_}) {
+        for (const auto* timerSets : {&SortedTimers_, &TriggeredTimers_, &TakenTimers_}) {
             auto it = timerSets->find(streamId);
             if (it == timerSets->end() || it->second.empty()) {
                 continue;
@@ -491,17 +498,7 @@ private:
         bool offered = false;
         for (auto& [timerStreamId, timers] : SortedTimers_) {
             const auto& condition = GetOrCrash(TriggerConditions_, timerStreamId);
-            TSystemTimestamp watermark = InfinitySystemTimestamp;
-            if (condition.TimeType == ETimeType::CurrentTime) {
-                // Watched streams and their delays are stream-time coordinates and do not apply to current time.
-                watermark = WatermarkState_->GetCurrentTimestamp();
-            } else {
-                for (const auto& [streamId, delay] : condition.StreamsWithDelays) {
-                    auto streamWatermark = WatermarkState_->GetWatermark(streamId, condition.TimeType);
-                    auto delayedWatermark = TSystemTimestamp(std::max(streamWatermark.Underlying(), delay.Seconds()) - delay.Seconds());
-                    watermark = std::min(watermark, delayedWatermark);
-                }
-            }
+            auto watermark = ComputeTriggerWatermark(*WatermarkState_, condition);
 
             auto& triggeredTimers = TriggeredTimers_[timerStreamId];
             while (!timers.empty() && (*timers.begin())->TriggerTimestamp <= watermark) {
@@ -520,23 +517,35 @@ private:
         }
     }
 
+    //! Folds the journal of the epoch to the last entry of every timer: the state its row must end up in.
     void DeduplicateModificationQueue()
     {
-        absl::flat_hash_map<TInputTimerConstPtr, bool, TMessageHashMapOpsByMessageId, TMessageHashMapOpsByMessageId> finalState;
-        for (const auto& [timer, state] : ModificationQueue_) {
-            if (!finalState.contains(timer)) {
-                finalState[timer] = state;
-            } else {
-                YT_VERIFY(finalState[timer] == true);
-                YT_VERIFY(state == false);
-                finalState.erase(timer);
+        struct TJournalState
+        {
+            bool FirstAdd;
+            bool LastAdd;
+        };
+
+        absl::flat_hash_map<TInputTimerConstPtr, TJournalState, TMessageHashMapOpsByMessageId, TMessageHashMapOpsByMessageId> states;
+        for (const auto& [timer, add] : ModificationQueue_) {
+            auto [it, inserted] = states.try_emplace(timer, TJournalState{.FirstAdd = add, .LastAdd = add});
+            if (!inserted) {
+                it->second.LastAdd = add;
             }
         }
+        // A timer added and erased in one epoch never reaches the table; a persisted timer erased and
+        // added again, e.g. by a replayed input, is rewritten.
         std::deque<std::pair<TInputTimerConstPtr, bool>> filteredModificationQueue;
-        for (const auto& [timer, state] : ModificationQueue_) {
-            if (auto iter = finalState.find(timer); iter != finalState.end() && iter->second == state) {
-                filteredModificationQueue.push_back({timer, state});
+        for (const auto& entry : std::ranges::reverse_view(ModificationQueue_)) {
+            auto stateIt = states.find(entry.first);
+            if (stateIt == states.end()) {
+                continue;
             }
+            const auto& state = stateIt->second;
+            if (!(state.FirstAdd && !state.LastAdd)) {
+                filteredModificationQueue.push_front(entry);
+            }
+            states.erase(stateIt);
         }
         ModificationQueue_ = std::move(filteredModificationQueue);
     }

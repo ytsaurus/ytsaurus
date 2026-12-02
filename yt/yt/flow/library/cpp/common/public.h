@@ -18,6 +18,21 @@
 #include <library/cpp/yt/misc/strong_typedef.h>
 
 namespace NYT::NFlow {
+namespace NDistributedThrottler {
+
+//! Throttler name used in quota requests.
+using TThrottlerId = std::string;
+
+//! Scheduling class for a quota request.
+using TQuotaClassId = std::string;
+
+//! Smaller values take precedence in the quota request queue.
+using TPriority = ui64;
+
+DECLARE_REFCOUNTED_STRUCT(IWorkerThrottlerFactory);
+DECLARE_REFCOUNTED_STRUCT(IJobThrottlerFactory);
+
+} // namespace NDistributedThrottler
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -42,10 +57,17 @@ YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TSinkId);
 YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TThrottlerId);
 YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TQuotaClassId);
 
+DEFINE_ENUM(EThrottlerMode,
+    (Prefetching)
+);
+
 //! Reserved quota class: requests without a declared class fall into it;
 //! its weight is fixed at 1.0. Shared between spec validation and the
 //! distributed throttler runtime.
 inline const std::string DefaultQuotaClassName = "default";
+
+//! Pipeline-wide quota for capturing failed messages.
+inline const TThrottlerId FailedMessagesThrottlerId("failed_messages");
 
 //! Bounds for a throttler class weight. The weighted scheduler advances virtual
 //! time by amount/weight, so weights outside this range can overflow it.
@@ -87,8 +109,11 @@ DECLARE_REFCOUNTED_STRUCT(IJobLineageTracker);
 
 struct TMessageMeta;
 struct TMessage;
+struct TParsedPipelineParameters;
 
 DECLARE_REFCOUNTED_STRUCT(TInputMessage);
+DECLARE_REFCOUNTED_STRUCT(TAsyncProcessorDescriptor);
+DECLARE_REFCOUNTED_STRUCT(TUntypedCompletedAsyncTask);
 using TInputMessageConstPtr = TIntrusivePtr<const TInputMessage>;
 
 DECLARE_REFCOUNTED_STRUCT(TOutputMessage);
@@ -121,6 +146,12 @@ DEFINE_ENUM(EPartitionState,
     // Partition processing has been interrupted and will never start again. For example, in case of repartitioning.
     // This state is not persisted, such partitions are removed instantly now.
     ((Interrupted)     (5))
+);
+
+DEFINE_ENUM(EInputAcknowledgementPolicy,
+    ((Unknown)               (0))
+    ((PersistAfterEpoch)     (1))
+    ((AfterDependentOutputs) (2))
 );
 
 DEFINE_ENUM(EBufferManagementStrategy,
@@ -238,6 +269,7 @@ DECLARE_REFCOUNTED_STRUCT(TWatermarkPercentileSpec);
 DECLARE_REFCOUNTED_STRUCT(TWatermarkStrategySpec);
 DECLARE_REFCOUNTED_STRUCT(TSourceSpec);
 DECLARE_REFCOUNTED_STRUCT(TSinkSpec);
+DECLARE_REFCOUNTED_STRUCT(TTimerCondition);
 DECLARE_REFCOUNTED_STRUCT(TTimerSpec);
 DECLARE_REFCOUNTED_STRUCT(TKeyVisitorStreamSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicKeyVisitorStreamSpec);
@@ -250,8 +282,10 @@ DECLARE_REFCOUNTED_STRUCT(TExternalStateManagerContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicExternalStateManagerContext);
 DECLARE_REFCOUNTED_STRUCT(TExternalStateJoinerContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicExternalStateJoinerContext);
+DECLARE_REFCOUNTED_STRUCT(TExternalStateTimestampSpec);
 DECLARE_REFCOUNTED_STRUCT(TExternalStateManagerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicExternalStateManagerSpec);
+DECLARE_REFCOUNTED_STRUCT(TDynamicAsyncProcessorSpec);
 DECLARE_REFCOUNTED_STRUCT(TExternalStateJoinerSpec);
 DECLARE_REFCOUNTED_STRUCT(TStateJoinSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicExternalStateJoinerSpec);
@@ -268,6 +302,7 @@ DECLARE_REFCOUNTED_STRUCT(TProcessFunctionGraphSpec);
 DECLARE_REFCOUNTED_STRUCT(TProcessFunctionGraphParameters);
 DECLARE_REFCOUNTED_STRUCT(TProcessFunctionGraphDynamicParameters);
 DECLARE_REFCOUNTED_STRUCT(TPipelineSpec);
+DECLARE_REFCOUNTED_STRUCT(TFailureHandlerSpec);
 
 //! Computation classes that can host a process function graph.
 DEFINE_ENUM(EProcessFunctionGraphHost,
@@ -314,8 +349,8 @@ using TVersionedPipelineSpec = TVersionedValue<TPipelineSpecPtr>;
 DECLARE_REFCOUNTED_TYPE(TVersionedPipelineSpec);
 using TVersionedExtendedPipelineSpec = TVersionedValue<TExtendedPipelineSpecPtr>;
 DECLARE_REFCOUNTED_TYPE(TVersionedExtendedPipelineSpec);
-using TVersionedDynamicPipelineSpec = TVersionedValue<TDynamicPipelineSpecPtr>;
-DECLARE_REFCOUNTED_TYPE(TVersionedDynamicPipelineSpec);
+DECLARE_REFCOUNTED_STRUCT(TVersionedDynamicPipelineSpec);
+DECLARE_REFCOUNTED_STRUCT(TDynamicSpecPatch);
 
 using TStreamsTraverse = THashMap<TStreamId, TStreamTraverseDataPtr>;
 using TVersionedStreamsTraverse = TVersionedValue<TStreamsTraverse>;
@@ -370,6 +405,7 @@ DECLARE_REFCOUNTED_STRUCT(ISource);
 DECLARE_REFCOUNTED_STRUCT(TExtendedSourcePartitionStatus);
 DECLARE_REFCOUNTED_STRUCT(TSourceControllerContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicSourceControllerContext);
+DECLARE_REFCOUNTED_STRUCT(IControllerLifecycle);
 DECLARE_REFCOUNTED_STRUCT(ISourceController);
 DECLARE_REFCOUNTED_STRUCT(TSinkContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicSinkContext);
@@ -378,7 +414,6 @@ DECLARE_REFCOUNTED_STRUCT(TSinkControllerContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicSinkControllerContext);
 DECLARE_REFCOUNTED_STRUCT(ISinkController);
 
-DECLARE_REFCOUNTED_STRUCT(TProcessPartitionTraverseDataResult);
 DECLARE_REFCOUNTED_STRUCT(TComputationControllerContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicComputationControllerContext);
 DECLARE_REFCOUNTED_STRUCT(IComputationController);
@@ -389,6 +424,15 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicResourceContext);
 DECLARE_REFCOUNTED_STRUCT(IResource);
 DECLARE_REFCOUNTED_STRUCT(TResourceManagerContext);
 DECLARE_REFCOUNTED_STRUCT(IResourceManager);
+DECLARE_REFCOUNTED_STRUCT(TResourceInstance);
+DECLARE_REFCOUNTED_STRUCT(TResourceInstanceDynamicSpec);
+
+DEFINE_ENUM(EResourceLoadState,
+    ((NotLoaded) (0))
+    ((Loading)   (1))
+    ((Loaded)    (2))
+    ((Failed)    (3))
+);
 DECLARE_REFCOUNTED_STRUCT(TFileSnapshot);
 DECLARE_REFCOUNTED_STRUCT(TFileSnapshotStatus);
 DECLARE_REFCOUNTED_STRUCT(TResourceRevision);

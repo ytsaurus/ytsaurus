@@ -668,10 +668,9 @@ private:
                     .With("TransactionId", transaction->GetId())
                     .With("TabletId", tabletId)
                     .With("StoreId", store->GetId());
-                return;
+            } else {
+                store->Unlock(lockerTabletId);
             }
-
-            store->Unlock(lockerTabletId);
         }
 
         store->Unlock(transaction->GetId(), EObjectLockMode::Shared);

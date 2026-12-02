@@ -18,7 +18,7 @@ add_executable(check_schema_compatibility)
 target_link_libraries(check_schema_compatibility PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-ytlib
 )

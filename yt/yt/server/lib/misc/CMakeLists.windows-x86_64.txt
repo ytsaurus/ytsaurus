@@ -28,6 +28,7 @@ target_link_libraries(server-lib-misc PUBLIC
   yt-library-ytprof
   library-ytprof-allocation_tag_profiler
   server-lib-job_agent
+  cpp-digest-crc32c
 )
 
 target_sources(server-lib-misc PRIVATE
@@ -35,6 +36,7 @@ target_sources(server-lib-misc PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/archive_reporter.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/cluster_throttlers_config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/config.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/versioned_blob_storage.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/disk_health_checker.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/estimate_size_helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/fork_executor.cpp
@@ -67,6 +69,7 @@ target_link_libraries(server-lib-misc.global PUBLIC
   yt-library-ytprof
   library-ytprof-allocation_tag_profiler
   server-lib-job_agent
+  cpp-digest-crc32c
 )
 
 target_sources(server-lib-misc.global PRIVATE

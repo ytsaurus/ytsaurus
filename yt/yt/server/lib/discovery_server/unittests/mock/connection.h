@@ -251,6 +251,10 @@ public:
     {
         YT_UNIMPLEMENTED();
     }
+    const NChaosClient::IReplicationCardCachePtr& FindReplicationCardCache() override
+    {
+        YT_UNIMPLEMENTED();
+    }
     const NChaosClient::IChaosResidencyCachePtr& GetChaosResidencyCache() override
     {
         YT_UNIMPLEMENTED();
@@ -471,6 +475,11 @@ public:
     }
 
     void SetSignatureGenerator(NSignature::ISignatureGeneratorPtr /*generator*/) override
+    {
+        YT_UNIMPLEMENTED();
+    }
+
+    const NDynamicTableAccessLog::IAccessLoggerPtr& TryGetAccessLoggerIfEnabled() override
     {
         YT_UNIMPLEMENTED();
     }

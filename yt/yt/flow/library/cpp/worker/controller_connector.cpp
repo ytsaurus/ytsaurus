@@ -22,10 +22,9 @@
 
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
-#include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
-
 #include <yt/yt/build/build.h>
 
+#include <yt/yt/flow/library/cpp/common/controller/channel_provider.h>
 #include <yt/yt/flow/library/cpp/common/controller/worker_tracker_service_proxy.h>
 
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
@@ -75,7 +74,6 @@ public:
         IChannelFactoryPtr channelFactory,
         IMessageDistributorPtr messageDistributor,
         IJobDirectoryPtr jobDirectory,
-        IJobTrackerPtr jobTracker,
         TStreamSpecStoragePtr streamSpecStorage,
         bool ignoreSingletonsDynamicConfig,
         IStatusProfilerPtr rootStatusProfiler,
@@ -86,7 +84,6 @@ public:
         , ChannelFactory_(std::move(channelFactory))
         , MessageDistributor_(std::move(messageDistributor))
         , JobDirectory_(std::move(jobDirectory))
-        , JobTracker_(std::move(jobTracker))
         , StreamSpecStorage_(std::move(streamSpecStorage))
         , Groups_(std::move(groups))
         , Capabilities_(std::move(capabilities))
@@ -104,10 +101,17 @@ public:
         }
     }
 
-    void Initialize() override
+    ~TControllerConnector() override
+    {
+        ChannelProvider_->SetChannel(nullptr);
+    }
+
+    void Initialize(IJobTrackerPtr jobTracker) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
+        YT_VERIFY(!JobTracker_);
+        JobTracker_ = std::move(jobTracker);
         ScheduleConnect(true);
     }
 
@@ -115,7 +119,7 @@ public:
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
-        auto staticOrchidProducer = BIND_NO_PROPAGATE(&TControllerConnector::BuildStaticOrchid, MakeStrong(this));
+        auto staticOrchidProducer = BIND_NO_PROPAGATE(&TControllerConnector::BuildStaticOrchid, MakeWeak(this));
         auto staticOrchidService = IYPathService::FromProducer(staticOrchidProducer, GetControllerConnectorSpec()->OrchidUpdatePeriod);
 
         StaticOrchidService_ = DynamicPointerCast<ICachedYPathService>(staticOrchidService);
@@ -143,7 +147,7 @@ public:
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
-        return AtomicControllerChannel_.Acquire();
+        return RoamingChannel_;
     }
 
     void BuildStaticOrchid(IYsonConsumer* consumer)
@@ -185,7 +189,8 @@ public:
 
     void Reconfigure(
         const TExecutionSpecPtr& newExecutionSpec,
-        const THashMap<TJobId, TDynamicPartitionSpecPtr>& dynamicComputationPartitionSpecs)
+        const THashMap<TJobId, TDynamicPartitionSpecPtr>& dynamicComputationPartitionSpecs,
+        const THashMap<TResourceInstanceId, TResourceInstanceDynamicSpecPtr>& resourceDynamicSpecs)
     {
         YT_ASSERT_THREAD_AFFINITY(ControlThread);
 
@@ -193,8 +198,7 @@ public:
 
         auto oldExecutionSpec = ExecutionSpec_;
         ExecutionSpec_ = newExecutionSpec;
-        auto oldExecutionSpecEpoch = ExecutionSpecEpoch_;
-        ExecutionSpecEpoch_ = newExecutionSpec->GetEpoch();
+        auto newExecutionSpecEpoch = newExecutionSpec->GetEpoch();
 
         if (StreamSpecStorage_->GetVersion() != ExecutionSpec_->StreamSpecStorageState->GetVersion()) {
             YT_TLOG_INFO("Reconfigure stream spec storage")
@@ -203,10 +207,10 @@ public:
             StreamSpecStorage_->Reconfigure(ExecutionSpec_->StreamSpecStorageState);
         }
 
-        if (oldExecutionSpecEpoch != ExecutionSpecEpoch_) {
+        if (ExecutionSpecEpoch_ != newExecutionSpecEpoch) {
             YT_TLOG_INFO("Reconfigure dynamic worker spec")
-                .With("CurrentEpoch", oldExecutionSpecEpoch)
-                .With("NewEpoch", ExecutionSpecEpoch_);
+                .With("CurrentEpoch", ExecutionSpecEpoch_)
+                .With("NewEpoch", newExecutionSpecEpoch);
 
             const auto& dynamicSpec = ExecutionSpec_->DynamicPipelineSpec->GetValue();
 
@@ -225,9 +229,12 @@ public:
             }
 
             JobDirectory_->Reconfigure(ExecutionSpec_->Layout, ExecutionSpec_->PipelineSpec->GetValue());
-            MessageDistributor_->Reconfigure(ExecutionSpec_->PipelineSpec->GetValue(), dynamicSpec->MessageDistributor);
+            MessageDistributor_->Reconfigure(ExecutionSpec_->PipelineSpec->GetValue(), dynamicSpec);
+
+            // NB: Advance the epoch only on success so that a failed block is retried in full.
+            ExecutionSpecEpoch_ = newExecutionSpecEpoch;
         }
-        JobTracker_->Reconfigure(ExecutionSpec_, dynamicComputationPartitionSpecs);
+        JobTracker_->Reconfigure(ExecutionSpec_, dynamicComputationPartitionSpecs, resourceDynamicSpecs);
     }
 
     DEFINE_SIGNAL_OVERRIDE(void(), ControllerConnecting);
@@ -242,13 +249,16 @@ private:
     const IChannelFactoryPtr ChannelFactory_;
     const IMessageDistributorPtr MessageDistributor_;
     const IJobDirectoryPtr JobDirectory_;
-    const IJobTrackerPtr JobTracker_;
     const TStreamSpecStoragePtr StreamSpecStorage_;
     const std::vector<std::string> Groups_;
     const THashMap<std::string, ssize_t> Capabilities_;
     const bool IgnoreSingletonsDynamicConfig_;
     const IStatusProfilerPtr RootStatusProfiler_;
 
+    const TIntrusivePtr<TControllerChannelProvider> ChannelProvider_ = New<TControllerChannelProvider>();
+    const IChannelPtr RoamingChannel_ = CreateRoamingChannel(ChannelProvider_);
+
+    IJobTrackerPtr JobTracker_;
     ICachedYPathServicePtr StaticOrchidService_;
     IServiceCombinerPtr CombinedOrchidService_;
 
@@ -262,9 +272,6 @@ private:
     ui64 HeartbeatSeqNo_ = 0;
     TInstant NextWorkerStatisticsReportAt_ = TInstant::Zero();
     IChannelPtr ControllerChannel_;
-    //! Mirror of ControllerChannel_ for out-of-thread readers (e.g. job
-    //! throttler clients). Must be updated whenever ControllerChannel_ changes.
-    TAtomicIntrusivePtr<NRpc::IChannel> AtomicControllerChannel_;
 
     TCancelableContextPtr CancelableContext_;
     IInvokerPtr CancelableControlInvoker_;
@@ -355,7 +362,7 @@ private:
             "Pipeline controller has not published its address yet");
 
         ControllerChannel_ = ChannelFactory_->CreateChannel(ControllerAddress_);
-        AtomicControllerChannel_.Store(ControllerChannel_);
+        ChannelProvider_->SetChannel(ControllerChannel_);
     }
 
     void CheckController()
@@ -437,7 +444,7 @@ private:
         ControllerConnected_.Fire(ConnectionIncarnationId_);
     }
 
-    void DoDisconnect(const TError& error) noexcept
+    void DoDisconnect(const TError& error, bool immediateReconnect = true) noexcept
     {
         YT_ASSERT_THREAD_AFFINITY(ControlThread);
 
@@ -454,7 +461,7 @@ private:
 
         DoCleanup();
 
-        ScheduleConnect(true);
+        ScheduleConnect(immediateReconnect);
     }
 
     void DoCleanup()
@@ -489,7 +496,7 @@ private:
         ConnectionIncarnationId_ = {};
         HeartbeatSeqNo_ = 0;
         ControllerChannel_.Reset();
-        AtomicControllerChannel_.Reset();
+        ChannelProvider_->SetChannel(nullptr);
         CancelableControlInvoker_.Reset();
     }
 
@@ -525,8 +532,7 @@ private:
         }
         workerStatus->MessageDistributorStatus = MessageDistributor_->GetStatus();
         workerStatus->Errors = std::move(RootStatusProfiler_->GetStatus().Errors);
-        workerStatus->ResourceStatuses = JobTracker_->GetResourceStatuses();
-        workerStatus->PreloadedResourceStates = JobTracker_->GetPreloadedStates();
+        JobTracker_->FillRuntimeStatus(workerStatus);
         auto now = TInstant::Now();
         if (NextWorkerStatisticsReportAt_ <= now) {
             auto statistics = New<TWorkerStatistics>();
@@ -581,7 +587,13 @@ private:
             }
 
             auto newExecutionSpec = ApplyExecutionSpecUpdate(ExecutionSpec_, executionSpecUpdate, stateUpdate);
-            Reconfigure(newExecutionSpec, dynamicComputationPartitionSpecs);
+            THashMap<TResourceInstanceId, TResourceInstanceDynamicSpecPtr> resourceDynamicSpecs;
+            for (const auto& item : response->resources_dynamic_specs()) {
+                resourceDynamicSpecs.emplace(
+                    FromProto<TResourceInstanceId>(item.resource_instance_id()),
+                    ConvertTo<TResourceInstanceDynamicSpecPtr>(TYsonStringBuf(item.spec())));
+            }
+            Reconfigure(newExecutionSpec, dynamicComputationPartitionSpecs, resourceDynamicSpecs);
         }
 
         if (!response->message_transfering_info().empty()) {
@@ -592,6 +604,18 @@ private:
     }
 
     void SendHeartbeat()
+    {
+        YT_ASSERT_THREAD_AFFINITY(ControlThread);
+
+        // NB: An exception escaping a periodic executor callback stops the executor for good.
+        try {
+            DoSendHeartbeat();
+        } catch (const std::exception& ex) {
+            DoDisconnect(TError(ex).Wrap("Heartbeat failed"), /*immediateReconnect*/ false);
+        }
+    }
+
+    void DoSendHeartbeat()
     {
         YT_ASSERT_THREAD_AFFINITY(ControlThread);
 
@@ -617,9 +641,9 @@ private:
         if (rspOrError.IsOK()) {
             TForbidContextSwitchGuard contextSwitchGuard;
 
-            LastHeartbeatTime_ = TInstant::Now();
             YT_TLOG_DEBUG("Heartbeat succeeded");
             HandleHeartbeatResponse(rspOrError.Value());
+            LastHeartbeatTime_ = TInstant::Now();
             YT_TLOG_DEBUG("Heartbeat response handled");
         } else {
             // Tolerate transient errors: keep retrying with backoff while we are within the controller
@@ -650,7 +674,6 @@ IControllerConnectorPtr CreateControllerConnector(
     IChannelFactoryPtr channelFactory,
     IMessageDistributorPtr messageDistributor,
     IJobDirectoryPtr jobDirectory,
-    IJobTrackerPtr jobTracker,
     TStreamSpecStoragePtr streamSpecStorage,
     bool ignoreSingletonsDynamicConfig,
     IStatusProfilerPtr rootStatusProfiler,
@@ -665,7 +688,6 @@ IControllerConnectorPtr CreateControllerConnector(
         std::move(channelFactory),
         std::move(messageDistributor),
         std::move(jobDirectory),
-        std::move(jobTracker),
         std::move(streamSpecStorage),
         ignoreSingletonsDynamicConfig,
         std::move(rootStatusProfiler),

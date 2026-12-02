@@ -18,7 +18,7 @@ add_executable(unittester-library-xor-filter)
 target_link_libraries(unittester-library-xor-filter PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   yt-library-xor_filter

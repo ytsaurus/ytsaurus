@@ -65,7 +65,7 @@ void ConvertToInstanceResources(NBundleControllerClient::TInstanceResources& res
     resources.NetBytes = hulkResources.NetworkBandwidth;
 }
 
-void TBundleConfig::Register(TRegistrar registrar)
+void TBundleConfigBase::Register(TRegistrar registrar)
 {
     registrar.Parameter("tablet_node_count", &TThis::TabletNodeCount)
         .Default(0);
@@ -93,6 +93,16 @@ void TBundleConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("forbidden_data_centers", &TThis::ForbiddenDataCenters)
         .Optional();
+    registrar.Parameter("nodes_forbidden_data_centers", &TThis::NodesForbiddenDataCenters)
+        .Optional();
+    registrar.Parameter("rpc_proxies_forbidden_data_centers", &TThis::RpcProxiesForbiddenDataCenters)
+        .Optional();
+}
+
+void TBundleConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("additional_zones", &TThis::AdditionalZones)
+        .Default();
 }
 
 void TTabletCellStatus::Register(TRegistrar registrar)
@@ -167,6 +177,10 @@ void TDataCenterInfo::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("forbidden", &TThis::Forbidden)
         .Default(false);
+    registrar.Parameter("nodes_forbidden", &TThis::NodesForbidden)
+        .Default(false);
+    registrar.Parameter("rpc_proxies_forbidden", &TThis::RpcProxiesForbidden)
+        .Default(false);
 }
 
 void TBundleInfo::Register(TRegistrar registrar)
@@ -206,6 +220,8 @@ void TBundleInfo::Register(TRegistrar registrar)
     registrar.Parameter("options", &TThis::Options)
         .DefaultNew();
     registrar.Parameter("resource_quota", &TThis::ResourceQuota)
+        .Default();
+    registrar.Parameter("additional_zone_resource_quotas", &TThis::AdditionalZoneResourceQuotas)
         .Default();
     registrar.Parameter("resource_limits", &TThis::ResourceLimits)
         .DefaultNew();
@@ -271,6 +287,8 @@ void TZoneInfo::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("rpc_proxy_sizes", &TThis::RpcProxySizes)
         .Default();
+    registrar.Parameter("tablet_node_memory_limit_bounds", &TThis::TabletNodeMemoryLimitBounds)
+        .DefaultNew();
 
     registrar.Parameter("spare_target_config", &TThis::SpareTargetConfig)
         .DefaultNew();
@@ -286,6 +304,10 @@ void TZoneInfo::Register(TRegistrar registrar)
     registrar.Parameter("redundant_data_center_count", &TThis::RedundantDataCenterCount)
         .GreaterThanOrEqual(0)
         .Default(0);
+
+    registrar.Parameter("quota_data_center_count", &TThis::QuotaDataCenterCount)
+        .GreaterThan(0)
+        .Optional();
 
     registrar.Parameter("data_centers", &TThis::DataCenters)
         .Default();
@@ -389,8 +411,20 @@ void TAllocationRequestState::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("pod_id_template", &TThis::PodIdTemplate)
         .Default();
+    registrar.Parameter("zone", &TThis::Zone)
+        .Optional();
     registrar.Parameter("data_center", &TThis::DataCenter)
         .Optional();
+}
+
+void TStuckAllocation::Register(TRegistrar registrar)
+{
+    registrar.Parameter("bundle_name", &TThis::BundleName)
+        .NonEmpty();
+    registrar.Parameter("instance_type", &TThis::InstanceType)
+        .NonEmpty();
+    registrar.Parameter("allocation_state", &TThis::AllocationState)
+        .DefaultNew();
 }
 
 void TDeallocationRequestState::Register(TRegistrar registrar)
@@ -403,6 +437,8 @@ void TDeallocationRequestState::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("hulk_request_created", &TThis::HulkRequestCreated)
         .Default(false);
+    registrar.Parameter("zone", &TThis::Zone)
+        .Optional();
     registrar.Parameter("data_center", &TThis::DataCenter)
         .Optional();
 }
@@ -441,6 +477,8 @@ void TBundleControllerInstanceAnnotations::Register(TRegistrar registrar)
         .Optional();
     registrar.Parameter("deallocation_strategy", &TThis::DeallocationStrategy)
         .Default();
+    registrar.Parameter("zone", &TThis::Zone)
+        .Optional();
     registrar.Parameter("data_center", &TThis::DataCenter)
         .Optional();
 }

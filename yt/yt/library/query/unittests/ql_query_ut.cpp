@@ -855,33 +855,6 @@ TEST_F(TQueryPrepareTest, RequiredInBinaryOp)
     ProfileForBothExecutionBackends(query, &id, &variables);
 }
 
-TEST_F(TQueryPrepareTest, GroupByWithLimitFolding)
-{
-    EXPECT_CALL(PrepareMock_, GetInitialSplit("//t"))
-        .WillRepeatedly(Return(MakeFuture(MakeSplit({
-            TColumnSchema("a", EValueType::Int64, ESortOrder::Ascending),
-            TColumnSchema("b", EValueType::Int64),
-        }))));
-
-    llvm::FoldingSetNodeID id1;
-    {
-        auto query = ParseAndPreparePlanFragment(&PrepareMock_, "* from [//t] group by 1")->Query;
-
-        TCGVariables variables;
-        ProfileForBothExecutionBackends(query, &id1, &variables);
-    }
-
-    llvm::FoldingSetNodeID id2;
-    {
-        auto query = ParseAndPreparePlanFragment(&PrepareMock_, "* from [//t] group by 1 limit 1")->Query;
-
-        TCGVariables variables;
-        ProfileForBothExecutionBackends(query, &id2, &variables);
-    }
-
-    EXPECT_NE(id1, id2);
-}
-
 TEST_F(TQueryPrepareTest, GroupByPrimaryKey)
 {
     EXPECT_CALL(PrepareMock_, GetInitialSplit("//t"))
@@ -1234,9 +1207,8 @@ TEST_F(TQueryPrepareTest, IncorrectOffsetAndLimit)
         {"OFFSET 18446744073709551615 LIMIT 2", "Negative OFFSET is forbidden"},
         {"LIMIT 9223372036854775808", "Negative LIMIT is forbidden"},
         {"LIMIT 18446744073709551615", "Negative LIMIT is forbidden"},
-        {Format("LIMIT %v", UnorderedReadHint), "Maximum LIMIT exceeded"},
-        {Format("LIMIT %v", OrderedReadWithPrefetchHint), "Maximum LIMIT exceeded"},
-        {Format("OFFSET 3 LIMIT %v", OrderedReadWithPrefetchHint - 1), "overflows i64"},
+        {Format("LIMIT %v", MaxQueryLimit + 1), "Maximum LIMIT exceeded"},
+        {Format("OFFSET 3 LIMIT %v", MaxQueryLimit), "overflows i64"},
         {"OFFSET 9223372036854775807 LIMIT 1", "overflows i64"},
     }) {
         for (bool ordered : {false, true}) {
@@ -1431,7 +1403,7 @@ TEST_F(TQueryPrepareTest, OmitOrderByUsingFixedInferredPrefix)
     };
 
     EXPECT_NE(fragment->Query->OrderClause, nullptr);
-    EXPECT_EQ(fragment->Query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Unordered);
+    EXPECT_EQ(fragment->Query->ScanOrder, EScanOrder::Unordered);
 
     auto [dataSource, query] = InferRanges(
         columnEvaluatorCache,
@@ -1445,7 +1417,7 @@ TEST_F(TQueryPrepareTest, OmitOrderByUsingFixedInferredPrefix)
         Logger());
 
     EXPECT_EQ(query->OrderClause, nullptr);
-    EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Ordered);
+    EXPECT_EQ(query->ScanOrder, EScanOrder::Ordered);
 }
 
 TEST_F(TQueryPrepareTest, LeftJoinOptionalizesType)
@@ -1644,9 +1616,9 @@ TEST_F(TQueryEvaluateTest, OffsetAndLimitBoundaries)
 
     for (const auto& [offset, limit, expectedRows] : std::vector<std::tuple<i64, i64, TSource>>{
         {0, 0, {}},
-        {0, OrderedReadWithPrefetchHint - 1, {"a=1", "a=2", "a=3"}},
-        {1, OrderedReadWithPrefetchHint - 1, {"a=2", "a=3"}},
-        {2, OrderedReadWithPrefetchHint - 1, {"a=3"}},
+        {0, MaxQueryLimit, {"a=1", "a=2", "a=3"}},
+        {1, MaxQueryLimit, {"a=2", "a=3"}},
+        {2, MaxQueryLimit, {"a=3"}},
         {std::numeric_limits<i64>::max(), 0, {}},
     }) {
         auto result = YsonToRows(expectedRows, split);
@@ -8893,6 +8865,96 @@ TEST_F(TQueryEvaluateTest, UniqAggregate)
         EExecutionBackend::Native);
 }
 
+TEST_F(TQueryEvaluateTest, RunningSum)
+{
+    auto split = MakeSplit({
+        {"a", EValueType::Int64},
+    });
+
+    auto source = TSource{
+        "a=1",
+        "a=1",
+        "a=2",
+    };
+
+    auto resultSplit = MakeSplit({
+        {"a", EValueType::Int64},
+        {"s", EValueType::Int64},
+    });
+
+    auto result = YsonToRows({
+        "a=1;s=1",
+        "a=1;s=2",
+        "a=2;s=4",
+    }, resultSplit);
+
+    EvaluateOnlyViaNativeExecutionBackend("a, running_sum(a) as s FROM [//t]", split, source, ResultMatcher(result));
+}
+
+TEST_F(TQueryEvaluateTest, RunningUniq)
+{
+    auto split = MakeSplit({
+        {"a", EValueType::Int64},
+    });
+
+    auto source = TSource{
+        "a=1",
+        "a=2",
+        "a=3",
+        "a=1",
+        "a=2",
+        "a=4",
+    };
+
+    auto resultSplit = MakeSplit({
+        {"a", EValueType::Int64},
+        {"u", EValueType::Uint64},
+    });
+
+    auto result = YsonToRows({
+        "a=1;u=1u",
+        "a=2;u=2u",
+        "a=3;u=3u",
+        "a=1;u=3u",
+        "a=2;u=3u",
+        "a=4;u=4u",
+    }, resultSplit);
+
+    EvaluateOnlyViaNativeExecutionBackend(
+        "a, running_uniq(a) as u FROM [//t]",
+        split,
+        source,
+        ResultMatcher(result));
+}
+
+TEST_F(TQueryEvaluateTest, RunningDifference)
+{
+    auto split = MakeSplit({
+        {"a", EValueType::Int64},
+    });
+
+    auto source = TSource{
+        "a=1",
+        "a=3",
+        "a=10",
+        "a=7",
+    };
+
+    auto resultSplit = MakeSplit({
+        {"a", EValueType::Int64},
+        {"d", EValueType::Int64},
+    });
+
+    auto result = YsonToRows({
+        "a=1;d=0",
+        "a=3;d=2",
+        "a=10;d=7",
+        "a=7;d=-3",
+    }, resultSplit);
+
+    EvaluateOnlyViaNativeExecutionBackend("a, running_difference(a) as d FROM [//t]", split, source, ResultMatcher(result));
+}
+
 TEST_F(TQueryEvaluateTest, CardinalityOrderedTotalsWithThreeSplits)
 {
     auto split = MakeSplit({
@@ -9702,7 +9764,7 @@ void TQueryEvaluateComplexTest::DoTest(
     };
 
     auto query = Evaluate(queryString, splits, sources, resultMatcher);
-    EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ true), EScanOrder::Ordered);
+    EXPECT_EQ(query->ScanOrder, EScanOrder::Ordered);
 }
 
 TEST_P(TQueryEvaluateComplexTest, All)
@@ -10721,6 +10783,28 @@ TEST_F(TQueryEvaluateLikeTest, Complex)
         split,
         source,
         ResultMatcher(result));
+}
+
+TEST_F(TQueryEvaluateLikeTest, InvalidRuntimeRegex)
+{
+    auto split = MakeSplit({
+        {"pattern", EValueType::String},
+    });
+    auto source = TSource{
+        R"(pattern="[")",
+    };
+
+    for (const auto& query : {
+        "select 'abc' rlike pattern as match from [//t]",
+        "select 'abc' regexp pattern as match from [//t]",
+    }) {
+        EvaluateExpectingError(
+            query,
+            split,
+            source,
+            /*evaluateOptions*/ {},
+            "missing ]: [");
+    }
 }
 
 class TQueryLikeWithIncorrectSyntaxTest
@@ -12236,8 +12320,7 @@ TEST_F(TQueryEvaluateTest, ReverseScanOrderByDescTablets)
             .AllowReverseScanForOrderBy = true,
         });
 
-    EXPECT_TRUE(query->IsReverseScan);
-    EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Reversed);
+    EXPECT_EQ(query->ScanOrder, EScanOrder::Reversed);
 
     auto result = RunOnCoordinator(query, tabletsData, EExecutionBackend::Native);
 
@@ -12278,8 +12361,7 @@ TEST_F(TQueryEvaluateTest, ReverseScanOrderByDescTwoKeyTablets)
             .AllowReverseScanForOrderBy = true,
         });
 
-    EXPECT_TRUE(query->IsReverseScan);
-    EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Reversed);
+    EXPECT_EQ(query->ScanOrder, EScanOrder::Reversed);
 
     auto result = RunOnCoordinator(query, tabletsData, EExecutionBackend::Native);
 
@@ -12320,7 +12402,7 @@ TEST_F(TQueryEvaluateTest, ReverseScanOrderByDescSpansTwoTablets)
             .AllowReverseScanForOrderBy = true,
         });
 
-    EXPECT_TRUE(query->IsReverseScan);
+    EXPECT_EQ(query->ScanOrder, EScanOrder::Reversed);
 
     auto result = RunOnCoordinator(query, tabletsData, EExecutionBackend::Native);
 
@@ -12358,8 +12440,8 @@ TEST_F(TQueryEvaluateTest, ReverseScanDisabledWhenFlagOff)
         {},
         TPreparePlanFragmentOptions{.BuilderVersion = DefaultExpressionBuilderVersion});
 
-    EXPECT_FALSE(query->IsReverseScan);
-    EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Unordered);
+    EXPECT_NE(query->ScanOrder, EScanOrder::Reversed);
+    EXPECT_EQ(query->ScanOrder, EScanOrder::Unordered);
 
     auto result = RunOnCoordinator(query, tabletsData, EExecutionBackend::Native);
 
@@ -12390,7 +12472,7 @@ TEST_F(TQueryEvaluateTest, ReverseScanOrderByDescOnFixedKeyPrefix)
         TSplitMap{{"//t", split}},
         {});
 
-    EXPECT_FALSE(query->IsReverseScan);
+    EXPECT_NE(query->ScanOrder, EScanOrder::Reversed);
 
     auto coordinatorOptions = TQueryOptions{
         .AllowReverseScanForOrderBy = true,
@@ -12497,7 +12579,7 @@ TEST_F(TQueryPrepareTest, ReverseScanNotAppliedWhenNonFixedSuffixIsAsc)
         GetDefaultMemoryChunkProvider(),
         Logger());
 
-    EXPECT_FALSE(query->IsReverseScan);
+    EXPECT_NE(query->ScanOrder, EScanOrder::Reversed);
     EXPECT_NE(query->OrderClause, nullptr);
 }
 
@@ -12540,7 +12622,7 @@ TEST_F(TQueryPrepareTest, ReverseScanNotAppliedWhenNonFixedSuffixIsMixed)
         GetDefaultMemoryChunkProvider(),
         Logger());
 
-    EXPECT_FALSE(query->IsReverseScan);
+    EXPECT_NE(query->ScanOrder, EScanOrder::Reversed);
 }
 
 TEST_F(TQueryPrepareTest, ReverseScanForOrderBy)
@@ -12566,56 +12648,49 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderBy)
         auto query = ParseAndPreparePlanFragment(&PrepareMock_,
             "* from [//t] order by k desc, l desc, m desc limit 10", {}, optionsOn)->Query;
         EXPECT_TRUE(query->OrderClause);
-        EXPECT_TRUE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Reversed);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
         auto query = ParseAndPreparePlanFragment(&PrepareMock_,
             "* from [//t] order by k desc limit 10", {}, optionsOn)->Query;
         EXPECT_TRUE(query->OrderClause);
-        EXPECT_TRUE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Reversed);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
         auto query = ParseAndPreparePlanFragment(&PrepareMock_,
             "* from [//t] order by k desc, l desc limit 10", {}, optionsOn)->Query;
         EXPECT_TRUE(query->OrderClause);
-        EXPECT_TRUE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Reversed);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
         auto query = ParseAndPreparePlanFragment(&PrepareMock_,
             "* from [//t] order by k desc, l asc limit 10", {}, optionsOn)->Query;
         EXPECT_TRUE(query->OrderClause);
-        EXPECT_FALSE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Unordered);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Unordered);
     }
 
     {
         auto query = ParseAndPreparePlanFragment(&PrepareMock_,
             "* from [//t] order by l desc limit 10", {}, optionsOn)->Query;
         EXPECT_TRUE(query->OrderClause);
-        EXPECT_FALSE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Unordered);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Unordered);
     }
 
     {
         auto query = ParseAndPreparePlanFragment(&PrepareMock_,
             "* from [//t] order by k desc limit 10", {}, optionsOff)->Query;
         EXPECT_TRUE(query->OrderClause);
-        EXPECT_FALSE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Unordered);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Unordered);
     }
 
     {
         auto query = ParseAndPreparePlanFragment(&PrepareMock_,
             "sum(v) from [//t] group by k order by k desc limit 10", {}, optionsOn)->Query;
         EXPECT_TRUE(query->OrderClause);
-        EXPECT_FALSE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Unordered);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Unordered);
     }
 }
 
@@ -12639,7 +12714,7 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderByOnFixedKeyPrefix)
         auto fragment = ParseAndPreparePlanFragment(&PrepareMock_,
             "* from [//t] where k = 1 order by l desc limit 10");
 
-        EXPECT_FALSE(fragment->Query->IsReverseScan);
+        EXPECT_NE(fragment->Query->ScanOrder, EScanOrder::Reversed);
 
         auto [dataSource, query] = InferRanges(
             columnEvaluatorCache,
@@ -12650,15 +12725,14 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderByOnFixedKeyPrefix)
             GetDefaultMemoryChunkProvider(),
             Logger());
 
-        EXPECT_TRUE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Reversed);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
         auto fragment = ParseAndPreparePlanFragment(&PrepareMock_,
             "* from [//t] where k = 1 and l = 1 order by m desc limit 10");
 
-        EXPECT_FALSE(fragment->Query->IsReverseScan);
+        EXPECT_NE(fragment->Query->ScanOrder, EScanOrder::Reversed);
 
         auto [dataSource, query] = InferRanges(
             columnEvaluatorCache,
@@ -12669,8 +12743,7 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderByOnFixedKeyPrefix)
             GetDefaultMemoryChunkProvider(),
             Logger());
 
-        EXPECT_TRUE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Reversed);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
@@ -12686,7 +12759,7 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderByOnFixedKeyPrefix)
             GetDefaultMemoryChunkProvider(),
             Logger());
 
-        EXPECT_FALSE(query->IsReverseScan);
+        EXPECT_NE(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
@@ -12704,7 +12777,7 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderByOnFixedKeyPrefix)
             GetDefaultMemoryChunkProvider(),
             Logger());
 
-        EXPECT_FALSE(query->IsReverseScan);
+        EXPECT_NE(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
@@ -12720,7 +12793,7 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderByOnFixedKeyPrefix)
             GetDefaultMemoryChunkProvider(),
             Logger());
 
-        EXPECT_FALSE(query->IsReverseScan);
+        EXPECT_NE(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
@@ -12736,8 +12809,7 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderByOnFixedKeyPrefix)
             GetDefaultMemoryChunkProvider(),
             Logger());
 
-        EXPECT_TRUE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Reversed);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
@@ -12753,7 +12825,7 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderByOnFixedKeyPrefix)
             GetDefaultMemoryChunkProvider(),
             Logger());
 
-        EXPECT_FALSE(query->IsReverseScan);
+        EXPECT_NE(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
@@ -12769,8 +12841,7 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderByOnFixedKeyPrefix)
             GetDefaultMemoryChunkProvider(),
             Logger());
 
-        EXPECT_TRUE(query->IsReverseScan);
-        EXPECT_EQ(query->GetScanOrder(/*allowUnorderedGroupByWithLimit*/ false), EScanOrder::Reversed);
+        EXPECT_EQ(query->ScanOrder, EScanOrder::Reversed);
     }
 
     {
@@ -12786,8 +12857,48 @@ TEST_F(TQueryPrepareTest, ReverseScanForOrderByOnFixedKeyPrefix)
             GetDefaultMemoryChunkProvider(),
             Logger());
 
-        EXPECT_FALSE(query->IsReverseScan);
+        EXPECT_NE(query->ScanOrder, EScanOrder::Reversed);
     }
+}
+
+TEST_F(TQueryEvaluateTest, BigJitStackFrame)
+{
+    auto split = MakeSplit({{"var", EValueType::String}});
+    auto source = TSource{"var=\"abacaba\""};
+
+    int termCount = 1000;
+
+    TStringBuilder stringBuilder;
+    stringBuilder.AppendString("* FROM [//t] WHERE ");
+    auto makeBalancedPredicate = [&] (auto& self, int from, int to) -> void {
+        if (to - from == 1) {
+            stringBuilder.AppendFormat(
+                "is_prefix(\"client_%v/gen\", var) "
+                "and regex_full_match(\"client_%v/gen/[^/]\", var)",
+                from,
+                from);
+            return;
+        }
+        int mid = (to + from) / 2;
+        stringBuilder.AppendChar('(');
+        self(self, from, mid);
+        stringBuilder.AppendString(" OR ");
+        self(self, mid, to);
+        stringBuilder.AppendChar(')');
+    };
+
+    makeBalancedPredicate(makeBalancedPredicate, 0, termCount);
+
+    auto query = stringBuilder.Flush();
+
+    EXPECT_THROW_THAT(
+        EvaluateOnlyViaNativeExecutionBackend(
+            query,
+            split,
+            source,
+            AnyMatcher,
+            {.MaxJitStackFrameSize = 128}),
+        HasSubstr("stack frame exceeds the limit"));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

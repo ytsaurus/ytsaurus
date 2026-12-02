@@ -72,10 +72,11 @@ public:
         , Pipeline_(std::move(pipeline))
         , CompanionInfoPayload_(Pipeline_.BuildCompanionInfoPayload())
         , JobRegistry_(New<TJobRegistry>(GetDefaultInvoker()))
+        , Profiler_(New<TCompanionProfiler>(JobRegistry_, registry))
         , ResourceStore_(New<TResourceStore>(
             Pipeline_.GetResourceClassNames(),
-            GetDefaultInvoker()))
-        , Profiler_(New<TCompanionProfiler>(JobRegistry_, registry))
+            GetDefaultInvoker(),
+            Profiler_->GetResourceProfiler()))
     {
         RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo));
@@ -91,8 +92,8 @@ private:
     const TPipeline Pipeline_;
     const NYson::TYsonString CompanionInfoPayload_;
     const TJobRegistryPtr JobRegistry_;
-    const TResourceStorePtr ResourceStore_;
     const TCompanionProfilerPtr Profiler_;
+    const TResourceStorePtr ResourceStore_;
 
     void ValidateComputationHosted(const TComputationId& computationId)
     {
@@ -167,6 +168,9 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
 
     counters->RequestCount.Increment();
     counters->RequestSize.Record(NRpc::GetMessageBodySize(context->GetRequestMessage()));
+    counters->RequestMessageCount.Record(request->messages_size());
+    counters->RequestTimerCount.Record(request->timers_size());
+    counters->RequestVisitCount.Record(request->visits_size());
     auto timerGuard = Finally([&] {
         counters->RequestDuration.Record(requestTimer.GetElapsedTime());
     });
@@ -190,7 +194,7 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
     }
 
     const auto& job = execution->Job;
-    job->ProfileRequestStateSizes(*request);
+    job->ProfileRequestStates(*request);
 
     // Count queued callbacks too: a timed-out RPC may be retried while its
     // original handler is still running, and both must keep using the same
@@ -254,7 +258,7 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
     if (outcome.Status == NProto::NCompanion::RS_OK) {
         response->mutable_metrics()->set_cpu_time_ns(outcome.CpuTimeNs);
         counters->RequestCpuTime.Add(TDuration::MicroSeconds(outcome.CpuTimeNs / 1000));
-        job->ProfileResponseStateSizes(response->data());
+        job->ProfileResponseStates(response->data());
     }
 
     responseStatus = outcome.Status;

@@ -54,7 +54,7 @@ import fnmatch
 import shlex
 import signal
 import time
-from argparse import ArgumentParser, Action, RawDescriptionHelpFormatter
+from argparse import ArgumentParser, Action, RawDescriptionHelpFormatter, SUPPRESS
 from datetime import datetime
 from typing import Optional
 
@@ -900,12 +900,6 @@ def add_concatenate_parser(add_parser):
 
 def add_externalize_parser(add_parser):
     parser = add_parser("externalize", yt.externalize)
-    add_ypath_argument(parser, "path", hybrid=True)
-    parser.add_argument("--cell-tag", type=int, required=True)
-
-
-def add_internalize_parser(add_parser):
-    parser = add_parser("internalize", yt.internalize)
     add_ypath_argument(parser, "path", hybrid=True)
     parser.add_argument("--cell-tag", type=int, required=True)
 
@@ -2530,6 +2524,9 @@ if HAS_IDM_CLI_HELPERS:
         parser.add_argument(
             "--immediate", "-i", help="Show only immediate IDM information (not inherited)",
             action="store_true", default=False)
+        parser.add_argument(
+            "--links", help="Show the IDM link of each role",
+            action="store_true", default=False)
         parser.set_defaults(func=idm.show)
 
     def add_idm_request_or_revoke_parser(parser):
@@ -2810,6 +2807,10 @@ def add_flow_parser(root_subparsers):
     add_flow_get_pipeline_dynamic_spec_parser(add_flow_subparser)
     add_flow_set_pipeline_dynamic_spec_parser(add_flow_subparser)
     add_flow_remove_pipeline_dynamic_spec_parser(add_flow_subparser)
+    add_flow_get_pipeline_dynamic_spec_patches_parser(add_flow_subparser)
+    add_flow_patch_pipeline_dynamic_spec_parser(add_flow_subparser)
+    add_flow_cancel_pipeline_dynamic_spec_patch_parser(add_flow_subparser)
+    add_flow_reset_pipeline_dynamic_spec_parser(add_flow_subparser)
     add_flow_get_pipeline_state_parser(add_flow_subparser)
     add_flow_get_flow_view_parser(add_flow_subparser)
     add_flow_show_logs_parser(add_flow_subparser)
@@ -2817,6 +2818,52 @@ def add_flow_parser(root_subparsers):
     add_flow_describe_parser(add_flow_subparser)
     add_flow_read_states_parser(add_flow_subparser)
     add_flow_delete_states_parser(add_flow_subparser)
+    add_flow_failed_messages_parser(add_flow_subparser)
+
+
+def show_flow_failed_message_result(
+    pipeline_path, action, computation_id, message_id, stream_id=None, key=None, payload=None, event_timestamp=None
+):
+    """Persist a repair request or discard a failed message."""
+    # YSON strings preserve binary message IDs without shell encoding ambiguities.
+    argument = {
+        "computation_id": computation_id,
+        "message_id": yson.loads(message_id.encode("utf-8"), encoding=None),
+    }
+    if stream_id is not None:
+        argument["stream_id"] = stream_id
+    if key is not None:
+        argument["key"] = yson.loads(key.encode("utf-8"), encoding=None)
+    if payload is not None:
+        argument["payload"] = yson.loads(payload.encode("utf-8"), encoding=None)
+    if event_timestamp is not None:
+        argument["event_timestamp"] = yson.YsonUint64(event_timestamp)
+    result = yt.flow_execute(pipeline_path, flow_command=action + "-failed-message", flow_argument=argument)
+    print_to_output(dump_data(result))
+
+
+def add_flow_failed_messages_parser(add_parser):
+    for action in ("repair", "discard"):
+        command = add_parser(
+            action + "-failed-message", show_flow_failed_message_result, help=f"{action.capitalize()} a failed message"
+        )
+        command.set_defaults(action=action)
+        add_ypath_argument(command, "pipeline_path", hybrid=True)
+        command.add_argument("--computation-id", required=True)
+        command.add_argument("--stream-id", help="Optional stream filter to disambiguate matching failed messages")
+        command.add_argument("--key", help="Optional original grouping key as a positional YSON list")
+        command.add_argument(
+            "--message-id",
+            required=True,
+            help="Original message ID as a quoted YSON string; use YSON escapes for binary bytes",
+        )
+        if action == "repair":
+            command.add_argument(
+                "--payload",
+                required=True,
+                help="Complete replacement payload as a YSON map or positional list in the stored stream schema",
+            )
+            command.add_argument("--event-timestamp", type=int, help="Optional replacement event timestamp, in seconds")
 
 
 def wait_pipeline_change(operation, state):
@@ -2899,6 +2946,16 @@ def add_flow_get_pipeline_dynamic_spec_parser(add_parser):
     add_ypath_argument(parser, "pipeline_path", hybrid=True)
     add_structured_format_argument(parser, default=output_format)
     parser.add_argument("--spec-path", help="Path inside pipeline dynamic spec yson struct, starting with /")
+    parser.add_argument("--view", choices=("effective", "base"), default="effective")
+    parser.add_argument("--blame", action="store_true", help="Include patch provenance for changed fields")
+
+
+def show_flow_dynamic_spec_update(yt_method):
+    @copy_docstring_from(yt_method)
+    def inner(**kwargs):
+        print_to_output(dump_data(yt_method(**kwargs)))
+
+    return inner
 
 
 def add_flow_set_pipeline_dynamic_spec_parser(add_parser):
@@ -2920,6 +2977,66 @@ def add_flow_remove_pipeline_dynamic_spec_parser(add_parser):
     parser.add_argument("--expected-version", type=int,
                         help="Pipeline spec expected version")
     parser.add_argument("--spec-path", help="Path inside pipeline dynamic spec yson struct, starting with /")
+
+
+def add_flow_get_pipeline_dynamic_spec_patches_parser(add_parser):
+    parser = add_parser(
+        "get-pipeline-dynamic-spec-patches",
+        get_helper(yt.get_pipeline_dynamic_spec_patches),
+        help="Get active DynamicSpec patches and the current version",
+    )
+    add_ypath_argument(parser, "pipeline_path", hybrid=True)
+    add_structured_format_argument(parser, default=output_format)
+    parser.add_argument("--patch", type=int, help="ID of one active patch")
+
+
+def get_flow_dynamic_spec_patch(**kwargs):
+    if kwargs["set"] is not None:
+        changes = kwargs.pop("set")
+        if changes and isinstance(changes[0], str):
+            changes = [changes]
+        if len(changes) == 1:
+            path, value = changes[0]
+            kwargs["set"] = (path, value.encode("utf-8"))
+        else:
+            kwargs["set_changes"] = [(path, value.encode("utf-8")) for path, value in changes]
+    print_to_output(dump_data(yt.patch_pipeline_dynamic_spec(**kwargs)))
+
+
+def add_flow_patch_pipeline_dynamic_spec_parser(add_parser):
+    parser = add_parser(
+        "patch-pipeline-dynamic-spec",
+        get_flow_dynamic_spec_patch,
+        help="Create or update a durable DynamicSpec patch",
+    )
+    add_ypath_argument(parser, "pipeline_path", hybrid=True)
+    add_structured_format_argument(parser, default=YT_STRUCTURED_DATA_FORMAT)
+    parser.add_argument("--set", nargs=2, action="append", metavar=("PATH", "VALUE"),
+                        help="Set a DynamicSpec subtree; repeat to update several paths in one patch")
+    parser.add_argument("--patch", type=int, help="ID of an active patch to update")
+    parser.add_argument("--comment", help="Reason for the patch")
+    parser.add_argument("--expected-version", type=int, required=True, help="Current DynamicSpec state version")
+
+
+def add_flow_cancel_pipeline_dynamic_spec_patch_parser(add_parser):
+    parser = add_parser(
+        "cancel-pipeline-dynamic-spec-patch",
+        show_flow_dynamic_spec_update(yt.cancel_pipeline_dynamic_spec_patch),
+        help="Cancel a DynamicSpec patch",
+    )
+    add_ypath_argument(parser, "pipeline_path", hybrid=True)
+    parser.add_argument("--patch", type=int, required=True, help="ID of the patch to cancel")
+    parser.add_argument("--expected-version", type=int, required=True, help="Current DynamicSpec state version")
+
+
+def add_flow_reset_pipeline_dynamic_spec_parser(add_parser):
+    parser = add_parser(
+        "reset-pipeline-dynamic-spec",
+        show_flow_dynamic_spec_update(yt.reset_pipeline_dynamic_spec),
+        help="Cancel all DynamicSpec patches and inherit the release base",
+    )
+    add_ypath_argument(parser, "pipeline_path", hybrid=True)
+    parser.add_argument("--expected-version", type=int, required=True, help="Current DynamicSpec state version")
 
 
 @copy_docstring_from(yt.get_pipeline_state)
@@ -3189,6 +3306,14 @@ def _get_version():
     return "\n".join(result)
 
 
+class _PrintVersionAction(Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        formatter = parser._get_formatter()
+        formatter.add_text(_get_version())
+        parser._print_message(formatter.format_help(), sys.stdout)
+        parser.exit()
+
+
 def _prepare_config_parser():
     config_parser = ArgumentParser(add_help=False)
     config_parser.add_argument("--proxy", help="specify cluster to run command, "
@@ -3216,7 +3341,8 @@ def _prepare_parser():
                             description=DESCRIPTION,
                             epilog=EPILOG)
 
-    parser.add_argument("--version", action="version", version=_get_version())
+    parser.add_argument("--version", action=_PrintVersionAction, nargs=0, default=SUPPRESS,
+                        help="show program's version number and exit")
 
     subparsers = parser.add_subparsers(metavar="command")
     subparsers.required = True
@@ -3247,7 +3373,6 @@ def _prepare_parser():
     add_remove_parser(add_parser)
     add_remove_attribute_parser(add_parser)
     add_externalize_parser(add_parser)
-    add_internalize_parser(add_parser)
     add_concatenate_parser(add_parser)
 
     add_mount_table_parser(add_parser)

@@ -1,21 +1,26 @@
 #pragma once
 
-#include <util/system/file.h>
-
-#include <contrib/ydb/library/actors/core/actor.h>
 #include <yt/yql/providers/dq/config/config.pb.h>
 
-#include <contrib/ydb/library/yql/providers/dq/task_runner/file_cache.h>
-#include <yql/essentials/providers/common/metrics/metrics_registry.h>
+#include <yt/yql/providers/dq/task_runner/file_cache.h>
+
+#include <library/cpp/yt/yson_string/string.h>
+
+#include <contrib/ydb/library/actors/core/actor.h>
+
+#include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <library/cpp/threading/future/future.h>
-#include <library/cpp/monlib/dynamic_counters/counters.h>
-#include <library/cpp/yt/yson_string/string.h>
+
+#include <yql/essentials/providers/common/metrics/metrics_registry.h>
+
+#include <util/system/file.h>
 
 namespace NYql {
     namespace NCommonJobVars {
         extern const TString ACTOR_PORT;
         extern const TString GRPC_PORT;
+        extern const TString MONITORING_PORT;
         extern const TString ACTOR_NODE_ID;
         extern const TString LOG_LEVEL;
         extern const TString ADDRESS_RESOLVER_CONFIG;
@@ -82,6 +87,7 @@ namespace NYql {
 
         // Pinger
         TString DieOnFileAbsence; // see YQL-14099
+        ui16 MonitoringPort = 0;
 
         // Cleaner
         TMaybe<int> KeepFirst;

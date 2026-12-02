@@ -19,8 +19,21 @@ namespace NYT::NFlow {
 template <class... Ts>
 TKey MakeKey(Ts&&... values);
 
+TKey MakeUniversalPartitionKey(const TStreamId& streamId, const TKey& sourceKey);
+std::pair<TStreamId, TKey> SplitUniversalPartitionKey(const TKey& partitionKey);
+
+////////////////////////////////////////////////////////////////////////////////
+
 TKey MinKey();
 TKey MaxKey();
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TListStateKeysResult
+{
+    std::vector<TKey> Keys;
+    std::optional<TKey> OffsetExclusive;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 

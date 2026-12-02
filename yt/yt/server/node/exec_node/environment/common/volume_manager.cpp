@@ -47,7 +47,7 @@ public:
 
     TFuture<std::vector<TVolumeResultPtr>> PrepareNonRootVolumes(
         const std::optional<std::string>& sandboxPath,
-        const TJobId& jobId,
+        TJobId jobId,
         const std::vector<TBaseVolumeParamsPtr>& volumes,
         const std::vector<TVolumeMountPtr>& volumeMounts) override
     {
@@ -85,6 +85,7 @@ public:
 
     TFuture<void> Initialize(const std::vector<TSlotLocationConfigPtr>& locations)
     {
+#ifdef _linux_
         // NB: Iterating over /proc/mounts is not reliable,
         // see https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=593516.
         // To avoid problems with undeleting tmpfs ordered by user in sandbox
@@ -107,6 +108,9 @@ public:
             }
         }
 
+#else
+        Y_UNUSED(locations);
+#endif
         return OKFuture;
     }
 
@@ -122,7 +126,7 @@ public:
         return OKFuture;
     }
 
-    TFuture<void> Disable(const TError&) override
+    TFuture<void> Disable(const TError& /*reason*/) override
     {
         return OKFuture;
     }
@@ -138,8 +142,8 @@ public:
     }
 
     void OnDynamicConfigChanged(
-        const TVolumeManagerDynamicConfigPtr&,
-        const TVolumeManagerDynamicConfigPtr&) override
+        const TVolumeManagerDynamicConfigPtr& /*oldConfig*/,
+        const TVolumeManagerDynamicConfigPtr& /*newConfig*/) override
     { }
 
 private:
@@ -148,7 +152,7 @@ private:
 
     TFuture<TVolumeResultPtr> CreateTmpfsVolume(
         TGuid tag,
-        const TJobId& jobId,
+        TJobId jobId,
         const std::string& sandboxPath,
         const TTmpfsVolumeParamsPtr& volume,
         const TAbsoluteNormalizedPath& mountPath)

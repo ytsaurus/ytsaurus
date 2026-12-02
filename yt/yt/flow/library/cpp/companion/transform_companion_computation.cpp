@@ -52,14 +52,20 @@ void TTransformCompanionComputation::DoInit(IJobInitContextPtr initContext)
         ValidateCompanionStateFormat(adapter->Describe());
         ExternalStateAdapters_[stateName] = std::move(adapter);
     }
-    for (const auto& stateName : GetKeys(GetSpec()->ExternalStateJoiners)) {
-        YT_TLOG_DEBUG("Initializing JoinedStateAdapter")
-            .With("StateName", stateName);
-        auto adapter = initContext->CreateJoinedCompanionStateAdapter(stateName);
-        ValidateCompanionStateFormat(adapter->Describe());
-        JoinedStateAdapters_[stateName] = std::move(adapter);
-    }
+
+    JoinedStateAdapters_ = CreateJoinedStateAdapters(initContext);
+
     YT_TLOG_DEBUG("DoInit finished");
+}
+
+void TTransformCompanionComputation::AddWatermarks(
+    const TCompanionProcessRequestPtr& request,
+    const TComputationSpec& spec,
+    const TWatermarkStatePtr& watermarkState)
+{
+    for (const auto& streamId : Concatenate(spec.InputStreamIds, GetKeys(spec.TimerStreams))) {
+        request->Watermarks.push_back(MakeStreamWatermark(watermarkState, streamId));
+    }
 }
 
 void TTransformCompanionComputation::DoProcess(
@@ -174,12 +180,7 @@ void TTransformCompanionComputation::DoProcess(
 
     AddJoinedExternalStates(request, JoinedStateAdapters_, input);
 
-    for (const auto& streamId : Concatenate(GetSpec()->InputStreamIds, GetKeys(GetSpec()->TimerStreams))) {
-        auto streamWatermark = GetEpochEventWatermark(streamId);
-        request->Watermarks.push_back(TStreamWatermark{
-            .StreamId = streamId,
-            .Watermark = streamWatermark});
-    }
+    AddWatermarks(request, *GetSpec(), GetEpochWatermarkState());
 
     // Request to Companion.
     auto response = DoProcessWithCompanion(request);

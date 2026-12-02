@@ -48,7 +48,7 @@ import stat
 import sys
 import traceback
 from collections import defaultdict, namedtuple, OrderedDict
-from threading import RLock, Thread
+from threading import Lock, RLock, Thread
 
 logger = logging.getLogger("YtLocal")
 
@@ -317,6 +317,7 @@ class YTInstance(object):
 
         # Dictionary from service name to the list of processes.
         self._service_processes = defaultdict(list)
+        self._multidaemon_processes = ()
         # Dictionary from pid to tuple with Process and arguments
         self._pid_to_process = {}
         self._external_component_names = []
@@ -425,18 +426,18 @@ class YTInstance(object):
     def get_bin_path(self):
         return self.bin_path
 
-    def prepare_external_component(self, binary, lowercase_with_underscores_name, human_readable_name, configs, force_overwrite=False):
+    def prepare_external_component(self, binary, lowercase_with_underscores_name, human_readable_name, configs, force_overwrite=False, config_format="yson"):
         self._log_component_line(binary, human_readable_name, len(configs), is_external=True)
 
         config_paths = []
 
         for index, config in enumerate(configs):
-            config_name = "{}-{}.yson".format(lowercase_with_underscores_name, index)
+            config_name = "{}-{}.{}".format(lowercase_with_underscores_name, index, config_format)
             config_path = os.path.join(self.configs_path, config_name)
             if self._load_existing_environment and not force_overwrite:
-                config = read_config(config_path)
+                config = read_config(config_path, format=config_format)
             else:
-                write_config(config, config_path)
+                write_config(config, config_path, format=config_format)
 
             config_paths.append(config_path)
             self._service_processes[lowercase_with_underscores_name].append(None)
@@ -649,19 +650,17 @@ class YTInstance(object):
         return service_dirs
 
     def _wait_for_component(self, name, check_function, sync, max_wait_time=30):
-        def wait_function():
+        def wait_function(claim_pid=None):
             try:
                 self._wait_for(check_function, name, max_wait_time=max_wait_time)
             except YtError:
-                for process in self._service_processes[name]:
-                    if process is not None:
-                        self._dump_backtraces(process.pid)
+                self._on_wait_for_component_failed(name, claim_pid)
                 raise
 
         if sync:
             wait_function()
         else:
-            self._wait_functions.append(wait_function)
+            self._wait_functions.append((name, wait_function))
 
     def remove_runtime_data(self):
         if os.path.exists(self.runtime_data_path):
@@ -892,24 +891,44 @@ class YTInstance(object):
 
         wait_for_removing_file_lock(os.path.join(self.path, "lock_file"))
 
-    def synchronize(self):
+    def synchronize(self, component=None):
         exceptions = []
+        claimed_pids = set()
+        dump_lock = Lock()
+
+        def claim_pid(pid):
+            with dump_lock:
+                if pid in claimed_pids:
+                    return False
+                claimed_pids.add(pid)
+                return True
 
         def run(func):
             try:
-                func()
+                func(claim_pid)
             except Exception as e:
                 exceptions.append(e)
 
-        threads = [Thread(target=run, args=(func,)) for func in self._wait_functions]
+        selected_wait_functions = []
+        remaining_wait_functions = []
+        for name, func in self._wait_functions:
+            if component is None or name == component:
+                selected_wait_functions.append(func)
+            else:
+                remaining_wait_functions.append((name, func))
+        self._wait_functions = remaining_wait_functions
+
+        threads = [Thread(target=run, args=(func,)) for func in selected_wait_functions]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
-        self._wait_functions = []
 
         if exceptions:
             raise exceptions[0]
+
+    def discard_pending_waits(self):
+        self._wait_functions = []
 
     def rewrite_master_configs(self):
         self._prepare_masters(self._cluster_configuration["master"], force_overwrite=True)
@@ -1461,13 +1480,53 @@ class YTInstance(object):
 
             return p
 
-    def _dump_backtraces(self, pid):
-        gdb_path = gdb_binary()
-        if not shutil.which(gdb_path):
-            logger.warning("Cannot dump backtraces of process %s: gdb is not available (path: %s)", pid, gdb_path)
+    def _on_wait_for_component_failed(self, name, claim_pid):
+        if self.yt_config.enable_multidaemon:
+            processes = self._multidaemon_processes
+        else:
+            processes = self._service_processes[name]
+        for process in processes:
+            if process is None or process.poll() is not None:
+                continue
+            pid = process.pid
+            if claim_pid is not None and not claim_pid(pid):
+                continue
+            self._dump_kernel_stacks(pid)
+            self._dump_gdb_stacks(pid)
+
+    def _dump_kernel_stacks(self, pid):
+        if not sys.platform.startswith("linux"):
             return
 
+        task_dir = f"/proc/{pid}/task"
         try:
+            tids = os.listdir(task_dir)
+        except OSError as error:
+            logger.warning("Cannot list threads of process %s: %s", pid, error)
+            return
+
+        for tid in tids:
+            try:
+                with open(f"{task_dir}/{tid}/stack", encoding="utf-8", errors="replace") as stream:
+                    stack = stream.read().rstrip()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError as error:
+                logger.warning("Cannot read kernel stacks of process %s: %s", pid, error)
+                return
+            except OSError as error:
+                logger.warning("Cannot read kernel stack of process %s thread %s: %s", pid, tid, error)
+                continue
+            if stack:
+                logger.info("Process %s thread %s kernel stack:\n%s", pid, tid, stack)
+
+    def _dump_gdb_stacks(self, pid):
+        try:
+            gdb_path = gdb_binary()
+            if not shutil.which(gdb_path):
+                logger.warning("Cannot dump backtraces of process %s: gdb is not available (path: %s)", pid, gdb_path)
+                return
+
             gdb_output = subprocess.check_output(
                 [
                     gdb_path,
@@ -1476,11 +1535,17 @@ class YTInstance(object):
                     "--batch",
                     "-ex",
                     "thr apply all bt",
-                ])
+                ],
+                stderr=subprocess.STDOUT,
+                timeout=15,
+            )
         except Exception as error:
             # Best-effort diagnostics; a failure here must not mask the original error.
             logger.warning("Failed to dump backtraces of process %s: %s", pid, error)
-            return
+            gdb_output = getattr(error, "output", None)
+            if not gdb_output:
+                return
+            gdb_output = to_native_str(gdb_output, errors="replace")
         logger.info(f"Process {pid} backtraces:")
         for line in gdb_output.splitlines():
             logger.info(line)
@@ -2533,6 +2598,7 @@ class YTInstance(object):
         name = "multi"
         self._multi_start_time = utcnow()
         self.run_yt_component(name, self.config_paths[name], name=name)
+        self._multidaemon_processes = self._service_processes[name]
 
     def start_http_proxy(self, sync=True):
         self._run_builtin_yt_component("http-proxy", name="http_proxy")

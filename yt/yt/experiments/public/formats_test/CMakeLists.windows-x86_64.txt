@@ -18,7 +18,7 @@ add_executable(formats_test)
 target_link_libraries(formats_test PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-client-driver
 )

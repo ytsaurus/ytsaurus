@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-tests-process_function_graph-pipeline PROPERTY OUTPU
 target_link_libraries(yt-flow-tests-process_function_graph-pipeline PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   tests-process_function_graph-functions
   library-cpp-common

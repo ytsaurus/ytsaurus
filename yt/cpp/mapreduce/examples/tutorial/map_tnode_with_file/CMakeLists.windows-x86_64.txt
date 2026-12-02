@@ -18,7 +18,7 @@ add_executable(map_tnode_with_file)
 target_link_libraries(map_tnode_with_file PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-mapreduce-client
 )

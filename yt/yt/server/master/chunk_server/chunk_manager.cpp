@@ -431,6 +431,7 @@ public:
         RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraAttachChunkTrees, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraDetachChunkTrees, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraUnstageChunkTree, Unretained(this)));
+        RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraUnstageChunkTrees, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraUnstageExpiredChunks, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraRedistributeConsistentReplicaPlacementTokens, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TChunkManager::HydraTopUpSequoiaChunkPurgatory, Unretained(this)));
@@ -559,8 +560,8 @@ public:
                 .WithTag("sequoia_transaction_type", Format("%lv", sequoiaTransactionType));
             profile.StartedCount = typeSpecificProfiler.Counter("/started_count");
             profile.StartedReplicaCount = typeSpecificProfiler.Counter("/started_replica_count");
-            profile.SemaphoreWaiting = typeSpecificProfiler.Gauge("/semaphore_waiting_count");
-            profile.SemaphoreWaitingReplicas = typeSpecificProfiler.Gauge("/semaphore_waiting_replica_count");
+            profile.SemaphoreWaitingCountGauge = typeSpecificProfiler.Gauge("/semaphore_waiting_count");
+            profile.SemaphoreWaitingReplicaCountGauge = typeSpecificProfiler.Gauge("/semaphore_waiting_replica_count");
             profile.FinishedSuccessfullyCount = typeSpecificProfiler.Counter("/finished_successfully_count");
             profile.FinishedSuccessfullyReplicaCount = typeSpecificProfiler.Counter("/finished_successfully_replica_count");
             profile.FinishedWithErrorCount = typeSpecificProfiler.Counter("/finished_with_error_count");
@@ -810,6 +811,15 @@ public:
             Bootstrap_->GetHydraFacade()->GetHydraManager(),
             std::move(context),
             &TChunkManager::HydraUnstageChunkTree,
+            this);
+    }
+
+    std::unique_ptr<TMutation> CreateUnstageChunkTreesMutation(TCtxUnstageChunkTreesPtr context) override
+    {
+        return CreateMutation(
+            Bootstrap_->GetHydraFacade()->GetHydraManager(),
+            std::move(context),
+            &TChunkManager::HydraUnstageChunkTrees,
             this);
     }
 
@@ -1301,7 +1311,6 @@ public:
     {
         YT_VERIFY(HasMutationContext());
 
-        auto isErasure = IsErasureChunkType(chunkType);
         auto isJournal = IsJournalChunkType(chunkType);
 
         auto* chunk = hintId ? DoCreateChunk(hintId) : DoCreateChunk(chunkType);
@@ -1319,7 +1328,7 @@ public:
 
         UpdateChunkCount(chunk, +1);
 
-        YT_ASSERT(chunk->GetLocalRequisitionIndex() == (isErasure ? MigrationErasureChunkRequisitionIndex : MigrationChunkRequisitionIndex));
+        YT_ASSERT(chunk->GetLocalRequisitionIndex() == EmptyChunkRequisitionIndex);
 
         int mediumIndex = medium->GetIndex();
         TChunkRequisition requisition(
@@ -3655,6 +3664,34 @@ private:
         return true;
     }
 
+    void OnLocationMaintenanceUpdated(TChunkLocation* location, EMaintenanceType type) override
+    {
+        switch (type) {
+            case EMaintenanceType::Decommission:
+                OnLocationDecommissionUpdated(location);
+                break;
+            case EMaintenanceType::DisableWriteSessions:
+                // Heartbeat responses carry the current write restriction to the node.
+                break;
+            default:
+                YT_TLOG_ALERT_AND_THROW("Invalid maintenance type")
+                    .With("Type", type);
+        }
+
+        auto node = location->GetNode();
+        if (IsObjectAlive(node) && node->ReportedDataNodeHeartbeat()) {
+            UpdateNodeConsistentReplicaPlacementTokens(node);
+        }
+    }
+
+    void OnLocationDecommissionUpdated(TChunkLocation* location)
+    {
+        auto node = location->GetNode();
+        if (IsObjectAlive(node) && node->ReportedDataNodeHeartbeat()) {
+            ChunkReplicator_->ScheduleLocationRefresh(location);
+        }
+    }
+
     template <class TResponse>
     void SetAnnounceReplicaRequests(
         TResponse* response,
@@ -3837,7 +3874,7 @@ private:
         node->ConsistentReplicaPlacementTokenCount().clear();
         if (node->IsValidWriteTarget()) {
             for (auto [mediumIndex, totalSpace] : node->TotalSpace()) {
-                if (totalSpace == 0) {
+                if (!IsValidConsistentReplicaPlacementTarget(node, mediumIndex)) {
                     continue;
                 }
                 auto tokenCount = EstimateNodeConsistentReplicaPlacementTokenCount(node, mediumIndex);
@@ -4569,9 +4606,9 @@ private:
         }
 
         auto& profile = SequoiaReplicaModificationProfiles_[transactionType];
-        profile.SemaphoreWaiting.Update(++profile.SemaphoreWaitingCount);
+        profile.SemaphoreWaitingCountGauge.Update(++profile.SemaphoreWaitingCount);
         profile.SemaphoreWaitingReplicaCount += replicaCount;
-        profile.SemaphoreWaitingReplicas.Update(profile.SemaphoreWaitingReplicaCount);
+        profile.SemaphoreWaitingReplicaCountGauge.Update(profile.SemaphoreWaitingReplicaCount);
 
         auto semaphoreFuture = sequoiaReplicasConfig->EnablePerReplicaSequoiaModificationsThrottling
             ? ModifySequoiaReplicasPerReplicaSemaphore_->AsyncAcquire(replicaCount)
@@ -4579,9 +4616,9 @@ private:
 
         auto guardOrError = WaitFor(semaphoreFuture.AsUnique());
 
-        profile.SemaphoreWaiting.Update(--profile.SemaphoreWaitingCount);
+        profile.SemaphoreWaitingCountGauge.Update(--profile.SemaphoreWaitingCount);
         profile.SemaphoreWaitingReplicaCount -= replicaCount;
-        profile.SemaphoreWaitingReplicas.Update(profile.SemaphoreWaitingReplicaCount);
+        profile.SemaphoreWaitingReplicaCountGauge.Update(profile.SemaphoreWaitingReplicaCount);
 
         return std::move(guardOrError).ValueOrThrow();
     }
@@ -4624,7 +4661,7 @@ private:
             }
 
             if (auto replicaWithoutState = TChunkPtrWithReplicaIndex(replica);
-                validation && location->HasUnapprovedReplica(replicaWithoutState))
+                location->HasUnapprovedReplica(replicaWithoutState))
             {
                 continue;
             }
@@ -4673,9 +4710,7 @@ private:
                 if (it->second != chunkIdWithIndexAndState.State) {
                     result.ReplicasWithChangedState.push_back(&chunkInfo);
                 }
-                EraseOrCrash(
-                    existingReplicas,
-                    TChunkIdWithIndexAndState(chunkIdWithIndex, it->second));
+                existingReplicas.erase(TChunkIdWithIndexAndState(chunkIdWithIndex, it->second));
             } else if (!existingReplicas.contains(chunkIdWithIndexAndState)) {
                 result.AddedReplicas.push_back(&chunkInfo);
             } else {
@@ -4713,7 +4748,7 @@ private:
         };
 
         processAddedReplicas(difference.AddedReplicas);
-        // Replicas with changed states are processed the same way as added replicas.
+        // Replicas with changed states should be processed the same way as added replicas.
         processAddedReplicas(difference.ReplicasWithChangedState);
 
         // We need to remove all existing replicas that were not reported, which means that existingReplicas set still contains them.
@@ -4879,7 +4914,7 @@ private:
             /*validation*/ true);
 
         auto gatherMissingReplicas = [&] (
-            std::vector<TChunkIdWithIndexAndState>& replicasCollector,
+            std::vector<TChunkIdWithIndexAndState>* replicasCollector,
             const auto& replicasList)
         {
             for (const auto& chunkInfo : replicasList) {
@@ -4889,16 +4924,16 @@ private:
                     GetAddedChunkReplicaState(chunkIdWithIndex.Id, *chunkInfo));
 
                 if (!location->HasDestroyedReplica(chunkIdWithIndex)) {
-                    replicasCollector.push_back(chunkIdWithIndexAndState);
+                    replicasCollector->push_back(chunkIdWithIndexAndState);
                 }
             }
         };
 
         std::vector<TChunkIdWithIndexAndState> masterMissingReplicas;
         std::vector<TChunkIdWithIndexAndState> replicasWithChangedState;
-        gatherMissingReplicas(masterMissingReplicas, difference.AddedReplicas);
+        gatherMissingReplicas(&masterMissingReplicas, difference.AddedReplicas);
         if (!GetDynamicConfig()->DataNodeTracker->IgnoreReplicasWithChangedStateDuringValidation) {
-            gatherMissingReplicas(replicasWithChangedState, difference.ReplicasWithChangedState);
+            gatherMissingReplicas(&replicasWithChangedState, difference.ReplicasWithChangedState);
         }
 
         std::vector<TChunkIdWithIndexAndState> masterRedundantReplicas;
@@ -5026,6 +5061,79 @@ private:
         counters.RemovedUnapprovedReplicas.Increment(removedUnapprovedReplicaCount);
 
         ChunkPlacement_->OnNodeUpdated(node);
+        UpdateNodeConsistentReplicaPlacementTokens(node);
+    }
+
+    bool IsValidConsistentReplicaPlacementTarget(const TNode* node, int mediumIndex) const
+    {
+        if (!node->IsValidWriteTarget()) {
+            return false;
+        }
+
+        auto it = node->TotalSpace().find(mediumIndex);
+        if (it == node->TotalSpace().end() || it->second == 0) {
+            return false;
+        }
+
+        for (const auto& location : node->ChunkLocations()) {
+            if (location->GetEffectiveMediumIndex() == mediumIndex &&
+                location->Statistics().enabled() &&
+                !location->IsDecommissioned() &&
+                !location->AreWriteSessionsDisabled())
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    void SetNodeConsistentReplicaPlacementTokenCount(TNode* node, int mediumIndex, int newTokenCount)
+    {
+        auto oldTokenCount = node->GetConsistentReplicaPlacementTokenCount(mediumIndex);
+        if (oldTokenCount == newTokenCount) {
+            return;
+        }
+
+        if (newTokenCount == 0) {
+            node->ConsistentReplicaPlacementTokenCount().erase(mediumIndex);
+        } else {
+            node->ConsistentReplicaPlacementTokenCount()[mediumIndex] = newTokenCount;
+        }
+
+        YT_TLOG_DEBUG("Node CRP token count changed")
+            .With("NodeId", node->GetId())
+            .With("Address", node->GetDefaultAddress())
+            .With("MediumIndex", mediumIndex)
+            .With("OldTokenCount", oldTokenCount)
+            .With("NewTokenCount", newTokenCount);
+
+        auto affectedChunks = ConsistentChunkPlacement_->UpdateNodeTokenCount(node, mediumIndex, oldTokenCount, newTokenCount);
+        ScheduleConsistentlyPlacedChunkRefresh(affectedChunks);
+    }
+
+    void UpdateNodeConsistentReplicaPlacementTokens(TNode* node)
+    {
+        std::vector<int> mediumIndexes;
+        mediumIndexes.reserve(node->ConsistentReplicaPlacementTokenCount().size() + node->TotalSpace().size());
+        for (auto [mediumIndex, tokenCount] : node->ConsistentReplicaPlacementTokenCount()) {
+            mediumIndexes.push_back(mediumIndex);
+        }
+        for (auto [mediumIndex, totalSpace] : node->TotalSpace()) {
+            mediumIndexes.push_back(mediumIndex);
+        }
+        SortUnique(mediumIndexes);
+
+        for (auto mediumIndex : mediumIndexes) {
+            auto newTokenCount = 0;
+            if (IsValidConsistentReplicaPlacementTarget(node, mediumIndex)) {
+                newTokenCount = node->GetConsistentReplicaPlacementTokenCount(mediumIndex);
+                if (newTokenCount == 0) {
+                    newTokenCount = EstimateNodeConsistentReplicaPlacementTokenCount(node, mediumIndex);
+                }
+            }
+            SetNodeConsistentReplicaPlacementTokenCount(node, mediumIndex, newTokenCount);
+        }
     }
 
     void OnRedistributeConsistentReplicaPlacementTokens()
@@ -5046,41 +5154,29 @@ private:
     void HydraRedistributeConsistentReplicaPlacementTokens(
         NProto::TReqRedistributeConsistentReplicaPlacementTokens* /*request*/)
     {
-        auto onNodeTokensRedistributed = [&] (TNode* node, int mediumIndex, i64 oldTokenCount, i64 newTokenCount) {
-            auto affectedChunks = ConsistentChunkPlacement_->UpdateNodeTokenCount(node, mediumIndex, oldTokenCount, newTokenCount);
-            ScheduleConsistentlyPlacedChunkRefresh(affectedChunks);
-        };
-
-        auto setNodeTokenCount = [&] (TNode* node, int mediumIndex, int newTokenCount) {
-            auto it = node->ConsistentReplicaPlacementTokenCount().find(mediumIndex);
-            auto oldTokenCount = (it == node->ConsistentReplicaPlacementTokenCount().end())
-                ? 0
-                : it->second;
-
-            if (oldTokenCount == newTokenCount) {
-                return;
-            }
-
-            if (newTokenCount == 0) {
-                node->ConsistentReplicaPlacementTokenCount().erase(it);
-            } else {
-                node->ConsistentReplicaPlacementTokenCount()[mediumIndex] = newTokenCount;
-            }
-
-            YT_TLOG_DEBUG("Node CRP token count changed")
-                .With("NodeId", node->GetId())
-                .With("Address", node->GetDefaultAddress())
-                .With("MediumIndex", mediumIndex)
-                .With("OldTokenCount", oldTokenCount)
-                .With("NewTokenCount", newTokenCount);
-
-            onNodeTokensRedistributed(node, mediumIndex, oldTokenCount, newTokenCount);
-        };
-
         const auto& nodeTracker = Bootstrap_->GetNodeTracker();
 
         for (auto& [_, mediumDistribution] : ConsistentReplicaPlacementTokenDistribution_) {
             mediumDistribution.clear();
+        }
+
+        TMediumMap<std::vector<TNode*>> mediumToNodes;
+        for (const auto& [_, node] : nodeTracker->Nodes()) {
+            if (!IsObjectAlive(node)) {
+                continue;
+            }
+
+            for (auto [mediumIndex, totalSpace] : node->TotalSpace()) {
+                mediumToNodes[mediumIndex].push_back(node);
+            }
+
+            // Include old token entries to clean them up even if the node no longer
+            // reports space on the corresponding medium.
+            for (auto [mediumIndex, tokenCount] : node->ConsistentReplicaPlacementTokenCount()) {
+                if (!node->TotalSpace().contains(mediumIndex)) {
+                    mediumToNodes[mediumIndex].push_back(node);
+                }
+            }
         }
 
         std::vector<std::pair<i64, TNode*>> nodesByTotalSpace;
@@ -5094,11 +5190,12 @@ private:
             auto mediumIndex = medium->GetIndex();
             auto& mediumDistribution = ConsistentReplicaPlacementTokenDistribution_[mediumIndex];
 
-            for (auto [_, node] : nodeTracker->Nodes()) {
-                if (!IsObjectAlive(node)) {
-                    continue;
-                }
+            auto nodesIt = mediumToNodes.find(mediumIndex);
+            if (nodesIt == mediumToNodes.end()) {
+                continue;
+            }
 
+            for (auto* node : nodesIt->second) {
                 if (!node->IsValidWriteTarget()) {
                     // A workaround for diverged snapshots. Not really necessary these days.
                     auto it = node->ConsistentReplicaPlacementTokenCount().find(mediumIndex);
@@ -5110,13 +5207,12 @@ private:
                     continue;
                 }
 
-                auto it = node->TotalSpace().find(mediumIndex);
-                if (it == node->TotalSpace().end() || it->second == 0) {
-                    setNodeTokenCount(node, mediumIndex, 0);
+                if (!IsValidConsistentReplicaPlacementTarget(node, mediumIndex)) {
+                    SetNodeConsistentReplicaPlacementTokenCount(node, mediumIndex, 0);
                     continue;
                 }
 
-                nodesByTotalSpace.emplace_back(it->second, node);
+                nodesByTotalSpace.emplace_back(GetOrCrash(node->TotalSpace(), mediumIndex), node);
             }
 
             std::sort(
@@ -5153,7 +5249,7 @@ private:
                     auto* node = it->second;
                     auto newTokenCount = GetTokenCountFromBucketNumber(bucketCount - i - 1);
 
-                    setNodeTokenCount(node, mediumIndex, newTokenCount);
+                    SetNodeConsistentReplicaPlacementTokenCount(node, mediumIndex, newTokenCount);
                 }
             }
 
@@ -5664,12 +5760,6 @@ private:
                 chunk = DoCreateChunk(chunkId);
                 chunk->SetForeign();
 
-                // COMPAT(theevilbird)
-                if (GetDynamicConfig()->SetEmptyRequisitionIndexOnImport) {
-                    const auto& objectManager = Bootstrap_->GetObjectManager();
-                    chunk->SetLocalRequisitionIndex(EmptyChunkRequisitionIndex, GetChunkRequisitionRegistry(), objectManager, /*forceAggregatedRequisitionUpdate*/ true);
-                }
-
                 if (importData.has_chunk_schema_id()) {
                     auto chunkSchemaId = FromProto<TMasterTableSchemaId>(importData.chunk_schema_id());
                     auto* existingChunkSchema = tableManager->GetMasterTableSchema(chunkSchemaId);
@@ -5860,6 +5950,31 @@ private:
         TRspUnstageChunkTree* response)
     {
         ExecuteUnstageChunkTreeSubrequest(request, response);
+    }
+
+    void HydraUnstageChunkTrees(
+        const TCtxUnstageChunkTreesPtr& /*context*/,
+        TReqUnstageChunkTrees* request,
+        TRspUnstageChunkTrees* /*response*/)
+    {
+        YT_VERIFY(HasMutationContext());
+
+        const auto recursive = request->recursive();
+        std::vector<TChunkTree*> chunkTrees;
+        chunkTrees.reserve(request->chunk_tree_ids_size());
+        for (const auto& chunkTreeIdProto : request->chunk_tree_ids()) {
+            auto chunkTreeId = FromProto<TChunkTreeId>(chunkTreeIdProto);
+            chunkTrees.push_back(GetChunkTreeOrThrow(chunkTreeId));
+        }
+
+        const auto& transactionManager = Bootstrap_->GetTransactionManager();
+        for (auto* chunkTree : chunkTrees) {
+            transactionManager->UnstageObject(chunkTree->GetStagingTransaction(), chunkTree, recursive);
+        }
+
+        YT_TLOG_DEBUG("Chunk trees unstaged")
+            .With("ChunkTreeCount", request->chunk_tree_ids_size())
+            .With("Recursive", recursive);
     }
 
     void HydraAttachChunkTrees(
@@ -6878,9 +6993,7 @@ private:
         const auto& objectManager = Bootstrap_->GetObjectManager();
 
         // Chunk requisition registry
-        ChunkRequisitionRegistry_.EnsureBuiltinRequisitionsInitialized(
-            securityManager->GetChunkWiseAccountingMigrationAccount(),
-            objectManager);
+        ChunkRequisitionRegistry_.EnsureBuiltinRequisitionsInitialized(objectManager);
 
         // Media
 
@@ -8087,7 +8200,7 @@ private:
 
         // Make the fake reference.
         YT_VERIFY(medium->RefObject() == 1);
-        ChunkPlacement_->OnMediumChanged();
+        ChunkPlacement_->OnMediumCreated(medium);
 
         return medium;
     }

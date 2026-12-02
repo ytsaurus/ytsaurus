@@ -208,6 +208,7 @@ struct TQueryOptions
     i64 RowsetProcessingBatchSize = DefaultRowsetProcessingBatchSize;
     i64 WriteRowsetSize = DefaultWriteRowsetSize;
     i64 MaxJoinBatchSize = DefaultMaxJoinBatchSize;
+    std::optional<int> MaxJitStackFrameSize;
 
     EStatisticsAggregation StatisticsAggregation = EStatisticsAggregation::DepthOmitNode;
 
@@ -295,6 +296,9 @@ struct TPreparePlanFragmentOptions
     bool AllowReverseScanForOrderBy = false;
     std::optional<int> MaxProjectionCount;
     bool EnableScalarSubqueryOrderByAndLimit = false; // COMPAT(dtorilov): Remove after 26.2.
+    // COMPAT(sabdenovch)
+    bool AllowUnorderedGroupByWithLimit = true;
+    bool MergeVersionedRows = true;
 };
 
 struct TPreparePlanFragmentContext

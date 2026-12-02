@@ -1,5 +1,6 @@
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
 #include <yt/yt/flow/library/cpp/controller/describe/common.h>
+#include <yt/yt/flow/library/cpp/controller/describe/data_channels.h>
 #include <yt/yt/flow/library/cpp/controller/describe/describe_computation.h>
 #include <yt/yt/flow/library/cpp/controller/describe/describe_computations.h>
 #include <yt/yt/flow/library/cpp/controller/describe/describe_partition.h>
@@ -31,6 +32,7 @@
 #include <yt/yt/flow/library/cpp/connectors/random/source.h>
 
 #include <yt/yt/flow/library/cpp/computation/simple_external_state_manager.h>
+#include <yt/yt/flow/library/cpp/computation/static_table_key_visitor_joiner.h>
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 
 #include <yt/yt/flow/library/cpp/misc/debug_build_warning.h>
@@ -39,8 +41,13 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <library/cpp/json/json_writer.h>
+
+#include <library/cpp/resource/resource.h>
+
 #include <library/cpp/testing/common/env.h>
 #include <library/cpp/testing/gtest/matchers.h>
+
+#include <util/string/split.h>
 
 #include <util/system/sanitizers.h>
 #include <util/system/type_name.h>
@@ -101,6 +108,60 @@ private:
 };
 
 YT_FLOW_DEFINE_SINK(TTestSink);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TTestPathSinkParameters
+    : public TTestSink::TParameters
+{
+    NYPath::TRichYPath Path;
+
+    REGISTER_YSON_STRUCT(TTestPathSinkParameters);
+
+    static void Register(TRegistrar registrar)
+    {
+        registrar.Parameter("path", &TThis::Path)
+            .AddOption(EYTPathOwnership::SharedWrite)
+            .Default();
+    }
+};
+
+class TTestPathSink
+    : public TTestSink
+{
+public:
+    YT_FLOW_EXTEND_PARAMETERS(TTestPathSinkParameters);
+
+    using TTestSink::TTestSink;
+};
+
+YT_FLOW_DEFINE_SINK(TTestPathSink);
+
+struct TTestPathSourceParameters
+    : public TRandomSource::TParameters
+{
+    NYPath::TRichYPath Path;
+
+    REGISTER_YSON_STRUCT(TTestPathSourceParameters);
+
+    static void Register(TRegistrar registrar)
+    {
+        registrar.Parameter("path", &TThis::Path)
+            .AddOption(EYTPathOwnership::ReadOnly)
+            .Default();
+    }
+};
+
+class TTestPathSource
+    : public TRandomSource
+{
+public:
+    YT_FLOW_EXTEND_PARAMETERS(TTestPathSourceParameters);
+
+    using TRandomSource::TRandomSource;
+};
+
+YT_FLOW_DEFINE_SOURCE(TTestPathSource);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -446,10 +507,14 @@ std::optional<TPartitionId> StripJobOfSomePartition(const TFlowViewPtr& flowView
         if (partition->ComputationId != computationId || !partition->CurrentJobId.has_value()) {
             continue;
         }
+        // The binding refers into the record set; copy before the mutation
+        // below invalidates references (the CoW tree contract).
+        auto strippedPartitionId = partitionId;
+        auto jobId = *partition->CurrentJobId;
         flowView->State->StartMutation();
-        layout->RemoveJob(*partition->CurrentJobId, EJobFinishReason::Rebalanced);
+        layout->RemoveJob(jobId, EJobFinishReason::Rebalanced);
         flowView->State->CommitMutation();
-        return partitionId;
+        return strippedPartitionId;
     }
     return std::nullopt;
 }
@@ -568,6 +633,35 @@ TEST_W(TDescribeTest, RegisterStreams)
     ASSERT_GE(Pipeline.Streams.at("output_stream").Messages.size(), 1u);
 }
 
+TEST_W(TDescribeTest, RegisterStreamsListsAllSinkInputs)
+{
+    Prepare();
+    auto& computation = Spec->Computations["Computation_1"];
+    computation->OutputStreamIds.insert("second_stream");
+    // A sink with two inputs and a second sink that reads one of them.
+    computation->Sinks["Sink_1"]->InputStreamIds = {"second_stream", "output_stream"};
+    auto& extraSink = computation->Sinks["Sink_extra"] = New<TSinkSpec>();
+    extraSink->SinkClassName = TypeName<TTestSink>();
+    extraSink->InputStreamIds = {"output_stream"};
+
+    for (const auto& [computationId, computationSpec] : Spec->Computations) {
+        auto computationDescription = TPipelineComputationDescription();
+        RegisterStreams(Spec, computationId, Pipeline, computationDescription, TDescribeTraitsContext{});
+    }
+
+    auto outputStream = MakeStreamGraphId(TStreamId("output_stream"));
+    auto secondStream = MakeStreamGraphId(TStreamId("second_stream"));
+    const auto& sink = Pipeline.Sinks.at(TSinkId("Computation_1/Sink_1"));
+    EXPECT_EQ(sink.StreamGraphEntityIds, (std::vector{outputStream, secondStream}));
+    EXPECT_TRUE(sink.StreamGraphEntityId == outputStream || sink.StreamGraphEntityId == secondStream);
+    const auto& extra = Pipeline.Sinks.at(TSinkId("Computation_1/Sink_extra"));
+    EXPECT_EQ(extra.StreamGraphEntityIds, (std::vector{outputStream}));
+    EXPECT_EQ(extra.StreamGraphEntityId, outputStream);
+
+    auto node = ConvertToNode(sink)->AsMap();
+    EXPECT_EQ(node->GetChildOrThrow("stream_ids")->AsList()->GetChildCount(), 2);
+}
+
 TEST_W(TDescribeTest, FillTopHeavyHittersMessages)
 {
     Prepare();
@@ -655,6 +749,14 @@ TEST_W(TDescribeTest, FillStreamTraverseData)
     EXPECT_TRUE(Pipeline.Streams["output_stream"].BytesPerSecond == 200);
     EXPECT_TRUE(Pipeline.Streams["output_stream"].InflightBytes == 200);
     EXPECT_TRUE(Pipeline.Streams["output_stream"].InflightRows == 20);
+
+    // A stream known only from the traverse data gets its global name, and the graphs label it.
+    EXPECT_EQ(Pipeline.Streams["Computation_3/input_stream"].GlobalName, TStreamId("Computation_3/input_stream"));
+
+    for (const auto& diagram : {BuildMermaidComputationsGraph(Pipeline), BuildMermaidUnrolledGraph(Pipeline)}) {
+        EXPECT_THAT(diagram, HasSubstr("s_stm_2dComputation__3_2finput__stream([\"Computation_3/input_stream\"])")) << diagram;
+        EXPECT_THAT(diagram, Not(HasSubstr("([\"\"])"))) << diagram;
+    }
 }
 
 TEST_W(TDescribeTest, FillComputationPerformanceMetrics)
@@ -819,6 +921,274 @@ TEST_W(TDescribeTest, DescribeToleratesComputationMissingFromSpec)
             EXPECT_EQ(description.Streams.at(TStreamId("output_stream")).InflightRows, 10);
         }
     }
+}
+
+TEST_W(TDescribeTest, DescribePipelineExposesDataChannelEdges)
+{
+    Prepare();
+    FlowView->EphemeralState->PipelinePath = NYPath::TRichYPath::Parse("<cluster=pipeline_cluster>//pipeline/path");
+
+    auto& writer = Spec->Computations["Computation_1"];
+    writer->OutputStreamIds.insert("second_stream");
+    auto& sink = writer->Sinks["Sink_1"];
+    sink->InputStreamIds = {"output_stream", "second_stream"};
+    sink->SinkClassName = TypeName<TTestPathSink>();
+    auto setSinkPath = [&] (TStringBuf path) {
+        sink->Parameters = ConvertToNode(TYsonString(Format("{path=%Qv}", path)))->AsMap();
+    };
+
+    // A sink without input streams has no graph entity and gets no edges.
+    auto& streamlessSink = Spec->Computations["Computation_2"]->Sinks["Sink_2"];
+    streamlessSink->SinkClassName = TypeName<TTestPathSink>();
+    streamlessSink->Parameters = ConvertToNode(TYsonString(TStringBuf("{path=\"//q\"}")))->AsMap();
+
+    // A sink-only channel produces no edge.
+    auto& sinkOnly = Spec->Computations["Computation_3"]->Sinks["Sink_3"];
+    sinkOnly->InputStreamIds = {"output_stream"};
+    sinkOnly->SinkClassName = TypeName<TTestPathSink>();
+    sinkOnly->Parameters = ConvertToNode(TYsonString(TStringBuf("{path=\"//only_written\"}")))->AsMap();
+
+    auto& source = Spec->Computations["Computation_3"]->SourceStreams["Source"];
+    source->SourceClassName = TypeName<TTestPathSource>();
+    auto setSourcePath = [&] (TStringBuf path) {
+        source->Parameters = ConvertToNode(TYsonString(Format("{path=%Qv}", path)))->AsMap();
+    };
+    auto sourceStreamId = MakeGlobalStreamId("Computation_3", "Source", Spec->Computations["Computation_3"]);
+
+    auto describe = [&] {
+        return DescribePipeline({.FlowView = FlowView, .Logger = TLogger("test")});
+    };
+
+    setSinkPath("//q");
+    setSourcePath("<cluster=pipeline_cluster>//q");
+    {
+        auto description = describe();
+        ASSERT_EQ(description.Edges.size(), 1u);
+        const auto& edge = description.Edges[0];
+        EXPECT_EQ(edge.From.Underlying(), "snk-Computation_1/Sink_1");
+        EXPECT_EQ(edge.To, MakeSourceGraphId(sourceStreamId));
+        EXPECT_EQ(edge.Kind, EGraphEdgeKind::DataChannel);
+        EXPECT_EQ(edge.Label, "yt:pipeline_cluster://q");
+
+        auto node = ConvertToNode(edge)->AsMap();
+        EXPECT_EQ(node->GetChildValueOrThrow<std::string>("kind"), "data_channel");
+        EXPECT_EQ(node->GetChildValueOrThrow<std::string>("from"), "snk-Computation_1/Sink_1");
+
+        // The sink node reads both of its input streams; the edge goes from the sink node to the source node.
+        for (const auto& diagram : {BuildMermaidComputationsGraph(description), BuildMermaidUnrolledGraph(description)}) {
+            EXPECT_THAT(diagram, HasSubstr("s_stm_2doutput__stream --> e_snk_2dComputation__1_2fSink__1")) << diagram;
+            EXPECT_THAT(diagram, HasSubstr("s_stm_2dsecond__stream --> e_snk_2dComputation__1_2fSink__1")) << diagram;
+            EXPECT_THAT(diagram, HasSubstr("e_snk_2dComputation__1_2fSink__1 -.->|yt:pipeline_cluster://q| e_src_2d")) << diagram;
+        }
+
+        auto unrolled = UnrollPipelineDescription(description);
+        ASSERT_EQ(unrolled.Edges.size(), 1u);
+        EXPECT_EQ(unrolled.Edges[0].Label, edge.Label);
+
+        auto status = DescribeStatus();
+        EXPECT_TRUE(status.Edges.empty());
+        EXPECT_EQ(status.Messages.size(), description.Messages.size());
+    }
+
+    setSinkPath("<clusters=[a;b]>//q");
+    setSourcePath("<cluster=b>//q");
+    {
+        auto description = describe();
+        ASSERT_EQ(description.Edges.size(), 1u);
+        EXPECT_EQ(description.Edges[0].Label, "yt:b://q");
+    }
+
+    // A path with both attributes is on the union of their clusters.
+    setSinkPath("<cluster=a;clusters=[c;b]>//q");
+    {
+        auto description = describe();
+        ASSERT_EQ(description.Edges.size(), 1u);
+        EXPECT_EQ(description.Edges[0].Label, "yt:b://q");
+    }
+
+    setSinkPath("<cluster=a;clusters=[a;c]>//q");
+    EXPECT_TRUE(describe().Edges.empty());
+
+    // An unknown source class yields no channels and no extra messages.
+    source->SourceClassName = "NYT::NFlow::TUnknownSource";
+    setSinkPath("<cluster=b>//q");
+    {
+        auto description = describe();
+        EXPECT_TRUE(description.Edges.empty());
+        EXPECT_EQ(DescribeStatus().Messages.size(), description.Messages.size());
+    }
+}
+
+using TDataChannelEdgeList = std::vector<std::tuple<std::string, std::string, std::string>>;
+
+TDataChannelEdgeList GetDataChannelEdges(const TPipelineDescription& pipeline)
+{
+    TDataChannelEdgeList edges;
+    for (const auto& edge : pipeline.Edges) {
+        EXPECT_EQ(edge.Kind, EGraphEdgeKind::DataChannel);
+        edges.emplace_back(edge.From.Underlying(), edge.To.Underlying(), edge.Label);
+    }
+
+    return edges;
+}
+
+TEST_W(TDescribeTest, DescribePipelineExposesKeyVisitorStreams)
+{
+    Prepare();
+    FlowView->EphemeralState->PipelinePath = NYPath::TRichYPath::Parse("<cluster=pipeline_cluster>//pipeline/path");
+
+    auto parameters = [] (TStringBuf yson) {
+        return ConvertToNode(TYsonString(yson))->AsMap();
+    };
+
+    auto keyVisitorStream = [] (TStringBuf yson) {
+        return ConvertTo<TKeyVisitorStreamSpecPtr>(TYsonString(yson));
+    };
+
+    // Visits its own state manager and, in the scan-all mode, all of its own states.
+    auto& owner = Spec->Computations["Computation_1"];
+    auto& stateManager = owner->ExternalStateManagers["/state"] = New<TExternalStateManagerSpec>();
+    stateManager->ExternalStateManagerClassName = TypeName<TSimpleExternalStateManager>();
+    stateManager->Parameters = parameters("{path=\"//states/one\"}");
+    owner->KeyVisitorStreams["own_visit"] = keyVisitorStream("{bucket_count=8; external_names=[\"/state\"]}");
+    owner->KeyVisitorStreams["scan"] = keyVisitorStream("{bucket_count=8}");
+    owner->KeyVisitorStreams["internal_visit"] = keyVisitorStream("{bucket_count=8; names=[\"/internal\"]}");
+
+    // Visits joiners: one reads the state table of Computation_1, one reads what a sink writes, one is unknown.
+    // A lookup joiner of the same table is not visitor-driven, so the key-visitor stream does not sweep it.
+    auto& visitor = Spec->Computations["Computation_2"];
+    auto addJoiner = [&] (const std::string& name, const std::string& className, TStringBuf path) {
+        auto& joiner = visitor->ExternalStateJoiners[name] = New<TExternalStateJoinerSpec>();
+        joiner->ExternalStateJoinerClassName = className;
+        joiner->Parameters = parameters(Format("{path=%Qv}", path));
+    };
+
+    addJoiner("/other", TypeName<TStaticTableKeyVisitorJoiner>(), "<cluster=pipeline_cluster>//states/one");
+    addJoiner("/lookup", TypeName<TSimpleExternalStateJoiner>(), "<cluster=pipeline_cluster>//states/one");
+    addJoiner("/sunk", TypeName<TStaticTableKeyVisitorJoiner>(), "//sunk");
+    addJoiner("/unknown", "NYT::NFlow::TNoSuchJoiner", "//states/one");
+    visitor->KeyVisitorStreams["joiner_visit"] = keyVisitorStream("{bucket_count=8; external_names=[\"/other\"]}");
+    visitor->KeyVisitorStreams["sink_visit"] = keyVisitorStream("{bucket_count=8; names=[]; weak_external_names=[\"/sunk\"]}");
+    visitor->KeyVisitorStreams["lookup_visit"] = keyVisitorStream("{bucket_count=8; names=[]; external_names=[\"/lookup\"]}");
+    visitor->KeyVisitorStreams["unknown_visit"] = keyVisitorStream("{bucket_count=8; external_names=[\"/unknown\"]}");
+
+    auto& sink = Spec->Computations["Computation_3"]->Sinks["Sink_3"];
+    sink->InputStreamIds = {"output_stream"};
+    sink->SinkClassName = TypeName<TTestPathSink>();
+    sink->Parameters = parameters("{path=\"//sunk\"}");
+
+    // A source reading a state manager's table is fed by the state manager's computation.
+    auto& source = Spec->Computations["Computation_3"]->SourceStreams["Source"];
+    source->SourceClassName = TypeName<TTestPathSource>();
+    source->Parameters = parameters("{path=\"//states/one\"}");
+
+    auto description = DescribePipeline({.FlowView = FlowView, .Logger = TLogger("test")});
+
+    auto ownVisit = MakeStreamGraphId(TStreamId("Computation_1/own_visit"));
+    auto scan = MakeStreamGraphId(TStreamId("Computation_1/scan"));
+    const auto& ownerDescription = GetOrCrash(description.Computations, TComputationId("Computation_1"));
+    auto internalVisit = MakeStreamGraphId(TStreamId("Computation_1/internal_visit"));
+    EXPECT_EQ(ownerDescription.KeyVisitorStreams, (THashSet<TGraphEntityId>{ownVisit, scan, internalVisit}));
+    EXPECT_EQ(ownerDescription.ExtendedKeyVisitorStreams.size(), 3u);
+    EXPECT_EQ(GetOrCrash(description.Streams, TStreamId("Computation_1/own_visit")).Id, ownVisit);
+    EXPECT_EQ(GetOrCrash(description.Streams, TStreamId("Computation_1/own_visit")).Name.Underlying(), "own_visit");
+
+    EXPECT_EQ(GetDataChannelEdges(description), (TDataChannelEdgeList{
+            {"cmp-Computation_1", "src-Computation_3/Source", "yt:pipeline_cluster://states/one"},
+            {"cmp-Computation_1", "stm-Computation_1/internal_visit", ""},
+            {"cmp-Computation_1", "stm-Computation_1/own_visit", ""},
+            {"cmp-Computation_1", "stm-Computation_1/scan", ""},
+            {"cmp-Computation_1", "stm-Computation_2/joiner_visit", "yt:pipeline_cluster://states/one"},
+            {"snk-Computation_3/Sink_3", "stm-Computation_2/sink_visit", "yt:pipeline_cluster://sunk"},
+                                                }));
+
+    // '-' is _2d, '/' is _2f, '_' is __.
+    auto computationsGraph = BuildMermaidComputationsGraph(description);
+    EXPECT_THAT(computationsGraph, HasSubstr("s_stm_2dComputation__1_2fown__visit --> c_cmp_2dComputation__1")) << computationsGraph;
+    EXPECT_THAT(computationsGraph, HasSubstr("c_cmp_2dComputation__1 -.-> s_stm_2dComputation__1_2fown__visit")) << computationsGraph;
+    EXPECT_THAT(
+            computationsGraph,
+            HasSubstr("c_cmp_2dComputation__1 -.->|yt:pipeline_cluster://states/one| s_stm_2dComputation__2_2fjoiner__visit"))
+        << computationsGraph;
+    EXPECT_THAT(computationsGraph, Not(HasSubstr("-.-> s_stm_2dComputation__2_2flookup__visit"))) << computationsGraph;
+    EXPECT_THAT(
+            computationsGraph,
+            HasSubstr("e_snk_2dComputation__3_2fSink__3 -.->|yt:pipeline_cluster://sunk| s_stm_2dComputation__2_2fsink__visit"))
+        << computationsGraph;
+    EXPECT_THAT(
+            computationsGraph,
+            HasSubstr("c_cmp_2dComputation__1 -.->|yt:pipeline_cluster://states/one| e_src_2dComputation__3_2fSource"))
+        << computationsGraph;
+
+    // Computation_1 is split into sub-nodes in the unrolled graph, so its edges have no single node to start from.
+    auto unrolledGraph = BuildMermaidUnrolledGraph(description);
+    EXPECT_THAT(unrolledGraph, Not(HasSubstr("c_cmp_2dComputation__1 -.->"))) << unrolledGraph;
+    EXPECT_THAT(unrolledGraph, HasSubstr("e_snk_2dComputation__3_2fSink__3 -.->|yt:pipeline_cluster://sunk|")) << unrolledGraph;
+}
+
+//! Describes the static spec of the key-visitor integration test pipeline at |path| (relative to yt/yt/flow/tests),
+//! letting |patch| adjust the spec node first.
+TPipelineDescription DescribeKeyVisitorTestPipeline(TStringBuf path, const std::function<void(const IMapNodePtr&)>& patch = {})
+{
+    auto config = ConvertToNode(TYsonString(NResource::Find(path)));
+    auto specNode = config->AsMap()->GetChildOrThrow("spec")->AsMap();
+    if (patch) {
+        patch(specNode);
+    }
+
+    auto spec = ConvertTo<TPipelineSpecPtr>(specNode);
+    TParsedPipelineParameters parsedParameters;
+    TRegistry::Get()->ValidatePipelineSpecParseability(specNode, &parsedParameters);
+    TDescribeTraitsContext context{.PipelinePath = NYPath::TRichYPath::Parse("<cluster=primary>//pipeline")};
+
+    TPipelineDescription pipeline;
+    for (const auto& [computationId, _] : spec->Computations) {
+        auto& computation = pipeline.Computations[computationId];
+        computation.Id = MakeComputationGraphId(computationId);
+        RegisterStreams(spec, computationId, pipeline, computation, context);
+    }
+
+    FillDataChannelEdges(spec, parsedParameters, /*jobManagerState*/ nullptr, context, TLogger("test"), pipeline);
+    return pipeline;
+}
+
+TEST(TKeyVisitorTestPipelinesTest, KeyVisitorStreamsAreFedByTheirProducers)
+{
+    // All internal states (the scan-all mode) and an own external state manager are produced by the computation.
+    for (auto path : {"key_visitor/cpp/pipeline/pipeline.yson", "key_visitor/cpp/pipeline_external/pipeline.yson"}) {
+        auto pipeline = DescribeKeyVisitorTestPipeline(path);
+        EXPECT_EQ(
+                GetOrCrash(pipeline.Computations, TComputationId("tester")).KeyVisitorStreams,
+                (THashSet<TGraphEntityId>{TGraphEntityId("stm-tester/visit_iter")}))
+            << path;
+        EXPECT_EQ(GetDataChannelEdges(pipeline), (TDataChannelEdgeList{{"cmp-tester", "stm-tester/visit_iter", ""}})) << path;
+
+        auto diagram = BuildMermaidComputationsGraph(pipeline);
+        EXPECT_THAT(diagram, HasSubstr("s_stm_2dtester_2fvisit__iter --> c_cmp_2dtester")) << diagram;
+        EXPECT_THAT(diagram, HasSubstr("c_cmp_2dtester -.-> s_stm_2dtester_2fvisit__iter")) << diagram;
+    }
+
+    // Internal states plus a static-table joiner whose table nothing in the pipeline writes.
+    auto joinerPath = "key_visitor/joiner/pipeline/pipeline.yson";
+    auto joinerPipeline = DescribeKeyVisitorTestPipeline(joinerPath);
+    EXPECT_EQ(GetDataChannelEdges(joinerPipeline), (TDataChannelEdgeList{{"cmp-mirror", "stm-mirror/visit_iter", ""}}));
+
+    // mirror is not split, so the unrolled graph draws its edge from its single node.
+    auto unrolledGraph = BuildMermaidUnrolledGraph(joinerPipeline);
+    EXPECT_THAT(unrolledGraph, HasSubstr("c_cmp_2dmirror -.-> s_stm_2dmirror_2fvisit__iter")) << unrolledGraph;
+
+    // Once a sink writes the joiner's table, the sink feeds the key-visitor stream too.
+    auto withSink = DescribeKeyVisitorTestPipeline(joinerPath, [] (const IMapNodePtr& specNode) {
+        auto keyReader = specNode->GetChildOrThrow("computations")->AsMap()->GetChildOrThrow("key_reader")->AsMap();
+        // The test registry has no queue connector, and a source that fails to parse would hide the sink.
+        auto source = keyReader->GetChildOrThrow("source_streams")->AsMap()->GetChildOrThrow("queue")->AsMap();
+        source->GetChildOrThrow("source_class_name")->AsString()->SetValue(TypeName<TRandomSource>());
+        keyReader->AddChild("sinks", ConvertToNode(TYsonString(Format("{writer={sink_class_name=%Qv; input_stream_ids=[keys]; parameters={path=\"//path/to/source\"}}}", TypeName<TTestPathSink>()))));
+    });
+    EXPECT_EQ(GetDataChannelEdges(withSink), (TDataChannelEdgeList{
+            {"cmp-mirror", "stm-mirror/visit_iter", ""},
+            {"snk-key_reader/writer", "stm-mirror/visit_iter", "yt:primary://path/to/source"},
+                                             }));
 }
 
 TEST_W(TDescribeTest, DescribePipelineUsesProvidedNow)
@@ -1053,6 +1423,7 @@ TEST_W(TDescribeTest, DescribePipelineNoFlowView)
     EXPECT_EQ(statusDescription.Authentication, authentication);
     EXPECT_EQ(statusDescription.WorkerCount, 0);
     EXPECT_FALSE(statusDescription.CurrentResourceUsage);
+    EXPECT_EQ(statusDescription.ControllerBuildInfo, GetFlowCoreBuildInfo());
 
     EXPECT_THROW(DescribePipeline({.FlowView = nullptr, .Logger = TLogger("test")}), TErrorException);
 }
@@ -1746,6 +2117,195 @@ TEST_F(TDescribeTest, MermaidGraphEscapesBraces)
     EXPECT_THAT(diagram, Not(HasSubstr("\uff5d")));
 }
 
+// The edge lines of a Mermaid diagram in emission order: the indices of linkStyle refer to them.
+std::vector<std::string> GetMermaidEdgeLines(const std::string& diagram)
+{
+    std::vector<std::string> edgeLines;
+    for (const auto& line : StringSplitter(diagram).Split('\n')) {
+        auto text = std::string(line.Token());
+        if (text.find("-->") != std::string::npos || text.find("-.->") != std::string::npos) {
+            edgeLines.push_back(std::move(text));
+        }
+    }
+
+    return edgeLines;
+}
+
+// The edge lines that a linkStyle with |style| applies to.
+std::vector<std::string> GetStyledMermaidEdgeLines(const std::string& diagram, TStringBuf style)
+{
+    auto edgeLines = GetMermaidEdgeLines(diagram);
+    std::vector<std::string> result;
+    for (const auto& line : StringSplitter(diagram).Split('\n')) {
+        int index = 0;
+        auto text = std::string(line.Token());
+        if (text.find(style) != std::string::npos && sscanf(text.c_str(), "  linkStyle %d", &index) == 1) {
+            EXPECT_LT(index, std::ssize(edgeLines)) << diagram;
+            if (index < std::ssize(edgeLines)) {
+                result.push_back(edgeLines[index]);
+            }
+        }
+    }
+
+    return result;
+}
+
+constexpr TStringBuf WarningLinkStyle = "stroke:#cc0000";
+
+TEST_F(TDescribeTest, MermaidGraphShowsDataChannelEdges)
+{
+    Prepare();
+    Spec->Computations["Computation_1"]->Sinks["Sink_1"]->InputStreamIds = {"output_stream"};
+
+    for (const auto& [computationId, computationSpec] : Spec->Computations) {
+        auto& computationDescription = Pipeline.Computations[computationId];
+        RegisterStreams(Spec, computationId, Pipeline, computationDescription, TDescribeTraitsContext{});
+    }
+
+    auto sourceStreamId = MakeStreamGraphId(MakeGlobalStreamId("Computation_3", "Source", Spec->Computations["Computation_3"]));
+    auto outputStreamId = MakeStreamGraphId(TStreamId("output_stream"));
+
+    // A warning edge, to check that the link style indices stay aligned.
+    auto& stats = Pipeline.Computations["Computation_1"].OutputLimitStats[outputStreamId]["output_buffer_bytes"];
+    stats.Max.Limit = 100;
+    stats.Max.Used = 100;
+
+    auto sourceGraphId = Pipeline.Sources.at(MakeGlobalStreamId("Computation_3", "Source", Spec->Computations["Computation_3"])).Id;
+    TGraphEdge edge;
+    edge.From = MakeSinkGraphId(TSinkId("Computation_1/Sink_1"));
+    edge.To = sourceGraphId;
+    edge.Kind = EGraphEdgeKind::DataChannel;
+    edge.Label = "yt:b://q";
+    Pipeline.Edges.push_back(edge);
+
+    // Mermaid syntax characters of a valid YT path are encoded.
+    auto parenthesized = edge;
+    parenthesized.Label = "yt:a://tmp/q(a)[b]#c";
+    Pipeline.Edges.push_back(parenthesized);
+
+    // Edges between entities absent from the graph are skipped.
+    auto missing = edge;
+    missing.From = MakeSinkGraphId(TSinkId("Computation_1/missing_sink"));
+    missing.Label = "yt:a://missing";
+    Pipeline.Edges.push_back(missing);
+
+    // "src-Computation_3/Source" and "stm-Computation_3/Source" encoded: '-' is _2d, '/' is _2f, '_' is __.
+    ASSERT_EQ(sourceGraphId.Underlying(), "src-Computation_3/Source");
+    ASSERT_EQ(sourceStreamId.Underlying(), "stm-Computation_3/Source");
+    std::string sourceNode = "e_src_2dComputation__3_2fSource";
+    std::string sourceStreamNode = "s_stm_2dComputation__3_2fSource";
+
+    for (const auto& diagram : {BuildMermaidComputationsGraph(Pipeline), BuildMermaidUnrolledGraph(Pipeline)}) {
+        // Sources and sinks are nodes connected to their streams; the stream labels have no annotations.
+        EXPECT_THAT(diagram, HasSubstr(Format("%v[/\"Computation_3/Source", sourceNode))) << diagram;
+        EXPECT_THAT(diagram, HasSubstr("e_snk_2dComputation__1_2fSink__1[\\\"Computation_1/Sink_1")) << diagram;
+        EXPECT_THAT(diagram, HasSubstr(Format("%v --> %v", sourceNode, sourceStreamNode))) << diagram;
+        EXPECT_THAT(diagram, HasSubstr("s_stm_2doutput__stream --> e_snk_2dComputation__1_2fSink__1")) << diagram;
+        EXPECT_THAT(diagram, Not(HasSubstr("(source)"))) << diagram;
+        EXPECT_THAT(diagram, Not(HasSubstr("(sink)"))) << diagram;
+
+        auto expectedEdge = Format("e_snk_2dComputation__1_2fSink__1 -.->|yt:b://q| %v", sourceNode);
+        EXPECT_THAT(diagram, HasSubstr(expectedEdge)) << diagram;
+        EXPECT_THAT(diagram, HasSubstr("-.->|yt:a://tmp/q#40;a#41;#91;b#93;#35;c|")) << diagram;
+        EXPECT_THAT(diagram, Not(HasSubstr("missing"))) << diagram;
+
+        auto edgeLines = GetMermaidEdgeLines(diagram);
+        auto dataEdgeIndex = std::find_if(edgeLines.begin(), edgeLines.end(), [] (const auto& line) {
+            return line.find("-.->") != std::string::npos;
+        }) - edgeLines.begin();
+        ASSERT_LT(dataEdgeIndex, std::ssize(edgeLines));
+        EXPECT_THAT(diagram, HasSubstr(Format("linkStyle %v stroke:#3366cc", dataEdgeIndex))) << diagram;
+        auto warningEdgeLines = GetStyledMermaidEdgeLines(diagram, WarningLinkStyle);
+        EXPECT_FALSE(warningEdgeLines.empty()) << diagram;
+        for (const auto& line : warningEdgeLines) {
+            EXPECT_THAT(line, HasSubstr("-->|"));
+            EXPECT_THAT(line, HasSubstr("s_stm_2doutput__stream"));
+        }
+    }
+}
+
+TEST_F(TDescribeTest, BufferSizingWindowsUsePerSideSettingsWithoutFeedback)
+{
+    Prepare();
+    FlowView->Feedback->PartitionJobStatuses.clear();
+    Spec->Computations.clear();
+    DynamicSpec->Computations.clear();
+    auto producer = New<TComputationSpec>();
+    producer->ComputationClassName = "NYT::NFlow::TPassthroughComputation";
+    producer->OutputStreamIds.insert(TStreamId("stream"));
+    producer->SourceStreams[TStreamId("source")] = New<TSourceSpec>();
+    GetOrCrash(producer->SourceStreams, TStreamId("source"))->SourceClassName = TypeName<TRandomSource>();
+    producer->StreamsDependency[TStreamId("stream")].insert(TStreamId("source"));
+    Spec->Computations[TComputationId("producer")] = producer;
+    auto consumer = New<TComputationSpec>();
+    consumer->ComputationClassName = "NYT::NFlow::TPassthroughComputation";
+    consumer->InputStreamIds.insert(TStreamId("stream"));
+    consumer->TimerStreams[TStreamId("timer")] = New<TTimerSpec>();
+    consumer->StreamsDependency[TStreamId("timer")].insert(TStreamId("stream"));
+    Spec->Computations[TComputationId("consumer")] = consumer;
+    auto secondConsumer = New<TComputationSpec>();
+    secondConsumer->ComputationClassName = "NYT::NFlow::TPassthroughComputation";
+    secondConsumer->InputStreamIds.insert(TStreamId("stream"));
+    Spec->Computations[TComputationId("second_consumer")] = secondConsumer;
+    auto secondConsumerDynamic = New<TDynamicComputationSpec>();
+    secondConsumerDynamic->BatchDuration = TDuration::Seconds(7);
+    DynamicSpec->Computations[TComputationId("second_consumer")] = secondConsumerDynamic;
+    auto producerDynamic = New<TDynamicComputationSpec>();
+    producerDynamic->BatchDuration = TDuration::Seconds(100);
+    DynamicSpec->Computations[TComputationId("producer")] = producerDynamic;
+    auto consumerDynamic = New<TDynamicComputationSpec>();
+    consumerDynamic->BatchDuration = TDuration::Seconds(3);
+    DynamicSpec->Computations[TComputationId("consumer")] = consumerDynamic;
+    const auto& buffers = DynamicSpec->JobTracker->BufferStateManager;
+    buffers->InputBuffer->MinDuration = TDuration::Seconds(1);
+    buffers->InputBuffer->MaxDuration = TDuration::Seconds(100);
+    buffers->InputBuffer->DurationMultiplier = 1;
+    buffers->OutputBuffer->MinDuration = TDuration::Seconds(1);
+    buffers->OutputBuffer->MaxDuration = TDuration::Seconds(6);
+    buffers->OutputBuffer->DurationMultiplier = 2;
+    auto describeEdges = [&] {
+        TPipelineDescription result;
+        for (const auto& [computationId, spec] : Spec->Computations) {
+            RegisterStreams(Spec, computationId, result, result.Computations[computationId], TDescribeTraitsContext{});
+        }
+
+        FillExtendedStreams(FlowView, result);
+        return result;
+    };
+
+    auto description = describeEdges();
+    const auto& input = GetOrCrash(description.Computations, TComputationId("consumer")).ExtendedInputStreams.front();
+    const auto& output = GetOrCrash(description.Computations, TComputationId("producer")).ExtendedOutputStreams.front();
+    ASSERT_EQ(input.Messages.size(), 1u);
+    ASSERT_EQ(output.Messages.size(), 1u);
+    EXPECT_THAT(input.Messages.front().Text, HasSubstr("buffers: Buffer sizing window: 3s (automatic)"));
+    EXPECT_THAT(output.Messages.front().Text, HasSubstr("Buffer sizing window: 6s (automatic)"));
+    EXPECT_THAT(output.Messages.front().Text, HasSubstr("Cumulative batch duration: 107s"));
+    EXPECT_THAT(input.Messages.front().Text, HasSubstr("Batch duration: 3s"));
+    const auto& secondInput = GetOrCrash(description.Computations, TComputationId("second_consumer")).ExtendedInputStreams.front();
+    EXPECT_TRUE(MessagesContain(secondInput.Messages, "Buffer sizing window: 7s (automatic)"));
+    EXPECT_EQ(output.Messages.front().Level, ELogLevel::Info);
+    EXPECT_FALSE(output.BackpressureDetected);
+    EXPECT_TRUE(GetOrCrash(description.Computations, TComputationId("producer")).ExtendedSourceStreams.front().Messages.empty());
+    EXPECT_TRUE(GetOrCrash(description.Computations, TComputationId("consumer")).ExtendedTimerStreams.front().Messages.empty());
+
+    buffers->OutputBuffer->MinDuration.reset();
+    description = describeEdges();
+    EXPECT_TRUE(MessagesContain(GetOrCrash(description.Computations, TComputationId("producer")).ExtendedOutputStreams.front().Messages, "6s (configured)"));
+    buffers->EnableV2 = false;
+    description = describeEdges();
+    EXPECT_TRUE(MessagesContain(GetOrCrash(description.Computations, TComputationId("consumer")).ExtendedInputStreams.front().Messages, "100s (configured)"));
+
+    producer->ComputationClassName = "remote_custom_source";
+    description = describeEdges();
+    EXPECT_TRUE(MessagesContain(GetOrCrash(description.Computations, TComputationId("consumer")).ExtendedInputStreams.front().Messages, "Buffer sizing window"));
+
+    consumer->ComputationClassName = "remote_custom_transform";
+    description = describeEdges();
+    EXPECT_TRUE(GetOrCrash(description.Computations, TComputationId("consumer")).ExtendedInputStreams.front().Messages.empty());
+    EXPECT_TRUE(GetOrCrash(description.Computations, TComputationId("producer")).ExtendedOutputStreams.front().Messages.empty());
+}
+
 TEST_F(TDescribeTest, BlockedTimeShareReachesDescribeFromJobStatus)
 {
     Prepare();
@@ -1794,6 +2354,132 @@ TEST_F(TDescribeTest, BlockedTimeShareReachesDescribeFromJobStatus)
     ASSERT_TRUE(share);
     EXPECT_EQ(share->Share, 0.75);
     EXPECT_EQ(share->ExamplePartitionId, blockedPartitionId);
+}
+
+TEST_F(TDescribeTest, MermaidNodeIdsAreInjective)
+{
+    Prepare();
+    // Valid sink names that a lossy encoding would merge.
+    auto& computation = Spec->Computations["Computation_1"];
+    for (const auto& sinkId : {"a-b", "a_b"}) {
+        auto& sink = computation->Sinks[TSinkId(sinkId)] = New<TSinkSpec>();
+        sink->SinkClassName = TypeName<TTestSink>();
+        sink->InputStreamIds = {"output_stream"};
+    }
+
+    for (const auto& [computationId, computationSpec] : Spec->Computations) {
+        auto& computationDescription = Pipeline.Computations[computationId];
+        RegisterStreams(Spec, computationId, Pipeline, computationDescription, TDescribeTraitsContext{});
+    }
+
+    for (const auto& diagram : {BuildMermaidComputationsGraph(Pipeline), BuildMermaidUnrolledGraph(Pipeline)}) {
+        EXPECT_THAT(diagram, HasSubstr("e_snk_2dComputation__1_2fa_2db[\\\"Computation_1/a-b")) << diagram;
+        EXPECT_THAT(diagram, HasSubstr("e_snk_2dComputation__1_2fa__b[\\\"Computation_1/a_b")) << diagram;
+        EXPECT_THAT(diagram, HasSubstr("s_stm_2doutput__stream --> e_snk_2dComputation__1_2fa_2db")) << diagram;
+        EXPECT_THAT(diagram, HasSubstr("s_stm_2doutput__stream --> e_snk_2dComputation__1_2fa__b")) << diagram;
+    }
+}
+
+TEST_F(TDescribeTest, SourceStreamLimitsReachDescribe)
+{
+    Prepare();
+
+    // A source computation reports the read window of its source stream by the local stream id.
+    TPartitionId limitedPartitionId;
+    for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
+        if (partition->ComputationId != TComputationId("Computation_3")) {
+            continue;
+        }
+
+        auto& jobStatus = FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus;
+        auto& limitStatus = jobStatus->InputLimits["max_read_window_seconds"][TStreamId("Source")];
+        limitStatus.Limit = 120;
+        limitStatus.Used = 120;
+        limitedPartitionId = partitionId;
+        break;
+    }
+
+    ASSERT_FALSE(limitedPartitionId == TPartitionId());
+
+    for (const auto& [computationId, computationSpec] : Spec->Computations) {
+        auto& computationDescription = Pipeline.Computations[computationId];
+        RegisterStreams(Spec, computationId, Pipeline, computationDescription, TDescribeTraitsContext{});
+    }
+
+    FillGraphLimits(FlowView, GetComputationPartitionIntermediateDescriptions(FlowView), Pipeline);
+    FillExtendedStreams(FlowView, Pipeline);
+
+    auto sourceStreamId = MakeStreamGraphId(MakeGlobalStreamId("Computation_3", "Source", Spec->Computations["Computation_3"]));
+    const auto& computation = Pipeline.Computations.at(TComputationId("Computation_3"));
+    const auto& stats = computation.InputLimitStats.at(sourceStreamId).at("max_read_window_seconds");
+    EXPECT_EQ(stats.Max.Used, 120);
+    EXPECT_EQ(stats.Max.Limit, 120);
+    EXPECT_EQ(stats.MaxPartitionId, limitedPartitionId);
+
+    ASSERT_EQ(computation.ExtendedSourceStreams.size(), 1u);
+    EXPECT_EQ(computation.ExtendedSourceStreams[0].StreamGraphEntityId, sourceStreamId);
+    EXPECT_TRUE(computation.ExtendedSourceStreams[0].BackpressureDetected);
+
+    // The source edge is drawn with the limit and highlighted.
+    auto diagram = BuildMermaidComputationsGraph(Pipeline);
+    EXPECT_THAT(diagram, HasSubstr("max_read_window_seconds")) << diagram;
+    // The read window is in seconds, not bytes.
+    EXPECT_THAT(diagram, HasSubstr("limit=2m")) << diagram;
+    EXPECT_THAT(diagram, Not(HasSubstr("limit=120B"))) << diagram;
+    auto warningEdgeLines = GetStyledMermaidEdgeLines(diagram, WarningLinkStyle);
+    bool hasWarningSourceEdge = std::ranges::any_of(warningEdgeLines, [] (const auto& line) {
+        return line.find("max_read_window_seconds") != std::string::npos;
+    });
+
+    EXPECT_TRUE(hasWarningSourceEdge) << diagram;
+}
+
+TEST_F(TDescribeTest, AsyncProcessorBlockedTimeShareReachesDescribe)
+{
+    Prepare();
+
+    // A job reports the saturated async processor that holds back a swift timer stream by the local
+    // id of the stream; the limit type names the processor.
+    TPartitionId blockedPartitionId;
+    for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
+        if (partition->ComputationId != TComputationId("Computation_1")) {
+            continue;
+        }
+        auto& jobStatus = FlowView->Feedback->PartitionJobStatuses[partitionId]->CurrentJobStatus;
+        auto& limitStatus = jobStatus->InputLimits[MakeAsyncProcessorLimitType("fetcher")][TStreamId("timer_stream")];
+        limitStatus.BlockedTimeShare = 0.6;
+        blockedPartitionId = partitionId;
+        break;
+    }
+    ASSERT_FALSE(blockedPartitionId == TPartitionId());
+
+    for (const auto& [computationId, computationSpec] : Spec->Computations) {
+        auto& computationDescription = Pipeline.Computations[computationId];
+        RegisterStreams(Spec, computationId, Pipeline, computationDescription, TDescribeTraitsContext{});
+    }
+    FillGraphLimits(FlowView, GetComputationPartitionIntermediateDescriptions(FlowView), Pipeline);
+    FillExtendedStreams(FlowView, Pipeline);
+
+    auto timerStreamId = MakeStreamGraphId(MakeGlobalStreamId("Computation_1", "timer_stream", Spec->Computations["Computation_1"]));
+    const auto& computation = Pipeline.Computations.at(TComputationId("Computation_1"));
+    const auto& stats = computation.InputLimitStats.at(timerStreamId).at("async_processor/fetcher");
+    EXPECT_EQ(stats.MaxBlockedTimeShare, 0.6);
+    EXPECT_EQ(stats.MaxBlockedPartitionId, blockedPartitionId);
+
+    ASSERT_EQ(computation.ExtendedTimerStreams.size(), 1u);
+    EXPECT_EQ(computation.ExtendedTimerStreams[0].StreamGraphEntityId, timerStreamId);
+    EXPECT_TRUE(computation.ExtendedTimerStreams[0].BackpressureDetected);
+
+    const TMessage* message = nullptr;
+    for (const auto& candidate : computation.Messages) {
+        if (candidate.Text == "Stream buffers and backpressure") {
+            message = &candidate;
+        }
+    }
+    ASSERT_TRUE(message);
+    EXPECT_EQ(message->Level, ELogLevel::Warning);
+    // The entry is not a buffer: it has a blocked share and no limit.
+    EXPECT_THAT(*message->MarkdownText, HasSubstr(Format("async_processor/fetcher{blocked_share=**0.60**, backpressured_partition=%v}", blockedPartitionId)));
 }
 
 TEST_F(TDescribeTest, FillStreamStatisticsMessages)
@@ -2067,6 +2753,7 @@ TEST_W(TDescribeTest, DescribePipelineShowsControllerCommitInfo)
 TEST_W(TDescribeTest, DescribePipelineUsesProvidedControllerBuildInfo)
 {
     Prepare();
+    FlowView->State->ExecutionSpec->FlowCoreTarget->TrySetValue(TFlowCoreTarget(std::string("abc123 (commit hash)")), TestVersionProvider());
 
     auto buildInfo = New<TFlowCoreBuildInfo>();
     buildInfo->Author = "ui-test-user";
@@ -2074,18 +2761,47 @@ TEST_W(TDescribeTest, DescribePipelineUsesProvidedControllerBuildInfo)
     buildInfo->BuildHost = "localhost";
     buildInfo->BuildTimestamp = 1'000'000;
 
+    auto nodeInfo = New<TNodeInfo>();
+    nodeInfo->Name = "controller.example.net";
+    nodeInfo->RpcAddress = "[::1]:9013";
+    nodeInfo->FlowCoreVersion = GetBinaryChecksum();
+    nodeInfo->CertificatePem = "pem";
+    nodeInfo->CertificateSha256 = "sha256";
+
+    auto deployInfo = New<TDeployInfo>();
+    deployInfo->Type = EDeployType::Vanilla;
+    deployInfo->Vanilla = New<TVanillaDeployInfo>();
+    deployInfo->Vanilla->OperationId = "1-2-3-4";
+
     auto description = DescribePipeline({
         .FlowView = FlowView,
         .Logger = TLogger("test"),
         .StatusOnly = true,
         .ControllerFlowCoreVersion = GetBinaryChecksum(),
         .ControllerBuildInfo = buildInfo,
+        .ControllerNodeInfo = nodeInfo,
+        .DeployInfo = deployInfo,
     });
 
     EXPECT_TRUE(MessagesContain(description.Messages, "* Author: `ui-test-user`"));
     EXPECT_TRUE(MessagesContain(description.Messages, "ui-test-branch"));
     EXPECT_TRUE(MessagesContain(description.Messages, "* Built on: `localhost`"));
     EXPECT_TRUE(MessagesContain(description.Messages, "* Built at: `1970-01-12T13:46:40Z`"));
+
+    EXPECT_EQ(description.FlowCoreTarget.Underlying(), "abc123 (commit hash)");
+    ASSERT_TRUE(description.ControllerBuildInfo);
+    EXPECT_EQ(*description.ControllerBuildInfo, *buildInfo);
+
+    ASSERT_TRUE(description.ControllerNodeInfo);
+    EXPECT_EQ(description.ControllerNodeInfo->Name, "controller.example.net");
+    EXPECT_EQ(description.ControllerNodeInfo->RpcAddress, "[::1]:9013");
+    EXPECT_EQ(description.ControllerNodeInfo->FlowCoreVersion, GetBinaryChecksum());
+    EXPECT_FALSE(description.ControllerNodeInfo->CertificatePem);
+    EXPECT_EQ(description.ControllerNodeInfo->CertificateSha256, "sha256");
+    // The caller's node info is left intact.
+    EXPECT_EQ(nodeInfo->CertificatePem, "pem");
+
+    EXPECT_EQ(description.DeployInfo, deployInfo);
 }
 
 TEST_W(TDescribeTest, DescribePipelineShowsFlowCoreRevision)
