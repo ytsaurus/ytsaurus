@@ -2,7 +2,6 @@ package dq
 
 import (
 	"go.ytsaurus.tech/yt/chyt/controller/internal/strawberry"
-	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 )
 
@@ -30,11 +29,4 @@ func (c *Controller) parseSpecletWithDefaults(raw yson.RawValue) (Speclet, error
 		return Speclet{}, err
 	}
 	return parseSpeclet(merged)
-}
-
-func (s *Speclet) coordinatorPrefix(alias string) string {
-	if s.YTCoordinatorPrefix == nil || *s.YTCoordinatorPrefix == "" {
-		return ""
-	}
-	return ypath.Path(*s.YTCoordinatorPrefix).Child(alias).String()
 }

@@ -118,11 +118,9 @@ func (c *Controller) buildServiceConfig(speclet Speclet, alias string, user stri
 	for key, value := range speclet.Backend {
 		backend[key] = value
 	}
-	coordinationPrefix := speclet.coordinatorPrefix(alias)
 	for _, section := range []map[string]any{coordinator, backend} {
 		for key, fallback := range map[string]string{
 			"cluster_name": c.cluster, "proxy_address": proxy,
-			"prefix": c.root.Child(alias).String(),
 		} {
 			if _, ok := section[key]; !ok {
 				section[key] = fallback
@@ -133,9 +131,8 @@ func (c *Controller) buildServiceConfig(speclet Speclet, alias string, user stri
 		if speclet.YTProxy != nil {
 			section["proxy_address"] = proxy
 		}
-		if coordinationPrefix != "" {
-			section["prefix"] = coordinationPrefix
-		}
+		// Keep coordination inside the opaque directory prepared by the controller.
+		section["prefix"] = c.coordinatorDir(alias).String()
 	}
 	if _, ok := backend["upload_prefix"]; !ok {
 		backend["upload_prefix"] = speclet.YTPrefixOrDefault(c.config.DefaultYTPrefixOrDefault().String())
@@ -229,6 +226,10 @@ func (c *Controller) Prepare(ctx context.Context, oplet *strawberry.Oplet) (*str
 	strawberrySpeclet := oplet.StrawberrySpeclet()
 	credentials, err := c.resolveCredentials()
 	if err != nil {
+		return nil, err
+	}
+
+	if err := c.prepareCoordinatorDir(ctx, alias); err != nil {
 		return nil, err
 	}
 
@@ -369,10 +370,6 @@ func (c *Controller) ListDiscoveryInstances(ctx context.Context, alias string) (
 func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroupDescriptor {
 	speclet := parsedSpeclet.(Speclet)
 	defaults, _ := c.parseSpecletWithDefaults(nil) // Validated when loading the controller config.
-	defaultCoordinatorPrefix := c.root.String()
-	if defaults.YTCoordinatorPrefix != nil && *defaults.YTCoordinatorPrefix != "" {
-		defaultCoordinatorPrefix = *defaults.YTCoordinatorPrefix
-	}
 
 	return []strawberry.OptionGroupDescriptor{
 		{
@@ -425,14 +422,6 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 					CurrentValue: speclet.YTPrefix,
 					DefaultValue: defaults.YTPrefixOrDefault(c.config.DefaultYTPrefixOrDefault().String()),
 					Description:  "Fallback artifact upload root. Empty by default; clients supply their own upload paths.",
-				},
-				{
-					Title:        "YT coordinator prefix",
-					Name:         "yt_coordinator_prefix",
-					Type:         strawberry.TypePath,
-					CurrentValue: speclet.YTCoordinatorPrefix,
-					DefaultValue: defaultCoordinatorPrefix,
-					Description:  "Coordination root. The controller appends the clique alias to this prefix.",
 				},
 				{
 					Title:        "Interconnect port",

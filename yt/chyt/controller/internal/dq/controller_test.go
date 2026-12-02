@@ -44,7 +44,7 @@ func TestProxyAddress(t *testing.T) {
 }
 
 func TestConnectionSectionOverrides(t *testing.T) {
-	controller := &Controller{cluster: "pythia"}
+	controller := &Controller{root: "//sys/strawberry/dq", cluster: "pythia"}
 	parsed, err := controller.ParseSpeclet(yson.RawValue(`{
 		coordinator={user="coordinator-user";proxy_address="coordinator-proxy";prefix="//coordinator";};
 		backend={user="backend-user";proxy_address="backend-proxy";prefix="//backend";upload_prefix="//uploads";};
@@ -59,7 +59,7 @@ func TestConnectionSectionOverrides(t *testing.T) {
 		section := config[name].(map[string]any)
 		require.Equal(t, "robot-dq-test", section["user"])
 		require.Equal(t, name+"-proxy", section["proxy_address"])
-		require.Equal(t, "//"+name, section["prefix"])
+		require.Equal(t, "//sys/strawberry/dq/alias/coordinator", section["prefix"])
 	}
 	require.Equal(t, "//uploads", config["backend"].(map[string]any)["upload_prefix"])
 	require.Equal(t, "coordinator-user", speclet.Coordinator["user"])
