@@ -2,6 +2,7 @@ package mapreduce
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 
@@ -14,8 +15,9 @@ type jobContext struct {
 	vault     map[string]string
 	jobCookie int
 
-	in  *os.File
-	out []*os.File
+	in         *os.File
+	out        []*os.File
+	statistics io.Writer
 }
 
 func (c *jobContext) LookupVault(name string) (value string, ok bool) {
