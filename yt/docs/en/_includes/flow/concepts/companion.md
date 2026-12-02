@@ -183,6 +183,24 @@ The standard `yt.rpc.client.*` metrics describe the RPCs to the companion: reque
 
 `TSwiftMapCompanionComputation` accepts only messages as input. Spec validation rejects any timer streams (`timer_streams`) or key-visitor streams (`key_visitor_streams`). A timer in the output fails the batch.
 
+To enrich messages with data from an external table, declare an [external state joiner](../../../flow/cpp/state.md#external-state-joiner) in `external_state_joiners`, for example `NYT::NFlow::TSimpleExternalStateJoiner`. The joiner provides read-only access. Swift Map companions support only joiners that take keys from messages. Each joiner must have `auto_preload = %true` (the default). This applies in both batching modes. Choose a joiner and state format supported by the companion SDK.
+
+By default, the joiner uses the computation's grouping key. Set `join_on/key_schema_override` to derive a different key from the message and `join_on/key_provider_streams` to select the input streams that supply lookup keys. For `TSimpleExternalStateJoiner`, the reference table's key schema must match `join_on/key_schema_override` when it is set or `group_by_schema` otherwise. For example, if the computation groups by `word` and joins on `tag`, the reference table is keyed by `tag`. For a message with `word=alpha` and `tag=beta`, the joiner looks up the row keyed by `beta`.
+
+For joined state in table row format, C++ `TJoinedStateKeyClient::GetState(message)` derives the lookup key from the message. Message-based accessors in Python, Go, and Java/Kotlin use the grouping key. If the lookup key differs, pass it explicitly in these SDKs. For a message from a selected input stream, build a `Payload` that matches the key sent by the worker, using the columns, order, and types in the override schema.
+
+- In Python, call `ctx.joined_external_state(name, dataclasses.replace(message, key=join_key))`. Use the original message when emitting output.
+- In Go, get the holder with `rt.JoinedExternalState(name)` and call `holder.Get(joinKey)`.
+- In Java or Kotlin, pass a `Keyed` that returns the lookup key to `ctx.getState(StateDescriptors.externalReadOnly(name), keyed)`, for example `() -> joinKey` in Java or `Keyed { joinKey }` in Kotlin.
+
+A new lookup during replay can read a newer value from the reference table. The default Swift Map mode requires [deterministic replay](../../../flow/concepts/swift.md#determinism). The output must preserve its message count and order, keys, IDs, event timestamps, and parent lineage. This includes event timestamps read from an enriched field via `watermark_strategy/event_timestamp_assigner/column`.
+
+Only non-key payload fields that cannot affect downstream message keys may vary. Downstream computations may then persist different values for those fields. Verify that the pipeline works correctly with those differences.
+
+Setting `parameters/allow_batching_with_relaxed_guarantees = %true` enables [relaxed batching with at-least-once processing](../../../flow/concepts/guarantees.md#swift-allow-batching-with-relaxed-guarantees). To materialize and commit the output of one successful processing attempt when the reference table can change, use `TTransformCompanionComputation` in its default `exactly_once` mode.
+
+Before upgrading, check the static specs of `TSwiftMapCompanionComputation` computations for joiners with `auto_preload = %false`. The upgraded controller rejects those specs even after the pipelines have [drained](../../../flow/concepts/glossary.md#start-stop-pause-pipeline). Remove unused joiners from the static specs while the affected pipelines are stopped.
+
 `TTransformCompanionComputation` rejects a spec where an external state manager has `auto_preload = %false`: the companion receives states with the batch and can’t load them on demand.
 
 Two modes are available for a Source computation. `TSwiftOrderedSourceCompanionComputation` doesn’t materialize the output and requires deterministic processing without user state. `TTransformOrderedSourceCompanionComputation` materializes the output and commits it together with the internal state and the source offset in the epoch transaction. Choose it for non-deterministic processing or for working with internal state; the key of such a state is the source partition key. The spec limitations are the same as for [TTransformOrderedSourceComputation](../../../flow/concepts/computation.md#ttransformorderedsourcecomputation).

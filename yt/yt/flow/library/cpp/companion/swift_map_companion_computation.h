@@ -30,6 +30,9 @@ public:
     void DoProcess(IInputContextPtr input, IOutputCollectorPtr output) override;
 
     void DoInit(IJobInitContextPtr initContext) override;
+
+private:
+    THashMap<std::string, ICompanionStateAdapterPtr> JoinedStateAdapters_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TSwiftMapCompanionComputation);
