@@ -7,7 +7,7 @@
 
 #include <yt/yt/server/lib/cypress_proxy/config.h>
 
-#include <yt/yt/server/lib/rpc_proxy/proxy_coordinator.h>
+#include <yt/yt/server/lib/api_service/proxy_coordinator.h>
 
 #include <yt/yt/server/lib/sequoia/cypress_proxy_tracker_service_proxy.h>
 

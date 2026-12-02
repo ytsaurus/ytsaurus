@@ -14,10 +14,10 @@
 
 find_package(linux-headers-generic REQUIRED)
 
-add_executable(unittester-server-lib-rpc-proxy)
+add_executable(unittester-server-lib-api-service)
 
 
-target_compile_options(unittester-server-lib-rpc-proxy PRIVATE
+target_compile_options(unittester-server-lib-api-service PRIVATE
   -Wdeprecated-this-capture
   -Wimplicit-fallthrough
   -Wparentheses
@@ -27,23 +27,22 @@ target_compile_options(unittester-server-lib-rpc-proxy PRIVATE
   -Wreturn-type
 )
 
-target_link_libraries(unittester-server-lib-rpc-proxy PUBLIC
+target_link_libraries(unittester-server-lib-api-service PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
   build-cow-off
-  library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
-  server-lib-rpc_proxy
+  server-lib-api_service
 )
 
-target_allocator(unittester-server-lib-rpc-proxy
+target_allocator(unittester-server-lib-api-service
   cpp-malloc-tcmalloc
   libs-tcmalloc-default
 )
 
-target_link_options(unittester-server-lib-rpc-proxy PRIVATE
+target_link_options(unittester-server-lib-api-service PRIVATE
   -ldl
   -lrt
   -Wl,--no-as-needed
@@ -54,21 +53,21 @@ target_link_options(unittester-server-lib-rpc-proxy PRIVATE
   -lutil
 )
 
-target_sources(unittester-server-lib-rpc-proxy PRIVATE
-  ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/rpc_proxy/unittests/multiproxy_access_validator_ut.cpp
+target_sources(unittester-server-lib-api-service PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/api_service/unittests/multiproxy_access_validator_ut.cpp
 )
 
 
 add_test(
   NAME
-  unittester-server-lib-rpc-proxy
+  unittester-server-lib-api-service
   COMMAND
-  unittester-server-lib-rpc-proxy
+  unittester-server-lib-api-service
 )
 
 set_property(
   TEST
-  unittester-server-lib-rpc-proxy
+  unittester-server-lib-api-service
   PROPERTY
   LABELS
   SMALL
@@ -76,16 +75,16 @@ set_property(
 
 set_property(
   TEST
-  unittester-server-lib-rpc-proxy
+  unittester-server-lib-api-service
   PROPERTY
   ENVIRONMENT
 )
 
-vcs_info(unittester-server-lib-rpc-proxy)
+vcs_info(unittester-server-lib-api-service)
 
 set_property(
   TEST
-  unittester-server-lib-rpc-proxy
+  unittester-server-lib-api-service
   PROPERTY
   PROCESSORS
   1
