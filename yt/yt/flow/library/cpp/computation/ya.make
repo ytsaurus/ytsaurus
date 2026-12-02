@@ -48,6 +48,7 @@ PEERDIR(
     library/cpp/containers/absl
     library/cpp/containers/insert_only_concurrent_cache
     library/cpp/iterator
+    library/cpp/int128
     library/cpp/yt/misc
     yt/yt/flow/library/cpp/serializer
     yt/yt/library/query/base

@@ -59,6 +59,7 @@ struct ITimerPages
     virtual TFuture<bool> TablesExist() = 0;
 
     //! Reads the rows of one page in table order, restricted to |keyRange| when given.
+    //! The returned future is not shared with other consumers.
     virtual TFuture<std::vector<TTimerPageRow>> ReadPage(
         TTimerPageMeta page,
         std::optional<TKeyRange> keyRange) = 0;
