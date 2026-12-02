@@ -3,22 +3,28 @@ package rpcclient
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"math"
 	"net"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/golang/protobuf/proto"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"go.ytsaurus.tech/yt/go/guid"
+	"go.ytsaurus.tech/yt/go/proto/client/api/rpc_proxy"
 	"go.ytsaurus.tech/yt/go/yt"
+	"go.ytsaurus.tech/yt/go/yterrors"
 )
 
 func TestAppendAndSplitAttachments(t *testing.T) {
@@ -261,8 +267,8 @@ func TestConvertGRPCError(t *testing.T) {
 func TestGRPCTransportCredentials(t *testing.T) {
 	httpTransport := &http.Transport{TLSClientConfig: &tls.Config{}}
 
-	t.Run("plaintext by default", func(t *testing.T) {
-		tr := newGRPCTransport(&client{conf: &yt.Config{}}, httpTransport)
+	t.Run("plaintext when TLS is disabled", func(t *testing.T) {
+		tr := newGRPCTransport(&client{conf: &yt.Config{UseTLS: false}}, httpTransport)
 		require.Equal(t, "insecure", tr.transportCredentials("host:9014").Info().SecurityProtocol)
 	})
 
@@ -271,23 +277,104 @@ func TestGRPCTransportCredentials(t *testing.T) {
 		require.Equal(t, "tls", tr.transportCredentials("host:9014").Info().SecurityProtocol)
 	})
 
-	t.Run("tls ignored without tls config", func(t *testing.T) {
-		tr := newGRPCTransport(&client{conf: &yt.Config{UseTLS: true}}, &http.Transport{})
-		require.Equal(t, "insecure", tr.transportCredentials("host:9014").Info().SecurityProtocol)
+	t.Run("tls with system roots when no TLS config is supplied", func(t *testing.T) {
+		conf := &yt.Config{UseTLS: true, PeerAlternativeHostName: "alt.example.com"}
+		httpTransport := &http.Transport{}
+		tr := newGRPCTransport(&client{conf: conf}, httpTransport)
+		require.Equal(t, "tls", tr.transportCredentials("host:9014").Info().SecurityProtocol)
+
+		cfg := grpcTLSConfig(conf, httpTransport, "host:9014")
+		require.NotNil(t, cfg)
+		require.Nil(t, cfg.RootCAs)
+		require.Equal(t, "alt.example.com", cfg.ServerName)
+		require.Nil(t, httpTransport.TLSClientConfig)
 	})
 
 	t.Run("server name resolution", func(t *testing.T) {
-		original := &tls.Config{}
+		original := &tls.Config{ServerName: "original.example.com", RootCAs: x509.NewCertPool()}
 		httpTransport := &http.Transport{TLSClientConfig: original}
 
 		conf := &yt.Config{UseTLS: true}
 		cfg := grpcTLSConfig(conf, httpTransport, "host.example.com:9014")
 		require.NotNil(t, cfg)
+		require.NotSame(t, original, cfg)
 		require.Equal(t, "host.example.com", cfg.ServerName)
-		require.Empty(t, original.ServerName, "original TLS config must not be mutated")
+		require.Same(t, original.RootCAs, cfg.RootCAs)
 
 		confWithAlt := &yt.Config{UseTLS: true, PeerAlternativeHostName: "alt.example.com"}
 		cfg = grpcTLSConfig(confWithAlt, httpTransport, "host.example.com:9014")
 		require.Equal(t, "alt.example.com", cfg.ServerName)
+		require.Equal(t, "original.example.com", original.ServerName)
 	})
+}
+
+func startGRPCTestServer(t *testing.T, handler grpc.StreamHandler) string {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	server := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}), grpc.UnknownServiceHandler(handler))
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := <-done; err != nil {
+			require.ErrorIs(t, err, grpc.ErrServerStopped)
+		}
+	})
+	return listener.Addr().String()
+}
+
+func TestGRPCTransportTLSRejectsPlaintextServer(t *testing.T) {
+	response, err := proto.Marshal(&rpc_proxy.TRspGetNode{Value: []byte("#")})
+	require.NoError(t, err)
+	var handled atomic.Int32
+	addr := startGRPCTestServer(t, func(_ any, stream grpc.ServerStream) error {
+		handled.Add(1)
+		var request []byte
+		if err := stream.RecvMsg(&request); err != nil {
+			return err
+		}
+		return stream.SendMsg(response)
+	})
+	call := &Call{Method: MethodGetNode, Req: NewGetNodeRequest(&rpc_proxy.TReqGetNode{Path: []byte("//tmp")})}
+	httpTransport := &http.Transport{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	plaintext := newGRPCTransport(&client{conf: &yt.Config{IPVersion: yt.IPVersionV4}}, httpTransport)
+	t.Cleanup(plaintext.Stop)
+	var rsp rpc_proxy.TRspGetNode
+	_, err = plaintext.Send(ctx, addr, call, &rsp, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("#"), rsp.Value)
+	require.EqualValues(t, 1, handled.Load())
+
+	secure := newGRPCTransport(&client{conf: &yt.Config{UseTLS: true, IPVersion: yt.IPVersionV4}}, httpTransport)
+	t.Cleanup(secure.Stop)
+	_, err = secure.Send(ctx, addr, call, &rsp, nil)
+	require.ErrorContains(t, err, "authentication handshake failed")
+	require.EqualValues(t, 1, handled.Load())
+}
+
+func TestGRPCTransportRejectsRequiredServerFeatures(t *testing.T) {
+	tr := newGRPCTransport(&client{conf: &yt.Config{}}, nil)
+	tr.Stop()
+	ctx := context.Background()
+
+	// The request lacks required protobuf fields, so serialization would fail.
+	call := &Call{
+		Method:                   MethodModifyRows,
+		Req:                      NewLockRowsRequest(&rpc_proxy.TReqModifyRows{}),
+		RequiredServerFeatureIDs: []int32{int32(rpcProxyFeatureWideLocks), int32(rpcProxyFeatureGetInSyncWithoutKeys)},
+	}
+	_, err := tr.Send(ctx, "host:9014", call, &rpc_proxy.TRspModifyRows{}, nil)
+	featureErr := yterrors.FindErrorCode(err, yterrors.CodeUnsupportedServerFeature)
+	require.NotNil(t, featureErr, "%v", err)
+	require.Equal(t, int64(rpcProxyFeatureWideLocks), featureErr.Attributes["feature_id"])
+
+	call = &Call{Method: MethodGetNode, Req: NewGetNodeRequest(&rpc_proxy.TReqGetNode{Path: []byte("//tmp")})}
+	_, err = tr.Send(ctx, "host:9014", call, &rpc_proxy.TRspGetNode{}, nil)
+	require.ErrorIs(t, err, errGRPCTransportStopped)
 }

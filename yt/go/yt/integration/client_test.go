@@ -49,6 +49,7 @@ func (s *Suite) RunClientTests(t *testing.T, tests []ClientTest) {
 			t.Skip("gRPC proxy tests are opt-in; set YT_TEST_GRPC=1 to enable")
 		}
 		grpcClient := clienttest.NewGRPCClient(t, s.L)
+		t.Cleanup(grpcClient.Stop)
 		s.runNamedClientTests(t, "grpc", grpcClient, tests)
 	})
 }

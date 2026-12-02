@@ -22,6 +22,7 @@ import (
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
 	"go.ytsaurus.tech/yt/go/yt"
+	"go.ytsaurus.tech/yt/go/yterrors"
 )
 
 const (
@@ -80,6 +81,14 @@ func (t *grpcTransport) Send(
 	rsp proto.Message,
 	creds yt.Credentials,
 ) ([][]byte, error) {
+	if len(call.RequiredServerFeatureIDs) != 0 {
+		return nil, yterrors.Err(
+			yterrors.CodeUnsupportedServerFeature,
+			"gRPC transport cannot verify required server features",
+			yterrors.Attr("feature_id", int64(call.RequiredServerFeatureIDs[0])),
+		)
+	}
+
 	body, err := proto.Marshal(call.Req)
 	if err != nil {
 		return nil, xerrors.Errorf("marshal grpc request: %w", err)
@@ -148,6 +157,7 @@ func (t *grpcTransport) getConn(ctx context.Context, addr string) (*grpc.ClientC
 			return dialer.DialContext(ctx, network, addr)
 		}),
 		grpc.WithDisableRetry(),
+		grpc.WithIdleTimeout(idleConnTimeout),
 		grpc.WithDefaultCallOptions(
 			// YT packs body and rowset attachments into a single message, so the default 4MiB limit is too small.
 			grpc.MaxCallRecvMsgSize(math.MaxInt32),
@@ -171,10 +181,13 @@ func (t *grpcTransport) transportCredentials(addr string) credentials.TransportC
 }
 
 func grpcTLSConfig(conf *yt.Config, httpTransport *http.Transport, addr string) *tls.Config {
-	if !conf.UseTLS || httpTransport == nil || httpTransport.TLSClientConfig == nil {
+	if !conf.UseTLS {
 		return nil
 	}
-	tlsConfig := httpTransport.TLSClientConfig.Clone()
+	tlsConfig := &tls.Config{} // A nil RootCAs uses the system certificate pool.
+	if httpTransport != nil && httpTransport.TLSClientConfig != nil {
+		tlsConfig = httpTransport.TLSClientConfig.Clone()
+	}
 	tlsConfig.ServerName = resolveServerName(conf, addr)
 	return tlsConfig
 }

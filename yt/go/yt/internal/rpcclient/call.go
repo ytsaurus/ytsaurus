@@ -25,7 +25,7 @@ type Call struct {
 	Backoff        backoff.BackOff
 	DisableRetries bool
 
-	// RequiredServerFeatureIDs are enforced by the bus transport only; gRPC has no equivalent.
+	// The bus transport forwards RequiredServerFeatureIDs to the server. The gRPC transport rejects calls with these IDs.
 	RequiredServerFeatureIDs []int32
 
 	rspAttachments [][]byte
