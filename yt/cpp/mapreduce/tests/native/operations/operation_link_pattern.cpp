@@ -19,7 +19,7 @@ TEST(OperationLinkPattern, CustomPattern)
 
     auto configPath = workingDir + "/client_config/default";
     TNode::TMapType configValue;
-    configValue["operation_link_pattern"] = "test/{cluster_ui_host}/{operation_id}";
+    configValue["operation_link_template"] = "test/{cluster_ui_host}/{operation_id}";
     client->Create(
         configPath,
         ENodeType::NT_MAP,
@@ -60,7 +60,7 @@ TEST(OperationLinkPattern, BadType)
 
     auto configPath = workingDir + "/client_config/default";
     TNode::TMapType configValue;
-    configValue["operation_link_pattern"] = 1337;
+    configValue["operation_link_template"] = 1337;
     client->Create(
         configPath,
         ENodeType::NT_MAP,
