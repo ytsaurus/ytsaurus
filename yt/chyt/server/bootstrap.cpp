@@ -338,14 +338,16 @@ void TBootstrap::HandleSigint()
         Config_->InterruptionTimeout,
         GetControlInvoker());
 
-    TFuture<void> discoveryStopFuture;
+    auto discoveryStopFuture = OKFuture;
+    auto electionStopFuture = OKFuture;
     if (Host_) {
         discoveryStopFuture = Host_->StopDiscovery();
+        electionStopFuture = Host_->StopElectionManager(Config_->InterruptionTimeout / 2);
     } else {
         YT_TLOG_INFO("Host is not set up");
-        discoveryStopFuture = OKFuture;
     }
-    YT_UNUSED_FUTURE(discoveryStopFuture.Apply(BIND([this] {
+
+    YT_UNUSED_FUTURE(discoveryStopFuture.Apply(BIND([this, electionStopFuture] {
         TDelayedExecutor::WaitForDuration(Config_->GracefulInterruptionDelay);
         if (Host_) {
             Y_UNUSED(WaitFor(Host_->GetIdleFuture()));
@@ -362,6 +364,13 @@ void TBootstrap::HandleSigint()
         if (HttpServer_) {
             HttpServer_->Stop();
         }
+
+        auto electionStopError = WaitFor(electionStopFuture);
+        if (!electionStopError.IsOK()) {
+            YT_TLOG_WARNING("Continuing shutdown before leader election stopped")
+                .With(electionStopError);
+        }
+
         NLogging::TLogManager::Get()->Shutdown();
         WriteToStderr("*** Server gracefully stopped ***\n");
         _exit(ToUnderlying(EServerExitCode::GracefulInterruption));
