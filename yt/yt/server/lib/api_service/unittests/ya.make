@@ -1,4 +1,4 @@
-GTEST(unittester-server-lib-rpc-proxy)
+GTEST(unittester-server-lib-api-service)
 
 INCLUDE(${ARCADIA_ROOT}/yt/ya_cpp.make.inc)
 
@@ -11,7 +11,7 @@ SRCS(
 INCLUDE(${ARCADIA_ROOT}/yt/opensource.inc)
 
 PEERDIR(
-    yt/yt/server/lib/rpc_proxy
+    yt/yt/server/lib/api_service
 )
 
 END()

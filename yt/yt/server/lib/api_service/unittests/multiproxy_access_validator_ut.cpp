@@ -1,5 +1,5 @@
-#include <yt/yt/server/lib/rpc_proxy/multiproxy_access_validator.h>
-#include <yt/yt/server/lib/rpc_proxy/config.h>
+#include <yt/yt/server/lib/api_service/multiproxy_access_validator.h>
+#include <yt/yt/server/lib/api_service/config.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 
