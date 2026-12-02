@@ -278,6 +278,7 @@ class TestTableInjector(TestTableInjectorBase):
 
     @pytest.mark.authors(["gryzlov-ad"])
     def test_start_stop_pipeline(self):
+        table = self._prepare_input_messages_for_compaction()
         with self.start_flow_process_federation(
             node_config=get_yson_config(NODE_CONFIG_PATH),
             run_pipeline=False,
@@ -329,22 +330,31 @@ class TestTableInjector(TestTableInjectorBase):
             self.client.stop_pipeline(self.pipeline_path)
             wait(lambda: self.client.get_pipeline_state(self.pipeline_path) == "stopped", timeout=_WAIT_TIMEOUT)
 
-            input_messages_table_path = f"{self.pipeline_path}/input_messages"
-            self.client.set(f"{input_messages_table_path}/@mount_config/max_data_ttl", 0)
-            self.client.remount_table(input_messages_table_path)
-            # Flush: freeze + unfreeze
-            self.client.freeze_table(input_messages_table_path, sync=True)
-            self.client.unfreeze_table(input_messages_table_path, sync=True)
-            # Compact: unmount, force compaction, remount
-            chunk_ids = set(self.client.get(f"{input_messages_table_path}/@chunk_ids"))
-            self.client.set(f"{input_messages_table_path}/@forced_compaction_revision", 1)
-            self.client.unmount_table(input_messages_table_path, sync=True)
-            self.client.mount_table(input_messages_table_path, sync=True)
-            wait(
-                lambda: len(chunk_ids.intersection(set(self.client.get(f"{input_messages_table_path}/@chunk_ids"))))
-                == 0
-            )
-            assert list(self.client.select_rows(f"* from [{input_messages_table_path}]")) == []
+            flushed_ids = self._compact_input_messages(table)
+            assert flushed_ids
+            assert list(self.client.select_rows(f"* from [{table}]")) == []
+
+    def _prepare_input_messages_for_compaction(self):
+        table = f"{self.pipeline_path}/input_messages"
+        # Keep the below-watermark markers until the test requests compaction.
+        self.client.unmount_table(table, sync=True)
+        self.client.set(f"{table}/@mount_config/enable_compaction_and_partitioning", False)
+        self.client.mount_table(table, sync=True)
+        return table
+
+    def _compact_input_messages(self, table):
+        # The flush merger applies TTL without the watermark. Enable zero TTL only after the markers are on disk.
+        self.client.unmount_table(table, sync=True)
+        chunks = set(self.client.get(f"{table}/@chunk_ids"))
+        assert chunks
+        flushed_ids = {row["message_id"] for row in self.client.read_table(table)}
+
+        self.client.set(f"{table}/@mount_config/max_data_ttl", 0)
+        self.client.set(f"{table}/@mount_config/enable_compaction_and_partitioning", True)
+        self.client.set(f"{table}/@forced_compaction_revision", 1)
+        self.client.mount_table(table, sync=True)
+        wait(lambda: chunks.isdisjoint(self.client.get(f"{table}/@chunk_ids")), timeout=_WAIT_TIMEOUT)
+        return flushed_ids
 
     @pytest.mark.authors(["pechatnov"])
     def test_watermark_advancing_when_source_is_unavailable(self):
