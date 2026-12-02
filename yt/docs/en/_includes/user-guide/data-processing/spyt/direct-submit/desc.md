@@ -51,19 +51,44 @@ When directly submitting Spark applications to {{product-name}}, you can use bot
 
 You can find information on building your own Docker image in the [cluster configuration section](../../../../../user-guide/data-processing/spyt/cluster/configuration.md#build-image).
 
-Docker images or Porto layers are passed via additional parameters:
+To use one image for the driver and executors that run in {{product-name}}, set `spark.ytsaurus.docker.image` in the Spark configuration. The following example submits a Spark application in cluster mode.
 
 ```bash
-OP_SPEC='{"docker_image"="[REGISTRY/]IMAGE:TAG";}'
-
 spark-submit --master "ytsaurus://<cluster-host>:<port>" \
              --deploy-mode cluster \
              --num-executors 1 \
-             --queue <pool> \
-             --conf spark.ytsaurus.executor.task.parameters="$OP_SPEC" \
-             --conf spark.ytsaurus.driver.task.parameters="$OP_SPEC" \
+             --queue "<pool>" \
+             --conf spark.ytsaurus.docker.image=registry.example.org/team/spark:1.0 \
              ./spark-job.py
 ```
+
+For a private registry, set [`SPYT_DOCKER_AUTH`](../../../../../user-guide/data-processing/spyt/cluster/configuration.md#docker-image) in the environment of the process that runs `spark-submit`.
+
+```bash
+SPYT_DOCKER_AUTH='{username="<registry-user>"; password="<registry-password>"}' \
+spark-submit --master "ytsaurus://<cluster-host>:<port>" \
+             --deploy-mode cluster \
+             --num-executors 1 \
+             --queue "<pool>" \
+             --conf spark.ytsaurus.docker.image=registry.example.org/team/spark:1.0 \
+             ./spark-job.py
+```
+
+In cluster mode, executors receive the credentials from the driver's secure vault. In client mode, the local driver reads them from its environment.
+
+To use different images for the driver and executors, set `docker_image` separately in `spark.ytsaurus.driver.task.parameters` and `spark.ytsaurus.executor.task.parameters`.
+
+```bash
+spark-submit --master "ytsaurus://<cluster-host>:<port>" \
+             --deploy-mode cluster \
+             --num-executors 1 \
+             --queue "<pool>" \
+             --conf 'spark.ytsaurus.driver.task.parameters={docker_image="registry.example.org/team/driver:1.0"}' \
+             --conf 'spark.ytsaurus.executor.task.parameters={docker_image="registry.example.org/team/executor:1.0"}' \
+             ./spark-job.py
+```
+
+To override the default Porto layers, set `spark.ytsaurus.porto.layer.paths` to a comma-separated list of layer paths.
 
 For more details, see the [root filesystem images section](../../../../../user-guide/data-processing/layers/layer-paths.md).
 

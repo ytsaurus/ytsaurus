@@ -159,9 +159,33 @@ ytsaurus-spyt==2.11.0
 pyspark==4.2.0
 ```
 
-#### Запуск кластера с docker образом
+#### Запуск кластера с Docker-образом { #docker-image }
+
+Чтобы использовать один образ для мастера, воркеров, History Server и выделенных воркеров для драйверов, передайте параметр `--docker-image` команде `spark-launch-yt`.
 
 ```bash
 spark-launch-yt \
---params '{operation_spec={tasks={history={docker_image="MY_DOCKER_IMAGE"};master={docker_image="MY_DOCKER_IMAGE"};workers={docker_image="MY_DOCKER_IMAGE"}}}}'
+    --proxy cluster.example.org \
+    --discovery-path //home/user/spark/discovery \
+    --pool my-pool \
+    --worker-cores 2 \
+    --worker-memory 4G \
+    --worker-num 2 \
+    --docker-image registry.example.org/team/spark:1.0
 ```
+
+Для приватного реестра задайте переменную окружения `SPYT_DOCKER_AUTH` в процессе, который запускает команду. В качестве значения передайте YSON-словарь с именем пользователя и паролем для реестра:
+
+```bash
+SPYT_DOCKER_AUTH='{username="<registry-user>"; password="<registry-password>"}' \
+spark-launch-yt \
+    --proxy cluster.example.org \
+    --discovery-path //home/user/spark/discovery \
+    --pool my-pool \
+    --worker-cores 2 \
+    --worker-memory 4G \
+    --worker-num 2 \
+    --docker-image registry.example.org/team/spark:1.0
+```
+
+SPYT записывает этот словарь в `secure_vault.docker_auth` в спецификации операции {{product-name}}. При запуске кластера командой `spark-launch-yt` словарь также можно передать в `operation_spec.secure_vault.docker_auth` через параметр `--params`. Значение, явно заданное в защищённом хранилище, имеет приоритет над переменной окружения.

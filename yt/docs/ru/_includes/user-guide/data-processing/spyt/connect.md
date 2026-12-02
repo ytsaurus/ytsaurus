@@ -174,6 +174,20 @@ for row in result:
 
 {% endlist %}
 
+### Использование собственного Docker-образа в режиме прямого сабмита { #docker-image }
+
+Передайте аргумент `docker_image` в `start_connect_server`, чтобы использовать один образ для сервера Connect и его экзекьюторов. Этот аргумент имеет приоритет над настройкой `spark.ytsaurus.docker.image` в `spark_conf`.
+
+Для приватного реестра передайте имя пользователя и пароль в аргументе `docker_auth`. SPYT передаёт эти учётные данные через защищённые хранилища операций сервера и экзекьюторов. При `reuse_existing=True` SPYT сопоставляет Docker-образ и другие настройки сервера без учёта переданных учётных данных реестра. Учётные данные применяются при запуске новой операции.
+
+```python
+operation = start_connect_server(
+    client,
+    docker_image="registry.example.org/team/spark:1.0",
+    docker_auth={"username": registry_username, "password": registry_password},
+)
+```
+
 ## Параметры конфигурации QT {#config}
 
 Параметры применяются **только при работе через Query Tracker** и передаются в формате JSON — в поле **Settings** (UI) или в словаре `settings` (API). <!--При работе через Spark Connect API те же параметры передаются как аргументы функций `start_connect_server` и `start_connect_server_inner_cluster`.-->
