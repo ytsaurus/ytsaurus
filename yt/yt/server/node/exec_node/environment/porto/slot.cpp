@@ -35,14 +35,19 @@ void TPortoUserSlot::CleanJobWorkspaceResources(const TJobFSSecretary& fsSecreta
     YT_VERIFY(VolumeManager_);
 
     THashSet<std::string> preservedVolumePaths;
+    auto preserveVolume = [&] (const IVolumePtr& volume) {
+        for (const auto& path : volume->GetMountPaths()) {
+            preservedVolumePaths.insert(path);
+        }
+    };
     if (const auto& volume = fsSecretary.GetRootVolume()) {
-        preservedVolumePaths.insert(volume->GetPath());
+        preserveVolume(volume);
     }
     if (const auto& volume = fsSecretary.GetGpuCheckVolume()) {
-        preservedVolumePaths.insert(volume->GetPath());
+        preserveVolume(volume);
     }
     for (const auto& [_, result] : fsSecretary.GetNonRootVolumes()) {
-        preservedVolumePaths.insert(result->Volume->GetPath());
+        preserveVolume(result->Volume);
     }
 
     CleanPortoSlotResources(

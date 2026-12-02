@@ -575,10 +575,14 @@ NScheduler::TAllocationStartDescriptor TTask::CreateAllocationStartDescriptor(
             }
 
             if (auto diskRequest = volume->DiskRequest->TryGetConcrete<NExecNode::EVolumeType::LocalDisk>()) {
-                attributes.DiskRequest.MediumIndex = diskRequest->MediumIndex;
-                attributes.DiskRequest.DiskSpace = attributes.DiskRequest.DiskSpace.value_or(0) + diskRequest->DiskSpace;
+                if (diskRequest->MediumIndex) {
+                    attributes.DiskRequest.MediumIndex = diskRequest->MediumIndex;
+                }
+                attributes.DiskRequest.DiskSpace =
+                    attributes.DiskRequest.DiskSpace.value_or(0) + diskRequest->DiskSpace;
                 if (diskRequest->InodeCount) {
-                    attributes.DiskRequest.InodeCount = attributes.DiskRequest.InodeCount.value_or(0) + *diskRequest->InodeCount;
+                    attributes.DiskRequest.InodeCount =
+                        attributes.DiskRequest.InodeCount.value_or(0) + *diskRequest->InodeCount;
                 }
             } else if (volume->DiskRequest->GetType() == NExecNode::EVolumeType::Nbd) {
                 // NBD uses no local disk; keep exec node from falling back to MinRequiredDiskSpace.

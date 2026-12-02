@@ -47,6 +47,7 @@ struct TUserSandboxOptions
 {
     std::vector<TVolumeMountPtr> JobVolumeMounts;
     TBaseVolumeParamsPtr RootVolumeParams;
+    std::vector<TBaseVolumeParamsPtr> NonRootVolumeParams;
     std::optional<i64> InodeLimit;
     std::optional<i64> DiskSpaceLimit;
     bool DisableRbindRootVolume = false;
