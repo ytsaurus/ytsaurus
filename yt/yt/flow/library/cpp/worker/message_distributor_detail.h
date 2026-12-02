@@ -348,9 +348,12 @@ private:
 
     struct TDestinationJobState
     {
-        TFuture<void> CanRouteFuture;
+        const i64 RoutingGateGeneration;
+
         //! Null if no messages were routed to the job yet.
         TDestinationWorkerStatePtr Worker;
+
+        explicit TDestinationJobState(i64 routingGateGeneration);
     };
 
     //! Destination of a task in a particular job directory snapshot.
@@ -365,6 +368,7 @@ private:
 
     // Drives routing passes directly in benchmarks.
     friend class TMessageDistributorBenchmarkPeer;
+    friend class TMessageDistributorTestPeer;
 
     const TMessageDistributorStatePtr State_;
     const IJobDirectoryPtr JobDirectory_;
@@ -396,6 +400,8 @@ private:
     //! Gate: a newly added destination job becomes routable only after every job removed in the
     //! same reconfiguration has returned its tasks. Serialized-thread only.
     TFuture<void> CanRouteToNewJobsFuture_ = OKFuture;
+    i64 RoutingGateGeneration_ = 0;
+    i64 CompletedRoutingGateGeneration_ = 0;
 
 private:
     static void ProcessUnknownTasks(TWeakPtr<TMessageDistributor> weakThis);
@@ -415,6 +421,7 @@ private:
     bool TryRouteTask(
         TTask& task,
         const TTaskRoute& taskRoute,
+        i64 completedRoutingGateGeneration,
         std::vector<TDestinationWorkerState*>* workersWithPendingTasks) noexcept;
 
     void EnqueueProducedTasks(std::vector<TTask>&& tasks) noexcept;
@@ -425,6 +432,8 @@ private:
 
     //! Stops removed jobs/workers, refreshes the routing gate and advances RoutingSnapshot_.
     void DoOnSnapshotPublished(const TJobDirectorySnapshotPtr& snapshot) noexcept;
+
+    void UpdateRoutingGate(std::vector<TFuture<void>> gateFutures) noexcept;
 
     void DoReconfigure() noexcept;
 };
