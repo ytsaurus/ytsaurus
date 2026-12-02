@@ -1,6 +1,5 @@
 #include "bundle_dynamic_config_manager.h"
 
-#include "bootstrap.h"
 #include "config.h"
 
 #include <yt/yt/server/lib/api_service/proxy_coordinator.h>
