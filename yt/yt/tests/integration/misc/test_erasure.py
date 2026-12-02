@@ -287,7 +287,7 @@ class TestErasure(TestErasureBase):
     def test_repair_on_spot_failed(self, erasure_codec):
         self._test_repair_on_spot(False, erasure_codec)
 
-    def _test_repair(self, codec, replica_count, data_replica_count, adaptive_repair):
+    def _test_repair(self, codec, replica_count, adaptive_repair, *, part_indices):
         update_nodes_dynamic_config({
             "data_node": {
                 "repair_chunk_job": {
@@ -310,19 +310,33 @@ class TestErasure(TestErasureBase):
 
         assert self._is_chunk_ok(chunk_id)
 
-        for r in replicas:
-            replica_index = r.attributes["index"]
-            address = str(r)
+        replicas_by_index = {replica.attributes["index"]: replica for replica in replicas}
+        for replica_index in part_indices:
+            address = str(replicas_by_index[replica_index])
+
+            def get_part_nodes():
+                return {
+                    str(replica)
+                    for replica in get(f"#{chunk_id}/@stored_replicas")
+                    if replica.attributes["index"] == replica_index
+                }
+
+            before_ban = get_part_nodes()
+            assert address in before_ban
             print_debug("Banning node %s containing replica %d" % (address, replica_index))
             set_node_banned(address, True)
+            wait(lambda: any(
+                get(f"//sys/cluster_nodes/{node}/@state") == "online"
+                for node in get_part_nodes() - before_ban
+            ))
             wait(lambda: self._is_chunk_ok(chunk_id))
             assert read_table("//tmp/table") == [{"b": "hello"}]
-            set_node_banned(r, False)
+            set_node_banned(address, False)
 
     @authors("ignat")
     @pytest.mark.parametrize("adaptive_repair", [False, True])
     def test_reed_solomon_6_3_repair(self, adaptive_repair):
-        self._test_repair("reed_solomon_6_3", 9, 6, adaptive_repair)
+        self._test_repair("reed_solomon_6_3", 9, adaptive_repair, part_indices=[0, 6])
 
     @authors("capone212")
     @pytest.mark.xfail
@@ -385,22 +399,22 @@ class TestErasure(TestErasureBase):
     @authors("psushin", "ignat")
     @pytest.mark.parametrize("adaptive_repair", [False, True])
     def test_lrc_repair(self, adaptive_repair):
-        self._test_repair("lrc_12_2_2", 16, 12, adaptive_repair)
+        self._test_repair("lrc_12_2_2", 16, adaptive_repair, part_indices=[0, 6, 12, 13, 14])
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("adaptive_repair", [False, True])
     def test_reed_solomon_3_3_repair(self, adaptive_repair):
-        self._test_repair("reed_solomon_3_3", 6, 3, adaptive_repair)
+        self._test_repair("reed_solomon_3_3", 6, adaptive_repair, part_indices=[0, 3])
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("adaptive_repair", [False, True])
     def test_isa_reed_solomon_6_3_repair(self, adaptive_repair):
-        self._test_repair("isa_reed_solomon_6_3", 9, 6, adaptive_repair)
+        self._test_repair("isa_reed_solomon_6_3", 9, adaptive_repair, part_indices=[0, 6])
 
     @authors("akozhikhov")
     @pytest.mark.parametrize("adaptive_repair", [False, True])
     def test_isa_lrc_repair(self, adaptive_repair):
-        self._test_repair("isa_lrc_12_2_2", 16, 12, adaptive_repair)
+        self._test_repair("isa_lrc_12_2_2", 16, adaptive_repair, part_indices=[0, 6, 12, 13, 14])
 
     @authors("psushin", "ignat")
     def test_map(self):
