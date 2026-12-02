@@ -598,7 +598,7 @@ private:
                 SamplerInfo_.FetchedBlocksSize += pickedBlock.UncompressedSize;
 
                 if (currentSampleCount >= desiredPerChunkSampleCount &&
-                    pickedBlocks.size() >= MinSampledBlockCountPerChunk)
+                    std::ssize(pickedBlocks) >= MinSampledBlockCountPerChunk)
                 {
                     break;
                 }
