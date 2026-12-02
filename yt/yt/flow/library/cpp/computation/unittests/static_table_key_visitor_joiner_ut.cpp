@@ -613,7 +613,8 @@ protected:
         using ::testing::_;
 
         EXPECT_CALL(*Mock_, GetNode(_, _))
-            .WillRepeatedly([this] (const NYPath::TYPath& path, const NApi::TGetNodeOptions&) {
+            .WillRepeatedly([this] (const NYPath::TYPath& path, const NApi::TGetNodeOptions& options) {
+                EXPECT_EQ(options.ReadFrom, NApi::EMasterChannelKind::Cache);
                 if (path.EndsWith("/@dynamic")) {
                     return MakeFuture(NYson::ConvertToYsonString(false));
                 }

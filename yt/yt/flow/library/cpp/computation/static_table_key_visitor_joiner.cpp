@@ -124,14 +124,16 @@ TStaticTableKeyVisitorJoiner::TSchemaBundle TStaticTableKeyVisitorJoiner::FetchS
 {
     // A table reader over a dynamic table performs far worse than a select; reject it up front
     // instead of silently degrading.
-    auto dynamicYson = WaitFor(Client_->GetNode(Path_.GetPath() + "/@dynamic"))
+    TGetNodeOptions options;
+    options.ReadFrom = EMasterChannelKind::Cache;
+    auto dynamicYson = WaitFor(Client_->GetNode(Path_.GetPath() + "/@dynamic", options))
         .ValueOrThrow();
     THROW_ERROR_EXCEPTION_IF(
         NYTree::ConvertTo<bool>(dynamicYson),
         "Static-table key-visitor joiner requires a static table, but %v is dynamic",
         Path_.GetPath());
 
-    auto schemaYson = WaitFor(Client_->GetNode(Path_.GetPath() + "/@schema"))
+    auto schemaYson = WaitFor(Client_->GetNode(Path_.GetPath() + "/@schema", options))
         .ValueOrThrow();
     auto tableSchema = NYTree::ConvertTo<TTableSchemaPtr>(schemaYson);
     ValidateTableSchema(*KeySchema_, *tableSchema);
