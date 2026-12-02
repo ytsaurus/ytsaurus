@@ -1,4 +1,6 @@
 RECURSE(
+    agent
+    agent_server
     source_read_delay
     pipeline_helpers
     buffers
