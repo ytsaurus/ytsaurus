@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yterrors"
 	bac_lib "go.ytsaurus.tech/yt/microservices/bulk_acl_checker/lib_go"
 	"go.ytsaurus.tech/yt/microservices/lib/go/ytmsvc"
+	"go.ytsaurus.tech/yt/microservices/lib/go/ytmsvc/cypresspath"
 )
 
 type Subjects []string
@@ -356,7 +356,7 @@ func getCompressedACL(ACL *ACLDump, path string, permission yt.Permission) (Comp
 	currentRoot := ACL
 	lastNonTrivial := ACL.GetACL(permission)
 	depthFromLast := 0
-	for _, part := range strings.Split(path, "/")[1:] {
+	for _, part := range cypresspath.Components(path) {
 		depthFromLast += 1
 		if currentRoot != nil {
 			currentRoot = currentRoot.Paths[part]

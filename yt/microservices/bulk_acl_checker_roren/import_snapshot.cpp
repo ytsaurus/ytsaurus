@@ -359,6 +359,29 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// The Cypress root is "": //home/a\/b -> {"", "home", "a\\/b"}, / -> {""}.
+std::vector<TStringBuf> SplitPathComponents(const TStringBuf path)
+{
+    std::vector<TStringBuf> components;
+    std::optional<size_t> componentBegin;
+    for (size_t index = 0; index < path.size(); ++index) {
+        if (path[index] == '\\') {
+            ++index;
+        } else if (path[index] == '/') {
+            if (componentBegin.has_value()) {
+                components.push_back(path.substr(componentBegin.value(), index - componentBegin.value()));
+            }
+            componentBegin = index + 1;
+        }
+    }
+    if (componentBegin.has_value()) {
+        components.push_back(path.substr(componentBegin.value()));
+    }
+    return components;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TACLTrie
 {
 public:
@@ -369,10 +392,9 @@ public:
 
     void SetAcl(const TStringBuf path, bool inheritAcl, const TAcl& readAcl, const TAcl& writeAcl)
     {
-        std::vector<TString> pathParts = StringSplitter(path).Split('/');
         TSimpleSharedPtr<TACLTrieNode> node = Root_;
-        for (size_t i = 1; i < pathParts.size(); ++i) {
-            node = node->GetChild(pathParts[i]);
+        for (const auto& pathPart : SplitPathComponents(path)) {
+            node = node->GetChild(pathPart);
         }
         node->SetAcl(inheritAcl, readAcl, writeAcl);
     }
