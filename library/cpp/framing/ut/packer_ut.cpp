@@ -31,6 +31,8 @@ namespace {
 TEST_P(TPackerTest, PackStrings) {
     const TString expected = [=]() {
         switch (GetParam()) {
+            case EFormat::Transparent:
+                return TStringBuilder{} << "123456789not checked";
             case EFormat::Auto:
             case EFormat::Protoseq:
                 return TStringBuilder{}
@@ -112,3 +114,32 @@ TEST_P(TPackerTest, PackProtobufs) {
 }
 
 INSTANTIATE_TEST_SUITE_P(framing, TPackerTest, testing::Values(EFormat::Auto, EFormat::Protoseq, EFormat::Lenval));
+
+TEST(TUnframedPackerTest, WritesRawBytesAndSizes) {
+    const TString data("a\0b\xff", 4);
+    TStringStream stream;
+    TPacker packer(EFormat::Transparent, stream);
+    EXPECT_EQ(packer.GetFrameSize(data.size()), data.size());
+    EXPECT_EQ(packer.GetFrameSize(0), 0u);
+    packer.Add(data);
+    packer.Add(TStringBuf());
+    packer.Add("tail");
+    packer.Flush();
+    EXPECT_EQ(stream.Str(), data + "tail");
+    EXPECT_EQ(PackToString(EFormat::Transparent, data), data);
+    EXPECT_TRUE(PackToString(EFormat::Transparent, TStringBuf()).empty());
+}
+
+TEST(TUnframedPackerTest, WritesSerializedProtobuf) {
+    NFramingTest::TB message;
+    message.mutable_a()->set_s("payload");
+    const auto expected = message.SerializeAsString();
+    EXPECT_EQ(PackToString(EFormat::Transparent, message), expected);
+    EXPECT_EQ(PackToString(EFormat::Transparent, message, true), expected);
+    TStringStream stream;
+    TPacker packer(EFormat::Transparent, stream);
+    packer.Add(message);
+    packer.Flush();
+    EXPECT_EQ(stream.Str(), expected);
+    EXPECT_TRUE(PackToString(EFormat::Transparent, NFramingTest::TB()).empty());
+}

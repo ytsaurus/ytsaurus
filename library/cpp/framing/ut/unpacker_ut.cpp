@@ -21,6 +21,8 @@ namespace {
 TEST_P(TUnpackerTest, UnpackStringWithRecovery) {
     const TString source = [&] {
         switch (GetParam()) {
+            case EFormat::Transparent:
+                Y_ABORT("Recovery requires framing");
             case EFormat::Auto:
                 [[fallthrough]];
             case EFormat::Protoseq:
@@ -181,3 +183,51 @@ TEST_P(TUnpackerTest, UnpackProtobufAutoDetectFormat) {
 }
 
 INSTANTIATE_TEST_SUITE_P(framing, TUnpackerTest, testing::Values(EFormat::Auto, EFormat::Protoseq, EFormat::Lenval));
+
+TEST(TUnframedUnpackerTest, ConsumesWholeBufferOnce) {
+    const TString data("a\0b\xff", 4);
+    TUnpacker unpacker(EFormat::Transparent, data);
+    TStringBuf frame;
+    TStringBuf skipped;
+    EXPECT_EQ(unpacker.Format(), EFormat::Transparent);
+    ASSERT_TRUE(unpacker.NextFrame(frame, skipped));
+    EXPECT_EQ(frame, data);
+    EXPECT_EQ(frame.data(), data.data());
+    EXPECT_TRUE(skipped.empty());
+    EXPECT_TRUE(unpacker.Tail().empty());
+    EXPECT_EQ(unpacker.Tail().data(), data.data() + data.size());
+    EXPECT_FALSE(unpacker.NextFrame(frame, skipped));
+    EXPECT_TRUE(frame.empty());
+    EXPECT_TRUE(skipped.empty());
+    EXPECT_EQ(UnpackFromString(EFormat::Transparent, data, frame, skipped), data.size());
+    EXPECT_EQ(frame, data);
+}
+
+TEST(TUnframedUnpackerTest, EmptyInputHasNoMessages) {
+    TUnpacker unpacker(EFormat::Transparent, TStringBuf());
+    TStringBuf frame;
+    TStringBuf skipped;
+    EXPECT_FALSE(unpacker.NextFrame(frame, skipped));
+    EXPECT_TRUE(frame.empty());
+    EXPECT_TRUE(skipped.empty());
+}
+
+TEST(TUnframedUnpackerTest, ParsesProtobufAndReportsInvalidData) {
+    NFramingTest::TB expected;
+    expected.mutable_a()->set_s("payload");
+    const auto data = expected.SerializeAsString();
+    TUnpacker unpacker(EFormat::Transparent, data);
+    NFramingTest::TB message;
+    TStringBuf skipped;
+    ASSERT_TRUE(unpacker.NextFrame(message, skipped));
+    EXPECT_THAT(message, NGTest::EqualsProto(std::ref(expected)));
+    EXPECT_TRUE(skipped.empty());
+    EXPECT_FALSE(unpacker.NextFrame(message, skipped));
+
+    const TString invalid("\xff", 1);
+    TUnpacker broken(EFormat::Transparent, invalid);
+    EXPECT_FALSE(broken.NextFrame(message, skipped));
+    EXPECT_EQ(skipped, invalid);
+    EXPECT_FALSE(broken.NextFrame(message, skipped));
+    EXPECT_TRUE(skipped.empty());
+}
