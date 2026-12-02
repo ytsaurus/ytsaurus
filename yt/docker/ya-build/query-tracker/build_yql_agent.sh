@@ -112,6 +112,7 @@ fi
 if [ "$build_python_udfs" == "yes" ]; then
   # Build yql system python udfs inside a docker container.
   # Extra docker mounts (e.g. the host ya cache/token) are provided by the caller via EXTRA_MOUNTS.
+  # YT_TOKEN, if set, lets ya use a YT cache from BUILD_FLAGS; docker skips it when unset.
   docker container run --rm --name yql-python-udfs-build \
     -v $YTSAURUS_SOURCE_PATH:/ytsaurus \
     -v $YQL_BUILD_PATH:/yql_build \
@@ -119,6 +120,7 @@ if [ "$build_python_udfs" == "yes" ]; then
     --env YTSAURUS_SOURCE_PATH=/ytsaurus \
     --env YQL_BUILD_PATH=/yql_build \
     --env "BUILD_FLAGS=$BUILD_FLAGS" \
+    --env YT_TOKEN \
     ghcr.io/ytsaurus/build-env:latest \
     /bin/bash -c \
     "/ytsaurus/yt/docker/ya-build/query-tracker/build_system_python_udfs.sh"
