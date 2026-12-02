@@ -66,7 +66,6 @@ func TestDefaultSpeclet(t *testing.T) {
 	require.Empty(t, speclet.OperationLayers)
 	require.Equal(t, []string{"//custom/layer"}, speclet.PortoLayers)
 	require.Equal(t, map[string]string{"A": "custom", "B": "inherited", "C": "new"}, speclet.ExtraEnv)
-	require.Equal(t, "//custom/cliques/one", speclet.coordinatorPrefix("one"))
 	require.Equal(t, map[string]any{"inherited": int64(17), "overridden": "explicit"}, speclet.Backend["future_setting"])
 	require.Empty(t, speclet.RawConfig["future_section"].(map[string]any)["list"])
 	controller.cluster = "pythia"
@@ -129,13 +128,11 @@ func TestDefaultSpecletSnapshotYSONNumbers(t *testing.T) {
 
 func TestCoordinatorAndArtifactPrefixes(t *testing.T) {
 	controller := &Controller{root: "//sys/strawberry/dq", cluster: "pythia", config: defaultSpecletConfig()}
-	for _, tc := range []struct{ options, coordinatorPrefix, backendPrefix, uploadPrefix string }{
-		{`{}`, "//dq/cliques/alias", "//dq/cliques/alias", "//dq/artifacts"},
-		{`{yt_prefix=#;}`, "//dq/cliques/alias", "//dq/cliques/alias", ""},
-		{`{yt_coordinator_prefix="";}`, "//sys/strawberry/dq/alias", "//sys/strawberry/dq/alias", "//dq/artifacts"},
-		{`{yt_prefix="//custom/artifacts"; yt_coordinator_prefix=""; coordinator={prefix="//custom/coordination";};}`, "//custom/coordination", "//sys/strawberry/dq/alias", "//custom/artifacts"},
-		{`{backend={upload_prefix="//custom/uploads";};}`, "//dq/cliques/alias", "//dq/cliques/alias", "//custom/uploads"},
-		{`{yt_prefix=#; yt_coordinator_prefix=#; coordinator={prefix="//coordinator";}; backend={prefix="//backend";};}`, "//coordinator", "//backend", ""},
+	for _, tc := range []struct{ options, uploadPrefix string }{
+		{`{}`, "//dq/artifacts"},
+		{`{yt_prefix=#;}`, ""},
+		{`{yt_prefix="//custom/artifacts"; yt_coordinator_prefix="//old/root"; coordinator={prefix="//custom/coordination";}; backend={prefix="//custom/backend";};}`, "//custom/artifacts"},
+		{`{backend={upload_prefix="//custom/uploads";};}`, "//custom/uploads"},
 	} {
 		parsed, err := controller.ParseSpeclet(yson.RawValue(tc.options))
 		require.NoError(t, err)
@@ -145,8 +142,8 @@ func TestCoordinatorAndArtifactPrefixes(t *testing.T) {
 		require.NoError(t, yson.Unmarshal(content, &config))
 		coordinator := config["coordinator"].(map[string]any)
 		backend := config["backend"].(map[string]any)
-		require.Equal(t, tc.coordinatorPrefix, coordinator["prefix"])
-		require.Equal(t, tc.backendPrefix, backend["prefix"])
+		require.Equal(t, "//sys/strawberry/dq/alias/coordinator", coordinator["prefix"])
+		require.Equal(t, coordinator["prefix"], backend["prefix"])
 		require.Equal(t, tc.uploadPrefix, backend["upload_prefix"])
 	}
 }
@@ -159,18 +156,9 @@ func TestDefaultCoordinatorPrefix(t *testing.T) {
 	require.NoError(t, err)
 	var config map[string]any
 	require.NoError(t, yson.Unmarshal(content, &config))
-	require.Equal(t, "//custom/strawberry/dq/clique", config["coordinator"].(map[string]any)["prefix"])
-	require.Equal(t, "//custom/strawberry/dq/clique", config["backend"].(map[string]any)["prefix"])
+	require.Equal(t, "//custom/strawberry/dq/clique/coordinator", config["coordinator"].(map[string]any)["prefix"])
+	require.Equal(t, "//custom/strawberry/dq/clique/coordinator", config["backend"].(map[string]any)["prefix"])
 	require.Equal(t, "", config["backend"].(map[string]any)["upload_prefix"])
-	for _, group := range controller.DescribeOptions(parsed) {
-		for _, option := range group.Options {
-			if option.Name == "yt_coordinator_prefix" {
-				require.Equal(t, "//custom/strawberry/dq", option.DefaultValue)
-				return
-			}
-		}
-	}
-	t.Fatal("yt_coordinator_prefix option is missing")
 }
 
 func TestDefaultSpecletValidation(t *testing.T) {

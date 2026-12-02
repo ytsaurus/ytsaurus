@@ -36,9 +36,8 @@ type Speclet struct {
 
 	BinaryCypressPath *string `yson:"binary_cypress_path"`
 
-	YTProxy             *string `yson:"yt_proxy"`
-	YTPrefix            *string `yson:"yt_prefix"`
-	YTCoordinatorPrefix *string `yson:"yt_coordinator_prefix"`
+	YTProxy  *string `yson:"yt_proxy"`
+	YTPrefix *string `yson:"yt_prefix"`
 
 	InterconnectPort *int  `yson:"interconnect_port"`
 	SameActorPorts   *bool `yson:"same_actor_ports"`
