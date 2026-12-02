@@ -37,3 +37,20 @@ func TestIsCanonical(t *testing.T) {
 		require.Equal(t, testCase.expected, IsCanonical(testCase.path), "path: %q", testCase.path)
 	}
 }
+
+func TestComponents(t *testing.T) {
+	for _, testCase := range []struct {
+		path     string
+		expected []string
+	}{
+		{path: "/", expected: []string{""}},
+		{path: "//home/dev", expected: []string{"", "home", "dev"}},
+		{path: `//home/a\/b/c`, expected: []string{"", "home", `a\/b`, "c"}},
+		{path: `//home/a\\/b`, expected: []string{"", "home", `a\\`, "b"}},
+		{path: `//home/a\\\/b`, expected: []string{"", "home", `a\\\/b`}},
+		{path: `//home/a\`, expected: []string{"", "home", `a\`}},
+		{path: "home", expected: nil},
+	} {
+		require.Equal(t, testCase.expected, Components(testCase.path), "path: %q", testCase.path)
+	}
+}
