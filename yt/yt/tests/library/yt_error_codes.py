@@ -21,6 +21,7 @@ MisconfiguredPartitions = 318
 InvalidTableChunkFormat = 328
 ResolveErrorCode = 500
 MaxKeyLengthViolation = 505
+MaxDocumentFragmentSizeViolation = 508
 InvalidInputChunk = 733
 UnsupportedChunkFeature = 734
 LocationMediumIsMisconfigured = 753
