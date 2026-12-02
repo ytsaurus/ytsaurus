@@ -717,7 +717,7 @@ void TBlobSession::PreparePutBlocks(
         if (!Location_->HasEnoughSpace(block.Size())) {
             THROW_ERROR_EXCEPTION(
                 NChunkClient::EErrorCode::NoLocationAvailable,
-                "No enough space left on location");
+                "Not enough space left on location");
         }
 
         auto& slot = GetSlot(blockIndex);
