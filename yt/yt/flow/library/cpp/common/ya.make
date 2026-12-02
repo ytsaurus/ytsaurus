@@ -30,6 +30,7 @@ SRCS(
     input_context.cpp
     job_directory.cpp
     key.cpp
+    key_column_names.cpp
     lag.cpp
     message_batch.cpp
     message_batcher.cpp
@@ -101,6 +102,7 @@ PEERDIR(
     yt/yt/library/tvm/service
     library/cpp/yt/memory
     library/cpp/yt/misc
+    library/cpp/yt/string
     library/cpp/iterator
     library/cpp/containers/absl
     library/cpp/containers/insert_only_concurrent_cache
