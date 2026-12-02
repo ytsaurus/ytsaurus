@@ -31,10 +31,11 @@ using NYT::ToProto;
 ////////////////////////////////////////////////////////////////////////////////
 
 TAutoMergeChunkPoolAdapter::TAutoMergeChunkPoolAdapter(
-    IPersistentChunkPoolPtr underlyingPool,
+    IUnorderedChunkPoolPtr underlyingPool,
     int poolIndex,
     TAutoMergeTask* task)
     : TChunkPoolAdapterBase(underlyingPool)
+    , UnderlyingPool_(std::move(underlyingPool))
     , Task_(task)
     , PoolIndex_(poolIndex)
 {
@@ -94,6 +95,11 @@ void TAutoMergeChunkPoolAdapter::SetShouldScheduleJob(bool shouldScheduleJob)
     UpdatePendingJobCount();
 }
 
+void TAutoMergeChunkPoolAdapter::TeleportRemainingChunks(const TInputChunkMappingPtr& chunkMapping)
+{
+    UnderlyingPool_->TeleportRemainingChunks(chunkMapping);
+}
+
 void TAutoMergeChunkPoolAdapter::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TChunkPoolAdapterBase>();
@@ -103,6 +109,12 @@ void TAutoMergeChunkPoolAdapter::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(3, PoolIndex_);
     PHOENIX_REGISTER_FIELD(4, ShouldScheduleJob_);
     PHOENIX_REGISTER_FIELD(5, JobCounter_);
+    PHOENIX_REGISTER_FIELD(6, UnderlyingPool_,
+        .SinceVersion(ESnapshotVersion::AutoMergeRemainingInput)
+        .WhenMissing([] (TThis* this_, auto& /*context*/) {
+            this_->UnderlyingPool_ = DynamicPointerCast<IUnorderedChunkPool>(this_->UnderlyingInput_);
+            YT_VERIFY(this_->UnderlyingPool_);
+        }));
 
     registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
         this_->SetupCallbacks();
@@ -421,6 +433,16 @@ TJobFinishedResult TAutoMergeTask::OnJobFailed(TJobletPtr joblet, const TFailedJ
     return result;
 }
 
+void TAutoMergeTask::TeleportRemainingChunks()
+{
+    YT_VERIFY(GetJobCounter()->GetRunning() == 0);
+    FinishInput();
+
+    for (const auto& chunkPool : ChunkPools_) {
+        chunkPool->TeleportRemainingChunks(GetChunkMapping());
+    }
+}
+
 void TAutoMergeTask::SetupCallbacks()
 {
     TTask::SetupCallbacks();
@@ -455,6 +477,9 @@ void TAutoMergeTask::OnChunkTeleported(TInputChunkPtr teleportChunk, std::any ta
     auto poolIndex = std::any_cast<int>(tag);
     TaskHost_->RegisterTeleportChunk(std::move(teleportChunk), /*key*/ TChunkStripeKey(), GetTableIndex(poolIndex));
 
+    if (TaskHost_->IsFinished()) {
+        return;
+    }
     --CurrentChunkCounts_[poolIndex];
     TaskHost_->GetAutoMergeDirector()->AccountMergeInputChunks(-1);
 }
