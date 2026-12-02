@@ -19,7 +19,6 @@
 
 namespace NKikimr::NMiniKQL {
 
-class TMemoryUsageInfo;
 class IComputationGraph;
 
 } // namespace NKikimr::NMiniKQL
