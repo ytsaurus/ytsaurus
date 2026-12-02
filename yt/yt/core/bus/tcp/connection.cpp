@@ -306,9 +306,11 @@ const NLogging::TLoggingTagList& TConnection::GetLoggingTags() const
 
 void TConnection::TryEnqueueHandshake()
 {
-    if (std::exchange(HandshakeEnqueued_, true)) {
+    if (SslState_ != ESslState::None) {
         return;
     }
+
+    SslState_ = ESslState::HandshakeEnqueued;
 
     NProto::THandshake handshake;
     ToProto(handshake.mutable_connection_id(), Id_);
@@ -772,7 +774,7 @@ bool TConnection::IsEndpointLocal() const
 
 bool TConnection::IsEncrypted() const
 {
-    return SslState_ != ESslState::None;
+    return SslState_ == ESslState::Established || SslState_ == ESslState::SslHandshake;
 }
 
 TBusNetworkStatistics TConnection::GetNetworkStatistics() const
@@ -954,8 +956,20 @@ void TConnection::OnEvent(EPollControl control)
     }
 
     // Proceed with pending ssl handshake prior to reads or writes.
-    if (PendingSslHandshake_) {
-        PendingSslHandshake_ = DoSslHandshake();
+    switch (SslState_) {
+        case ESslState::None:
+            if (ConnectionType_ == EConnectionType::Client) {
+                // Client initiates a handshake.
+                TryEnqueueHandshake();
+            }
+            break;
+        case ESslState::SslHandshake:
+            if (DoSslHandshake()) {
+                action = EPollControl::None;
+            }
+            break;
+        default:
+            break;
     }
 
     // NB: Try to read from the socket before writing into it to avoid
@@ -965,14 +979,8 @@ void TConnection::OnEvent(EPollControl control)
     }
 
     if (State_ == EState::Open) {
-        if (ConnectionType_ == EConnectionType::Client) {
-            // Client initiates a handshake.
-            TryEnqueueHandshake();
-        }
-
         // We should not process messages unless all handshakes have been performed.
-        bool sslHandshakeImminent = EstablishSslSession_ && SslState_ == ESslState::None;
-        if (HandshakeReceived_ && !sslHandshakeImminent) {
+        if (SslState_ == ESslState::Established || SslState_ == ESslState::EstablishedBypass) {
             ProcessQueuedMessages();
         }
 
@@ -1125,26 +1133,24 @@ void TConnection::OnSocketRead()
 
 bool TConnection::HasUnreadData() const
 {
-    return Decoder_->IsInProgress() || !UnackedPackets_.empty();
+    switch (SslState_) {
+        case ESslState::HandshakeReceived:
+        case ESslState::HandshakeSent:
+        case ESslState::HandshakeAckSent:
+        case ESslState::SslHandshake:
+            return true;
+        default:
+            return Decoder_->IsInProgress() || !UnackedPackets_.empty();
+    }
 }
 
 ssize_t TConnection::DoReadSocket(char* buffer, size_t size)
 {
-    switch (SslState_) {
-        case ESslState::None:
-            return HandleEintr(recv, Socket_, buffer, size, 0);
-        case ESslState::Established: {
-            auto result = SSL_read(Ssl_.get(), buffer, size);
-            if (PendingSslHandshake_ && result > 0) {
-                PendingSslHandshake_ = DoSslHandshake();
-            }
-            return result;
-        }
-        default:
-            break;
+    if (SslState_ == ESslState::Established) {
+        return SSL_read(Ssl_.get(), buffer, size);
     }
 
-    return 0;
+    return HandleEintr(recv, Socket_, buffer, size, 0);
 }
 
 bool TConnection::ReadSocket(char* buffer, size_t size, size_t* bytesRead)
@@ -1193,11 +1199,11 @@ bool TConnection::CheckTcpReadError(ssize_t result)
 
 bool TConnection::CheckReadError(ssize_t result)
 {
-    if (SslState_ == ESslState::None) {
-        return CheckTcpReadError(result);
+    if (SslState_ == ESslState::Established) {
+        return CheckSslReadError(result);
     }
 
-    return CheckSslReadError(result);
+    return CheckTcpReadError(result);
 }
 
 bool TConnection::AdvanceDecoder(size_t size)
@@ -1225,23 +1231,6 @@ bool TConnection::AdvanceDecoder(size_t size)
 
 bool TConnection::OnPacketReceived() noexcept
 {
-    bool packetIsHandshake = Decoder_->GetPacketId() == HandshakePacketId;
-    if (HandshakeReceived_) {
-        YT_VERIFY(!packetIsHandshake, "Only the first packet can be a handshake");
-    } else if (!packetIsHandshake) {
-        if (EncryptionMode_ == EEncryptionMode::Required) {
-            Abort(TError(NBus::EErrorCode::TransportError, "Failed to negotiate TLS/SSL encryption")
-                .With("mode", EncryptionMode_)
-                .With("packet_id", Decoder_->GetPacketId())
-                .With("packet_type", Decoder_->GetPacketType()));
-            return false;
-        }
-        // COMPAT(dann239): Java client apparently doesn't send handshakes, so let's
-        // consider the handshake performed if the client opens up with something else.
-        YT_VERIFY(ConnectionType_ == EConnectionType::Server);
-        HandshakeReceived_ = true;
-    }
-
     UpdateBusCounter(&TBusNetworkBandCounters::InPackets, 1);
     switch (Decoder_->GetPacketType()) {
         case EPacketType::Ack:
@@ -1290,9 +1279,26 @@ bool TConnection::OnAckPacketReceived()
 
 bool TConnection::OnMessagePacketReceived()
 {
-    // COMPAT(babenko)
-    if (Decoder_->GetPacketId() == HandshakePacketId) {
-        return OnHandshakePacketReceived();
+    switch (SslState_) {
+        case ESslState::None:
+        case ESslState::HandshakeEnqueued:
+        case ESslState::HandshakeSent:
+            // COMPAT(babenko)
+            if (Decoder_->GetPacketId() == HandshakePacketId) {
+                return OnHandshakePacketReceived();
+            }
+            if (!OnHandshakeSkipped()) {
+                return false;
+            }
+            break;
+        case ESslState::Established:
+        case ESslState::EstablishedBypass:
+            break;
+        default:
+            Abort(TError(NBus::EErrorCode::SslError, "Application packet received before TLS/SSL handshake completion")
+                .With("packet_id", Decoder_->GetPacketId())
+                .With("packet_type", Decoder_->GetPacketType()));
+            return false;
     }
 
     YT_TLOG_DEBUG("Incoming message received")
@@ -1344,8 +1350,6 @@ bool TConnection::OnHandshakePacketReceived()
         UpdateConnectionCount(+1);
     }
 
-    HandshakeReceived_ = true;
-
     if (ConnectionType_ == EConnectionType::Server) {
         // Server responds to client's handshake.
         TryEnqueueHandshake();
@@ -1370,10 +1374,10 @@ bool TConnection::OnHandshakePacketReceived()
             {
                 // Fail connection earlier to avoid wasting time on TLS handshake.
                 Abort(TError(NBus::EErrorCode::SslError, "Server requested TLS/SSL client certificate for connection"));
-                return true;
+                return false;
             }
 
-            EstablishSslSession_ = true;
+            SslState_ = ESslState::HandshakeReceived;
             // Expect ssl ack from the other side.
             RemainingSslAckPacketBytes_ = GetSslAckPacketSize();
             if (ConnectionType_ == EConnectionType::Client) {
@@ -1384,10 +1388,35 @@ bool TConnection::OnHandshakePacketReceived()
             // ReadyPromise_ is set either after successful establishment of ssl session or in Abort().
         }
     } else {
+        SslState_ = ESslState::EstablishedBypass;
+        LastIncompleteReadTime_ = std::numeric_limits<NProfiling::TCpuInstant>::max();
         ReadyPromise_.TrySet();
     }
 
-    return true;
+    return State_ == EState::Open;
+}
+
+bool TConnection::OnHandshakeSkipped()
+{
+    if (EncryptionMode_ == EEncryptionMode::Required) {
+        Abort(TError(NBus::EErrorCode::TransportError, "Failed to negotiate TLS/SSL encryption")
+            .With("mode", EncryptionMode_)
+            .With("packet_id", Decoder_->GetPacketId())
+            .With("packet_type", Decoder_->GetPacketType()));
+        return false;
+    }
+
+    // COMPAT(dann239): Java client apparently doesn't send handshakes, so let's
+    // consider the handshake performed if the client opens up with something else.
+    if (ConnectionType_ == EConnectionType::Server) {
+        SslState_ = ESslState::EstablishedBypass;
+        return true;
+    }
+
+    Abort(TError(NBus::EErrorCode::SslError, "Application packet received before TLS/SSL handshake completion")
+        .With("packet_id", Decoder_->GetPacketId())
+        .With("packet_type", Decoder_->GetPacketType()));
+    return false;
 }
 
 TFuture<void> TConnection::SendViaSocket(TSharedRefArray message, const TSendOptions& options)
@@ -1520,22 +1549,12 @@ ssize_t TConnection::DoWriteFragments(const std::vector<struct iovec>& vec)
         return 0;
     }
 
-    switch (SslState_) {
-        case ESslState::None:
-            return HandleEintr(::writev, Socket_, vec.data(), vec.size());
-        case ESslState::Established: {
-            YT_ASSERT(vec.size() == 1);
-            auto result = SSL_write(Ssl_.get(), vec[0].iov_base, vec[0].iov_len);
-            if (PendingSslHandshake_ && result > 0) {
-                PendingSslHandshake_ = DoSslHandshake();
-            }
-            return result;
-        }
-        default:
-            break;
+    if (SslState_ == ESslState::Established) {
+        YT_ASSERT(vec.size() == 1);
+        return SSL_write(Ssl_.get(), vec[0].iov_base, vec[0].iov_len);
     }
 
-    return 0;
+    return HandleEintr(::writev, Socket_, vec.data(), vec.size());
 }
 
 bool TConnection::WriteFragments(size_t* bytesWritten)
@@ -1765,11 +1784,11 @@ bool TConnection::CheckTcpWriteError(ssize_t result)
 
 bool TConnection::CheckWriteError(ssize_t result)
 {
-    if (SslState_ == ESslState::None) {
-        return CheckTcpWriteError(result);
+    if (SslState_ == ESslState::Established) {
+        return CheckSslWriteError(result);
     }
 
-    return CheckSslWriteError(result);
+    return CheckTcpWriteError(result);
 }
 
 void TConnection::OnPacketSent()
@@ -1832,7 +1851,13 @@ void TConnection::OnHandshakePacketSent()
 {
     YT_TLOG_DEBUG("Handshake sent");
 
-    HandshakeSent_ = true;
+    // Receiving the peer's handshake may have already advanced negotiation.
+    if (SslState_ == ESslState::HandshakeEnqueued) {
+        SslState_ = ESslState::HandshakeSent;
+
+        // Arm read stall timeout for handshake progress.
+        LastIncompleteReadTime_ = NProfiling::GetCpuInstant();
+    }
 }
 
 void TConnection::OnTerminate()
@@ -1961,7 +1986,7 @@ void TConnection::InitSocketTosLevel(TTosLevel tosLevel)
 {
     if (TosLevel_ == BlackHoleTosLevel && tosLevel != BlackHoleTosLevel) {
         if (!TrySetSocketInputFilter(Socket_, false)) {
-            YT_TLOG_DEBUG("Failed to remove socket input filter");
+            THROW_ERROR_EXCEPTION("Failed to remove socket input filter");
         }
     }
 
@@ -1969,7 +1994,7 @@ void TConnection::InitSocketTosLevel(TTosLevel tosLevel)
         if (TrySetSocketInputFilter(Socket_, true)) {
             YT_TLOG_DEBUG("Socket TOS level set to BlackHole");
         } else {
-            YT_TLOG_DEBUG("Failed to set socket input filter");
+            THROW_ERROR_EXCEPTION("Failed to set socket input filter");
         }
     } else if (TrySetSocketTosLevel(Socket_, tosLevel)) {
         YT_TLOG_DEBUG("Socket TOS level set")
@@ -2100,28 +2125,19 @@ bool TConnection::CheckSslWriteError(ssize_t result)
 
 void TConnection::CloseSslSession(ESslState newSslState)
 {
-    switch (SslState_) {
-        case ESslState::None:
-        case ESslState::Aborted:
-        case ESslState::Closed:
-            // Nothing to do.
-            return;
-        case ESslState::Established:
-            if (!PendingSslHandshake_) {
-                DoSslShutdown();
-            }
-            break;
-        case ESslState::Error:
-            break;
-        default:
-            YT_ABORT();
+    if (SslState_ == ESslState::Established) {
+        DoSslShutdown();
     }
-
     SslState_ = newSslState;
 }
 
 bool TConnection::DoSslHandshake()
 {
+    YT_ASSERT(SslState_ == ESslState::SslHandshake);
+
+    // Each edge-triggered event counts as progress while TLS is pending.
+    LastIncompleteReadTime_ = NProfiling::GetCpuInstant();
+
     auto result = SSL_do_handshake(Ssl_.get());
     switch (SSL_get_error(Ssl_.get(), result)) {
         case SSL_ERROR_NONE:
@@ -2137,14 +2153,13 @@ bool TConnection::DoSslHandshake()
             }
             MaxFragmentsPerWrite_ = 1;
             SslState_ = ESslState::Established;
+            LastIncompleteReadTime_ = std::numeric_limits<NProfiling::TCpuInstant>::max();
             ReadyPromise_.TrySet();
             return false;
         case SSL_ERROR_WANT_READ:
         case SSL_ERROR_WANT_WRITE:
-            MaxFragmentsPerWrite_ = 1;
-            SslState_ = ESslState::Established;
-            // Ssl session establishment will be finished by the following SSL_do_handshake()/SSL_read()/SSL_write() calls.
-            // Since SSL handshake is pending, don't set the ReadyPromise_ yet.
+            // Retry SSL_do_handshake() on the next poller event. Application
+            // reads and writes remain blocked until the handshake completes.
             return true;
         case SSL_ERROR_ZERO_RETURN:
             // The TLS/SSL peer has closed the TLS/SSL session.
@@ -2199,14 +2214,15 @@ size_t TConnection::GetSslAckPacketSize()
 
 void TConnection::TryEnqueueSslAck()
 {
-    if (!HandshakeSent_ || !HandshakeReceived_ || !EstablishSslSession_) {
+    if (SslState_ == ESslState::HandshakeReceived && ConnectionType_ == EConnectionType::Client) {
+        SslState_ = ESslState::HandshakeAckEnqueued;
+    } else if (SslState_ == ESslState::HandshakeAckReceived) {
+        SslState_ = ESslState::HandshakeAckReceivedAndEnqueued;
+    } else {
         return;
     }
 
-    if (std::exchange(SslAckEnqueued_, true)) {
-        return;
-    }
-
+    // The FIFO packet queue guarantees that our bus handshake is sent first.
     EnqueuePacket(
         // COMPAT(babenko)
         EPacketType::SslAck,
@@ -2219,9 +2235,8 @@ void TConnection::TryEnqueueSslAck()
 
 void TConnection::TryEstablishSslSession()
 {
-    if (!SslAckReceived_ || !SslAckSent_ || Ssl_) {
-        return;
-    }
+    YT_ASSERT(SslState_ == ESslState::HandshakeAckSent || SslState_ == ESslState::HandshakeAckReceivedAndEnqueued);
+    YT_ASSERT(!Ssl_);
 
     YT_TLOG_DEBUG("Starting TLS/SSL connection");
 
@@ -2335,7 +2350,8 @@ void TConnection::TryEstablishSslSession()
         SSL_set_connect_state(Ssl_.get());
     }
 
-    PendingSslHandshake_ = DoSslHandshake();
+    SslState_ = ESslState::SslHandshake;
+    DoSslHandshake();
 
     // Check that connection hasn't been aborted in DoSslHandshake().
     if (State_ == EState::Open) {
@@ -2350,25 +2366,43 @@ bool TConnection::OnSslAckPacketReceived()
 {
     YT_TLOG_DEBUG("TLS/SSL acknowledgement received");
 
-    SslAckReceived_ = true;
-
-    if (ConnectionType_ == EConnectionType::Server) {
-        // Server responds to client's ssl ack.
-        TryEnqueueSslAck();
+    switch (SslState_) {
+        case ESslState::HandshakeReceived:
+            SslState_ = ESslState::HandshakeAckReceived;
+            TryEnqueueSslAck();
+            break;
+        case ESslState::HandshakeAckEnqueued:
+            SslState_ = ESslState::HandshakeAckReceivedAndEnqueued;
+            break;
+        case ESslState::HandshakeAckSent:
+            TryEstablishSslSession();
+            break;
+        default:
+            Abort(TError(NBus::EErrorCode::SslError, "Unexpected TLS/SSL acknowledgement received")
+                .With("ssl_state", SslState_.load()));
+            return false;
     }
 
-    TryEstablishSslSession();
-
-    return true;
+    return State_ == EState::Open;
 }
 
 void TConnection::OnSslAckPacketSent()
 {
     YT_TLOG_DEBUG("TLS/SSL acknowledgement sent");
 
-    SslAckSent_ = true;
-
-    TryEstablishSslSession();
+    switch (SslState_) {
+        case ESslState::HandshakeAckEnqueued:
+            SslState_ = ESslState::HandshakeAckSent;
+            LastIncompleteReadTime_ = NProfiling::GetCpuInstant();
+            break;
+        case ESslState::HandshakeAckReceivedAndEnqueued:
+            TryEstablishSslSession();
+            break;
+        default:
+            // A connection may have been aborted while its SSL ACK was in flight.
+            YT_VERIFY(State_ != EState::Open);
+            break;
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

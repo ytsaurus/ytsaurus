@@ -114,7 +114,13 @@ TEST_F(TBusTest, BlackHole)
     WaitFor(bus->Send(message, options))
         .ThrowOnError();
 
-    bus->SetTosLevel(BlackHoleTosLevel);
+    try {
+        bus->SetTosLevel(BlackHoleTosLevel);
+    } catch (const TErrorException& ex) {
+        WaitFor(server->Stop())
+            .ThrowOnError();
+        GTEST_SKIP() << "Socket input filtering is unavailable: " << ex.what();
+    }
 
     auto result = WaitFor(bus->Send(message, options));
     EXPECT_FALSE(result.IsOK());
