@@ -199,6 +199,7 @@ public:
         : ResourceId_(context->ResourceId)
         , ResourceInstanceId_(context->ResourceInstanceId)
         , ResourceIncarnationGeneration_(context->ResourceIncarnationGeneration)
+        , IsController_(context->IsController)
     {
         LastResource_.store(this);
         // Register by resource id so a test can address several slow resources at once.
@@ -269,6 +270,11 @@ public:
         return ResourceIncarnationGeneration_;
     }
 
+    bool IsController() const
+    {
+        return IsController_;
+    }
+
     static TSlowResourcePtr GetLastResource()
     {
         return MakeStrong(LastResource_.load());
@@ -287,6 +293,7 @@ private:
     const TResourceId ResourceId_;
     const TResourceInstanceId ResourceInstanceId_;
     const ui64 ResourceIncarnationGeneration_;
+    const bool IsController_;
     TPromise<void> LoadPromise_ = NewPromise<void>();
     TPromise<void> LoadStarted_ = NewPromise<void>();
     static std::atomic<TSlowResource*> LastResource_;
@@ -2071,6 +2078,21 @@ TEST_F(TResourceManagerTest, DroppedPreloadWithEmptyQueueLosesQueueSizeGauge)
     EXPECT_FALSE(WaitFor(firstLoadFuture).IsOK());
     WaitFor(secondLoadFuture).ThrowOnError();
     DrainInvoker(actionQueue->GetInvoker());
+}
+
+TEST_F(TResourceManagerTest, ResourceContextPropagatesIsController)
+{
+    EXPECT_FALSE(New<TResourceContext>()->IsController);
+
+    THashMap<TResourceId, TResourceSpecPtr> resources{
+        {"res", BuildSlowResourceSpec()},
+    };
+
+    auto workerManager = CreateManager(resources, /*invoker*/ nullptr, /*isController*/ false);
+    EXPECT_FALSE(workerManager->Get("res")->As<TSlowResource>()->IsController());
+
+    auto controllerManager = CreateManager(resources, /*invoker*/ nullptr, /*isController*/ true);
+    EXPECT_TRUE(controllerManager->Get("res")->As<TSlowResource>()->IsController());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

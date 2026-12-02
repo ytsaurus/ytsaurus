@@ -1065,6 +1065,7 @@ private:
         context->PipelinePath = ManagerContext_->PipelinePath;
         context->FileStorage = ManagerContext_->FileStorage;
         context->Invoker = Invoker_;
+        context->IsController = ManagerContext_->IsController;
         context->Logger = Logger.WithTag("Resource", resourceId);
         context->Profiler = ManagerContext_->Profiler.WithTag("resource", resourceId.Underlying()).WithPrefix("/resource");
         context->StatusProfiler = ManagerContext_->StatusProfiler->WithPrefix(
