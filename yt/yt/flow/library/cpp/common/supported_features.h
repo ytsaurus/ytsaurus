@@ -2,7 +2,7 @@
 
 #include <library/cpp/yt/misc/enum.h>
 
-namespace NYT::NFlow::NController {
+namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -10,8 +10,10 @@ namespace NYT::NFlow::NController {
 DEFINE_ENUM(EControllerFeature,
     // Base/effective DynamicSpec views, blame, and versioned patches with cancellation and reset.
     (DynamicSpecPatches)
+    // `allow_spec_update_without_stop` in set-pipeline-specs.
+    (SpecUpdateWithoutStop)
 );
 
 ////////////////////////////////////////////////////////////////////////////////
 
-} // namespace NYT::NFlow::NController
+} // namespace NYT::NFlow

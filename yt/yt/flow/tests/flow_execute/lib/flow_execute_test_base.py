@@ -258,7 +258,7 @@ class FlowExecuteTestBase(FlowTestBase):
                 assert res == known_commands
 
             features = self.client.flow_execute(self.pipeline_path, flow_command="get-supported-features")
-            assert features == ["dynamic_spec_patches"]
+            assert features == ["dynamic_spec_patches", "spec_update_without_stop"]
 
             # Test get-command-required-permission.
             res = self.client.flow_execute(
@@ -923,7 +923,7 @@ class FlowExecuteTestBase(FlowTestBase):
                 flow_argument={
                     "spec": static_spec,
                     "dynamic_spec": invalid_dynamic_spec,
-                    "allow_spec_update_on_pause": True,
+                    "allow_spec_update_without_stop": True,
                     "validate_strict": True,
                 },
             )
@@ -934,7 +934,7 @@ class FlowExecuteTestBase(FlowTestBase):
             flow_argument={
                 "spec": static_spec,
                 "dynamic_spec": dynamic_spec,
-                "allow_spec_update_on_pause": True,
+                "allow_spec_update_without_stop": True,
                 "validate_strict": True,
             },
         )
@@ -1758,7 +1758,7 @@ class FlowExecuteTestBase(FlowTestBase):
                     flow_argument={
                         "spec": new_spec,
                         "dynamic_spec": current_dynamic_spec["spec"],
-                        "allow_spec_update_on_pause": True,
+                        "allow_spec_update_without_stop": True,
                     },
                 )
 

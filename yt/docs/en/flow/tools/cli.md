@@ -9,7 +9,7 @@ Use the standard `yt` CLI tool with the `flow` mode to work with Flow [Pipeline]
 || `pause-pipeline` | Stop the Pipeline immediately ||
 || `get-pipeline-state` | Get the current state of the Pipeline ||
 || `get-flow-view` | View the Flow View — a description of the entire pipeline from the controller's perspective ||
-|| `get-pipeline-spec`, `set-pipeline-spec` | View or modify the current [Spec](../concepts/glossary.md#spec-and-dynamic-spec). Requires the Pipeline to be stopped ||
+|| `get-pipeline-spec`, `set-pipeline-spec` | View or modify the current [Spec](../concepts/glossary.md#spec-and-dynamic-spec). Requires the Pipeline to be stopped; with `force=true`, it is accepted in any state except `completed`: running jobs are restarted with the new spec without a drain, subject to the [hotfix](../devops/vanilla/releases.md#hotfix) constraints, and outside `paused` FlowCoreTarget must be set ||
 || `get-pipeline-dynamic-spec` | View the effective or base DynamicSpec ||
 || `set-pipeline-dynamic-spec`, `remove-pipeline-dynamic-spec` | Modify the base DynamicSpec until the next release ||
 || `get-pipeline-dynamic-spec-patches` | List or inspect active patches and the current state version ||

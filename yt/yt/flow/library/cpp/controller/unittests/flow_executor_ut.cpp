@@ -288,7 +288,7 @@ TEST_P(TFlowExecutorSpecUpdateTest, SupportedFeaturesWithoutFlowView)
         auto commands = ConvertTo<std::vector<std::string>>(Executor_->Execute("list", argument, "alice"));
         EXPECT_THAT(commands, ::testing::Contains("get-supported-features"));
         auto features = ConvertTo<std::vector<std::string>>(Executor_->Execute("get-supported-features", argument, "alice"));
-        EXPECT_THAT(features, ::testing::ElementsAre("dynamic_spec_patches"));
+        EXPECT_THAT(features, ::testing::ElementsAre("dynamic_spec_patches", "spec_update_without_stop"));
         auto permission = ConvertTo<IMapNodePtr>(Executor_->Execute(
             "get-command-required-permission",
             TYsonString(TStringBuf("{command=get-supported-features;}")),
