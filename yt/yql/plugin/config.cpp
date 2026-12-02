@@ -77,7 +77,7 @@ constexpr auto DefaultGatewaySettings = std::to_array<std::pair<TStringBuf, TStr
     {"UseAggPhases", "true"},
     {"EnforceJobUtc", "true"},
     {"_EnforceRegexpProbabilityFail", "0"},
-    {"_ForceJobSizeAdjuster", "true"},
+    {"ForceJobSizeAdjuster", "true"},
     {"_EnableWriteReorder", "true"},
     {"_EnableYtPartitioning", "true"},
     {"HybridDqExecution", "true"},
