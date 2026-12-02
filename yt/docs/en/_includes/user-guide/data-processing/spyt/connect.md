@@ -164,6 +164,20 @@ The examples below show how to create a Spark session in each launch mode:
 
 {% endlist %}
 
+### Use a custom Docker image in direct submit mode { #docker-image }
+
+Pass `docker_image` to `start_connect_server` to use the same image for the Connect server and its executors. The argument takes precedence over `spark.ytsaurus.docker.image` in `spark_conf`.
+
+For a private registry, pass `docker_auth` with the registry username and password. SPYT passes these credentials through the secure vaults of the server and executor operations. With `reuse_existing=True`, SPYT matches the Docker image and other server settings regardless of the supplied registry credentials. The credentials apply when SPYT starts a new operation.
+
+```python
+operation = start_connect_server(
+    client,
+    docker_image="registry.example.org/team/spark:1.0",
+    docker_auth={"username": registry_username, "password": registry_password},
+)
+```
+
 ## QT configuration parameters {#config}
 
 Parameters apply **only when working via Query Tracker** and are passed in JSON format — in the **Settings** field (UI) or in the `settings` dictionary (API). <!--When working via the Spark Connect API, the same parameters are passed as arguments to the `start_connect_server` and `start_connect_server_inner_cluster` functions.-->
