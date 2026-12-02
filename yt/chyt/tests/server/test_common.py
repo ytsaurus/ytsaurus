@@ -1123,18 +1123,22 @@ class TestClickHouseCommon(ClickHouseTestBase):
 
     @authors("ivanzhukov", "dakovalkov")
     def test_single_interrupt(self):
+        lock_path = "//tmp/single_interrupt_leader_lock"
         patch = {
             "graceful_interruption_delay": 5000,
+            "yt": {"election_manager": {"lock_path": lock_path}},
         }
         with Clique(1, max_failed_job_count=2, config_patch=patch) as clique:
             instances = clique.get_active_instances()
             assert len(instances) == 1
 
+            wait(lambda: get(lock_path + "/@locks/0/state", default=None) == "acquired")
             clique.op.suspend()
             self._signal_instance(instances[0].attributes["pid"], signal.SIGINT)
 
             wait(lambda: clique.make_direct_query(
                 instances[0], "select 1", full_response=True).status_code == 301)
+            wait(lambda: get(lock_path + "/@locks") == [], timeout=20)
             wait(lambda: len(clique.get_active_instances()) == 0)
 
             def check_instance_unavailable():
