@@ -859,42 +859,6 @@ class TestSchedulerSortCommands(TestFastIntermediateMediumBase):
         assert read_table("//tmp/t_out") == rows
         assert get("//tmp/t_out/@chunk_count") >= 10
 
-    @authors("dann239")
-    @pytest.mark.timeout(300)
-    def test_shared_job_size_adjuster(self):
-        skip_if_component_old(self.Env, (26, 3), "controller-agent")
-        update_controller_agent_config(
-            "sort_operation_options/enable_sorted_merge_in_sort_job_size_adjustment",
-            True,
-        )
-
-        create("table", "//tmp/t_input")
-        rows = [{"index": i, "foo": "a" * 35000} for i in range(30)]
-        for row in reversed(rows):
-            write_table("<append=true>//tmp/t_input", row)
-
-        job_counts = {}
-        for shared in (False, True):
-            op = sort(
-                in_="//tmp/t_input",
-                out=f"<create=%true>//tmp/t_output_{shared}",
-                sort_by="index",
-                spec={
-                    "resource_limits": {"user_slots": 1},
-                    "partition_job_count": len(rows),
-                    "data_weight_per_sort_job": 36000,
-                    "pivot_keys": [[15]],
-                    "force_job_size_adjuster": True,
-                    "enable_shared_job_size_adjuster": shared,
-                },
-            )
-
-            assert read_table(f"//tmp/t_output_{shared}") == rows
-            assert get(f"{op.get_path()}/@progress/partitions/total") == 2
-            job_counts[shared] = get(f"{op.get_path()}/@progress/sorted_merge/completed/total")
-
-        assert 0 < job_counts[True] < job_counts[False]
-
     @authors("dakovalkov")
     def test_sort_with_row_count_limit(self):
         create("table", "//tmp/t_in")
@@ -2945,3 +2909,48 @@ class TestPartitionJobMemoryEstimation(YTEnvSetup):
         assert estimated_memory("count") == 2
         delta = estimated_memory("max") - estimated_memory("min")
         assert abs(delta - expected_delta_mib * 1024**2) < 1024**2
+
+
+##################################################################
+
+
+class TestSharedJobSizeAdjuster(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 1
+    NUM_SCHEDULERS = 1
+
+    @authors("dann239")
+    @pytest.mark.timeout(300)
+    def test_shared_job_size_adjuster(self):
+        skip_if_component_old(self.Env, (26, 3), "controller-agent")
+        update_controller_agent_config(
+            "sort_operation_options/enable_sorted_merge_in_sort_job_size_adjustment",
+            True,
+        )
+
+        create("table", "//tmp/t_input")
+        rows = [{"index": i, "foo": "a" * 35000} for i in range(30)]
+        for row in reversed(rows):
+            write_table("<append=true>//tmp/t_input", row)
+
+        job_counts = {}
+        for shared in (False, True):
+            op = sort(
+                in_="//tmp/t_input",
+                out=f"<create=%true>//tmp/t_output_{shared}",
+                sort_by="index",
+                spec={
+                    "resource_limits": {"user_slots": 1},
+                    "partition_job_count": len(rows),
+                    "data_weight_per_sort_job": 36000,
+                    "pivot_keys": [[15]],
+                    "force_job_size_adjuster": True,
+                    "enable_shared_job_size_adjuster": shared,
+                },
+            )
+
+            assert read_table(f"//tmp/t_output_{shared}") == rows
+            assert get(f"{op.get_path()}/@progress/partitions/total") == 2
+            job_counts[shared] = get(f"{op.get_path()}/@progress/sorted_merge/completed/total")
+
+        assert 0 < job_counts[True] < job_counts[False]
