@@ -1179,7 +1179,7 @@ class TestSortedDynamicTablesCopyReshardSequoia(TestSortedDynamicTablesCopyResha
 class TestUpdateTabletStoresThrottling(TestSortedDynamicTablesBase):
     ENABLE_MULTIDAEMON = True
     NUM_NODES = 2
-    NUM_TEST_PARTITIONS = 4
+    NUM_TEST_PARTITIONS = 5
 
     DELTA_NODE_CONFIG = {
         "tablet_node": {
