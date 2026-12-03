@@ -783,7 +783,7 @@ void TJobCommonConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(5));
 
     registrar.Parameter("statistics_reporting_period", &TThis::StatisticsReportingPeriod)
-        .Default();
+        .Default(TDuration::Seconds(30));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
