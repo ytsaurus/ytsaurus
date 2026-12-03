@@ -25,12 +25,9 @@ func doInitCluster() error {
 	loadConfig(flagConfigPath, &config)
 	config.StrawberryRoot = getStrawberryRoot(config.StrawberryRoot)
 
-	if !slices.Contains(config.Families, "chyt") {
-		config.Families = append(config.Families, "chyt")
-	}
-
-	familyToInitializerFactory := map[string]strawberry.ClusterInitializerFactory{
-		"chyt": chyt.NewClusterInitializer,
+	familyToInitializerFactory := make(map[string]strawberry.ClusterInitializerFactory)
+	if slices.Contains(config.Families, "chyt") {
+		familyToInitializerFactory["chyt"] = chyt.NewClusterInitializer
 	}
 	if slices.Contains(config.Families, "jupyt") {
 		familyToInitializerFactory["jupyt"] = jupyt.NewClusterInitializer
