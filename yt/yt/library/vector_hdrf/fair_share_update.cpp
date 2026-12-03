@@ -494,7 +494,9 @@ void TCompositeElement::ReorderFifoChildrenForGuaranteeUtilization(TFairShareUpd
 }
 
 //! Walks the children in their FIFO order and greedily accepts those fitting into the strong guarantee,
-//! deferring pending gangs that do not fit.
+//! deferring operations that do not fit. Only the first non-fitting operation may cross the guarantee
+//! boundary if it is running or non-gang; accepting it ends packing. Packing also stops when any present
+//! resource guarantee is exhausted. Deferred children retain their FIFO order.
 std::vector<TElement*> TCompositeElement::GetReorderedFifoChildrenForGuaranteeUtilization(
     const TFairShareUpdateContext* context) const
 {
@@ -523,9 +525,7 @@ std::vector<TElement*> TCompositeElement::GetReorderedFifoChildrenForGuaranteeUt
         return TResourceVector::Min(attributes.DemandShare, attributes.LimitsShare);
     };
 
-    // Set once a non-gang that does not fit is reached. Everything behind such a child keeps its original
-    // position, so no child is ever deferred past it.
-    bool reorderingStopped = false;
+    bool encounteredNonFittingOperation = false;
 
     for (auto* child : SortedChildren_) {
         auto* operation = child->AsOperation();
@@ -533,20 +533,21 @@ std::vector<TElement*> TCompositeElement::GetReorderedFifoChildrenForGuaranteeUt
 
         auto limitedDemandShare = getLimitedDemandShare(operation);
 
-        // A running gang is never deferred: it is accepted even when it does not fit.
-        bool running = child->GetResourceUsageAtUpdate() != TJobResources();
+        bool hasRemainingGuarantee = Dominates(
+            guaranteeShare - acceptedDemandShare,
+            context->AdaptiveEpsilon);
         bool fits = Dominates(
             guaranteeShare + context->AdaptiveEpsilon,
             acceptedDemandShare + limitedDemandShare);
-        bool shouldDefer = reorderingStopped || (operation->IsGangLike() && !running && !fits);
+        bool running = child->GetResourceUsageAtUpdate() != TJobResources();
+        bool canAcceptNonFittingOperation = !encounteredNonFittingOperation &&
+            (running || !operation->IsGangLike());
+        bool shouldDefer = !hasRemainingGuarantee || (!fits && !canAcceptNonFittingOperation);
+        encounteredNonFittingOperation = encounteredNonFittingOperation || !fits;
 
         if (shouldDefer) {
             deferredChildren.push_back(child);
             continue;
-        }
-
-        if (!fits && !operation->IsGangLike()) {
-            reorderingStopped = true;
         }
 
         reorderedChildren.push_back(child);
