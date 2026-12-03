@@ -63,7 +63,11 @@ public:
         options.PingAncestors = false;
 
         auto cellDirectorySyncFuture = usePushBasedShuffle
-            ? Client_->GetNativeConnection()->GetMasterCellDirectorySynchronizer()->RecentSync()
+            ? Client_
+                ->GetNativeConnection()
+                ->GetMasterCellDirectorySynchronizer()
+                ->RecentSync()
+                .ToUncancelable()
             : OKFuture;
         return cellDirectorySyncFuture
             .Apply(BIND([client = Client_, options] {
