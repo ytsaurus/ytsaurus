@@ -596,14 +596,15 @@ public:
         auto& colStr = static_cast<ColumnString&>(dest);
         std::string yson;
         TStdStringOutput output(yson);
-        TYsonWriter writer(
+        TBufferedYsonWriter writer(
             &output,
             format,
             EYsonType::Node,
             /*enableRaw*/ false,
-            TYsonWriter::DefaultIndent,
+            TBufferedYsonWriter::DefaultIndent,
             /*passThroughUtf8Characters*/ true);
         Serialize(element.GetNode(), &writer);
+        writer.Flush();
         colStr.insertData(yson.data(), yson.size());
         return true;
     }
