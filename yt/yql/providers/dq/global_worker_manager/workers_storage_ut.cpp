@@ -905,6 +905,98 @@ Y_UNIT_TEST_SUITE(TWorkersStorageSlotsSnapshotTest) {
     }
 }
 
+Y_UNIT_TEST_SUITE(TWorkersStorageCapacityTest) {
+    static NDqs::TWorkerInfo::TPtr AddWorker(
+        TWorkersStorage* storage,
+        ui32 nodeId,
+        ui32 capacity,
+        const TString& clusterName = {})
+    {
+        TGUID guid;
+        CreateGuid(&guid);
+        Yql::DqsProto::RegisterNodeRequest request;
+        request.SetCapacity(capacity);
+        request.SetClusterName(clusterName);
+        request.AddKnownNodes(1);
+        const auto [worker, created] = storage->CreateOrUpdate(nodeId, guid, request);
+        UNIT_ASSERT(created);
+        UNIT_ASSERT(worker);
+        return worker;
+    }
+
+    Y_UNIT_TEST(UnavailableWorkersDoNotProvideSlots) {
+        TWorkersStorage storage(/*nodeId*/ 1, new TSensorsGroup, new TSensorsGroup);
+        const auto liveWorker = AddWorker(&storage, /*nodeId*/ 100, /*capacity*/ 3, "a");
+        const auto stoppingWorker = AddWorker(&storage, /*nodeId*/ 101, /*capacity*/ 2, "a");
+        const auto deadWorker = AddWorker(&storage, /*nodeId*/ 102, /*capacity*/ 4, "b");
+        UNIT_ASSERT_VALUES_EQUAL(storage.CountFreeSlotsForAllocation().Total, 9);
+
+        stoppingWorker->Stopping = true;
+        const auto stopping = storage.CountFreeSlotsForAllocation();
+        UNIT_ASSERT_VALUES_EQUAL(stopping.Total, 7);
+        UNIT_ASSERT_VALUES_EQUAL(stopping.PerCluster.Value("a", 0), 3);
+        UNIT_ASSERT_VALUES_EQUAL(stopping.PerCluster.Value("b", 0), 4);
+
+        deadWorker->OnDead();
+        const auto dead = storage.CountFreeSlotsForAllocation();
+        UNIT_ASSERT_VALUES_EQUAL(dead.Total, 3);
+        UNIT_ASSERT_VALUES_EQUAL(dead.PerCluster.Value("a", 0), 3);
+        UNIT_ASSERT_VALUES_EQUAL(dead.PerCluster.Value("b", 0), 0);
+
+        const auto overcommittedWorker = AddWorker(&storage, /*nodeId*/ 103, /*capacity*/ 1, "a");
+        overcommittedWorker->Acquire();
+        overcommittedWorker->Acquire();
+        const auto slots = storage.CountFreeSlotsForAllocation();
+        UNIT_ASSERT_VALUES_EQUAL(slots.Total, 3);
+        UNIT_ASSERT_VALUES_EQUAL(slots.PerCluster.Value("a", 0), 3);
+        UNIT_ASSERT_VALUES_EQUAL(slots.PerCluster.Value("b", 0), 0);
+
+        storage.DropWorker(TInstant::Seconds(100), liveWorker->WorkerId);
+        const auto dropped = storage.CountFreeSlotsForAllocation();
+        UNIT_ASSERT_VALUES_EQUAL(dropped.Total, 0);
+        UNIT_ASSERT_VALUES_EQUAL(dropped.PerCluster.Value("a", 0), 0);
+        UNIT_ASSERT_VALUES_EQUAL(dropped.PerCluster.Value("b", 0), 0);
+    }
+
+    Y_UNIT_TEST(FreeSlotsTrackAllocationByCluster)
+    {
+        TWorkersStorage storage(/*nodeId*/ 1, new TSensorsGroup, new TSensorsGroup);
+        UNIT_ASSERT_VALUES_EQUAL(storage.CountFreeSlotsForAllocation().Total, 0);
+        AddWorker(&storage, /*nodeId*/ 100, /*capacity*/ 2, "a");
+        AddWorker(&storage, /*nodeId*/ 101, /*capacity*/ 3, "a");
+        AddWorker(&storage, /*nodeId*/ 102, /*capacity*/ 4, "b");
+        AddWorker(&storage, /*nodeId*/ 103, /*capacity*/ 1);
+
+        const auto before = storage.CountFreeSlotsForAllocation();
+        UNIT_ASSERT_VALUES_EQUAL(before.Total, 10);
+        UNIT_ASSERT_VALUES_EQUAL(before.PerCluster.Value("a", 0), 5);
+        UNIT_ASSERT_VALUES_EQUAL(before.PerCluster.Value("b", 0), 4);
+        UNIT_ASSERT_VALUES_EQUAL(before.PerCluster.Value("", 0), 1);
+
+        NDqProto::TAllocateWorkersRequest request;
+        request.SetCount(2);
+        request.AddWorkerFilterPerTask()->SetClusterName("a");
+        request.AddWorkerFilterPerTask()->SetClusterName("a");
+        const auto now = TInstant::Seconds(100);
+        const auto allocated = storage.TryAllocate(IScheduler::TWaitInfo(request, {}));
+        UNIT_ASSERT_VALUES_EQUAL(allocated.size(), 2);
+        const auto occupied = storage.CountFreeSlotsForAllocation();
+        UNIT_ASSERT_VALUES_EQUAL(occupied.Total, 8);
+        UNIT_ASSERT_VALUES_EQUAL(occupied.PerCluster.Value("a", 0), 3);
+        UNIT_ASSERT_VALUES_EQUAL(occupied.PerCluster.Value("b", 0), 4);
+        UNIT_ASSERT_VALUES_EQUAL(occupied.PerCluster.Value("", 0), 1);
+
+        for (const auto& worker : allocated) {
+            storage.FreeWorker(now, worker);
+        }
+        const auto released = storage.CountFreeSlotsForAllocation();
+        UNIT_ASSERT_VALUES_EQUAL(released.Total, 10);
+        UNIT_ASSERT_VALUES_EQUAL(released.PerCluster.Value("a", 0), 5);
+        UNIT_ASSERT_VALUES_EQUAL(released.PerCluster.Value("b", 0), 4);
+        UNIT_ASSERT_VALUES_EQUAL(released.PerCluster.Value("", 0), 1);
+    }
+}
+
 Y_UNIT_TEST_SUITE(WorkersBenchmark) {
     Y_UNIT_TEST(RequestUploadLocationsSurviveDownloadReassignment) {
         TWorkersStorage storage(1, new TSensorsGroup, new TSensorsGroup);
@@ -1221,7 +1313,6 @@ Y_UNIT_TEST_SUITE(WorkersBenchmark) {
             workerFilter.AddNodeId(102);
             Yql::DqsProto::TFile file;
             file.SetObjectId("fileId");
-            file.SetLocalPath("/tmp/test");
             *workerFilter.AddFile() = file;
             request.SetCount(10);
             for (ui32 i = 0; i < request.GetCount(); i++) {

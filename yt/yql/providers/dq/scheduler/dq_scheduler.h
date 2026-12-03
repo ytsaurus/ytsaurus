@@ -1,6 +1,7 @@
 #pragma once
 
 #include <contrib/ydb/library/actors/core/events.h>
+#include <contrib/ydb/library/actors/core/monotonic.h>
 
 #include <contrib/ydb/library/yql/providers/dq/counters/counters.h>
 #include <contrib/ydb/library/yql/providers/dq/api/protos/dqs.pb.h>
@@ -8,9 +9,16 @@
 #include <yt/yql/providers/dq/config/config.pb.h>
 #include <yql/essentials/providers/common/metrics/metrics_registry.h>
 
-#include <limits>
+#include <util/generic/maybe.h>
 
 namespace NYql::NDq {
+
+enum class EAllocationStatus {
+    NotAllocatedNoFreeCapacity,
+    NotAllocatedUnclassified,
+};
+
+const char* GetAllocationStatusName(EAllocationStatus status);
 
 class IScheduler {
 public:
@@ -23,15 +31,28 @@ public:
 
     virtual ~IScheduler() = default;
 
-    struct TWaitInfo {
+    class TWaitInfo {
+    public:
         const NYql::NDqProto::TAllocateWorkersRequest Request;
         const NActors::TActorId Sender;
-        const TInstant StartTime;
+        const TInstant StartTime; // Wall-clock enqueue time for monitoring.
+        const THashMap<TString, size_t> RequiredSlotsPerCluster;
 
         TCounters Stat;
         mutable THashMap<TString, int> ResLeft;
 
         TWaitInfo(const NYql::NDqProto::TAllocateWorkersRequest& record, const NActors::TActorId& sender);
+
+        // Countdown timestamps must use the same monotonic clock (actor runtime in GWM).
+        void ApplyAllocationStatus(EAllocationStatus status, const NActors::TMonotonic& now) const;
+        EAllocationStatus GetAllocationStatus() const;
+        bool IsAllocationTimeoutCountdownStarted() const;
+        TDuration GetAllocationTimeoutElapsed(const NActors::TMonotonic& now) const;
+        bool IsAllocationTimeoutExpired(const NActors::TMonotonic& now) const;
+
+    private:
+        mutable EAllocationStatus AllocationStatus = EAllocationStatus::NotAllocatedUnclassified;
+        mutable TMaybe<NActors::TMonotonic> AllocationTimeoutCountdownStartedAt;
     };
 
     enum class ESuspendStatus {
@@ -83,6 +104,9 @@ public:
             processor,
             timestamp);
     }
+
+    virtual bool HasAllocationTimeoutRequests() const = 0;
+    virtual void ProcessAllocationTimeoutRequests(size_t limit, const TProcessor& processor) = 0;
 
     virtual void ProcessAll(const TProcessor& processor) = 0;
 

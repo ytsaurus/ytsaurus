@@ -41,6 +41,7 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/guid.h>
+#include <util/generic/maybe.h>
 #include <util/generic/scope.h>
 #include <util/generic/vector.h>
 
@@ -517,6 +518,8 @@ public:
             ->GetCounter("NoWorkers", /*derivative=*/ true))
         , RejectedAfterWorkersLost(Metrics->GetSubgroup("component", "overload")
             ->GetCounter("WorkersLost", /*derivative=*/ true))
+        , AllocationTimeouts(Metrics->GetSubgroup("component", "scheduler")->GetCounter("AllocationTimeouts", /*derivative=*/true))
+        , AllocationTimeoutWaitTime(Metrics->GetSubgroup("component", "scheduler")->GetHistogram("AllocationTimeoutWaitTime", ExponentialHistogram(18, 2, 1)))
         , LiteralHardReserve(resourceUploaderOptions)
         , Workers(
             Coordinator->GetNodeId(),
@@ -641,14 +644,19 @@ private:
         Schedule(ScheduleInterval, new TEvTick);
     }
 
+    // Legacy cleanup uses wall-clock timestamps; the shortage countdown uses runtime
+    // monotonic time for elapsed-time semantics and simulated-time actor tests.
+    // TODO: Migrate GWM-owned intervals/deadlines and helper timestamps to runtime
+    // monotonic time separately, keeping calendar timestamps for monitoring.
     void OnTick() {
-        auto now = TInstant::Now();
-        if (now - LastCleanTime > CleanInterval) {
+        auto wallNow = TInstant::Now();
+        if (wallNow - LastCleanTime > CleanInterval) {
             Y_SCOPE_EXIT(&) { UpdateMetrics(/*updateRunningLimitedQueueSize*/ true); };
-            CleanUp(now);
-            LastCleanTime = now;
+            CleanUp(wallNow);
+            LastCleanTime = wallNow;
         }
         TryResume();
+        ProcessAllocationTimeouts();
         Tick();
     }
 
@@ -1139,6 +1147,45 @@ private:
         ScheduleWaitCount = Min(ScheduleWaitCount, count);
     }
 
+    void ProcessAllocationTimeouts() {
+        if (!Scheduler->HasAllocationTimeoutRequests()) {
+            return;
+        }
+        const auto monotonicNow = TActivationContext::Monotonic();
+        const auto freeSlots = Workers.CountFreeSlotsForAllocation();
+        Scheduler->ProcessAllocationTimeoutRequests(AllocationTimeoutRequestsPerTickLimit, [&] (const auto& item) {
+            bool hasShortage = freeSlots.Total < item.Request.GetCount();
+            for (const auto& [clusterName, requiredSlots] : item.RequiredSlotsPerCluster) {
+                if (freeSlots.PerCluster.Value(clusterName, 0) < requiredSlots) {
+                    hasShortage = true;
+                    break;
+                }
+            }
+
+            item.ApplyAllocationStatus(
+                hasShortage
+                    ? NDq::EAllocationStatus::NotAllocatedNoFreeCapacity
+                    : NDq::EAllocationStatus::NotAllocatedUnclassified,
+                monotonicNow);
+
+            if (!item.IsAllocationTimeoutExpired(monotonicNow)) {
+                return false;
+            }
+
+            const auto waited = item.GetAllocationTimeoutElapsed(monotonicNow);
+            *AllocationTimeouts += 1;
+            AllocationTimeoutWaitTime->Collect(waited.MilliSeconds());
+            auto response = MakeHolder<TEvAllocateWorkersResponse>(
+                TStringBuilder() << "Timed out waiting for DQ worker allocation after " << waited,
+                NYql::NDqProto::StatusIds::LIMIT_EXCEEDED);
+            response->Record.MutableError()->SetAllocationErrorReason(
+                NYql::NDqProto::ALLOCATION_TIMEOUT);
+            Send(item.Sender, response.Release());
+            MarkDirty();
+            return true;
+        });
+    }
+
     void TryResume() {
         if (!Workers.Capacity() && ScheduleWaitCount > 0U) {
             Scheduler->ProcessAll([&] (const auto& item) {
@@ -1530,8 +1577,6 @@ private:
     void OnClusterStatus(TEvClusterStatus::TPtr& ev, const TActorContext& ctx) {
         YQL_CLOG(DEBUG, ProviderDq) << "TEvClusterStatus ";
 
-        Y_UNUSED(ctx);
-
         auto response = MakeHolder<TEvClusterStatusResponse>();
 
         auto* r = response->Record.MutableResponse();
@@ -1540,12 +1585,17 @@ private:
 
         Workers.ClusterStatus(r);
 
+        const auto monotonicNow = Scheduler->HasAllocationTimeoutRequests() ? ctx.Monotonic() : TMonotonic::Zero();
         Scheduler->ForEach([&] (const auto& item) {
             auto* info = r->AddWaitList();
             info->SetCount(item.Request.GetCount());
             info->SetOperationId(item.Request.GetTraceId());
             info->SetUserName(item.Request.GetUser());
             info->SetEnqueueTime(item.StartTime.ToString());
+            if (item.Request.GetAllocationTimeoutMs()) {
+                info->SetWaitState(NDq::GetAllocationStatusName(item.GetAllocationStatus()));
+                info->SetAllocationTimeoutElapsedMs(item.GetAllocationTimeoutElapsed(monotonicNow).MilliSeconds());
+            }
 
             THashMap<TString, Yql::DqsProto::ClusterStatusResponse::File> files;
 
@@ -1876,6 +1926,8 @@ private:
     const TDynamicCounters::TCounterPtr OverloadedTotal;
     const TDynamicCounters::TCounterPtr RejectedNoWorkers;
     const TDynamicCounters::TCounterPtr RejectedAfterWorkersLost;
+    const TDynamicCounters::TCounterPtr AllocationTimeouts;
+    const THistogramPtr AllocationTimeoutWaitTime;
     THashMap<TString,NMonitoring::TDynamicCounters::TCounterPtr> LiteralQueries;
     const TLiteralRequestsHardReserveSettings LiteralHardReserve;
     TWorkersStorage Workers;
@@ -1930,6 +1982,7 @@ private:
     // Don't reschedule too frequently to avoid GWM hanging
     TDuration ScheduleInterval;
     size_t ScheduleWaitCount = std::numeric_limits<size_t>::max(); // max - no, 0 - any, > 0 count
+    static constexpr size_t AllocationTimeoutRequestsPerTickLimit = 200;
     TInstant LastCleanTime;
     TDuration CleanInterval = TDuration::Seconds(2);
     bool TerminatingMode = false;
