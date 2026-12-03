@@ -507,7 +507,9 @@ public:
             lockIndex,
             onAfterSnapshotLoaded);
 
-        if (transaction->GetPartsLeftToPerRowSerialize() == 0) {
+        // During snapshot loading, other tablets and transactions may not have
+        // reconstructed their pending parts yet.
+        if (!onAfterSnapshotLoaded && transaction->GetPartsLeftToPerRowSerialize() == 0) {
             const auto& transactionManager = Host_->GetTransactionManager();
             transactionManager->PerRowSerialized(transaction);
         }
@@ -851,16 +853,15 @@ public:
         for (const auto& [transactionId, writeLogState] : TransactionIdToWriteLogState_) {
             auto* transaction = transactionManager->GetPersistentTransaction(transactionId, externalizationToken);
             if (writeLogState->SomeRowsCommitted && Tablet_->GetSerializationType() == ETabletTransactionSerializationType::PerRow) {
-                transaction->IncrementPartsLeftToPerRowSerialize();
-
                 // Lock groups that were already serialized before the snapshot saving were persisted to the snapshot as part of TSortedDynamicStore.
                 // StartSerializingLockedRows at this point is needed to recalculate prepare sets and serializing heaps.
                 // Some heaps will be drained during OnAfterSnapshotLoaded but its values already in edit lists so edit list modifications will be skipped.
                 StartSerializingLockedRows(transaction, /*onAfterSnapshotLoaded*/ true);
-                transaction->DecrementPartsLeftToPerRowSerialize();
 
-                // NB: Otherwise this transaction should be committed and removed from TransactionIdToWriteLogState_ before saving to snapshot.
-                YT_VERIFY(transaction->GetPartsLeftToPerRowSerialize() != 0);
+                // Pending parts are counted across all tablets. This tablet may have
+                // already serialized all its parts while another tablet is still blocked.
+                // Validate the counter in TTabletCellWriteManager::OnAfterSnapshotLoaded
+                // after all tablets have reconstructed their serialization state.
             }
         }
 

@@ -437,6 +437,11 @@ public:
         auto transactions = transactionManager->GetTransactions();
 
         for (auto* transaction : transactions) {
+            // Tablet write managers have reconstructed pending parts in every tablet by now.
+            if (transaction->IsPerRowSerializationNeeded()) {
+                YT_VERIFY(transaction->GetPartsLeftToPerRowSerialize() > 0);
+            }
+
             YT_VERIFY(GetTransientAffectedTablets(transaction).empty());
             for (auto* tablet : GetPersistentAffectedTablets(transaction)) {
                 LockTablet(tablet, ETabletLockType::PersistentTransaction);
