@@ -8,6 +8,64 @@
 
 **Релизы:**
 
+{% cut "**0.6.0**" %}
+
+**Дата релиза:** 2026-10-13
+
+
+**Страница релиза:** [0.6.0](https://github.com/ytsaurus/ytsaurus-task-proxy/releases/tag/release/0.6.0)
+
+
+**Helm-чарт:** [0.6.0](https://github.com/orgs/ytsaurus/packages/container/task-proxy-chart/1421845780?tag=0.6.0)
+
+
+#### YTsaurus Task-прокси 0.6.0
+
+В этом релизе повышена устойчивость обнаружения сервисов при временных сбоях API YTsaurus.
+
+#### Что изменилось
+
+- При временном сбое запросов к YTsaurus сохраняются последние успешно обнаруженные маршруты операции.
+- Частичные результаты обнаружения не передаются в Envoy, данные авторизации или таблицу YTsaurus `services`.
+- Если обнаружение для одной операции завершается сбоем, обновление исправных операций продолжается.
+- Кешированные маршруты корректно удаляются, если операция исчезает, отключается, становится недействительной или не имеет активных сервисов.
+- Улучшена пагинация выполняющихся операций: используется маркер YTsaurus `Incomplete`, а также проверяется продвижение курсора.
+- Отменённый проход обнаружения не заменяет последнее полное состояние.
+
+#### Примечания по обновлению
+
+Релиз обратно совместим и не требует изменений конфигурации или миграций.
+
+**Полный список изменений:** [`release/0.5.0...release/0.6.0`](https://github.com/ytsaurus/ytsaurus-task-proxy/compare/release%2F0.5.0...release%2F0.6.0)
+
+**Связанное изменение:** [#15](https://github.com/ytsaurus/ytsaurus-task-proxy/pull/15)
+
+{% endcut %}
+
+
+{% cut "**0.5.0**" %}
+
+**Дата релиза:** 2026-09-23
+
+
+**Страница релиза:** [0.5.0](https://github.com/ytsaurus/ytsaurus-task-proxy/releases/tag/release/0.5.0)
+
+
+**Helm-чарт:** [0.5.0](https://github.com/orgs/ytsaurus/packages/container/task-proxy-chart/1286202965?tag=0.5.0)
+
+
+#### Что изменилось
+* Добавлен явный протокол WebSocket для сервисов задач участником @wo1f в https://github.com/ytsaurus/ytsaurus-task-proxy/pull/14
+
+#### Новые участники
+* Первый вклад @wo1f внесён в https://github.com/ytsaurus/ytsaurus-task-proxy/pull/14
+
+**Полный список изменений**: https://github.com/ytsaurus/ytsaurus-task-proxy/compare/release/0.4.1...release/0.5.0
+
+{% endcut %}
+
+
+
 {% cut "**0.4.1**" %}
 
 **Дата релиза:** 2026-08-10
