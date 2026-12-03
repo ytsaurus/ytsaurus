@@ -179,8 +179,8 @@ go.ytsaurus.tech/library/go/x/xreflect v0.0.3 h1:LCOjVDGKjKMTaFtn+iudhPAdvcjeJSX
 go.ytsaurus.tech/library/go/x/xreflect v0.0.3/go.mod h1:D57na+z+EjaRuBo+nxgq6KPw5wfdHtO50MdcwBAzhq0=
 go.ytsaurus.tech/library/go/x/xruntime v0.0.4 h1:VNstd2dkPZEN6nsJ3C+q/fVc4b2hajQ6ZYBS7+k7aBg=
 go.ytsaurus.tech/library/go/x/xruntime v0.0.4/go.mod h1:fS4AUByc8QIHG06qxEjXYYs8B41eDh+yo2Q1Pk+msoA=
-go.ytsaurus.tech/yt/go v0.0.33 h1:ARpengm/aO5/ZBsSKfbJNK0HlsNBk7k0tjvwSrhztPQ=
-go.ytsaurus.tech/yt/go v0.0.33/go.mod h1:S57nOk+QNqKzW4Mp55GSwyRLz/Ns7IS+PXdracMruzs=
+go.ytsaurus.tech/yt/go v0.0.36 h1:TwFC0DEBzD9831v/W5zFDadChhG1b+ezpOFxqLh2khY=
+go.ytsaurus.tech/yt/go v0.0.36/go.mod h1:CULffV1hkWXfYAEWbFFdk3/Uye3BpQ7PEfM1468/qzs=
 golang.org/x/crypto v0.53.0 h1:QZ4Muo8THX6CizN2vPPd5fBGHyogrdK9fG4wLPFUsto=
 golang.org/x/crypto v0.53.0/go.mod h1:DNLU434OwVakk9PzuwV8w62mAJpRJL3vsgcfp4Qnsio=
 golang.org/x/exp v0.0.0-20260218203240-3dfff04db8fa h1:Zt3DZoOFFYkKhDT3v7Lm9FDMEV06GpzjG2jrqW+QTE0=
