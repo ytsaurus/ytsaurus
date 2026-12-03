@@ -1531,6 +1531,28 @@ class TestCypress(YTEnvSetup):
         remove("//tmp/l1")
         assert get("//tmp/l2&/@broken")
 
+    @authors("h0pless")
+    def test_link_broken_under_tx(self):
+        create("table", "//tmp/table")
+        link("//tmp/table", "//tmp/link")
+        tx = start_transaction()
+        remove("//tmp/table", tx=tx)
+        assert not get("//tmp/link&/@broken")
+        assert get("//tmp/link&/@broken", tx=tx)
+
+    @authors("h0pless")
+    def test_link_broken_under_tx_snapshot(self):
+        table_id = create("table", "//tmp/table")
+        link("//tmp/table", "//tmp/path_link")
+        link(f"#{table_id}", "//tmp/id_link")
+
+        tx = start_transaction()
+        lock("//tmp/table", mode="snapshot", tx=tx)
+        remove("//tmp/table")
+
+        assert get("//tmp/path_link&/@broken", tx=tx)
+        assert not get("//tmp/id_link&/@broken", tx=tx)
+
     @authors("babenko", "danilalexeev")
     def test_link_as_copy_target_fail(self):
         create("table", "//tmp/t1")
