@@ -21,6 +21,7 @@ import random
 import builtins
 import yt.yson as yson
 from copy import deepcopy
+from functools import partial
 
 ##################################################################
 
@@ -174,7 +175,7 @@ def sort_3_phase_depth_2(in_, out, sort_by, spec=None):
     return op
 
 
-def sort_maniac(in_, out, sort_by, validate_types=False):
+def sort_maniac(in_, out, sort_by, validate_types=False, *, single_row_chunks=False):
     if isinstance(sort_by, str):
         sort_by = [sort_by]
 
@@ -202,14 +203,16 @@ def sort_maniac(in_, out, sort_by, validate_types=False):
 
     key_count = len(builtins.set(get_key(r) for r in read_table(in_)))
 
-    tmp = in_ + ".tmp"
-    copy(in_, tmp)
-    write_table(tmp, [])
-    for r in read_table(in_):
-        write_table("<append=%true>" + tmp, [r])
+    if not single_row_chunks:
+        tmp = in_ + ".tmp"
+        copy(in_, tmp)
+        write_table(tmp, [])
+        for r in read_table(in_):
+            write_table("<append=%true>" + tmp, [r])
+        in_ = tmp
 
     op = sort(
-        in_=tmp,
+        in_=in_,
         out=out,
         sort_by=sort_by,
         spec={
@@ -2373,7 +2376,12 @@ class TestSchedulerSortCommands(TestFastIntermediateMediumBase):
     @pytest.mark.timeout(150)
     @pytest.mark.parametrize(
         "sort_func",
-        [sort_maniac, sort_2_phase_depth_2, sort_3_phase_depth_2, sort_3_phase],
+        [
+            pytest.param(partial(sort_maniac, single_row_chunks=True), id="sort_maniac"),
+            sort_2_phase_depth_2,
+            sort_3_phase_depth_2,
+            sort_3_phase,
+        ],
     )
     def test_sort_key_complex_type_large_input(self, sort_func):
         create(

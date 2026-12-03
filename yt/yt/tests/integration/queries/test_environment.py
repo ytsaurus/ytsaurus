@@ -71,6 +71,7 @@ class TestEnvironment(QueriesTestBase):
 
 
 class TestMigration(QueriesTestBase):
+    NUM_TEST_PARTITIONS = 2
     NUM_QUERY_TRACKERS = 1
     NUM_SCHEDULERS = 1
     NUM_MASTERS = 1

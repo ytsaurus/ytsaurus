@@ -2623,6 +2623,7 @@ class TestLookupMulticell(TestLookup):
 
 class TestLookupRpcProxy(TestLookup):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 4
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
 
