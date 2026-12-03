@@ -55,18 +55,25 @@ func (c *Config) validateCredentials() error {
 	return nil
 }
 
-func (c *Config) loadCredentials(cluster string) (*resolvedCredentials, error) {
-	for _, credentials := range c.Credentials {
-		if !slices.Contains(credentials.Clusters, cluster) {
-			continue
+func (c *Config) credentialsForCluster(cluster string) *CredentialsConfig {
+	for i := range c.Credentials {
+		if slices.Contains(c.Credentials[i].Clusters, cluster) {
+			return &c.Credentials[i]
 		}
-		token := strings.TrimSpace(os.Getenv(credentials.TokenEnv))
-		if token == "" {
-			return nil, fmt.Errorf("environment variable %q for credentials %q is missing or empty", credentials.TokenEnv, credentials.ID)
-		}
-		return &resolvedCredentials{ID: credentials.ID, User: credentials.User, Token: token}, nil
 	}
-	return nil, nil
+	return nil
+}
+
+func (c *Config) loadCredentials(cluster string) (*resolvedCredentials, error) {
+	credentials := c.credentialsForCluster(cluster)
+	if credentials == nil {
+		return nil, nil
+	}
+	token := strings.TrimSpace(os.Getenv(credentials.TokenEnv))
+	if token == "" {
+		return nil, fmt.Errorf("environment variable %q for credentials %q is missing or empty", credentials.TokenEnv, credentials.ID)
+	}
+	return &resolvedCredentials{ID: credentials.ID, User: credentials.User, Token: token}, nil
 }
 
 func (c *Controller) resolveCredentials() (resolvedCredentials, error) {

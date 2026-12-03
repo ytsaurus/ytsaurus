@@ -16,6 +16,7 @@ SRCS(
 )
 
 GO_TEST_SRCS(
+    cluster_initializer_test.go
     config_test.go
     controller_test.go
     credentials_test.go

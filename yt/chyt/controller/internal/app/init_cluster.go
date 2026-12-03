@@ -7,6 +7,7 @@ import (
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/strawberry"
 	"go.ytsaurus.tech/yt/go/ypath"
+	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/ythttp"
 	"go.ytsaurus.tech/yt/go/yterrors"
@@ -19,6 +20,9 @@ type ClusterInitializerConfig struct {
 	RobotUsername string `yson:"robot_username"`
 
 	Families []string `yson:"families"`
+
+	// Controllers contains per-family configuration used during cluster initialization.
+	Controllers map[string]yson.RawValue `yson:"controllers"`
 
 	// DefaultNetworkProject is the default network project used for oplets.
 	DefaultNetworkProject string `yson:"default_network_project"`
