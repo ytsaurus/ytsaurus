@@ -13,9 +13,8 @@ require (
 	go.ytsaurus.tech/library/go/core/metrics v0.0.2
 	go.ytsaurus.tech/library/go/httputil/headers v0.0.3
 	go.ytsaurus.tech/library/go/ptr v0.0.2
-	go.ytsaurus.tech/yt/go v0.0.33
+	go.ytsaurus.tech/yt/go v0.0.36
 	golang.org/x/exp v0.0.0-20260218203240-3dfff04db8fa
-	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da
 )
 
 require (
@@ -57,6 +56,7 @@ require (
 	go.ytsaurus.tech/library/go/x/xruntime v0.0.4 // indirect
 	golang.org/x/crypto v0.53.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
+	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
