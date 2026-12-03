@@ -1650,6 +1650,24 @@ TEST(TPipelineStateGateContractTest, PipelineStateGateContract)
             .DynamicOnlyUpdateAllowed = true,
         },
         {
+            .Name = "Draining",
+            .ImportantVersions = "{pipeline_spec_versions=10;pipeline_state_versions=3;flow_core_target_version=0;}",
+            .FlowView = "{execution_spec={pipeline_state={version=3;value=draining;};};}",
+            .State = EPipelineState::Draining,
+            .StaticUpdateAllowedWithForce = true,
+            .ForcedUpdateRequiresFlowCoreTarget = true,
+            .DynamicOnlyUpdateAllowed = true,
+        },
+        {
+            .Name = "Pausing",
+            .ImportantVersions = "{pipeline_spec_versions=10;pipeline_state_versions=3;flow_core_target_version=0;}",
+            .FlowView = "{execution_spec={pipeline_state={version=3;value=pausing;};};}",
+            .State = EPipelineState::Pausing,
+            .StaticUpdateAllowedWithForce = true,
+            .ForcedUpdateRequiresFlowCoreTarget = true,
+            .DynamicOnlyUpdateAllowed = true,
+        },
+        {
             .Name = "GarbageReplica",
             .ImportantVersions = ImportantVersions,
             .Replica = "garbage",
@@ -3036,53 +3054,75 @@ TEST_F(TControllerTest, WorkerIncarnationsJobsSurviveLateWorkerRegistration)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TControllerTest, ForcedSpecUpdateOnWorkingPipelineStopsJobs)
+//! A working passthrough pipeline with one job on a registered worker, under a controller whose
+//! version matches the FlowCoreTarget, as a forced update of a working pipeline requires.
+class TForcedSpecUpdateTest
+    : public TControllerTest
 {
-    ControllerConfig->WarmUpTime = TDuration::Zero();
-    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+protected:
+    TPipelineSpecPtr Spec;
+    TWorkerInfo Worker;
+    TJobPtr Job;
 
-    const auto& state = PersistedStateManagerLocalState;
-    auto spec = SeedWorkingPassthroughPipeline(state);
-    // The API accepts a forced update of a working pipeline only with a FlowCoreTarget, and the
-    // controller schedules only when it matches.
-    const std::string flowCoreVersion = "flow-core";
-    Controller->GetNodeInfo()->FlowCoreVersion = flowCoreVersion;
-    state->FlowCoreTarget->TrySetValue(TFlowCoreTarget(flowCoreVersion), New<TFakeVersionProvider>(/*unixTime*/ 1));
+    void PrepareWorkingPipeline()
+    {
+        ControllerConfig->WarmUpTime = TDuration::Zero();
+        ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
 
-    TWorkerInfo worker;
-    worker.RpcAddress = "worker.net:81";
-    worker.State = EWorkerState::Registered;
-    worker.FlowCoreVersion = flowCoreVersion;
-    worker.IncarnationId = TIncarnationId(TGuid::Create());
+        const auto& state = PersistedStateManagerLocalState;
+        Spec = SeedWorkingPassthroughPipeline(state);
+        const std::string flowCoreVersion = "flow-core";
+        Controller->GetNodeInfo()->FlowCoreVersion = flowCoreVersion;
+        state->FlowCoreTarget->TrySetValue(TFlowCoreTarget(flowCoreVersion), New<TFakeVersionProvider>(/*unixTime*/ 1));
 
-    state->FlowView->State->StartMutation();
-    auto job = CreateExecutingJob(state->FlowView->State, worker);
-    state->FlowView->State->CommitMutation();
+        Worker.RpcAddress = "worker.net:81";
+        Worker.State = EWorkerState::Registered;
+        Worker.FlowCoreVersion = flowCoreVersion;
+        Worker.IncarnationId = TIncarnationId(TGuid::Create());
 
-    Prepare();
+        state->FlowView->State->StartMutation();
+        Job = CreateExecutingJob(state->FlowView->State, Worker);
+        state->FlowView->State->CommitMutation();
 
-    // The warm-up holds job management off while the job exists, so only the spec update can drop
-    // it.
-    EXPECT_CALL(*YTConnector, GetLeadershipPublishTime())
-        .WillRepeatedly(Return(TInstant::Zero()));
-    EXPECT_CALL(*WorkerTracker, GetWorkers())
-        .WillRepeatedly(Return(std::vector<TWorkerInfo>{worker}));
-    EXPECT_CALL(*Transaction, GetId())
-        .WillRepeatedly(Return(TGuid::Create()));
-    // An aborted lease reports itself through the handler, as a real one does.
-    auto abortedHandler = std::make_shared<NApi::ITransaction::TAbortedHandler>();
-    EXPECT_CALL(*Transaction, SubscribeAborted(_))
-        .WillRepeatedly(SaveArg<0>(abortedHandler.get()));
-    EXPECT_CALL(*Transaction, Abort(_))
-        .WillRepeatedly([abortedHandler] (const NApi::TTransactionAbortOptions& /*options*/) {
-            (*abortedHandler)(TError("Lease aborted"));
-            return OKFuture;
-        });
+        Prepare();
 
-    // The keeper's view holds the job layout; the persisted mock copy drops it.
-    auto currentFlowView = [&] {
+        // The warm-up holds job management off while the job exists, so only the spec update can
+        // drop it.
+        EXPECT_CALL(*YTConnector, GetLeadershipPublishTime())
+            .WillRepeatedly(Return(TInstant::Zero()));
+        EXPECT_CALL(*WorkerTracker, GetWorkers())
+            .WillRepeatedly(Return(std::vector<TWorkerInfo>{Worker}));
+        EXPECT_CALL(*Transaction, GetId())
+            .WillRepeatedly(Return(TGuid::Create()));
+        // An aborted lease reports itself through the handler, as a real one does.
+        auto abortedHandler = std::make_shared<NApi::ITransaction::TAbortedHandler>();
+        EXPECT_CALL(*Transaction, SubscribeAborted(_))
+            .WillRepeatedly(SaveArg<0>(abortedHandler.get()));
+        EXPECT_CALL(*Transaction, Abort(_))
+            .WillRepeatedly([abortedHandler] (const NApi::TTransactionAbortOptions& /*options*/) {
+                (*abortedHandler)(TError("Lease aborted"));
+                return OKFuture;
+            });
+    }
+
+    //! The keeper's view holds the job layout; the persisted mock copy drops it.
+    TFlowViewPtr GetCurrentFlowView() const
+    {
         return Controller->GetFlowViewKeeper()->GetFlowView();
-    };
+    }
+
+    //! Waits until iterations with the registered worker have committed.
+    bool WaitForWorker() const
+    {
+        return WaitForCondition([&] {
+            return GetCurrentFlowView()->State->Workers.contains(Worker.RpcAddress);
+        });
+    }
+};
+
+TEST_F(TForcedSpecUpdateTest, UpdateOfWorkingPipelineStopsJobs)
+{
+    PrepareWorkingPipeline();
 
     ExecuteViaControlQueue([&] {
         StartLeadingAndWaitReady();
@@ -3090,19 +3130,16 @@ TEST_F(TControllerTest, ForcedSpecUpdateOnWorkingPipelineStopsJobs)
             StopLeading();
         });
 
-        // Iterations with the registered worker have committed and kept the job.
-        ASSERT_TRUE(WaitForCondition([&] {
-            return currentFlowView()->State->Workers.contains(worker.RpcAddress);
-        }));
+        ASSERT_TRUE(WaitForWorker());
         {
-            auto flowView = currentFlowView();
-            ASSERT_TRUE(flowView->State->ExecutionSpec->Layout->Jobs.contains(job->JobId));
+            auto flowView = GetCurrentFlowView();
+            ASSERT_TRUE(flowView->State->ExecutionSpec->Layout->Jobs.contains(Job->JobId));
             ASSERT_EQ(flowView->State->ExecutionSpec->PipelineState->GetValue(), EPipelineState::Working);
         }
 
         // The new spec no longer has the computation of the running job.
-        auto newSpec = CloneYsonStruct(spec);
-        newSpec->FailureHandler->Enabled = !spec->FailureHandler->Enabled;
+        auto newSpec = CloneYsonStruct(Spec);
+        newSpec->FailureHandler->Enabled = !Spec->FailureHandler->Enabled;
         newSpec->Computations.erase("computation");
         newSpec->Streams.erase("output_stream");
         TSetPipelineSpecsArg argument;
@@ -3117,57 +3154,19 @@ TEST_F(TControllerTest, ForcedSpecUpdateOnWorkingPipelineStopsJobs)
         auto result = CreateTestFlowExecutor()->SetPipelineSpecs(argument);
 
         ASSERT_TRUE(WaitForCondition([&] {
-            return currentFlowView()->State->ExecutionSpec->PipelineSpec->GetVersion() == result.SpecVersion;
+            return GetCurrentFlowView()->State->ExecutionSpec->PipelineSpec->GetVersion() == result.SpecVersion;
         }));
-        auto flowView = currentFlowView();
+        auto flowView = GetCurrentFlowView();
         const auto& executionSpec = flowView->State->ExecutionSpec;
         EXPECT_EQ(executionSpec->PipelineSpec->GetValue()->FailureHandler->Enabled, newSpec->FailureHandler->Enabled);
-        EXPECT_FALSE(executionSpec->Layout->Jobs.contains(job->JobId));
+        EXPECT_FALSE(executionSpec->Layout->Jobs.contains(Job->JobId));
         EXPECT_EQ(executionSpec->PipelineState->GetValue(), EPipelineState::Working);
     });
 }
 
-TEST_F(TControllerTest, ForcedCompatibleSpecUpdateRestartsJobs)
+TEST_F(TForcedSpecUpdateTest, CompatibleUpdateRestartsJobs)
 {
-    ControllerConfig->WarmUpTime = TDuration::Zero();
-    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
-
-    const auto& state = PersistedStateManagerLocalState;
-    auto spec = SeedWorkingPassthroughPipeline(state);
-    const std::string flowCoreVersion = "flow-core";
-    Controller->GetNodeInfo()->FlowCoreVersion = flowCoreVersion;
-    state->FlowCoreTarget->TrySetValue(TFlowCoreTarget(flowCoreVersion), New<TFakeVersionProvider>(/*unixTime*/ 1));
-
-    TWorkerInfo worker;
-    worker.RpcAddress = "worker.net:81";
-    worker.State = EWorkerState::Registered;
-    worker.FlowCoreVersion = flowCoreVersion;
-    worker.IncarnationId = TIncarnationId(TGuid::Create());
-
-    state->FlowView->State->StartMutation();
-    auto job = CreateExecutingJob(state->FlowView->State, worker);
-    state->FlowView->State->CommitMutation();
-
-    Prepare();
-
-    EXPECT_CALL(*YTConnector, GetLeadershipPublishTime())
-        .WillRepeatedly(Return(TInstant::Zero()));
-    EXPECT_CALL(*WorkerTracker, GetWorkers())
-        .WillRepeatedly(Return(std::vector<TWorkerInfo>{worker}));
-    EXPECT_CALL(*Transaction, GetId())
-        .WillRepeatedly(Return(TGuid::Create()));
-    auto abortedHandler = std::make_shared<NApi::ITransaction::TAbortedHandler>();
-    EXPECT_CALL(*Transaction, SubscribeAborted(_))
-        .WillRepeatedly(SaveArg<0>(abortedHandler.get()));
-    EXPECT_CALL(*Transaction, Abort(_))
-        .WillRepeatedly([abortedHandler] (const NApi::TTransactionAbortOptions& /*options*/) {
-            (*abortedHandler)(TError("Lease aborted"));
-            return OKFuture;
-        });
-
-    auto currentFlowView = [&] {
-        return Controller->GetFlowViewKeeper()->GetFlowView();
-    };
+    PrepareWorkingPipeline();
 
     ExecuteViaControlQueue([&] {
         StartLeadingAndWaitReady();
@@ -3175,28 +3174,26 @@ TEST_F(TControllerTest, ForcedCompatibleSpecUpdateRestartsJobs)
             StopLeading();
         });
 
-        ASSERT_TRUE(WaitForCondition([&] {
-            return currentFlowView()->State->Workers.contains(worker.RpcAddress);
-        }));
+        ASSERT_TRUE(WaitForWorker());
 
         // The computation stays, so the partition must get a new job under the new spec.
-        auto newSpec = CloneYsonStruct(spec);
-        newSpec->FailureHandler->Enabled = !spec->FailureHandler->Enabled;
+        auto newSpec = CloneYsonStruct(Spec);
+        newSpec->FailureHandler->Enabled = !Spec->FailureHandler->Enabled;
         TSetPipelineSpecsArg argument;
         argument.Spec = ConvertToNode(newSpec);
         argument.AllowSpecUpdateWithoutStop = true;
         auto result = CreateTestFlowExecutor()->SetPipelineSpecs(argument);
 
         ASSERT_TRUE(WaitForCondition([&] {
-            auto flowView = currentFlowView();
+            auto flowView = GetCurrentFlowView();
             const auto& executionSpec = flowView->State->ExecutionSpec;
-            const auto& partition = GetOrCrash(executionSpec->Layout->Partitions, job->PartitionId);
+            const auto& partition = GetOrCrash(executionSpec->Layout->Partitions, Job->PartitionId);
             return executionSpec->PipelineSpec->GetVersion() == result.SpecVersion &&
                 partition->CurrentJobId &&
-                *partition->CurrentJobId != job->JobId;
+                *partition->CurrentJobId != Job->JobId;
         }));
-        auto flowView = currentFlowView();
-        EXPECT_FALSE(flowView->State->ExecutionSpec->Layout->Jobs.contains(job->JobId));
+        auto flowView = GetCurrentFlowView();
+        EXPECT_FALSE(flowView->State->ExecutionSpec->Layout->Jobs.contains(Job->JobId));
         EXPECT_EQ(flowView->State->ExecutionSpec->PipelineState->GetValue(), EPipelineState::Working);
     });
 }

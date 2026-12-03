@@ -248,7 +248,7 @@ This section describes the pipeline lifecycle operations: from configuring it vi
 
 Any pipeline running on Flow is a combination of two YSON configs called `Spec` and `DynamicSpec`.
 
-- `Spec` — defines the pipeline’s static properties, its topology, node properties, connections between them, object types, etc. You can change the static spec only if the pipeline is stopped.
+- `Spec` — defines the pipeline’s static properties, its topology, node properties, connections between them, object types, etc. You can change the static spec only if the pipeline is stopped, or with a forced update that restarts the running jobs with the new spec without a drain (see [set-pipeline-spec](../../../flow/tools/cli.md)).
 - `DynamicSpec` — defines the pipeline’s dynamic properties.
 
 Accordingly, the specs contain the properties of all system components, both from the user layer (for example, the list of [computations](#computation) and the [stream](#stream) schemas between them) and from the system-level settings (compression codecs in system tables, buffer sizes, etc.).
@@ -338,4 +338,4 @@ It’s a synonym for the term “stage”{% if audience == "internal" %} — thi
 - [Stateful processing](../../../flow/concepts/stateful.md)
 - [Connectors](../../../flow/connectors/about.md)
 
-[*static_spec_upd]: You can change it only if the pipeline is stopped.
+[*static_spec_upd]: You can change it only if the pipeline is stopped, or with a forced update that restarts the running jobs without a drain.
