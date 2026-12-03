@@ -198,19 +198,25 @@ class TestMapOnDynamicTables(YTEnvSetup):
         assert_items_equal(read_table("//tmp/t_out"), rows)
 
         if not ordered:
-            # Check explicitly set job counts for unordered operation.
+            operations = []
             for job_count in [1, 5, len(rows), len(rows) + 1]:
-                map(
+                output = f"//tmp/t_out_{job_count}"
+                create("table", output)
+                op = map(
                     in_="//tmp/t",
-                    out="//tmp/t_out",
+                    out=output,
                     ordered=ordered,
                     command="cat",
+                    track=False,
                     spec={
                         "job_count": job_count,
                     }
                 )
+                operations.append((op, output))
 
-                assert_items_equal(read_table("//tmp/t_out"), rows)
+            for op, output in operations:
+                op.track()
+                assert_items_equal(read_table(output), rows)
 
     @authors("savrus")
     @parametrize_external
