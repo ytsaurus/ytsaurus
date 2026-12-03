@@ -1309,6 +1309,7 @@ class TestUpdateTabletStoresThrottling(TestSortedDynamicTablesBase):
 
         tablet_count = 20
         path = "//tmp/t"
+        hunk_chunk_count_path = f"{path}/@hunk_reference_statistics/hunk_chunk_count"
         self._create_table(path, with_hunks=True, external_cell_tag=self._get_external_cell_tags()[0])
 
         sync_reshard_table(path, [[]] + [[i * 1000] for i in range(1, tablet_count)])
@@ -1316,7 +1317,7 @@ class TestUpdateTabletStoresThrottling(TestSortedDynamicTablesBase):
         insert_rows(path, self._make_rows([i * 1000 for i in range(tablet_count)], with_hunks=True))
         sync_unmount_table(path)
 
-        assert len(self._get_hunk_chunk_ids(path)) == tablet_count
+        assert get(hunk_chunk_count_path) == tablet_count
 
         update_nodes_dynamic_config({
             "tablet_node": {
@@ -1330,7 +1331,7 @@ class TestUpdateTabletStoresThrottling(TestSortedDynamicTablesBase):
         set(f"{path}/@forced_hunk_compaction_revision", 1)
         sync_mount_table(path)
 
-        wait(lambda: len(self._get_hunk_chunk_ids(path)) == 2 * tablet_count)
+        wait(lambda: get(hunk_chunk_count_path) == 2 * tablet_count)
 
         address = get_tablet_leader_address(get(f"{path}/@tablets/0/tablet_id"))
         swept_counter = profiler_factory().at_node(address).counter(
@@ -1357,7 +1358,7 @@ class TestUpdateTabletStoresThrottling(TestSortedDynamicTablesBase):
             store_cost=1,
             rate=rate)
 
-        wait(lambda: len(self._get_hunk_chunk_ids(path)) == tablet_count)
+        wait(lambda: get(hunk_chunk_count_path) == tablet_count)
 
     @authors("alexelexa")
     @pytest.mark.parametrize("bottleneck", ["total", "bundle", "flush"])
