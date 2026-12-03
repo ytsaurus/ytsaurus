@@ -521,7 +521,7 @@ void EnrichFromDockerImage(
         return layers;
     };
 
-    auto enrichFromDockerImage = [&] (const TVolumePtr& rootVolume, bool isSidecar) {
+    auto enrichFromDockerImage = [&] (const TVolumePtr& rootVolume, const bool isSidecar) {
         if (!isSidecar && spec->DockerImage) {
             NYT::NControllerAgent::NControllers::TDockerImageSpec dockerImage(*spec->DockerImage, config->DockerRegistry);
 
