@@ -24,7 +24,7 @@ func (c *Controller) parseSpecletWithDefaults(raw yson.RawValue) (Speclet, error
 	if err != nil {
 		return Speclet{}, err
 	}
-	merged, err := strawberry.ApplyControllerConfigOverrides(defaults, raw)
+	merged, err := strawberry.MergeConfigYSON(defaults, raw)
 	if err != nil {
 		return Speclet{}, err
 	}
