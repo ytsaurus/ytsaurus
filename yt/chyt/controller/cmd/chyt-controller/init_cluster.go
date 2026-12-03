@@ -38,7 +38,7 @@ func doInitCluster() error {
 	if slices.Contains(config.Families, "livy") {
 		familyToInitializerFactory["livy"] = livy.NewClusterInitializer
 	}
-	registerDQClusterInitializer(familyToInitializerFactory, config)
+	registerDQClusterInitializer(familyToInitializerFactory, config.Families, config.Proxy, config.Controllers["dq"])
 
 	clusterInitializer := app.NewClusterInitializer(&config, familyToInitializerFactory)
 	return clusterInitializer.InitCluster()
