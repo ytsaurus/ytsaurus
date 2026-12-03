@@ -160,6 +160,8 @@
 
 #include <yt/yt/core/logging/log.h>
 
+#include <yt/yt/core/misc/mex_set.h>
+
 #include <yt/yt/core/yson/string.h>
 
 #include <library/cpp/iterator/zip.h>
@@ -3030,7 +3032,7 @@ private:
     NHydra::TEntityMap<TMedium, TEntityMapTypeTraits<TMedium>> MediumMap_;
     THashMap<std::string, TMedium*> NameToMediumMap_;
     std::vector<TMedium*> IndexToMediumMap_;
-    TMediumSet UsedMediumIndexes_;
+    TMexIntSet UsedMediumIndexes_;
 
     TMediumId DefaultStoreMediumId_;
     TMedium* DefaultStoreMedium_ = nullptr;
@@ -6933,7 +6935,7 @@ private:
         MediumMap_.Clear();
         NameToMediumMap_.clear();
         IndexToMediumMap_ = std::vector<TMedium*>(MaxMediumCount, nullptr);
-        UsedMediumIndexes_.reset();
+        UsedMediumIndexes_.Clear();
 
         ChunksCreated_ = 0;
         ChunksDestroyed_ = 0;
@@ -8167,12 +8169,9 @@ private:
 
     int GetFreeMediumIndex()
     {
-        for (int index = 0; index < MaxMediumCount; ++index) {
-            if (!UsedMediumIndexes_[index]) {
-                return index;
-            }
-        }
-        YT_ABORT();
+        auto mediumIndex = UsedMediumIndexes_.GetMex();
+        YT_VERIFY(mediumIndex < MaxMediumCount);
+        return mediumIndex;
     }
 
     TDomesticMedium* DoCreateDomesticMedium(
@@ -8236,8 +8235,8 @@ private:
         EmplaceOrCrash(NameToMediumMap_, medium->GetName(), medium);
 
         auto mediumIndex = medium->GetIndex();
-        YT_VERIFY(!UsedMediumIndexes_[mediumIndex]);
-        UsedMediumIndexes_.set(mediumIndex);
+        YT_VERIFY(mediumIndex >= 0 && mediumIndex < MaxMediumCount);
+        YT_VERIFY(UsedMediumIndexes_.Insert(mediumIndex));
 
         YT_VERIFY(!IndexToMediumMap_[mediumIndex]);
         IndexToMediumMap_[mediumIndex] = medium;
@@ -8253,8 +8252,7 @@ private:
         EraseOrCrash(NameToMediumMap_, medium->GetName());
 
         auto mediumIndex = medium->GetIndex();
-        YT_VERIFY(UsedMediumIndexes_[mediumIndex]);
-        UsedMediumIndexes_.reset(mediumIndex);
+        YT_VERIFY(UsedMediumIndexes_.Erase(mediumIndex));
 
         YT_VERIFY(IndexToMediumMap_[mediumIndex] == medium);
         IndexToMediumMap_[mediumIndex] = nullptr;
