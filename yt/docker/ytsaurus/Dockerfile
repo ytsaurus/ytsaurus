@@ -447,6 +447,9 @@ COPY ./ytserver-all /usr/bin/ytserver-all
 RUN ln -s /usr/bin/ytserver-all /usr/bin/ytserver-query-tracker
 
 COPY ./ytserver-yql-agent /usr/bin/ytserver-yql-agent
+COPY ./qtworker /usr/bin/qtworker
+COPY ./udf_resolver /usr/bin/udf_resolver
+COPY ./libyql_udf_dep_stub.so /usr/lib/libyql_udf_dep_stub.so
 COPY ./mrjob /usr/bin/mrjob
 COPY ./dq_vanilla_job /usr/bin/dq_vanilla_job
 COPY ./dq_vanilla_job.lite /usr/bin/dq_vanilla_job.lite
