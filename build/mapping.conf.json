@@ -2455,7 +2455,8 @@
         "9859917178": "{registry_endpoint}/9859917178",
         "2980468199": "{registry_endpoint}/2980468199",
         "5562224408": "{registry_endpoint}/5562224408",
-        "7663495611": "{registry_endpoint}/7663495611"
+        "7663495611": "{registry_endpoint}/7663495611",
+        "14131830513": "{registry_endpoint}/14131830513"
     },
     "resources_descriptions": {
         "11789649364": "/Users/pazus/arc/arcadia/devtools/ktlint_build/package_darwin.json",
@@ -4909,7 +4910,8 @@
         "9859917178": "yt/go/ytrecipe/cmd/ytexec for linux",
         "2980468199": "ytexec for linux",
         "5562224408": "ytexec for linux",
-        "7663495611": "ytexec for linux"
+        "7663495611": "ytexec for linux",
+        "14131830513": "ynd-go-1.27-linux-x86_64-f98904d092880d4e0c01fe058627658e03441d06"
     },
     "resources_info": {},
     "tasks": {}

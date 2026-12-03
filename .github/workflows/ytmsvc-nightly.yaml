@@ -72,9 +72,16 @@ jobs:
             echo "RELEASE_VERSION=0.0.1-dev-${GITHUB_SHA}" >> $GITHUB_OUTPUT
           fi
 
+      - name: Set up Go toolchain
+        id: go-toolchain
+        run: |
+          goroot=$(bash .github/scripts/setup_go_toolchain.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/go")
+          echo "GOROOT=$goroot" >> $GITHUB_OUTPUT
+
       - name: Build And Push Docker Image And Helm Chart
         run: |
-          make -C yt/docker/ytmsvc release-all VERSION=${{ steps.tag.outputs.RELEASE_VERSION }}
+          make -C yt/docker/ytmsvc release-all VERSION=${{ steps.tag.outputs.RELEASE_VERSION }} \
+            BUILD_FLAGS="-r -DGO_TOOLS_ROOT=${{ steps.go-toolchain.outputs.GOROOT }}"
 
   stop-vm:
     name: Stop VM
