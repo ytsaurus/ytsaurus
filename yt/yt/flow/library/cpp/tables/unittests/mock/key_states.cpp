@@ -112,8 +112,8 @@ TFuture<IKeyStates::TListResult> TInMemoryKeyStates::List(
         if (filter.LowerKey && tableKey.Key < *filter.LowerKey) {
             continue;
         }
-        if (filter.UpperKey && *filter.UpperKey < tableKey.Key) {
-            // Mirrors the production query (`key <= UpperKey`).
+        if (filter.UpperKey && tableKey.Key >= *filter.UpperKey) {
+            // Mirrors the production query (`key < UpperKey`).
             continue;
         }
         if (filter.Names) {
