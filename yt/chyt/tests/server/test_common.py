@@ -7,7 +7,7 @@ from yt_commands import (authors, raises_yt_error, create, create_user, make_ace
 
 from yt_sequoia_helpers import not_implemented_in_sequoia
 
-from base import (ClickHouseTestBase, Clique, QueryFailedError, UserJobFailed, InstanceUnavailableCode, enable_sequoia,
+from base import (ClickHouseTestBase, ClickHouseTestBaseWithSharedClique, Clique, QueryFailedError, UserJobFailed, InstanceUnavailableCode, enable_sequoia,
                   grant_system_permissions_to_clickhouse_user, DEFAULT_ORCHID_ROOT, with_tablet_cell)
 
 from yt.common import YtError, wait, parts_to_uuid, update_inplace, update as config_update
@@ -121,34 +121,6 @@ class TestClickHouseCommon(ClickHouseTestBase):
             with raises_yt_error(code=QueryFailedError):
                 clique.make_query(f'select a, b from "{self.tmp_path}/t"')
 
-    @authors("ivanzhukov", "evgenstf", "dakovalkov")
-    def test_yson_extract_raw_functions(self):
-        def convert_yson(s, format='binary'):
-            return yson.dumps(yson.loads(s.encode()), yson_format=format).decode()
-
-        with Clique(1) as clique:
-            assert clique.make_query('select YSONExtractArrayRaw(\'["a";0;[1;2;3];{a=10}]\') as a, toTypeName(a) as t') == [
-                {
-                    "a": [
-                        convert_yson('"a"'),
-                        convert_yson('0'),
-                        convert_yson('[1;2;3]'),
-                        convert_yson('{a=10}'),
-                    ],
-                    "t": "Array(String)"
-                },
-            ]
-            assert clique.make_query('select YSONExtractKeysAndValuesRaw(\'{a={b=3};b=[1;2;[20]];c=test}\') as a, toTypeName(a) as t') == [
-                {
-                    "a": [
-                        ["a", convert_yson("{b=3}")],
-                        ["b", convert_yson("[1;2;[20]]")],
-                        ["c", convert_yson("test")],
-                    ],
-                    "t": "Array(Tuple(String, String))",
-                },
-            ]
-
     @authors("ivanzhukov", "evgenstf")
     def test_timezone(self):
         create("table", f"{self.tmp_path}/test_table", attributes={"schema": [{"name": "date_time", "type": "datetime"}]})
@@ -165,17 +137,6 @@ class TestClickHouseCommon(ClickHouseTestBase):
             assert clique.make_query(f'select date_time from "{self.tmp_path}/test_table"') == [
                 {"date_time": "1969-12-31 16:01:40"}
             ]
-
-    @authors("ivanzhukov", "evgenstf")
-    def test_not_table_in_query(self):
-        with Clique(1) as clique:
-            table_schema = [{"name": "value", "type": "int64"}]
-            create("table", f"{self.tmp_path}/test_table", attributes={"schema": table_schema})
-            write_table(f"{self.tmp_path}/test_table", [{"value": 1}])
-
-            # TODO(evgenstf): CHYT-112 - use error code instead of the substring
-            with raises_yt_error("point to attributes"):
-                clique.make_query(f'select * from "{self.tmp_path}/test_table/@schema"')
 
     @authors("ivanzhukov", "evgenstf")
     def test_distinct_one_instance_several_threads(self):
@@ -602,52 +563,6 @@ class TestClickHouseCommon(ClickHouseTestBase):
 
     # YT-9497
     @authors("ivanzhukov", "max42")
-    def test_aggregation_with_multiple_string_columns(self):
-        with Clique(1) as clique:
-            create(
-                "table",
-                f"{self.tmp_path}/t",
-                attributes={
-                    "schema": [
-                        {"name": "key1", "type": "string"},
-                        {"name": "key2", "type": "string"},
-                        {"name": "value", "type": "int64"},
-                    ]
-                },
-            )
-            for i in range(5):
-                write_table(
-                    f"<append=%true>{self.tmp_path}/t",
-                    [{"key1": "dream", "key2": "theater", "value": i * 5 + j} for j in range(5)],
-                )
-            total = 24 * 25 // 2
-
-            result = clique.make_query(f'select key1, key2, sum(value) from "{self.tmp_path}/t" group by key1, key2')
-            assert result == [{"key1": "dream", "key2": "theater", "sum(value)": total}]
-
-    @authors("ivanzhukov", "a-dyu")
-    def test_having_group_by_null(self):
-        with Clique(1) as clique:
-            create(
-                "table",
-                f"{self.tmp_path}/t",
-                attributes={
-                    "schema": [
-                        {"name": "key1", "type": "string"},
-                        {"name": "key2", "type": "string"},
-                    ]
-                },
-            )
-            for i in range(5):
-                write_table(
-                    f"<append=%true>{self.tmp_path}/t",
-                    [{"key1": str(i), "key2": str(i * i)} for i in range(5)],
-                )
-
-            result = clique.make_query(f"select k, count(*) from '{self.tmp_path}/t' group by null as k having k is not null")
-            assert result == []
-
-    @authors("ivanzhukov", "max42")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_cast(self, instance_count):
         with Clique(instance_count) as clique:
@@ -868,76 +783,6 @@ class TestClickHouseCommon(ClickHouseTestBase):
                 {"i": 5},
             ]
 
-    @authors("ivanzhukov", "evgenstf")
-    def test_concat_tables_filter_range(self):
-        with Clique(1) as clique:
-            create("map_node", f"{self.tmp_path}/test_dir")
-            for table_index in range(1, 7):
-                create(
-                    "table",
-                    f"{self.tmp_path}/test_dir/table_" + str(table_index),
-                    attributes={"schema": [{"name": "i", "type": "int64"}]},
-                    )
-                write_table(f"{self.tmp_path}/test_dir/table_" + str(table_index), [{"i": table_index}])
-            assert clique.make_query(
-                f"select * from concatYtTablesRange('{self.tmp_path}/test_dir', 'table_2', 'table_5') order by i"
-            ) == [{"i": 2}, {"i": 3}, {"i": 4}, {"i": 5}]
-
-    @authors("ivanzhukov", "evgenstf")
-    def test_concat_tables_filter_regexp(self):
-        with Clique(1) as clique:
-            create("map_node", f"{self.tmp_path}/test_dir")
-            create("table", f"{self.tmp_path}/test_dir/t1", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/test_dir/table_2", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/test_dir/table_3", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/test_dir/table_4", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/test_dir/table_5", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/test_dir/t6", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            write_table(f"{self.tmp_path}/test_dir/t1", [{"i": 1}])
-            write_table(f"{self.tmp_path}/test_dir/table_2", [{"i": 2}])
-            write_table(f"{self.tmp_path}/test_dir/table_3", [{"i": 3}])
-            write_table(f"{self.tmp_path}/test_dir/table_4", [{"i": 4}])
-            write_table(f"{self.tmp_path}/test_dir/table_5", [{"i": 5}])
-            write_table(f"{self.tmp_path}/test_dir/t6", [{"i": 6}])
-            assert clique.make_query(f"select * from concatYtTablesRegexp('{self.tmp_path}/test_dir', 'table_*') order by i") == [
-                {"i": 2},
-                {"i": 3},
-                {"i": 4},
-                {"i": 5},
-            ]
-
-    @authors("ivanzhukov", "evgenstf")
-    def test_concat_tables_filter_like(self):
-        with Clique(1) as clique:
-            create("map_node", f"{self.tmp_path}/test_dir")
-            create("table", f"{self.tmp_path}/test_dir/t1", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/test_dir/table_3", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/test_dir/table.3", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/test_dir/table.4", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/test_dir/table_4", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/test_dir/t6", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            write_table(f"{self.tmp_path}/test_dir/t1", [{"i": 1}])
-            write_table(f"{self.tmp_path}/test_dir/table_3", [{"i": 2}])
-            write_table(f"{self.tmp_path}/test_dir/table.3", [{"i": 3}])
-            write_table(f"{self.tmp_path}/test_dir/table.4", [{"i": 4}])
-            write_table(f"{self.tmp_path}/test_dir/table_4", [{"i": 5}])
-            write_table(f"{self.tmp_path}/test_dir/t6", [{"i": 6}])
-            assert clique.make_query(f"select * from concatYtTablesLike('{self.tmp_path}/test_dir', 'table.*') order by i") == [
-                {"i": 3},
-                {"i": 4},
-            ]
-
-    @authors("ivanzhukov", "max42")
-    def test_concat_tables_inside_link(self):
-        with Clique(1) as clique:
-            create("map_node", f"{self.tmp_path}/dir")
-            create("link", f"{self.tmp_path}/link", attributes={"target_path": f"{self.tmp_path}/dir"})
-            create("table", f"{self.tmp_path}/link/t1", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            create("table", f"{self.tmp_path}/link/t2", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            write_table(f"{self.tmp_path}/link/t1", [{"i": 0}])
-            write_table(f"{self.tmp_path}/link/t2", [{"i": 1}])
-            assert len(clique.make_query(f"select * from concatYtTablesRange('{self.tmp_path}/link')")) == 2
-
     @authors("ivanzhukov", "dakovalkov", "gudqeit")
     def test_system_clique(self):
         patch = {
@@ -988,13 +833,6 @@ class TestClickHouseCommon(ClickHouseTestBase):
             assert responses2[0] == responses2[1]
             assert responses2[1] == responses2[2]
             assert responses != responses2
-
-    @authors("ivanzhukov", "a-dyu")
-    def test_group_by_constant(self):
-        with Clique(1) as clique:
-            create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "i", "type": "int64"}]})
-            write_table(f"{self.tmp_path}/t1", [{"i": 1}, {"i": 2}, {"i": 3}])
-            assert clique.make_query(f"select i as res1, 90 as res2 from '{self.tmp_path}/t1' group by res1, res2") == [{"res1": 1, "res2": 90}, {"res1": 2, "res2": 90}, {"res1": 3, "res2": 90}]
 
     @authors("ivanzhukov", "dakovalkov")
     def test_ban_nodes(self):
@@ -1229,93 +1067,6 @@ class TestClickHouseCommon(ClickHouseTestBase):
             assert new_instances != instances
 
     @authors("ivanzhukov", "dakovalkov")
-    def test_convert_yson(self):
-        create(
-            "table",
-            f"{self.tmp_path}/table",
-            attributes={"schema": [{"name": "i", "type": "any"}, {"name": "fmt", "type": "string"}]},
-        )
-        value1 = 1
-        value2 = [1, 2]
-        value3 = {"key": "value"}
-        write_table(
-            f"{self.tmp_path}/table",
-            [
-                {"i": value1, "fmt": "binary"},
-                {"i": value2, "fmt": "pretty"},
-                {"i": value3, "fmt": "text"},
-                {"i": None, "fmt": "text"},
-            ],
-        )
-        with Clique(1) as clique:
-            value = {"key": [1, 2]}
-            func = "ConvertYson('" + yson.dumps(value, yson_format="text").decode() + "', 'pretty')"
-            assert clique.make_query("select " + func) == [{func: yson.dumps(value, yson_format="pretty").decode()}]
-            func = "ConvertYson(NULL, 'text')"
-            assert clique.make_query("select " + func) == [{func: None}]
-            func = "ConvertYson(i, 'text')"
-            assert clique.make_query("select " + func + f' from "{self.tmp_path}/table"') == [
-                {func: yson.dumps(value1, yson_format="text").decode()},
-                {func: yson.dumps(value2, yson_format="text").decode()},
-                {func: yson.dumps(value3, yson_format="text").decode()},
-                {func: None},
-            ]
-            func = "ConvertYson(i, fmt)"
-            assert clique.make_query("select " + func + f' from "{self.tmp_path}/table"') == [
-                {func: yson.dumps(value1, yson_format="binary").decode()},
-                {func: yson.dumps(value2, yson_format="pretty").decode()},
-                {func: yson.dumps(value3, yson_format="text").decode()},
-                {func: None},
-            ]
-            with raises_yt_error(code=QueryFailedError):
-                clique.make_query("select ConvertYson('{key=[1;2]}', NULL)")
-            with raises_yt_error(code=QueryFailedError):
-                clique.make_query("select ConvertYson('{key=[1;2]}', 'xxx')")
-            with raises_yt_error(code=QueryFailedError):
-                clique.make_query("select ConvertYson('{{{{', 'binary')")
-            with raises_yt_error(code=QueryFailedError):
-                clique.make_query("select ConvertYson(1, 'text')")
-
-    @authors("ivanzhukov", "dakovalkov")
-    def test_unescaped_yson(self):
-        create(
-            "table",
-            f"{self.tmp_path}/table",
-            attributes={"schema": [{"name": "i", "type": "any"}, {"name": "fmt", "type": "string"}]},
-        )
-
-        value1 = ["test", "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ\nабвгдежзийклмнопрстуфхцчшщъыьэюя\n"]
-        # yson.dumps does not support our unescaped formats, so hard code it :(
-        value1_dumped = '["test";"АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ\\nабвгдежзийклмнопрстуфхцчшщъыьэюя\\n";]'.encode()
-        assert yson.loads(value1_dumped) == value1
-        assert yson.dumps(value1, 'text') != value1_dumped
-
-        value2 = {"key": "\\знач\rение\""}
-        value2_dumped = ('{\n' + '    "key" = "\\\\знач\\rение\\\"";\n' + '}').encode()
-        assert yson.loads(value2_dumped) == value2
-        assert yson.dumps(value2, 'pretty') != value2_dumped
-
-        write_table(
-            f"{self.tmp_path}/table",
-            [
-                {"i": value1, "fmt": "unescaped_text"},
-                {"i": value2, "fmt": "unescaped_pretty"},
-                {"i": None, "fmt": "unescaped_text"},
-            ],
-        )
-        with Clique(1) as clique:
-            result = clique.make_query(f'''select ConvertYson(i, fmt) as a from "{self.tmp_path}/table" ''')
-            for row in result:
-                if row["a"] is not None:
-                    row["a"] = row["a"].encode('utf-8')
-
-            assert result == [
-                {"a": value1_dumped},
-                {"a": value2_dumped},
-                {"a": None},
-            ]
-
-    @authors("ivanzhukov", "dakovalkov")
     def test_reject_request(self):
         with Clique(1) as clique:
             instance = clique.get_active_instances()[0]
@@ -1353,524 +1104,10 @@ class TestClickHouseCommon(ClickHouseTestBase):
 
             wait(signaled)
 
-    @authors("ivanzhukov", "dakovalkov")
-    def test_exists_table(self):
-        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        with Clique(1) as clique:
-            assert clique.make_query(f'exists table "{self.tmp_path}/t1"') == [{"result": 1}]
-            # Table doesn't exist.
-            assert clique.make_query(f'exists table "{self.tmp_path}/t123456"') == [{"result": 0}]
-            # Not a table.
-            with raises_yt_error(code=QueryFailedError):
-                clique.make_query('exists table "//sys"')
-
-    @authors("ivanzhukov", "dakovalkov", "buyval01")
-    def test_date_types(self):
-        create(
-            "table",
-            f"{self.tmp_path}/t1",
-            attributes={
-                "schema": [
-                    {"name": "datetime", "type": "datetime"},
-                    {"name": "datetime64", "type": "datetime64"},
-                    {"name": "date", "type": "date"},
-                    {"name": "date32", "type": "date32"},
-                    {"name": "timestamp", "type": "timestamp"},
-                    {"name": "timestamp64", "type": "timestamp64"},
-                    {"name": "interval_", "type": "interval"},
-                    {"name": "interval64_", "type": "interval64"},
-                ]
-            },
-        )
-        write_table(
-            f"{self.tmp_path}/t1",
-            [
-                {
-                    "datetime": 1,
-                    "datetime64": -1,
-                    "date": 2,
-                    "date32": -2,
-                    "timestamp": 3,
-                    "timestamp64": -3,
-                    "interval_": 4,
-                    "interval64_": -4,
-                },
-            ],
-        )
-        with Clique(1) as clique:
-            assert get_schema_from_description(clique.make_query(f'describe "{self.tmp_path}/t1"')) == [
-                {"name": "datetime", "type": "Nullable(DateTime)"},
-                {"name": "datetime64", "type": "Nullable(DateTime64(0))"},
-                {"name": "date", "type": "Nullable(Date)"},
-                {"name": "date32", "type": "Nullable(Date32)"},
-                {"name": "timestamp", "type": "Nullable(DateTime64(6))"},
-                {"name": "timestamp64", "type": "Nullable(DateTime64(6))"},
-                {"name": "interval_", "type": "Nullable(IntervalMicrosecond)"},
-                {"name": "interval64_", "type": "Nullable(IntervalMicrosecond)"},
-            ]
-            assert clique.make_query(
-                "select "
-                "toTimeZone(datetime, 'UTC') as datetime"
-                ", toTimeZone(datetime64, 'UTC') as datetime64"
-                ", date"
-                ", date32"
-                ", toTimeZone(timestamp, 'UTC') as timestamp"
-                ", toTimeZone(timestamp64, 'UTC') as timestamp64"
-                ", interval_"
-                ", interval64_"
-                f" from \"{self.tmp_path}/t1\""
-            ) == [
-                {
-                    "datetime": "1970-01-01 00:00:01",
-                    "datetime64": "1969-12-31 23:59:59",
-                    "date": "1970-01-03",
-                    "date32": "1969-12-30",
-                    "timestamp": "1970-01-01 00:00:00.000003",
-                    "timestamp64": "1969-12-31 23:59:59.999997",
-                    "interval_": 4,
-                    "interval64_": -4,
-                }
-            ]
-            clique.make_query(f'create table "{self.tmp_path}/t2" engine YtTable() as select * from "{self.tmp_path}/t1"')
-            assert get_schema_from_description(get(f"{self.tmp_path}/t2/@schema")) == [
-                {"name": "datetime",    "type": "datetime"},
-                {"name": "datetime64",  "type": "datetime64"},
-                {"name": "date",        "type": "date"},
-                {"name": "date32",      "type": "date32"},
-                # Note: writing timestamp column back generates a column with timestamp64 type
-                {"name": "timestamp",   "type": "timestamp64"},
-                {"name": "timestamp64", "type": "timestamp64"},
-                # Note: writing interval column back generates a column with interval64 type
-                {"name": "interval_",   "type": "interval64"},
-                {"name": "interval64_", "type": "interval64"},
-            ]
-            assert read_table(f"{self.tmp_path}/t1") == read_table(f"{self.tmp_path}/t2")
-
-    DATE_MAX = 49673
-    DATETIME_MAX = DATE_MAX * 86400
-    TIMESTAMP_MAX = DATETIME_MAX * 1000000
-    INTERVAL_MAX = TIMESTAMP_MAX
-    INTERVAL_MIN = -TIMESTAMP_MAX
-    DATE32_MAX = 53375808
-    DATE32_MIN = -DATE32_MAX - 1
-    DATETIME64_MAX = DATE32_MAX * 86400
-    DATETIME64_MIN = DATE32_MIN * 86400
-    TIMESTAMP64_MAX = DATETIME64_MAX * 1000000
-    TIMESTAMP64_MIN = DATETIME64_MIN * 1000000
-    INTERVAL64_MAX = TIMESTAMP64_MAX - TIMESTAMP64_MIN + 1
-    INTERVAL64_MIN = -INTERVAL64_MAX
-
-    @authors("ivanzhukov", "buyval01")
-    def test_date_types_bounds(self):
-        types = [
-            "date",
-            "date32",
-            "datetime",
-            "datetime64",
-            "timestamp",
-            "timestamp64",
-            "interval",
-            "interval64",
-        ]
-        create(
-            "table",
-            f"{self.tmp_path}/t",
-            attributes={
-                "schema": [{"name": type, "type": type} for type in types],
-            }
-        )
-
-        with Clique(1) as clique:
-            query = f"insert into `{self.tmp_path}/t`({{}}) values ({{}})"
-
-            def expect_error(type, value):
-                with raises_yt_error(code=QueryFailedError):
-                    clique.make_query(query.format(type, value))
-                    # auxilary asserts if something went wrong to see what was inserted
-                    rows = read_table(f"{self.tmp_path}/t")
-                    assert len(rows) == 1
-                    assert rows[-1][type] is None
-
-            def expect_value_shrink(type, value):
-                clique.make_query(query.format(type, value))
-                rows = read_table(f"{self.tmp_path}/t")
-                assert len(rows) == 1
-                inserted_value = rows[0][type]
-                assert abs(value) > abs(inserted_value)
-                clique.make_query(f'truncate table  `{self.tmp_path}/t`')
-
-            # Date in CH and YT is unsigned, so it has only upper bound
-            expect_error("date", self.DATE_MAX)
-
-            # The CH Data32 type has narrower value bounds than YT.
-            # Anything outside these bounds is rounded up to them
-            expect_value_shrink("date32", self.DATE32_MIN - 1)
-            expect_value_shrink("date32", self.DATE32_MAX)
-
-            # Datetime in CH and YT is unsigned, so it has only upper bound
-            expect_error("datetime", self.DATETIME_MAX)
-
-            expect_error("datetime64", self.DATETIME64_MIN - 1)
-            expect_error("datetime64", self.DATETIME64_MAX)
-
-            # YT timestamp is unsigned, but corresponding CH type is signed
-            expect_error("timestamp", -1)
-            expect_error("timestamp", self.TIMESTAMP_MAX)
-
-            expect_error("timestamp64", self.TIMESTAMP64_MIN - 1)
-            expect_error("timestamp64", self.TIMESTAMP64_MAX)
-
-            expect_error("interval", self.INTERVAL_MIN)
-            expect_error("interval", self.INTERVAL_MAX)
-
-            expect_error("interval64", self.INTERVAL64_MIN)
-            expect_error("interval64", self.INTERVAL64_MAX)
-
-            # Сheck that inserting values that satisfy the boundary does not cause errors
-            query = f"insert into `{self.tmp_path}/t` values ({{}})"
-            # min values
-            clique.make_query(query.format(', '.join(map(str, [
-                0,
-                self.DATE32_MIN,
-                0,
-                self.DATETIME64_MIN,
-                0,
-                self.TIMESTAMP64_MIN,
-                self.INTERVAL_MIN + 1,
-                self.INTERVAL64_MIN + 1,
-            ]))))
-            # max values
-            clique.make_query(query.format(', '.join(map(str, [
-                self.DATE_MAX - 1,
-                self.DATE32_MAX - 1,
-                self.DATETIME_MAX - 1,
-                self.DATETIME64_MAX - 1,
-                self.TIMESTAMP_MAX - 1,
-                self.TIMESTAMP64_MAX - 1,
-                self.INTERVAL_MAX - 1,
-                self.INTERVAL64_MAX - 1,
-            ]))))
-            query = f"select * from '{self.tmp_path}/t'"
-            assert clique.make_query_and_validate_read_row_count(query, exact=2)
-
-    @authors("ivanzhukov", "a-dyu")
-    def test_tz_dates(self):
-        types = [
-            {
-                "name": "TzDate",
-                "bytes": 2,
-                "min": 0,
-                "max": self.DATE_MAX - 1},
-            {
-                "name": "TzDatetime",
-                "bytes": 4,
-                "min": 0,
-                "max": self.DATETIME_MAX - 1,
-            },
-            {
-                "name": "TzTimestamp",
-                "bytes": 8,
-                "min": 0,
-                "max": self.TIMESTAMP_MAX - 1,
-            },
-            {
-                "name": "TzDate32",
-                "bytes": 4,
-                "min": -25567,
-                "max": 47482,
-            },
-            {
-                "name": "TzDatetime64",
-                "bytes": 8,
-                "min": self.DATETIME64_MIN,
-                "max": self.DATETIME64_MAX - 1,
-            },
-            {
-                "name": "TzTimestamp64",
-                "bytes": 8,
-                "min": self.TIMESTAMP64_MIN,
-                "max": self.TIMESTAMP64_MAX - 1,
-            },
-        ]
-        create(
-            "table",
-            f"{self.tmp_path}/t",
-            attributes={
-                "schema": [{"name": t["name"], "type": t["name"]} for t in types],
-                "optimize_for": "lookup",
-            },
-        )
-
-        def timestamp_to_tz(timestamp, zone, t):
-            signed = t["min"] < 0
-            timestamp_bytes = bytearray(timestamp.to_bytes(t["bytes"], byteorder="big", signed=signed))
-            if signed:
-                timestamp_bytes[0] ^= 0x80
-            zone_bytes = zone.to_bytes(2, byteorder="big", signed=False)
-            return bytes(timestamp_bytes) + zone_bytes
-
-        tzEuropeMoscow = 1
-        arr = []
-        arr.append({t["name"]: timestamp_to_tz(t["min"], tzEuropeMoscow, t) for t in types})
-        arr.append({t["name"]: timestamp_to_tz(1, tzEuropeMoscow, t) for t in types})
-        arr.append({t["name"]: timestamp_to_tz(t["max"], tzEuropeMoscow, t) for t in types})
-
-        expected = [
-            {
-                "TzDate": "1970-01-01",
-                "TzDatetime": "1970-01-01 03:00:00",
-                "TzTimestamp": "1970-01-01 03:00:00.000000",
-                "TzDate32": "1900-01-01",
-                "TzDatetime64": "1900-01-01 00:00:00",
-                "TzTimestamp64": "1900-01-01 00:00:00.000000",
-            },
-            {
-                "TzDate": "1970-01-02",
-                "TzDatetime": "1970-01-01 03:00:01",
-                "TzTimestamp": "1970-01-01 03:00:00.000001",
-                "TzDate32": "1970-01-02",
-                "TzDatetime64": "1970-01-01 03:00:01",
-                "TzTimestamp64": "1970-01-01 03:00:00.000001",
-            },
-            {
-                "TzDate": "2105-12-31",
-                "TzDate32": "2100-01-01",
-                "TzDatetime": "2106-01-01 02:59:59",
-                "TzDatetime64": "2299-12-31 23:59:59",
-                "TzTimestamp": "2106-01-01 02:59:59.999999",
-                "TzTimestamp64": "2299-12-31 23:59:59.999999",
-            },
-        ]
-
-        write_table(f"{self.tmp_path}/t", arr)
-        with Clique(1) as clique:
-            assert clique.make_query(f"select * from `{self.tmp_path}/t`") == expected
-
-            clique.make_query(f"insert into `<append=%false>{self.tmp_path}/t` select * from `{self.tmp_path}/t`")
-
-            assert clique.make_query(f"select * from `{self.tmp_path}/t`") == expected
-
-            clique.make_query(f"create table `{self.tmp_path}/t1` engine=YtTable() as select * from `{self.tmp_path}/t`")
-
-            assert clique.make_query(f"select * from `{self.tmp_path}/t1`") == expected
-
-    @authors("ivanzhukov", "dakovalkov")
-    def test_yson_extract(self):
-        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "any"}]})
-        write_table(f"{self.tmp_path}/t", [{"a": {"a": {"b": "val", "c": 12}}}])
-
-        with Clique(1) as clique:
-            assert clique.make_query("select YSONHas('{a=5;b=6}', 'a') as a") == [{"a": 1}]
-            assert clique.make_query("select YSONHas('{a=5;b=6}', 'c') as a") == [{"a": 0}]
-            assert clique.make_query("select YSONHas('{a=5;b=[5; 4; 3]}', 'b', 1) as a") == [{"a": 1}]
-
-            assert clique.make_query("select YSONLength('{a=5;b=6}') as a") == [{"a": 2}]
-            assert clique.make_query("select YSONLength('{a=5;b=[5; 4; 3]}', 'b') as a") == [{"a": 3}]
-
-            assert clique.make_query("select YSONKey('{a=5;b={c=4}}', 'b', 'c') as a") == [{"a": "c"}]
-
-            assert clique.make_query("select YSONType('{a=5}') as a") == [{"a": "Object"}]
-            assert clique.make_query("select YSONType('[1; 3; 4]') as a") == [{"a": "Array"}]
-            assert clique.make_query("select YSONType('{a=5;b=4}', 'b') as a") == [{"a": "Int64"}]
-
-            assert clique.make_query("select YSONExtractInt('{a=5;b=[5; 4; 3]}', 'b', 1) as a") == [{"a": 5}]
-
-            assert clique.make_query("select YSONExtractUInt('{a=5;b=[5; 4; 3]}', 'b', 1) as a") == [{"a": 5}]
-
-            assert clique.make_query("select YSONExtractFloat('[1; 2; 4.4]', 3) as a") == [{"a": 4.4}]
-
-            assert clique.make_query("select YSONExtractBool('[%true; %false]', 1) as a") == [{"a": 1}]
-            assert clique.make_query("select YSONExtractBool('[%true; %false]', 2) as a") == [{"a": 0}]
-
-            assert clique.make_query("select YSONExtractString('[true; false]', 1) as a") == [{"a": "true"}]
-            assert clique.make_query("select YSONExtractString('{a=true; b=false}', 'b') as a") == [{"a": "false"}]
-            assert clique.make_query("select YSONExtractString('{a=#}', 'a') as a") == [{"a": ""}]
-
-            assert clique.make_query("select YSONExtract('{a=5;b=[5; 4; 3]}', 'b', 'Array(Int64)') as a") == [
-                {"a": [5, 4, 3]}
-            ]
-
-            assert sorted(
-                clique.make_query("select YSONExtractKeysAndValues('[{a=5};{a=5;b=6;c=10}]', 2, 'Int8') as a")[0]["a"]
-            ) == [["a", 5], ["b", 6], ["c", 10]]
-
-            assert yson.loads(clique.make_query("select YSONExtractRaw('[{a=5};{a=5;b=6;c=10}]', 2) as a")
-                              [0]["a"].encode()) == {
-                "a": 5,
-                "b": 6,
-                "c": 10,
-            }
-
-            assert clique.make_query(f"select YSONExtractString(a, 'a', 'c') as v from '{self.tmp_path}/t'") == [{"v": "12"}]
-            assert clique.make_query(f"select YSONExtractString(YSONExtractRaw(a, 'a'), 'b') as v from '{self.tmp_path}/t'") == [{"v": "val"}]
-
-    @authors("ivanzhukov", "dakovalkov")
-    def test_yson_extract_invalid(self):
-        with Clique(1) as clique:
-            assert clique.make_query("select YSONLength('{a=5;b=6}', 'invalid_key') as a") == [{"a": 0}]
-            assert clique.make_query("select YSONKey('{a=5;b={c=4}}', 'b', 'c', 'invalid_key') as a") == [{"a": ""}]
-            assert clique.make_query("select YSONType('{a=5}', 'invalid_key') as a") == [{"a": "Null"}]
-            assert clique.make_query("select YSONExtractInt('{a=5;b=[5; 4; 3]}', 'b', 100500) as a") == [{"a": 0}]
-            assert clique.make_query("select YSONExtractUInt('{a=5;b=[5; 4; 3]}', 'b', -100500) as a") == [{"a": 0}]
-            assert clique.make_query("select YSONExtractFloat('[1; 2; 4.4]', 42) as a") == [{"a": 0.0}]
-            assert clique.make_query("select YSONExtractBool('[%true; %false]', 10) as a") == [{"a": 0}]
-            assert clique.make_query("select YSONExtractString('[true; false]', 10) as a") == [{"a": ""}]
-            assert clique.make_query("select YSONExtractString('{a=true; b=false}', 'invalid_key') as a") == [{"a": ""}]
-            assert clique.make_query("select YSONExtract('{a=5;b=[5; 4; 3]}', 'invalid_key', 'Array(Int64)') as a") == [
-                {"a": []}
-            ]
-            assert (
-                clique.make_query("select YSONExtractKeysAndValues('[{a=5};{a=5;b=6;c=10}]', 2, 10, 'Int8') as a")[0][
-                    "a"
-                ]
-                == []
-            )
-            assert clique.make_query("select YSONExtractRaw('[{a=5};{a=5;b=6;c=10}]', 2, 1) as a") == [{"a": ""}]
-
-            assert clique.make_query("select YSONExtractString('{Invalid_YSON') as a") == [{"a": ""}]
-
-    @authors("ivanzhukov", "max42")
-    def test_old_chunk_schema(self):
-        # CHYT-256.
-        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        create(
-            "table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "int64"}]}
-        )
-        write_table(f"{self.tmp_path}/t1", [{"a": 1}])
-        merge(in_=[f"{self.tmp_path}/t1"], out=f"{self.tmp_path}/t2", mode="ordered")
-
-        with Clique(1) as clique:
-            assert clique.make_query(f'select b from "{self.tmp_path}/t2"') == [{"b": None}]
-
     @authors("ivanzhukov", "max42")
     def test_nothing(self):
         with Clique(5):
             pass
-
-    @authors("ivanzhukov", "max42")
-    def test_any_empty_result(self):
-        # CHYT-338, CHYT-246.
-        create(
-            "table",
-            f"{self.tmp_path}/t",
-            attributes={
-                "schema": [
-                    {"name": "key", "type": "int64", "sort_order": "ascending"},
-                    {"name": "value", "type": "string"},
-                ]
-            },
-        )
-        write_table(f"{self.tmp_path}/t", [{"key": 1, "value": "a"}])
-
-        with Clique(1) as clique:
-            assert clique.make_query(f"select any(value) from `{self.tmp_path}/t` where key = 2") == [{"any(value)": None}]
-
-    @authors("ivanzhukov", "max42")
-    def test_constants(self):
-        # CHYT-400.
-        create(
-            "table",
-            f"{self.tmp_path}/t",
-            attributes={"schema": [{"name": "key", "type": "int64"}, {"name": "value", "type": "string"}]},
-        )
-        write_table(f"{self.tmp_path}/t", [{"key": 1, "value": "a"}])
-
-        with Clique(1) as clique:
-            assert clique.make_query(f"select 1 from `{self.tmp_path}/t`") == [{"1": 1}]
-
-    @authors("ivanzhukov", "max42")
-    def test_group_by(self):
-        # CHYT-401.
-        create(
-            "table",
-            f"{self.tmp_path}/t",
-            attributes={"schema": [{"name": "key", "type": "int64"}, {"name": "value", "type": "int64"}]},
-        )
-        write_table(
-            f"{self.tmp_path}/t", [{"key": 1, "value": 3}, {"key": 2, "value": 1}, {"key": 1, "value": 2}, {"key": 2, "value": 5}]
-        )
-
-        with Clique(1) as clique:
-            assert clique.make_query(f"select key, min(value), max(value) from `{self.tmp_path}/t` group by key order by key") == [
-                {"key": 1, "min(value)": 2, "max(value)": 3},
-                {"key": 2, "min(value)": 1, "max(value)": 5},
-            ]
-
-    @authors("ivanzhukov", "dakovalkov")
-    @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
-    def test_virtual_columns(self, optimize_for):
-        for i in range(4):
-            table_path = f"{self.tmp_path}/t{{}}".format(i)
-            create(
-                "table",
-                table_path,
-                attributes={
-                    "schema": [
-                        {"name": "key", "type": "int64", "sort_order": "ascending"},
-                    ],
-                    "optimize_for": optimize_for,
-                },
-            )
-            write_table(
-                table_path, [{"key": i}]
-            )
-
-        with Clique(1) as clique:
-            # Virtual columns are not visible via 'select *' and 'describe'.
-            assert clique.make_query(f"select * from `{self.tmp_path}/t0`") == [{"key": 0}]
-            query = f"select * from concatYtTables('{self.tmp_path}/t0', '{self.tmp_path}/t1', '{self.tmp_path}/t2', '{self.tmp_path}/t3') order by key"
-            assert clique.make_query(query) == [{"key": index} for index in range(4)]
-            assert len(clique.make_query(f"describe `{self.tmp_path}/t0`")) == 1
-            assert len(clique.make_query(f"describe concatYtTables('{self.tmp_path}/t0', '{self.tmp_path}/t1')")) == 1
-
-            def get_table_virtual_values(index):
-                return {
-                    "$table_index": index,
-                    "$table_path": f"{self.tmp_path}/t{{}}".format(index),
-                    "$table_name": "t{}".format(index),
-                }
-
-            def get_table_content(index):
-                result = get_table_virtual_values(index)
-                result["key"] = index
-                return result
-
-            query = f"select *, $table_index, $table_path, $table_name from `{self.tmp_path}/t0`"
-            assert clique.make_query(query) == [get_table_content(0)]
-            query = f'''
-                select *, $table_index, $table_path, $table_name
-                from concatYtTables('{self.tmp_path}/t0', '{self.tmp_path}/t1', '{self.tmp_path}/t2', '{self.tmp_path}/t3') order by key
-            '''
-            assert clique.make_query(query) == [get_table_content(index) for index in range(4)]
-
-            # Select only virtual values.
-            query = f'''
-                select $table_index, $table_path, $table_name
-                from concatYtTables('{self.tmp_path}/t0', '{self.tmp_path}/t1', '{self.tmp_path}/t2', '{self.tmp_path}/t3') order by key
-            '''
-            assert clique.make_query(query) == [get_table_virtual_values(index) for index in range(4)]
-
-            # Join on virtual column.
-            # XXX(dakovalkov): this does not work (https://github.com/ClickHouse/ClickHouse/issues/17860).
-            # query = '''
-            #     select * from concatYtTables("//tmp/t0", "//tmp/t1") as a
-            #     global join "//tmp/t2" as b
-            #     using $table_index
-            # '''
-            # assert sorted(clique.make_query(query)) == [
-            #     {"key": 0, "b.key": 2},
-            # ]
-
-            query = f'''
-                select * from concatYtTables("{self.tmp_path}/t0", "{self.tmp_path}/t1") as a
-                global join (select *, $table_index from concatYtTables("{self.tmp_path}/t2", "{self.tmp_path}/t3")) as b
-                using $table_index order by key
-            '''
-            # TODO(buyval01): 24.8 CH QueryAnalyzer resolve asterisk matcher including virtual column
-            assert clique.make_query(query) == [
-                {"$table_index": 0, "key": 0, "b.key": 2},
-                {"$table_index": 1, "key": 1, "b.key": 3},
-            ]
 
             # TODO(dakovalkov): This should not work since virtual columns are not key columns,
             # but the error is strange.
@@ -2011,30 +1248,6 @@ class TestClickHouseCommon(ClickHouseTestBase):
             with raises_yt_error(code=QueryFailedError):
                 clique.make_query("select 1 as a", headers={"User-Agent": "banned_user_agent"})
 
-    @authors("ivanzhukov", "dakovalkov")
-    def test_result_limits(self):
-        create("table", f"{self.tmp_path}/t_in", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        create("table", f"{self.tmp_path}/t_out", attributes={"schema": [{"name": "a", "type": "int64"}]})
-
-        # Create several chunks because result limits are block-based.
-        row_count = 5
-        for i in range(row_count):
-            write_table(f"<append=%true>{self.tmp_path}/t_in", [{"a": i}])
-
-        with Clique(1) as clique:
-            select_query = f'select * from "{self.tmp_path}/t_in"'
-            insert_query = f'insert into "<append=%false>{self.tmp_path}/t_out" ' + select_query
-
-            def check_with_castom_settings(settings):
-                # CH adds +1 to the result limits, so it actually can return 2 rows if the limit is 1.
-                assert 1 <= len(clique.make_query(select_query, settings=settings)) <= 2
-                # Limits should not be applied for 'insert' queries.
-                clique.make_query(insert_query, settings=settings)
-                assert get(f"{self.tmp_path}/t_out/@row_count") == row_count
-
-            check_with_castom_settings({"max_result_rows": 1, "result_overflow_mode": "break"})
-            check_with_castom_settings({"max_result_bytes": 1, "result_overflow_mode": "break"})
-
     @authors("ivanzhukov", "gudqeit")
     def test_query_sampling(self):
         patch = {
@@ -2074,18 +1287,6 @@ class TestClickHouseCommon(ClickHouseTestBase):
 
             remove(f"{self.tmp_path}/t")
             wait(lambda: hc.get() == 0)
-
-    @authors("ivanzhukov", "dakovalkov")
-    def test_wait_end_of_query(self):
-        with Clique(1) as clique:
-            query = "select * from numbers({})"
-            settings = {
-                "wait_end_of_query": 1,
-                "buffer_size": 1024 ** 2,
-            }
-            # NB: Should fail since buffer_size is exceeded and temporary data disk space limit is 128 Mb.
-            with raises_yt_error(code=QueryFailedError):
-                clique.make_query(query.format(1000 * 1000 * 1000), settings=settings, verbose=False)
 
     @authors("ivanzhukov", "dakovalkov")
     @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
@@ -3165,6 +2366,791 @@ class TestClickHouseWithMasterCache(ClickHouseTestBase):
                               settings=settings)
             for instance in instances:
                 assert clique.make_direct_query(instance, f'exists "{self.tmp_path}/t2"') == [{"result": 1}]
+
+
+class TestClickHouseCommonSharedClique(ClickHouseTestBaseWithSharedClique):
+    NUM_TEST_PARTITIONS = 4
+    DELTA_NODE_CONFIG = TestClickHouseCommon.DELTA_NODE_CONFIG
+
+    DATE_MAX = 49673
+    DATETIME_MAX = DATE_MAX * 86400
+    TIMESTAMP_MAX = DATETIME_MAX * 1000000
+    INTERVAL_MAX = TIMESTAMP_MAX
+    INTERVAL_MIN = -TIMESTAMP_MAX
+    DATE32_MAX = 53375808
+    DATE32_MIN = -DATE32_MAX - 1
+    DATETIME64_MAX = DATE32_MAX * 86400
+    DATETIME64_MIN = DATE32_MIN * 86400
+    TIMESTAMP64_MAX = DATETIME64_MAX * 1000000
+    TIMESTAMP64_MIN = DATETIME64_MIN * 1000000
+    INTERVAL64_MAX = TIMESTAMP64_MAX - TIMESTAMP64_MIN + 1
+    INTERVAL64_MIN = -INTERVAL64_MAX
+
+    @authors("ivanzhukov", "evgenstf", "dakovalkov")
+    def test_yson_extract_raw_functions(self, clique):
+        def convert_yson(s, format='binary'):
+            return yson.dumps(yson.loads(s.encode()), yson_format=format).decode()
+
+        assert clique.make_query('select YSONExtractArrayRaw(\'["a";0;[1;2;3];{a=10}]\') as a, toTypeName(a) as t') == [
+            {
+                "a": [
+                    convert_yson('"a"'),
+                    convert_yson('0'),
+                    convert_yson('[1;2;3]'),
+                    convert_yson('{a=10}'),
+                ],
+                "t": "Array(String)"
+            },
+        ]
+        assert clique.make_query('select YSONExtractKeysAndValuesRaw(\'{a={b=3};b=[1;2;[20]];c=test}\') as a, toTypeName(a) as t') == [
+            {
+                "a": [
+                    ["a", convert_yson("{b=3}")],
+                    ["b", convert_yson("[1;2;[20]]")],
+                    ["c", convert_yson("test")],
+                ],
+                "t": "Array(Tuple(String, String))",
+            },
+        ]
+
+    @authors("ivanzhukov", "evgenstf")
+    def test_not_table_in_query(self, clique):
+        table_schema = [{"name": "value", "type": "int64"}]
+        create("table", f"{self.tmp_path}/test_table", attributes={"schema": table_schema})
+        write_table(f"{self.tmp_path}/test_table", [{"value": 1}])
+
+        # TODO(evgenstf): CHYT-112 - use error code instead of the substring
+        with raises_yt_error("point to attributes"):
+            clique.make_query(f'select * from "{self.tmp_path}/test_table/@schema"')
+
+    @authors("ivanzhukov", "max42")
+    def test_aggregation_with_multiple_string_columns(self, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/t",
+            attributes={
+                "schema": [
+                    {"name": "key1", "type": "string"},
+                    {"name": "key2", "type": "string"},
+                    {"name": "value", "type": "int64"},
+                ]
+            },
+        )
+        for i in range(5):
+            write_table(
+                f"<append=%true>{self.tmp_path}/t",
+                [{"key1": "dream", "key2": "theater", "value": i * 5 + j} for j in range(5)],
+            )
+        total = 24 * 25 // 2
+
+        result = clique.make_query(f'select key1, key2, sum(value) from "{self.tmp_path}/t" group by key1, key2')
+        assert result == [{"key1": "dream", "key2": "theater", "sum(value)": total}]
+
+    @authors("ivanzhukov", "a-dyu")
+    def test_having_group_by_null(self, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/t",
+            attributes={
+                "schema": [
+                    {"name": "key1", "type": "string"},
+                    {"name": "key2", "type": "string"},
+                ]
+            },
+        )
+        for i in range(5):
+            write_table(
+                f"<append=%true>{self.tmp_path}/t",
+                [{"key1": str(i), "key2": str(i * i)} for i in range(5)],
+            )
+
+        result = clique.make_query(f"select k, count(*) from '{self.tmp_path}/t' group by null as k having k is not null")
+        assert result == []
+
+    @authors("ivanzhukov", "evgenstf")
+    def test_concat_tables_filter_range(self, clique):
+        create("map_node", f"{self.tmp_path}/test_dir")
+        for table_index in range(1, 7):
+            create(
+                "table",
+                f"{self.tmp_path}/test_dir/table_" + str(table_index),
+                attributes={"schema": [{"name": "i", "type": "int64"}]},
+                )
+            write_table(f"{self.tmp_path}/test_dir/table_" + str(table_index), [{"i": table_index}])
+        assert clique.make_query(
+            f"select * from concatYtTablesRange('{self.tmp_path}/test_dir', 'table_2', 'table_5') order by i"
+        ) == [{"i": 2}, {"i": 3}, {"i": 4}, {"i": 5}]
+
+    @authors("ivanzhukov", "evgenstf")
+    def test_concat_tables_filter_regexp(self, clique):
+        create("map_node", f"{self.tmp_path}/test_dir")
+        create("table", f"{self.tmp_path}/test_dir/t1", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/test_dir/table_2", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/test_dir/table_3", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/test_dir/table_4", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/test_dir/table_5", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/test_dir/t6", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/test_dir/t1", [{"i": 1}])
+        write_table(f"{self.tmp_path}/test_dir/table_2", [{"i": 2}])
+        write_table(f"{self.tmp_path}/test_dir/table_3", [{"i": 3}])
+        write_table(f"{self.tmp_path}/test_dir/table_4", [{"i": 4}])
+        write_table(f"{self.tmp_path}/test_dir/table_5", [{"i": 5}])
+        write_table(f"{self.tmp_path}/test_dir/t6", [{"i": 6}])
+        assert clique.make_query(f"select * from concatYtTablesRegexp('{self.tmp_path}/test_dir', 'table_*') order by i") == [
+            {"i": 2},
+            {"i": 3},
+            {"i": 4},
+            {"i": 5},
+        ]
+
+    @authors("ivanzhukov", "evgenstf")
+    def test_concat_tables_filter_like(self, clique):
+        create("map_node", f"{self.tmp_path}/test_dir")
+        create("table", f"{self.tmp_path}/test_dir/t1", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/test_dir/table_3", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/test_dir/table.3", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/test_dir/table.4", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/test_dir/table_4", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/test_dir/t6", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/test_dir/t1", [{"i": 1}])
+        write_table(f"{self.tmp_path}/test_dir/table_3", [{"i": 2}])
+        write_table(f"{self.tmp_path}/test_dir/table.3", [{"i": 3}])
+        write_table(f"{self.tmp_path}/test_dir/table.4", [{"i": 4}])
+        write_table(f"{self.tmp_path}/test_dir/table_4", [{"i": 5}])
+        write_table(f"{self.tmp_path}/test_dir/t6", [{"i": 6}])
+        assert clique.make_query(f"select * from concatYtTablesLike('{self.tmp_path}/test_dir', 'table.*') order by i") == [
+            {"i": 3},
+            {"i": 4},
+        ]
+
+    @authors("ivanzhukov", "max42")
+    def test_concat_tables_inside_link(self, clique):
+        create("map_node", f"{self.tmp_path}/dir")
+        create("link", f"{self.tmp_path}/link", attributes={"target_path": f"{self.tmp_path}/dir"})
+        create("table", f"{self.tmp_path}/link/t1", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/link/t2", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/link/t1", [{"i": 0}])
+        write_table(f"{self.tmp_path}/link/t2", [{"i": 1}])
+        assert len(clique.make_query(f"select * from concatYtTablesRange('{self.tmp_path}/link')")) == 2
+
+    @authors("ivanzhukov", "a-dyu")
+    def test_group_by_constant(self, clique):
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t1", [{"i": 1}, {"i": 2}, {"i": 3}])
+        assert clique.make_query(f"select i as res1, 90 as res2 from '{self.tmp_path}/t1' group by res1, res2") == [{"res1": 1, "res2": 90}, {"res1": 2, "res2": 90}, {"res1": 3, "res2": 90}]
+
+    @authors("ivanzhukov", "dakovalkov")
+    def test_convert_yson(self, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/table",
+            attributes={"schema": [{"name": "i", "type": "any"}, {"name": "fmt", "type": "string"}]},
+        )
+        value1 = 1
+        value2 = [1, 2]
+        value3 = {"key": "value"}
+        write_table(
+            f"{self.tmp_path}/table",
+            [
+                {"i": value1, "fmt": "binary"},
+                {"i": value2, "fmt": "pretty"},
+                {"i": value3, "fmt": "text"},
+                {"i": None, "fmt": "text"},
+            ],
+        )
+        value = {"key": [1, 2]}
+        func = "ConvertYson('" + yson.dumps(value, yson_format="text").decode() + "', 'pretty')"
+        assert clique.make_query("select " + func) == [{func: yson.dumps(value, yson_format="pretty").decode()}]
+        func = "ConvertYson(NULL, 'text')"
+        assert clique.make_query("select " + func) == [{func: None}]
+        func = "ConvertYson(i, 'text')"
+        assert clique.make_query("select " + func + f' from "{self.tmp_path}/table"') == [
+            {func: yson.dumps(value1, yson_format="text").decode()},
+            {func: yson.dumps(value2, yson_format="text").decode()},
+            {func: yson.dumps(value3, yson_format="text").decode()},
+            {func: None},
+        ]
+        func = "ConvertYson(i, fmt)"
+        assert clique.make_query("select " + func + f' from "{self.tmp_path}/table"') == [
+            {func: yson.dumps(value1, yson_format="binary").decode()},
+            {func: yson.dumps(value2, yson_format="pretty").decode()},
+            {func: yson.dumps(value3, yson_format="text").decode()},
+            {func: None},
+        ]
+        with raises_yt_error(code=QueryFailedError):
+            clique.make_query("select ConvertYson('{key=[1;2]}', NULL)")
+        with raises_yt_error(code=QueryFailedError):
+            clique.make_query("select ConvertYson('{key=[1;2]}', 'xxx')")
+        with raises_yt_error(code=QueryFailedError):
+            clique.make_query("select ConvertYson('{{{{', 'binary')")
+        with raises_yt_error(code=QueryFailedError):
+            clique.make_query("select ConvertYson(1, 'text')")
+
+    @authors("ivanzhukov", "dakovalkov")
+    def test_unescaped_yson(self, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/table",
+            attributes={"schema": [{"name": "i", "type": "any"}, {"name": "fmt", "type": "string"}]},
+        )
+
+        value1 = ["test", "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ\nабвгдежзийклмнопрстуфхцчшщъыьэюя\n"]
+        # yson.dumps does not support our unescaped formats, so hard code it :(
+        value1_dumped = '["test";"АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ\\nабвгдежзийклмнопрстуфхцчшщъыьэюя\\n";]'.encode()
+        assert yson.loads(value1_dumped) == value1
+        assert yson.dumps(value1, 'text') != value1_dumped
+
+        value2 = {"key": "\\знач\rение\""}
+        value2_dumped = ('{\n' + '    "key" = "\\\\знач\\rение\\\"";\n' + '}').encode()
+        assert yson.loads(value2_dumped) == value2
+        assert yson.dumps(value2, 'pretty') != value2_dumped
+
+        write_table(
+            f"{self.tmp_path}/table",
+            [
+                {"i": value1, "fmt": "unescaped_text"},
+                {"i": value2, "fmt": "unescaped_pretty"},
+                {"i": None, "fmt": "unescaped_text"},
+            ],
+        )
+        result = clique.make_query(f'''select ConvertYson(i, fmt) as a from "{self.tmp_path}/table" ''')
+        for row in result:
+            if row["a"] is not None:
+                row["a"] = row["a"].encode('utf-8')
+
+        assert result == [
+            {"a": value1_dumped},
+            {"a": value2_dumped},
+            {"a": None},
+        ]
+
+    @authors("ivanzhukov", "dakovalkov")
+    def test_exists_table(self, clique):
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        assert clique.make_query(f'exists table "{self.tmp_path}/t1"') == [{"result": 1}]
+        # Table doesn't exist.
+        assert clique.make_query(f'exists table "{self.tmp_path}/t123456"') == [{"result": 0}]
+        # Not a table.
+        with raises_yt_error(code=QueryFailedError):
+            clique.make_query('exists table "//sys"')
+
+    @authors("ivanzhukov", "dakovalkov", "buyval01")
+    def test_date_types(self, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/t1",
+            attributes={
+                "schema": [
+                    {"name": "datetime", "type": "datetime"},
+                    {"name": "datetime64", "type": "datetime64"},
+                    {"name": "date", "type": "date"},
+                    {"name": "date32", "type": "date32"},
+                    {"name": "timestamp", "type": "timestamp"},
+                    {"name": "timestamp64", "type": "timestamp64"},
+                    {"name": "interval_", "type": "interval"},
+                    {"name": "interval64_", "type": "interval64"},
+                ]
+            },
+        )
+        write_table(
+            f"{self.tmp_path}/t1",
+            [
+                {
+                    "datetime": 1,
+                    "datetime64": -1,
+                    "date": 2,
+                    "date32": -2,
+                    "timestamp": 3,
+                    "timestamp64": -3,
+                    "interval_": 4,
+                    "interval64_": -4,
+                },
+            ],
+        )
+        assert get_schema_from_description(clique.make_query(f'describe "{self.tmp_path}/t1"')) == [
+            {"name": "datetime", "type": "Nullable(DateTime)"},
+            {"name": "datetime64", "type": "Nullable(DateTime64(0))"},
+            {"name": "date", "type": "Nullable(Date)"},
+            {"name": "date32", "type": "Nullable(Date32)"},
+            {"name": "timestamp", "type": "Nullable(DateTime64(6))"},
+            {"name": "timestamp64", "type": "Nullable(DateTime64(6))"},
+            {"name": "interval_", "type": "Nullable(IntervalMicrosecond)"},
+            {"name": "interval64_", "type": "Nullable(IntervalMicrosecond)"},
+        ]
+        assert clique.make_query(
+            "select "
+            "toTimeZone(datetime, 'UTC') as datetime"
+            ", toTimeZone(datetime64, 'UTC') as datetime64"
+            ", date"
+            ", date32"
+            ", toTimeZone(timestamp, 'UTC') as timestamp"
+            ", toTimeZone(timestamp64, 'UTC') as timestamp64"
+            ", interval_"
+            ", interval64_"
+            f" from \"{self.tmp_path}/t1\""
+        ) == [
+            {
+                "datetime": "1970-01-01 00:00:01",
+                "datetime64": "1969-12-31 23:59:59",
+                "date": "1970-01-03",
+                "date32": "1969-12-30",
+                "timestamp": "1970-01-01 00:00:00.000003",
+                "timestamp64": "1969-12-31 23:59:59.999997",
+                "interval_": 4,
+                "interval64_": -4,
+            }
+        ]
+        clique.make_query(f'create table "{self.tmp_path}/t2" engine YtTable() as select * from "{self.tmp_path}/t1"')
+        assert get_schema_from_description(get(f"{self.tmp_path}/t2/@schema")) == [
+            {"name": "datetime",    "type": "datetime"},
+            {"name": "datetime64",  "type": "datetime64"},
+            {"name": "date",        "type": "date"},
+            {"name": "date32",      "type": "date32"},
+            # Note: writing timestamp column back generates a column with timestamp64 type
+            {"name": "timestamp",   "type": "timestamp64"},
+            {"name": "timestamp64", "type": "timestamp64"},
+            # Note: writing interval column back generates a column with interval64 type
+            {"name": "interval_",   "type": "interval64"},
+            {"name": "interval64_", "type": "interval64"},
+        ]
+        assert read_table(f"{self.tmp_path}/t1") == read_table(f"{self.tmp_path}/t2")
+
+    @authors("ivanzhukov", "buyval01")
+    def test_date_types_bounds(self, clique):
+        types = [
+            "date",
+            "date32",
+            "datetime",
+            "datetime64",
+            "timestamp",
+            "timestamp64",
+            "interval",
+            "interval64",
+        ]
+        create(
+            "table",
+            f"{self.tmp_path}/t",
+            attributes={
+                "schema": [{"name": type, "type": type} for type in types],
+            }
+        )
+
+        query = f"insert into `{self.tmp_path}/t`({{}}) values ({{}})"
+
+        def expect_error(type, value):
+            with raises_yt_error(code=QueryFailedError):
+                clique.make_query(query.format(type, value))
+                # auxilary asserts if something went wrong to see what was inserted
+                rows = read_table(f"{self.tmp_path}/t")
+                assert len(rows) == 1
+                assert rows[-1][type] is None
+
+        def expect_value_shrink(type, value):
+            clique.make_query(query.format(type, value))
+            rows = read_table(f"{self.tmp_path}/t")
+            assert len(rows) == 1
+            inserted_value = rows[0][type]
+            assert abs(value) > abs(inserted_value)
+            clique.make_query(f'truncate table  `{self.tmp_path}/t`')
+
+        # Date in CH and YT is unsigned, so it has only upper bound
+        expect_error("date", self.DATE_MAX)
+
+        # The CH Data32 type has narrower value bounds than YT.
+        # Anything outside these bounds is rounded up to them
+        expect_value_shrink("date32", self.DATE32_MIN - 1)
+        expect_value_shrink("date32", self.DATE32_MAX)
+
+        # Datetime in CH and YT is unsigned, so it has only upper bound
+        expect_error("datetime", self.DATETIME_MAX)
+
+        expect_error("datetime64", self.DATETIME64_MIN - 1)
+        expect_error("datetime64", self.DATETIME64_MAX)
+
+        # YT timestamp is unsigned, but corresponding CH type is signed
+        expect_error("timestamp", -1)
+        expect_error("timestamp", self.TIMESTAMP_MAX)
+
+        expect_error("timestamp64", self.TIMESTAMP64_MIN - 1)
+        expect_error("timestamp64", self.TIMESTAMP64_MAX)
+
+        expect_error("interval", self.INTERVAL_MIN)
+        expect_error("interval", self.INTERVAL_MAX)
+
+        expect_error("interval64", self.INTERVAL64_MIN)
+        expect_error("interval64", self.INTERVAL64_MAX)
+
+        # Сheck that inserting values that satisfy the boundary does not cause errors
+        query = f"insert into `{self.tmp_path}/t` values ({{}})"
+        # min values
+        clique.make_query(query.format(', '.join(map(str, [
+            0,
+            self.DATE32_MIN,
+            0,
+            self.DATETIME64_MIN,
+            0,
+            self.TIMESTAMP64_MIN,
+            self.INTERVAL_MIN + 1,
+            self.INTERVAL64_MIN + 1,
+        ]))))
+        # max values
+        clique.make_query(query.format(', '.join(map(str, [
+            self.DATE_MAX - 1,
+            self.DATE32_MAX - 1,
+            self.DATETIME_MAX - 1,
+            self.DATETIME64_MAX - 1,
+            self.TIMESTAMP_MAX - 1,
+            self.TIMESTAMP64_MAX - 1,
+            self.INTERVAL_MAX - 1,
+            self.INTERVAL64_MAX - 1,
+        ]))))
+        query = f"select * from '{self.tmp_path}/t'"
+        assert clique.make_query_and_validate_read_row_count(query, exact=2)
+
+    @authors("ivanzhukov", "a-dyu")
+    def test_tz_dates(self, clique):
+        types = [
+            {
+                "name": "TzDate",
+                "bytes": 2,
+                "min": 0,
+                "max": self.DATE_MAX - 1},
+            {
+                "name": "TzDatetime",
+                "bytes": 4,
+                "min": 0,
+                "max": self.DATETIME_MAX - 1,
+            },
+            {
+                "name": "TzTimestamp",
+                "bytes": 8,
+                "min": 0,
+                "max": self.TIMESTAMP_MAX - 1,
+            },
+            {
+                "name": "TzDate32",
+                "bytes": 4,
+                "min": -25567,
+                "max": 47482,
+            },
+            {
+                "name": "TzDatetime64",
+                "bytes": 8,
+                "min": self.DATETIME64_MIN,
+                "max": self.DATETIME64_MAX - 1,
+            },
+            {
+                "name": "TzTimestamp64",
+                "bytes": 8,
+                "min": self.TIMESTAMP64_MIN,
+                "max": self.TIMESTAMP64_MAX - 1,
+            },
+        ]
+        create(
+            "table",
+            f"{self.tmp_path}/t",
+            attributes={
+                "schema": [{"name": t["name"], "type": t["name"]} for t in types],
+                "optimize_for": "lookup",
+            },
+        )
+
+        def timestamp_to_tz(timestamp, zone, t):
+            signed = t["min"] < 0
+            timestamp_bytes = bytearray(timestamp.to_bytes(t["bytes"], byteorder="big", signed=signed))
+            if signed:
+                timestamp_bytes[0] ^= 0x80
+            zone_bytes = zone.to_bytes(2, byteorder="big", signed=False)
+            return bytes(timestamp_bytes) + zone_bytes
+
+        tzEuropeMoscow = 1
+        arr = []
+        arr.append({t["name"]: timestamp_to_tz(t["min"], tzEuropeMoscow, t) for t in types})
+        arr.append({t["name"]: timestamp_to_tz(1, tzEuropeMoscow, t) for t in types})
+        arr.append({t["name"]: timestamp_to_tz(t["max"], tzEuropeMoscow, t) for t in types})
+
+        expected = [
+            {
+                "TzDate": "1970-01-01",
+                "TzDatetime": "1970-01-01 03:00:00",
+                "TzTimestamp": "1970-01-01 03:00:00.000000",
+                "TzDate32": "1900-01-01",
+                "TzDatetime64": "1900-01-01 00:00:00",
+                "TzTimestamp64": "1900-01-01 00:00:00.000000",
+            },
+            {
+                "TzDate": "1970-01-02",
+                "TzDatetime": "1970-01-01 03:00:01",
+                "TzTimestamp": "1970-01-01 03:00:00.000001",
+                "TzDate32": "1970-01-02",
+                "TzDatetime64": "1970-01-01 03:00:01",
+                "TzTimestamp64": "1970-01-01 03:00:00.000001",
+            },
+            {
+                "TzDate": "2105-12-31",
+                "TzDate32": "2100-01-01",
+                "TzDatetime": "2106-01-01 02:59:59",
+                "TzDatetime64": "2299-12-31 23:59:59",
+                "TzTimestamp": "2106-01-01 02:59:59.999999",
+                "TzTimestamp64": "2299-12-31 23:59:59.999999",
+            },
+        ]
+
+        write_table(f"{self.tmp_path}/t", arr)
+        assert clique.make_query(f"select * from `{self.tmp_path}/t`") == expected
+
+        clique.make_query(f"insert into `<append=%false>{self.tmp_path}/t` select * from `{self.tmp_path}/t`")
+
+        assert clique.make_query(f"select * from `{self.tmp_path}/t`") == expected
+
+        clique.make_query(f"create table `{self.tmp_path}/t1` engine=YtTable() as select * from `{self.tmp_path}/t`")
+
+        assert clique.make_query(f"select * from `{self.tmp_path}/t1`") == expected
+
+    @authors("ivanzhukov", "dakovalkov")
+    def test_yson_extract(self, clique):
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "any"}]})
+        write_table(f"{self.tmp_path}/t", [{"a": {"a": {"b": "val", "c": 12}}}])
+
+        assert clique.make_query("select YSONHas('{a=5;b=6}', 'a') as a") == [{"a": 1}]
+        assert clique.make_query("select YSONHas('{a=5;b=6}', 'c') as a") == [{"a": 0}]
+        assert clique.make_query("select YSONHas('{a=5;b=[5; 4; 3]}', 'b', 1) as a") == [{"a": 1}]
+
+        assert clique.make_query("select YSONLength('{a=5;b=6}') as a") == [{"a": 2}]
+        assert clique.make_query("select YSONLength('{a=5;b=[5; 4; 3]}', 'b') as a") == [{"a": 3}]
+
+        assert clique.make_query("select YSONKey('{a=5;b={c=4}}', 'b', 'c') as a") == [{"a": "c"}]
+
+        assert clique.make_query("select YSONType('{a=5}') as a") == [{"a": "Object"}]
+        assert clique.make_query("select YSONType('[1; 3; 4]') as a") == [{"a": "Array"}]
+        assert clique.make_query("select YSONType('{a=5;b=4}', 'b') as a") == [{"a": "Int64"}]
+
+        assert clique.make_query("select YSONExtractInt('{a=5;b=[5; 4; 3]}', 'b', 1) as a") == [{"a": 5}]
+
+        assert clique.make_query("select YSONExtractUInt('{a=5;b=[5; 4; 3]}', 'b', 1) as a") == [{"a": 5}]
+
+        assert clique.make_query("select YSONExtractFloat('[1; 2; 4.4]', 3) as a") == [{"a": 4.4}]
+
+        assert clique.make_query("select YSONExtractBool('[%true; %false]', 1) as a") == [{"a": 1}]
+        assert clique.make_query("select YSONExtractBool('[%true; %false]', 2) as a") == [{"a": 0}]
+
+        assert clique.make_query("select YSONExtractString('[true; false]', 1) as a") == [{"a": "true"}]
+        assert clique.make_query("select YSONExtractString('{a=true; b=false}', 'b') as a") == [{"a": "false"}]
+        assert clique.make_query("select YSONExtractString('{a=#}', 'a') as a") == [{"a": ""}]
+
+        assert clique.make_query("select YSONExtract('{a=5;b=[5; 4; 3]}', 'b', 'Array(Int64)') as a") == [
+            {"a": [5, 4, 3]}
+        ]
+
+        assert sorted(
+            clique.make_query("select YSONExtractKeysAndValues('[{a=5};{a=5;b=6;c=10}]', 2, 'Int8') as a")[0]["a"]
+        ) == [["a", 5], ["b", 6], ["c", 10]]
+
+        assert yson.loads(clique.make_query("select YSONExtractRaw('[{a=5};{a=5;b=6;c=10}]', 2) as a")
+                          [0]["a"].encode()) == {
+            "a": 5,
+            "b": 6,
+            "c": 10,
+        }
+
+        assert clique.make_query(f"select YSONExtractString(a, 'a', 'c') as v from '{self.tmp_path}/t'") == [{"v": "12"}]
+        assert clique.make_query(f"select YSONExtractString(YSONExtractRaw(a, 'a'), 'b') as v from '{self.tmp_path}/t'") == [{"v": "val"}]
+
+    @authors("ivanzhukov", "dakovalkov")
+    def test_yson_extract_invalid(self, clique):
+        assert clique.make_query("select YSONLength('{a=5;b=6}', 'invalid_key') as a") == [{"a": 0}]
+        assert clique.make_query("select YSONKey('{a=5;b={c=4}}', 'b', 'c', 'invalid_key') as a") == [{"a": ""}]
+        assert clique.make_query("select YSONType('{a=5}', 'invalid_key') as a") == [{"a": "Null"}]
+        assert clique.make_query("select YSONExtractInt('{a=5;b=[5; 4; 3]}', 'b', 100500) as a") == [{"a": 0}]
+        assert clique.make_query("select YSONExtractUInt('{a=5;b=[5; 4; 3]}', 'b', -100500) as a") == [{"a": 0}]
+        assert clique.make_query("select YSONExtractFloat('[1; 2; 4.4]', 42) as a") == [{"a": 0.0}]
+        assert clique.make_query("select YSONExtractBool('[%true; %false]', 10) as a") == [{"a": 0}]
+        assert clique.make_query("select YSONExtractString('[true; false]', 10) as a") == [{"a": ""}]
+        assert clique.make_query("select YSONExtractString('{a=true; b=false}', 'invalid_key') as a") == [{"a": ""}]
+        assert clique.make_query("select YSONExtract('{a=5;b=[5; 4; 3]}', 'invalid_key', 'Array(Int64)') as a") == [
+            {"a": []}
+        ]
+        assert (
+            clique.make_query("select YSONExtractKeysAndValues('[{a=5};{a=5;b=6;c=10}]', 2, 10, 'Int8') as a")[0][
+                "a"
+            ]
+            == []
+        )
+        assert clique.make_query("select YSONExtractRaw('[{a=5};{a=5;b=6;c=10}]', 2, 1) as a") == [{"a": ""}]
+
+        assert clique.make_query("select YSONExtractString('{Invalid_YSON') as a") == [{"a": ""}]
+
+    @authors("ivanzhukov", "max42")
+    def test_old_chunk_schema(self, clique):
+        # CHYT-256.
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        create(
+            "table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "int64"}]}
+        )
+        write_table(f"{self.tmp_path}/t1", [{"a": 1}])
+        merge(in_=[f"{self.tmp_path}/t1"], out=f"{self.tmp_path}/t2", mode="ordered")
+
+        assert clique.make_query(f'select b from "{self.tmp_path}/t2"') == [{"b": None}]
+
+    @authors("ivanzhukov", "max42")
+    def test_any_empty_result(self, clique):
+        # CHYT-338, CHYT-246.
+        create(
+            "table",
+            f"{self.tmp_path}/t",
+            attributes={
+                "schema": [
+                    {"name": "key", "type": "int64", "sort_order": "ascending"},
+                    {"name": "value", "type": "string"},
+                ]
+            },
+        )
+        write_table(f"{self.tmp_path}/t", [{"key": 1, "value": "a"}])
+
+        assert clique.make_query(f"select any(value) from `{self.tmp_path}/t` where key = 2") == [{"any(value)": None}]
+
+    @authors("ivanzhukov", "max42")
+    def test_constants(self, clique):
+        # CHYT-400.
+        create(
+            "table",
+            f"{self.tmp_path}/t",
+            attributes={"schema": [{"name": "key", "type": "int64"}, {"name": "value", "type": "string"}]},
+        )
+        write_table(f"{self.tmp_path}/t", [{"key": 1, "value": "a"}])
+
+        assert clique.make_query(f"select 1 from `{self.tmp_path}/t`") == [{"1": 1}]
+
+    @authors("ivanzhukov", "max42")
+    def test_group_by(self, clique):
+        # CHYT-401.
+        create(
+            "table",
+            f"{self.tmp_path}/t",
+            attributes={"schema": [{"name": "key", "type": "int64"}, {"name": "value", "type": "int64"}]},
+        )
+        write_table(
+            f"{self.tmp_path}/t", [{"key": 1, "value": 3}, {"key": 2, "value": 1}, {"key": 1, "value": 2}, {"key": 2, "value": 5}]
+        )
+
+        assert clique.make_query(f"select key, min(value), max(value) from `{self.tmp_path}/t` group by key order by key") == [
+            {"key": 1, "min(value)": 2, "max(value)": 3},
+            {"key": 2, "min(value)": 1, "max(value)": 5},
+        ]
+
+    @authors("ivanzhukov", "dakovalkov")
+    @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
+    def test_virtual_columns(self, optimize_for, clique):
+        for i in range(4):
+            table_path = f"{self.tmp_path}/t{{}}".format(i)
+            create(
+                "table",
+                table_path,
+                attributes={
+                    "schema": [
+                        {"name": "key", "type": "int64", "sort_order": "ascending"},
+                    ],
+                    "optimize_for": optimize_for,
+                },
+            )
+            write_table(
+                table_path, [{"key": i}]
+            )
+
+        # Virtual columns are not visible via 'select *' and 'describe'.
+        assert clique.make_query(f"select * from `{self.tmp_path}/t0`") == [{"key": 0}]
+        query = f"select * from concatYtTables('{self.tmp_path}/t0', '{self.tmp_path}/t1', '{self.tmp_path}/t2', '{self.tmp_path}/t3') order by key"
+        assert clique.make_query(query) == [{"key": index} for index in range(4)]
+        assert len(clique.make_query(f"describe `{self.tmp_path}/t0`")) == 1
+        assert len(clique.make_query(f"describe concatYtTables('{self.tmp_path}/t0', '{self.tmp_path}/t1')")) == 1
+
+        def get_table_virtual_values(index):
+            return {
+                "$table_index": index,
+                "$table_path": f"{self.tmp_path}/t{{}}".format(index),
+                "$table_name": "t{}".format(index),
+            }
+
+        def get_table_content(index):
+            result = get_table_virtual_values(index)
+            result["key"] = index
+            return result
+
+        query = f"select *, $table_index, $table_path, $table_name from `{self.tmp_path}/t0`"
+        assert clique.make_query(query) == [get_table_content(0)]
+        query = f'''
+                select *, $table_index, $table_path, $table_name
+                from concatYtTables('{self.tmp_path}/t0', '{self.tmp_path}/t1', '{self.tmp_path}/t2', '{self.tmp_path}/t3') order by key
+            '''
+        assert clique.make_query(query) == [get_table_content(index) for index in range(4)]
+
+        # Select only virtual values.
+        query = f'''
+                select $table_index, $table_path, $table_name
+                from concatYtTables('{self.tmp_path}/t0', '{self.tmp_path}/t1', '{self.tmp_path}/t2', '{self.tmp_path}/t3') order by key
+            '''
+        assert clique.make_query(query) == [get_table_virtual_values(index) for index in range(4)]
+
+        # Join on virtual column.
+        # XXX(dakovalkov): this does not work (https://github.com/ClickHouse/ClickHouse/issues/17860).
+        # query = '''
+        #     select * from concatYtTables("//tmp/t0", "//tmp/t1") as a
+        #     global join "//tmp/t2" as b
+        #     using $table_index
+        # '''
+        # assert sorted(clique.make_query(query)) == [
+        #     {"key": 0, "b.key": 2},
+        # ]
+
+        query = f'''
+                select * from concatYtTables("{self.tmp_path}/t0", "{self.tmp_path}/t1") as a
+                global join (select *, $table_index from concatYtTables("{self.tmp_path}/t2", "{self.tmp_path}/t3")) as b
+                using $table_index order by key
+            '''
+        # TODO(buyval01): 24.8 CH QueryAnalyzer resolve asterisk matcher including virtual column
+        assert clique.make_query(query) == [
+            {"$table_index": 0, "key": 0, "b.key": 2},
+            {"$table_index": 1, "key": 1, "b.key": 3},
+        ]
+
+    @authors("ivanzhukov", "dakovalkov")
+    def test_result_limits(self, clique):
+        create("table", f"{self.tmp_path}/t_in", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/t_out", attributes={"schema": [{"name": "a", "type": "int64"}]})
+
+        # Create several chunks because result limits are block-based.
+        row_count = 5
+        for i in range(row_count):
+            write_table(f"<append=%true>{self.tmp_path}/t_in", [{"a": i}])
+
+        select_query = f'select * from "{self.tmp_path}/t_in"'
+        insert_query = f'insert into "<append=%false>{self.tmp_path}/t_out" ' + select_query
+
+        def check_with_castom_settings(settings):
+            # CH adds +1 to the result limits, so it actually can return 2 rows if the limit is 1.
+            assert 1 <= len(clique.make_query(select_query, settings=settings)) <= 2
+            # Limits should not be applied for 'insert' queries.
+            clique.make_query(insert_query, settings=settings)
+            assert get(f"{self.tmp_path}/t_out/@row_count") == row_count
+
+        check_with_castom_settings({"max_result_rows": 1, "result_overflow_mode": "break"})
+        check_with_castom_settings({"max_result_bytes": 1, "result_overflow_mode": "break"})
+
+    @authors("ivanzhukov", "dakovalkov")
+    def test_wait_end_of_query(self, clique):
+        query = "select * from numbers({})"
+        settings = {
+            "wait_end_of_query": 1,
+            "buffer_size": 1024 ** 2,
+        }
+        # NB: Should fail since buffer_size is exceeded and temporary data disk space limit is 128 Mb.
+        with raises_yt_error(code=QueryFailedError):
+            clique.make_query(query.format(1000 * 1000 * 1000), settings=settings, verbose=False)
+
+
+@enable_sequoia
+class TestClickHouseCommonSharedCliqueSequoia(TestClickHouseCommonSharedClique):
+    pass
 
 
 @enable_sequoia
