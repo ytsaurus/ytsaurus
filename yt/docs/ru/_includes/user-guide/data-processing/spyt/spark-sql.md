@@ -90,3 +90,14 @@ INSERT OVERWRITE TABLE yt.`//home/service/copy`
 ```
 
 Запросы обновления в Apache Spark не поддерживаются.
+
+## YSON как Variant и Query Tracker { #yson-as-variant }
+
+Начиная с Spark 4.0 в SPYT 2.12.0 можно читать YSON-колонки как Spark Variant. Для прямого чтения ``yt.`path` `` настройку `spark.yt.read.ysonAsVariant.enabled=true` необходимо задать при создании Spark-сессии или запуске кластера. Изменение настройки в уже созданной сессии может не повлиять на такое чтение. В Query Tracker настройка должна попасть в конфигурацию используемого SPYT-кластера.
+
+```sql
+SELECT to_json(payload) AS payload_json
+FROM yt.`//home/service/table`
+```
+
+Здесь `payload` — YSON-колонка, прочитанная как Spark Variant. Функция `to_json` возвращает JSON-строку, которую можно просмотреть в Query Tracker. Query Tracker отображает как YSON бинарные колонки с метаданными YSON, но не декодирует результат типа Spark Variant как YSON. Ограничения преобразования и пример DataFrame см. в разделе [YSON как Variant](../../../../user-guide/data-processing/spyt/thesaurus/data-types.md#yson-as-variant).
