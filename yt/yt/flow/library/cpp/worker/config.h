@@ -19,6 +19,7 @@ struct TWorkerConfig
     NBus::NTcp::TBusConfigPtr Bus;
     int MessageServiceThreads{};
     NFileStorage::TFileStorageConfigPtr FileStorage;
+    TStateCacheConfigPtr StateCache;
 
     //! Connector settings used until the controller supplies a dynamic pipeline spec.
     TDynamicControllerConnectorSpecPtr InitialControllerConnector;

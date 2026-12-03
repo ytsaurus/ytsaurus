@@ -26,6 +26,7 @@ namespace NYT::NFlow::NWorker {
 struct TJobTrackerContext
     : public TRefCounted
 {
+    TStateCacheConfigPtr StateCacheConfig;
     TNodeInfoPtr WorkerNodeInfo;
     NClient::NCache::IClientsCachePtr ClientsCache;
     NYPath::TRichYPath PipelinePath;

@@ -340,6 +340,7 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicBufferStateManagerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicMessageDistributorSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicJobTrackerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicControllerConnectorSpec);
+DECLARE_REFCOUNTED_STRUCT(TStateCacheConfig);
 DECLARE_REFCOUNTED_STRUCT(TDynamicStateCacheSpec);
 DECLARE_REFCOUNTED_STRUCT(TThroughputSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPartitioningCoordinatorSpec);
