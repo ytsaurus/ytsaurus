@@ -295,7 +295,7 @@ private:
         {
             auto deadline = TInstant::Now() + Config_->DiscoverySessionTimeout;
 
-            while (true) {
+            while (!Finished_.load()) {
                 if (TInstant::Now() > deadline) {
                     OnFinished();
                     break;
@@ -334,7 +334,7 @@ private:
                 .With("Address", address);
 
             auto channel = owner->ChannelFactory_->CreateChannel(address);
-            const auto timeout = owner->Config_->DiscoverTimeout;
+            const TDuration timeout = owner->Config_->DiscoverTimeout;
             auto request = owner->PeerDiscovery_->Discover(
                 channel,
                 address,
@@ -356,6 +356,12 @@ private:
             const std::string& address,
             const TErrorOr<TPeerDiscoveryResponse> rspOrError)
         {
+            if (Finished_.load() && rspOrError.GetCode() == NYT::EErrorCode::Timeout) {
+                // A newer session may have already registered this peer.
+                OnPeerQueried(address);
+                return;
+            }
+
             auto owner = Owner_.Lock();
             if (!owner) {
                 return;
