@@ -6,6 +6,8 @@
 
 #include <yt/yt/flow/library/cpp/tables/unittests/mock/key_visitor_states.h>
 
+#include <algorithm>
+
 namespace NYT::NFlow {
 
 using namespace NConcurrency;
@@ -49,6 +51,33 @@ protected:
             }
         }
         return n;
+    }
+
+    std::vector<TKeyRange> GetCommittedRanges(const TKeyVisitorStorePtr& store)
+    {
+        std::vector<TKeyRange> ranges;
+        for (const auto& bucket : store->GetBuckets()) {
+            for (const auto& slot : bucket.Intervals) {
+                if (slot.State == TKeyVisitorStore::EIntervalState::Committed) {
+                    ranges.push_back({slot.Interval->Lower, slot.Interval->Upper});
+                }
+            }
+        }
+
+        return UniteRanges(std::move(ranges));
+    }
+
+    std::vector<TKeyRange> GetPersistedRanges(const NTables::TInMemoryKeyVisitorStatesPtr& backend)
+    {
+        std::vector<TKeyRange> ranges;
+        auto rows = WaitFor(backend->ReadAll({.ComputationId = ComputationId}))
+            .ValueOrThrow();
+        for (const auto& [key, value] : rows) {
+            auto interval = NYTree::ConvertTo<TKeyVisitorIntervalPtr>(value);
+            ranges.push_back({interval->Lower, interval->Upper});
+        }
+
+        return UniteRanges(std::move(ranges));
     }
 };
 
@@ -144,8 +173,7 @@ TEST_F(TKeyVisitorStoreTest, SweptPassHasSweptSomething)
 }
 
 // Finalizing a pass whose coverage is already persisted has to reach the state table:
-// otherwise a restart resumes an endless pass, and Init meets a mix of final and non-final
-// rows that SeedCommitted refuses to seed.
+// otherwise a restart resumes an ordinary pass despite the finalization.
 TEST_F(TKeyVisitorStoreTest, FinalizedSweptPassSurvivesRestart)
 {
     auto backend = MakeBackend();
@@ -268,6 +296,68 @@ TEST_F(TKeyVisitorStoreTest, FinalPassSurvivesRestart)
     EXPECT_TRUE(restored->IsAllCommitted());
 }
 
+TEST_F(TKeyVisitorStoreTest, MixedPassMergeRestoresOrdinaryCoverageAndNormalizesOnSync)
+{
+    for (bool leftFinal : {false, true}) {
+        SCOPED_TRACE(leftFinal);
+        auto backend = MakeBackend();
+        const std::vector<TKeyRange> committed{MakeUintKeyRange(10, 30), MakeUintKeyRange(70, 90)};
+        for (int index = 0; index < 2; ++index) {
+            auto store = MakeStore(MakeUintKeyRange(1 + 50 * index, 51 + 50 * index), /*bucketCount*/ 1, backend);
+            WaitFor(store->Init())
+                .ThrowOnError();
+            store->StartNewPass(/*finalPass*/ index == 0 ? leftFinal : !leftFinal);
+            store->MarkBuffered(committed[index], TSystemTimestamp(100 + index));
+            store->MarkCommitted(committed[index]);
+            store->Sync(/*transaction*/ nullptr);
+        }
+
+        const auto writesBefore = backend->GetWriteCount();
+        const auto deletesBefore = backend->GetDeleteCount();
+        auto merged = MakeStore(MakeUintKeyRange(1, 101), /*bucketCount*/ 2, backend);
+        WaitFor(merged->Init())
+            .ThrowOnError();
+        EXPECT_FALSE(merged->IsCurrentPassFinal());
+        EXPECT_FALSE(merged->IsAllCommitted());
+        EXPECT_FALSE(merged->HasCurrentPassSweptNothing());
+        EXPECT_EQ(GetCommittedRanges(merged), committed);
+        for (const auto& bucket : merged->GetBuckets()) {
+            for (const auto& slot : bucket.Intervals) {
+                EXPECT_FALSE(slot.Interval->FinalPass);
+                if (slot.State == TKeyVisitorStore::EIntervalState::Committed) {
+                    EXPECT_EQ(slot.Interval->PassStartedAt,
+                        TSystemTimestamp(slot.Interval->Lower == MakeUintKey(10) ? 100 : 101));
+                }
+            }
+        }
+        EXPECT_EQ(backend->GetWriteCount(), writesBefore);
+        EXPECT_EQ(backend->GetDeleteCount(), deletesBefore);
+
+        merged->Sync(/*transaction*/ nullptr);
+        EXPECT_EQ(backend->GetWriteCount(), writesBefore + 2);
+        EXPECT_EQ(backend->GetDeleteCount(), deletesBefore + 2);
+        EXPECT_EQ(GetPersistedRanges(backend), committed);
+        auto rows = WaitFor(backend->ReadAll({.ComputationId = ComputationId}))
+            .ValueOrThrow();
+        for (const auto& [_, value] : rows) {
+            auto interval = NYTree::ConvertTo<TKeyVisitorIntervalPtr>(value);
+            EXPECT_FALSE(interval->FinalPass);
+            EXPECT_EQ(interval->PassStartedAt,
+                TSystemTimestamp(interval->Lower == MakeUintKey(10) ? 100 : 101));
+        }
+
+        merged->Sync(/*transaction*/ nullptr);
+        EXPECT_EQ(backend->GetWriteCount(), writesBefore + 2);
+        EXPECT_EQ(backend->GetDeleteCount(), deletesBefore + 2);
+        auto restored = MakeStore(MakeUintKeyRange(1, 101), /*bucketCount*/ 2, backend);
+        WaitFor(restored->Init())
+            .ThrowOnError();
+        EXPECT_FALSE(restored->IsCurrentPassFinal());
+        EXPECT_EQ(GetCommittedRanges(restored), committed);
+        EXPECT_EQ(restored->GetMinPassStartedAt(), TSystemTimestamp(100));
+    }
+}
+
 TEST_F(TKeyVisitorStoreTest, IntervalSplitCarriesFinalFlag)
 {
     auto store = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 1, MakeBackend());
@@ -332,14 +422,14 @@ TEST_F(TKeyVisitorStoreTest, InitRestoresFromPersistedRows)
     auto restored = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 1, backend);
     WaitFor(restored->Init()).ThrowOnError();
 
-    ASSERT_EQ(restored->GetBuckets().size(), 1u);
-    const auto& intervals = restored->GetBuckets()[0].Intervals;
-    ASSERT_EQ(intervals.size(), 3u);
-    EXPECT_EQ(intervals[0].State, TKeyVisitorStore::EIntervalState::Pending);
-    EXPECT_EQ(intervals[1].State, TKeyVisitorStore::EIntervalState::Committed);
-    EXPECT_EQ(intervals[1].Interval->Lower, MakeUintKey(20));
-    EXPECT_EQ(intervals[1].Interval->Upper, MakeUintKey(80));
-    EXPECT_EQ(intervals[2].State, TKeyVisitorStore::EIntervalState::Pending);
+    EXPECT_EQ(GetCommittedRanges(restored), std::vector<TKeyRange>({MakeUintKeyRange(20, 80)}));
+    auto continuation = restored->GetNextRange();
+    ASSERT_TRUE(continuation);
+    EXPECT_EQ(*continuation, MakeUintKeyRange(80, 100));
+    restored->MarkBuffered(*continuation, TSystemTimestamp(100));
+    EXPECT_FALSE(restored->GetNextRange());
+    restored->MarkCommitted(*continuation);
+    EXPECT_EQ(restored->GetNextRange(), std::optional(MakeUintKeyRange(1, 20)));
 }
 
 TEST_F(TKeyVisitorStoreTest, MarkCommittedAcrossMultipleBuckets)
@@ -378,58 +468,32 @@ TEST_F(TKeyVisitorStoreTest, MarkCommittedAcrossMultipleBuckets)
     EXPECT_EQ(backend->GetRowCount(), 6);
 }
 
-TEST_F(TKeyVisitorStoreTest, InitWithDifferentBucketCountProducesJaggedCoverage)
+TEST_F(TKeyVisitorStoreTest, InitAddsOnlyMissingFrontsInPendingCoverage)
 {
     auto backend = MakeBackend();
-    // First incarnation: 2 buckets over [10; 110) ([10;60), [60;110)),
-    // persist two disjoint slices straddling the bucket boundary.
-    {
-        auto store = MakeStore(MakeUintKeyRange(10, 110), /*bucketCount*/ 2, backend);
-        WaitFor(store->Init()).ThrowOnError();
-        store->MarkCommitted(MakeUintKeyRange(20, 50));
-        store->MarkCommitted(MakeUintKeyRange(70, 100));
-        store->Sync(/*transaction*/ nullptr);
-        EXPECT_EQ(backend->GetRowCount(), 4);
-    }
+    auto original = MakeStore(MakeUintKeyRange(10, 110), /*bucketCount*/ 1, backend);
+    WaitFor(original->Init())
+        .ThrowOnError();
+    original->MarkCommitted(MakeUintKeyRange(20, 50));
+    original->MarkCommitted(MakeUintKeyRange(70, 100));
+    original->Sync(/*transaction*/ nullptr);
 
     auto store = MakeStore(MakeUintKeyRange(10, 110), /*bucketCount*/ 5, backend);
-    WaitFor(store->Init()).ThrowOnError();
+    WaitFor(store->Init())
+        .ThrowOnError();
     ASSERT_EQ(store->GetBuckets().size(), 5u);
+    EXPECT_EQ(CountIntervals(store, TKeyVisitorStore::EIntervalState::Committed), 2);
+    EXPECT_EQ(GetCommittedRanges(store), GetCommittedRanges(original));
 
-    // Bucket 0 ([10;30)): Free [10;20), Processed [20;30).
-    {
-        const auto& iv = store->GetBuckets()[0].Intervals;
-        ASSERT_EQ(iv.size(), 2u);
-        EXPECT_EQ(iv[0].State, TKeyVisitorStore::EIntervalState::Pending);
-        EXPECT_EQ(iv[1].State, TKeyVisitorStore::EIntervalState::Committed);
-        EXPECT_EQ(iv[1].Interval->Lower, MakeUintKey(20));
+    std::vector<TKeyRange> scanned;
+    while (auto range = store->GetNextRange()) {
+        scanned.push_back(*range);
+        store->MarkBuffered(*range, TSystemTimestamp(100));
     }
-    // Bucket 1 ([30;50)): all Processed.
-    {
-        const auto& iv = store->GetBuckets()[1].Intervals;
-        ASSERT_EQ(iv.size(), 1u);
-        EXPECT_EQ(iv[0].State, TKeyVisitorStore::EIntervalState::Committed);
-    }
-    // Bucket 2 ([50;70)): all Free.
-    {
-        const auto& iv = store->GetBuckets()[2].Intervals;
-        ASSERT_EQ(iv.size(), 1u);
-        EXPECT_EQ(iv[0].State, TKeyVisitorStore::EIntervalState::Pending);
-    }
-    // Bucket 3 ([70;90)): all Processed.
-    {
-        const auto& iv = store->GetBuckets()[3].Intervals;
-        ASSERT_EQ(iv.size(), 1u);
-        EXPECT_EQ(iv[0].State, TKeyVisitorStore::EIntervalState::Committed);
-    }
-    // Bucket 4 ([90;110)): Processed [90;100), Free [100;110).
-    {
-        const auto& iv = store->GetBuckets()[4].Intervals;
-        ASSERT_EQ(iv.size(), 2u);
-        EXPECT_EQ(iv[0].State, TKeyVisitorStore::EIntervalState::Committed);
-        EXPECT_EQ(iv[0].Interval->Upper, MakeUintKey(100));
-        EXPECT_EQ(iv[1].State, TKeyVisitorStore::EIntervalState::Pending);
-    }
+
+    EXPECT_EQ(scanned.size(), 5u);
+    EXPECT_EQ(UniteRanges(scanned), SubtractRanges({MakeUintKeyRange(10, 110)}, GetCommittedRanges(original)));
+    EXPECT_FALSE(TestRangeOverlaps(scanned));
 }
 
 TEST_F(TKeyVisitorStoreTest, ScannedFractionTracksProgress)
@@ -625,6 +689,421 @@ TEST_F(TKeyVisitorStoreTest, CoalescedOpenEndedCoverageSurvivesRestart)
     WaitFor(resumed->Init())
         .ThrowOnError();
     EXPECT_TRUE(resumed->IsAllCommitted());
+}
+
+TEST_F(TKeyVisitorStoreTest, InheritedInteriorEndpointSurvivesNarrowRepartition)
+{
+    auto backend = MakeBackend();
+    const auto partition = MakeUintKeyRange(1, 101);
+    auto original = MakeStore(partition, /*bucketCount*/ 2, backend);
+    WaitFor(original->Init())
+        .ThrowOnError();
+    original->MarkCurrentPassFinal();
+    original->MarkBuffered(MakeUintKeyRange(20, 80), TSystemTimestamp(42));
+    original->MarkCommitted(MakeUintKeyRange(20, 80));
+    original->Sync(/*transaction*/ nullptr);
+    ASSERT_EQ(backend->GetRowCount(), 4);
+
+    auto resumed = MakeStore(partition, /*bucketCount*/ 2, backend);
+    WaitFor(resumed->Init())
+        .ThrowOnError();
+    resumed->Sync(/*transaction*/ nullptr);
+
+    // Only the inherited endpoint at 51 lies inside this new partition.
+    auto narrowed = MakeStore(MakeUintKeyRange(40, 60), /*bucketCount*/ 2, backend);
+    WaitFor(narrowed->Init())
+        .ThrowOnError();
+    EXPECT_TRUE(narrowed->IsAllCommitted());
+    EXPECT_FALSE(narrowed->GetNextRange());
+    EXPECT_TRUE(narrowed->IsCurrentPassFinal());
+    EXPECT_EQ(narrowed->GetMinPassStartedAt(), TSystemTimestamp(42));
+}
+
+TEST_F(TKeyVisitorStoreTest, BufferedContinuationsDelayFreshStartsUntilDrained)
+{
+    auto backend = MakeBackend();
+    auto original = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 1, backend);
+    WaitFor(original->Init())
+        .ThrowOnError();
+    original->StartNewPass(/*finalPass*/ true);
+    for (const auto& range : {MakeUintKeyRange(20, 30), MakeUintKeyRange(60, 70)}) {
+        original->MarkBuffered(range, TSystemTimestamp(42));
+        original->MarkCommitted(range);
+    }
+
+    original->Sync(/*transaction*/ nullptr);
+
+    auto store = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 2, backend);
+    WaitFor(store->Init())
+        .ThrowOnError();
+    ASSERT_TRUE(store->IsCurrentPassFinal());
+    std::vector<TKeyRange> buffered;
+    for (const auto& expected : {MakeUintKeyRange(30, 60), MakeUintKeyRange(70, 100)}) {
+        auto range = store->GetNextRange();
+        ASSERT_TRUE(range);
+        EXPECT_EQ(*range, expected);
+        store->MarkBuffered(*range, TSystemTimestamp(100));
+        buffered.push_back(*range);
+    }
+
+    EXPECT_FALSE(store->GetNextRange());
+    EXPECT_FALSE(store->IsAllCommitted());
+    store->Sync(/*transaction*/ nullptr);
+    EXPECT_EQ(GetPersistedRanges(backend), GetCommittedRanges(original));
+
+    store->MarkCommitted(buffered.front());
+    EXPECT_EQ(store->GetNextRange(), std::optional(MakeUintKeyRange(1, 20)));
+    auto resumed = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 2, backend);
+    WaitFor(resumed->Init())
+        .ThrowOnError();
+    EXPECT_TRUE(resumed->IsCurrentPassFinal());
+    EXPECT_FALSE(resumed->IsAllCommitted());
+    EXPECT_EQ(resumed->GetMinPassStartedAt(), TSystemTimestamp(42));
+    EXPECT_EQ(resumed->GetNextRange(), std::optional(MakeUintKeyRange(30, 60)));
+
+    store->MarkBuffered(MakeUintKeyRange(1, 20), TSystemTimestamp(101));
+    store->MarkCommitted(buffered.back());
+    EXPECT_FALSE(store->IsAllCommitted());
+    store->MarkCommitted(MakeUintKeyRange(1, 20));
+    EXPECT_TRUE(store->IsAllCommitted());
+}
+
+TEST_F(TKeyVisitorStoreTest, CompletedTailDoesNotCountAsContinuation)
+{
+    auto backend = MakeBackend();
+    auto original = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 1, backend);
+    WaitFor(original->Init())
+        .ThrowOnError();
+    original->MarkCommitted(MakeUintKeyRange(20, 30));
+    original->MarkCommitted(MakeUintKeyRange(70, 100));
+    original->Sync(/*transaction*/ nullptr);
+
+    auto store = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 3, backend);
+    WaitFor(store->Init())
+        .ThrowOnError();
+    int fronts = 0;
+    while (auto range = store->GetNextRange()) {
+        ++fronts;
+        store->MarkBuffered(*range, TSystemTimestamp(100));
+    }
+
+    EXPECT_EQ(fronts, 3);
+    EXPECT_FALSE(store->IsAllCommitted());
+}
+
+TEST_F(TKeyVisitorStoreTest, ContinuationPrecedesLeadingPendingFragment)
+{
+    auto store = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 1, MakeBackend());
+    WaitFor(store->Init())
+        .ThrowOnError();
+    store->MarkCommitted(MakeUintKeyRange(20, 30));
+    EXPECT_EQ(store->GetNextRange(), std::optional(MakeUintKeyRange(30, 100)));
+    store->MarkBuffered(MakeUintKeyRange(30, 100), TSystemTimestamp(100));
+    EXPECT_EQ(store->GetNextRange(), std::optional(MakeUintKeyRange(1, 20)));
+}
+
+TEST_F(TKeyVisitorStoreTest, FullSentinelFinalCoverageSurvivesRepeatedRestart)
+{
+    auto backend = MakeBackend();
+    auto store = MakeStore(UniversalKeyRange(), /*bucketCount*/ 8, backend);
+    WaitFor(store->Init())
+        .ThrowOnError();
+    store->StartNewPass(/*finalPass*/ true);
+    store->MarkBuffered(UniversalKeyRange(), TSystemTimestamp(42));
+    store->MarkCommitted(UniversalKeyRange());
+    store->Sync(/*transaction*/ nullptr);
+    ASSERT_GT(backend->GetRowCount(), 0);
+
+    for (int restart = 0; restart < 2; ++restart) {
+        auto resumed = MakeStore(UniversalKeyRange(), /*bucketCount*/ 8, backend);
+        WaitFor(resumed->Init())
+            .ThrowOnError();
+        EXPECT_TRUE(resumed->IsAllCommitted());
+        EXPECT_TRUE(resumed->IsCurrentPassFinal());
+        EXPECT_EQ(resumed->GetMinPassStartedAt(), TSystemTimestamp(42));
+        EXPECT_FALSE(resumed->GetNextRange());
+        resumed->Sync(/*transaction*/ nullptr);
+        EXPECT_GT(backend->GetRowCount(), 0);
+    }
+}
+
+TEST_F(TKeyVisitorStoreTest, NewPassRestoresUniformGeometry)
+{
+    auto backend = MakeBackend();
+    auto original = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 1, backend);
+    WaitFor(original->Init())
+        .ThrowOnError();
+    for (ui64 lower : {10, 30, 50, 70}) {
+        original->MarkCommitted(MakeUintKeyRange(lower, lower + 1));
+    }
+
+    original->Sync(/*transaction*/ nullptr);
+    auto resumed = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 2, backend);
+    WaitFor(resumed->Init())
+        .ThrowOnError();
+    EXPECT_GT(resumed->GetBuckets().size(), 2u);
+    resumed->StartNewPass(/*finalPass*/ false);
+    EXPECT_EQ(resumed->GetBuckets().size(), 2u);
+    EXPECT_TRUE(resumed->HasCurrentPassSweptNothing());
+    EXPECT_FALSE(resumed->IsCurrentPassFinal());
+    EXPECT_EQ(resumed->GetNextRange(), std::optional(MakeUintKeyRange(1, 51)));
+    resumed->Reset();
+    EXPECT_EQ(resumed->GetNextRange(), std::optional(MakeUintKeyRange(1, 51)));
+}
+
+TEST_F(TKeyVisitorStoreTest, UnsplittablePendingGapPreservesMultiColumnBounds)
+{
+    auto backend = MakeBackend();
+    TKeyRange partition{MakeKey(ui64(10), 1u), MakeKey(ui64(10), 9u)};
+    auto original = MakeStore(partition, /*bucketCount*/ 1, backend);
+    WaitFor(original->Init())
+        .ThrowOnError();
+    TKeyRange committed{MakeKey(ui64(10), 3u), MakeKey(ui64(10), 5u)};
+    original->MarkCommitted(committed);
+    original->Sync(/*transaction*/ nullptr);
+    auto resumed = MakeStore(partition, /*bucketCount*/ 8, backend);
+    WaitFor(resumed->Init())
+        .ThrowOnError();
+    EXPECT_EQ(resumed->GetBuckets().size(), 2u);
+    std::vector<TKeyRange> scanned;
+    while (auto range = resumed->GetNextRange()) {
+        EXPECT_LT(range->Lower, range->Upper);
+        scanned.push_back(*range);
+        resumed->MarkBuffered(*range, TSystemTimestamp(100));
+        resumed->MarkCommitted(*range);
+    }
+
+    EXPECT_EQ(UniteRanges(scanned), SubtractRanges({partition}, {committed}));
+    EXPECT_TRUE(resumed->IsAllCommitted());
+}
+
+TEST_F(TKeyVisitorStoreTest, InternalContinuationsPrecedeEdgesUntilConsumed)
+{
+    for (ui64 firstLower : {1, 5}) {
+        SCOPED_TRACE(firstLower);
+        auto backend = MakeBackend();
+        auto original = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 1, backend);
+        WaitFor(original->Init())
+            .ThrowOnError();
+        original->StartNewPass(/*finalPass*/ true);
+        for (const auto& range : {MakeUintKeyRange(firstLower, 10), MakeUintKeyRange(20, 30), MakeUintKeyRange(40, 50)}) {
+            original->MarkBuffered(range, TSystemTimestamp(42));
+            original->MarkCommitted(range);
+        }
+
+        original->Sync(/*transaction*/ nullptr);
+        auto store = MakeStore(MakeUintKeyRange(1, 100), /*bucketCount*/ 2, backend);
+        WaitFor(store->Init())
+            .ThrowOnError();
+        for (const auto& expected : {MakeUintKeyRange(10, 20), MakeUintKeyRange(30, 40)}) {
+            auto range = store->GetNextRange();
+            ASSERT_EQ(range, std::optional(expected));
+            store->MarkBuffered(*range, TSystemTimestamp(100));
+        }
+
+        EXPECT_FALSE(store->GetNextRange());
+        store->Sync(/*transaction*/ nullptr);
+        EXPECT_EQ(GetPersistedRanges(backend), GetCommittedRanges(original));
+        store->MarkCommitted(MakeUintKeyRange(10, 20));
+        auto edge = store->GetNextRange();
+        ASSERT_EQ(edge, std::optional(MakeUintKeyRange(50, 100)));
+        store->MarkBuffered(*edge, TSystemTimestamp(101));
+        store->MarkCommitted(*edge);
+        store->MarkCommitted(MakeUintKeyRange(30, 40));
+        while (auto range = store->GetNextRange()) {
+            EXPECT_EQ(*range, MakeUintKeyRange(1, firstLower));
+            store->MarkBuffered(*range, TSystemTimestamp(102));
+            store->MarkCommitted(*range);
+        }
+
+        EXPECT_TRUE(store->IsAllCommitted());
+        EXPECT_TRUE(store->IsCurrentPassFinal());
+        EXPECT_EQ(store->GetMinPassStartedAt(), TSystemTimestamp(42));
+    }
+}
+
+TEST_F(TKeyVisitorStoreTest, SplitMergeCompactsCompletedInteriorCuts)
+{
+    auto backend = MakeBackend();
+    const auto partition = MakeUintKeyRange(1, 1'025);
+    for (int index = 0; index < 64; ++index) {
+        auto range = MakeUintKeyRange(1 + index * 16, 1 + (index + 1) * 16);
+        auto store = MakeStore(range, /*bucketCount*/ 4, backend);
+        WaitFor(store->Init())
+            .ThrowOnError();
+        store->StartNewPass(/*finalPass*/ true);
+        range.Lower = std::max(range.Lower, MakeUintKey(9));
+        range.Upper = std::min(range.Upper, MakeUintKey(1'017));
+        store->MarkBuffered(range, TSystemTimestamp(42 + index));
+        store->MarkCommitted(range);
+        store->Sync(/*transaction*/ nullptr);
+    }
+
+    ASSERT_GT(backend->GetRowCount(), 400);
+    for (int restart = 0; restart < 3; ++restart) {
+        auto merged = MakeStore(partition, /*bucketCount*/ 4, backend);
+        WaitFor(merged->Init())
+            .ThrowOnError();
+        EXPECT_EQ(GetCommittedRanges(merged), std::vector<TKeyRange>{MakeUintKeyRange(9, 1'017)});
+        EXPECT_EQ(merged->GetMinPassStartedAt(), TSystemTimestamp(42));
+        EXPECT_TRUE(merged->IsCurrentPassFinal());
+        merged->Sync(/*transaction*/ nullptr);
+        EXPECT_EQ(backend->GetRowCount(), 8);
+        EXPECT_EQ(GetPersistedRanges(backend), std::vector<TKeyRange>{MakeUintKeyRange(9, 1'017)});
+    }
+}
+
+TEST_F(TKeyVisitorStoreTest, UniformRepartitionChurnPreservesCoverageAcrossPasses)
+{
+    const auto fullRange = MakeUintKeyRange(1, 1'048'577);
+    for (bool churn : {false, true}) {
+        SCOPED_TRACE(churn);
+        auto backend = MakeBackend();
+        std::vector<TKeyRange> expected;
+        for (int pass = 0; pass < 3; ++pass) {
+            SCOPED_TRACE(pass);
+            for (int count : {4, 8, 16, 8, 4, 2, 4, 8, 4, 2, 1}) {
+                auto partitions = SplitPartitionRangeIntoBuckets(fullRange, churn ? count : 4);
+                for (const auto& partition : partitions) {
+                    auto store = MakeStore(partition, /*bucketCount*/ 4, backend);
+                    WaitFor(store->Init())
+                        .ThrowOnError();
+                    for (int iteration = 0; iteration < 2; ++iteration) {
+                        auto range = store->GetNextRange();
+                        if (!range) {
+                            break;
+                        }
+
+                        EXPECT_EQ(SubtractRanges({*range}, expected), std::vector<TKeyRange>{*range});
+                        auto lower = *ExtractFirstUintFromKey(range->Lower);
+                        range->Upper = std::min(range->Upper, MakeUintKey(lower + 1'024));
+                        store->MarkBuffered(*range, TSystemTimestamp(100 + pass));
+                        store->MarkCommitted(*range);
+                        expected.push_back(*range);
+                        expected = UniteRanges(std::move(expected));
+                    }
+
+                    store->Sync(/*transaction*/ nullptr);
+                    EXPECT_EQ(GetPersistedRanges(backend), expected);
+                    EXPECT_LE(backend->GetRowCount(), 512);
+                }
+            }
+
+            auto merged = MakeStore(fullRange, /*bucketCount*/ 4, backend);
+            WaitFor(merged->Init())
+                .ThrowOnError();
+            while (auto range = merged->GetNextRange()) {
+                EXPECT_EQ(SubtractRanges({*range}, expected), std::vector<TKeyRange>{*range});
+                merged->MarkBuffered(*range, TSystemTimestamp(100 + pass));
+                merged->MarkCommitted(*range);
+                expected.push_back(*range);
+                expected = UniteRanges(std::move(expected));
+            }
+
+            EXPECT_TRUE(merged->IsAllCommitted());
+            merged->Sync(/*transaction*/ nullptr);
+            EXPECT_EQ(GetPersistedRanges(backend), std::vector<TKeyRange>{fullRange});
+            EXPECT_EQ(backend->GetRowCount(), 8);
+            merged->StartNewPass(/*finalPass*/ false);
+            merged->Sync(/*transaction*/ nullptr);
+            EXPECT_EQ(backend->GetRowCount(), 0);
+            expected.clear();
+        }
+    }
+}
+
+TEST_F(TKeyVisitorStoreTest, PersistedRowsAcrossPaginationRetainEveryEndpoint)
+{
+    auto backend = MakeBackend();
+    auto store = MakeStore(MakeUintKeyRange(1, 2'001), /*bucketCount*/ 1'000, backend);
+    WaitFor(store->Init())
+        .ThrowOnError();
+    store->MarkBuffered(MakeUintKeyRange(1, 2'001), TSystemTimestamp(42));
+    store->MarkCommitted(MakeUintKeyRange(1, 2'001));
+    store->Sync(/*transaction*/ nullptr);
+    ASSERT_EQ(backend->GetRowCount(), 2'000);
+    auto rows = WaitFor(backend->ReadAll({.ComputationId = ComputationId}))
+        .ValueOrThrow();
+    EXPECT_EQ(rows.size(), 2'000u);
+    auto restored = MakeStore(MakeUintKeyRange(1, 2'001), /*bucketCount*/ 1'000, backend);
+    WaitFor(restored->Init())
+        .ThrowOnError();
+    EXPECT_TRUE(restored->IsAllCommitted());
+    EXPECT_EQ(restored->GetMinPassStartedAt(), TSystemTimestamp(42));
+}
+
+TEST_F(TKeyVisitorStoreTest, MovingPartitionBoundsReuseInheritedFronts)
+{
+    auto backend = MakeBackend();
+    auto original = MakeStore(MakeUintKeyRange(1, 1'000'000), /*bucketCount*/ 1, backend);
+    WaitFor(original->Init())
+        .ThrowOnError();
+    std::vector<TKeyRange> expected;
+    for (ui64 lower : {10'000, 60'000, 110'000, 160'000, 210'000, 260'000, 310'000, 360'000, 600'000, 640'000, 680'000, 720'000, 760'000, 800'000, 840'000, 880'000}) {
+        auto range = MakeUintKeyRange(lower, lower + 1);
+        original->MarkBuffered(range, TSystemTimestamp(42));
+        original->MarkCommitted(range);
+        expected.push_back(range);
+    }
+
+    original->Sync(/*transaction*/ nullptr);
+    for (int round = 0; round < 100; ++round) {
+        SCOPED_TRACE(round);
+        const ui64 split = 500'000 + round * 100;
+        for (const auto& partition : {MakeUintKeyRange(1, split), MakeUintKeyRange(split, 1'000'000)}) {
+            auto store = MakeStore(partition, /*bucketCount*/ 8, backend);
+            WaitFor(store->Init())
+                .ThrowOnError();
+            const auto inherited = expected;
+            std::vector<int> advances(inherited.size(), 0);
+            for (int front = 0; front < 8; ++front) {
+                auto range = store->GetNextRange();
+                ASSERT_TRUE(range);
+                auto inheritedIt = std::find_if(inherited.begin(), inherited.end(), [&] (const auto& committed) {
+                    return committed.Upper == range->Lower;
+                });
+                ASSERT_NE(inheritedIt, inherited.end()) << "opened a fresh island despite eight inherited fronts";
+                auto index = std::distance(inherited.begin(), inheritedIt);
+                ++advances[index];
+                range->Upper = MakeUintKey(*ExtractFirstUintFromKey(range->Lower) + 1);
+                expected[index].Upper = range->Upper;
+                store->MarkBuffered(*range, TSystemTimestamp(100 + round));
+                store->MarkCommitted(*range);
+            }
+
+            int inheritedCount = 0;
+            for (int index = 0; index < std::ssize(inherited); ++index) {
+                if (partition.Lower <= inherited[index].Lower && inherited[index].Upper < partition.Upper) {
+                    ++inheritedCount;
+                    EXPECT_EQ(advances[index], 1);
+                }
+            }
+            EXPECT_EQ(inheritedCount, 8);
+
+            store->Sync(/*transaction*/ nullptr);
+        }
+
+        EXPECT_LE(backend->GetRowCount(), 60);
+        EXPECT_EQ(GetPersistedRanges(backend), expected);
+    }
+
+    for (const auto& partition : {MakeUintKeyRange(1, 509'900), MakeUintKeyRange(509'900, 1'000'000)}) {
+        auto store = MakeStore(partition, /*bucketCount*/ 8, backend);
+        WaitFor(store->Init())
+            .ThrowOnError();
+        while (auto range = store->GetNextRange()) {
+            EXPECT_TRUE(SubtractRanges({*range}, expected) == std::vector<TKeyRange>{*range});
+            expected.push_back(*range);
+            expected = UniteRanges(std::move(expected));
+            store->MarkBuffered(*range, TSystemTimestamp(1000));
+            store->MarkCommitted(*range);
+        }
+
+        EXPECT_TRUE(store->IsAllCommitted());
+        store->Sync(/*transaction*/ nullptr);
+    }
+
+    EXPECT_EQ(GetPersistedRanges(backend), std::vector<TKeyRange>{MakeUintKeyRange(1, 1'000'000)});
 }
 
 ////////////////////////////////////////////////////////////////////////////////

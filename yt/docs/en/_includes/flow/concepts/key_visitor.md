@@ -18,7 +18,7 @@ A key-visitor stream solves this problem. A background task in the worker period
 
 1. **Background fill**. Each partition runs a background loop. It reads the state page by page using `KeyStates::List` and passes the keys to an internal visit buffer. The speed is regulated by a throttler configured so that one full pass takes the specified `Period`.
 2. **Emit**. Ready `TVisit` messages are delivered by the engine via `GetNextBatch` and reach the process function in `ProcessVisit`.
-3. **Coverage**. After visits for a key range are delivered to the consumer, the range is marked as *Committed* in `TKeyVisitorStore`. The coverage is persisted to the system table `key_visitor_states`. That’s why a worker restart or partition rebalance doesn’t cause a re-scan.
+3. **Coverage**. After visits for a key range are delivered to the consumer, the range is marked as *Committed* in `TKeyVisitorStore`. The coverage is persisted to the system table `key_visitor_states`. After a restart, the worker resumes from the coverage committed for its partition. After a rebalance, restoration can miss some committed coverage and repeat visits (see [Partitioning](#partitioning)).
 4. **End of pass**. When the coverage is complete, the background loop immediately calls `StartNewPass`. The pace is set by the throttler, so the next pass still takes `Period`. Rotation is atomic: a single Sync-transaction deletes the previous pass’s rows and seeds the first interval of the new one. If a crash happens midway, it rolls back, and the coverage is preserved.
 5. **Final pass**. With the default `finite=%true`, when every followed stream is Completed (by default, all input and source streams—see `upstream_streams`), the visitor finishes after a final pass and its partitions become `Completed`. With the default `full_final_pass=%true`, that pass starts after the inputs finish and guarantees at least one complete scan. Setting `full_final_pass=%false` marks the current pass final and can finish sooner without that guarantee. With `finite=%false`, there is no final pass and the visitor keeps scanning.
 
@@ -26,15 +26,19 @@ A key-visitor stream solves this problem. A background task in the worker period
 
 The state is partitioned by the uint64 hash of the first column in `group_by_schema` (usually `farm_hash(key)`). Each partition uses its own `TKeyVisitor` to scan its hash range.
 
-Inside a partition, the range is split into a statically defined number of *buckets* (`bucket_count`). Buckets are scanned in round-robin order. This smooths the load and keeps the “unfinished coverage” evenly distributed across the partition. That way, if a worker crashes, it doesn’t discard progress in one narrow area.
+Each new pass splits the partition into uniform *buckets* and scans them in round-robin order. The static `bucket_count` sets the target number of active scan fronts. After a restart or partition rebalance, the visitor continues inherited chunks and opens fresh ones only when fewer than `bucket_count` started chunks remain. When at least `bucket_count` unfinished internal chunks remain, they take priority over work touching the partition edges. Buffered work counts as unfinished until it is consumed; fully committed chunks do not. Inherited chunks may exceed the target after a merge. Persisted coverage uses the current partition's uniform bucket boundaries, allowing obsolete interior cuts to coalesce after a merge. The next pass returns to uniform scan buckets.
+
+Restoration reads interval rows whose endpoints lie in the new partition. It can miss a committed interval that fully encloses the new partition when neither endpoint lies inside it. For example, a saved interval `[20, 51)` is not discovered by a child partition `[30, 40)`. That child may scan the range again and repeat `ProcessVisit` calls in the same pass.
+
+If merged partitions restore a mix of final and ordinary pass coverage, the visitor keeps the committed coverage and timestamps but resumes an ordinary pass. With the default `full_final_pass=%true`, it finishes that pass and starts a new complete final scan after all followed streams complete. This can repeat visits from a previously final pass.
 
 ## Guarantees {#guarantees}
 
 | Property | Guarantee |
 |---|---|
-| Each key per period | You get exactly one visit per key (no duplicates or omissions). |
-| Worker restart | Coverage is preserved; rotation is atomic, and a crash keeps the old pass. |
-| Partition rebalance | The new worker sees the committed coverage via `key_visitor_states`. |
+| Each key per pass | During an uninterrupted pass with unchanged partition bounds and a stable set of keys, each key is visited once. Rebalancing may repeat visits; `Period` is a best-effort target. |
+| Worker restart | With unchanged partition bounds, the worker resumes from committed coverage. Rotation is atomic, and a crash keeps the old pass. |
+| Partition rebalance | The new worker restores coverage discoverable by interval endpoints in `key_visitor_states`. Enclosing intervals may be missed, causing repeated visits. See [Partitioning](#partitioning). |
 | Completion of followed streams | With default `finite=%true`, the visitor completes after the inputs and sources selected by `upstream_streams` finish. Default `full_final_pass=%true` guarantees a full pass started after completion; `%false` may finish during the current pass. |
 | `finite=%false` | No final pass: the visitor scans while the pipeline runs. |
 | `Period` | Best-effort. Under throttler load or slow `KeyStates` reads, the achieved period grows. See observability below. |

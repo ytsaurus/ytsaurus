@@ -911,6 +911,60 @@ TEST_F(TKeyVisitorTest, CompletionAtInitSeedsFinalFirstPass)
     StopOnQueue(visitor);
 }
 
+TEST_F(TKeyVisitorTest, MixedPassMergeRequiresFreshFullFinalPassByDefault)
+{
+    const std::vector<TKey> seeded{MakeUintKey(10), MakeUintKey(40), MakeUintKey(60), MakeUintKey(90)};
+    SeedKeys(seeded, "/state");
+    for (bool fullFinalPass : {true, false}) {
+        SCOPED_TRACE(fullFinalPass);
+        KeyVisitorStates_ = New<NTables::TInMemoryKeyVisitorStates>();
+        for (int index = 0; index < 2; ++index) {
+            auto store = New<TKeyVisitorStore>(
+                ComputationId,
+                StreamId,
+                MakeUintKeyRange(1 + 50 * index, 51 + 50 * index),
+                /*bucketCount*/ 1,
+                KeyVisitorStates_,
+                NLogging::TLogger("Test"));
+            WaitFor(store->Init())
+                .ThrowOnError();
+            store->StartNewPass(/*finalPass*/ index == 0);
+            const auto committed = MakeUintKeyRange(1 + 50 * index, 31 + 50 * index);
+            store->MarkBuffered(committed, TSystemTimestamp(100 + index));
+            store->MarkCommitted(committed);
+            store->Sync(/*transaction*/ nullptr);
+        }
+
+        auto dynamicContext = MakeDynamicContext(
+            /*period*/ TDuration::MilliSeconds(10),
+            /*bufferRowLimit*/ 100);
+        if (!fullFinalPass) {
+            dynamicContext->DynamicSpec->FullFinalPass = false;
+        }
+        auto visitor = New<TKeyVisitor>(
+            MakeContext(MakeUintKeyRange(1, 101), /*names*/ std::nullopt, /*bucketCount*/ 2),
+            dynamicContext);
+        WaitFor(visitor->Init(/*upstreamCompleted*/ true))
+            .ThrowOnError();
+
+        std::vector<TKey> remainder;
+        EXPECT_EQ(DrainKeys(visitor, &remainder, /*stopCount*/ 2, /*batchSize*/ 1), 2);
+        EXPECT_EQ(ToSet(remainder), ToSet({MakeUintKey(40), MakeUintKey(90)}));
+        if (fullFinalPass) {
+            EXPECT_FALSE(IsEmptyOnQueue(visitor));
+            std::vector<TKey> finalPass;
+            EXPECT_EQ(DrainKeys(visitor, &finalPass, std::ssize(seeded), /*batchSize*/ 1), std::ssize(seeded));
+            EXPECT_EQ(ToSet(finalPass), ToSet(seeded));
+        }
+
+        std::vector<TKey> extra;
+        DrainKeys(visitor, &extra, /*stopCount*/ 1, /*batchSize*/ 100, /*timeout*/ TDuration::MilliSeconds(500));
+        EXPECT_TRUE(extra.empty());
+        EXPECT_TRUE(IsEmptyOnQueue(visitor));
+        StopOnQueue(visitor);
+    }
+}
+
 // A background read can suspend after taking its snapshot while the last upstream epoch
 // commits. The completion signal must not finalize that still-unrecorded scan in place: the
 // following Final pass is what observes the newly committed key.
