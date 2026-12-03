@@ -58,7 +58,11 @@
 #include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/finally.h>
 
+#include <library/cpp/yt/misc/range_helpers.h>
+
 #include <util/generic/cast.h>
+
+#include <ranges>
 
 namespace NYT::NTabletNode {
 
@@ -274,12 +278,16 @@ void TSortedStoreManager::PrepareRow(TTransaction* transaction, const TSortedDyn
         auto prepareTimestamp = transaction->GetPrepareTimestamp();
         YT_ASSERT(prepareTimestamp != NullTimestamp);
 
-        auto& keySerializationState = GetOrCreateKeySerializationState(rowRef.Row);
+        TSerializationStateByLockMap* keySerializationState = nullptr;
 
         auto* lock = rowRef.Row.BeginLocks(KeyColumnCount_);
         for (int lockIndex = 0; lockIndex < Tablet_->GetColumnLockCount(); ++lockIndex, ++lock) {
             if (lock->HasUnpreparedSharedWriteTransaction(transaction)) {
-                keySerializationState[lockIndex].PreparedTransactions.insert(
+                if (!keySerializationState) {
+                    keySerializationState = &GetOrCreateKeySerializationState(rowRef.Row);
+                }
+
+                (*keySerializationState)[lockIndex].PreparedTransactions.insert(
                     TLockSerializationState::TPreparedSharedWriteTransaction{
                         transaction->GetPrepareTimestamp(),
                         transaction});
@@ -439,7 +447,7 @@ void TSortedStoreManager::StartSerializingRow(
     }
 
     {
-        auto& keySerializationState = GetKeySerializationState(aliveRow);
+        auto* keySerializationState = FindKeySerializationState(aliveRow);
 
         for (int lockIndex = 0; lockIndex < Tablet_->GetColumnLockCount(); ++lockIndex) {
             auto lockType = rowRef.LockMask.Get(lockIndex);
@@ -447,8 +455,9 @@ void TSortedStoreManager::StartSerializingRow(
             if (lockType == ELockType::SharedWrite) {
                 YT_ASSERT(transaction->GetPrepareTimestamp() != NullTimestamp);
                 YT_ASSERT(transaction->GetCommitTimestamp() != NullTimestamp);
+                YT_VERIFY(keySerializationState);
 
-                auto& lockSerializationState = keySerializationState[lockIndex];
+                auto& lockSerializationState = (*keySerializationState)[lockIndex];
                 EraseOrCrash(
                     lockSerializationState.PreparedTransactions,
                     TLockSerializationState::TPreparedSharedWriteTransaction{
@@ -471,7 +480,7 @@ void TSortedStoreManager::StartSerializingRow(
                 DrainSerializationHeap(&lockSerializationState, lockIndex, onAfterSnapshotLoaded);
                 MaybeCleanupSerializationState(
                     aliveRow,
-                    &keySerializationState,
+                    keySerializationState,
                     lockIndex,
                     &lockSerializationState);
             }
@@ -492,8 +501,7 @@ void TSortedStoreManager::AbortRow(TTransaction* transaction, const TSortedDynam
         {
             auto lockType = rowRef.LockMask.Get(lockIndex);
 
-            if (lockType == ELockType::SharedWrite)
-            {
+            if (lockType == ELockType::SharedWrite) {
                 auto& lockSerializationState = (*keySerializationState)[lockIndex];
                 EraseOrCrash(
                     lockSerializationState.PreparedTransactions,
@@ -1846,6 +1854,16 @@ TError TSortedStoreManager::CheckOverflow() const
     return TStoreManagerBase::CheckOverflow();
 }
 
+std::vector<TUnversionedRow> TSortedStoreManager::GetSerializationStateKeysSample() const
+{
+    static_assert(std::ranges::sized_range<decltype(SerializationStateByKey_)>);
+
+    auto range = std::ranges::views::keys(SerializationStateByKey_)
+        | std::views::take(100);
+
+    return RangeTo<std::vector<TUnversionedRow>>(std::move(range));
+}
+
 void TSortedStoreManager::AddUnleashedBackingStore(TSortedDynamicStorePtr unleashedBackingStore)
 {
     InsertOrCrash(
@@ -1902,20 +1920,6 @@ TSortedStoreManager::TSerializationStateByLockMap* TSortedStoreManager::FindKeyS
     } else {
         return nullptr;
     }
-}
-
-TSortedStoreManager::TSerializationStateByLockMap& TSortedStoreManager::GetKeySerializationState(TSortedDynamicRow row)
-{
-    auto schema = Tablet_->GetPhysicalSchema();
-
-    auto it = SerializationStateByKey_.find(TSchemafulSortedDynamicRow{row, *schema});
-    YT_VERIFY(it != SerializationStateByKey_.end());
-
-    if (SortedStoreSerializationStateProbabilisticVerificationNeeded()) {
-        YT_VERIFY(RowToKey(*schema, row) == it->first);
-    }
-
-    return it->second;
 }
 
 TSortedStoreManager::TSerializationStateByLockMap& TSortedStoreManager::GetOrCreateKeySerializationState(TSortedDynamicRow row)
