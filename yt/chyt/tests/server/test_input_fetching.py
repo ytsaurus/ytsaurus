@@ -490,37 +490,6 @@ class TestInputFetching(ClickHouseTestBase):
                                                           verbose=False, settings=settings)
 
     @authors("ivanzhukov", "max42")
-    def test_chyt_143(self):
-        # Issues with chunk name table ids, read schema ids and unversioned value row indices.
-        create(
-            "table",
-            f"{self.tmp_path}/t1",
-            attributes={"schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "string"}]},
-        )
-        create(
-            "table",
-            f"{self.tmp_path}/t2",
-            attributes={"schema": [{"name": "b", "type": "string"}, {"name": "a", "type": "int64"}]},
-        )
-        write_table(f"{self.tmp_path}/t1", [{"a": 42, "b": "asd"}])
-        write_table(f"{self.tmp_path}/t2", [{"b": "qwe", "a": 27}])
-        with Clique(1) as clique:
-            result = clique.make_query(f"select * from concatYtTables('{self.tmp_path}/t1', '{self.tmp_path}/t2')")
-            assert len(result) == 2
-            assert len(result[0]) == 2
-
-    @authors("ivanzhukov", "max42")
-    def test_duplicating_table_functions(self):
-        # CHYT-194.
-        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        write_table(f"{self.tmp_path}/t", [{"a": 42}])
-        with Clique(1) as clique:
-            result = clique.make_query(
-                f"select * from concatYtTables('{self.tmp_path}/t') union all select * from concatYtTables('{self.tmp_path}/t')"
-            )
-            assert result == [{"a": 42}, {"a": 42}]
-
-    @authors("ivanzhukov", "max42")
     def disabled_test_min_data_weight_per_thread(self):
         create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "string"}]})
         write_table(f"{self.tmp_path}/t", [{"a": "x" * 100} for _ in range(30)])
@@ -661,37 +630,6 @@ class TestInputFetching(ClickHouseTestBase):
             assert_items_equal(clique.make_query(query), [{'key': 0, 'value': 'foo', 'b.value': 'foo'}])
 
     # CHYT-647
-    @authors("ivanzhukov", "dakovalkov")
-    def test_long_chunk_key(self):
-        create(
-            "table",
-            f"{self.tmp_path}/t0",
-            attributes={
-                "schema": [
-                    {"name": "a", "type": "int64", "sort_order": "ascending"},
-                    {"name": "b", "type": "int64", "sort_order": "ascending"},
-                ],
-            },
-        )
-
-        write_table(f"{self.tmp_path}/t0", [{"a": 1, "b": 1}, {"a": 2, "b": 2}])
-        write_table(f"<append=%true>{self.tmp_path}/t0", [{"a": 3, "b": 3}])
-
-        alter_table(
-            f"{self.tmp_path}/t0",
-            schema=[
-                {"name": "a", "type": "int64", "sort_order": "ascending"},
-                {"name": "b", "type": "int64", "sort_order": None},
-            ],
-        )
-
-        with Clique(1) as clique:
-            query = f'select a from "{self.tmp_path}/t0" order by a'
-            assert clique.make_query(query) == [{"a": 1}, {"a": 2}, {"a": 3}]
-
-            query = f'select a from "{self.tmp_path}/t0" where a = 1 order by a'
-            assert clique.make_query(query) == [{"a": 1}]
-
     @authors("ivanzhukov", "levysotsky")
     def test_renamed_columns_ascending(self):
         sort_order = "ascending"
@@ -891,103 +829,6 @@ class TestInputFetching(ClickHouseTestBase):
                 {"b": "z", "d": 12},
             ]
 
-    @authors("ivanzhukov", "levysotsky")
-    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
-    def test_renamed_columns_several_tables(self, sort_order):
-        create(
-            "table",
-            f"{self.tmp_path}/t1",
-            attributes={
-                "schema": [
-                    {"name": "a", "type": "int64", "sort_order": sort_order},
-                    {"name": "b", "type": "string", "sort_order": sort_order},
-                    {"name": "c_new", "stable_name": "c", "type": "double"},
-                ]
-            },
-        )
-        create(
-            "table",
-            f"{self.tmp_path}/t2",
-            attributes={
-                "schema": [
-                    {"name": "a", "type": "int64", "sort_order": sort_order},
-                    {"name": "c_new", "stable_name": "c", "type": "double"},
-                ]
-            },
-        )
-
-        write_table(f"{self.tmp_path}/t1", {"a": 42, "b": "x", "c_new": 3.14})
-        write_table(f"{self.tmp_path}/t2", {"a": 18, "c_new": 2.71})
-
-        with Clique(1) as clique:
-            assert clique.make_query(f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") where a > 18') == [
-                {"a": 42, "b": "x", "c_new": 3.14},
-            ]
-
-    @authors("ivanzhukov", "levysotsky")
-    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
-    def test_different_stable_names(self, sort_order):
-        create(
-            "table",
-            f"{self.tmp_path}/t1",
-            attributes={
-                "schema": [
-                    {"name": "a", "type": "int64", "sort_order": sort_order},
-                    {"name": "b", "type": "string", "sort_order": sort_order},
-                    {"name": "c_new", "stable_name": "c", "type": "double"},
-                ]
-            },
-        )
-        create(
-            "table",
-            f"{self.tmp_path}/t2",
-            attributes={
-                "schema": [
-                    {"name": "a", "type": "int64", "sort_order": sort_order},
-                    {"name": "c_new", "stable_name": "c_other", "type": "double"},
-                ]
-            },
-        )
-
-        write_table(f"{self.tmp_path}/t1", {"a": 42, "b": "x", "c_new": 3.14})
-        write_table(f"{self.tmp_path}/t2", {"a": 18, "c_new": 2.71})
-
-        with Clique(1) as clique:
-            with raises_yt_error(code=QueryFailedError):
-                clique.make_query(f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") where a > 18')
-
-    @authors("ivanzhukov", "levysotsky")
-    def test_different_names_same_stable_names(self):
-        create(
-            "table",
-            f"{self.tmp_path}/t1",
-            attributes={
-                "schema": [
-                    {"name": "a", "type": "int64"},
-                    {"name": "b_1", "stable_name": "b", "type": "int64"},
-                ]
-            },
-        )
-        create(
-            "table",
-            f"{self.tmp_path}/t2",
-            attributes={
-                "schema": [
-                    {"name": "a", "type": "int64"},
-                    {"name": "b_2", "stable_name": "b", "type": "int64"},
-                ]
-            },
-        )
-
-        write_table(f"{self.tmp_path}/t1", {"a": 42, "b_1": 12})
-        write_table(f"{self.tmp_path}/t2", {"a": 18, "b_2": 78})
-
-        with Clique(1) as clique:
-            assert clique.make_query(f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") order by a') == [
-                {"a": 18, "b_1": None, "b_2": 78},
-                {"a": 42, "b_1": 12, "b_2": None},
-            ]
-
     @authors("ivanzhukov", "denvid")
     def test_chyt_banned(self):
         schema = [{"name": "a", "type": "int64"}]
@@ -1094,29 +935,6 @@ class TestInputFetching(ClickHouseTestBase):
             clique.make_query_and_validate_read_row_count(f'select b from "{table_path}" where e is not null', exact=4)
 
     @authors("ivanzhukov", "buyval01")
-    def test_min_max_filtering_optional_tagged_string(self):
-        create("table", f"{self.tmp_path}/t", attributes={"schema": [
-            {"name": "key", "type": "int64"},
-            {"name": "value", "type_v3": optional_type({
-                "type_name": "tagged",
-                "tag": "AggregateFunction(uniq, Nullable(String))",
-                "item": "string",
-            })},
-        ]})
-        write_table(f"{self.tmp_path}/t", [{"key": 1, "value": "foo"}])
-        write_table(f"<append=%true>{self.tmp_path}/t", [{"key": 2, "value": None}])
-        write_table(f"<append=%true>{self.tmp_path}/t", [{"key": 3, "value": "bar"}])
-
-        with Clique(1) as clique:
-            assert clique.make_query(
-                f'select key, value from "{self.tmp_path}/t" order by key'
-            ) == [{"key": 1, "value": "foo"}, {"key": 2, "value": None}, {"key": 3, "value": "bar"}]
-            assert clique.make_query_and_validate_read_row_count(
-                f'select key from "{self.tmp_path}/t" where value = \'foo\' '
-                'settings optimize_move_to_prewhere = 0', exact=1
-            ) == [{"key": 1}]
-
-    @authors("ivanzhukov", "buyval01")
     def test_predicate_pushdown_through_subquery(self):
         table_path = f"{self.tmp_path}/t"
         create("table", table_path, attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -1149,82 +967,6 @@ class TestInputFetching(ClickHouseTestBase):
                 assert_items_equal([row["a"] for row in result], [20, 30, 31, 32, 33, 34])
 
     @authors("ivanzhukov", "buyval01")
-    def test_predicate_pushdown_through_join(self):
-        # A predicate pushed into a joined table's read must reference that table by the alias
-        # used in the re-serialized secondary query, not the coordinator-level one. See CHYT-1446.
-        create("table", f"{self.tmp_path}/left", attributes={"schema": [
-            {"name": "k", "type": "int64", "sort_order": "ascending"},
-            {"name": "a", "type": "int64"},
-        ]})
-        write_table(f"{self.tmp_path}/left", [{"k": 0, "a": 1}, {"k": 1, "a": 2}, {"k": 2, "a": 3}])
-
-        create("table", f"{self.tmp_path}/right", attributes={"schema": [
-            {"name": "k", "type": "int64", "sort_order": "ascending"},
-            {"name": "b", "type": "int64"},
-            {"name": "c", "type": "int64"},
-            {"name": "d", "type": "int64"},
-        ]})
-        write_table(f"{self.tmp_path}/right", [
-            {"k": 0, "b": 1, "c": 100, "d": 1000},
-            {"k": 1, "b": 2, "c": 200, "d": 2000},
-            {"k": 2, "b": 3, "c": 100, "d": 3000},
-        ])
-
-        create("table", f"{self.tmp_path}/t1", attributes={"schema": [
-            {"name": "key", "type": "int64", "sort_order": "ascending"},
-            {"name": "v", "type": "int64"},
-        ]})
-        write_table(f"{self.tmp_path}/t1", [{"key": 1, "v": 100}, {"key": 2, "v": 200}, {"key": 3, "v": 100}])
-
-        create("table", f"{self.tmp_path}/t2", attributes={"schema": [
-            {"name": "key", "type": "int64", "sort_order": "ascending"},
-            {"name": "v", "type": "int64"},
-        ]})
-        write_table(f"{self.tmp_path}/t2", [{"key": 1, "v": 10}, {"key": 2, "v": 20}, {"key": 3, "v": 30}])
-
-        # Co-distributed sorted join whose tables share column "v"; the predicate lives in an
-        # outer query over the subquery so it is pushed down as a filter rather than serialized
-        # into the join. ClickHouse disambiguates the shared name to "v" (t1.v) and "t2.v".
-        inner = (
-            "select t1.key as key, t1.v, t2.v "
-            f"from '{self.tmp_path}/t1' as t1 join '{self.tmp_path}/t2' as t2 using key"
-        )
-        settings = {"output_format_json_quote_64bit_integers": 0}
-
-        with Clique(1) as clique:
-            # Non-key join: the right table is read as a separate single-table secondary query
-            # with a renamed alias.
-            query = (
-                f"select l.a as a, r.d as d from '{self.tmp_path}/left' as l "
-                f"left join '{self.tmp_path}/right' as r on r.b = l.a and r.c = 100 "
-                "order by a"
-            )
-            assert clique.make_query(query) == [
-                {"a": 1, "d": 1000},
-                {"a": 2, "d": None},
-                {"a": 3, "d": 3000},
-            ]
-
-            first_table_query = "select * from ({}) where v = 100 order by key".format(inner)
-            assert clique.make_query(first_table_query, settings=settings) == [
-                {"key": 1, "v": 100, "t2.v": 10},
-                {"key": 3, "v": 100, "t2.v": 30},
-            ]
-
-            # 30 exists only in t2.v (t1.v is 100/200), so a misresolution to t1.v yields an empty
-            # result instead of key 3.
-            second_table_query = "select * from ({}) where `t2.v` = 30 order by key".format(inner)
-            assert clique.make_query(second_table_query, settings=settings) == [
-                {"key": 3, "v": 100, "t2.v": 30},
-            ]
-
-            explain_query = "explain plan actions = 1 select * from ({}) where `t2.v` = 30".format(inner)
-            assert any(
-                e["explain"].strip().startswith("Pushed filter:")
-                for e in clique.make_query(explain_query)
-            ), "predicate was not pushed down into the read"
-
-    @authors("ivanzhukov", "buyval01")
     def test_explain_predicate_pushdown(self):
         table_path = f"{self.tmp_path}/t"
         create("table", table_path, attributes={"schema": [{"name": "a", "type": "int64"}]})
@@ -1243,26 +985,6 @@ class TestInputFetching(ClickHouseTestBase):
         with Clique(1, config_patch=config_patch) as clique:
             query = f'explain plan actions = 1 select a from (select * from \'{table_path}\') t where t.a > 19'
             assert any(expl["explain"].strip().startswith("Pushed filter:") for expl in clique.make_query(query))
-
-    @authors("ivanzhukov", "ivanzhukov")
-    def test_explain_distributed(self):
-        table_path = f"{self.tmp_path}/t"
-        create("table", table_path, attributes={"schema": [{"name": "a", "type": "int64"}]})
-
-        with Clique(1) as clique:
-            query_no_dist = f'EXPLAIN PLAN /*distributed=1*/ SELECT t.a FROM (SELECT * FROM \'{table_path}\') t'
-            query_dist = f'EXPLAIN PLAN   distributed=1   SELECT t.a FROM (SELECT * FROM \'{table_path}\') t'
-            output_no_dist = clique.make_query(query_no_dist)
-            output_dist = clique.make_query(query_dist)
-
-            # Check that the output for distributed=1 is an addition to the first one.
-            assert output_dist[:len(output_no_dist)] == output_no_dist
-
-            output_last_line_no_dist = output_no_dist[-1]["explain"].strip()
-            output_last_line_dist = output_dist[-1]["explain"].strip()
-
-            assert output_last_line_no_dist.endswith(f"ReadFromYTRemote (Tables: [{self.tmp_path}/t, ] )")
-            assert output_last_line_dist.endswith("ReadFromPreparedSource (Read from NullSource)")
 
     @authors("ivanzhukov", "buyval01")
     def test_timestamp_key_filtering(self):
@@ -2916,6 +2638,284 @@ class TestInputFetchingYPath(ClickHouseTestBaseWithSharedClique):
 
             for future in futures:
                 future.result()
+
+
+class TestInputFetchingSharedClique(ClickHouseTestBaseWithSharedClique):
+    NUM_TEST_PARTITIONS = 2
+
+    @authors("ivanzhukov", "max42")
+    def test_chyt_143(self, clique):
+        # Issues with chunk name table ids, read schema ids and unversioned value row indices.
+        create(
+            "table",
+            f"{self.tmp_path}/t1",
+            attributes={"schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "string"}]},
+        )
+        create(
+            "table",
+            f"{self.tmp_path}/t2",
+            attributes={"schema": [{"name": "b", "type": "string"}, {"name": "a", "type": "int64"}]},
+        )
+        write_table(f"{self.tmp_path}/t1", [{"a": 42, "b": "asd"}])
+        write_table(f"{self.tmp_path}/t2", [{"b": "qwe", "a": 27}])
+        result = clique.make_query(f"select * from concatYtTables('{self.tmp_path}/t1', '{self.tmp_path}/t2')")
+        assert len(result) == 2
+        assert len(result[0]) == 2
+
+    @authors("ivanzhukov", "max42")
+    def test_duplicating_table_functions(self, clique):
+        # CHYT-194.
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t", [{"a": 42}])
+        result = clique.make_query(
+            f"select * from concatYtTables('{self.tmp_path}/t') union all select * from concatYtTables('{self.tmp_path}/t')"
+        )
+        assert result == [{"a": 42}, {"a": 42}]
+
+    @authors("ivanzhukov", "dakovalkov")
+    def test_long_chunk_key(self, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/t0",
+            attributes={
+                "schema": [
+                    {"name": "a", "type": "int64", "sort_order": "ascending"},
+                    {"name": "b", "type": "int64", "sort_order": "ascending"},
+                ],
+            },
+        )
+
+        write_table(f"{self.tmp_path}/t0", [{"a": 1, "b": 1}, {"a": 2, "b": 2}])
+        write_table(f"<append=%true>{self.tmp_path}/t0", [{"a": 3, "b": 3}])
+
+        alter_table(
+            f"{self.tmp_path}/t0",
+            schema=[
+                {"name": "a", "type": "int64", "sort_order": "ascending"},
+                {"name": "b", "type": "int64", "sort_order": None},
+            ],
+        )
+
+        query = f'select a from "{self.tmp_path}/t0" order by a'
+        assert clique.make_query(query) == [{"a": 1}, {"a": 2}, {"a": 3}]
+
+        query = f'select a from "{self.tmp_path}/t0" where a = 1 order by a'
+        assert clique.make_query(query) == [{"a": 1}]
+
+    @authors("ivanzhukov", "levysotsky")
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_renamed_columns_several_tables(self, sort_order, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/t1",
+            attributes={
+                "schema": [
+                    {"name": "a", "type": "int64", "sort_order": sort_order},
+                    {"name": "b", "type": "string", "sort_order": sort_order},
+                    {"name": "c_new", "stable_name": "c", "type": "double"},
+                ]
+            },
+        )
+        create(
+            "table",
+            f"{self.tmp_path}/t2",
+            attributes={
+                "schema": [
+                    {"name": "a", "type": "int64", "sort_order": sort_order},
+                    {"name": "c_new", "stable_name": "c", "type": "double"},
+                ]
+            },
+        )
+
+        write_table(f"{self.tmp_path}/t1", {"a": 42, "b": "x", "c_new": 3.14})
+        write_table(f"{self.tmp_path}/t2", {"a": 18, "c_new": 2.71})
+
+        assert clique.make_query(f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") where a > 18') == [
+            {"a": 42, "b": "x", "c_new": 3.14},
+        ]
+
+    @authors("ivanzhukov", "levysotsky")
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_different_stable_names(self, sort_order, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/t1",
+            attributes={
+                "schema": [
+                    {"name": "a", "type": "int64", "sort_order": sort_order},
+                    {"name": "b", "type": "string", "sort_order": sort_order},
+                    {"name": "c_new", "stable_name": "c", "type": "double"},
+                ]
+            },
+        )
+        create(
+            "table",
+            f"{self.tmp_path}/t2",
+            attributes={
+                "schema": [
+                    {"name": "a", "type": "int64", "sort_order": sort_order},
+                    {"name": "c_new", "stable_name": "c_other", "type": "double"},
+                ]
+            },
+        )
+
+        write_table(f"{self.tmp_path}/t1", {"a": 42, "b": "x", "c_new": 3.14})
+        write_table(f"{self.tmp_path}/t2", {"a": 18, "c_new": 2.71})
+
+        with raises_yt_error(code=QueryFailedError):
+            clique.make_query(f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") where a > 18')
+
+    @authors("ivanzhukov", "levysotsky")
+    def test_different_names_same_stable_names(self, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/t1",
+            attributes={
+                "schema": [
+                    {"name": "a", "type": "int64"},
+                    {"name": "b_1", "stable_name": "b", "type": "int64"},
+                ]
+            },
+        )
+        create(
+            "table",
+            f"{self.tmp_path}/t2",
+            attributes={
+                "schema": [
+                    {"name": "a", "type": "int64"},
+                    {"name": "b_2", "stable_name": "b", "type": "int64"},
+                ]
+            },
+        )
+
+        write_table(f"{self.tmp_path}/t1", {"a": 42, "b_1": 12})
+        write_table(f"{self.tmp_path}/t2", {"a": 18, "b_2": 78})
+
+        assert clique.make_query(f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") order by a') == [
+            {"a": 18, "b_1": None, "b_2": 78},
+            {"a": 42, "b_1": 12, "b_2": None},
+        ]
+
+    @authors("ivanzhukov", "buyval01")
+    def test_min_max_filtering_optional_tagged_string(self, clique):
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [
+            {"name": "key", "type": "int64"},
+            {"name": "value", "type_v3": optional_type({
+                "type_name": "tagged",
+                "tag": "AggregateFunction(uniq, Nullable(String))",
+                "item": "string",
+            })},
+        ]})
+        write_table(f"{self.tmp_path}/t", [{"key": 1, "value": "foo"}])
+        write_table(f"<append=%true>{self.tmp_path}/t", [{"key": 2, "value": None}])
+        write_table(f"<append=%true>{self.tmp_path}/t", [{"key": 3, "value": "bar"}])
+
+        assert clique.make_query(
+            f'select key, value from "{self.tmp_path}/t" order by key'
+        ) == [{"key": 1, "value": "foo"}, {"key": 2, "value": None}, {"key": 3, "value": "bar"}]
+        assert clique.make_query_and_validate_read_row_count(
+            f'select key from "{self.tmp_path}/t" where value = \'foo\' '
+            'settings optimize_move_to_prewhere = 0', exact=1
+        ) == [{"key": 1}]
+
+    @authors("ivanzhukov", "buyval01")
+    def test_predicate_pushdown_through_join(self, clique):
+        # A predicate pushed into a joined table's read must reference that table by the alias
+        # used in the re-serialized secondary query, not the coordinator-level one. See CHYT-1446.
+        create("table", f"{self.tmp_path}/left", attributes={"schema": [
+            {"name": "k", "type": "int64", "sort_order": "ascending"},
+            {"name": "a", "type": "int64"},
+        ]})
+        write_table(f"{self.tmp_path}/left", [{"k": 0, "a": 1}, {"k": 1, "a": 2}, {"k": 2, "a": 3}])
+
+        create("table", f"{self.tmp_path}/right", attributes={"schema": [
+            {"name": "k", "type": "int64", "sort_order": "ascending"},
+            {"name": "b", "type": "int64"},
+            {"name": "c", "type": "int64"},
+            {"name": "d", "type": "int64"},
+        ]})
+        write_table(f"{self.tmp_path}/right", [
+            {"k": 0, "b": 1, "c": 100, "d": 1000},
+            {"k": 1, "b": 2, "c": 200, "d": 2000},
+            {"k": 2, "b": 3, "c": 100, "d": 3000},
+        ])
+
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "v", "type": "int64"},
+        ]})
+        write_table(f"{self.tmp_path}/t1", [{"key": 1, "v": 100}, {"key": 2, "v": 200}, {"key": 3, "v": 100}])
+
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": [
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "v", "type": "int64"},
+        ]})
+        write_table(f"{self.tmp_path}/t2", [{"key": 1, "v": 10}, {"key": 2, "v": 20}, {"key": 3, "v": 30}])
+
+        # Co-distributed sorted join whose tables share column "v"; the predicate lives in an
+        # outer query over the subquery so it is pushed down as a filter rather than serialized
+        # into the join. ClickHouse disambiguates the shared name to "v" (t1.v) and "t2.v".
+        inner = (
+            "select t1.key as key, t1.v, t2.v "
+            f"from '{self.tmp_path}/t1' as t1 join '{self.tmp_path}/t2' as t2 using key"
+        )
+        settings = {"output_format_json_quote_64bit_integers": 0}
+
+        # Non-key join: the right table is read as a separate single-table secondary query
+        # with a renamed alias.
+        query = (
+            f"select l.a as a, r.d as d from '{self.tmp_path}/left' as l "
+            f"left join '{self.tmp_path}/right' as r on r.b = l.a and r.c = 100 "
+            "order by a"
+        )
+        assert clique.make_query(query) == [
+            {"a": 1, "d": 1000},
+            {"a": 2, "d": None},
+            {"a": 3, "d": 3000},
+        ]
+
+        first_table_query = "select * from ({}) where v = 100 order by key".format(inner)
+        assert clique.make_query(first_table_query, settings=settings) == [
+            {"key": 1, "v": 100, "t2.v": 10},
+            {"key": 3, "v": 100, "t2.v": 30},
+        ]
+
+        # 30 exists only in t2.v (t1.v is 100/200), so a misresolution to t1.v yields an empty
+        # result instead of key 3.
+        second_table_query = "select * from ({}) where `t2.v` = 30 order by key".format(inner)
+        assert clique.make_query(second_table_query, settings=settings) == [
+            {"key": 3, "v": 100, "t2.v": 30},
+        ]
+
+        explain_query = "explain plan actions = 1 select * from ({}) where `t2.v` = 30".format(inner)
+        assert any(
+            e["explain"].strip().startswith("Pushed filter:")
+            for e in clique.make_query(explain_query)
+        ), "predicate was not pushed down into the read"
+
+    @authors("ivanzhukov", "ivanzhukov")
+    def test_explain_distributed(self, clique):
+        table_path = f"{self.tmp_path}/t"
+        create("table", table_path, attributes={"schema": [{"name": "a", "type": "int64"}]})
+
+        query_no_dist = f'EXPLAIN PLAN /*distributed=1*/ SELECT t.a FROM (SELECT * FROM \'{table_path}\') t'
+        query_dist = f'EXPLAIN PLAN   distributed=1   SELECT t.a FROM (SELECT * FROM \'{table_path}\') t'
+        output_no_dist = clique.make_query(query_no_dist)
+        output_dist = clique.make_query(query_dist)
+
+        # Check that the output for distributed=1 is an addition to the first one.
+        assert output_dist[:len(output_no_dist)] == output_no_dist
+
+        output_last_line_no_dist = output_no_dist[-1]["explain"].strip()
+        output_last_line_dist = output_dist[-1]["explain"].strip()
+
+        assert output_last_line_no_dist.endswith(f"ReadFromYTRemote (Tables: [{self.tmp_path}/t, ] )")
+        assert output_last_line_dist.endswith("ReadFromPreparedSource (Read from NullSource)")
+
+
+@enable_sequoia
+class TestInputFetchingSharedCliqueSequoia(TestInputFetchingSharedClique):
+    pass
 
 
 @enable_sequoia
