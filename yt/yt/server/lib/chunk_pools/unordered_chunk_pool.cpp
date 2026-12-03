@@ -470,6 +470,7 @@ private:
             if (ExtractedStripes_.contains(stripeIndex) && !JobManager_->IsRemainingInput(stripeIndex)) {
                 continue;
             }
+
             auto mappedStripe = chunkMapping->GetMappedStripe(stripe.GetStripe());
             std::ranges::copy(mappedStripe.Stripe->DataSlices(), std::back_inserter(slices));
         }
