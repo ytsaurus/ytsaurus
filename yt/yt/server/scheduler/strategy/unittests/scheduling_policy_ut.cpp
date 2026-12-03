@@ -1841,9 +1841,9 @@ TEST_F(TSchedulingPolicyTest, PromisedGuaranteeDeficitShare)
             SchedulingPolicy_->OnAllocationStartedInTest(operationElement.Get(), TAllocationId(TGuid::Create()), allocationResources);
         }
     };
-    startAllocations(operationElementA1, 1);
-    startAllocations(operationElementB1, 1);
-    startAllocations(operationElementB2, 5);
+    startAllocations(operationElementA1, /*allocationCount*/ 1);
+    startAllocations(operationElementB1, /*allocationCount*/ 1);
+    startAllocations(operationElementB2, /*allocationCount*/ 5);
 
     DoFairShareUpdate(strategyHost.Get(), rootElement);
 
@@ -1869,7 +1869,7 @@ TEST_F(TSchedulingPolicyTest, PromisedGuaranteeDeficitShare)
     EXPECT_NEAR(0.25, getCpuDeficit(parentPool), 1e-7);
     EXPECT_NEAR(0.25, getCpuDeficit(rootElement), 1e-7);
 
-    startAllocations(operationElementB1, 3);
+    startAllocations(operationElementB1, /*allocationCount*/ 3);
     DoFairShareUpdate(strategyHost.Get(), rootElement);
 
     EXPECT_NEAR(0.0, getCpuDeficit(operationElementB1), 1e-7);

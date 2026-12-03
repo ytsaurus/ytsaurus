@@ -33,6 +33,11 @@ class TFairShareUpdateTest
     : public testing::Test
 {
 protected:
+    bool IsLeaf(const TCompositeElement* element) const
+    {
+        return element->IsLeaf_;
+    }
+
     TRootElementMockPtr CreateRootElement()
     {
         return New<TRootElementMock>();
@@ -837,13 +842,18 @@ TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareForLeafPools)
     options.EnablePromisedGuaranteeFairShareForLeafPoolsComputation = true;
     DoFairShareUpdate(totalResourceLimits, rootElement, options);
 
+    EXPECT_TRUE(IsLeaf(poolA.Get()));
+    EXPECT_TRUE(IsLeaf(poolB1.Get()));
+    EXPECT_TRUE(IsLeaf(poolC.Get()));
+    EXPECT_FALSE(IsLeaf(poolB.Get()));
+    EXPECT_FALSE(IsLeaf(rootElement.Get()));
+
     const TResourceVector unit = {1.0, 1.0, 0.0, 1.0, 0.0};
     EXPECT_RV_NEAR(TResourceVector(unit * 0.3), poolA->Attributes().PromisedGuaranteeFairShare.Total);
     EXPECT_RV_NEAR(TResourceVector(unit * 0.3), operationA->Attributes().PromisedGuaranteeFairShare.Total);
     EXPECT_RV_NEAR(TResourceVector(unit * 0.1), poolB1->Attributes().PromisedGuaranteeFairShare.Total);
     EXPECT_RV_NEAR(TResourceVector(unit * 0.1), operationB1->Attributes().PromisedGuaranteeFairShare.Total);
 
-    // An empty pool is a leaf.
     EXPECT_RV_NEAR(TResourceVector(unit * 0.0), poolC->Attributes().PromisedGuaranteeFairShare.Total);
 
     EXPECT_RV_NEAR(TResourceVector(unit * 0.0), poolB->Attributes().PromisedGuaranteeFairShare.Total);
@@ -890,7 +900,7 @@ TEST_P(TFairShareUpdateParametrizedTest, PromisedGuaranteeFairShareLeafPoolUnder
     poolA->AttachParent(rootElement.Get());
     poolA1->AttachParent(poolA.Get());
 
-    poolA->SetPromisedGuaranteeFairShareComputationEnabled(true);
+    poolA->SetPromisedGuaranteeFairShareComputationEnabled(/*enabled*/ true);
 
     auto operationA1 = CreateOperation(poolA1.Get(), totalResourceLimits);
 

@@ -1293,7 +1293,7 @@ TEST_F(TPoolTreeElementTest, BelowPromisedGuaranteeShareStatus)
     allocationResources.SetCpu(2);
     allocationResources.SetMemory(10);
 
-    // Total demand is the whole cluster: usage of 2 allocations plus 8 pending allocations.
+    // Total demand is the whole cluster: usage of two allocations plus eight pending allocations.
     auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(8, allocationResources));
     auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, pool.Get());
     IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 2.0);
@@ -1310,7 +1310,6 @@ TEST_F(TPoolTreeElementTest, BelowPromisedGuaranteeShareStatus)
     EXPECT_EQ(ESchedulableStatus::BelowPromisedGuaranteeShare, operationElement->GetStatus());
     EXPECT_EQ(ESchedulableStatus::BelowPromisedGuaranteeShare, pool->GetStatus());
 
-    // Usage above the promised guarantee but below the fair share.
     IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 5.0);
     DoFairShareUpdate(strategyHost.Get(), rootElement);
 
@@ -1473,8 +1472,6 @@ TEST_F(TPoolTreeElementTest, SchedulingStatusUsesAdaptiveEpsilon)
 
 TEST_F(TPoolTreeElementTest, BelowFairShareWithoutPromisedGuarantee)
 {
-    // Regression test: an operation with a zero promised guarantee fair share must fall through
-    // to the regular fair share check and never be reported as normal because of the zero bound.
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetUserSlots(10);
     nodeResources.SetCpu(20);
@@ -1543,7 +1540,6 @@ TEST_F(TPoolTreeElementTest, BelowPromisedGuaranteeShareStarvation)
     EXPECT_EQ(firstCheckTime, operationElement->GetBelowPromisedGuaranteeShareSince());
     EXPECT_EQ(EStarvationStatus::Starving, operationElement->GetStarvationStatus());
 
-    // Full recovery resets both timestamps.
     IncreaseOperationResourceUsage(operationElement, allocationResources.ToJobResources() * 8.0);
     auto thirdCheckTime = secondCheckTime + TDuration::Seconds(1);
     DoFairShareUpdate(strategyHost.Get(), rootElement, thirdCheckTime);

@@ -552,8 +552,6 @@ void TPoolTreeElement::CheckForStarvationImpl(
         &PersistentAttributes_.BelowFairShareWithoutToleranceSince,
         &PersistentAttributes_.BelowPromisedGuaranteeShareWithoutToleranceSince);
 
-    // Any non-normal status implies that the element is below its fair share,
-    // so BelowPromisedGuaranteeShare drives the same starvation escalation as BelowFairShare.
     auto status = GetStatus();
     UpdateBelowStatusSinceTimestamps(
         status,
