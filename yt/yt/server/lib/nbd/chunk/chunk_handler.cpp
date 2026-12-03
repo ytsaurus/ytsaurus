@@ -59,7 +59,7 @@ public:
         YT_TLOG_DEBUG("Initializing chunk handler");
 
         InitializeFuture_ = DoInitialize();
-        InitializeFuture_.Subscribe(BIND([this, this_ = MakeStrong(this)](const TError& error) {
+        InitializeFuture_.Subscribe(BIND([this, this_ = MakeStrong(this)] (const TError& error) {
             if (error.IsOK()) {
                 YT_TLOG_DEBUG("Initialized chunk handler");
             } else {
@@ -80,7 +80,7 @@ public:
         YT_TLOG_DEBUG("Finalizing chunk handler");
 
         FinalizeFuture_ = DoFinalize();
-        FinalizeFuture_.Subscribe(BIND([this, this_ = MakeStrong(this)](const TError& error) {
+        FinalizeFuture_.Subscribe(BIND([this, this_ = MakeStrong(this)] (const TError& error) {
             if (error.IsOK()) {
                 YT_TLOG_DEBUG("Finalized chunk handler");
             } else {
