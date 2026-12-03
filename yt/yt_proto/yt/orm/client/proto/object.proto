@@ -516,6 +516,9 @@ message TLockGroup
 message TMultiConsumerOptions
 {
     optional bool hash_column = 1 [default = true];
+
+    // Computed uint64 expression used when hash_column is enabled.
+    optional string hash_expression = 2 [default = "farm_hash(queue_consumer_name, queue_cluster, queue_path)"];
 }
 
 message TColumnsOptions
