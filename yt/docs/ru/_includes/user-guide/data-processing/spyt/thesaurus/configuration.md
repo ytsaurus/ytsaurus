@@ -17,6 +17,7 @@
 | `spark.yt.write.typeV3.enabled` (`spark.yt.write.writingTypeV3.enabled` до 1.75.2) | `true` | Запись таблиц со схемой в формате [type_v3](../../../../../user-guide/storage/data-types.md) вместо `type_v1` | 1.75.3 |
 | `spark.yt.read.vectorized.capacity` | `1000` | Максимальное количество строк в батче при чтении через `wire` протокол | - |
 | `spark.yt.read.arrow.enabled` | `true` | Использовать `arrow` формат для чтения данных (если это возможно) | - |
+| `spark.yt.read.ysonAsVariant.enabled` | `false` | Начиная с Spark 4.0 читать колонки YSON верхнего уровня без указания типа как Spark Variant. | 2.12.0 |
 | `spark.hadoop.yt.timeout` | `300 seconds` | Таймаут на чтение из {{product-name}} | - |
 | `spark.hadoop.yt.httpConnectProxy` | - | Адрес HTTP-прокси в формате `host:port`. Через него клиент запрашивает адреса RPC-прокси и устанавливает TCP-соединения методом HTTP CONNECT. Соединения с локальным job proxy через Unix-сокет идут напрямую. | 2.12.0 |
 | `spark.yt.read.typeV3.enabled` (`spark.yt.read.parsingTypeV3.enabled` до 1.75.2) | `true` | Чтение таблиц со схемой в формате [type_v3](../../../../../user-guide/storage/data-types.md) вместо `type_v1` | 1.75.3 |
