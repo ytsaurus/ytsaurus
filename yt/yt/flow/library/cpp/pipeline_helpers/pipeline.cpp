@@ -50,6 +50,8 @@ void SetTargetPipelineState(const TFlowExecuteTarget& target, const TYPath& root
     FlowExecute(target, root, argument);
 }
 
+namespace {
+
 //! Whether the controller accepts `allow_spec_update_without_stop`; older ones reject it as an
 //! unknown option, and the oldest have no get-supported-features at all.
 bool SupportsSpecUpdateWithoutStop(const TFlowExecuteTarget& target, const TYPath& root)
@@ -66,6 +68,8 @@ bool SupportsSpecUpdateWithoutStop(const TFlowExecuteTarget& target, const TYPat
         return false;
     }
 }
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
