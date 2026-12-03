@@ -3073,7 +3073,7 @@ void TJob::Cleanup()
         ResourceHolder_->ReleaseNonSlotResources();
     }
 
-    // Unsubscribe job prior to volume removal.
+    // Removing a volume unregisters its NBD device, so the job can only look it up before removal.
     UnsubscribeJobFromNbdDevices();
 
     auto removeVolume = [this] (IVolumePtr volume) {
@@ -3222,9 +3222,9 @@ void TJob::UnsubscribeJobFromNbdDevices()
     if (auto nbdServer = Bootstrap_->GetNbdServer()) {
         for (const auto& deviceId : FSSecretary_->ReleaseNbdDeviceIds()) {
             if (auto device = nbdServer->FindDevice(deviceId)) {
-                YT_TLOG_DEBUG("Unsubscribing job from NBD device errors")
-                    .With("DeviceId", deviceId);
                 device->UnsubscribeError(NbdErrorInterrupter_);
+                YT_TLOG_DEBUG("Unsubscribed job from NBD device errors")
+                    .With("DeviceId", deviceId);
             } else {
                 YT_TLOG_DEBUG("Failed to unsubscribe job from NBD device errors; device not found")
                     .With("DeviceId", deviceId);
