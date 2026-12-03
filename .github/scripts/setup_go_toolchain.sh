@@ -20,6 +20,7 @@ tar -xzf "$install_dir/$archive" -C "$goroot" --strip-components=1
 rm "$install_dir/$archive"
 
 # ya make runs pack and covdata, which the Go distribution does not ship.
+export GOCACHE="${GOCACHE:-$install_dir/go-build}"
 for tool in pack covdata; do
     GOROOT=$goroot GOTOOLCHAIN=local "$goroot/bin/go" build -o "$goroot/pkg/tool/linux_amd64/$tool" "cmd/$tool"
 done
