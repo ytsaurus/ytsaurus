@@ -8,6 +8,43 @@ Is released as packages in [Maven Central](https://central.sonatype.com/artifact
 
 **Releases:**
 
+{% cut "**1.2.18**" %}
+
+**Release date:** 2026-12-03
+
+
+**Release page:** [1.2.18](https://github.com/ytsaurus/ytsaurus/releases/tag/java-sdk/1.2.18)
+
+
+**Maven Central:** [1.2.18](https://central.sonatype.com/artifact/tech.ytsaurus/ytsaurus-client/1.2.18)
+
+
+#### Features:
+- Expose tablet barrier timestamps in `getTabletInfos`: `TabletInfo.getBarrierTimestamp()` [fbc31ea5a24d97eb9030ca68408ea7885851cbde]
+- Support Query Tracker progress options in `GetQuery`: `GetQuery.Builder.setProgressOptions` [d7e3b8eb27f7227d43afc1634412f60eb70a21c3]
+- Expose HyperLogLog column digests: `ColumnarStatistics.getColumnHyperLogLogDigests()` and `HyperLogLogDigest` [0183c80660c5e3b89909e37dcf7d251417856287]
+- Add `getColumnarStatistics` with per-column data weights and min/max values [a9596c94995d5f36ff591eba42b69b74b1fb76e3]
+- Add `setCumulativeDataWeights` option to `ReshardTable` [7cbe51b5495d705c6ae6473d9a9d295d5c6b74c3]
+- Add RPC proxy address and original request id to `RpcRequestDescriptor` [418efa1ff0cdcf27a87a4c2f4e8c95fd05f6a61a]
+- Read tables in Arrow through the generic `Format.arrow()` rowset format instead of `RF_ARROW` [e5335aed35140a27731b25266786156bcb77db41]
+- The SDK is now built with JDK 21; published artifacts stay Java 11 compatible [76dd5ff6ba661c731ab8f9517da01727a5e870ab]
+- Support reaching YTsaurus through an HTTP CONNECT forward proxy: `ClientBuilder.setHttpConnectProxy(host, port)` routes both HTTP proxy discovery and RPC traffic through the proxy [c3198b2e6d29bf860a3942da1b0ff414f5b599b4]
+
+#### Fixes:
+- Fixed `YTsaurusClient` close leaking the HTTP proxy discovery thread: on Java 21+ the thread stops on close, on Java 11–20 it stops after the client is garbage collected [0a66f47a98179fc9de82c4a68482bab25b1336d3]
+- The table writer with `needRetries` now retries failed batches with its own policy (up to 10 attempts) instead of the `RetryPolicy` from `RpcOptions` [8923d9e62ba50dea80cd9a012baa1794e5c18813]
+- Fixed equality comparisons for composite values in `UnversionedValue` [64d040b59d0b6953e888ecfba971f88df2e306cc]
+- Use the canonical extensionless `app_latest` Porto base layer path for Focal by default in operations [16f2e76ec5a655443366d93edc6a21f78cf4d602]
+- Accept `&#<id>` paths in `RichYPath` [f17ad9b1412893e8230a7b3cafb9f2bf00bf024b]
+- Fixed shuffle compression: the codec is now set once with `StartShuffle.Builder.setCodec`; push-based shuffle corrupted reads when reader and writer codecs differed, pull-based shuffle ignored compression [d02ecae3e533bc7a58f3de445f17730aca80a866]
+- Raised the maximum decimal precision from 35 to 76; `Decimal.binaryToText` now throws when the binary length does not match the precision [9f61f1be62c831a52939509afae8dba0ff36177c]
+- Incompatible: shuffle reader and writer configs are now set once with `StartShuffle.Builder.setConfig`, which takes the whole shuffle config and replaces `setPushConfig` (the former push config goes under the `push` key); `setConfig` is removed from `CreateShuffleReader` and `CreateShuffleWriter`. Shuffle reads now run under the `user_batch` workload category instead of `idle` [6aee6745e5c601d4b3b7df18dd4708fa9a0940d7]
+- Fixed races in table, partition and shuffle stream readers [1c33b92a5eed5066826711b4ded9e4fc9b6997d4]
+
+
+{% endcut %}
+
+
 {% cut "**1.2.17**" %}
 
 **Release date:** 2026-07-30
