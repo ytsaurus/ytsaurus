@@ -5168,13 +5168,13 @@ private:
                 continue;
             }
 
-            for (auto [mediumIndex, totalSpace] : node->TotalSpace()) {
+            for (const auto& [mediumIndex, totalSpace] : node->TotalSpace()) {
                 mediumToNodes[mediumIndex].push_back(node);
             }
 
             // Include old token entries to clean them up even if the node no longer
             // reports space on the corresponding medium.
-            for (auto [mediumIndex, tokenCount] : node->ConsistentReplicaPlacementTokenCount()) {
+            for (const auto& [mediumIndex, tokenCount] : node->ConsistentReplicaPlacementTokenCount()) {
                 if (!node->TotalSpace().contains(mediumIndex)) {
                     mediumToNodes[mediumIndex].push_back(node);
                 }
