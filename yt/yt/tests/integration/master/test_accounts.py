@@ -5102,38 +5102,37 @@ class TestAccountsProfiling(YTEnvSetup):
         account_name = "Frank"
         create_account(account_name)
 
-        sleep(2)
+        follower_profilers = {}
+        reporting_followers = []
 
-        follower_addresses = get_currently_active_primary_master_follower_addresses(self)
-        follower_profilers = [profiler_factory().at_primary_master(address) for address in follower_addresses]
+        def find_reporting_follower():
+            nonlocal follower_profilers, reporting_followers
+            follower_addresses = get_currently_active_primary_master_follower_addresses(self)
+            follower_profilers = {address: profiler_factory().at_primary_master(address) for address in follower_addresses}
+            reporting_followers = [
+                address for address, profiler in follower_profilers.items()
+                if self._check_account_is_profiled([profiler], gauge_name, account_name)
+            ]
+            return len(follower_profilers) > 1 and len(reporting_followers) == 1
 
-        # Find which follower is currently reporting metrics for account.
-        follower_to_restart = ""
-        follower_profilers_with_reported_account_metrics = []
-        follower_profilers_without_reported_account_metrics = []
-        for address, profiler in zip(follower_addresses, follower_profilers):
-            values = profiler.gauge(gauge_name, fixed_tags={"account": account_name}).get_all()
-            if len(values) != 0:
-                follower_to_restart = address
-                follower_profilers_with_reported_account_metrics.append(profiler)
-            else:
-                follower_profilers_without_reported_account_metrics.append(profiler)
-
-        assert len(follower_profilers_with_reported_account_metrics) == 1
+        wait(find_reporting_follower)
+        follower_to_restart, = reporting_followers
+        restarted_follower_profiler = follower_profilers.pop(follower_to_restart)
+        other_follower_profilers = list(follower_profilers.values())
 
         index_to_restart = self.Env.configs["master"][0]["primary_master"]["addresses"].index(follower_to_restart)
 
         self.Env.kill_service("master", indexes=[index_to_restart])
 
-        wait(lambda: self._check_account_is_profiled(follower_profilers_without_reported_account_metrics, gauge_name, account_name))
+        wait(lambda: self._check_account_is_profiled(other_follower_profilers, gauge_name, account_name))
 
         self.Env.start_master_cell(set_config=False)
 
         # Wait for master to be actually up.
         wait(lambda: get(f"//sys/primary_masters/{follower_to_restart}/orchid/monitoring/hydra/active", default=False), ignore_exceptions=True)
 
-        wait(lambda: self._check_account_is_profiled(follower_profilers_with_reported_account_metrics, gauge_name, account_name))
-        wait(lambda: self._check_account_is_profiled(follower_profilers_without_reported_account_metrics, gauge_name, account_name) is False)
+        wait(lambda: self._check_account_is_profiled([restarted_follower_profiler], gauge_name, account_name))
+        wait(lambda: self._check_account_is_profiled(other_follower_profilers, gauge_name, account_name) is False)
 
 
 class TestAccountsStatisticsUpdatesGossipProfiling(YTEnvSetup):
