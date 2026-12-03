@@ -290,6 +290,7 @@ private:
     friend class TPool;
     friend class TRootElement;
     friend class TFairShareUpdateExecutor;
+    friend class TFairShareUpdateTest;
 };
 
 DECLARE_REFCOUNTED_CLASS(CompositeElement)
