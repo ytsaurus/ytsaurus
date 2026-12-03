@@ -32,6 +32,7 @@ from gdb_helpers import attach_gdb
 from collections import defaultdict
 from contextlib import contextmanager
 from threading import Thread
+from uuid import uuid4
 import os
 import errno
 import time
@@ -1103,8 +1104,14 @@ class ClickHouseTestBase(YTEnvSetup):
         Clique.proxy_address = cls._get_proxy_address()
         Clique.chyt_http_address = cls._get_chyt_http_address()
 
+    def _create_tmp_path(self):
+        self.tmp_path = f"//tmp/{uuid4().hex}"
+        create("map_node", self.tmp_path)
+
     def setup_method(self, method):
         super().setup_method(method)
+
+        self._create_tmp_path()
 
         create_user("yt-clickhouse-cache")
         create_user("yt-clickhouse")
@@ -1140,13 +1147,10 @@ class ClickHouseTestBaseWithSharedClique(ClickHouseTestBase):
             yield clique
 
     def setup_method(self, method):
-        # The class-scoped fixture initializes the environment once.
-        pass
+        self._create_tmp_path()
 
     def teardown_method(self, method):
-        # Base teardown would abort the shared Clique operation.
-        # Full cleanup runs after the Clique fixture exits.
-        remove("//tmp/*", recursive=True, force=True)
+        pass
 
 
 def enable_sequoia(test_class):

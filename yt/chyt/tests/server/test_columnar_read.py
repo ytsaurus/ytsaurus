@@ -16,17 +16,16 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
         }
     }
 
-    @staticmethod
-    def _check_single_column(clique, type, required, values):
+    def _check_single_column(self, clique, type, required, values):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={"schema": [{"name": "x", "type": type, "required": required}], "optimize_for": "scan"},
             force=True,
         )
-        write_table("//tmp/t", [{"x": value} for value in values])
+        write_table(f"{self.tmp_path}/t", [{"x": value} for value in values])
 
-        data = [row["x"] for row in clique.make_query("select * from `//tmp/t`")]
+        data = [row["x"] for row in clique.make_query(f"select * from `{self.tmp_path}/t`")]
         assert data == values
 
     @authors("ivanzhukov", "babenko")
@@ -88,13 +87,13 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
     def test_yson(self, clique):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={"schema": [{"name": "x", "type": "any"}], "optimize_for": "scan"},
             force=True,
         )
         row = {"x": {"some": {"yson": True}}}
-        write_table("//tmp/t", [row])
-        assert yson.loads(clique.make_query("select * from `//tmp/t`")[0]["x"].encode()) == row["x"]
+        write_table(f"{self.tmp_path}/t", [row])
+        assert yson.loads(clique.make_query(f"select * from `{self.tmp_path}/t`")[0]["x"].encode()) == row["x"]
 
     @authors("ivanzhukov", "babenko")
     def test_any_upcast(self, clique):
@@ -117,10 +116,10 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
             {"name": "null", "type": "null"},
             {"name": "void", "type": "void"},
         ]
-        create("table", "//tmp/s1", attributes={"schema": schema, "optimize_for": "scan"})
+        create("table", f"{self.tmp_path}/s1", attributes={"schema": schema, "optimize_for": "scan"})
         create(
             "table",
-            "//tmp/s2",
+            f"{self.tmp_path}/s2",
             attributes={"schema": [{"name": x["name"], "type": "any"} for x in schema], "optimize_for": "scan"},
         )
         row = {
@@ -143,14 +142,14 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
             "void": None,
         }
         null_row = {key: None for key in row.keys()}
-        write_table("//tmp/s1", [row, null_row])
-        merge(in_="//tmp/s1", out="//tmp/s2")
+        write_table(f"{self.tmp_path}/s1", [row, null_row])
+        merge(in_=f"{self.tmp_path}/s1", out=f"{self.tmp_path}/s2")
         fields = ""
         for column in schema:
             if len(fields) > 0:
                 fields += ", "
             fields += "ConvertYson({}, 'text') as {}".format(column["name"], column["name"])
-        results = clique.make_query("select {} from `//tmp/s2`".format(fields))
+        results = clique.make_query(f"select {{}} from `{self.tmp_path}/s2`".format(fields))
         for key, value in results[0].items():
             assert (yson.loads(value.encode()) if value is not None else None) == row[key]
         for key, value in results[1].items():
@@ -158,24 +157,24 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
 
     @authors("ivanzhukov", "babenko")
     def test_missing_column_becomes_null(self, clique):
-        create("table", "//tmp/s1", attributes={"schema": [{"name": "a", "type": "int64"}], "optimize_for": "scan"})
+        create("table", f"{self.tmp_path}/s1", attributes={"schema": [{"name": "a", "type": "int64"}], "optimize_for": "scan"})
         create(
             "table",
-            "//tmp/s2",
+            f"{self.tmp_path}/s2",
             attributes={
                 "schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "string"}],
                 "optimize_for": "scan",
             },
         )
-        write_table("//tmp/s1", [{"a": 123}])
-        merge(in_="//tmp/s1", out="//tmp/s2")
-        assert clique.make_query("select * from `//tmp/s2`")[0] == {"a": 123, "b": None}
+        write_table(f"{self.tmp_path}/s1", [{"a": 123}])
+        merge(in_=f"{self.tmp_path}/s1", out=f"{self.tmp_path}/s2")
+        assert clique.make_query(f"select * from `{self.tmp_path}/s2`")[0] == {"a": 123, "b": None}
 
     @authors("ivanzhukov", "babenko", "buyval01")
     def test_date_types(self, clique):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "datetime", "type": "datetime"},
@@ -191,7 +190,7 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
             },
         )
         write_table(
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             [
                 {
                     "datetime": 1,
@@ -227,14 +226,14 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
             ", toTimeZone(timestamp64, 'UTC') as timestamp64"
             ", interval_"
             ", interval64_"
-            " from \"//tmp/t1\""
+            f" from \"{self.tmp_path}/t1\""
         ) == expected_result
 
     @authors("ivanzhukov", "babenko")
     def test_nonuniform_nullability(self, clique):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "x", "type": "string", "required": True},
@@ -242,10 +241,10 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
                 "optimize_for": "scan",
             },
         )
-        write_table("//tmp/t1", [{"x": "hello"}])
+        write_table(f"{self.tmp_path}/t1", [{"x": "hello"}])
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "x", "type": "string", "required": False},
@@ -253,8 +252,8 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
                 "optimize_for": "scan",
             },
         )
-        write_table("//tmp/t2", [{"x": None}, {"x": "world"}])
-        assert clique.make_query('select * from concatYtTables("//tmp/t1", "//tmp/t2") order by x') == [
+        write_table(f"{self.tmp_path}/t2", [{"x": None}, {"x": "world"}])
+        assert clique.make_query(f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") order by x') == [
             {"x": "hello"},
             {"x": "world"},
             {"x": None},
@@ -264,7 +263,7 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
     def test_integral_upcast(self, clique):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "x", "type": "int32", "required": True},
@@ -272,10 +271,10 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
                 "optimize_for": "scan",
             },
         )
-        write_table("//tmp/t1", [{"x": 1}])
+        write_table(f"{self.tmp_path}/t1", [{"x": 1}])
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "x", "type": "int64", "required": True},
@@ -283,10 +282,10 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
                 "optimize_for": "scan",
             },
         )
-        write_table("//tmp/t2", [{"x": 2}])
+        write_table(f"{self.tmp_path}/t2", [{"x": 2}])
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "x", "type": "int64", "required": True},
@@ -294,8 +293,8 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
                 "optimize_for": "scan",
             },
         )
-        merge(in_=["//tmp/t1", "//tmp/t2"], out="//tmp/t")
-        assert clique.make_query('select * from "//tmp/t" order by x') == [{"x": 1}, {"x": 2}]
+        merge(in_=[f"{self.tmp_path}/t1", f"{self.tmp_path}/t2"], out=f"{self.tmp_path}/t")
+        assert clique.make_query(f'select * from "{self.tmp_path}/t" order by x') == [{"x": 1}, {"x": 2}]
 
 
 @enable_sequoia

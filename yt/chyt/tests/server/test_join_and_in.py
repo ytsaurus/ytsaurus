@@ -16,65 +16,65 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_global_join(self, clique):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={"schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "string"}]},
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={"schema": [{"name": "c", "type": "int64"}, {"name": "d", "type": "string"}]},
         )
         create(
             "table",
-            "//tmp/t3",
+            f"{self.tmp_path}/t3",
             attributes={"schema": [{"name": "a", "type": "int64"}, {"name": "e", "type": "double"}]},
         )
-        write_table("//tmp/t1", [{"a": 42, "b": "qwe"}, {"a": 27, "b": "xyz"}])
-        write_table("//tmp/t2", [{"c": 42, "d": "asd"}, {"c": -1, "d": "xyz"}])
-        write_table("//tmp/t3", [{"a": 42, "e": 3.14}, {"a": 27, "e": 2.718}])
+        write_table(f"{self.tmp_path}/t1", [{"a": 42, "b": "qwe"}, {"a": 27, "b": "xyz"}])
+        write_table(f"{self.tmp_path}/t2", [{"c": 42, "d": "asd"}, {"c": -1, "d": "xyz"}])
+        write_table(f"{self.tmp_path}/t3", [{"a": 42, "e": 3.14}, {"a": 27, "e": 2.718}])
         expected = [{"a": 42, "b": "qwe", "c": 42, "d": "asd"}]
-        assert clique.make_query('select * from "//tmp/t1" t1 global join "//tmp/t2" t2 on t1.a = t2.c') == expected
-        assert clique.make_query('select * from "//tmp/t1" t1 global join "//tmp/t2" t2 on t2.c = t1.a') == expected
+        assert clique.make_query(f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t2" t2 on t1.a = t2.c') == expected
+        assert clique.make_query(f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t2" t2 on t2.c = t1.a') == expected
 
         expected_on = [{"a": 27, "b": "xyz", "t3.a": 27, "e": 2.718}, {"a": 42, "b": "qwe", "t3.a": 42, "e": 3.14}]
         expected_using = [{"a": 27, "b": "xyz", "e": 2.718}, {"a": 42, "b": "qwe", "e": 3.14}]
-        assert clique.make_query('select * from "//tmp/t1" t1 global join "//tmp/t3" t3'
+        assert clique.make_query(f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t3" t3'
                                  ' using a order by a') == expected_using
-        assert clique.make_query('select * from "//tmp/t1" t1 global join "//tmp/t3" t3'
+        assert clique.make_query(f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t3" t3'
                                  ' on t1.a = t3.a order by a') == expected_on
-        assert clique.make_query('select * from "//tmp/t1" t1 global join "//tmp/t3" t3 '
+        assert clique.make_query(f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t3" t3 '
                                  'on t3.a = t1.a order by a') == expected_on
-        assert clique.make_query('select * from "//tmp/t1" t1 global join "//tmp/t3" t3 '
+        assert clique.make_query(f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t3" t3 '
                                  'on t1.a = t3.a order by t1.a') == expected_on
-        assert clique.make_query('select * from "//tmp/t1" t1 global join "//tmp/t3" t3 '
+        assert clique.make_query(f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t3" t3 '
                                  'on t3.a = t1.a order by t3.a') == expected_on
 
-        assert clique.make_query('select * from "//tmp/t1" t1 global join "//tmp/t2" t2 on t1.a = t2.c') == expected
-        assert clique.make_query('select * from "//tmp/t1" t1 global join "//tmp/t2" t2 on t2.c = t1.a') == expected
+        assert clique.make_query(f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t2" t2 on t1.a = t2.c') == expected
+        assert clique.make_query(f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t2" t2 on t2.c = t1.a') == expected
         assert (
-            clique.make_query('select * from "//tmp/t1" t1 global join "//tmp/t3" t3 using a order by a')
+            clique.make_query(f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t3" t3 using a order by a')
             == expected_using
         )
 
     @authors("ivanzhukov", "max42")
     def test_global_in(self, clique):
-        create("table", "//tmp/t1", attributes={"schema": [{"name": "a", "type": "int64", "required": True}]})
-        create("table", "//tmp/t2", attributes={"schema": [{"name": "a", "type": "int64", "required": True}]})
-        write_table("//tmp/t1", [{"a": 1}, {"a": 3}, {"a": -42}])
-        write_table("//tmp/t2", [{"a": 5}, {"a": 42}, {"a": 3}, {"a": 1}])
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64", "required": True}]})
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "a", "type": "int64", "required": True}]})
+        write_table(f"{self.tmp_path}/t1", [{"a": 1}, {"a": 3}, {"a": -42}])
+        write_table(f"{self.tmp_path}/t2", [{"a": 5}, {"a": 42}, {"a": 3}, {"a": 1}])
         expected = [{"a": 1}, {"a": 3}]
-        assert clique.make_query('select a from "//tmp/t1" where a global in '
-                                 '(select * from "//tmp/t2") order by a') == expected
-        assert clique.make_query('select a from "//tmp/t2" where a global in '
-                                 '(select * from "//tmp/t1") order by a') == expected
+        assert clique.make_query(f'select a from "{self.tmp_path}/t1" where a global in '
+                                 f'(select * from "{self.tmp_path}/t2") order by a') == expected
+        assert clique.make_query(f'select a from "{self.tmp_path}/t2" where a global in '
+                                 f'(select * from "{self.tmp_path}/t1") order by a') == expected
 
-        assert list(clique.make_query('select toInt64(42) global in (select * from "//tmp/t2")')[0].values()) == [1]
-        assert list(clique.make_query('select toInt64(43) global in (select * from "//tmp/t2")')[0].values()) == [0]
+        assert list(clique.make_query(f'select toInt64(42) global in (select * from "{self.tmp_path}/t2")')[0].values()) == [1]
+        assert list(clique.make_query(f'select toInt64(43) global in (select * from "{self.tmp_path}/t2")')[0].values()) == [0]
 
-        assert list(clique.make_query('select toInt64(42) global in (select * from "//tmp/t2") '
-                                      'from "//tmp/t1" limit 1')[0].values()) == [1]
-        assert list(clique.make_query('select toInt64(43) global in (select * from "//tmp/t2") '
-                                      'from "//tmp/t1" limit 1')[0].values()) == [0]
+        assert list(clique.make_query(f'select toInt64(42) global in (select * from "{self.tmp_path}/t2") '
+                                      f'from "{self.tmp_path}/t1" limit 1')[0].values()) == [1]
+        assert list(clique.make_query(f'select toInt64(43) global in (select * from "{self.tmp_path}/t2") '
+                                      f'from "{self.tmp_path}/t1" limit 1')[0].values()) == [0]
 
     @authors("ivanzhukov", "max42")
     @pytest.mark.parametrize("key_sort_order, subkey_sort_order", [
@@ -88,7 +88,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
                          if subkey_sort_order else [])
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "required": True, "sort_order": key_sort_order},
@@ -99,7 +99,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "required": True, "sort_order": key_sort_order},
@@ -128,9 +128,9 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
                     row["subkey"] = 0
 
         for rows in lhs_rows:
-            write_table("<append=%true>//tmp/t1", rows)
+            write_table(f"<append=%true>{self.tmp_path}/t1", rows)
         for rows in rhs_rows:
-            write_table("<append=%true>//tmp/t2", rows)
+            write_table(f"<append=%true>{self.tmp_path}/t2", rows)
 
         expected = [
             {"key": 1, "lhs": "foo1", "rhs": "bar1"},
@@ -142,12 +142,12 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         # TODO(buyval01): Clarify why this test needs three instances.
         settings = {"chyt.testing.local_clique_size": 3}
         assert clique.make_query(
-            'select key, lhs, rhs from "//tmp/t1" t1 join "//tmp/t2" t2 '
+            f'select key, lhs, rhs from "{self.tmp_path}/t1" t1 join "{self.tmp_path}/t2" t2 '
             f'using ({join_keys}) order by key',
             settings=settings,
         ) == expected
         assert clique.make_query(
-            'select key, lhs, rhs from "//tmp/t1" t1 join "//tmp/t2" t2 '
+            f'select key, lhs, rhs from "{self.tmp_path}/t1" t1 join "{self.tmp_path}/t2" t2 '
             'on t1.key = t2.key order by key',
             settings=settings,
         ) == expected
@@ -156,7 +156,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_right_or_full_join_simple(self):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "required": True, "sort_order": "ascending"},
@@ -166,7 +166,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "required": True, "sort_order": "ascending"},
@@ -190,9 +190,9 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         ]
 
         for row in lhs_rows:
-            write_table("<append=%true>//tmp/t1", [row])
+            write_table(f"<append=%true>{self.tmp_path}/t1", [row])
         for row in rhs_rows:
-            write_table("<append=%true>//tmp/t2", [row])
+            write_table(f"<append=%true>{self.tmp_path}/t2", [row])
 
         with Clique(2) as clique:
             expected_right = [
@@ -215,13 +215,13 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
             ]
             assert (
                 clique.make_query(
-                    'select key, lhs, rhs from "//tmp/t1" t1 global right join "//tmp/t2" t2 using key order by key'
+                    f'select key, lhs, rhs from "{self.tmp_path}/t1" t1 global right join "{self.tmp_path}/t2" t2 using key order by key'
                 )
                 == expected_right
             )
             assert (
                 clique.make_query(
-                    'select key, lhs, rhs from "//tmp/t1" t1 global full join "//tmp/t2" t2 using key order by key'
+                    f'select key, lhs, rhs from "{self.tmp_path}/t1" t1 global full join "{self.tmp_path}/t2" t2 using key order by key'
                 )
                 == expected_full
             )
@@ -230,19 +230,19 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_tricky_join(self):
         # CHYT-240.
         create(
-            "table", "//tmp/t1", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
         )
         create(
-            "table", "//tmp/t2", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
         )
-        write_table("//tmp/t1", [{"key": 0}, {"key": 1}])
-        write_table("<append=%true>//tmp/t1", [{"key": 2}, {"key": 3}])
-        write_table("//tmp/t2", [{"key": 0}, {"key": 1}])
-        write_table("<append=%true>//tmp/t2", [{"key": 4}, {"key": 5}])
-        write_table("<append=%true>//tmp/t2", [{"key": 6}, {"key": 7}])
-        write_table("<append=%true>//tmp/t2", [{"key": 8}, {"key": 9}])
+        write_table(f"{self.tmp_path}/t1", [{"key": 0}, {"key": 1}])
+        write_table(f"<append=%true>{self.tmp_path}/t1", [{"key": 2}, {"key": 3}])
+        write_table(f"{self.tmp_path}/t2", [{"key": 0}, {"key": 1}])
+        write_table(f"<append=%true>{self.tmp_path}/t2", [{"key": 4}, {"key": 5}])
+        write_table(f"<append=%true>{self.tmp_path}/t2", [{"key": 6}, {"key": 7}])
+        write_table(f"<append=%true>{self.tmp_path}/t2", [{"key": 8}, {"key": 9}])
         with Clique(2, config_patch={"yt": {"subquery": {"min_data_weight_per_thread": 5000}}}) as clique:
-            assert clique.make_query('select * from "//tmp/t1" t1 join "//tmp/t2" t2 using key') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" t1 join "{self.tmp_path}/t2" t2 using key') == [
                 {"key": 0},
                 {"key": 1},
             ]
@@ -250,17 +250,17 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     @authors("ivanzhukov", "max42")
     def test_sorted_join_with_wider_key_condition(self):
         # CHYT-487.
-        create("table", "//tmp/t1", attributes={"schema": [
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [
             {"name": "key", "type": "int64", "sort_order": "ascending"}
         ]})
-        create("table", "//tmp/t2", attributes={"schema": [
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "subkey", "type": "int64", "sort_order": "ascending"}
         ]})
-        write_table("//tmp/t1", [{"key": 1}, {"key": 5}, {"key": 7}, {"key": 10}])
-        write_table("<append=%true>//tmp/t2", [{"key": 5, "subkey": 42}])
-        write_table("<append=%true>//tmp/t2", [{"key": 7, "subkey": -1}])
-        write_table("<append=%true>//tmp/t2", [{"key": 10, "subkey": 42}])
+        write_table(f"{self.tmp_path}/t1", [{"key": 1}, {"key": 5}, {"key": 7}, {"key": 10}])
+        write_table(f"<append=%true>{self.tmp_path}/t2", [{"key": 5, "subkey": 42}])
+        write_table(f"<append=%true>{self.tmp_path}/t2", [{"key": 7, "subkey": -1}])
+        write_table(f"<append=%true>{self.tmp_path}/t2", [{"key": 10, "subkey": 42}])
 
         config_patch = {
             "yt": {
@@ -278,7 +278,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         }
         with Clique(1, config_patch=config_patch) as clique:
             assert clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t1" t1 inner join "//tmp/t2" t2 using key where t2.subkey == 42',
+                f'select * from "{self.tmp_path}/t1" t1 inner join "{self.tmp_path}/t2" t2 using key where t2.subkey == 42',
                 exact=6) == [{"key": 5, "subkey": 42},
                              {"key": 10, "subkey": 42}]
 
@@ -286,18 +286,18 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_join_under_different_names(self, clique):
         # CHYT-270.
         create(
-            "table", "//tmp/t1", attributes={"schema": [{"name": "key1", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "key1", "type": "int64", "sort_order": "ascending"}]}
         )
         create(
-            "table", "//tmp/t2", attributes={"schema": [{"name": "key2", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "key2", "type": "int64", "sort_order": "ascending"}]}
         )
         for i in range(3):
-            write_table("<append=%true>//tmp/t1", [{"key1": i}])
-            write_table("<append=%true>//tmp/t2", [{"key2": i}])
+            write_table(f"<append=%true>{self.tmp_path}/t1", [{"key1": i}])
+            write_table(f"<append=%true>{self.tmp_path}/t2", [{"key2": i}])
         assert (
             len(
                 clique.make_query(
-                    'select * from "//tmp/t1" A inner join "//tmp/t2" B on A.key1 = B.key2 where '
+                    f'select * from "{self.tmp_path}/t1" A inner join "{self.tmp_path}/t2" B on A.key1 = B.key2 where '
                     "A.key1 in (1, 2) and B.key2 in (2, 3)"
                 )
             )
@@ -308,17 +308,17 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_tricky_join2(self, clique):
         # CHYT-273.
         create(
-            "table", "//tmp/t1", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
         )
         create(
-            "table", "//tmp/t2", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
         )
-        write_table("//tmp/t1", [{"key": 0}, {"key": 1}])
-        write_table("//tmp/t2", [{"key": 4}, {"key": 5}])
+        write_table(f"{self.tmp_path}/t1", [{"key": 0}, {"key": 1}])
+        write_table(f"{self.tmp_path}/t2", [{"key": 4}, {"key": 5}])
         assert (
             len(
                 clique.make_query(
-                    'select * from "//tmp/t1" A inner join "//tmp/t2" B on A.key = B.key where ' "A.key = 1"
+                    f'select * from "{self.tmp_path}/t1" A inner join "{self.tmp_path}/t2" B on A.key = B.key where ' "A.key = 1"
                 )
             )
             == 0
@@ -328,14 +328,14 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_non_primitive_key_expression_join(self, clique):
         # CHYT-323.
         create(
-            "table", "//tmp/t1", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
         )
         create(
-            "table", "//tmp/t2", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
         )
-        write_table("//tmp/t1", [{"key": 42}])
-        write_table("//tmp/t2", [{"key": 43}])
-        assert clique.make_query('select A.key as A_key, B.key as B_key from "//tmp/t1" A inner join "//tmp/t2" B on A.key + 1 = B.key') == [
+        write_table(f"{self.tmp_path}/t1", [{"key": 42}])
+        write_table(f"{self.tmp_path}/t2", [{"key": 43}])
+        assert clique.make_query(f'select A.key as A_key, B.key as B_key from "{self.tmp_path}/t1" A inner join "{self.tmp_path}/t2" B on A.key + 1 = B.key') == [
             {"A_key": 42, "B_key": 43}
         ]
 
@@ -344,18 +344,18 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         # CHYT-445.
         create(
             "table",
-            "//tmp/t1_sorted",
+            f"{self.tmp_path}/t1_sorted",
             attributes={"schema": [{"name": "key1", "type": "int64", "sort_order": "ascending"}]},
         )
-        create("table", "//tmp/t1_not_sorted", attributes={"schema": [{"name": "key1", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/t1_not_sorted", attributes={"schema": [{"name": "key1", "type": "int64"}]})
         create(
-            "table", "//tmp/t2", attributes={"schema": [{"name": "key2", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "key2", "type": "int64", "sort_order": "ascending"}]}
         )
-        write_table("<append=%true>//tmp/t1_sorted", [{"key1": 1}])
-        write_table("<append=%true>//tmp/t1_sorted", [{"key1": 2}])
-        write_table("<append=%true>//tmp/t1_not_sorted", [{"key1": 1}])
-        write_table("<append=%true>//tmp/t1_not_sorted", [{"key1": 2}])
-        write_table("//tmp/t2", [{"key2": 3}, {"key2": 4}])
+        write_table(f"<append=%true>{self.tmp_path}/t1_sorted", [{"key1": 1}])
+        write_table(f"<append=%true>{self.tmp_path}/t1_sorted", [{"key1": 2}])
+        write_table(f"<append=%true>{self.tmp_path}/t1_not_sorted", [{"key1": 1}])
+        write_table(f"<append=%true>{self.tmp_path}/t1_not_sorted", [{"key1": 2}])
+        write_table(f"{self.tmp_path}/t2", [{"key2": 3}, {"key2": 4}])
 
         def expected_result(left_rows):
             result = []
@@ -368,21 +368,21 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
 
         for tp in ("sorted", "not_sorted"):
             assert clique.make_query(
-                "select * from `//tmp/t1_{}` t1 cross join `//tmp/t2` t2 order by (key1, key2)".format(tp)
+                f"select * from `{self.tmp_path}/t1_{{}}` t1 cross join `{self.tmp_path}/t2` t2 order by (key1, key2)".format(tp)
             ) == expected_result([{"key1": 1}, {"key1": 2}])
             assert clique.make_query(
-                "select * from `//tmp/t1_{}` t1 cross join `//tmp/t2` t2 "
+                f"select * from `{self.tmp_path}/t1_{{}}` t1 cross join `{self.tmp_path}/t2` t2 "
                 "where key1 == 1 order by (key1, key2)".format(tp)
             ) == expected_result([{"key1": 1}])
 
         query = f"""
             with candidate_a as (
-                select max(key1) as key2 from "//tmp/t1_{tp}"
+                select max(key1) as key2 from "{self.tmp_path}/t1_{tp}"
             ), candidate_b as (
-                select min(key1) as key3 from "//tmp/t1_{tp}"
+                select min(key1) as key3 from "{self.tmp_path}/t1_{tp}"
             )
             select logs.key1, key2, key3
-            from "//tmp/t1_{tp}" as logs
+            from "{self.tmp_path}/t1_{tp}" as logs
             cross join candidate_a
             cross join candidate_b
             order by logs.key1
@@ -396,29 +396,29 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_join_dynamic_tables_with_dynamic_stores(self, clique):
         # CHYT-547.
         sync_create_cells(1)
-        create_dynamic_table("//tmp/t1", schema=[{"name": "k", "type": "int64", "sort_order": "ascending"},
-                                                 {"name": "v", "type": "string"}], enable_dynamic_store_read=True)
-        create_dynamic_table("//tmp/t2", schema=[{"name": "k", "type": "int64", "sort_order": "ascending"},
-                                                 {"name": "v", "type": "string"}], enable_dynamic_store_read=True)
-        sync_mount_table("//tmp/t1")
-        sync_mount_table("//tmp/t2")
-        insert_rows("//tmp/t1", [{"k": 1, "v": "a1"}, {"k": 3, "v": "a3"}, {"k": 4, "v": "a4"}, {"k": 7, "v": "a7"}])
-        insert_rows("//tmp/t2", [{"k": 2, "v": "b2"}, {"k": 3, "v": "b3"}, {"k": 6, "v": "b6"}, {"k": 7, "v": "b7"}])
-        assert clique.make_query("select k, t1.v v1, t2.v v2 from `//tmp/t1` t1 join `//tmp/t2` t2 using k") == [
+        create_dynamic_table(f"{self.tmp_path}/t1", schema=[{"name": "k", "type": "int64", "sort_order": "ascending"},
+                             {"name": "v", "type": "string"}], enable_dynamic_store_read=True)
+        create_dynamic_table(f"{self.tmp_path}/t2", schema=[{"name": "k", "type": "int64", "sort_order": "ascending"},
+                             {"name": "v", "type": "string"}], enable_dynamic_store_read=True)
+        sync_mount_table(f"{self.tmp_path}/t1")
+        sync_mount_table(f"{self.tmp_path}/t2")
+        insert_rows(f"{self.tmp_path}/t1", [{"k": 1, "v": "a1"}, {"k": 3, "v": "a3"}, {"k": 4, "v": "a4"}, {"k": 7, "v": "a7"}])
+        insert_rows(f"{self.tmp_path}/t2", [{"k": 2, "v": "b2"}, {"k": 3, "v": "b3"}, {"k": 6, "v": "b6"}, {"k": 7, "v": "b7"}])
+        assert clique.make_query(f"select k, t1.v v1, t2.v v2 from `{self.tmp_path}/t1` t1 join `{self.tmp_path}/t2` t2 using k") == [
             {"k": 3, "v1": "a3", "v2": "b3"}, {"k": 7, "v1": "a7", "v2": "b7"},
         ]
 
     @authors("ivanzhukov", "dakovalkov")
     def test_filter_joined_subquery(self):
         create(
-            "table", "//tmp/t1", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
         )
         create(
-            "table", "//tmp/t2", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
+            "table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "key", "type": "int64", "sort_order": "ascending"}]}
         )
         for i in range(3):
-            write_table("<append=%true>//tmp/t1", [{"key": i}])
-            write_table("<append=%true>//tmp/t2", [{"key": i}])
+            write_table(f"<append=%true>{self.tmp_path}/t1", [{"key": i}])
+            write_table(f"<append=%true>{self.tmp_path}/t2", [{"key": i}])
 
         patch = {
             "yt": {
@@ -450,12 +450,12 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
                 "chyt.execution.distribute_only_global_and_sorted_join": 0,
             }
 
-            query = 'select * from "//tmp/t1" as a join "//tmp/t2" as b using key order by key'
+            query = f'select * from "{self.tmp_path}/t1" as a join "{self.tmp_path}/t2" as b using key order by key'
 
             # Two yt table sorted join. Secondary query reads 1 row from left and 1 row from right table.
             assert clique.make_query_and_validate_read_row_count(query, exact=6, settings=settings) == expected_result
 
-            query = 'select * from "//tmp/t1" as a join (select * from "//tmp/t2") as b using key order by key'
+            query = f'select * from "{self.tmp_path}/t1" as a join (select * from "{self.tmp_path}/t2") as b using key order by key'
 
             # Without bound conditions. Secondary query reads 1 row from left table and the whole right table (3 row).
             assert clique.make_query_and_validate_read_row_count(query, exact=12, settings=settings) == expected_result
@@ -468,7 +468,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_complex_join_key(self):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "required": True, "sort_order": "ascending"},
@@ -480,7 +480,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "required": True, "sort_order": "ascending"},
@@ -500,9 +500,9 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         ]
 
         for row in lhs_rows:
-            write_table("<append=%true>//tmp/t1", [row])
+            write_table(f"<append=%true>{self.tmp_path}/t1", [row])
         for row in rhs_rows:
-            write_table("<append=%true>//tmp/t2", [row])
+            write_table(f"<append=%true>{self.tmp_path}/t2", [row])
 
         patch = {
             "yt": {
@@ -513,36 +513,36 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         }
 
         with Clique(2, config_patch=patch) as clique:
-            query = 'select key from "//tmp/t1" join "//tmp/t2" using key, subkey2 order by key'
+            query = f'select key from "{self.tmp_path}/t1" join "{self.tmp_path}/t2" using key, subkey2 order by key'
             assert clique.make_query(query) == [{"key": 0}, {"key": 5}]
 
-            query = 'select key from "//tmp/t1" a join "//tmp/t2" b on a.key=b.key and a.subkey=b.subkey2 order by key'
+            query = f'select key from "{self.tmp_path}/t1" a join "{self.tmp_path}/t2" b on a.key=b.key and a.subkey=b.subkey2 order by key'
             assert clique.make_query(query) == [{"key": 0}, {"key": 5}]
 
-            query = 'select key from "//tmp/t1" a join "//tmp/t2" b on a.lvalue=b.rvalue and a.key=b.key order by key'
+            query = f'select key from "{self.tmp_path}/t1" a join "{self.tmp_path}/t2" b on a.lvalue=b.rvalue and a.key=b.key order by key'
             assert clique.make_query(query) == [{"key": 0}, {"key": 5}]
 
             # Not a key prefix.
             # TODO(buyval01): add checks that distribution goes according to the first table.
-            query = 'select key from "//tmp/t1" join "//tmp/t2" using subkey, subkey2 order by key'
+            query = f'select key from "{self.tmp_path}/t1" join "{self.tmp_path}/t2" using subkey, subkey2 order by key'
 
             # Expressions.
-            query = '''select key from "//tmp/t1" a join "//tmp/t2" b
+            query = f'''select key from "{self.tmp_path}/t1" a join "{self.tmp_path}/t2" b
                        on a.key = b.key and abs(a.subkey * 10 + 25) = abs(b.subkey * 20 - 25)
                        order by key'''
             assert clique.make_query(query) == [{"key": 0}, {"key": 5}]
 
-            query = 'select key from "//tmp/t1" a join "//tmp/t2" b on a.key=b.subkey and a.subkey=b.key'
+            query = f'select key from "{self.tmp_path}/t1" a join "{self.tmp_path}/t2" b on a.key=b.subkey and a.subkey=b.key'
             assert clique.make_query(query) == [{"key": 0}, {"key": 5}]
 
-            query = '''select key from "//tmp/t1" a
-                       full join "//tmp/t2" b
+            query = f'''select key from "{self.tmp_path}/t1" a
+                       full join "{self.tmp_path}/t2" b
                        on a.key = (intDiv(b.subkey, 5) * 5)
                        order by key'''
             assert clique.make_query(query) == [{"key": 0}, {"key": 5}]
 
-            query = '''select key from "//tmp/t1" a
-                       full join (select * from "//tmp/t2") b
+            query = f'''select key from "{self.tmp_path}/t1" a
+                       full join (select * from "{self.tmp_path}/t2") b
                        on a.key = (intDiv(b.subkey, 5) * 5)
                        order by key'''
             assert clique.make_query(query) == [{"key": 0}, {"key": 5}]
@@ -551,7 +551,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_nulls_in_right_and_full_join(self):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "sort_order": "ascending"},
@@ -562,7 +562,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64"},
@@ -586,9 +586,9 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         ]
 
         for row in lhs_rows:
-            write_table("<append=%true>//tmp/t1", [row])
+            write_table(f"<append=%true>{self.tmp_path}/t1", [row])
         for row in rhs_rows:
-            write_table("<append=%true>//tmp/t2", [row])
+            write_table(f"<append=%true>{self.tmp_path}/t2", [row])
 
         patch = {
             "yt": {
@@ -614,8 +614,8 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
                 {"key": None, "subkey": 0, "lvalue": None, "rvalue": "value0"},
             ]
 
-            query = '''select * from "//tmp/t1"
-                       {} join (select * from "//tmp/t2") as b
+            query = f'''select * from "{self.tmp_path}/t1"
+                       {{}} join (select * from "{self.tmp_path}/t2") as b
                        using key, subkey
                        order by key, subkey, lvalue, rvalue'''
 
@@ -626,7 +626,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_join_and_missing_with_statement(self, clique):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64", "sort_order": "ascending"},
@@ -634,11 +634,11 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
             },
         )
         rows = [{"a": 2}]
-        write_table("//tmp/t", rows)
+        write_table(f"{self.tmp_path}/t", rows)
 
-        query = '''with b as (select * from "//tmp/t"),
-                   c as (select * from "//tmp/t")
-                   select * from "//tmp/t" as a
+        query = f'''with b as (select * from "{self.tmp_path}/t"),
+                   c as (select * from "{self.tmp_path}/t")
+                   select * from "{self.tmp_path}/t" as a
                    left join b as b
                    on a.a = b.a
                    left join c as c
@@ -652,7 +652,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_where_in_and_join(self, clique):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64"},
@@ -661,7 +661,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
             },
         )
         rows = [{"a": 0, "b": 0}]
-        write_table("//tmp/t", rows)
+        write_table(f"{self.tmp_path}/t", rows)
 
         filters_with_expected_results = [
             ("where not a.a = 0 or a.a in (select CAST(0, 'Nullable(Int64)'))", [{"count": 1}]),
@@ -673,11 +673,11 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
             ("where a.a global in (select CAST(0, 'Nullable(Int64)'))", [{"count": 1}]),
         ]
         for filter, expected in filters_with_expected_results:
-            query = '''select count(*) as count
-                    from "//tmp/t" a
+            query = f'''select count(*) as count
+                    from "{self.tmp_path}/t" a
                     left join (select 0 as a) b
                         on a.a = b.a
-                    {}'''.format(filter)
+                    ''' + '{}'.format(filter)
 
             with raises_yt_error(code=QueryFailedError):
                 clique.make_query(
@@ -691,7 +691,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_in_operator_and_join(self, clique):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64"},
@@ -700,10 +700,10 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
             },
         )
         rows = [{"a": 0, "b": 0}]
-        write_table("//tmp/t", rows)
+        write_table(f"{self.tmp_path}/t", rows)
 
-        query = '''select 5 + (a.a in (select a from "//tmp/t")) as sum
-                from "//tmp/t" a
+        query = f'''select 5 + (a.a in (select a from "{self.tmp_path}/t")) as sum
+                from "{self.tmp_path}/t" a
                 left join (select 0 as a) b
                     on a.a = b.a'''
 
@@ -719,7 +719,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_in_operator_and_local_join(self):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64"},
@@ -728,25 +728,25 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
             },
         )
         rows = [{"a": 0, "b": 0}]
-        write_table("//tmp/t", rows)
+        write_table(f"{self.tmp_path}/t", rows)
 
         with Clique(1, config_patch={"yt": {"execution": {"join_policy": "local"}}}) as clique:
-            query = '''select count(*) as count
-                    from "//tmp/t" a
+            query = f'''select count(*) as count
+                    from "{self.tmp_path}/t" a
                     left join (select 0 as a) b
                         on a.a = b.a
-                    where a.a = (select a from "//tmp/t")'''
+                    where a.a = (select a from "{self.tmp_path}/t")'''
             assert clique.make_query(query) == [{"count": 1}]
 
-            query = '''select count(*) as count
-                       from (select * from "//tmp/t") a
+            query = f'''select count(*) as count
+                       from (select * from "{self.tmp_path}/t") a
                        left join (select 0 as a) b
                            on a.a = b.a
                        where a.a in (select 0)'''
             assert clique.make_query(query) == [{"count": 1}]
 
-            query = '''select count(*) as count
-                    from "//tmp/t" a
+            query = f'''select count(*) as count
+                    from "{self.tmp_path}/t" a
                     left join (select 0 as a) b
                         on a.a = b.a
                     having count in (select 1)'''
@@ -756,7 +756,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     def test_left_join_with_cte_and_in_operator(self, clique):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64"}
@@ -765,7 +765,7 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64"}
@@ -773,11 +773,11 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
             },
         )
         rows = [{"a": 0}]
-        write_table("//tmp/t1", rows)
-        write_table("//tmp/t2", rows)
-        query = '''with cte as (select a from "//tmp/t1")
+        write_table(f"{self.tmp_path}/t1", rows)
+        write_table(f"{self.tmp_path}/t2", rows)
+        query = f'''with cte as (select a from "{self.tmp_path}/t1")
                    select count(*) as count
-                   from "//tmp/t2" as t1
+                   from "{self.tmp_path}/t2" as t1
                    left join cte t2
                    on t1.a = t2.a
                    where t1.a in (0, 1)'''
@@ -785,21 +785,21 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
 
     @authors("ivanzhukov", "buyval01")
     def test_two_joins_tree(self, clique):
-        create("table", "//tmp/t1", attributes={"schema": [{"name": "a", "type": "int64", "sort_order": "ascending"}]})
-        write_table("//tmp/t1", [{"a": 0}, {"a": 2}])
-        write_table("<append=%true>//tmp/t1", [{"a": 4}, {"a": 8}])
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64", "sort_order": "ascending"}]})
+        write_table(f"{self.tmp_path}/t1", [{"a": 0}, {"a": 2}])
+        write_table(f"<append=%true>{self.tmp_path}/t1", [{"a": 4}, {"a": 8}])
 
-        create("table", "//tmp/t2", attributes={"schema": [{"name": "b", "type": "int64", "sort_order": "ascending"}]})
-        write_table("//tmp/t2", [{"b": 4}])
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "b", "type": "int64", "sort_order": "ascending"}]})
+        write_table(f"{self.tmp_path}/t2", [{"b": 4}])
 
-        create("table", "//tmp/t3", attributes={"schema": [{"name": "c", "type": "int64", "sort_order": "ascending"}]})
-        write_table("//tmp/t3", [{"c": 2}])
-        write_table("<append=%true>//tmp/t3", [{"c": 4}, {"c": 8}])
+        create("table", f"{self.tmp_path}/t3", attributes={"schema": [{"name": "c", "type": "int64", "sort_order": "ascending"}]})
+        write_table(f"{self.tmp_path}/t3", [{"c": 2}])
+        write_table(f"<append=%true>{self.tmp_path}/t3", [{"c": 4}, {"c": 8}])
 
-        query = '''
-            select * from "//tmp/t1" t1
-            left join "//tmp/t2" t2 on t1.a = t2.b
-            inner join "//tmp/t3" t3 on t1.a = t3.c
+        query = f'''
+            select * from "{self.tmp_path}/t1" t1
+            left join "{self.tmp_path}/t2" t2 on t1.a = t2.b
+            inner join "{self.tmp_path}/t3" t3 on t1.a = t3.c
             order by a
         '''
         assert clique.make_query(query) == [
@@ -811,13 +811,13 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     @authors("ivanzhukov", "gudqeit")
     def test_join_for_unsorted_tables(self, clique):
         schema = [{"name": "a", "type": "int64"}]
-        create("table", "//tmp/t1", attributes={"schema": schema})
-        write_table("//tmp/t1", [{"a": 1}])
-        create("table", "//tmp/t2", attributes={"schema": schema})
-        write_table("//tmp/t2", [{"a": 1}])
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t1", [{"a": 1}])
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t2", [{"a": 1}])
 
-        query = '''select * from "//tmp/t1" as a
-                   join "//tmp/t2" as b
+        query = f'''select * from "{self.tmp_path}/t1" as a
+                   join "{self.tmp_path}/t2" as b
                    on a.a = b.a
                 '''
         settings = {"chyt.execution.join_policy": "local"}
@@ -829,13 +829,13 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     @authors("ivanzhukov", "dakovalkov")
     def test_join_table_and_array_join(self, clique):
         schema = [{"name": "a", "type": "int64", "sort_order": "ascending"}]
-        create("table", "//tmp/t1", attributes={"schema": schema})
-        write_table("//tmp/t1", [{"a": 1}, {"a": 2}])
-        create("table", "//tmp/t2", attributes={"schema": schema})
-        write_table("//tmp/t2", [{"a": 1}, {"a": 2}])
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t1", [{"a": 1}, {"a": 2}])
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t2", [{"a": 1}, {"a": 2}])
 
-        query = '''select a, b from "//tmp/t1" as t1
-                   join "//tmp/t2" as t2
+        query = f'''select a, b from "{self.tmp_path}/t1" as t1
+                   join "{self.tmp_path}/t2" as t2
                    using a
                    array join [3, 4] as b
                    order by a, b'''
@@ -845,9 +845,9 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
             {"a": 2, "b": 3},
             {"a": 2, "b": 4}]
 
-        query = '''select a, b from "//tmp/t1" as t1
+        query = f'''select a, b from "{self.tmp_path}/t1" as t1
                    array join [3, 4] as b
-                   join "//tmp/t2" as t2
+                   join "{self.tmp_path}/t2" as t2
                    using a
                    order by a, b'''
         assert clique.make_query(query) == [
@@ -859,13 +859,13 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     # CHYT-1300
     @authors("ivanzhukov", "buyval01")
     def test_global_missing_aliases(self, clique):
-        create("table", "//tmp/t1", attributes={"schema": [{"name": "a", "type": "int64", "sort_order": "ascending"}]})
-        write_table("<append=%true>//tmp/t1", [{"a": 1}, {"a": 2}])
-        write_table("<append=%true>//tmp/t1", [{"a": 3}, {"a": 4}])
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64", "sort_order": "ascending"}]})
+        write_table(f"<append=%true>{self.tmp_path}/t1", [{"a": 1}, {"a": 2}])
+        write_table(f"<append=%true>{self.tmp_path}/t1", [{"a": 3}, {"a": 4}])
 
-        create("table", "//tmp/t2", attributes={"schema": [{"name": "b", "type": "int64", "sort_order": "ascending"}]})
-        write_table("<append=%true>//tmp/t2", [{"b": -2}, {"b": -1}])
-        write_table("<append=%true>//tmp/t2", [{"b": 1}, {"b": 4}])
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "b", "type": "int64", "sort_order": "ascending"}]})
+        write_table(f"<append=%true>{self.tmp_path}/t2", [{"b": -2}, {"b": -1}])
+        write_table(f"<append=%true>{self.tmp_path}/t2", [{"b": 1}, {"b": 4}])
 
         query_join_template = '''
             SELECT a, b
@@ -882,8 +882,8 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
             WHERE a GLOBAL IN {rhs_table}
             ORDER BY a
         '''
-        for lhs_table in ['"//tmp/t1"', '(select * from "//tmp/t1")']:
-            for rhs_table in ['"//tmp/t2"', '(select * from "//tmp/t2")']:
+        for lhs_table in [f'"{self.tmp_path}/t1"', f'(select * from "{self.tmp_path}/t1")']:
+            for rhs_table in [f'"{self.tmp_path}/t2"', f'(select * from "{self.tmp_path}/t2")']:
                 query = query_join_template.format(lhs_table=lhs_table, rhs_table=rhs_table)
                 assert clique.make_query(query) == [
                     {"a": 1, "b": 1},
@@ -900,18 +900,18 @@ class TestJoinAndIn(ClickHouseTestBaseWithSharedClique):
     # CHYT-1311
     @authors("ivanzhukov", "buyval01")
     def test_in_with_cte(self, clique):
-        create("table", "//tmp/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        write_table("<append=%true>//tmp/t1", [{"a": 1}, {"a": 2}])
-        write_table("<append=%true>//tmp/t1", [{"a": 3}, {"a": 4}])
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        write_table(f"<append=%true>{self.tmp_path}/t1", [{"a": 1}, {"a": 2}])
+        write_table(f"<append=%true>{self.tmp_path}/t1", [{"a": 3}, {"a": 4}])
 
-        create("table", "//tmp/t2", attributes={"schema": [{"name": "b", "type": "int64"}]})
-        write_table("<append=%true>//tmp/t2", [{"b": 2}, {"b": 4}])
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "b", "type": "int64"}]})
+        write_table(f"<append=%true>{self.tmp_path}/t2", [{"b": 2}, {"b": 4}])
 
-        query = '''
+        query = f'''
             WITH even_values as (
-                select * from "//tmp/t1" where a % 2 == 0
+                select * from "{self.tmp_path}/t1" where a % 2 == 0
             ), filtered_values as (
-                select * from "//tmp/t2" where b in even_values
+                select * from "{self.tmp_path}/t2" where b in even_values
             )
             select * from filtered_values order by b
         '''
@@ -924,7 +924,7 @@ class TestJoinAndInStress(ClickHouseTestBase):
     def test_sorted_join_stress(self):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "required": True, "sort_order": "ascending"},
@@ -934,7 +934,7 @@ class TestJoinAndInStress(ClickHouseTestBase):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "required": True, "sort_order": "ascending"},
@@ -979,8 +979,8 @@ class TestJoinAndInStress(ClickHouseTestBase):
         lhs_rows = generate_rows(row_count, key_range, chunk_count, "lhs", "foo")
         rhs_rows = generate_rows(row_count, key_range, chunk_count, "rhs", "bar")
 
-        write_multiple_chunks("//tmp/t1", lhs_rows)
-        write_multiple_chunks("//tmp/t2", rhs_rows)
+        write_multiple_chunks(f"{self.tmp_path}/t1", lhs_rows)
+        write_multiple_chunks(f"{self.tmp_path}/t2", rhs_rows)
 
         lhs_rows = sum(lhs_rows, [])
         rhs_rows = sum(rhs_rows, [])
@@ -1018,8 +1018,8 @@ class TestJoinAndInStress(ClickHouseTestBase):
         index = 0
         for instance_count in range(1, 5):
             with Clique(instance_count) as clique:
-                for lhs_arg in ('"//tmp/t1"', '(select * from "//tmp/t1")'):
-                    for rhs_arg in ('"//tmp/t2"', '(select * from "//tmp/t2")'):
+                for lhs_arg in (f'"{self.tmp_path}/t1"', f'(select * from "{self.tmp_path}/t1")'):
+                    for rhs_arg in (f'"{self.tmp_path}/t2"', f'(select * from "{self.tmp_path}/t2")'):
                         for globalness in ("", "global"):
                             for kind in ("inner", "left", "right", "full"):
                                 query = (

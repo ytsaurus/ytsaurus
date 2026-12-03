@@ -22,7 +22,7 @@ class TestYtDictionaries(ClickHouseTestBase):
     def test_int_key_flat(self):
         create(
             "table",
-            "//tmp/dict",
+            f"{self.tmp_path}/dict",
             attributes={
                 "schema": [
                     {"name": "key", "type": "uint64", "required": True},
@@ -31,7 +31,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                 ]
             },
         )
-        write_table("//tmp/dict", [{"key": i, "value_str": "str" + str(i), "value_i64": i * i} for i in [1, 3, 5]])
+        write_table(f"{self.tmp_path}/dict", [{"key": i, "value_str": "str" + str(i), "value_i64": i * i} for i in [1, 3, 5]])
 
         with Clique(
                 1,
@@ -49,7 +49,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                                     ],
                                 },
                                 "lifetime": 0,
-                                "source": {"yt": {"path": "//tmp/dict"}},
+                                "source": {"yt": {"path": f"{self.tmp_path}/dict"}},
                             }
                         ]
                     }
@@ -78,7 +78,7 @@ class TestYtDictionaries(ClickHouseTestBase):
     def test_composite_key_hashed(self):
         create(
             "table",
-            "//tmp/dict",
+            f"{self.tmp_path}/dict",
             attributes={
                 "schema": [
                     {"name": "key", "type": "string", "required": True},
@@ -88,7 +88,7 @@ class TestYtDictionaries(ClickHouseTestBase):
             },
         )
         write_table(
-            "//tmp/dict",
+            f"{self.tmp_path}/dict",
             [
                 {"key": "a", "subkey": 1, "value": "a1"},
                 {"key": "a", "subkey": 2, "value": "a2"},
@@ -98,7 +98,7 @@ class TestYtDictionaries(ClickHouseTestBase):
 
         create(
             "table",
-            "//tmp/queries",
+            f"{self.tmp_path}/queries",
             attributes={
                 "schema": [
                     {"name": "key", "type": "string", "required": True},
@@ -107,7 +107,7 @@ class TestYtDictionaries(ClickHouseTestBase):
             },
         )
         write_table(
-            "//tmp/queries",
+            f"{self.tmp_path}/queries",
             [
                 {"key": "a", "subkey": 1},
                 {"key": "a", "subkey": 2},
@@ -134,14 +134,14 @@ class TestYtDictionaries(ClickHouseTestBase):
                                     "attribute": [{"name": "value", "type": "String", "null_value": "n/a"}],
                                 },
                                 "lifetime": 0,
-                                "source": {"yt": {"path": "//tmp/dict"}},
+                                "source": {"yt": {"path": f"{self.tmp_path}/dict"}},
                             }
                         ]
                     }
                 },
         ) as clique:
             result = clique.make_query(
-                "select dictGetString('dict', 'value', tuple(key, subkey)) as value from \"//tmp/queries\""
+                f"select dictGetString('dict', 'value', tuple(key, subkey)) as value from \"{self.tmp_path}/queries\""
             )
         assert result == [{"value": "a1"}, {"value": "a2"}, {"value": "b1"}, {"value": "n/a"}]
 
@@ -149,7 +149,7 @@ class TestYtDictionaries(ClickHouseTestBase):
     def test_sparse_table_read(self):
         create(
             "table",
-            "//tmp/dict",
+            f"{self.tmp_path}/dict",
             attributes={
                 "schema": [
                     {"name": "tmp1", "type": "int64", "required": True},
@@ -161,7 +161,7 @@ class TestYtDictionaries(ClickHouseTestBase):
             },
         )
         write_table(
-            "//tmp/dict",
+            f"{self.tmp_path}/dict",
             [
                 {
                     "tmp1": i,
@@ -191,7 +191,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                                     ],
                                 },
                                 "lifetime": 0,
-                                "source": {"yt": {"path": "//tmp/dict"}},
+                                "source": {"yt": {"path": f"{self.tmp_path}/dict"}},
                             },
                             {
                                 "name": "dict2",
@@ -204,7 +204,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                                     ],
                                 },
                                 "lifetime": 0,
-                                "source": {"yt": {"path": "//tmp/dict"}},
+                                "source": {"yt": {"path": f"{self.tmp_path}/dict"}},
                             }
                         ]
                     }
@@ -229,7 +229,7 @@ class TestYtDictionaries(ClickHouseTestBase):
     def test_lifetime(self):
         create(
             "table",
-            "//tmp/dict",
+            f"{self.tmp_path}/dict",
             attributes={
                 "schema": [
                     {"name": "key", "type": "uint64", "required": True},
@@ -237,7 +237,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                 ]
             },
         )
-        write_table("//tmp/dict", [{"key": 42, "value": "x"}])
+        write_table(f"{self.tmp_path}/dict", [{"key": 42, "value": "x"}])
 
         patch = {
             # Disable background update.
@@ -255,7 +255,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                             "attribute": [{"name": "value", "type": "String", "null_value": "n/a"}],
                         },
                         "lifetime": 1,
-                        "source": {"yt": {"path": "//tmp/dict"}},
+                        "source": {"yt": {"path": f"{self.tmp_path}/dict"}},
                     }
                 ]
             },
@@ -267,7 +267,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                 == "x"
             )
 
-            write_table("//tmp/dict", [{"key": 42, "value": "y"}])
+            write_table(f"{self.tmp_path}/dict", [{"key": 42, "value": "y"}])
             # TODO(max42): make update time customizable in CH and reduce this constant.
             time.sleep(7)
             assert (
@@ -275,7 +275,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                 == "y"
             )
 
-            remove("//tmp/dict")
+            remove(f"{self.tmp_path}/dict")
             time.sleep(7)
             assert (
                 clique.make_query("select dictGetString('dict', 'value', CAST(42 as UInt64)) as value")[0]["value"]
@@ -284,7 +284,7 @@ class TestYtDictionaries(ClickHouseTestBase):
 
             create(
                 "table",
-                "//tmp/dict",
+                f"{self.tmp_path}/dict",
                 attributes={
                     "schema": [
                         {"name": "key", "type": "uint64", "required": True},
@@ -292,7 +292,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                     ]
                 },
             )
-            write_table("//tmp/dict", [{"key": 42, "value": "z"}])
+            write_table(f"{self.tmp_path}/dict", [{"key": 42, "value": "z"}])
             time.sleep(7)
             assert (
                 clique.make_query("select dictGetString('dict', 'value', CAST(42 as UInt64)) as value")[0]["value"]
@@ -312,10 +312,10 @@ class TestYtDictionaries(ClickHouseTestBase):
             {"name": "a", "type": "uint64", "sort_order": "ascending", "required": True},
             {"name": "b", "type": "int64", "required": True},
         ]
-        create("table", "//tmp/t", attributes={"schema": schema})
-        write_table("//tmp/t", [{"a": i, "b": 2 * i} for i in range(3)])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t", [{"a": i, "b": 2 * i} for i in range(3)])
         with Clique(2, alias="test_alias") as clique:
-            clique.make_query("CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '//tmp/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
+            clique.make_query(f"CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
             test_query = "Select dictGetInt64('t_dict', 'b', CAST(1 as Int64)) as value"
             instances = clique.get_active_instances()
             for instance in instances:
@@ -327,7 +327,7 @@ class TestYtDictionaries(ClickHouseTestBase):
 
         with Clique(1, enable_object_repository=False) as clique:
             with raises_yt_error(message_pattern="Clique has no configured CypressObjectRepository"):
-                clique.make_query("CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '//tmp/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
+                clique.make_query(f"CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
 
     @authors("ivanzhukov", "buyval01")
     def test_name_collision(self):
@@ -335,11 +335,11 @@ class TestYtDictionaries(ClickHouseTestBase):
             {"name": "a", "type": "uint64", "sort_order": "ascending", "required": True},
             {"name": "b", "type": "int64", "required": True},
         ]
-        create("table", "//tmp/t", attributes={"schema": schema})
-        write_table("//tmp/t", [{"a": 0, "b": 1}])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t", [{"a": 0, "b": 1}])
 
         def run_test(clique, name, table_path):
-            clique.make_query(f"CREATE DICTIONARY `{name}` (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '//tmp/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
+            clique.make_query(f"CREATE DICTIONARY `{name}` (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
 
             # Create table after dictionary creation to prevent conflict.
             create("table", table_path, attributes={"schema": schema})
@@ -393,13 +393,13 @@ class TestYtDictionaries(ClickHouseTestBase):
                 assert clique.make_direct_query(inst, f"exists dictionary `{name}`") == [{"result": 1}]
 
         with Clique(2) as clique:
-            run_test(clique, "//tmp/dict", "//tmp/dict")
+            run_test(clique, f"{self.tmp_path}/dict", f"{self.tmp_path}/dict")
 
-        root = "//tmp/root"
+        root = f"{self.tmp_path}/root"
         create("map_node", root)
 
         with Clique(2, config_patch={"yt": {"database_directories": {"my_db": root}}, "clickhouse": {"default_database": "my_db"}}) as clique:
-            run_test(clique, "dict", "//tmp/root/dict")
+            run_test(clique, "dict", f"{self.tmp_path}/root/dict")
 
     @authors("ivanzhukov", "buyval01")
     def test_concurrent_dictionary_drop_after_loader_removal(self):
@@ -407,12 +407,12 @@ class TestYtDictionaries(ClickHouseTestBase):
             {"name": "a", "type": "uint64", "sort_order": "ascending", "required": True},
             {"name": "b", "type": "int64", "required": True},
         ]
-        create("table", "//tmp/t", attributes={"schema": schema})
+        create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
 
         with Clique(2) as clique:
             clique.make_query(
                 "CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a "
-                "SOURCE(Yt(Path '//tmp/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600)")
+                f"SOURCE(Yt(Path '{self.tmp_path}/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600)")
             instances = clique.get_active_instances()
             concurrent_drop_errors = []
 
@@ -446,11 +446,11 @@ class TestYtDictionaries(ClickHouseTestBase):
             {"name": "a", "type": "uint64", "sort_order": "ascending", "required": True},
             {"name": "b", "type": "int64", "required": True},
         ]
-        create("table", "//tmp/t", attributes={"schema": schema})
-        write_table("//tmp/t", [{"a": i, "b": 2 * i} for i in range(3)])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t", [{"a": i, "b": 2 * i} for i in range(3)])
         test_alias = "test_alias"
         with Clique(2, alias=test_alias) as clique:
-            clique.make_query("CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '//tmp/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
+            clique.make_query(f"CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
 
             test_query = "Select dictGetInt64('t_dict', 'b', CAST(1 as Int64)) as value"
             dictionary_path = f"//sys/strawberry/chyt/{test_alias}/storage_artifacts/YT.t_dict"
@@ -466,15 +466,15 @@ class TestYtDictionaries(ClickHouseTestBase):
             {"name": "a", "type": "uint64", "sort_order": "ascending", "required": True},
             {"name": "b", "type": "int64", "required": True},
         ]
-        create("table", "//tmp/t", attributes={"schema": schema})
-        write_table("//tmp/t", [{"a": 0, "b": 1}])
-        create("map_node", "//tmp/my_db")
+        create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t", [{"a": 0, "b": 1}])
+        create("map_node", f"{self.tmp_path}/my_db")
 
-        config_patch = {"yt": {"database_directories": {"my_db": "//tmp/my_db"}}}
+        config_patch = {"yt": {"database_directories": {"my_db": f"{self.tmp_path}/my_db"}}}
         with Clique(1, config_patch=config_patch) as clique:
             create_query = (
                 "CREATE DICTIONARY {} (`a` Int64, `b` Int64) PRIMARY KEY a "
-                "SOURCE(Yt(Path '//tmp/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600)"
+                f"SOURCE(Yt(Path '{self.tmp_path}/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600)"
             )
             clique.make_query(create_query.format("YT.dict"))
             clique.make_query(create_query.format("my_db.dict"))
@@ -496,17 +496,17 @@ class TestYtDictionaries(ClickHouseTestBase):
             {"name": "a", "type": "uint64", "sort_order": "ascending", "required": True},
             {"name": "b", "type": "int64", "required": True},
         ]
-        create("table", "//tmp/t", attributes={"schema": schema})
-        write_table("//tmp/t", [{"a": i, "b": 2 * i} for i in range(3)])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t", [{"a": i, "b": 2 * i} for i in range(3)])
         with Clique(2, alias="test_alias") as clique:
             instances = clique.get_active_instances()
-            clique.make_query("CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '//tmp/t')) LAYOUT(FLAT()) LIFETIME(MIN 1 MAX 1);")
+            clique.make_query(f"CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t')) LAYOUT(FLAT()) LIFETIME(MIN 1 MAX 1);")
             test_query = "Select dictGetInt64('t_dict', 'b', CAST(1 as Int64)) as value"
 
             for instance in instances:
                 assert clique.make_direct_query(instance, test_query) == [{"value": 2}]
 
-            write_table("//tmp/t", [{"a": i, "b": 3 * i} for i in range(3)])
+            write_table(f"{self.tmp_path}/t", [{"a": i, "b": 3 * i} for i in range(3)])
 
             for instance in instances:
                 wait(lambda: clique.make_direct_query(instance, test_query) == [{"value": 3}])
@@ -517,11 +517,11 @@ class TestYtDictionaries(ClickHouseTestBase):
             {"name": "a", "type": "uint64", "sort_order": "ascending", "required": True},
             {"name": "b", "type": "int64", "required": True},
         ]
-        create("table", "//tmp/t", attributes={"schema": schema})
-        write_table("//tmp/t", [{"a": i, "b": 2 * i} for i in range(3)])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t", [{"a": i, "b": 2 * i} for i in range(3)])
         with Clique(2, alias="test_alias") as clique:
             instances = clique.get_active_instances()
-            clique.make_query("CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '//tmp/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
+            clique.make_query(f"CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
             test_query = "Select dictGetInt64('t_dict', 'b', CAST(1 as Int64)) as value"
 
             assert clique.make_query(test_query) == [{"value": 2}]
@@ -541,13 +541,13 @@ class TestYtDictionaries(ClickHouseTestBase):
             {"name": "a", "type": "uint64", "sort_order": "ascending", "required": True},
             {"name": "b", "type": "string", "required": True},
         ]
-        create("table", "//tmp/t1", attributes={"schema": schema1})
-        create("table", "//tmp/t2", attributes={"schema": schema2})
-        write_table("//tmp/t1", [{"a": i, "b": 2 * i} for i in range(3)])
-        write_table("//tmp/t2", [{"a": i, "b": str(i)} for i in range(3)])
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": schema1})
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": schema2})
+        write_table(f"{self.tmp_path}/t1", [{"a": i, "b": 2 * i} for i in range(3)])
+        write_table(f"{self.tmp_path}/t2", [{"a": i, "b": str(i)} for i in range(3)])
         with Clique(2, alias="test_alias") as clique:
             instances = clique.get_active_instances()
-            clique.make_direct_query(instances[0], "CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '//tmp/t1')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
+            clique.make_direct_query(instances[0], f"CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t1')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
             test_query_1 = "Select dictGetInt64('t_dict', 'b', CAST(1 as Int64)) as value"
             assert clique.make_direct_query(instances[1], test_query_1) == [{"value": 2}]
 
@@ -555,7 +555,7 @@ class TestYtDictionaries(ClickHouseTestBase):
             with raises_yt_error(code=QueryFailedError):
                 clique.make_direct_query(instances[0], test_query_1)
 
-            clique.make_direct_query(instances[1], "CREATE DICTIONARY t_dict (`a` Int64, `b` String) PRIMARY KEY a SOURCE(Yt(Path '//tmp/t2')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
+            clique.make_direct_query(instances[1], f"CREATE DICTIONARY t_dict (`a` Int64, `b` String) PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t2')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);")
             test_query_2 = "Select dictGetString('t_dict', 'b', CAST(2 as Int64)) as value"
             assert clique.make_direct_query(instances[0], test_query_2) == [{"value": "2"}]
 
@@ -570,7 +570,7 @@ class TestYtDictionaries(ClickHouseTestBase):
     def test_direct_dictionary(self):
         create(
             "table",
-            "//tmp/dict",
+            f"{self.tmp_path}/dict",
             attributes={
                 "dynamic": True,
                 "schema": [
@@ -582,8 +582,8 @@ class TestYtDictionaries(ClickHouseTestBase):
                 "dynamic_store_auto_flush_period": yson.YsonEntity(),
             },
         )
-        sync_mount_table("//tmp/dict")
-        insert_rows("//tmp/dict", [{"key": i, "value_str": "str" + str(i), "value_i64": i * i} for i in [1, 3, 5]])
+        sync_mount_table(f"{self.tmp_path}/dict")
+        insert_rows(f"{self.tmp_path}/dict", [{"key": i, "value_str": "str" + str(i), "value_i64": i * i} for i in [1, 3, 5]])
 
         with Clique(
                 3,
@@ -601,7 +601,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                                     ],
                                 },
                                 "lifetime": 0,
-                                "source": {"yt": {"path": "//tmp/dict"}},
+                                "source": {"yt": {"path": f"{self.tmp_path}/dict"}},
                             }
                         ]
                     }
@@ -635,7 +635,7 @@ class TestYtDictionaries(ClickHouseTestBase):
     def test_composite_key_direct_dictionary(self):
         create(
             "table",
-            "//tmp/dict",
+            f"{self.tmp_path}/dict",
             attributes={
                 "dynamic": True,
                 "schema": [
@@ -647,8 +647,8 @@ class TestYtDictionaries(ClickHouseTestBase):
                 "dynamic_store_auto_flush_period": yson.YsonEntity(),
             },
         )
-        sync_mount_table("//tmp/dict")
-        insert_rows("//tmp/dict", [{"key": i, "value_str": "str" + i, "value_i64": int(i)} for i in ["1", "3", "5"]])
+        sync_mount_table(f"{self.tmp_path}/dict")
+        insert_rows(f"{self.tmp_path}/dict", [{"key": i, "value_str": "str" + i, "value_i64": int(i)} for i in ["1", "3", "5"]])
 
         with Clique(
                 1,
@@ -670,7 +670,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                                     ],
                                 },
                                 "lifetime": 0,
-                                "source": {"yt": {"path": "//tmp/dict"}},
+                                "source": {"yt": {"path": f"{self.tmp_path}/dict"}},
                             }
                         ]
                     }
@@ -690,13 +690,13 @@ class TestYtDictionaries(ClickHouseTestBase):
             {"name": "a", "type": "uint64", "sort_order": "ascending", "required": True},
             {"name": "b", "type": "int64", "required": True},
         ]
-        create("table", "//tmp/t", attributes={"schema": schema})
-        write_table("//tmp/t", [{"a": i, "b": 2 * i} for i in range(3)])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t", [{"a": i, "b": 2 * i} for i in range(3)])
 
         create_user("u1")
         create_user("u2")
         yt_set(
-            "//tmp/t/@acl",
+            f"{self.tmp_path}/t/@acl",
             [
                 make_ace("deny", "u1", "read"),
                 make_ace("deny", "u2", "read"),
@@ -716,7 +716,7 @@ class TestYtDictionaries(ClickHouseTestBase):
         patch = config_update(patch, get_disabled_cache_config())
 
         with Clique(1, config_patch=patch) as clique:
-            create_query = "CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '//tmp/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);"
+            create_query = f"CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t')) LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600);"
             clique.make_query(create_query)
 
             dict_get_q = ("select dictGetInt64('t_dict', 'b', CAST(1 as Int64)) as value", [{"value": 2}])
@@ -744,7 +744,7 @@ class TestYtDictionaries(ClickHouseTestBase):
             assert failure("u2", select_q)()
 
             yt_set(
-                "//tmp/t/@acl",
+                f"{self.tmp_path}/t/@acl",
                 [
                     make_ace("allow", "u1", "read"),
                     make_ace("deny", "u2", "read"),
@@ -760,7 +760,7 @@ class TestYtDictionaries(ClickHouseTestBase):
                 make_ace("allow", "u1", "read"),
                 make_ace("allow", "u2", "read"),
             ]
-            yt_set("//tmp/t/@acl", acl)
+            yt_set(f"{self.tmp_path}/t/@acl", acl)
 
             wait(success("u1", dict_get_q))
             wait(success("u1", select_q))
@@ -769,7 +769,7 @@ class TestYtDictionaries(ClickHouseTestBase):
 
             acl[0]["row_access_predicate"] = "a = 42"
             acl[1]["row_access_predicate"] = "a = 42"
-            yt_set("//tmp/t/@acl", acl)
+            yt_set(f"{self.tmp_path}/t/@acl", acl)
 
             # If there is rls, user does not have access to the dictionary.
             wait(failure("u1", dict_get_q))
@@ -778,7 +778,7 @@ class TestYtDictionaries(ClickHouseTestBase):
             wait(failure("u2", select_q))
 
             yt_set(
-                "//tmp/t/@acl",
+                f"{self.tmp_path}/t/@acl",
                 [
                     make_ace("deny", "u1", "read"),
                     make_ace("deny", "u2", "read"),
@@ -794,7 +794,7 @@ class TestYtDictionaries(ClickHouseTestBase):
     def test_drop_broken_dictionary_with_access_control(self):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64"},
@@ -810,7 +810,7 @@ class TestYtDictionaries(ClickHouseTestBase):
         with Clique(1, config_patch=patch) as clique:
             clique.make_query(
                 "CREATE DICTIONARY t_dict (`a` Int64, `b` Int64) "
-                "PRIMARY KEY a SOURCE(Yt(Path '//tmp/t')) "
+                f"PRIMARY KEY a SOURCE(Yt(Path '{self.tmp_path}/t')) "
                 "LAYOUT(FLAT()) LIFETIME(MIN 300 MAX 600)"
             )
 

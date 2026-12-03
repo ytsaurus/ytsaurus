@@ -305,8 +305,8 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
     @authors("ivanzhukov", "dakovalkov")
     @pytest.mark.skipif(True, reason="whatever")
     def test_clique_availability(self):
-        create("table", "//tmp/table", attributes={"schema": [{"name": "i", "type": "int64"}]})
-        write_table("//tmp/table", [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}])
+        create("table", f"{self.tmp_path}/table", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/table", [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}])
         patch = {
             "graceful_interruption_delay": 600,
         }
@@ -320,7 +320,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
             def pinger():
                 while running:
-                    full_response = clique.make_query_via_proxy('select * from "//tmp/table"', full_response=True)
+                    full_response = clique.make_query_via_proxy(f'select * from "{self.tmp_path}/table"', full_response=True)
                     print_debug(full_response)
                     print_debug(full_response.json())
                     assert full_response.status_code == 200
@@ -806,9 +806,9 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
     @authors("ivanzhukov", "barykinni")
     def test_passing_database_parameter(self):
-        create("table", "//tmp/my_table", attributes={"schema": [{"name": "a", "type": "string"}]})
+        create("table", f"{self.tmp_path}/my_table", attributes={"schema": [{"name": "a", "type": "string"}]})
 
-        with Clique(1, config_patch={"yt": {"database_directories": {"my_db": "//tmp"}}}) as clique:
+        with Clique(1, config_patch={"yt": {"database_directories": {"my_db": self.tmp_path}}}) as clique:
             clique.make_query_via_proxy("INSERT INTO my_table VALUES ('aboba')", settings={"database": "my_db"})
             assert clique.make_query_via_proxy("SELECT a FROM my_table", settings={"database": "my_db"}) == [{"a": "aboba"}]
 
