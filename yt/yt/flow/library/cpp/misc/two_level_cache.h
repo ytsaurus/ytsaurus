@@ -92,7 +92,10 @@ public:
 
     using TCachePtr = TIntrusivePtr<TCache>;
 
-    TTwoLevelCache(NProfiling::TProfiler profiler);
+    TTwoLevelCache(
+        NProfiling::TProfiler profiler,
+        int uncompressedShardCount,
+        int compressedShardCount);
 
     ~TTwoLevelCache() override = default;
 

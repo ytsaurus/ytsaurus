@@ -26,6 +26,8 @@
 
 #include <library/cpp/iterator/concatenate.h>
 
+#include <util/generic/bitops.h>
+
 #include <algorithm>
 #include <cmath>
 
@@ -1690,6 +1692,32 @@ void TDynamicControllerConnectorSpec::Register(TRegistrar registrar)
 
     registrar.Parameter("orchid_update_period", &TThis::OrchidUpdatePeriod)
         .Default(TDuration::Seconds(1));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TStateCacheConfig::Register(TRegistrar registrar)
+{
+    constexpr int MaxShardCount = 65536;
+
+    registrar.Parameter("uncompressed_cache_shard_count", &TThis::UncompressedCacheShardCount)
+        .Default(16)
+        .InRange(1, MaxShardCount);
+    registrar.Parameter("compressed_cache_shard_count", &TThis::CompressedCacheShardCount)
+        .Default(16)
+        .InRange(1, MaxShardCount);
+
+    registrar.Postprocessor([] (TThis* config) {
+        if (!IsPowerOf2(config->UncompressedCacheShardCount)) {
+            THROW_ERROR_EXCEPTION("\"uncompressed_cache_shard_count\" must be power of two, actual: %v",
+                config->UncompressedCacheShardCount);
+        }
+
+        if (!IsPowerOf2(config->CompressedCacheShardCount)) {
+            THROW_ERROR_EXCEPTION("\"compressed_cache_shard_count\" must be power of two, actual: %v",
+                config->CompressedCacheShardCount);
+        }
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

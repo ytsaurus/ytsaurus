@@ -611,6 +611,7 @@ private:
         MessageServiceThreadPool_ = NConcurrency::CreateThreadPool(Config_->Worker->MessageServiceThreads, "MsgService");
 
         auto jobTrackerContext = New<NWorker::TJobTrackerContext>();
+        jobTrackerContext->StateCacheConfig = Config_->Worker->StateCache;
         jobTrackerContext->WorkerNodeInfo = NodeInfo_;
         jobTrackerContext->Capabilities = workerCapabilities;
         jobTrackerContext->ClientsCache = CommonYTConnector_->GetClientsCache();

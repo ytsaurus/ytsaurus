@@ -45,8 +45,8 @@ void FormatValue(TStringBuilderBase* builder, const TStateCacheKey& key, TString
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TStateCache::TStateCache(TDynamicStateCacheSpecPtr dynamicSpec, NProfiling::TProfiler profiler)
-    : NCache::TTwoLevelCache<TStateCacheKey, IStateCacheValue>(profiler)
+TStateCache::TStateCache(TDynamicStateCacheSpecPtr dynamicSpec, NProfiling::TProfiler profiler, TStateCacheConfigPtr config)
+    : NCache::TTwoLevelCache<TStateCacheKey, IStateCacheValue>(profiler, config->UncompressedCacheShardCount, config->CompressedCacheShardCount)
 {
     Reconfigure(std::move(dynamicSpec));
 }

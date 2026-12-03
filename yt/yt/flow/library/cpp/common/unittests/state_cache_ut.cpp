@@ -195,7 +195,7 @@ class TReclamationTwoLevelCache
 {
 public:
     TReclamationTwoLevelCache()
-        : TTwoLevelCache(NProfiling::TProfiler{})
+        : TTwoLevelCache(NProfiling::TProfiler{}, /*uncompressedShardCount*/ 16, /*compressedShardCount*/ 16)
     { }
 
 protected:
@@ -210,7 +210,7 @@ class TTestTwoLevelCache
 {
 public:
     TTestTwoLevelCache()
-        : TTwoLevelCache(NProfiling::TProfiler{})
+        : TTwoLevelCache(NProfiling::TProfiler{}, /*uncompressedShardCount*/ 16, /*compressedShardCount*/ 16)
     { }
 
 protected:

@@ -368,6 +368,8 @@
 
 {% include [_](./NYT_NFlow_TSourceSpec.md) %}
 
+{% include [_](./NYT_NFlow_TStateCacheConfig.md) %}
+
 {% include [_](./NYT_NFlow_TStateJoinSpec.md) %}
 
 {% include [_](./NYT_NFlow_TStateJoinerSpec.md) %}
