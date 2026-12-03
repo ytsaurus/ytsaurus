@@ -8,6 +8,317 @@
 
 **Релизы:**
 
+{% cut "**3.35.0**" %}
+
+**Дата релиза:** 2026-11-19
+
+
+**Страница релиза:** [3.35.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.35.0)
+
+
+**Docker-образ:** [ghcr.io/ytsaurus/ui:3.35.0](https://github.com/orgs/ytsaurus/packages/container/ui/1596101042?tag=3.35.0)
+
+
+#### [3.35.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.34.0...ui-v3.35.0) (2026-11-18)
+
+
+#### Новые возможности
+
+* **Бандлы:** добавлена поддержка мониторинга бандлов chaos-селлов [YTFRONT-6131] ([ec75a8e](https://github.com/ytsaurus/ytsaurus-ui/commit/ec75a8ececdc7210ada98b7f6401e06f673e27fa))
+* **Flow/Граф:** добавлено отображение рёбер каналов данных от приёмника к источнику [YTFRONT-6143] ([9afef85](https://github.com/ytsaurus/ytsaurus-ui/commit/9afef8531897be5fafd1ed81a94022c46698d3ad))
+* обновлены логотип и фавиконки [YTFRONT-5743] ([c1a8831](https://github.com/ytsaurus/ytsaurus-ui/commit/c1a883197e3f5549f37ccf7c8d48894b1caaf86a))
+
+
+#### Исправления
+
+* **Flow/Граф:** приёмники упорядочены аналогично их выходным стримам [[#1952](https://github.com/ytsaurus/ytsaurus-ui/issues/1952)] ([c4a80e1](https://github.com/ytsaurus/ytsaurus-ui/commit/c4a80e183f1d1052dcfe31713baf913cc3434af9))
+* **Навигация:** нормализованы отступы в метаданных таблицы [YTFRONT-6096] ([85b96ec](https://github.com/ytsaurus/ytsaurus-ui/commit/85b96ec7ea2e2755fdb170824b0c64dffe233701))
+
+{% endcut %}
+
+
+{% cut "**3.34.0**" %}
+
+**Дата релиза:** 2026-11-13
+
+
+**Страница релиза:** [3.34.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.34.0)
+
+
+#### [3.34.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.33.0...ui-v3.34.0) (2026-11-13)
+
+
+#### Новые возможности
+
+* **Аккаунты:** добавлено отображение выбранных ветвей аккаунта и родительских ресурсов [YTFRONT-6021] ([5f40ba6](https://github.com/ytsaurus/ytsaurus-ui/commit/5f40ba606ae8cd5f174c5caec0fc446666e176b6))
+
+{% endcut %}
+
+
+{% cut "**3.33.0**" %}
+
+**Дата релиза:** 2026-11-13
+
+
+**Страница релиза:** [3.33.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.33.0)
+
+
+#### [3.33.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.32.0...ui-v3.33.0) (2026-11-13)
+
+
+#### Новые возможности
+
+* **Бандлы:** добавлена поддержка пользовательских вкладок бандлов [YTFRONT-6036] ([2c51f94](https://github.com/ytsaurus/ytsaurus-ui/commit/2c51f94c7a8e1d4c1b5e0e34fb073000011e6c93))
+* **Flow:** добавлены вкладки динамической спецификации и таблица патчей [YTFRONT-6091] ([aacd75d](https://github.com/ytsaurus/ytsaurus-ui/commit/aacd75d29d7b45ae2e4601bf4397064ca32f9f48))
+* **Flow:** добавлены отмена и сброс патчей динамической спецификации [YTFRONT-6091] ([f95d690](https://github.com/ytsaurus/ytsaurus-ui/commit/f95d69081c3e7a8af33758feadea008b93f7fdf1))
+* **Flow:** добавлено создание патчей динамической спецификации из корневого редактора [YTFRONT-6091] ([c18a27a](https://github.com/ytsaurus/ytsaurus-ui/commit/c18a27a44a70f126d5c368361c870b0b52bcf4cf))
+* **Flow:** добавлено отображение авторства патча в итоговой спецификации [YTFRONT-6091] ([ce60f4a](https://github.com/ytsaurus/ytsaurus-ui/commit/ce60f4a5bbea2a8ca2ed89499bf43cd9cf05cb45))
+* **Flow:** обновлены существующие динамические патчи спецификации [YTFRONT-6091] ([036338e](https://github.com/ytsaurus/ytsaurus-ui/commit/036338eb696bab55de5491fe9394d34ac5ff6c25))
+* **Очередь:** добавлена поддержка создания нескольких консьюмеров и именованной регистрации [YTFRONT-6109] ([f19bd77](https://github.com/ytsaurus/ytsaurus-ui/commit/f19bd77807284e3cf02db8c7fd6e031ed96d69b6))
+
+
+#### Исправления
+
+* **Flow/Граф:** добавлена обработка отсутствующих расширенных стримов [YTFRONT-6108] ([1eb060c](https://github.com/ytsaurus/ytsaurus-ui/commit/1eb060ce4f7aaa4fa674b81ccf548885e045715f))
+* **Flow:** фильтры состояния синхронизированы с URL и навигацией [YTFLOW-966] ([846674d](https://github.com/ytsaurus/ytsaurus-ui/commit/846674dccf5e8326d3d9c54319e2f8616d24cfce))
+* **Состояние:** сохраняются коды ошибок таблиц [YTFRONT-6036] ([fa99d26](https://github.com/ytsaurus/ytsaurus-ui/commit/fa99d2653c50f213fdbb55a734d3e23ad4f782e1))
+* **Навигация:** устаревшие ответы после отмены игнорируются [YTFRONT-6098] ([d602390](https://github.com/ytsaurus/ytsaurus-ui/commit/d602390edf6be3dda307ebef4f8c947efc1bf676))
+* **Навигация:** состояние узла сбрасывается при изменении пути [YTFRONT-6098] ([43b5897](https://github.com/ytsaurus/ytsaurus-ui/commit/43b5897e52796ce2f76bdebe650a2ee32f18c020))
+* **QueryTracker:** аннотации сохраняются при обновлении метаданных запроса [YTFRONT-5935] ([4265a8f](https://github.com/ytsaurus/ytsaurus-ui/commit/4265a8fe92b3a5d4191e4f1885606f7f75a90182))
+* **QueryTracker:** изменения черновика сохраняются между сессиями запросов [YTFRONT-5935] ([80ea4b1](https://github.com/ytsaurus/ytsaurus-ui/commit/80ea4b1f4d0f9cf1e257aea07483681c0bdf90dc))
+* **Очередь:** при регистрации предлагаются пути консьюмеров [YTFRONT-6109] ([a3f0258](https://github.com/ytsaurus/ytsaurus-ui/commit/a3f02581fbfec3c05dfc2662a766b026b76dfb9e))
+
+{% endcut %}
+
+
+{% cut "**3.32.0**" %}
+
+**Дата релиза:** 2026-11-05
+
+
+**Страница релиза:** [3.32.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.32.0)
+
+
+**Docker-образ:** [ghcr.io/ytsaurus/ui:3.32.0](https://github.com/orgs/ytsaurus/packages/container/ui/1507836982?tag=3.32.0)
+
+
+#### [3.32.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.31.0...ui-v3.32.0) (2026-11-03)
+
+
+#### Новые возможности
+
+* **Кластеры:** настроенные кластеры исключены из конфигурации браузера [YTFRONT-6126] ([87dc4fa](https://github.com/ytsaurus/ytsaurus-ui/commit/87dc4fab8b3ee7f75eea9a3c59906f37ac560841))
+* **Операции:** добавлена закрепляемая панель сведений о временной шкале джобов [YTFRONT-6116] ([f853e65](https://github.com/ytsaurus/ytsaurus-ui/commit/f853e654ff1c23a957301e4a8ee8f9385acf8f30))
+
+
+#### Исправления
+
+* **OperationProgress:** для счётчиков завершившихся сбоем джобов используется предельное количество сбоев [YTFRONT-5610] ([8c14997](https://github.com/ytsaurus/ytsaurus-ui/commit/8c14997d2fa0892784e9661225b744bb2483b371))
+
+{% endcut %}
+
+
+{% cut "**3.31.0**" %}
+
+**Дата релиза:** 2026-10-28
+
+
+**Страница релиза:** [3.31.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.31.0)
+
+
+**Docker-образ:** [ghcr.io/ytsaurus/ui:3.31.0](https://github.com/orgs/ytsaurus/packages/container/ui/1461680569?tag=3.31.0)
+
+
+#### [3.31.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.30.1...ui-v3.31.0) (2026-10-28)
+
+
+#### Новые возможности
+
+* **Аккаунты:** добавлена поддержка ссылки на документацию по созданию аккаунта [YTFRONT-4921] ([027b903](https://github.com/ytsaurus/ytsaurus-ui/commit/027b9037a401aa8d258ac07b145ce8250924963b))
+* **Аккаунты:** переход на отдельный диалог редактирования аккаунта [YTFRONT-6021] ([0564d7e](https://github.com/ytsaurus/ytsaurus-ui/commit/0564d7ea8b874bee7eadadcfc0265d10431d4dbd))
+* **Консьюмер:** добавлена поддержка именованных консьюмеров в навигации [YTFRONT-5808] ([a84e4b8](https://github.com/ytsaurus/ytsaurus-ui/commit/a84e4b8192745f9c590c9b1b4d4ebb771723324e))
+* отображать ошибки конфигурации приложения [YTFRONT-5969] ([6ef3bb0](https://github.com/ytsaurus/ytsaurus-ui/commit/6ef3bb00404dec882d9f0c6aefbcf7eafdc28ddf))
+* **Flow:** добавлено средство просмотра состояния пайплайна [YTFLOW-316] ([4a222bd](https://github.com/ytsaurus/ytsaurus-ui/commit/4a222bd6a94a13a8393a895fc2e35653b2e059d6))
+* **Логи:** добавлена поддержка интеграции с прокруткой окна [YTFRONT-5307] ([6beea23](https://github.com/ytsaurus/ytsaurus-ui/commit/6beea23f7e9682d638684d97edb4e4a2ae42293b))
+* **Система/Узлы кластера:** добавлен компактный режим просмотра [YTFRONT-6104] ([b38525e](https://github.com/ytsaurus/ytsaurus-ui/commit/b38525ededd9eb52f91984b879e5571430ea6192))
+* **CHYT:** настройка CPU и памяти при создании клики [YTFRONT-6086] ([f2d8dd5](https://github.com/ytsaurus/ytsaurus-ui/commit/f2d8dd56fa361ef540b3d618d611d6f13cddc8a4))
+
+
+#### Исправления
+
+* **кеш:** временно обходить кеш YT после операций записи [YTFRONT-6110] ([8c25244](https://github.com/ytsaurus/ytsaurus-ui/commit/8c2524475899de3f8e6d85013e822ee863e4c324))
+* **Мониторинг:** должно отображаться пользовательское значение ярлыка [YTFRONT-6023] ([1a4bdeb](https://github.com/ytsaurus/ytsaurus-ui/commit/1a4bdebe0d0440ea98ff93835b01caa5f013e438))
+* **Навигация:** сохранять рекурсивный фильтр лога доступа в URL [YTFRONT-6075] ([01897ee](https://github.com/ytsaurus/ytsaurus-ui/commit/01897ee5e8fb566ad8ca2bd3456e550b2c41dbfb))
+* **Операция/Сведения:** должны отображаться входные данные в расширенном формате ypath [YTFRONT-6080] ([62ab59f](https://github.com/ytsaurus/ytsaurus-ui/commit/62ab59f1072ad2b5adbd6b19ac41a18e0cb1b9db))
+* **Запросы:** декодировать заголовки запросов и описания токенов [YTFRONT-6113] ([43f4490](https://github.com/ytsaurus/ytsaurus-ui/commit/43f44900f599805be841a574c16926880698d8de))
+* **BundleEditorDialog:** исправлена метка кеша на уровне строк ([7f859c7](https://github.com/ytsaurus/ytsaurus-ui/commit/7f859c7dcf65575d685f92ca267caeb6ab10f8eb))
+* **CHYT:** сужены типы полей числовых дескрипторов [YTFRONT-6086] ([c02ec4d](https://github.com/ytsaurus/ytsaurus-ui/commit/c02ec4dfc16cb4728e58a61d1cb68d3ef4847f49))
+* **CHYT:** сбрасывать параметры создания при изменении контекста [YTFRONT-6086] ([0cdce63](https://github.com/ytsaurus/ytsaurus-ui/commit/0cdce6366a9677617154c5966cc4482c3bdef4a8))
+* **CHYT:** использовать переименованную команду получения значений контроллера по умолчанию [YTFRONT-6086] ([3aa7f8d](https://github.com/ytsaurus/ytsaurus-ui/commit/3aa7f8df4c340456f300dcc28dac54ce24e84d9d))
+* **FlowGraph:** учитывать стримы только с входом при компоновке [YTFRONT-6081] ([ea55afc](https://github.com/ytsaurus/ytsaurus-ui/commit/ea55afc5dd188b0f372dd71178112a6bdff99edb))
+* **Icon:** наследовать размер текущего шрифта [YTFRONT-5743] ([2adcebd](https://github.com/ytsaurus/ytsaurus-ui/commit/2adcebdfa62fe5d264e736f21b4ce5c110a06cac))
+* сохранять значения временных меток при пагинации таблицы [YTFRONT-6064] ([bd8abd6](https://github.com/ytsaurus/ytsaurus-ui/commit/bd8abd6976444a513bae12d6cb221aa91531124d))
+* **Запросы:** восстановить подсветку CHYT после блочных комментариев [YTFRONT-5843] ([1bcaaab](https://github.com/ytsaurus/ytsaurus-ui/commit/1bcaaab8897c448f0cfd83adce424bec47d8068b))
+* **Запросы:** правильно сортировать числовые столбцы результатов [YTFRONT-6099] ([5a9ac89](https://github.com/ytsaurus/ytsaurus-ui/commit/5a9ac8969ec18e2418573594cc4daab2d560dcbb))
+* **QueryTracker:** улучшить загрузку и фильтрацию при навигации [YTFRONT-5971] ([ee0eeab](https://github.com/ytsaurus/ytsaurus-ui/commit/ee0eeab8e15b565a06b6beb60f2932c5a58fe0d0))
+* **QueryTracker:** показывать состояние пустой истории [YTFRONT-6083] ([14c5d8d](https://github.com/ytsaurus/ytsaurus-ui/commit/14c5d8db30c49fa1adbfa30cdcafa68805baf986))
+* **StatisticTable:** измерять ширину столбца после загрузки шрифта ([7a8b0c0](https://github.com/ytsaurus/ytsaurus-ui/commit/7a8b0c04f5871bf76c3bb6e2be0982cf4211728c))
+* **ui:** использовать выпущенный пакет компонентов [YTFRONT-6082] ([5a50321](https://github.com/ytsaurus/ytsaurus-ui/commit/5a5032132076b58cb053a9915f7c23cbe9829c8f))
+* **BundleEditorDialog:** исправлена метка кеша на уровне строк ([7f859c7](https://github.com/ytsaurus/ytsaurus-ui/commit/7f859c7dcf65575d685f92ca267caeb6ab10f8eb))
+* **CHYT:** сужены типы полей числовых дескрипторов [YTFRONT-6086] ([c02ec4d](https://github.com/ytsaurus/ytsaurus-ui/commit/c02ec4dfc16cb4728e58a61d1cb68d3ef4847f49))
+* **CHYT:** сбрасывать параметры создания при изменении контекста [YTFRONT-6086] ([0cdce63](https://github.com/ytsaurus/ytsaurus-ui/commit/0cdce6366a9677617154c5966cc4482c3bdef4a8))
+* **CHYT:** использовать переименованную команду получения значений контроллера по умолчанию [YTFRONT-6086] ([3aa7f8d](https://github.com/ytsaurus/ytsaurus-ui/commit/3aa7f8df4c340456f300dcc28dac54ce24e84d9d))
+* **FlowGraph:** учитывать стримы только с входом при компоновке [YTFRONT-6081] ([ea55afc](https://github.com/ytsaurus/ytsaurus-ui/commit/ea55afc5dd188b0f372dd71178112a6bdff99edb))
+* **QueryTracker:** показывать состояние пустой истории [YTFRONT-6083] ([14c5d8d](https://github.com/ytsaurus/ytsaurus-ui/commit/14c5d8db30c49fa1adbfa30cdcafa68805baf986))
+* **ui:** использовать выпущенный пакет компонентов [YTFRONT-6082] ([5a50321](https://github.com/ytsaurus/ytsaurus-ui/commit/5a5032132076b58cb053a9915f7c23cbe9829c8f))
+
+{% endcut %}
+
+
+{% cut "**3.28.0**" %}
+
+**Дата релиза:** 2026-10-01
+
+
+**Страница релиза:** [3.28.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.28.0)
+
+
+**Docker-образ:** [ghcr.io/ytsaurus/ui:3.28.0](https://github.com/orgs/ytsaurus/packages/container/ui/1321968726?tag=3.28.0)
+
+
+#### [[3.28.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.26.0...ui-v3.28.0)] (2026-10-01)
+
+#### Новые возможности
+
+* **Аккаунты:** загружать данные аккаунта постепенно для каждой вкладки [YTFRONT-5765] ([[c073bc7](https://github.com/ytsaurus/ytsaurus-ui/commit/c073bc7facfa5f8e152d3896501ee0a827d6640a)](https://github.com/ytsaurus/ytsaurus-ui/commit/c073bc7facfa5f8e152d3896501ee0a827d6640a))
+* **Бандлы:** помечать устаревшие размеры инстансов [YTFRONT-5980] ([[b2a51ce](https://github.com/ytsaurus/ytsaurus-ui/commit/b2a51cefd90f7b2f462f61d100f15cf0a512d687)](https://github.com/ytsaurus/ytsaurus-ui/commit/b2a51cefd90f7b2f462f61d100f15cf0a512d687))
+* **Flow:** использовать атрибут leader_controller_address в качестве резервного [[#1814](https://github.com/ytsaurus/ytsaurus-ui/issues/1814)](https://github.com/ytsaurus/ytsaurus-ui/issues/1814) ([[5466699](https://github.com/ytsaurus/ytsaurus-ui/commit/54666992d54dae475726c726381ed741faa86b0a)](https://github.com/ytsaurus/ytsaurus-ui/commit/54666992d54dae475726c726381ed741faa86b0a))
+* **Flow:** читать адрес ведущего контроллера из flow_control [[#1814](https://github.com/ytsaurus/ytsaurus-ui/issues/1814)](https://github.com/ytsaurus/ytsaurus-ui/issues/1814) ([[d84dfa0](https://github.com/ytsaurus/ytsaurus-ui/commit/d84dfa07ab3c8d0f264c5e8f4e7647f8416a2b0c)](https://github.com/ytsaurus/ytsaurus-ui/commit/d84dfa07ab3c8d0f264c5e8f4e7647f8416a2b0c))
+* **Flow:** кнопки состояния отключены до перехода пайплайна в запрошенное состояние [YTFRONT-6077] ([[9df4fe6](https://github.com/ytsaurus/ytsaurus-ui/commit/9df4fe68a4c28bd951d905f911d247e9e8edc683)](https://github.com/ytsaurus/ytsaurus-ui/commit/9df4fe68a4c28bd951d905f911d247e9e8edc683))
+* **MetaTable:** ссылки на операции YQL отображаются с помощью Markdown [YTFRONT-6026] ([[89accdd](https://github.com/ytsaurus/ytsaurus-ui/commit/89accddf07ab0d6cd63b24b6cdd24f1a42b35ade)](https://github.com/ytsaurus/ytsaurus-ui/commit/89accddf07ab0d6cd63b24b6cdd24f1a42b35ade))
+* **Навигация:** добавлено копирование значений больших ячеек [YTFRONT-5629] ([[970c505](https://github.com/ytsaurus/ytsaurus-ui/commit/970c50572e5779e76e0e0fa52735598023b2ac38)](https://github.com/ytsaurus/ytsaurus-ui/commit/970c50572e5779e76e0e0fa52735598023b2ac38))
+* **Навигация:** символические ссылки выделяются в строке пути [YTFRONT-6066] ([[5c59d08](https://github.com/ytsaurus/ytsaurus-ui/commit/5c59d086bab7daa7fdd6bb7dfbe1a3b35f427779)](https://github.com/ytsaurus/ytsaurus-ui/commit/5c59d086bab7daa7fdd6bb7dfbe1a3b35f427779))
+* **Операция/Спецификация:** добавлена поддержка патчей спецификации среды выполнения [YTFRONT-5272] ([[b66c3e2](https://github.com/ytsaurus/ytsaurus-ui/commit/b66c3e23e3c8e2e162a098760cbdc16a4e018db0)](https://github.com/ytsaurus/ytsaurus-ui/commit/b66c3e23e3c8e2e162a098760cbdc16a4e018db0))
+* **Запросы:** добавлена поддержка waitingRemoteId [YTFRONT-5955] ([[6bbcbd6](https://github.com/ytsaurus/ytsaurus-ui/commit/6bbcbd6e536bc52377489f185beef125fd1936d8)](https://github.com/ytsaurus/ytsaurus-ui/commit/6bbcbd6e536bc52377489f185beef125fd1936d8))
+
+#### Исправления
+
+* **Аккаунты:** состояние аккаунта обновляется после редактирования [YTFRONT-5765] ([[1ada292](https://github.com/ytsaurus/ytsaurus-ui/commit/1ada2928fc86f80d32e6af7754f1153cd319c0f7)](https://github.com/ytsaurus/ytsaurus-ui/commit/1ada2928fc86f80d32e6af7754f1153cd319c0f7))
+* **Аккаунты:** разрешён рендеринг между этапами разбора аккаунтов [YTFRONT-6021] ([[37822ba](https://github.com/ytsaurus/ytsaurus-ui/commit/37822ba7afc1054064919f52e74e2c66df12b29f)](https://github.com/ytsaurus/ytsaurus-ui/commit/37822ba7afc1054064919f52e74e2c66df12b29f))
+* **Аккаунты:** исключён полный разбор облегчённых списков аккаунтов [YTFRONT-6021] ([[c9e0f27](https://github.com/ytsaurus/ytsaurus-ui/commit/c9e0f27a384d3e9dea970d1243883889ce271bdc)](https://github.com/ytsaurus/ytsaurus-ui/commit/c9e0f27a384d3e9dea970d1243883889ce271bdc))
+* **Аккаунты:** модели аккаунтов создаются по частям [YTFRONT-6021] ([[ad9341d](https://github.com/ytsaurus/ytsaurus-ui/commit/ad9341d23b28ec9a1590638b6d5efef64428ec64)](https://github.com/ytsaurus/ytsaurus-ui/commit/ad9341d23b28ec9a1590638b6d5efef64428ec64))
+* **BundleTableField:** длинные типы сокращаются многоточием [[#1827](https://github.com/ytsaurus/ytsaurus-ui/issues/1827)](https://github.com/ytsaurus/ytsaurus-ui/issues/1827) ([[39b7905](https://github.com/ytsaurus/ytsaurus-ui/commit/39b7905beddcd298b7ef076f7b6154dd7d2015d9)](https://github.com/ytsaurus/ytsaurus-ui/commit/39b7905beddcd298b7ef076f7b6154dd7d2015d9))
+* **Flow/Граф:** источники упорядочены в соответствии с их исходными стримами [[#1828](https://github.com/ytsaurus/ytsaurus-ui/issues/1828)](https://github.com/ytsaurus/ytsaurus-ui/issues/1828) ([[9093991](https://github.com/ytsaurus/ytsaurus-ui/commit/90939916eb3991a1ec0ff30b1c1cd335b58ac3a7)](https://github.com/ytsaurus/ytsaurus-ui/commit/90939916eb3991a1ec0ff30b1c1cd335b58ac3a7))
+* **Flow:** резервный выбор адреса лидера согласован с RPC-прокси [[#1814](https://github.com/ytsaurus/ytsaurus-ui/issues/1814)](https://github.com/ytsaurus/ytsaurus-ui/issues/1814) ([[612707a](https://github.com/ytsaurus/ytsaurus-ui/commit/612707a78b9412fddb273a54a414fe7579cffeb5)](https://github.com/ytsaurus/ytsaurus-ui/commit/612707a78b9412fddb273a54a414fe7579cffeb5))
+* **HelpLink:** стабилизирован размер значка [YTFRONT-5958] ([[123a39c](https://github.com/ytsaurus/ytsaurus-ui/commit/123a39c1f136c16c9ff33962054e8a25e6d5a7e5)](https://github.com/ytsaurus/ytsaurus-ui/commit/123a39c1f136c16c9ff33962054e8a25e6d5a7e5))
+* **Джоб:** длинные названия фаз событий сокращаются [YTFRONT-6059] ([[071c731](https://github.com/ytsaurus/ytsaurus-ui/commit/071c7315730161c46aedaa2391a43b28c9fa1b26)](https://github.com/ytsaurus/ytsaurus-ui/commit/071c7315730161c46aedaa2391a43b28c9fa1b26))
+* **Markdown:** обработаны ошибки резервных запросов [YTFRONT-6026] ([[453b0dd](https://github.com/ytsaurus/ytsaurus-ui/commit/453b0dd54636d1affd2ceef07426e927af2edbf9)](https://github.com/ytsaurus/ytsaurus-ui/commit/453b0dd54636d1affd2ceef07426e927af2edbf9))
+* **Markdown:** обычные URL преобразуются в ссылки при резервном отображении [YTFRONT-6026] ([[eb2b1ff](https://github.com/ytsaurus/ytsaurus-ui/commit/eb2b1ff1f979eb0641058471aebe2e988ac870a3)](https://github.com/ytsaurus/ytsaurus-ui/commit/eb2b1ff1f979eb0641058471aebe2e988ac870a3))
+* **Навигация/Контент:** добавлен отступ перед кнопкой копирования исходного пути [YTFRONT-5813] ([[da27f69](https://github.com/ytsaurus/ytsaurus-ui/commit/da27f6991976601be1fa276eeb4120f7eabead49)](https://github.com/ytsaurus/ytsaurus-ui/commit/da27f6991976601be1fa276eeb4120f7eabead49))
+* **Навигация:** HTML-инъекция [YTFRONT-6067] ([[0dcea28](https://github.com/ytsaurus/ytsaurus-ui/commit/0dcea285c90a89408f8ac465298e84c4891a8390)](https://github.com/ytsaurus/ytsaurus-ui/commit/0dcea285c90a89408f8ac465298e84c4891a8390))
+* **Навигация:** локализованы метки узлов-словарей [YTFRONT-5069] ([[fc4ce24](https://github.com/ytsaurus/ytsaurus-ui/commit/fc4ce24da63080bab4d0e3f9e55af5fa0a7240de)](https://github.com/ytsaurus/ytsaurus-ui/commit/fc4ce24da63080bab4d0e3f9e55af5fa0a7240de))
+* **Навигация:** для слишком больших ячеек с медиаконтентом отображается уведомление о скачивании [YTFRONT-6065] ([[e5ee6cf](https://github.com/ytsaurus/ytsaurus-ui/commit/e5ee6cf624291ea5107c13bc8f0a7d5d2cbc850b)](https://github.com/ytsaurus/ytsaurus-ui/commit/e5ee6cf624291ea5107c13bc8f0a7d5d2cbc850b))
+* **Навигация:** для метрик очередей и консьюмеров используются фактические пути [YTFRONT-5853] ([[ec89662](https://github.com/ytsaurus/ytsaurus-ui/commit/ec896623cceea70c67987ee7cc6b2055d37b0c89)](https://github.com/ytsaurus/ytsaurus-ui/commit/ec896623cceea70c67987ee7cc6b2055d37b0c89))
+* **Операции:** стабилизированы размеры значков на скриншотах [YTFRONT-5272] ([[53f9302](https://github.com/ytsaurus/ytsaurus-ui/commit/53f93025f46b2b06b002eb1feabd0931cbfab294)](https://github.com/ytsaurus/ytsaurus-ui/commit/53f93025f46b2b06b002eb1feabd0931cbfab294))
+* **Запросы:** приоритет отдан ширине столбца с названием запроса [YTFRONT-6025] ([[ec312fd](https://github.com/ytsaurus/ytsaurus-ui/commit/ec312fdf5d8cfc823fef66620550f024237f6cef)](https://github.com/ytsaurus/ytsaurus-ui/commit/ec312fdf5d8cfc823fef66620550f024237f6cef))
+* **Запросы:** устаревший Livy пропускается для SPYT Connect [YTFRONT-6074] ([[239d80d](https://github.com/ytsaurus/ytsaurus-ui/commit/239d80df254aa41cb2b46406a888e43a4e252fa4)](https://github.com/ytsaurus/ytsaurus-ui/commit/239d80df254aa41cb2b46406a888e43a4e252fa4))
+* **скрипты:** на хосте создаются директории для монтирования Docker [YTFRONT-6030] ([[f6d49de](https://github.com/ytsaurus/ytsaurus-ui/commit/f6d49dedde7a339d21ef89ebdb99c4425cb85496)](https://github.com/ytsaurus/ytsaurus-ui/commit/f6d49dedde7a339d21ef89ebdb99c4425cb85496))
+* **Storybook:** проверена работа предварительного просмотра в рабочей среде [[#1827](https://github.com/ytsaurus/ytsaurus-ui/issues/1827)](https://github.com/ytsaurus/ytsaurus-ui/issues/1827) ([[954cf17](https://github.com/ytsaurus/ytsaurus-ui/commit/954cf17b3bae1895f2d42c6ce7b87bb8bbc10f8e)](https://github.com/ytsaurus/ytsaurus-ui/commit/954cf17b3bae1895f2d42c6ce7b87bb8bbc10f8e))
+
+#### Улучшения производительности
+
+* **Аккаунты:** уступать управление во время парсинга аккаунтов [YTFRONT-6021] ([[a6e2e1a](https://github.com/ytsaurus/ytsaurus-ui/commit/a6e2e1a76fa01f2d2d8eb3aea39811dbdeb8db4a)](https://github.com/ytsaurus/ytsaurus-ui/commit/a6e2e1a76fa01f2d2d8eb3aea39811dbdeb8db4a))
+* **TreeList:** сократить количество выделений памяти при выравнивании [YTFRONT-6021] ([[7673066](https://github.com/ytsaurus/ytsaurus-ui/commit/76730665c037b573caf26037785c9e69b0bf38fb)](https://github.com/ytsaurus/ytsaurus-ui/commit/76730665c037b573caf26037785c9e69b0bf38fb))
+* **TreeList:** пропускать сортировку тривиальных деревьев [YTFRONT-6021] ([[597aed7](https://github.com/ytsaurus/ytsaurus-ui/commit/597aed70f12fbe7b2503e3929ba9ce748a73f5a4)](https://github.com/ytsaurus/ytsaurus-ui/commit/597aed70f12fbe7b2503e3929ba9ce748a73f5a4))
+
+{% endcut %}
+
+
+{% cut "**3.26.0**" %}
+
+**Дата релиза:** 2026-09-17
+
+
+**Страница релиза:** [3.26.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.26.0)
+
+
+**Docker-образ:** [ghcr.io/ytsaurus/ui:3.26.0](https://github.com/orgs/ytsaurus/packages/container/ui/1260553638?tag=3.26.0)
+
+
+#### [3.26.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.25.0...ui-v3.26.0) (2026-09-16)
+
+
+#### Новые возможности
+
+* **Flow/Graph:** отображать сообщения по нажатию на якоря компьютейшенов [YTFRONT-5792] ([5045100](https://github.com/ytsaurus/ytsaurus-ui/commit/5045100dc2c65f59cb048087dffedc6cc7a333de))
+* **MetaTable:** отображать ссылки Nirvana со встроенными ошибками [YTFRONT-6026] ([fcb4c34](https://github.com/ytsaurus/ytsaurus-ui/commit/fcb4c34f74f1bfed592e4047776809df822a0d93))
+
+
+#### Исправления
+
+* **Dashboard:** внутренние отступы ячеек таблицы-виджета [YTFRONT-6028] ([fc09d5a](https://github.com/ytsaurus/ytsaurus-ui/commit/fc09d5a5604cb03936d389f4f8590f88f801b4a7))
+* **flow:** устранить цикл импорта диалога сообщений ([9dbbb95](https://github.com/ytsaurus/ytsaurus-ui/commit/9dbbb95f65ef089277e729fd0e3bdb08d1dc99b7))
+* **unipika:** преобразовывать URL относительно корня перед оборачиванием в перенаправление реферера [YTFRONT-5896] ([d987c8a](https://github.com/ytsaurus/ytsaurus-ui/commit/d987c8af6305daa1c59f07608b5e0c27c97a78ae))
+
+{% endcut %}
+
+
+{% cut "**3.25.0**" %}
+
+**Дата релиза:** 2026-09-11
+
+
+**Страница релиза:** [3.25.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.25.0)
+
+
+**Docker-образ:** [ghcr.io/ytsaurus/ui:3.25.0](https://github.com/orgs/ytsaurus/packages/container/ui/1237878449?tag=3.25.0)
+
+
+#### [3.25.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.24.0...ui-v3.25.0) (2026-09-10)
+
+
+#### Новые возможности
+
+* **Flow:** добавить распределение партиций для компьютейшенов [[#1753](https://github.com/ytsaurus/ytsaurus-ui/issues/1753)] ([1e2e649](https://github.com/ytsaurus/ytsaurus-ui/commit/1e2e64959af0d034a1d661fd593582dbf7db9760))
+* **Планирование:** разрешить настраиваемое отображение метаданных пула [YTFRONT-5882] ([c815953](https://github.com/ytsaurus/ytsaurus-ui/commit/c81595344ca4be9f1d6247e80237abd8ea4a1b45))
+
+
+#### Исправления
+
+* **Планирование:** неправильный цвет фильтра [YTFRONT-6016] ([ceb7aab](https://github.com/ytsaurus/ytsaurus-ui/commit/ceb7aabd8e0d6a13f015327b231154a599f0c239))
+
+{% endcut %}
+
+
+{% cut "**3.24.0**" %}
+
+**Дата релиза:** 2026-09-03
+
+
+**Страница релиза:** [3.24.0](https://github.com/ytsaurus/ytsaurus-ui/releases/tag/ui-v3.24.0)
+
+
+**Docker-образ:** [ghcr.io/ytsaurus/ui:3.24.0](https://github.com/orgs/ytsaurus/packages/container/ui/1206054167?tag=3.24.0)
+
+
+#### [3.24.0](https://github.com/ytsaurus/ytsaurus-ui/compare/ui-v3.23.0...ui-v3.24.0) (2026-09-03)
+
+
+#### Новые возможности
+
+* **Навигация:** метаданные хоста [YTFRONT-5757] ([8e8edae](https://github.com/ytsaurus/ytsaurus-ui/commit/8e8edaeeab0ea8f9fa58872336bad998efc81ed3))
+* **server/configs:** добавлен параметр [YTFRONT-5702] ([36cab9c](https://github.com/ytsaurus/ytsaurus-ui/commit/36cab9c98d5060a1a26bc573b42fc569118bbccb))
+
+
+#### Исправления
+
+* **Навигация/Таблица:** скачивание файла как application/octet-stream [YTFRONT-5970] ([3fd7a9b](https://github.com/ytsaurus/ytsaurus-ui/commit/3fd7a9be4225f4f204ec4ff9b5483e401498b884))
+* **Запросы:** изменена логика выбора версии yql по умолчанию [YTFRONT-5876] ([2956e03](https://github.com/ytsaurus/ytsaurus-ui/commit/2956e03c5f644b7d1eb09bd4e1373d747c7060f1))
+
+{% endcut %}
+
+
+
 {% cut "**3.23.0**" %}
 
 **Дата релиза:** 2026-08-26
