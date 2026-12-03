@@ -14,7 +14,7 @@ class TestYsonFunctions(ClickHouseTestBaseWithSharedClique):
         super().setup_method(method)
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "i", "type": "int64"},
@@ -25,7 +25,7 @@ class TestYsonFunctions(ClickHouseTestBaseWithSharedClique):
             },
         )
         write_table(
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             [
                 {
                     "i": 0,
@@ -89,7 +89,7 @@ class TestYsonFunctions(ClickHouseTestBaseWithSharedClique):
     @authors("ivanzhukov", "max42")
     def test_read_int64_strict(self, clique):
         for i in range(4):
-            query = f"select YPathInt64Strict(v, '/i64') from \"//tmp/t\" where i = {i}"
+            query = f"select YPathInt64Strict(v, '/i64') from \"{self.tmp_path}/t\" where i = {i}"
             if i != 0:
                 with raises_yt_error(code=QueryFailedError):
                     clique.make_query(query)
@@ -99,19 +99,19 @@ class TestYsonFunctions(ClickHouseTestBaseWithSharedClique):
 
     @authors("ivanzhukov", "max42")
     def test_read_uint64_strict(self, clique):
-        result = clique.make_query("select YPathUInt64Strict(v, '/i64') from \"//tmp/t\" where i = 4")
+        result = clique.make_query(f"select YPathUInt64Strict(v, '/i64') from \"{self.tmp_path}/t\" where i = 4")
         assert result[0].popitem()[1] == 57
 
     @authors("ivanzhukov", "max42")
     def test_read_from_subnode(self, clique):
         result = clique.make_query(
-            "select YPathUInt64Strict(v, '/subnode/i64') from \"//tmp/t\" where i = 0"
+            f"select YPathUInt64Strict(v, '/subnode/i64') from \"{self.tmp_path}/t\" where i = 0"
         )
         assert result[0].popitem()[1] == 123
 
     @authors("ivanzhukov", "max42", "dakovalkov")
     def test_read_int64_non_strict(self, clique):
-        query = "select YPathInt64(v, '/i64') from \"//tmp/t\""
+        query = f"select YPathInt64(v, '/i64') from \"{self.tmp_path}/t\""
         result = clique.make_query(query)
         for i, item in enumerate(result):
             if i == 0:
@@ -128,7 +128,7 @@ class TestYsonFunctions(ClickHouseTestBaseWithSharedClique):
             "YPathDoubleStrict(v, '/dbl') as dbl, YPathBooleanStrict(v, '/bool') as bool, "
             "YPathStringStrict(v, '/str') as str, YPathArrayInt64Strict(v, '/arr_i64') as arr_i64, "
             "YPathArrayUInt64Strict(v, '/arr_ui64') as arr_ui64, YPathArrayDoubleStrict(v, '/arr_dbl') as arr_dbl, "
-            "YPathArrayBooleanStrict(v, '/arr_bool') as arr_bool from \"//tmp/t\" where i = 0"
+            f"YPathArrayBooleanStrict(v, '/arr_bool') as arr_bool from \"{self.tmp_path}/t\" where i = 0"
         )
         result = clique.make_query(query)
         assert result == [
@@ -152,7 +152,7 @@ class TestYsonFunctions(ClickHouseTestBaseWithSharedClique):
             "YPathDouble(v, '/dbl') as dbl, YPathBoolean(v, '/bool') as bool, "
             "YPathString(v, '/str') as str, YPathArrayInt64(v, '/arr_i64') as arr_i64, "
             "YPathArrayUInt64(v, '/arr_ui64') as arr_ui64, YPathArrayDouble(v, '/arr_dbl') as arr_dbl, "
-            "YPathArrayBoolean(v, '/arr_bool') as arr_bool from \"//tmp/t\" where i = 3"
+            f"YPathArrayBoolean(v, '/arr_bool') as arr_bool from \"{self.tmp_path}/t\" where i = 3"
         )
         result = clique.make_query(query)
         assert result == [
@@ -189,7 +189,7 @@ class TestYsonFunctions(ClickHouseTestBaseWithSharedClique):
         )
         assert result == [{"a": None, "b": None, "c": None}]
 
-        result = clique.make_query('select YPathInt64(v, key) from "//tmp/t"')
+        result = clique.make_query(f'select YPathInt64(v, key) from "{self.tmp_path}/t"')
         for i, item in enumerate(result):
             if i == 0:
                 assert item.popitem()[1] == -1
@@ -199,47 +199,47 @@ class TestYsonFunctions(ClickHouseTestBaseWithSharedClique):
     # CHYT-157.
     @authors("ivanzhukov", "max42")
     def test_int64_as_any(self, clique):
-        create("table", "//tmp/s1", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        create("table", "//tmp/s2", attributes={"schema": [{"name": "a", "type": "any"}]})
+        create("table", f"{self.tmp_path}/s1", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/s2", attributes={"schema": [{"name": "a", "type": "any"}]})
         lst = [{"a": -(2 ** 63)}, {"a": -42}, {"a": 123456789123456789}, {"a": 2 ** 63 - 1}]
-        write_table("//tmp/s1", lst)
-        merge(in_="//tmp/s1", out="//tmp/s2")
+        write_table(f"{self.tmp_path}/s1", lst)
+        merge(in_=f"{self.tmp_path}/s1", out=f"{self.tmp_path}/s2")
 
-        result = clique.make_query("select YPathInt64(a, '') as i from \"//tmp/s2\" order by i")
+        result = clique.make_query(f"select YPathInt64(a, '') as i from \"{self.tmp_path}/s2\" order by i")
         assert result == [{"i": row["a"]} for row in lst]
 
     @authors("ivanzhukov", "dakovalkov")
     def test_raw_yson_as_any(self, clique):
         object = {"a": [1, 2, {"b": "xxx"}]}
-        create("table", "//tmp/s1", attributes={"schema": [{"name": "a", "type": "any"}]})
-        write_table("//tmp/s1", {"a": object})
+        create("table", f"{self.tmp_path}/s1", attributes={"schema": [{"name": "a", "type": "any"}]})
+        write_table(f"{self.tmp_path}/s1", {"a": object})
 
-        result = clique.make_query("select YPathRaw(a, '') as i from \"//tmp/s1\"")
+        result = clique.make_query(f"select YPathRaw(a, '') as i from \"{self.tmp_path}/s1\"")
         assert result == [{"i": yson.dumps(object, "binary").decode()}]
-        result = clique.make_query("select YPathRawStrict(a, '/a') as i from \"//tmp/s1\"")
+        result = clique.make_query(f"select YPathRawStrict(a, '/a') as i from \"{self.tmp_path}/s1\"")
         assert result == [{"i": yson.dumps(object["a"], "binary").decode()}]
-        result = clique.make_query("select YPathRaw(a, '', 'text') as i from \"//tmp/s1\"")
+        result = clique.make_query(f"select YPathRaw(a, '', 'text') as i from \"{self.tmp_path}/s1\"")
         assert result == [{"i": yson.dumps(object, "text").decode()}]
-        result = clique.make_query("select YPathRaw(a, '/b') as i from \"//tmp/s1\"")
+        result = clique.make_query(f"select YPathRaw(a, '/b') as i from \"{self.tmp_path}/s1\"")
         assert result == [{"i": None}]
         with raises_yt_error(code=QueryFailedError):
-            clique.make_query("select YPathRawStrict(a, '/b') as i from \"//tmp/s1\"")
+            clique.make_query(f"select YPathRawStrict(a, '/b') as i from \"{self.tmp_path}/s1\"")
 
     @authors("ivanzhukov", "dakovalkov")
     def test_ypath_extract(self, clique):
         object = {"a": [[1, 2, 3], [4, 5], [6, 7, 8, 9]]}
-        create("table", "//tmp/s1", attributes={"schema": [{"name": "a", "type": "any"}]})
-        write_table("//tmp/s1", {"a": object})
+        create("table", f"{self.tmp_path}/s1", attributes={"schema": [{"name": "a", "type": "any"}]})
+        write_table(f"{self.tmp_path}/s1", {"a": object})
 
-        result = clique.make_query("select YPathExtract(a, '/a/1/1', 'UInt64') as i from \"//tmp/s1\"")
+        result = clique.make_query(f"select YPathExtract(a, '/a/1/1', 'UInt64') as i from \"{self.tmp_path}/s1\"")
         assert result == [{"i": object["a"][1][1]}]
-        result = clique.make_query("select YPathExtract(a, '/a/2', 'Array(UInt64)') as i from \"//tmp/s1\"")
+        result = clique.make_query(f"select YPathExtract(a, '/a/2', 'Array(UInt64)') as i from \"{self.tmp_path}/s1\"")
         assert result == [{"i": object["a"][2]}]
         result = clique.make_query(
-            "select YPathExtract(a, '/a', 'Array(Array(UInt64))') as i from \"//tmp/s1\""
+            f"select YPathExtract(a, '/a', 'Array(Array(UInt64))') as i from \"{self.tmp_path}/s1\""
         )
         assert result == [{"i": object["a"]}]
-        result = clique.make_query("select YPathExtract(a, '/b', 'String') as i from \"//tmp/s1\"")
+        result = clique.make_query(f"select YPathExtract(a, '/b', 'String') as i from \"{self.tmp_path}/s1\"")
         assert result == [{"i": ""}]
         # A numeric node extracted as String must be written in text form ("42"),
         # not as binary YSON (which would yield bytes like "\x02T").
@@ -260,8 +260,8 @@ class TestYsonFunctions(ClickHouseTestBaseWithSharedClique):
 
     @authors("ivanzhukov", "max42")
     def test_different_format_per_row(self, clique):
-        assert clique.make_query("select YPathRaw(v, '', fmt) as a from `//tmp/t[#1:#5]`") == [
-            {"a": yson.dumps(row["v"], row["fmt"]).decode()} for row in read_table("//tmp/t[#1:#5]")
+        assert clique.make_query(f"select YPathRaw(v, '', fmt) as a from `{self.tmp_path}/t[#1:#5]`") == [
+            {"a": yson.dumps(row["v"], row["fmt"]).decode()} for row in read_table(f"{self.tmp_path}/t[#1:#5]")
         ]
 
     @authors("ivanzhukov", "iharbychyk")
@@ -334,10 +334,10 @@ class TestYsonFunctions(ClickHouseTestBaseWithSharedClique):
                 "null": None
             }
         }
-        create("table", "//tmp/s1", attributes={"schema": [{"name": "a", "type": "any"}]})
-        write_table("//tmp/s1", {"a": obj})
+        create("table", f"{self.tmp_path}/s1", attributes={"schema": [{"name": "a", "type": "any"}]})
+        write_table(f"{self.tmp_path}/s1", {"a": obj})
 
-        result = clique.make_query("select ConvertYsonToJson(a) as v from \"//tmp/s1\"")
+        result = clique.make_query(f"select ConvertYsonToJson(a) as v from \"{self.tmp_path}/s1\"")
         json_res = json.loads(result[0]["v"])
         assert json_res == obj
         result = clique.make_query("select ConvertYsonToJson('[]') as v")

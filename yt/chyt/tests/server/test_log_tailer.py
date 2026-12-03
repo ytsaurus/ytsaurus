@@ -263,7 +263,7 @@ class TestClickHouseWithLogTailer(ClickHouseTestBase):
             # Make some queries.
             create(
                 "table",
-                "//tmp/t",
+                f"{self.tmp_path}/t",
                 attributes={
                     "schema": [
                         {"name": "key1", "type": "string"},
@@ -274,13 +274,13 @@ class TestClickHouseWithLogTailer(ClickHouseTestBase):
             )
             for i in range(5):
                 write_table(
-                    "<append=%true>//tmp/t",
+                    f"<append=%true>{self.tmp_path}/t",
                     [{"key1": "dream", "key2": "theater", "value": i * 5 + j} for j in range(5)],
                 )
             total = 24 * 25 // 2
 
             for _ in range(10):
-                result = clique.make_query('select key1, key2, sum(value) from "//tmp/t" group by key1, key2')
+                result = clique.make_query(f'select key1, key2, sum(value) from "{self.tmp_path}/t" group by key1, key2')
                 assert result == [{"key1": "dream", "key2": "theater", "sum(value)": total}]
 
         # Freeze table to flush logs.

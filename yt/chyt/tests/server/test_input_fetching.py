@@ -29,9 +29,9 @@ class TestInputFetching(ClickHouseTestBase):
     @authors("ivanzhukov", "max42", "evgenstf")
     @pytest.mark.parametrize("where_prewhere", ["where", "prewhere"])
     def test_chunk_filter(self, where_prewhere):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "i", "type": "int64", "sort_order": "ascending"}]})
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "i", "type": "int64", "sort_order": "ascending"}]})
         for i in range(10):
-            write_table("<append=%true>//tmp/t", [{"i": i}])
+            write_table(f"<append=%true>{self.tmp_path}/t", [{"i": i}])
 
         config_patch = {
             "yt": {
@@ -49,14 +49,14 @@ class TestInputFetching(ClickHouseTestBase):
         }
         with Clique(1, config_patch=config_patch) as clique:
             clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t" {} i >= 3'.format(where_prewhere), exact=7
+                f'select * from "{self.tmp_path}/t" {{}} i >= 3'.format(where_prewhere), exact=7
             )
-            clique.make_query_and_validate_read_row_count('select * from "//tmp/t" {} i < 2'.format(where_prewhere), exact=2)
+            clique.make_query_and_validate_read_row_count(f'select * from "{self.tmp_path}/t" {{}} i < 2'.format(where_prewhere), exact=2)
             clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t" {} 5 <= i and i <= 8'.format(where_prewhere), exact=4
+                f'select * from "{self.tmp_path}/t" {{}} 5 <= i and i <= 8'.format(where_prewhere), exact=4
             )
             clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t" {} i in (-1, 2, 8, 8, 15)'.format(where_prewhere), exact=2
+                f'select * from "{self.tmp_path}/t" {{}} i in (-1, 2, 8, 8, 15)'.format(where_prewhere), exact=2
             )
 
     @authors("ivanzhukov", "max42")
@@ -66,7 +66,7 @@ class TestInputFetching(ClickHouseTestBase):
 
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "c", "type": "int64", "sort_order": "ascending", "expression": "i * 2"},
@@ -75,7 +75,7 @@ class TestInputFetching(ClickHouseTestBase):
             },
         )
         for i in range(5):
-            write_table("<append=%true>//tmp/t", [{"i": 2 * i}, {"i": 2 * i + 1}])
+            write_table(f"<append=%true>{self.tmp_path}/t", [{"i": 2 * i}, {"i": 2 * i + 1}])
 
         with Clique(
                 1,
@@ -89,36 +89,36 @@ class TestInputFetching(ClickHouseTestBase):
                 return row_count if enable_computed_column_deduction else 10
 
             clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t" where i == 3', exact=correct_row_count(2)
+                f'select * from "{self.tmp_path}/t" where i == 3', exact=correct_row_count(2)
             )
             clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t" where i == 6 or i == 7', exact=correct_row_count(2)
+                f'select * from "{self.tmp_path}/t" where i == 6 or i == 7', exact=correct_row_count(2)
             )
             clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t" where i == 0 or i == 9', exact=correct_row_count(4)
+                f'select * from "{self.tmp_path}/t" where i == 0 or i == 9', exact=correct_row_count(4)
             )
             clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t" where i in (-1, 2, 8, 8, 15)', exact=correct_row_count(4)
+                f'select * from "{self.tmp_path}/t" where i in (-1, 2, 8, 8, 15)', exact=correct_row_count(4)
             )
             clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t" where i in tuple(-1, 2, 8, 8, 15)', exact=correct_row_count(4)
+                f'select * from "{self.tmp_path}/t" where i in tuple(-1, 2, 8, 8, 15)', exact=correct_row_count(4)
             )
             clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t" where i in (1)', exact=correct_row_count(2)
+                f'select * from "{self.tmp_path}/t" where i in (1)', exact=correct_row_count(2)
             )
             clique.make_query_and_validate_read_row_count(
-                'select * from "//tmp/t" where i in tuple(1)', exact=correct_row_count(2)
+                f'select * from "{self.tmp_path}/t" where i in tuple(1)', exact=correct_row_count(2)
             )
 
             # This case should not be optimized.
-            clique.make_query_and_validate_read_row_count('select * from "//tmp/t" where 5 <= i and i <= 8', exact=10)
+            clique.make_query_and_validate_read_row_count(f'select * from "{self.tmp_path}/t" where 5 <= i and i <= 8', exact=10)
 
     @with_tablet_cell
     @authors("ivanzhukov", "max42")
     def test_dynamic_table_farm_hash(self):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {
@@ -137,12 +137,12 @@ class TestInputFetching(ClickHouseTestBase):
         )
         tablet_count = 100
         sync_reshard_table(
-            "//tmp/t", [[]] + [[yson.YsonUint64(i * 2 ** 64 // tablet_count)] for i in range(tablet_count)]
+            f"{self.tmp_path}/t", [[]] + [[yson.YsonUint64(i * 2 ** 64 // tablet_count)] for i in range(tablet_count)]
         )
-        sync_mount_table("//tmp/t")
+        sync_mount_table(f"{self.tmp_path}/t")
         key_count = 5
         for i in range(key_count):
-            insert_rows("//tmp/t", [{"key": "k" + str(i), "value": "v" + str(i)}])
+            insert_rows(f"{self.tmp_path}/t", [{"key": "k" + str(i), "value": "v" + str(i)}])
 
         with Clique(
                 1,
@@ -162,12 +162,12 @@ class TestInputFetching(ClickHouseTestBase):
                     }
                 },
         ) as clique:
-            clique.make_query_and_validate_read_row_count("select * from `//tmp/t`", exact=5)
-            clique.make_query_and_validate_read_row_count("select * from `//tmp/t` where key == 'k1' or key = 'k3'", exact=2)
+            clique.make_query_and_validate_read_row_count(f"select * from `{self.tmp_path}/t`", exact=5)
+            clique.make_query_and_validate_read_row_count(f"select * from `{self.tmp_path}/t` where key == 'k1' or key = 'k3'", exact=2)
             clique.make_query_and_validate_read_row_count(
-                "select * from (select * from `//tmp/t` where key == 'k4')", exact=1
+                f"select * from (select * from `{self.tmp_path}/t` where key == 'k4')", exact=1
             )
-            assert clique.make_query("select * from (select key, value from `//tmp/t` where key in (select key from `//tmp/t` where key = 'k1')) t") == [
+            assert clique.make_query(f"select * from (select key, value from `{self.tmp_path}/t` where key in (select key from `{self.tmp_path}/t` where key = 'k1')) t") == [
                 {"key": "k1", "value": "v1"}
             ]
 
@@ -176,7 +176,7 @@ class TestInputFetching(ClickHouseTestBase):
     def test_dynamic_table_farm_hash_two_components(self):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {
@@ -196,12 +196,12 @@ class TestInputFetching(ClickHouseTestBase):
         )
         tablet_count = 100
         sync_reshard_table(
-            "//tmp/t", [[]] + [[yson.YsonUint64(i * 2 ** 64 // tablet_count)] for i in range(tablet_count)]
+            f"{self.tmp_path}/t", [[]] + [[yson.YsonUint64(i * 2 ** 64 // tablet_count)] for i in range(tablet_count)]
         )
-        sync_mount_table("//tmp/t")
+        sync_mount_table(f"{self.tmp_path}/t")
         key_count = 5
         for i in range(key_count):
-            insert_rows("//tmp/t", [{"key": "k" + str(i), "subkey": "sk" + str(i), "value": "v" + str(i)}])
+            insert_rows(f"{self.tmp_path}/t", [{"key": "k" + str(i), "subkey": "sk" + str(i), "value": "v" + str(i)}])
 
         config_patch = {
             "yt": {
@@ -220,11 +220,11 @@ class TestInputFetching(ClickHouseTestBase):
         }
 
         with Clique(1, config_patch=config_patch) as clique:
-            assert len(clique.make_query_and_validate_read_row_count("select * from `//tmp/t`", exact=5)) == 5
+            assert len(clique.make_query_and_validate_read_row_count(f"select * from `{self.tmp_path}/t`", exact=5)) == 5
             assert (
                 len(
                     clique.make_query_and_validate_read_row_count(
-                        "select * from `//tmp/t` where "
+                        f"select * from `{self.tmp_path}/t` where "
                         # TODO (buyval01): CHYT-1254
                         # "(key, subkey) == ('k1', 'sk1') or (key, subkey) = ('k3', 'sk3')",
                         "(key, subkey) in (('k1', 'sk1')) or (key, subkey) in (('k3', 'sk3'))",
@@ -238,7 +238,7 @@ class TestInputFetching(ClickHouseTestBase):
                     clique.make_query_and_validate_read_row_count(
                         # TODO (buyval01): CHYT-1254
                         # "select * from (select * from `//tmp/t` where (key, subkey) == ('k4', 'sk4'))", exact=1
-                        "select * from (select * from `//tmp/t` where (key, subkey) in (('k4', 'sk4')))", exact=1
+                        f"select * from (select * from `{self.tmp_path}/t` where (key, subkey) in (('k4', 'sk4')))", exact=1
                     )
                 )
                 == 1
@@ -248,7 +248,7 @@ class TestInputFetching(ClickHouseTestBase):
     def test_common_schema_sorted(self):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64", "sort_order": "ascending"},
@@ -259,7 +259,7 @@ class TestInputFetching(ClickHouseTestBase):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64", "sort_order": "ascending"},
@@ -269,7 +269,7 @@ class TestInputFetching(ClickHouseTestBase):
         )
         create(
             "table",
-            "//tmp/t3",
+            f"{self.tmp_path}/t3",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64"},
@@ -278,19 +278,19 @@ class TestInputFetching(ClickHouseTestBase):
             },
         )
 
-        write_table("//tmp/t1", {"a": 42, "b": "x", "c": 3.14})
-        write_table("//tmp/t2", {"a": 18, "c": 2.71})
-        write_table("//tmp/t3", {"a": 18, "c": 2.71})
+        write_table(f"{self.tmp_path}/t1", {"a": 42, "b": "x", "c": 3.14})
+        write_table(f"{self.tmp_path}/t2", {"a": 18, "c": 2.71})
+        write_table(f"{self.tmp_path}/t3", {"a": 18, "c": 2.71})
 
         with Clique(1, config_patch={"clickhouse": {"settings": {"optimize_move_to_prewhere": 0}},
                                      "yt": {"settings": {"execution": {"enable_min_max_filtering": False}}}}) as clique:
             # Column 'a' is sorted.
             clique.make_query_and_validate_read_row_count(
-                'select * from concatYtTables("//tmp/t1", "//tmp/t2") where a > 18', exact=1
+                f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") where a > 18', exact=1
             )
             # Column 'a' isn't sorted.
             clique.make_query_and_validate_read_row_count(
-                'select * from concatYtTables("//tmp/t1", "//tmp/t3") where a > 18', exact=2
+                f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t3") where a > 18', exact=2
             )
 
     @authors("ivanzhukov", "dakovalkov", "buyval01")
@@ -323,7 +323,7 @@ class TestInputFetching(ClickHouseTestBase):
         interval_values = [i for i in range(3)]
 
         def create_type_table(type, values):
-            path = "//tmp/t_{}".format(type)
+            path = f"{self.tmp_path}/t_{{}}".format(type)
             create(
                 "table",
                 path,
@@ -371,21 +371,21 @@ class TestInputFetching(ClickHouseTestBase):
             }
         }
         with Clique(1, config_patch=config_patch) as clique:
-            query1 = 'select * from "//tmp/t_{}" where key = 2'
-            query2 = 'select * from "//tmp/t_{}" where 1 < key and key < 3'
+            query1 = f'select * from "{self.tmp_path}/t_{{}}" where key = 2'
+            query2 = f'select * from "{self.tmp_path}/t_{{}}" where 1 < key and key < 3'
             for type in (int_types + float_types):
                 clique.make_query_and_validate_read_row_count(query1.format(type), exact=1)
                 clique.make_query_and_validate_read_row_count(query2.format(type), exact=1)
 
-            query = 'select * from "//tmp/t_{}" where key = \'{{abc=2}}\''
+            query = f'select * from "{self.tmp_path}/t_{{}}" where key = \'{{{{abc=2}}}}\''
             for type in string_types:
                 clique.make_query_and_validate_read_row_count(query.format(type), exact=1)
 
-            query = 'select * from "//tmp/t_{}" where \'1970.01.10\' < key and key < \'1970.01.12\''
+            query = f'select * from "{self.tmp_path}/t_{{}}" where \'1970.01.10\' < key and key < \'1970.01.12\''
             for type in date_types:
                 clique.make_query_and_validate_read_row_count(query.format(type), exact=1)
 
-            query = 'select * from "//tmp/t_{}" where INTERVAL 1 Microsecond < key and key < INTERVAL 3 Microsecond'
+            query = f'select * from "{self.tmp_path}/t_{{}}" where INTERVAL 1 Microsecond < key and key < INTERVAL 3 Microsecond'
             for type in interval_types:
                 clique.make_query_and_validate_read_row_count(query.format(type), exact=1)
 
@@ -394,7 +394,7 @@ class TestInputFetching(ClickHouseTestBase):
     def test_chunk_slicing(self):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "chunk_writer": {"block_size": 1024},
                 "compression_codec": "none",
@@ -403,8 +403,8 @@ class TestInputFetching(ClickHouseTestBase):
             },
         )
 
-        write_table("//tmp/t", [{"i": i, "s": str(i) * (10 * 1024)} for i in range(10)], verbose=False)
-        chunk_id = get_singular_chunk_id("//tmp/t")
+        write_table(f"{self.tmp_path}/t", [{"i": i, "s": str(i) * (10 * 1024)} for i in range(10)], verbose=False)
+        chunk_id = get_singular_chunk_id(f"{self.tmp_path}/t")
         assert get("#" + chunk_id + "/@compressed_data_size") > 100 * 1024
         assert get("#" + chunk_id + "/@max_block_size") < 20 * 1024
 
@@ -424,11 +424,11 @@ class TestInputFetching(ClickHouseTestBase):
         }
         with Clique(1, config_patch=config_patch) as clique:
             # Due to inclusiveness issues each of the row counts should be correct with some error.
-            clique.make_query_and_validate_read_row_count('select i from "//tmp/t" where i >= 3', min=7, max=8)
-            clique.make_query_and_validate_read_row_count('select i from "//tmp/t" where i < 2', min=3, max=4)
-            clique.make_query_and_validate_read_row_count('select i from "//tmp/t" where 5 <= i and i <= 8', min=4, max=6)
+            clique.make_query_and_validate_read_row_count(f'select i from "{self.tmp_path}/t" where i >= 3', min=7, max=8)
+            clique.make_query_and_validate_read_row_count(f'select i from "{self.tmp_path}/t" where i < 2', min=3, max=4)
+            clique.make_query_and_validate_read_row_count(f'select i from "{self.tmp_path}/t" where 5 <= i and i <= 8', min=4, max=6)
             clique.make_query_and_validate_read_row_count(
-                'select i from "//tmp/t" where i in (-1, 2, 8, 8, 15)', min=2, max=4
+                f'select i from "{self.tmp_path}/t" where i in (-1, 2, 8, 8, 15)', min=2, max=4
             )
 
         # Forcefully disable chunk slicing.
@@ -451,42 +451,42 @@ class TestInputFetching(ClickHouseTestBase):
         }
         with Clique(1, config_patch=config_patch) as clique:
             # Due to inclusiveness issues each of the row counts should be correct with some error.
-            clique.make_query_and_validate_read_row_count('select i from "//tmp/t" where i >= 3', exact=10)
-            clique.make_query_and_validate_read_row_count('select i from "//tmp/t" where i < 2', exact=10)
-            clique.make_query_and_validate_read_row_count('select i from "//tmp/t" where 5 <= i and i <= 8', exact=10)
-            clique.make_query_and_validate_read_row_count('select i from "//tmp/t" where i in (-1, 2, 8, 8, 15)', exact=10)
+            clique.make_query_and_validate_read_row_count(f'select i from "{self.tmp_path}/t" where i >= 3', exact=10)
+            clique.make_query_and_validate_read_row_count(f'select i from "{self.tmp_path}/t" where i < 2', exact=10)
+            clique.make_query_and_validate_read_row_count(f'select i from "{self.tmp_path}/t" where 5 <= i and i <= 8', exact=10)
+            clique.make_query_and_validate_read_row_count(f'select i from "{self.tmp_path}/t" where i in (-1, 2, 8, 8, 15)', exact=10)
 
     @authors("ivanzhukov", "max42", "gritukan")
     @pytest.mark.parametrize("use_block_sampling", [False, True])
     def test_sampling(self, use_block_sampling):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "string"}],
                 "chunk_writer": {"block_size": 1024},
             },
         )
-        write_table("//tmp/t", [{"a": i, "b": "A" * 1500} for i in range(1000)], verbose=False)
+        write_table(f"{self.tmp_path}/t", [{"a": i, "b": "A" * 1500} for i in range(1000)], verbose=False)
         with Clique(1, config_patch={"yt": {"settings": {"execution": {"enable_min_max_filtering": False}}}}) as clique:
             settings = {"chyt.use_block_sampling": int(use_block_sampling)}
-            clique.make_query_and_validate_read_row_count('select a from "//tmp/t" sample 0.1', min=60, max=170,
+            clique.make_query_and_validate_read_row_count(f'select a from "{self.tmp_path}/t" sample 0.1', min=60, max=170,
                                                           verbose=False, settings=settings)
-            clique.make_query_and_validate_read_row_count('select a from "//tmp/t" sample 100', min=60, max=170,
+            clique.make_query_and_validate_read_row_count(f'select a from "{self.tmp_path}/t" sample 100', min=60, max=170,
                                                           verbose=False, settings=settings)
-            clique.make_query_and_validate_read_row_count('select a from "//tmp/t" sample 2/20', min=60, max=170,
+            clique.make_query_and_validate_read_row_count(f'select a from "{self.tmp_path}/t" sample 2/20', min=60, max=170,
                                                           verbose=False, settings=settings)
-            clique.make_query_and_validate_read_row_count('select a from "//tmp/t" sample 0.1 offset 42', min=60, max=170,
+            clique.make_query_and_validate_read_row_count(f'select a from "{self.tmp_path}/t" sample 0.1 offset 42', min=60, max=170,
                                                           verbose=False, settings=settings)
-            clique.make_query_and_validate_read_row_count('select a from "//tmp/t" sample 10000', exact=1000, verbose=False,
+            clique.make_query_and_validate_read_row_count(f'select a from "{self.tmp_path}/t" sample 10000', exact=1000, verbose=False,
                                                           settings=settings)
-            clique.make_query_and_validate_read_row_count('select a from "//tmp/t" sample 10000', exact=1000, verbose=False,
+            clique.make_query_and_validate_read_row_count(f'select a from "{self.tmp_path}/t" sample 10000', exact=1000, verbose=False,
                                                           settings=settings)
-            clique.make_query_and_validate_read_row_count('select a from "//tmp/t" sample 0', exact=0, verbose=False,
+            clique.make_query_and_validate_read_row_count(f'select a from "{self.tmp_path}/t" sample 0', exact=0, verbose=False,
                                                           settings=settings)
-            clique.make_query_and_validate_read_row_count('select a from "//tmp/t" sample 0.000000000001', exact=0,
+            clique.make_query_and_validate_read_row_count(f'select a from "{self.tmp_path}/t" sample 0.000000000001', exact=0,
                                                           verbose=False, settings=settings)
-            clique.make_query_and_validate_read_row_count('select a from "//tmp/t" sample 1/100000000000', exact=0,
+            clique.make_query_and_validate_read_row_count(f'select a from "{self.tmp_path}/t" sample 1/100000000000', exact=0,
                                                           verbose=False, settings=settings)
 
     @authors("ivanzhukov", "max42")
@@ -494,36 +494,36 @@ class TestInputFetching(ClickHouseTestBase):
         # Issues with chunk name table ids, read schema ids and unversioned value row indices.
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={"schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "string"}]},
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={"schema": [{"name": "b", "type": "string"}, {"name": "a", "type": "int64"}]},
         )
-        write_table("//tmp/t1", [{"a": 42, "b": "asd"}])
-        write_table("//tmp/t2", [{"b": "qwe", "a": 27}])
+        write_table(f"{self.tmp_path}/t1", [{"a": 42, "b": "asd"}])
+        write_table(f"{self.tmp_path}/t2", [{"b": "qwe", "a": 27}])
         with Clique(1) as clique:
-            result = clique.make_query("select * from concatYtTables('//tmp/t1', '//tmp/t2')")
+            result = clique.make_query(f"select * from concatYtTables('{self.tmp_path}/t1', '{self.tmp_path}/t2')")
             assert len(result) == 2
             assert len(result[0]) == 2
 
     @authors("ivanzhukov", "max42")
     def test_duplicating_table_functions(self):
         # CHYT-194.
-        create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        write_table("//tmp/t", [{"a": 42}])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t", [{"a": 42}])
         with Clique(1) as clique:
             result = clique.make_query(
-                "select * from concatYtTables('//tmp/t') union all select * from concatYtTables('//tmp/t')"
+                f"select * from concatYtTables('{self.tmp_path}/t') union all select * from concatYtTables('{self.tmp_path}/t')"
             )
             assert result == [{"a": 42}, {"a": 42}]
 
     @authors("ivanzhukov", "max42")
     def disabled_test_min_data_weight_per_thread(self):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "string"}]})
-        write_table("//tmp/t", [{"a": "x" * 100} for _ in range(30)])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "string"}]})
+        write_table(f"{self.tmp_path}/t", [{"a": "x" * 100} for _ in range(30)])
 
         def get_momentary_stats(instances):
             stats = []
@@ -548,7 +548,7 @@ class TestInputFetching(ClickHouseTestBase):
             instances = clique.get_active_instances()
             assert len(instances) == 3
             initial_instance = instances[random.randint(0, 2)]
-            delta_stats = get_delta_stats(instances, initial_instance, 'select * from "//tmp/t"')
+            delta_stats = get_delta_stats(instances, initial_instance, f'select * from "{self.tmp_path}/t"')
 
             for delta_stat, instance in zip(delta_stats, instances):
                 assert delta_stat[0] == (1 if instance == initial_instance else 0)
@@ -558,7 +558,7 @@ class TestInputFetching(ClickHouseTestBase):
             instances = clique.get_active_instances()
             assert len(instances) == 3
             initial_instance = instances[random.randint(0, 2)]
-            delta_stats = get_delta_stats(instances, initial_instance, 'select * from "//tmp/t"')
+            delta_stats = get_delta_stats(instances, initial_instance, f'select * from "{self.tmp_path}/t"')
 
             for delta_stat, instance in zip(delta_stats, instances):
                 assert delta_stat[0] == (1 if instance == initial_instance else 0)
@@ -566,23 +566,23 @@ class TestInputFetching(ClickHouseTestBase):
 
     @authors("ivanzhukov", "max42")
     def test_duplicating_tables(self):
-        create("map_node", "//tmp/d")
-        create("table", "//tmp/d/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        write_table("//tmp/d/t1", [{"a": 1}])
+        create("map_node", f"{self.tmp_path}/d")
+        create("table", f"{self.tmp_path}/d/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/d/t1", [{"a": 1}])
         with Clique(1) as clique:
-            assert clique.make_query("select * from concatYtTables(`//tmp/d/t1`, `//tmp/d/t1`)") == [{"a": 1}] * 2
-        copy("//tmp/d/t1", "//tmp/d/t2")
+            assert clique.make_query(f"select * from concatYtTables(`{self.tmp_path}/d/t1`, `{self.tmp_path}/d/t1`)") == [{"a": 1}] * 2
+        copy(f"{self.tmp_path}/d/t1", f"{self.tmp_path}/d/t2")
         with Clique(1) as clique:
-            assert clique.make_query("select * from concatYtTables(`//tmp/d/t1`, `//tmp/d/t1`)") == [{"a": 1}] * 2
-            assert clique.make_query("select * from concatYtTables(`//tmp/d/t1`, `//tmp/d/t1`, `//tmp/d/t2`, "
-                                     "`//tmp/d/t2`, `//tmp/d/t2`)") == [{"a": 1}] * 5
+            assert clique.make_query(f"select * from concatYtTables(`{self.tmp_path}/d/t1`, `{self.tmp_path}/d/t1`)") == [{"a": 1}] * 2
+            assert clique.make_query(f"select * from concatYtTables(`{self.tmp_path}/d/t1`, `{self.tmp_path}/d/t1`, `{self.tmp_path}/d/t2`, "
+                                     f"`{self.tmp_path}/d/t2`, `{self.tmp_path}/d/t2`)") == [{"a": 1}] * 5
 
     @with_tablet_cell
     @authors("ivanzhukov", "gudqeit")
     def test_reading_multiple_dynamic_tables(self):
         foo_data = [{"key": i, "value": "foo" + str(i)} for i in range(10)]
 
-        for table_name in ("//tmp/dt_1", "//tmp/dt_2"):
+        for table_name in (f"{self.tmp_path}/dt_1", f"{self.tmp_path}/dt_2"):
             create(
                 "table",
                 table_name,
@@ -600,21 +600,21 @@ class TestInputFetching(ClickHouseTestBase):
             insert_rows(table_name, foo_data)
 
         bar_data = [{"key": i, "value": "bar" + str(i)} for i in range(10)]
-        sync_unmount_table("//tmp/dt_2")
-        sync_mount_table("//tmp/dt_2")
-        insert_rows("//tmp/dt_2", bar_data)
+        sync_unmount_table(f"{self.tmp_path}/dt_2")
+        sync_mount_table(f"{self.tmp_path}/dt_2")
+        insert_rows(f"{self.tmp_path}/dt_2", bar_data)
 
         with Clique(1) as clique:
-            query = "select * from concatYtTables(`//tmp/dt_1`)"
+            query = f"select * from concatYtTables(`{self.tmp_path}/dt_1`)"
             assert_items_equal(clique.make_query(query), foo_data)
 
-            query = "select * from concatYtTables(`//tmp/dt_1`, `//tmp/dt_2`)"
+            query = f"select * from concatYtTables(`{self.tmp_path}/dt_1`, `{self.tmp_path}/dt_2`)"
             assert_items_equal(clique.make_query(query), foo_data + bar_data)
 
-            query = "select * from concatYtTables(`//tmp/dt_1`, `//tmp/dt_1`)"
+            query = f"select * from concatYtTables(`{self.tmp_path}/dt_1`, `{self.tmp_path}/dt_1`)"
             assert_items_equal(clique.make_query(query), foo_data * 2)
 
-            query = "select * from `//tmp/dt_1` as a join `//tmp/dt_2` as b using key where key = 0"
+            query = f"select * from `{self.tmp_path}/dt_1` as a join `{self.tmp_path}/dt_2` as b using key where key = 0"
             assert_items_equal(clique.make_query(query), [{'key': 0, 'value': 'foo0', 'b.value': 'bar0'}])
 
     @with_tablet_cell
@@ -624,7 +624,7 @@ class TestInputFetching(ClickHouseTestBase):
 
         create(
             "table",
-            "//tmp/t_static",
+            f"{self.tmp_path}/t_static",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "sort_order": "ascending"},
@@ -632,11 +632,11 @@ class TestInputFetching(ClickHouseTestBase):
                 ],
             },
         )
-        write_table("//tmp/t_static", data)
+        write_table(f"{self.tmp_path}/t_static", data)
 
         create(
             "table",
-            "//tmp/t_dynamic",
+            f"{self.tmp_path}/t_dynamic",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "sort_order": "ascending"},
@@ -647,17 +647,17 @@ class TestInputFetching(ClickHouseTestBase):
                 "dynamic_store_auto_flush_period": yson.YsonEntity(),
             },
         )
-        sync_mount_table("//tmp/t_dynamic")
-        insert_rows("//tmp/t_dynamic", data)
+        sync_mount_table(f"{self.tmp_path}/t_dynamic")
+        insert_rows(f"{self.tmp_path}/t_dynamic", data)
 
         with Clique(1) as clique:
-            query = "select * from concatYtTables(`//tmp/t_dynamic`, `//tmp/t_static`)"
+            query = f"select * from concatYtTables(`{self.tmp_path}/t_dynamic`, `{self.tmp_path}/t_static`)"
             assert_items_equal(clique.make_query(query), data * 2)
 
-            query = "select * from `//tmp/t_dynamic` as a join `//tmp/t_static` as b using key"
+            query = f"select * from `{self.tmp_path}/t_dynamic` as a join `{self.tmp_path}/t_static` as b using key"
             assert_items_equal(clique.make_query(query), [{'key': 0, 'value': 'foo', 'b.value': 'foo'}])
 
-            query = "select * from `//tmp/t_static` as a join `//tmp/t_dynamic` as b using key"
+            query = f"select * from `{self.tmp_path}/t_static` as a join `{self.tmp_path}/t_dynamic` as b using key"
             assert_items_equal(clique.make_query(query), [{'key': 0, 'value': 'foo', 'b.value': 'foo'}])
 
     # CHYT-647
@@ -665,7 +665,7 @@ class TestInputFetching(ClickHouseTestBase):
     def test_long_chunk_key(self):
         create(
             "table",
-            "//tmp/t0",
+            f"{self.tmp_path}/t0",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64", "sort_order": "ascending"},
@@ -674,11 +674,11 @@ class TestInputFetching(ClickHouseTestBase):
             },
         )
 
-        write_table("//tmp/t0", [{"a": 1, "b": 1}, {"a": 2, "b": 2}])
-        write_table("<append=%true>//tmp/t0", [{"a": 3, "b": 3}])
+        write_table(f"{self.tmp_path}/t0", [{"a": 1, "b": 1}, {"a": 2, "b": 2}])
+        write_table(f"<append=%true>{self.tmp_path}/t0", [{"a": 3, "b": 3}])
 
         alter_table(
-            "//tmp/t0",
+            f"{self.tmp_path}/t0",
             schema=[
                 {"name": "a", "type": "int64", "sort_order": "ascending"},
                 {"name": "b", "type": "int64", "sort_order": None},
@@ -686,10 +686,10 @@ class TestInputFetching(ClickHouseTestBase):
         )
 
         with Clique(1) as clique:
-            query = 'select a from "//tmp/t0" order by a'
+            query = f'select a from "{self.tmp_path}/t0" order by a'
             assert clique.make_query(query) == [{"a": 1}, {"a": 2}, {"a": 3}]
 
-            query = 'select a from "//tmp/t0" where a = 1 order by a'
+            query = f'select a from "{self.tmp_path}/t0" where a = 1 order by a'
             assert clique.make_query(query) == [{"a": 1}]
 
     @authors("ivanzhukov", "levysotsky")
@@ -719,7 +719,7 @@ class TestInputFetching(ClickHouseTestBase):
             {"name": "d", "type_v3": optional_type("int64")},
         ]
 
-        table_path = "//tmp/t1"
+        table_path = f"{self.tmp_path}/t1"
         table_path_with_append = "<append=%true>" + table_path
 
         create(
@@ -733,59 +733,59 @@ class TestInputFetching(ClickHouseTestBase):
         write_table(table_path, {"a": 42, "b": "x", "c": 3.14})
 
         with Clique(1, config_patch=get_disabled_cache_config()) as clique:
-            assert clique.make_query('select * from "//tmp/t1" where a > 41') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a > 41') == [
                 {"a": 42, "b": "x", "c": 3.14},
             ]
-            assert clique.make_query('select b from "//tmp/t1" where a > 41') == [
+            assert clique.make_query(f'select b from "{self.tmp_path}/t1" where a > 41') == [
                 {"b": "x"},
             ]
 
             alter_table(table_path, schema=schema2)
 
-            assert clique.make_query('select * from "//tmp/t1" where a > 41') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a > 41') == [
                 {"a": 42, "b_new": "x", "c_new": 3.14},
             ]
-            assert clique.make_query('select b_new from "//tmp/t1" where a > 41') == [
+            assert clique.make_query(f'select b_new from "{self.tmp_path}/t1" where a > 41') == [
                 {"b_new": "x"},
             ]
 
             write_table(table_path_with_append, {"a": 43, "b_new": "y", "c_new": 3.15})
 
-            assert clique.make_query('select * from "//tmp/t1" where a > 42') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a > 42') == [
                 {"a": 43, "b_new": "y", "c_new": 3.15}
             ]
-            assert clique.make_query('select b_new from "//tmp/t1" where a > 42') == [
+            assert clique.make_query(f'select b_new from "{self.tmp_path}/t1" where a > 42') == [
                 {"b_new": "y"},
             ]
 
             alter_table(table_path, schema=schema3)
 
             # Column 'a' is sorted.
-            assert clique.make_query('select * from "//tmp/t1" where a > 42') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a > 42') == [
                 {"a": 43, "b_newer": "y", "c_new": 3.15, "d": None}
             ]
-            assert clique.make_query('select b_newer, d from "//tmp/t1" where a > 42') == [
+            assert clique.make_query(f'select b_newer, d from "{self.tmp_path}/t1" where a > 42') == [
                 {"b_newer": "y", "d": None},
             ]
 
             write_table(table_path_with_append, {"a": 44, "b_newer": "z", "c_new": 3.16, "d": 12})
 
-            assert clique.make_query('select * from "//tmp/t1" where a > 42 order by a') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a > 42 order by a') == [
                 {"a": 43, "b_newer": "y", "c_new": 3.15, "d": None},
                 {"a": 44, "b_newer": "z", "c_new": 3.16, "d": 12},
             ]
-            assert clique.make_query('select b_newer, d from "//tmp/t1" where a > 42 order by b_newer') == [
+            assert clique.make_query(f'select b_newer, d from "{self.tmp_path}/t1" where a > 42 order by b_newer') == [
                 {"b_newer": "y", "d": None},
                 {"b_newer": "z", "d": 12},
             ]
 
             alter_table(table_path, schema=schema4)
 
-            assert clique.make_query('select * from "//tmp/t1" where a > 42 order by a') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a > 42 order by a') == [
                 {"a": 43, "b": "y", "c": 3.15, "d": None},
                 {"a": 44, "b": "z", "c": 3.16, "d": 12},
             ]
-            assert clique.make_query('select b, d from "//tmp/t1" where a > 42 order by b') == [
+            assert clique.make_query(f'select b, d from "{self.tmp_path}/t1" where a > 42 order by b') == [
                 {"b": "y", "d": None},
                 {"b": "z", "d": 12},
             ]
@@ -817,7 +817,7 @@ class TestInputFetching(ClickHouseTestBase):
             {"name": "d", "type_v3": optional_type("int64")},
         ]
 
-        table_path = "//tmp/t1"
+        table_path = f"{self.tmp_path}/t1"
         table_path_with_append = "<append=%true>" + table_path
 
         create(
@@ -832,61 +832,61 @@ class TestInputFetching(ClickHouseTestBase):
 
         with Clique(1, config_patch=get_disabled_cache_config()) as clique:
             # Column 'a' is sorted.
-            assert clique.make_query('select * from "//tmp/t1" where a > 41') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a > 41') == [
                 {"a": 42, "b": "x", "c": 3.14},
             ]
-            assert clique.make_query('select b from "//tmp/t1" where a > 41') == [
+            assert clique.make_query(f'select b from "{self.tmp_path}/t1" where a > 41') == [
                 {"b": "x"},
             ]
 
             alter_table(table_path, schema=schema2)
 
             # Column 'a' is sorted.
-            assert clique.make_query('select * from "//tmp/t1" where a > 41') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a > 41') == [
                 {"a": 42, "b_new": "x", "c_new": 3.14},
             ]
-            assert clique.make_query('select b_new from "//tmp/t1" where a > 41') == [
+            assert clique.make_query(f'select b_new from "{self.tmp_path}/t1" where a > 41') == [
                 {"b_new": "x"},
             ]
 
             write_table(table_path_with_append, {"a": 41, "b_new": "y", "c_new": 3.15})
 
             # Column 'a' is sorted.
-            assert clique.make_query('select * from "//tmp/t1" where a < 42') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a < 42') == [
                 {"a": 41, "b_new": "y", "c_new": 3.15}
             ]
-            assert clique.make_query('select b_new from "//tmp/t1" where a < 42') == [
+            assert clique.make_query(f'select b_new from "{self.tmp_path}/t1" where a < 42') == [
                 {"b_new": "y"},
             ]
 
             alter_table(table_path, schema=schema3)
 
             # Column 'a' is sorted.
-            assert clique.make_query('select * from "//tmp/t1" where a < 42') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a < 42') == [
                 {"a": 41, "b_newer": "y", "c_new": 3.15, "d": None}
             ]
-            assert clique.make_query('select b_newer, d from "//tmp/t1" where a < 42') == [
+            assert clique.make_query(f'select b_newer, d from "{self.tmp_path}/t1" where a < 42') == [
                 {"b_newer": "y", "d": None},
             ]
 
             write_table(table_path_with_append, {"a": 40, "b_newer": "z", "c_new": 3.16, "d": 12})
 
-            assert clique.make_query('select * from "//tmp/t1" where a < 42 order by a') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a < 42 order by a') == [
                 {"a": 40, "b_newer": "z", "c_new": 3.16, "d": 12},
                 {"a": 41, "b_newer": "y", "c_new": 3.15, "d": None},
             ]
-            assert clique.make_query('select b_newer, d from "//tmp/t1" where a < 42 order by b_newer') == [
+            assert clique.make_query(f'select b_newer, d from "{self.tmp_path}/t1" where a < 42 order by b_newer') == [
                 {"b_newer": "y", "d": None},
                 {"b_newer": "z", "d": 12},
             ]
 
             alter_table(table_path, schema=schema4)
 
-            assert clique.make_query('select * from "//tmp/t1" where a < 42 order by a') == [
+            assert clique.make_query(f'select * from "{self.tmp_path}/t1" where a < 42 order by a') == [
                 {"a": 40, "b": "z", "c": 3.16, "d": 12},
                 {"a": 41, "b": "y", "c": 3.15, "d": None},
             ]
-            assert clique.make_query('select b, d from "//tmp/t1" where a < 42 order by b') == [
+            assert clique.make_query(f'select b, d from "{self.tmp_path}/t1" where a < 42 order by b') == [
                 {"b": "y", "d": None},
                 {"b": "z", "d": 12},
             ]
@@ -896,7 +896,7 @@ class TestInputFetching(ClickHouseTestBase):
     def test_renamed_columns_several_tables(self, sort_order):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64", "sort_order": sort_order},
@@ -907,7 +907,7 @@ class TestInputFetching(ClickHouseTestBase):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64", "sort_order": sort_order},
@@ -916,11 +916,11 @@ class TestInputFetching(ClickHouseTestBase):
             },
         )
 
-        write_table("//tmp/t1", {"a": 42, "b": "x", "c_new": 3.14})
-        write_table("//tmp/t2", {"a": 18, "c_new": 2.71})
+        write_table(f"{self.tmp_path}/t1", {"a": 42, "b": "x", "c_new": 3.14})
+        write_table(f"{self.tmp_path}/t2", {"a": 18, "c_new": 2.71})
 
         with Clique(1) as clique:
-            assert clique.make_query('select * from concatYtTables("//tmp/t1", "//tmp/t2") where a > 18') == [
+            assert clique.make_query(f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") where a > 18') == [
                 {"a": 42, "b": "x", "c_new": 3.14},
             ]
 
@@ -929,7 +929,7 @@ class TestInputFetching(ClickHouseTestBase):
     def test_different_stable_names(self, sort_order):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64", "sort_order": sort_order},
@@ -940,7 +940,7 @@ class TestInputFetching(ClickHouseTestBase):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64", "sort_order": sort_order},
@@ -949,18 +949,18 @@ class TestInputFetching(ClickHouseTestBase):
             },
         )
 
-        write_table("//tmp/t1", {"a": 42, "b": "x", "c_new": 3.14})
-        write_table("//tmp/t2", {"a": 18, "c_new": 2.71})
+        write_table(f"{self.tmp_path}/t1", {"a": 42, "b": "x", "c_new": 3.14})
+        write_table(f"{self.tmp_path}/t2", {"a": 18, "c_new": 2.71})
 
         with Clique(1) as clique:
             with raises_yt_error(code=QueryFailedError):
-                clique.make_query('select * from concatYtTables("//tmp/t1", "//tmp/t2") where a > 18')
+                clique.make_query(f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") where a > 18')
 
     @authors("ivanzhukov", "levysotsky")
     def test_different_names_same_stable_names(self):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64"},
@@ -970,7 +970,7 @@ class TestInputFetching(ClickHouseTestBase):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64"},
@@ -979,11 +979,11 @@ class TestInputFetching(ClickHouseTestBase):
             },
         )
 
-        write_table("//tmp/t1", {"a": 42, "b_1": 12})
-        write_table("//tmp/t2", {"a": 18, "b_2": 78})
+        write_table(f"{self.tmp_path}/t1", {"a": 42, "b_1": 12})
+        write_table(f"{self.tmp_path}/t2", {"a": 18, "b_2": 78})
 
         with Clique(1) as clique:
-            assert clique.make_query('select * from concatYtTables("//tmp/t1", "//tmp/t2") order by a') == [
+            assert clique.make_query(f'select * from concatYtTables("{self.tmp_path}/t1", "{self.tmp_path}/t2") order by a') == [
                 {"a": 18, "b_1": None, "b_2": 78},
                 {"a": 42, "b_1": 12, "b_2": None},
             ]
@@ -993,7 +993,7 @@ class TestInputFetching(ClickHouseTestBase):
         schema = [{"name": "a", "type": "int64"}]
         create(
             "table",
-            "//tmp/table_banned",
+            f"{self.tmp_path}/table_banned",
             attributes={
                 "chyt_banned": True,
                 "schema": schema,
@@ -1001,38 +1001,38 @@ class TestInputFetching(ClickHouseTestBase):
         )
         create(
             "table",
-            "//tmp/table_implicitly_not_banned",
+            f"{self.tmp_path}/table_implicitly_not_banned",
             attributes={
                 "schema": schema,
             },
         )
         create(
             "table",
-            "//tmp/table_explicitly_not_banned",
+            f"{self.tmp_path}/table_explicitly_not_banned",
             attributes={
                 "chyt_banned": False,
                 "schema": schema,
             },
         )
         data = [{"a": 1}]
-        write_table("//tmp/table_banned", data)
-        write_table("//tmp/table_implicitly_not_banned", data)
-        write_table("//tmp/table_explicitly_not_banned", data)
+        write_table(f"{self.tmp_path}/table_banned", data)
+        write_table(f"{self.tmp_path}/table_implicitly_not_banned", data)
+        write_table(f"{self.tmp_path}/table_explicitly_not_banned", data)
 
         with Clique(1) as clique:
             with raises_yt_error(code=QueryFailedError):
-                clique.make_query('select * from "//tmp/table_banned"')
+                clique.make_query(f'select * from "{self.tmp_path}/table_banned"')
 
             with raises_yt_error(code=QueryFailedError):
-                clique.make_query('exists "//tmp/table_banned"')
+                clique.make_query(f'exists "{self.tmp_path}/table_banned"')
 
-            assert clique.make_query('select * from "//tmp/table_implicitly_not_banned"') == data
-            assert clique.make_query('select * from "//tmp/table_explicitly_not_banned"') == data
-            assert clique.make_query('exists "//tmp/table_surely_nonexisting"') == [{'result': 0}]
+            assert clique.make_query(f'select * from "{self.tmp_path}/table_implicitly_not_banned"') == data
+            assert clique.make_query(f'select * from "{self.tmp_path}/table_explicitly_not_banned"') == data
+            assert clique.make_query(f'exists "{self.tmp_path}/table_surely_nonexisting"') == [{'result': 0}]
 
         with Clique(1, config_patch={"yt": {"check_chyt_banned": 0}}) as clique:
-            assert clique.make_query('select * from "//tmp/table_banned"') == data
-            assert clique.make_query('exists "//tmp/table_banned"') == [{'result': 1}]
+            assert clique.make_query(f'select * from "{self.tmp_path}/table_banned"') == data
+            assert clique.make_query(f'exists "{self.tmp_path}/table_banned"') == [{'result': 1}]
 
     @authors("ivanzhukov", "denvid")
     def test_min_max_filtering(self):
@@ -1043,7 +1043,7 @@ class TestInputFetching(ClickHouseTestBase):
             {"name": "d", "type": "double"},
             {"name": "e", "type": "any"},
         ]
-        table_path = "//tmp/t"
+        table_path = f"{self.tmp_path}/t"
         create(
             "table",
             table_path,
@@ -1095,7 +1095,7 @@ class TestInputFetching(ClickHouseTestBase):
 
     @authors("ivanzhukov", "buyval01")
     def test_min_max_filtering_optional_tagged_string(self):
-        create("table", "//tmp/t", attributes={"schema": [
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [
             {"name": "key", "type": "int64"},
             {"name": "value", "type_v3": optional_type({
                 "type_name": "tagged",
@@ -1103,29 +1103,29 @@ class TestInputFetching(ClickHouseTestBase):
                 "item": "string",
             })},
         ]})
-        write_table("//tmp/t", [{"key": 1, "value": "foo"}])
-        write_table("<append=%true>//tmp/t", [{"key": 2, "value": None}])
-        write_table("<append=%true>//tmp/t", [{"key": 3, "value": "bar"}])
+        write_table(f"{self.tmp_path}/t", [{"key": 1, "value": "foo"}])
+        write_table(f"<append=%true>{self.tmp_path}/t", [{"key": 2, "value": None}])
+        write_table(f"<append=%true>{self.tmp_path}/t", [{"key": 3, "value": "bar"}])
 
         with Clique(1) as clique:
             assert clique.make_query(
-                'select key, value from "//tmp/t" order by key'
+                f'select key, value from "{self.tmp_path}/t" order by key'
             ) == [{"key": 1, "value": "foo"}, {"key": 2, "value": None}, {"key": 3, "value": "bar"}]
             assert clique.make_query_and_validate_read_row_count(
-                'select key from "//tmp/t" where value = \'foo\' '
+                f'select key from "{self.tmp_path}/t" where value = \'foo\' '
                 'settings optimize_move_to_prewhere = 0', exact=1
             ) == [{"key": 1}]
 
     @authors("ivanzhukov", "buyval01")
     def test_predicate_pushdown_through_subquery(self):
-        table_path = "//tmp/t"
+        table_path = f"{self.tmp_path}/t"
         create("table", table_path, attributes={"schema": [{"name": "a", "type": "int64"}]})
         for chunk in [[0, 1, 2, 3, 4], [10, 11, 12, 13, 14], [16, 17, 18, 19, 20], [30, 31, 32, 33, 34]]:
             write_table("<append=%true>" + table_path, [{"a": v} for v in chunk])
 
-        create("table", "//tmp/tt", attributes={"schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "int64"}]})
-        write_table("<append=%true>//tmp/tt", [{"a": 2, "b": 4}, {"a": 16, "b": 256}])
-        write_table("<append=%true>//tmp/tt", [{"a": 4, "b": 16}, {"a": 20, "b": 400}])
+        create("table", f"{self.tmp_path}/tt", attributes={"schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "int64"}]})
+        write_table(f"<append=%true>{self.tmp_path}/tt", [{"a": 2, "b": 4}, {"a": 16, "b": 256}])
+        write_table(f"<append=%true>{self.tmp_path}/tt", [{"a": 4, "b": 16}, {"a": 20, "b": 400}])
 
         config_patch = {
             "yt": {
@@ -1137,7 +1137,7 @@ class TestInputFetching(ClickHouseTestBase):
             }
         }
         with Clique(1, config_patch=config_patch) as clique:
-            query = "select aa as aaa, b from (select t1.a as aa, b from '//tmp/t' t1 global join '//tmp/tt' t2 on t1.a = t2.a) where aaa > 15"
+            query = f"select aa as aaa, b from (select t1.a as aa, b from '{self.tmp_path}/t' t1 global join '{self.tmp_path}/tt' t2 on t1.a = t2.a) where aaa > 15"
             assert clique.make_query_and_validate_read_row_count(query, exact=18) == [
                 {"aaa": 16, "b": 256},
                 {"aaa": 20, "b": 400},
@@ -1152,42 +1152,42 @@ class TestInputFetching(ClickHouseTestBase):
     def test_predicate_pushdown_through_join(self):
         # A predicate pushed into a joined table's read must reference that table by the alias
         # used in the re-serialized secondary query, not the coordinator-level one. See CHYT-1446.
-        create("table", "//tmp/left", attributes={"schema": [
+        create("table", f"{self.tmp_path}/left", attributes={"schema": [
             {"name": "k", "type": "int64", "sort_order": "ascending"},
             {"name": "a", "type": "int64"},
         ]})
-        write_table("//tmp/left", [{"k": 0, "a": 1}, {"k": 1, "a": 2}, {"k": 2, "a": 3}])
+        write_table(f"{self.tmp_path}/left", [{"k": 0, "a": 1}, {"k": 1, "a": 2}, {"k": 2, "a": 3}])
 
-        create("table", "//tmp/right", attributes={"schema": [
+        create("table", f"{self.tmp_path}/right", attributes={"schema": [
             {"name": "k", "type": "int64", "sort_order": "ascending"},
             {"name": "b", "type": "int64"},
             {"name": "c", "type": "int64"},
             {"name": "d", "type": "int64"},
         ]})
-        write_table("//tmp/right", [
+        write_table(f"{self.tmp_path}/right", [
             {"k": 0, "b": 1, "c": 100, "d": 1000},
             {"k": 1, "b": 2, "c": 200, "d": 2000},
             {"k": 2, "b": 3, "c": 100, "d": 3000},
         ])
 
-        create("table", "//tmp/t1", attributes={"schema": [
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "v", "type": "int64"},
         ]})
-        write_table("//tmp/t1", [{"key": 1, "v": 100}, {"key": 2, "v": 200}, {"key": 3, "v": 100}])
+        write_table(f"{self.tmp_path}/t1", [{"key": 1, "v": 100}, {"key": 2, "v": 200}, {"key": 3, "v": 100}])
 
-        create("table", "//tmp/t2", attributes={"schema": [
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": "v", "type": "int64"},
         ]})
-        write_table("//tmp/t2", [{"key": 1, "v": 10}, {"key": 2, "v": 20}, {"key": 3, "v": 30}])
+        write_table(f"{self.tmp_path}/t2", [{"key": 1, "v": 10}, {"key": 2, "v": 20}, {"key": 3, "v": 30}])
 
         # Co-distributed sorted join whose tables share column "v"; the predicate lives in an
         # outer query over the subquery so it is pushed down as a filter rather than serialized
         # into the join. ClickHouse disambiguates the shared name to "v" (t1.v) and "t2.v".
         inner = (
             "select t1.key as key, t1.v, t2.v "
-            "from '//tmp/t1' as t1 join '//tmp/t2' as t2 using key"
+            f"from '{self.tmp_path}/t1' as t1 join '{self.tmp_path}/t2' as t2 using key"
         )
         settings = {"output_format_json_quote_64bit_integers": 0}
 
@@ -1195,8 +1195,8 @@ class TestInputFetching(ClickHouseTestBase):
             # Non-key join: the right table is read as a separate single-table secondary query
             # with a renamed alias.
             query = (
-                "select l.a as a, r.d as d from '//tmp/left' as l "
-                "left join '//tmp/right' as r on r.b = l.a and r.c = 100 "
+                f"select l.a as a, r.d as d from '{self.tmp_path}/left' as l "
+                f"left join '{self.tmp_path}/right' as r on r.b = l.a and r.c = 100 "
                 "order by a"
             )
             assert clique.make_query(query) == [
@@ -1226,7 +1226,7 @@ class TestInputFetching(ClickHouseTestBase):
 
     @authors("ivanzhukov", "buyval01")
     def test_explain_predicate_pushdown(self):
-        table_path = "//tmp/t"
+        table_path = f"{self.tmp_path}/t"
         create("table", table_path, attributes={"schema": [{"name": "a", "type": "int64"}]})
         for chunk in [[0, 1, 2, 3, 4], [10, 11, 12, 13, 14], [16, 17, 18, 19, 20], [30, 31, 32, 33, 34]]:
             write_table("<append=%true>" + table_path, [{"a": v} for v in chunk])
@@ -1246,7 +1246,7 @@ class TestInputFetching(ClickHouseTestBase):
 
     @authors("ivanzhukov", "ivanzhukov")
     def test_explain_distributed(self):
-        table_path = "//tmp/t"
+        table_path = f"{self.tmp_path}/t"
         create("table", table_path, attributes={"schema": [{"name": "a", "type": "int64"}]})
 
         with Clique(1) as clique:
@@ -1261,14 +1261,14 @@ class TestInputFetching(ClickHouseTestBase):
             output_last_line_no_dist = output_no_dist[-1]["explain"].strip()
             output_last_line_dist = output_dist[-1]["explain"].strip()
 
-            assert output_last_line_no_dist.endswith("ReadFromYTRemote (Tables: [//tmp/t, ] )")
+            assert output_last_line_no_dist.endswith(f"ReadFromYTRemote (Tables: [{self.tmp_path}/t, ] )")
             assert output_last_line_dist.endswith("ReadFromPreparedSource (Read from NullSource)")
 
     @authors("ivanzhukov", "buyval01")
     def test_timestamp_key_filtering(self):
         create(
             "table",
-            "//tmp/t-ts",
+            f"{self.tmp_path}/t-ts",
             attributes={
                 "schema": [{
                     "name": "ts",
@@ -1279,7 +1279,7 @@ class TestInputFetching(ClickHouseTestBase):
         )
 
         write_table(
-            "<append=%true>//tmp/t-ts",
+            f"<append=%true>{self.tmp_path}/t-ts",
             [
                 {"ts": int(datetime(2023, 1, 1).timestamp() * 10**6)},
                 {"ts": int(datetime(2023, 5, 5).timestamp() * 10**6)},
@@ -1287,14 +1287,14 @@ class TestInputFetching(ClickHouseTestBase):
             ]
         )
         write_table(
-            "<append=%true>//tmp/t-ts",
+            f"<append=%true>{self.tmp_path}/t-ts",
             [
                 {"ts": int(datetime(2023, 12, 12).timestamp() * 10**6)},
                 {"ts": int(datetime(2024, 2, 2).timestamp() * 10**6)},
             ]
         )
         write_table(
-            "<append=%true>//tmp/t-ts",
+            f"<append=%true>{self.tmp_path}/t-ts",
             [
                 {"ts": int(datetime(2024, 5, 5).timestamp() * 10**6)},
                 {"ts": int(datetime(2024, 10, 10).timestamp() * 10**6)}
@@ -1312,7 +1312,7 @@ class TestInputFetching(ClickHouseTestBase):
             },
         }
         with Clique(1, config_patch=config_patch) as clique:
-            query = "select * from '//tmp/t-ts' where ts > toDateTime('2024-01-01T00:00:00')"
+            query = f"select * from '{self.tmp_path}/t-ts' where ts > toDateTime('2024-01-01T00:00:00')"
             # the first chunk must be filtered and not read
             assert_items_equal(
                 clique.make_query_and_validate_read_row_count(query, exact=4),
@@ -1325,22 +1325,22 @@ class TestInputFetching(ClickHouseTestBase):
     @with_tablet_cell
     @authors("ivanzhukov", "achulkov2")
     def test_queue_many_stores_yt_11825(self):
-        create("table", "//tmp/t", attributes={"dynamic": True, "schema": [{"name": "a", "type": "int64"}], "enable_dynamic_store_read": True})
-        sync_mount_table("//tmp/t")
+        create("table", f"{self.tmp_path}/t", attributes={"dynamic": True, "schema": [{"name": "a", "type": "int64"}], "enable_dynamic_store_read": True})
+        sync_mount_table(f"{self.tmp_path}/t")
 
         chunk_count = 10
 
         for i in range(chunk_count):
-            insert_rows("//tmp/t", [{"a": i}])
-            sync_flush_table("//tmp/t")
+            insert_rows(f"{self.tmp_path}/t", [{"a": i}])
+            sync_flush_table(f"{self.tmp_path}/t")
 
         trimmed_chunk_count = 7
 
         # Now we trim some chunks.
-        trim_rows("//tmp/t", tablet_index=0, trimmed_row_count=trimmed_chunk_count)
+        trim_rows(f"{self.tmp_path}/t", tablet_index=0, trimmed_row_count=trimmed_chunk_count)
         # Wait for chunks to be actually removed.
         # This check should work irrespective of enable_dynamic_store_read value.
-        wait(lambda: len(get("//tmp/t/@chunk_ids")) == chunk_count - trimmed_chunk_count)
+        wait(lambda: len(get(f"{self.tmp_path}/t/@chunk_ids")) == chunk_count - trimmed_chunk_count)
 
         config_patch = {
             "yt": {
@@ -1351,7 +1351,7 @@ class TestInputFetching(ClickHouseTestBase):
         }
 
         with Clique(1, config_patch=config_patch) as clique:
-            result = clique.make_query("select * from `//tmp/t`")
+            result = clique.make_query(f"select * from `{self.tmp_path}/t`")
             assert_items_equal(result, [{"a": i} for i in range(trimmed_chunk_count, chunk_count)])
 
 
@@ -1430,7 +1430,7 @@ class TestReadInOrder(ClickHouseTestBase):
         ts_column = []
 
         for table_index in range(table_count):
-            table_name = f"//tmp/table-{table_index}"
+            table_name = f"{self.tmp_path}/table-{table_index}"
             create("table", table_name, attributes={"schema": schema, "chunk_writer": {"block_size": 16}})
 
             for chunk_index in range(chunk_count):
@@ -1463,7 +1463,7 @@ class TestReadInOrder(ClickHouseTestBase):
 
             result, query_id = self.make_query(
                 clique,
-                f'select message from concatYtTables("//tmp/table-0", "//tmp/table-1", "//tmp/table-2") where log_level = \'info\' and ts > {7 * 256 + 2} order by ts limit 6',
+                f'select message from concatYtTables("{self.tmp_path}/table-0","{self.tmp_path}/table-1","{self.tmp_path}/table-2") where log_level=\'info\' and ts>{7 * 256 + 2} order by ts limit 6',
                 settings={"chyt.execution.input_streams_per_secondary_query": 4})
             assert builtins.set(r["message"] for r in result[:3]) == {f"3, 7, {table_index}" for table_index in range(table_count)}
             assert builtins.set(r["message"] for r in result[3:]) == {f"5, 7, {table_index}" for table_index in range(table_count)}
@@ -1473,7 +1473,7 @@ class TestReadInOrder(ClickHouseTestBase):
 
             result, query_id = self.make_query(
                 clique,
-                'select message from concatYtTables("//tmp/table-0", "//tmp/table-1", "//tmp/table-2") where log_level = \'info\' order by ts desc limit 6',
+                f'select message from concatYtTables("{self.tmp_path}/table-0", "{self.tmp_path}/table-1", "{self.tmp_path}/table-2") where log_level = \'info\' order by ts desc limit 6',
                 settings={"chyt.execution.input_streams_per_secondary_query": 4})
             assert builtins.set(r["message"] for r in result[:3]) == {f"19, 9, {table_index}" for table_index in range(table_count)}
             assert builtins.set(r["message"] for r in result[3:]) == {f"17, 9, {table_index}" for table_index in range(table_count)}
@@ -1483,7 +1483,7 @@ class TestReadInOrder(ClickHouseTestBase):
 
             result, query_id = self.make_query(
                 clique,
-                'select message from `//tmp/table-1` where log_level = \'debug\' and ts < 1024 order by ts desc limit 5',
+                f'select message from `{self.tmp_path}/table-1` where log_level = \'debug\' and ts < 1024 order by ts desc limit 5',
                 settings={"chyt.execution.input_streams_per_secondary_query": 64})
             assert result == [{"message": f"{row_index}, 3, 1"} for row_index in range(18, 8, -2)]
 
@@ -1492,7 +1492,7 @@ class TestReadInOrder(ClickHouseTestBase):
 
             result, query_id = self.make_query(
                 clique,
-                'select message from concatYtTables("//tmp/table-0", "//tmp/table-1", "//tmp/table-2") where message = \'13, 8, 1\' order by ts limit 1',
+                f'select message from concatYtTables("{self.tmp_path}/table-0", "{self.tmp_path}/table-1", "{self.tmp_path}/table-2") where message = \'13, 8, 1\' order by ts limit 1',
                 settings={"chyt.execution.input_streams_per_secondary_query": 4})
             assert result == [{"message": "13, 8, 1"}]
 
@@ -1502,20 +1502,20 @@ class TestReadInOrder(ClickHouseTestBase):
 
             result, query_id = self.make_query(
                 clique,
-                'select ts from concatYtTables("//tmp/table-0", "//tmp/table-1", "//tmp/table-2") order by ts limit 10000',
+                f'select ts from concatYtTables("{self.tmp_path}/table-0", "{self.tmp_path}/table-1", "{self.tmp_path}/table-2") order by ts limit 10000',
                 settings={"chyt.execution.input_streams_per_secondary_query": 8}, verbose=False)
             assert [r["ts"] for r in result] == sorted(ts_column)
 
             result, query_id = self.make_query(
                 clique,
-                'select ts from concatYtTables("//tmp/table-0", "//tmp/table-1", "//tmp/table-2") order by ts desc limit 10000',
+                f'select ts from concatYtTables("{self.tmp_path}/table-0", "{self.tmp_path}/table-1", "{self.tmp_path}/table-2") order by ts desc limit 10000',
                 settings={"chyt.execution.input_streams_per_secondary_query": 8}, verbose=False)
             assert [r["ts"] for r in result] == sorted(ts_column, reverse=True)
 
     @authors("ivanzhukov", "ivanzhukov")
     def test_sort_description_gets_noticed_by_CH(self):
-        sorted_table_path = "//tmp/t_sorted"
-        unsorted_table_path = "//tmp/t_unsorted"
+        sorted_table_path = f"{self.tmp_path}/t_sorted"
+        unsorted_table_path = f"{self.tmp_path}/t_unsorted"
         create("table", sorted_table_path, attributes={"schema": [
             {"name": "a", "type": "int64", "sort_order": "ascending", "required": True}
         ]})
@@ -1588,7 +1588,7 @@ class TestReadInOrder(ClickHouseTestBase):
         def generate_test_params(key_column_type, required, add_nulls, add_nans):
             assert key_column_type in {"int", "float"}
 
-            table_name_prefix = f"//tmp/table-{key_column_type}-{required}-{add_nulls}-{add_nans}"
+            table_name_prefix = f"{self.tmp_path}/table-{key_column_type}-{required}-{add_nulls}-{add_nans}"
 
             schema = [
                 {"name": "key", "type": "int64" if key_column_type == "int" else "float", "sort_order": "ascending", "required": required},
@@ -1774,7 +1774,7 @@ class TestReadInOrder(ClickHouseTestBase):
         chunk_count = 2
         chunk_row_count = 20
 
-        table_name = "//tmp/table-0"
+        table_name = f"{self.tmp_path}/table-0"
         create("table", table_name, attributes={"schema": schema, "chunk_writer": {"block_size": 16}})
 
         for chunk_index in range(chunk_count):
@@ -1813,31 +1813,31 @@ class TestReadInOrder(ClickHouseTestBase):
                 settings = {"chyt.execution.input_streams_per_secondary_query": 8}
                 self._register_query_check(expected_read_in_order_modes, clique, query, expected_read_in_order_mode=read_in_order_mode, query_settings=settings)
 
-            register_query_check('select message from "//tmp/table-0" order by ts limit 1', read_in_order_mode="forward")
-            register_query_check('select message from "//tmp/table-0" order by ts desc limit 1', read_in_order_mode="backward")
+            register_query_check(f'select message from "{self.tmp_path}/table-0" order by ts limit 1', read_in_order_mode="forward")
+            register_query_check(f'select message from "{self.tmp_path}/table-0" order by ts desc limit 1', read_in_order_mode="backward")
             # No LIMIT.
-            register_query_check('select message from "//tmp/table-0" order by ts desc', read_in_order_mode="none")
+            register_query_check(f'select message from "{self.tmp_path}/table-0" order by ts desc', read_in_order_mode="none")
             # Incompatible read directions.
-            register_query_check('select message from "//tmp/table-0" order by ts desc, ts_2 limit 1', read_in_order_mode="none")
+            register_query_check(f'select message from "{self.tmp_path}/table-0" order by ts desc, ts_2 limit 1', read_in_order_mode="none")
             # These are fine though.
-            register_query_check('select message from "//tmp/table-0" order by ts desc, ts_2 desc limit 1',
+            register_query_check(f'select message from "{self.tmp_path}/table-0" order by ts desc, ts_2 desc limit 1',
                                  read_in_order_mode="backward" if second_sort_order == "ascending" else "none")
-            register_query_check('select message from "//tmp/table-0" order by ts, ts_2 limit 1',
+            register_query_check(f'select message from "{self.tmp_path}/table-0" order by ts, ts_2 limit 1',
                                  read_in_order_mode="forward" if second_sort_order == "ascending" else "none")
             # No ORDER BY.
-            register_query_check('select message from "//tmp/table-0" limit 5', read_in_order_mode="none")
+            register_query_check(f'select message from "{self.tmp_path}/table-0" limit 5', read_in_order_mode="none")
             # Complex expressions in ORDER BY.
-            register_query_check('select message from "//tmp/table-0" order by ts * 2 limit 1', read_in_order_mode="none")
+            register_query_check(f'select message from "{self.tmp_path}/table-0" order by ts * 2 limit 1', read_in_order_mode="none")
             # It seems that CH flattens tuples in ORDER BY somewhere along the way, so this works.
-            register_query_check('select message from "//tmp/table-0" order by (ts, ts_2) desc limit 1',
+            register_query_check(f'select message from "{self.tmp_path}/table-0" order by (ts, ts_2) desc limit 1',
                                  read_in_order_mode="backward" if second_sort_order == "ascending" else "none")
             # Positional arguments in ORDER BY are supported.
-            register_query_check('select ts from "//tmp/table-0" order by 1 limit 1', read_in_order_mode="forward")
+            register_query_check(f'select ts from "{self.tmp_path}/table-0" order by 1 limit 1', read_in_order_mode="forward")
             # Aliases also work.
-            register_query_check('with ts as ts2 select message from "//tmp/table-0" order by ts2 limit 1', read_in_order_mode="forward")
+            register_query_check(f'with ts as ts2 select message from "{self.tmp_path}/table-0" order by ts2 limit 1', read_in_order_mode="forward")
             # Ordering by non-key columns.
-            register_query_check('select message from "//tmp/table-0" order by 1 limit 1', read_in_order_mode="none")
-            register_query_check('select message from "//tmp/table-0" order by ts, ts_2, message limit 1', read_in_order_mode="none")
+            register_query_check(f'select message from "{self.tmp_path}/table-0" order by 1 limit 1', read_in_order_mode="none")
+            register_query_check(f'select message from "{self.tmp_path}/table-0" order by ts, ts_2, message limit 1', read_in_order_mode="none")
 
             self._check_read_in_order_modes(log_table, expected_read_in_order_modes)
 
@@ -1962,7 +1962,7 @@ class TestReadInOrder(ClickHouseTestBase):
     @pytest.mark.timeout(300)
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_read_in_order_result_is_sorted(self, instance_count):
-        table_path = "//tmp/t"
+        table_path = f"{self.tmp_path}/t"
         rows = self._create_table_for_read_in_order(table_path)
         row_count = len(rows)
 
@@ -2218,7 +2218,7 @@ class TestReadInOrder(ClickHouseTestBase):
         # NB: Reduce operation relies on the same guarantee: the pool slices input by |reduce_by| columns only,
         # while rows inside a job are guaranteed to be sorted by a longer |sort_by| (see the reduce operation docs).
         # This test is more of a contract between the sorted chunk pool and us using it.
-        table_path = "//tmp/dt"
+        table_path = f"{self.tmp_path}/dt"
         create("table", table_path, attributes={
             "schema": [
                 {"name": "k1", "type": "int64", "sort_order": "ascending", "required": True},
@@ -2302,9 +2302,9 @@ class TestReadInOrder(ClickHouseTestBase):
     @with_tablet_cell
     @authors("ivanzhukov", "ivanzhukov")
     def test_read_in_order_not_applicable_but_sorted(self):
-        table_path = "//tmp/t"
+        table_path = f"{self.tmp_path}/t"
         rows = self._create_table_for_read_in_order(table_path)
-        copy(table_path, "//tmp/t_copy")
+        copy(table_path, f"{self.tmp_path}/t_copy")
 
         asc_cols = [(column, False) for column in self.KEY_COLUMNS]
 
@@ -2325,7 +2325,7 @@ class TestReadInOrder(ClickHouseTestBase):
 
             # Data from several tables overlaps.
             for limit in [5, 10000]:
-                result = make_query(f'select * from concatYtTables("{table_path}", "//tmp/t_copy") order by k1, k2, k3 limit {limit}', "none")
+                result = make_query(f'select * from concatYtTables("{table_path}", "{self.tmp_path}/t_copy") order by k1, k2, k3 limit {limit}', "none")
                 assert result == self._sort_rows(rows * 2, asc_cols)[:limit]
 
             # Non-trivial ranges.
@@ -2352,7 +2352,7 @@ class TestReadInOrder(ClickHouseTestBase):
     @authors("ivanzhukov", "ivanzhukov")
     @pytest.mark.parametrize("enable_dynamic_store_read", [False, True])
     def test_read_in_order_dynamic_table(self, enable_dynamic_store_read):
-        table_path = "//tmp/dt"
+        table_path = f"{self.tmp_path}/dt"
         create("table", table_path, attributes={
             "schema": [
                 {"name": "key", "type": "int64", "sort_order": "ascending", "required": True},
@@ -2434,7 +2434,7 @@ class TestInferReadRange(ClickHouseTestBase):
             ("a = 2 AND b > 5", lambda a, b: False),
         ]
         with Clique(1) as clique:
-            table = f"//tmp/sort_order_{a_sort_order}_{b_sort_order}"
+            table = f"{self.tmp_path}/sort_order_{a_sort_order}_{b_sort_order}"
             schema = [
                 {"name": "a", "type": "int64", "sort_order": a_sort_order},
                 {"name": "b", "type": "int64", "sort_order": b_sort_order},
@@ -2480,23 +2480,23 @@ class TestInferReadRange(ClickHouseTestBase):
             {"name": "value", "type": "string"},
         ]
 
-        create("table", "//tmp/t", attributes={"schema": schema})
+        create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
 
         chunks_count = 2
         rows_per_chunk = 3
         for chunk_index in range(chunks_count):
-            write_table("<append=%true>//tmp/t", [{
+            write_table(f"<append=%true>{self.tmp_path}/t", [{
                 "key": chunk_index * rows_per_chunk + row_index,
                 "value": f"{row_index}, {chunk_index}"}
                 for row_index in range(rows_per_chunk)])
 
         with Clique(1, config_patch=self._get_config_patch(), export_query_log=True) as clique:
-            query = 'select value from "//tmp/t" where key > 1 and key < 4'
+            query = f'select value from "{self.tmp_path}/t" where key > 1 and key < 4'
             res = clique.make_query_and_validate_prewhered_row_count(query, exact=2)
             assert_items_equal(res, [{"value": "2, 0"}, {"value": "0, 1"},])
 
             assert_items_equal(
-                clique.make_query('select key from "//tmp/t"'),
+                clique.make_query(f'select key from "{self.tmp_path}/t"'),
                 [{"key": i} for i in range(chunks_count * rows_per_chunk)]
             )
 
@@ -2505,7 +2505,7 @@ class TestInferReadRange(ClickHouseTestBase):
     def test_supported_ranges(self):
         create(
             "table",
-            "//tmp/t_ts64",
+            f"{self.tmp_path}/t_ts64",
             attributes={
                 "schema": [{"name": "ts", "type": "timestamp64", "sort_order": "ascending"}],
             }
@@ -2513,7 +2513,7 @@ class TestInferReadRange(ClickHouseTestBase):
 
         create(
             "table",
-            "//tmp/t_ts",
+            f"{self.tmp_path}/t_ts",
             attributes={
                 "schema": [{"name": "ts", "type": "timestamp", "sort_order": "ascending"}],
             }
@@ -2540,23 +2540,23 @@ class TestInferReadRange(ClickHouseTestBase):
 
         for chunk_tss in timestamps:
             write_table(
-                "<append=%true>//tmp/t_ts64",
+                f"<append=%true>{self.tmp_path}/t_ts64",
                 [{"ts": int(datetime.strptime(ts_str, ts_pattern).timestamp() * 10**6)} for ts_str in chunk_tss]
             )
             write_table(
-                "<append=%true>//tmp/t_ts",
+                f"<append=%true>{self.tmp_path}/t_ts",
                 [{"ts": int(datetime.strptime(ts_str, ts_pattern).timestamp() * 10**6)} for ts_str in chunk_tss]
             )
 
         create(
             "table",
-            "//tmp/t_str",
+            f"{self.tmp_path}/t_str",
             attributes={
                 "schema": [{"name": "a", "type": "string", "sort_order": "ascending"}],
             }
         )
-        write_table("<append=%true>//tmp/t_str", [{"a": "aa"}, {"a": "ab"}])
-        write_table("<append=%true>//tmp/t_str", [{"a": "ba"}, {"a": "bb"}])
+        write_table(f"<append=%true>{self.tmp_path}/t_str", [{"a": "aa"}, {"a": "ab"}])
+        write_table(f"<append=%true>{self.tmp_path}/t_str", [{"a": "ba"}, {"a": "bb"}])
 
         with (
             Clique(1, config_patch=self._get_config_patch(), export_query_log=True) as clique,
@@ -2570,14 +2570,14 @@ class TestInferReadRange(ClickHouseTestBase):
 
             # Validation of the case of working with a timestamp type whose conversion differs between YT <-> CH.
             base_check(
-                "//tmp/t_ts",
+                f"{self.tmp_path}/t_ts",
                 "ts BETWEEN toDateTime('2025-07-07T00:00:00') AND toDateTime('2025-09-09T00:00:00')",
                 2,
                 expected=[{"ts": "2025-07-07 12:27:00.000000"}, {"ts": "2025-08-08 12:28:00.000000"}]
             )
 
             def check(predicate, exact, expected=None):
-                base_check("//tmp/t_ts64", predicate, exact, expected)
+                base_check(f"{self.tmp_path}/t_ts64", predicate, exact, expected)
 
             check("ts < toDateTime('2025-02-01T00:00:00')", 1, expected=[{"ts": "2025-01-01 12:21:00.000000"}])
             check("ts >= toDateTime('2025-08-08T12:28:00')", 2, expected=[{"ts": "2025-08-08 12:28:00.000000"}, {"ts": "2025-09-09 12:29:00.000000"}])
@@ -2619,19 +2619,19 @@ class TestInferReadRange(ClickHouseTestBase):
                 ]
                 check(f"ts IN {set_template.format(data=', '.join(set_data))}", 3, expected=expected)
 
-                base_check("//tmp/t_str", f"a IN {set_template.format(data="\'ab\', \'bb\'")}", 2, [{"a": "ab"}, {"a": "bb"}])
+                base_check(f"{self.tmp_path}/t_str", f"a IN {set_template.format(data="\'ab\', \'bb\'")}", 2, [{"a": "ab"}, {"a": "bb"}])
 
     @with_tablet_cell
     @authors("ivanzhukov", "buyval01")
     def test_clickhouse_bool(self):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={"schema": [
                 {"name": "key", "type": "uint8", "sort_order": "ascending"},
             ]}
         )
-        write_table("<append=%true>//tmp/t", [
+        write_table(f"<append=%true>{self.tmp_path}/t", [
             {},
             {"key": 0},
             {"key": 1},
@@ -2642,7 +2642,7 @@ class TestInferReadRange(ClickHouseTestBase):
             clique.batch_prewhered_row_count_checks() as query_with_row_count_check,
         ):
             def check(pred, exact, expected):
-                query = f'select * from "//tmp/t" where {pred}'
+                query = f'select * from "{self.tmp_path}/t" where {pred}'
                 res = query_with_row_count_check(query, exact=exact)
                 assert_items_equal(res, expected)
 
@@ -2664,7 +2664,7 @@ class TestInferReadRange(ClickHouseTestBase):
     # CHYT-1387
     @authors("ivanzhukov", "buyval01")
     def test_sorted_pool(self):
-        create("table", "//tmp/t", attributes={
+        create("table", f"{self.tmp_path}/t", attributes={
             "schema": [{"name": "id", "type": "int64", "required": True, "sort_order": "ascending"}]
         })
 
@@ -2673,7 +2673,7 @@ class TestInferReadRange(ClickHouseTestBase):
         for i in range(4):
             data += [{"id": i} for _ in range(value_cnt)]
         # It is necessary to have approximately one block for each group of values.
-        write_table("//tmp/t", data, table_writer={"block_size": 8 * value_cnt},)
+        write_table(f"{self.tmp_path}/t", data, table_writer={"block_size": 8 * value_cnt},)
 
         config_patch = {
             "yt": {
@@ -2691,14 +2691,14 @@ class TestInferReadRange(ClickHouseTestBase):
         }
         with Clique(1, config_patch=config_patch) as clique:
             # To have explicit key bounds on the input block, need to request a range within the chunk: [1, 2] in [0, 3].
-            res = clique.make_query("select id, count(*) as cnt from `//tmp/t` where id between 1 and 2 group by id")
+            res = clique.make_query(f"select id, count(*) as cnt from `{self.tmp_path}/t` where id between 1 and 2 group by id")
             assert_items_equal(res, [{"id": 1, "cnt": value_cnt}, {"id": 2, "cnt": value_cnt}])
 
     @authors("ivanzhukov", "a-dyu")
     def test_optional_list_sort_key(self):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "key", "type_v3": "int64", "sort_order": "ascending"},
@@ -2717,25 +2717,25 @@ class TestInferReadRange(ClickHouseTestBase):
             },
         )
 
-        write_table("<append=%true>//tmp/t", [
+        write_table(f"<append=%true>{self.tmp_path}/t", [
             {"key": 1, "arr": ["a", "b"], "tuple_key": ["a", 1], "value": "v1"},
             {"key": 1, "arr": ["c"], "tuple_key": ["b", 2], "value": "v2"},
             {"key": 2, "arr": None, "tuple_key": ["c", 3], "value": "v3"},
         ])
-        write_table("<append=%true>//tmp/t", [
+        write_table(f"<append=%true>{self.tmp_path}/t", [
             {"key": 3, "arr": [], "tuple_key": ["d", 4], "value": "v4"},
             {"key": 3, "arr": ["x", "y", "z"], "tuple_key": ["e", 5], "value": "v5"},
             {"key": 4, "arr": ["d"], "tuple_key": ["f", 6], "value": "v6"},
         ])
 
         with Clique(1, config_patch=self._get_config_patch()) as clique:
-            res = clique.make_query("select value from \"//tmp/t\" where key = 3 order by value")
+            res = clique.make_query(f"select value from \"{self.tmp_path}/t\" where key = 3 order by value")
             assert res == [{"value": "v4"}, {"value": "v5"}]
 
-            res = clique.make_query("select value from \"//tmp/t\" where key >= 2 order by value")
+            res = clique.make_query(f"select value from \"{self.tmp_path}/t\" where key >= 2 order by value")
             assert res == [{"value": "v3"}, {"value": "v4"}, {"value": "v5"}, {"value": "v6"}]
 
-            res = clique.make_query("select value from \"//tmp/t\" where key = 1 order by value")
+            res = clique.make_query(f"select value from \"{self.tmp_path}/t\" where key = 1 order by value")
             assert res == [{"value": "v1"}, {"value": "v2"}]
 
     @with_tablet_cell
@@ -2743,7 +2743,7 @@ class TestInferReadRange(ClickHouseTestBase):
     def test_low_cardinality_key(self):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "key", "type": "string", "sort_order": "ascending"},
@@ -2751,8 +2751,8 @@ class TestInferReadRange(ClickHouseTestBase):
                 ]
             }
         )
-        write_table("<append=%true>//tmp/t", [{"key": "aa", "value": 1}, {"key": "ab", "value": 2}])
-        write_table("<append=%true>//tmp/t", [{"key": "ba", "value": 3}, {"key": "bb", "value": 4}])
+        write_table(f"<append=%true>{self.tmp_path}/t", [{"key": "aa", "value": 1}, {"key": "ab", "value": 2}])
+        write_table(f"<append=%true>{self.tmp_path}/t", [{"key": "ba", "value": 3}, {"key": "bb", "value": 4}])
 
         config = {
             "yt": {"query_settings": {"composite": {"low_cardinality_mode": "all"}}}
@@ -2763,17 +2763,17 @@ class TestInferReadRange(ClickHouseTestBase):
             clique.batch_prewhered_row_count_checks() as query_with_row_count_check,
         ):
             res = query_with_row_count_check(
-                'select value from "//tmp/t" where key = \'aa\'', exact=1
+                f'select value from "{self.tmp_path}/t" where key = \'aa\'', exact=1
             )
             assert res == [{"value": 1}]
 
             res = query_with_row_count_check(
-                'select value from "//tmp/t" where key >= \'ba\'', exact=2
+                f'select value from "{self.tmp_path}/t" where key >= \'ba\'', exact=2
             )
             assert_items_equal(res, [{"value": 3}, {"value": 4}])
 
             res = query_with_row_count_check(
-                'select value from "//tmp/t" where key IN (\'aa\', \'bb\')', exact=2
+                f'select value from "{self.tmp_path}/t" where key IN (\'aa\', \'bb\')', exact=2
             )
             assert_items_equal(res, [{"value": 1}, {"value": 4}])
 
@@ -2784,7 +2784,7 @@ class TestInputFetchingYPath(ClickHouseTestBaseWithSharedClique):
     def _create_table(self):
         create(
             "table",
-            "//tmp/t",
+            f"{self.tmp_path}/t",
             attributes={
                 "schema": [
                     {"name": "ki", "type": "int64", "sort_order": "ascending"},
@@ -2798,7 +2798,7 @@ class TestInputFetchingYPath(ClickHouseTestBaseWithSharedClique):
             for ks in ("abc", "def", "ghi"):
                 rows.append({"ki": ki, "ks": ks, "v": str(ki) + ks})
             if ki % 3 == 2:
-                write_table("<append=%true>//tmp/t", rows)
+                write_table(f"<append=%true>{self.tmp_path}/t", rows)
                 rows = []
 
     @authors("ivanzhukov", "max42", "dakovalkov")
@@ -2812,7 +2812,7 @@ class TestInputFetchingYPath(ClickHouseTestBaseWithSharedClique):
                 range_spec = "{}:{}".format(lower_limit, upper_limit)
             else:
                 range_spec = lower_limit
-            table_path = "//tmp/t[{}]".format(range_spec)
+            table_path = f"{self.tmp_path}/t[{{}}]".format(range_spec)
             expected_rows = read_table(table_path)
             actual_rows = clique.make_query("select * from `{}` order by (ki, ks)".format(table_path))
             assert actual_rows == expected_rows
@@ -2829,10 +2829,10 @@ class TestInputFetchingYPath(ClickHouseTestBaseWithSharedClique):
         self._create_table()
 
         if dynamic_ranges:
-            source = """
+            source = f"""
                 ytTables(view(
                     select concat(
-                        '//tmp/t[',
+                        '{self.tmp_path}/t[',
                         arrayStringConcat(
                             arrayMap(
                                 key -> concat('(', toString(key), ')'),
@@ -2842,12 +2842,12 @@ class TestInputFetchingYPath(ClickHouseTestBaseWithSharedClique):
                         ),
                         ']'
                     )
-                    from `//tmp/t`
+                    from `{self.tmp_path}/t`
                     where ki in (1, 6)
                 ))
             """
         else:
-            source = "`//tmp/t[(6),(1)]`"
+            source = f"`{self.tmp_path}/t[(6),(1)]`"
 
         assert_items_equal(
             clique.make_query(f"select ki, count() as count from {source} group by ki"),
@@ -2869,7 +2869,7 @@ class TestInputFetchingYPath(ClickHouseTestBaseWithSharedClique):
                 range_spec = {"exact": lower_limit}
             else:
                 range_spec = {"lower": lower_limit, "upper": upper_limit}
-            table_path = "<ranges=[{}]>//tmp/t".format(yson.dumps(range_spec, yson_format="text").decode())
+            table_path = f"<ranges=[{{}}]>{self.tmp_path}/t".format(yson.dumps(range_spec, yson_format="text").decode())
             expected_rows = read_table(table_path)
             actual_rows = clique.make_query("select * from `{}` order by (ki, ks)".format(table_path))
             assert actual_rows == expected_rows, table_path
