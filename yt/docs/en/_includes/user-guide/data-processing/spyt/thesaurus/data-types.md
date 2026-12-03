@@ -157,6 +157,10 @@ Wide types were introduced after standard ones and are preferred for data outsid
 Learn more about temporal types in {{product-name}} in the [Temporal types](../../../../../user-guide/storage/data-types.md#temporal_types) section.
 
 
+### Casting UInt64 to Decimal { #uint64-decimal }
+
+Starting with SPYT 2.12.0, casting `UInt64Type` to `DecimalType` preserves the unsigned value, including values above `2^63 - 1`. Choose decimal precision and scale that can hold the result, and verify boundary values on the Spark version in use.
+
 ### YsonType { #yson-type }
 
 `YsonType` is a custom UDT (User Defined Type) storing data as YSON bytes.
