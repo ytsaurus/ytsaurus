@@ -4,7 +4,7 @@ from yt_type_helpers import make_schema, normalize_schema
 
 from yt.test_helpers import assert_items_equal
 
-from base import ClickHouseTestBase, QueryFailedError, Clique, enable_sequoia
+from base import ClickHouseTestBase, ClickHouseTestBaseWithSharedClique, QueryFailedError, Clique, enable_sequoia
 
 from helpers import get_object_attribute_cache_config, get_schema_from_description
 
@@ -15,79 +15,6 @@ import random
 
 class TestMutations(ClickHouseTestBase):
     NUM_TEST_PARTITIONS = 6
-
-    @authors("ivanzhukov", "max42")
-    def test_insert_values(self):
-        create(
-            "table",
-            f"{self.tmp_path}/t",
-            attributes={
-                "schema": [
-                    {"name": "i64", "type": "int64"},
-                    {"name": "ui64", "type": "uint64"},
-                    {"name": "str", "type": "string"},
-                    {"name": "dbl", "type": "double"},
-                    {"name": "bool", "type": "boolean"},
-                ]
-            },
-        )
-        with Clique(1) as clique:
-            clique.make_query(f'insert into "{self.tmp_path}/t"(i64) values (1), (-2)')
-            clique.make_query(f'insert into "{self.tmp_path}/t"(ui64) values (7), (8)')
-            clique.make_query(f'insert into "{self.tmp_path}/t"(str) values (2)')
-            clique.make_query(f"insert into \"{self.tmp_path}/t\"(i64, ui64, str, dbl, bool) values (-1, 1, 'abc', 3.14, 1)")
-            clique.make_query(f'insert into "{self.tmp_path}/t"(i64, ui64, str, dbl, bool) values (NULL, NULL, NULL, NULL, NULL)')
-            assert_items_equal(read_table(f"{self.tmp_path}/t"), [
-                {"i64": 1, "ui64": None, "str": None, "dbl": None, "bool": None},
-                {"i64": -2, "ui64": None, "str": None, "dbl": None, "bool": None},
-                {"i64": None, "ui64": 7, "str": None, "dbl": None, "bool": None},
-                {"i64": None, "ui64": 8, "str": None, "dbl": None, "bool": None},
-                {"i64": None, "ui64": None, "str": "2", "dbl": None, "bool": None},
-                {"i64": -1, "ui64": 1, "str": "abc", "dbl": 3.14, "bool": True},
-                {"i64": None, "ui64": None, "str": None, "dbl": None, "bool": None},
-            ])
-            assert get(f"{self.tmp_path}/t/@chunk_count") == 5
-            clique.make_query(f"insert into \"<append=%false>{self.tmp_path}/t\" values (-2, 2, 'xyz', 2.71, 0)")
-            assert_items_equal(read_table(f"{self.tmp_path}/t"), [
-                {"i64": -2, "ui64": 2, "str": "xyz", "dbl": 2.71, "bool": False},
-            ])
-            assert get(f"{self.tmp_path}/t/@chunk_count") == 1
-
-    @authors("ivanzhukov", "buyval01")
-    def test_insert_datetime_values(self):
-        create(
-            "table",
-            f"{self.tmp_path}/t",
-            attributes={
-                "schema": [
-                    {"name": "datetime", "type": "datetime"},
-                    {"name": "datetime64", "type": "datetime64"},
-                    {"name": "timestamp", "type": "timestamp"},
-                    {"name": "timestamp64", "type": "timestamp64"},
-                    {"name": "interval", "type": "interval"},
-                    {"name": "interval64", "type": "interval64"},
-                ]
-            },
-        )
-        with Clique(1) as clique:
-            clique.make_query(f'insert into "{self.tmp_path}/t"(datetime) values (42), (12)')
-            clique.make_query(f'insert into "{self.tmp_path}/t"(datetime64) values (-42), (100)')
-            clique.make_query(f'insert into "{self.tmp_path}/t"(timestamp) values (52)')
-            clique.make_query(f'insert into "{self.tmp_path}/t"(timestamp64) values (-169)')
-            clique.make_query(f'insert into "{self.tmp_path}/t"(interval) values (13)')
-            clique.make_query(f'insert into "{self.tmp_path}/t"(interval64) values (-13)')
-            clique.make_query(f'insert into "{self.tmp_path}/t" values (NULL, NULL, NULL, NULL, NULL, NULL)')
-            assert_items_equal(read_table(f"{self.tmp_path}/t"), [
-                {"datetime": 42, "datetime64": None, "timestamp": None, "timestamp64": None, "interval": None, "interval64": None},
-                {"datetime": 12, "datetime64": None, "timestamp": None, "timestamp64": None, "interval": None, "interval64": None},
-                {"datetime": None, "datetime64": -42, "timestamp": None, "timestamp64": None, "interval": None, "interval64": None},
-                {"datetime": None, "datetime64": 100, "timestamp": None, "timestamp64": None, "interval": None, "interval64": None},
-                {"datetime": None, "datetime64": None, "timestamp": 52, "timestamp64": None, "interval": None, "interval64": None},
-                {"datetime": None, "datetime64": None, "timestamp": None, "timestamp64": -169, "interval": None, "interval64": None},
-                {"datetime": None, "datetime64": None, "timestamp": None, "timestamp64": None, "interval": 13, "interval64": None},
-                {"datetime": None, "datetime64": None, "timestamp": None, "timestamp64": None, "interval": None, "interval64": -13},
-                {"datetime": None, "datetime64": None, "timestamp": None, "timestamp64": None, "interval": None, "interval64": None},
-            ])
 
     @authors("ivanzhukov", "max42")
     def test_insert_values_complex(self):
@@ -556,19 +483,6 @@ class TestMutations(ClickHouseTestBase):
             assert get(f"{self.tmp_path}/t3/@schema/0/name") == "b"
 
     @authors("ivanzhukov", "gudqeit")
-    def test_create_table_with_yql_operation_id(self):
-        headers = {
-            "X-YQL-Operation-Id": "6151ee26d2b70ca7f86498ef"
-        }
-
-        with Clique(1) as clique:
-            clique.make_query(
-                f'create table "{self.tmp_path}/t"(i64 Int64) engine YtTable()',
-                headers=headers
-            )
-            assert get(f"{self.tmp_path}/t/@_yql_op_id") == "6151ee26d2b70ca7f86498ef"
-
-    @authors("ivanzhukov", "gudqeit")
     def test_create_table_with_yql_operation_id_and_trash(self):
         with Clique(1) as clique:
             headers = {
@@ -600,37 +514,6 @@ class TestMutations(ClickHouseTestBase):
             )
             assert get(f"{self.tmp_path}/t3/@_yql_op_id") == "6151ee26d2b"
             assert len(get(f"{self.tmp_path}/t3/@_yql_op_id")) == 11
-
-    @authors("ivanzhukov", "max42")
-    def test_create_table_as_select(self):
-        create(
-            "table",
-            f"{self.tmp_path}/s1",
-            attributes={
-                "schema": [
-                    {"name": "i64", "type": "int64"},
-                    {"name": "ui64", "type": "uint64"},
-                    {"name": "str", "type": "string"},
-                    {"name": "dbl", "type": "double"},
-                    {"name": "bool", "type": "boolean"},
-                ]
-            },
-        )
-        write_table(
-            f"{self.tmp_path}/s1",
-            [
-                {"i64": -1, "ui64": 3, "str": "def", "dbl": 3.14, "bool": True},
-                {"i64": 2, "ui64": 7, "str": "xyz", "dbl": 2.78, "bool": False},
-            ],
-        )
-
-        with Clique(1) as clique:
-            clique.make_query(f'create table "{self.tmp_path}/t1" engine YtTable() order by i64 as select * from "{self.tmp_path}/s1"')
-
-            assert read_table(f"{self.tmp_path}/t1") == [
-                {"i64": -1, "ui64": 3, "str": "def", "dbl": 3.14, "bool": 1},
-                {"i64": 2, "ui64": 7, "str": "xyz", "dbl": 2.78, "bool": 0},
-            ]
 
     @authors("ivanzhukov", "gudqeit")
     def test_create_table_as_select_error(self):
@@ -670,24 +553,6 @@ class TestMutations(ClickHouseTestBase):
                 )
 
             assert clique.get_active_instance_count() == 1
-
-    @authors("ivanzhukov", "max42")
-    def test_create_table_as_table(self):
-        schema = [
-            {"name": "i64", "type": "int64", "required": False, "sort_order": "ascending"},
-            {"name": "ui64", "type": "uint64", "required": False},
-            {"name": "str", "type": "string", "required": False},
-            {"name": "dbl", "type": "double", "required": False},
-            {"name": "bool", "type": "boolean", "required": False},
-        ]
-        create("table", f"{self.tmp_path}/s1", attributes={"schema": schema, "compression_codec": "snappy"})
-
-        with Clique(1) as clique:
-            clique.make_query(f'show create table "{self.tmp_path}/s1"')
-            clique.make_query(f'create table "{self.tmp_path}/s2" as "{self.tmp_path}/s1" engine YtTable() order by i64')
-            assert normalize_schema(get(f"{self.tmp_path}/s2/@schema")) == make_schema(
-                schema, strict=True, unique_keys=False
-            )
 
             # This is wrong.
             # assert get("//tmp/s2/@compression_codec") == "snappy"
@@ -940,6 +805,145 @@ class TestMutations(ClickHouseTestBase):
                 clique.make_query("DROP TABLE my_db.my_table_renamed")
 
             assert clique.make_query("SHOW TABLES FROM my_db") == [{"name": "other_table"}]
+
+
+class TestMutationsSharedClique(ClickHouseTestBaseWithSharedClique):
+    NUM_TEST_PARTITIONS = 2
+
+    @authors("ivanzhukov", "max42")
+    def test_insert_values(self, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/t",
+            attributes={
+                "schema": [
+                    {"name": "i64", "type": "int64"},
+                    {"name": "ui64", "type": "uint64"},
+                    {"name": "str", "type": "string"},
+                    {"name": "dbl", "type": "double"},
+                    {"name": "bool", "type": "boolean"},
+                ]
+            },
+        )
+        clique.make_query(f'insert into "{self.tmp_path}/t"(i64) values (1), (-2)')
+        clique.make_query(f'insert into "{self.tmp_path}/t"(ui64) values (7), (8)')
+        clique.make_query(f'insert into "{self.tmp_path}/t"(str) values (2)')
+        clique.make_query(f"insert into \"{self.tmp_path}/t\"(i64, ui64, str, dbl, bool) values (-1, 1, 'abc', 3.14, 1)")
+        clique.make_query(f'insert into "{self.tmp_path}/t"(i64, ui64, str, dbl, bool) values (NULL, NULL, NULL, NULL, NULL)')
+        assert_items_equal(read_table(f"{self.tmp_path}/t"), [
+            {"i64": 1, "ui64": None, "str": None, "dbl": None, "bool": None},
+            {"i64": -2, "ui64": None, "str": None, "dbl": None, "bool": None},
+            {"i64": None, "ui64": 7, "str": None, "dbl": None, "bool": None},
+            {"i64": None, "ui64": 8, "str": None, "dbl": None, "bool": None},
+            {"i64": None, "ui64": None, "str": "2", "dbl": None, "bool": None},
+            {"i64": -1, "ui64": 1, "str": "abc", "dbl": 3.14, "bool": True},
+            {"i64": None, "ui64": None, "str": None, "dbl": None, "bool": None},
+        ])
+        assert get(f"{self.tmp_path}/t/@chunk_count") == 5
+        clique.make_query(f"insert into \"<append=%false>{self.tmp_path}/t\" values (-2, 2, 'xyz', 2.71, 0)")
+        assert_items_equal(read_table(f"{self.tmp_path}/t"), [
+            {"i64": -2, "ui64": 2, "str": "xyz", "dbl": 2.71, "bool": False},
+        ])
+        assert get(f"{self.tmp_path}/t/@chunk_count") == 1
+
+    @authors("ivanzhukov", "buyval01")
+    def test_insert_datetime_values(self, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/t",
+            attributes={
+                "schema": [
+                    {"name": "datetime", "type": "datetime"},
+                    {"name": "datetime64", "type": "datetime64"},
+                    {"name": "timestamp", "type": "timestamp"},
+                    {"name": "timestamp64", "type": "timestamp64"},
+                    {"name": "interval", "type": "interval"},
+                    {"name": "interval64", "type": "interval64"},
+                ]
+            },
+        )
+        clique.make_query(f'insert into "{self.tmp_path}/t"(datetime) values (42), (12)')
+        clique.make_query(f'insert into "{self.tmp_path}/t"(datetime64) values (-42), (100)')
+        clique.make_query(f'insert into "{self.tmp_path}/t"(timestamp) values (52)')
+        clique.make_query(f'insert into "{self.tmp_path}/t"(timestamp64) values (-169)')
+        clique.make_query(f'insert into "{self.tmp_path}/t"(interval) values (13)')
+        clique.make_query(f'insert into "{self.tmp_path}/t"(interval64) values (-13)')
+        clique.make_query(f'insert into "{self.tmp_path}/t" values (NULL, NULL, NULL, NULL, NULL, NULL)')
+        assert_items_equal(read_table(f"{self.tmp_path}/t"), [
+            {"datetime": 42, "datetime64": None, "timestamp": None, "timestamp64": None, "interval": None, "interval64": None},
+            {"datetime": 12, "datetime64": None, "timestamp": None, "timestamp64": None, "interval": None, "interval64": None},
+            {"datetime": None, "datetime64": -42, "timestamp": None, "timestamp64": None, "interval": None, "interval64": None},
+            {"datetime": None, "datetime64": 100, "timestamp": None, "timestamp64": None, "interval": None, "interval64": None},
+            {"datetime": None, "datetime64": None, "timestamp": 52, "timestamp64": None, "interval": None, "interval64": None},
+            {"datetime": None, "datetime64": None, "timestamp": None, "timestamp64": -169, "interval": None, "interval64": None},
+            {"datetime": None, "datetime64": None, "timestamp": None, "timestamp64": None, "interval": 13, "interval64": None},
+            {"datetime": None, "datetime64": None, "timestamp": None, "timestamp64": None, "interval": None, "interval64": -13},
+            {"datetime": None, "datetime64": None, "timestamp": None, "timestamp64": None, "interval": None, "interval64": None},
+        ])
+
+    @authors("ivanzhukov", "gudqeit")
+    def test_create_table_with_yql_operation_id(self, clique):
+        headers = {
+            "X-YQL-Operation-Id": "6151ee26d2b70ca7f86498ef"
+        }
+
+        clique.make_query(
+            f'create table "{self.tmp_path}/t"(i64 Int64) engine YtTable()',
+            headers=headers
+        )
+        assert get(f"{self.tmp_path}/t/@_yql_op_id") == "6151ee26d2b70ca7f86498ef"
+
+    @authors("ivanzhukov", "max42")
+    def test_create_table_as_select(self, clique):
+        create(
+            "table",
+            f"{self.tmp_path}/s1",
+            attributes={
+                "schema": [
+                    {"name": "i64", "type": "int64"},
+                    {"name": "ui64", "type": "uint64"},
+                    {"name": "str", "type": "string"},
+                    {"name": "dbl", "type": "double"},
+                    {"name": "bool", "type": "boolean"},
+                ]
+            },
+        )
+        write_table(
+            f"{self.tmp_path}/s1",
+            [
+                {"i64": -1, "ui64": 3, "str": "def", "dbl": 3.14, "bool": True},
+                {"i64": 2, "ui64": 7, "str": "xyz", "dbl": 2.78, "bool": False},
+            ],
+        )
+
+        clique.make_query(f'create table "{self.tmp_path}/t1" engine YtTable() order by i64 as select * from "{self.tmp_path}/s1"')
+
+        assert read_table(f"{self.tmp_path}/t1") == [
+            {"i64": -1, "ui64": 3, "str": "def", "dbl": 3.14, "bool": 1},
+            {"i64": 2, "ui64": 7, "str": "xyz", "dbl": 2.78, "bool": 0},
+        ]
+
+    @authors("ivanzhukov", "max42")
+    def test_create_table_as_table(self, clique):
+        schema = [
+            {"name": "i64", "type": "int64", "required": False, "sort_order": "ascending"},
+            {"name": "ui64", "type": "uint64", "required": False},
+            {"name": "str", "type": "string", "required": False},
+            {"name": "dbl", "type": "double", "required": False},
+            {"name": "bool", "type": "boolean", "required": False},
+        ]
+        create("table", f"{self.tmp_path}/s1", attributes={"schema": schema, "compression_codec": "snappy"})
+
+        clique.make_query(f'show create table "{self.tmp_path}/s1"')
+        clique.make_query(f'create table "{self.tmp_path}/s2" as "{self.tmp_path}/s1" engine YtTable() order by i64')
+        assert normalize_schema(get(f"{self.tmp_path}/s2/@schema")) == make_schema(
+            schema, strict=True, unique_keys=False
+        )
+
+
+@enable_sequoia
+class TestMutationsSharedCliqueSequoia(TestMutationsSharedClique):
+    pass
 
 
 @enable_sequoia
