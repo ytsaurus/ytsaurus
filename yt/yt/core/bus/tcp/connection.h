@@ -64,7 +64,16 @@ DEFINE_ENUM(EPacketState,
 
 DEFINE_ENUM(ESslSessionState,
     (None)
+    (HandshakeEnqueued)
+    (HandshakeSent)
+    (HandshakeReceived)
+    (HandshakeAckEnqueued)
+    (HandshakeAckSent)
+    (HandshakeAckReceived)
+    (HandshakeAckReceivedAndEnqueued)
+    (SslHandshake)
     (Established)
+    (EstablishedBypass)
     (Error)
     (Closed)
     (Aborted)
@@ -264,19 +273,8 @@ private:
 
     i64 LastRetransmitCount_ = 0;
 
-    bool HandshakeEnqueued_ = false;
-    bool HandshakeReceived_ = false;
-    bool HandshakeSent_ = false;
-
     // How many bytes of SSL ACK packet remains to be read.
     size_t RemainingSslAckPacketBytes_ = 0;
-    // TLS/SSL connection needs to be set up.
-    bool EstablishSslSession_ = false;
-    // TLS/SSL handshake has been started but hasn't been completed yet.
-    bool PendingSslHandshake_ = false;
-    bool SslAckEnqueued_ = false;
-    bool SslAckReceived_ = false;
-    bool SslAckSent_ = false;
     NCrypto::TSslPtr Ssl_;
     std::atomic<ESslState> SslState_ = ESslState::None;
 
@@ -336,6 +334,7 @@ private:
     bool OnAckPacketReceived();
     bool OnMessagePacketReceived();
     bool OnHandshakePacketReceived();
+    bool OnHandshakeSkipped();
     bool OnSslAckPacketReceived();
 
     TFuture<void> SendViaSocket(TSharedRefArray message, const TSendOptions& options);
