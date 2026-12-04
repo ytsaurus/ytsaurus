@@ -38,6 +38,7 @@ pytest_plugins = [
 class QueryTracker:
     def __init__(self, env, count, dedicated_tablet_cell_bundle=None, *, config=None):
         self.query_tracker = QueryTrackerComponent()
+
         self.query_tracker.prepare(env, config={
             "count": count,
             "native_client_supported": True,
