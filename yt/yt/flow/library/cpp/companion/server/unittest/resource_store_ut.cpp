@@ -1674,7 +1674,8 @@ protected:
         Server_ = New<TCompanionServer>(config, pipeline, Registry_);
         Server_->Start();
         Proxy_.emplace(NCompanion::CreateCompanionProxy(
-            Format("localhost:%v", static_cast<int>(Port_))));
+            Format("localhost:%v", static_cast<int>(Port_)),
+            NCompanion::ECompanionTransport::YTRpc));
 
         THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>> streamSpecMap;
         for (const auto& [streamId, specId, schema] : {

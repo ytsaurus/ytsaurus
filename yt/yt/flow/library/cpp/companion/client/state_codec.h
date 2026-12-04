@@ -1,5 +1,6 @@
 #pragma once
 
+#include "batch_codec.h"
 #include "companion_model.h"
 
 namespace NYT::NFlow::NCompanion {
@@ -27,9 +28,22 @@ void SerializeStateHolder(
     EStateDirection direction);
 
 template <typename TStatePayload, typename TProtoState>
+void SerializeStateHolder(
+    TProtoState* protoState,
+    const TStateHolder<TStatePayload>& state,
+    EStateDirection direction,
+    std::vector<TSharedRef>* attachments);
+
+template <typename TStatePayload, typename TProtoState>
 TStateHolder<TStatePayload> ParseStateHolder(
     const TProtoState& protoState,
     EStateDirection direction);
+
+template <typename TStatePayload, typename TProtoState>
+TStateHolder<TStatePayload> ParseStateHolder(
+    const TProtoState& protoState,
+    EStateDirection direction,
+    const std::vector<TSharedRef>* attachments);
 
 ////////////////////////////////////////////////////////////////////////////////
 

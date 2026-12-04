@@ -22,7 +22,7 @@ You develop all business logic in the chosen programming language on the compani
 
 {% endnote %}
 
-The Computation on the Worker side collects a batch of messages, enriches it with all the information needed for processing (states, parameters, watermark values, and so on), and sends it to the companion via gRPC locally, within a single host.
+The Computation on the Worker side collects a batch of messages, enriches it with all the information needed for processing (states, parameters, watermark values, and so on), and sends it to the companion on the same host. C++ companions use YT RPC. Python, Go, and JVM companions use gRPC.
 
 The batch is formed without regard to [keys](../../../flow/concepts/glossary.md#key) — one request may contain messages with different keys; this is how the worker collects batches for all computations. There is no per-key grouping in the companion protocol: if the business logic needs per-key processing, it is done in the companion code — see the [Python](../../../flow/python/computation.md#batch-function) example.
 
@@ -102,6 +102,7 @@ The function is selected by the name from the `processing_function` field of the
 "CompanionManager" = {
     "resource_class_name" = "NYT::NFlow::NCompanion::TCompanionManager";
     "parameters" = {
+        "transport" = "yt_rpc";
         "entrypoint" = {
             "executable" = "/path/to/my_companion";
         };
@@ -126,6 +127,8 @@ Limitations of the C++ companion:
 - output timers can only reference the key of one of the parent entities of the batch;
 - when the dynamic spec changes, the companion creates the process function anew and calls `Init` again, so data held in the function's memory isn't preserved;
 - the companion runs as a single multithreaded process.
+
+For `ProcessBatch` over YT RPC, the request and response each have a 1 GiB limit for the protobuf body and attachments combined. The companion checks the response size after processing the batch. If the response exceeds the limit, the worker’s companion client reports `CompanionBatchTooLarge` without retrying the RPC.
 
 For an example, see `yt/yt/flow/examples/cpp/companion_word_count`.
 

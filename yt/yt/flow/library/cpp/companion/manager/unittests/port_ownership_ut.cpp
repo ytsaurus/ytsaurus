@@ -34,10 +34,19 @@ class TPortTestProcessManager
     : public TProcessManagerBase
 {
 public:
-    TPortTestProcessManager(IInvokerPtr invoker, bool fail)
-        : TProcessManagerBase(invoker, nullptr, {}, TDuration::Seconds(1),
-            TDuration::Hours(1), TDuration::Hours(1), TDuration::Hours(1),
-            {}, {}, CreateSyncStatusProfiler())
+    TPortTestProcessManager(IInvokerPtr invoker, bool fail, TCompanionExecutionConfigPtr companionConfig)
+        : TProcessManagerBase(
+            invoker,
+            nullptr,
+            {},
+            TDuration::Seconds(1),
+            TDuration::Hours(1),
+            TDuration::Hours(1),
+            TDuration::Hours(1),
+            {},
+            {},
+            CreateSyncStatusProfiler(),
+            std::move(companionConfig))
         , Fail_(fail)
     { }
 
@@ -82,7 +91,7 @@ public:
 protected:
     TProcessManagerBasePtr CreateProcessManager() override
     {
-        ProcessManager = New<TPortTestProcessManager>(GetContext()->Invoker, Fail_);
+        ProcessManager = New<TPortTestProcessManager>(GetContext()->Invoker, Fail_, CompanionConfig_);
         return ProcessManager;
     }
 

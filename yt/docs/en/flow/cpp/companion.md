@@ -19,7 +19,7 @@ Pass the populated pipeline to `NYT::NFlow::NCompanionServer::RunCompanionMain(a
 ## Connect the executable to the worker {#wiring}
 
 1. Make the companion executable and its runtime dependencies available in the worker job environment. Use the existing [deployment instructions](../devops/vanilla/initial-deploy.md) for the worker; a path in the spec does not upload the executable by itself.
-1. Declare a `NYT::NFlow::NCompanion::TCompanionManager` resource. In its `parameters.entrypoint`, set `executable` to the executable's absolute path in that environment. `args` supplies command-line arguments and `env` supplies additional environment variables.
+1. Declare a `NYT::NFlow::NCompanion::TCompanionManager` resource and set `parameters.transport` to `yt_rpc`. In `parameters.entrypoint`, set `executable` to the executable's absolute path in that environment. `args` supplies command-line arguments and `env` supplies additional environment variables.
 1. For each hosted computation, select a [companion computation class](../concepts/companion.md#computation-types) in `computation_class_name`, set `processing_function`, and require the manager on the worker under alias `CompanionManager` (`worker = %true`, `controller = %false`). Keep the computation id consistent with `AddTransform` or `AddSource`.
 1. When using the standard `flow_server` runner with function types registered only in the companion, set the runner configuration's `abort_on_specs_parseability_error` to `%false`. The runner cannot parse a function type absent from its own registry. The companion executable must still register the selected function and parameter schemas correctly.
 
@@ -27,7 +27,7 @@ The [C++ companion test harness]({{source-root}}/yt/yt/flow/library/python/integ
 
 ## Startup and execution boundaries {#execution}
 
-`RunCompanionMain` starts the companion server. It requires worker-supplied `YT_FLOW_MODE=Worker` and `YT_FLOW_COMPANION_CONFIG` containing a positive RPC `port`. Use the runner to launch the pipeline; the companion entry point does not implement the runner's pipeline-launch command.
+`RunCompanionMain` starts the companion server. It requires worker-supplied `YT_FLOW_MODE=Worker` and `YT_FLOW_COMPANION_CONFIG` containing `transport = "yt_rpc"` and a positive RPC `port`. Use the runner to launch the pipeline; the companion entry point does not implement the runner's pipeline-launch command.
 
 The C++ companion uses one multithreaded process. Make shared objects safe for concurrent use.
 

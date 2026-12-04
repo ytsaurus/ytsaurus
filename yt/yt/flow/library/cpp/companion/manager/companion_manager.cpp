@@ -18,10 +18,16 @@ namespace NYT::NFlow::NCompanion {
 
 namespace {
 
+struct TLoadedManagerPort
+{
+    const TCompanionManager* Owner;
+    ECompanionTransport Transport;
+};
+
 struct TLoadedManagerPorts
 {
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
-    THashMap<int, const TCompanionManager*> Owners;
+    THashMap<int, TLoadedManagerPort> Owners;
 };
 
 TLoadedManagerPorts& GetLoadedManagerPorts()
@@ -36,6 +42,9 @@ TLoadedManagerPorts& GetLoadedManagerPorts()
 
 void TCompanionManagerParameters::Register(TRegistrar registrar)
 {
+    registrar.Parameter("transport", &TThis::Transport)
+        .Default(ECompanionTransport::Grpc)
+        .DontSerializeDefault();
     registrar.Parameter("timeout", &TThis::Timeout)
         .Default(TDuration::Seconds(10));
     registrar.Parameter("backoff", &TThis::Backoff)
@@ -71,8 +80,12 @@ void TCompanionManagerParameters::Register(TRegistrar registrar)
 
 TCompanionManager::TCompanionManager(TResourceContextPtr context, TDynamicResourceContextPtr dynamicContext)
     : TResourceBase(context, std::move(dynamicContext))
-    , CompanionConfig_(GetCompanionExecutionConfig())
-    , CompanionAddress_(Format("0.0.0.0:%v", CompanionConfig_->Port))
+    , CompanionConfig_([this] {
+        auto config = NYTree::CloneYsonStruct(GetCompanionExecutionConfig());
+        config->Transport = GetParameters()->Transport;
+        return config;
+    }())
+    , CompanionAddress_(Format("%v:%v", CompanionConfig_->Transport == ECompanionTransport::YTRpc ? "localhost" : "0.0.0.0", CompanionConfig_->Port))
     , CompanionClient_(CreateCompanionClient(
         GetContext()->StatusProfiler->WithPrefix("/common_companion_client"),
         context->Profiler))
@@ -98,6 +111,7 @@ ICompanionClientPtr TCompanionManager::CreateCompanionClient(
 {
     return New<TCompanionClient>(
         CompanionAddress_,
+        CompanionConfig_->Transport,
         GetParameters()->Timeout,
         GetParameters()->Backoff,
         statusProfiler,
@@ -117,7 +131,8 @@ TProcessManagerBasePtr TCompanionManager::CreateProcessManager()
         Logger,
         Profiler_,
         GetContext()->StatusProfiler->WithPrefix("/companion_process_manager"),
-        GetParameters()->Entrypoint);
+        GetParameters()->Entrypoint,
+        CompanionConfig_);
 }
 
 TFuture<void> TCompanionManager::Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/)
@@ -153,11 +168,26 @@ TFuture<void> TCompanionManager::Load(const THashMap<TResourceId, IResourcePtr>&
     return LoadFuture_;
 }
 
+ECompanionTransport TCompanionManager::GetLoadedTransport(int port)
+{
+    auto& ports = GetLoadedManagerPorts();
+    auto guard = Guard(ports.Lock);
+    auto it = ports.Owners.find(port);
+
+    THROW_ERROR_EXCEPTION_UNLESS(it != ports.Owners.end(), "No loaded companion manager owns port %v", port);
+
+    return it->second.Transport;
+}
+
 void TCompanionManager::ClaimPort()
 {
     auto& ports = GetLoadedManagerPorts();
     auto guard = Guard(ports.Lock);
-    if (!ports.Owners.emplace(CompanionConfig_->Port, this).second) {
+    if (!ports.Owners.emplace(
+        CompanionConfig_->Port,
+        TLoadedManagerPort{this, CompanionConfig_->Transport})
+            .second)
+    {
         THROW_ERROR_EXCEPTION("Another loaded companion manager owns this process-local port")
             .With("port", CompanionConfig_->Port);
     }
@@ -168,7 +198,7 @@ void TCompanionManager::ReleasePort()
     auto& ports = GetLoadedManagerPorts();
     auto guard = Guard(ports.Lock);
     auto it = ports.Owners.find(CompanionConfig_->Port);
-    if (it != ports.Owners.end() && it->second == this) {
+    if (it != ports.Owners.end() && it->second.Owner == this) {
         ports.Owners.erase(it);
     }
 }

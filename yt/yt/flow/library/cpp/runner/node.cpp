@@ -18,6 +18,8 @@
 #include <yt/yt/flow/library/cpp/companion/client/companion_singleton_state.h>
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 
+#include <yt/yt/flow/library/cpp/companion/manager/companion_manager.h>
+
 #include <yt/yt/flow/library/cpp/controller/config.h>
 #include <yt/yt/flow/library/cpp/controller/controller.h>
 #include <yt/yt/flow/library/cpp/controller/controller_service.h>
@@ -459,7 +461,9 @@ private:
                 CreateVirtualNode(
                     IYPathService::FromProducer(
                         BIND([port = Config_->Companion->Port] (IYsonConsumer* consumer) {
-                            auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", port));
+                            auto proxy = NCompanion::CreateCompanionProxy(
+                                Format("localhost:%v", port),
+                                NCompanion::TCompanionManager::GetLoadedTransport(port));
                             auto req = proxy.GetJfr();
                             auto rsp = WaitFor(req->Invoke()).ValueOrThrow();
 

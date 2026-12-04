@@ -24,8 +24,20 @@ TCompanionProcessManager::TCompanionProcessManager(
     const NLogging::TLogger logger,
     const NProfiling::TProfiler profiler,
     const IStatusProfilerPtr& statusProfiler,
-    const TCompanionEntrypointPtr& entrypoint)
-    : TProcessManagerBase(invoker, companionClient, backoffOptions, restartDelay, healthCheckInterval, startupGracePeriod, metricsCollectionInterval, logger, profiler, statusProfiler)
+    const TCompanionEntrypointPtr& entrypoint,
+    TCompanionExecutionConfigPtr companionConfig)
+    : TProcessManagerBase(
+        invoker,
+        companionClient,
+        backoffOptions,
+        restartDelay,
+        healthCheckInterval,
+        startupGracePeriod,
+        metricsCollectionInterval,
+        logger,
+        profiler,
+        statusProfiler,
+        std::move(companionConfig))
     , Entrypoint_(entrypoint)
 { }
 

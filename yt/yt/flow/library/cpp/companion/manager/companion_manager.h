@@ -22,6 +22,8 @@ struct TCompanionManagerParameters
     //! Timeout for individual RPC calls to the companion process.
     TDuration Timeout;
 
+    ECompanionTransport Transport;
+
     //! Exponential backoff options used when retrying failed companion requests.
     TExponentialBackoffOptions Backoff;
 
@@ -108,6 +110,8 @@ public:
      */
     void UnregisterLiveJob(const TJobId& jobId, const ICompanionClientPtr& client);
 
+    static ECompanionTransport GetLoadedTransport(int port);
+
 protected:
     //! Creates the process manager responsible for spawning and supervising the companion.
     virtual TProcessManagerBasePtr CreateProcessManager();
@@ -122,7 +126,7 @@ protected:
     //! Full local address (host:port) used to connect to the companion process.
     const std::string CompanionAddress_;
 
-    //! gRPC client used to send requests to the companion process.
+    //! RPC client used to send requests to the companion process.
     ICompanionClientPtr CompanionClient_;
 
     //! Profiler scoped to this companion manager instance.

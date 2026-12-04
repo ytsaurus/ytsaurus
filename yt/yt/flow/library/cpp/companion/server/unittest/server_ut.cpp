@@ -47,7 +47,7 @@ TEST(TCompanionServerTest, CompanionInfoAndGetJfr)
     auto server = New<TCompanionServer>(config, pipeline);
     server->Start();
 
-    auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", static_cast<int>(port)));
+    auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", static_cast<int>(port)), NCompanion::ECompanionTransport::YTRpc);
 
     {
         auto req = proxy.CompanionInfo();
@@ -99,7 +99,7 @@ TEST(TCompanionServerTest, MonitoringBindFailureDoesNotStopRpc)
     server->Start();
     EXPECT_FALSE(server->GetMonitoring()->GetSolomonExporter());
 
-    auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", static_cast<int>(rpcPort)));
+    auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", static_cast<int>(rpcPort)), NCompanion::ECompanionTransport::YTRpc);
     auto rsp = proxy.CompanionInfo()->Invoke().BlockingGet().ValueOrThrow();
     EXPECT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
 
@@ -119,7 +119,7 @@ TEST(TCompanionServerTest, PutJob)
     auto server = New<TCompanionServer>(config, pipeline);
     server->Start();
 
-    auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", static_cast<int>(port)));
+    auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", static_cast<int>(port)), NCompanion::ECompanionTransport::YTRpc);
 
     auto buildRequest = [&] (const std::string& computationId) {
         auto req = proxy.PutJob();

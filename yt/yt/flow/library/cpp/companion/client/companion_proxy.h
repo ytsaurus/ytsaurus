@@ -4,6 +4,8 @@
 
 #include <yt/yt/flow/library/cpp/companion/proto/companion_service.pb.h>
 
+#include <yt/yt/core/rpc/client.h>
+
 #include <yt/yt/core/rpc/grpc/channel.h>
 #include <yt/yt/core/rpc/grpc/config.h>
 
@@ -45,6 +47,7 @@ THashMap<std::string, NYTree::INodePtr> BuildCompanionGrpcArguments();
 NRpc::NGrpc::TChannelConfigPtr BuildCompanionChannelConfig(const std::string& address);
 
 TCompanionProxy CreateCompanionProxy(const std::string& address);
+TCompanionProxy CreateCompanionProxy(const std::string& address, ECompanionTransport transport);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -26,7 +26,8 @@ TJavaProcessManager::TJavaProcessManager(
     const std::string& jdkBinPath,
     const std::string& classpath,
     const std::string& mainClass,
-    const THashMap<std::string, std::string>& environment)
+    const THashMap<std::string, std::string>& environment,
+    TCompanionExecutionConfigPtr companionConfig)
     : TProcessManagerBase(
         invoker,
         companionClient,
@@ -37,7 +38,8 @@ TJavaProcessManager::TJavaProcessManager(
         metricsCollectionInterval,
         logger,
         profiler,
-        statusProfiler)
+        statusProfiler,
+        std::move(companionConfig))
     , JdkBinPath_(jdkBinPath)
     , Classpath_(classpath)
     , MainClass_(mainClass)
