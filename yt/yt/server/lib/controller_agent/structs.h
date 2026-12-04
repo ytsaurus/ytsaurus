@@ -80,6 +80,9 @@ struct TJobSummary
     //! always present for aborted/failed/completed job summaries.
     std::shared_ptr<const TStatistics> Statistics;
 
+    //! Whether the node has received job-proxy statistics at least once.
+    bool HasJobProxyStatistics = true;
+
     //! Total input data statistics. May be absent for running job summary.
     std::optional<NChunkClient::NProto::TDataStatistics> TotalInputDataStatistics;
     //! Per-table output data statistics. May be absent for running job summary or for abandoned completed job summary.

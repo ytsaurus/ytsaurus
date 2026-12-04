@@ -176,6 +176,7 @@ public:
 
     const NJobAgent::TArtifactStatistics& GetArtifactStatistics() const;
 
+    bool HasJobProxyStatistics() const;
     NYson::TYsonString GetStatistics() const;
     NYson::TYsonString GetStatisticsForHeartbeat(NControllerAgent::EJobStatisticsWireFlags wireFlags) const;
     void FillStatisticsForHeartbeat(

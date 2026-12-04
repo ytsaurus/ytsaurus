@@ -1426,6 +1426,13 @@ const TArtifactStatistics& TJob::GetArtifactStatistics() const
     return ArtifactStatistics_;
 }
 
+bool TJob::HasJobProxyStatistics() const
+{
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
+
+    return HasJobProxyStatistics_;
+}
+
 TYsonString TJob::GetStatistics() const
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
@@ -4738,6 +4745,7 @@ void FillJobStatus(NControllerAgent::NProto::TJobStatus* status, const TJobPtr& 
     status->set_job_execution_completed(job->IsJobProxyCompleted());
     status->set_interruption_reason(ToProto(job->GetInterruptionReason()));
     status->set_progress(job->GetProgress());
+    status->set_has_job_proxy_statistics(job->HasJobProxyStatistics());
     *status->mutable_total_input_data_statistics() = job->GetTotalInputDataStatistics();
     ToProto(status->mutable_time_statistics(), job->GetTimeStatistics());
 
