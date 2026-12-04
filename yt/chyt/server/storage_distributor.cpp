@@ -917,7 +917,7 @@ public:
     {
         i64 totalRowCount = 0;
         for (const auto& table : Tables_) {
-            if (!table->RowCount) {
+            if (!table->RowCount || table->Path.HasNontrivialRanges()) {
                 return std::nullopt;
             }
             totalRowCount += *table->RowCount;
