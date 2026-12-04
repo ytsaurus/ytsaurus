@@ -251,6 +251,38 @@ public:
     }
 };
 
+class TGraphTimestampProbeFunction
+    : public IProcessFunction
+{
+public:
+    void ProcessMessage(
+        const TInputMessageConstPtr& /*message*/,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        GetSavedContext() = context;
+        auto timestamp = context->GetOutputSystemTimestamp();
+        EXPECT_GT(timestamp, ZeroSystemTimestamp);
+        auto builder = context->MakeOutputMessageBuilder();
+        builder.Payload().Set<ui64>(timestamp.Underlying(), "key");
+        output->AddMessage(builder.Finish());
+
+        THROW_ERROR_EXCEPTION_IF(GetFail(), "Graph process failed");
+    }
+
+    static IRuntimeContextPtr& GetSavedContext()
+    {
+        static IRuntimeContextPtr Context;
+        return Context;
+    }
+
+    static bool& GetFail()
+    {
+        static bool Fail = false;
+        return Fail;
+    }
+};
+
 class TGraphMetaProbeFunction
     : public IProcessFunction
 {
@@ -792,6 +824,7 @@ YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphRelayFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphChangingKeyFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphBatchMapFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphRepeatedBatchFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphTimestampProbeFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphMetaProbeFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphSuffixRelayFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TGraphBatchSuffixFunction);
@@ -839,6 +872,7 @@ std::string SubstituteFunctions(TStringBuf yson)
     SubstGlobal(result, "$relay", TypeName<TGraphRelayFunction>());
     SubstGlobal(result, "$changing_key", TypeName<TGraphChangingKeyFunction>());
     SubstGlobal(result, "$repeated_batch", TypeName<TGraphRepeatedBatchFunction>());
+    SubstGlobal(result, "$timestamp_probe", TypeName<TGraphTimestampProbeFunction>());
     SubstGlobal(result, "$meta_probe", TypeName<TGraphMetaProbeFunction>());
     SubstGlobal(result, "$suffix_relay", TypeName<TGraphSuffixRelayFunction>());
     SubstGlobal(result, "$suffix_batch", TypeName<TGraphBatchSuffixFunction>());
@@ -964,6 +998,7 @@ public:
         if (epochSeqNo) {
             builder.SetEpochUniqueSeqNo(*epochSeqNo);
         }
+
         return builder
             .SetSpec(Computation_)
             .SetKeySchema(DefaultTestKeySchema())
@@ -1733,6 +1768,42 @@ TEST(TProcessFunctionGraphTest, FanInAfterFanOutKeepsOriginalParents)
     }
     std::sort(inputIds.begin(), inputIds.end());
     EXPECT_EQ(parentIds, inputIds);
+}
+
+TEST(TProcessFunctionGraphTestHarnessTest, NodesReadHostOutputTimestamp)
+{
+    TTestStateEnvironment environment;
+    TProcessFunctionGraphTestHarness harness(environment, SubstituteFunctions(R"({
+        computation_class_name = "NYT::NFlow::TProcessFunctionComputation";
+        input_stream_ids = [source];
+        output_stream_ids = [result];
+        process_function_graph = {nodes = {
+            probe = {processing_function = "$timestamp_probe"; input_stream_ids = [source]; output_stream_ids = [result];};
+        };};
+    })"));
+    harness.RegisterStream(TStreamId("source"), MakeTestPayloadSchema());
+    harness.RegisterStream(TStreamId("result"), MakeTestPayloadSchema());
+    for (auto timestamp : {TSystemTimestamp(123), TSystemTimestamp(456)}) {
+        harness.SetCurrentTimestamp(timestamp);
+        auto message = harness.MakeMessage(TStreamId("source"), MakeKey<ui64>(7), [] (TMessageBuilder& builder) {
+            builder.Payload().Set<ui64>(7, "key");
+        });
+        harness.RunEpoch({message});
+        ASSERT_EQ(harness.GetMessages().size(), 1u);
+        const auto& output = harness.GetMessages().front().Message;
+        EXPECT_EQ(output.SystemTimestamp, timestamp);
+        EXPECT_EQ(GetColumnValue<ui64>(output, "key"), output.SystemTimestamp.Underlying());
+        EXPECT_THROW_WITH_SUBSTRING(TGraphTimestampProbeFunction::GetSavedContext()->GetOutputSystemTimestamp(), "unavailable");
+    }
+
+    TGraphTimestampProbeFunction::GetFail() = true;
+    auto message = harness.MakeMessage(TStreamId("source"), MakeKey<ui64>(7), [] (TMessageBuilder& builder) {
+        builder.Payload().Set<ui64>(7, "key");
+    });
+    EXPECT_THROW_WITH_SUBSTRING(harness.RunEpoch({message}), "Graph process failed");
+    EXPECT_THROW_WITH_SUBSTRING(TGraphTimestampProbeFunction::GetSavedContext()->GetOutputSystemTimestamp(), "unavailable");
+    TGraphTimestampProbeFunction::GetFail() = false;
+    TGraphTimestampProbeFunction::GetSavedContext().Reset();
 }
 
 constexpr TStringBuf BatchChainComputation = R"({

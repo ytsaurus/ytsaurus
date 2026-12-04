@@ -42,11 +42,14 @@ struct TAggregateByKeyParameters
 {
     //! Ordered dynamic table, with a cluster, that gets a row for every processed read group.
     std::optional<NYPath::TRichYPath> GroupLogPath;
+    bool RequestOutputTimestamp = true;
 
     REGISTER_YSON_STRUCT(TAggregateByKeyParameters);
 
     static void Register(TRegistrar registrar)
     {
+        registrar.Parameter("request_output_timestamp", &TThis::RequestOutputTimestamp)
+            .Default(true);
         registrar.Parameter("group_log_path", &TThis::GroupLogPath)
             .Default();
     }
@@ -60,6 +63,7 @@ class TAggregateByKey
 public:
     void Init(const IRuntimeInitContextPtr& initContext) override
     {
+        RequestOutputTimestamp_ = initContext->GetParameters<TAggregateByKeyParameters>()->RequestOutputTimestamp;
         GroupLogPath_ = initContext->GetParameters<TAggregateByKeyParameters>()->GroupLogPath;
         if (GroupLogPath_) {
             GroupLogClient_ = initContext->GetStaticResource("YTClientFactory")
@@ -74,7 +78,15 @@ public:
         const IRuntimeContextPtr& context) override
     {
         const auto& groupMessages = input->GetMessages();
-        LogGroup(groupMessages);
+        auto outputTimestamp = ZeroSystemTimestamp;
+        if (RequestOutputTimestamp_) {
+            outputTimestamp = context->GetOutputSystemTimestamp();
+
+            YT_VERIFY(outputTimestamp > ZeroSystemTimestamp);
+            YT_VERIFY(outputTimestamp == context->GetOutputSystemTimestamp());
+        }
+
+        LogGroup(groupMessages, outputTimestamp);
         const auto& groupId = groupMessages.front()->MessageId.Underlying();
 
         // An ordered map keeps the output order deterministic.
@@ -94,17 +106,19 @@ public:
             builder.Payload().SetValue(MakeUnversionedInt64Value(std::ssize(messages)), "count");
             builder.Payload().SetValue(MakeUnversionedStringValue(JoinSeq(",", eventIds)), "event_ids");
             builder.Payload().SetValue(MakeUnversionedStringValue(groupId), "group_id");
+            builder.Payload().SetValue(MakeUnversionedUint64Value(outputTimestamp.Underlying()), "output_system_timestamp");
             output->SetParents(messages, {}, {})->AddMessage(builder.Finish());
         }
     }
 
 private:
+    bool RequestOutputTimestamp_ = true;
     std::optional<NYPath::TRichYPath> GroupLogPath_;
     NApi::IClientPtr GroupLogClient_;
 
     //! Writes the group in its own transaction, outside the epoch, so that every processing of the
     //! group, a replay included, leaves a row.
-    void LogGroup(const std::vector<TInputMessageConstPtr>& messages)
+    void LogGroup(const std::vector<TInputMessageConstPtr>& messages, TSystemTimestamp outputTimestamp)
     {
         if (!GroupLogClient_) {
             return;
@@ -125,6 +139,7 @@ private:
         builder.AddValue(MakeUnversionedInt64Value(std::ssize(messages), nameTable->RegisterNameOrThrow("count")));
         builder.AddValue(MakeUnversionedStringValue(JoinSeq(",", eventIds), nameTable->RegisterNameOrThrow("event_ids")));
         builder.AddValue(MakeUnversionedUint64Value(idsHash, nameTable->RegisterNameOrThrow("ids_hash")));
+        builder.AddValue(MakeUnversionedUint64Value(outputTimestamp.Underlying(), nameTable->RegisterNameOrThrow("output_system_timestamp")));
         auto row = builder.FinishRow();
 
         auto transaction = NConcurrency::WaitFor(GroupLogClient_->StartTransaction(NTransactionClient::ETransactionType::Tablet))
@@ -169,6 +184,13 @@ public:
     {
         while (GetDynamicParameters()->HoldProcessing) {
             NConcurrency::TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(100));
+        }
+
+        YT_VERIFY(message.SystemTimestamp > ZeroSystemTimestamp);
+
+        auto expectedTimestamp = GetColumnValue<ui64>(message, "output_system_timestamp");
+        if (expectedTimestamp != 0) {
+            YT_VERIFY(message.SystemTimestamp.Underlying() == expectedTimestamp);
         }
 
         auto builder = MakeOutputMessageBuilder("sink_row");

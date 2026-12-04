@@ -51,6 +51,7 @@
         "streams" = {
             "aggregated" = {
                 "schema" = [
+                    {"name" = "output_system_timestamp"; "type" = "uint64";};
                     {"name" = "key"; "type" = "uint64";};
                     {"name" = "count"; "type" = "int64";};
                     {"name" = "event_ids"; "type" = "string";};

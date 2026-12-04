@@ -19,6 +19,7 @@
 #include <yt/yt/client/hedging/unittests/mock/cache.h>
 
 #include <yt/yt/client/table_client/comparator.h>
+#include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/schema.h>
 
 #include <yt/yt/client/unittests/mock/client.h>
@@ -126,9 +127,9 @@ void Deserialize(TUnserializable& /*value*/, NYTree::INodePtr /*node*/)
 
 namespace {
 
-//! Returns clients whose transactions call |onCommit| on commit, whose tables are empty and whose
+//! Returns clients whose default transactions call #TComputationRunOptions::OnCommit on commit, whose tables are empty and whose
 //! timestamp provider yields increasing timestamps starting at 2^32, i.e. a few seconds as system timestamps.
-NClient::NCache::IClientsCachePtr CreateMockClientsCache(std::function<void()> onCommit)
+NClient::NCache::IClientsCachePtr CreateMockClientsCache(const TComputationRunOptions& options)
 {
     using namespace NApi;
     using namespace NTableClient;
@@ -143,7 +144,7 @@ NClient::NCache::IClientsCachePtr CreateMockClientsCache(std::function<void()> o
             return MakeFuture(TTimestamp((*nextTimestamp)++));
         });
     auto client = New<::testing::NiceMock<TMockClient>>();
-    client->SetTimestampProvider(timestampProvider);
+    client->SetTimestampProvider(options.TimestampProvider ? options.TimestampProvider : timestampProvider);
     auto timerSchema = New<TTableSchema>(std::vector{
         TColumnSchema("computation_id", EValueType::String),
         TColumnSchema("key", EValueType::Any),
@@ -158,22 +159,27 @@ NClient::NCache::IClientsCachePtr CreateMockClientsCache(std::function<void()> o
             .Rowset = CreateRowset(timerSchema, MakeSharedRange(std::vector<TUnversionedRow>{})),
         })));
     ON_CALL(*client, LookupRows(_, _, _, _))
-        .WillByDefault([] (const auto&, const auto&, const auto& keys, const auto&) {
+        .WillByDefault([] (const auto&, const auto& nameTable, const auto& keys, const auto&) {
+            std::vector<TColumnSchema> columns;
+            for (int columnId = 0; columnId < nameTable->GetSize(); ++columnId) {
+                columns.emplace_back(nameTable->GetName(columnId), EValueType::Any);
+            }
+
             return MakeFuture(TUnversionedLookupRowsResult{
-                .Rowset = CreateRowset(New<TTableSchema>(), MakeSharedRange(std::vector<TUnversionedRow>(keys.Size()))),
+                .Rowset = CreateRowset(New<TTableSchema>(std::move(columns)), MakeSharedRange(std::vector<TUnversionedRow>(keys.Size()))),
             });
         });
     auto transaction = New<::testing::NiceMock<TMockTransaction>>();
     transaction->StartTimestamp = TTimestamp(1);
     ON_CALL(*transaction, Commit(_))
-        .WillByDefault([onCommit = std::move(onCommit)] (const auto&) {
+        .WillByDefault([onCommit = options.OnCommit] (const auto&) {
             if (onCommit) {
                 onCommit();
             }
             return MakeFuture(TTransactionCommitResult{});
         });
     ON_CALL(*client, StartTransaction(_, _))
-        .WillByDefault(Return(MakeFuture<ITransactionPtr>(transaction)));
+        .WillByDefault(Return(MakeFuture<ITransactionPtr>(options.Transaction ? options.Transaction : transaction)));
     auto clientsCache = New<::testing::NiceMock<NClient::NHedging::TMockClientsCache>>();
     ON_CALL(*clientsCache, GetClient(_)).WillByDefault(Return(client));
     return clientsCache;
@@ -257,7 +263,7 @@ TError RunComputation(const TComputationRunOptions& options, const TComputationF
         options.OutputSchema,
         options.OutputSchemaOverrides,
         queue->GetInvoker(),
-        CreateMockClientsCache(options.OnCommit));
+        CreateMockClientsCache(options));
     auto dynamicContext = CreateTestDynamicComputationContext();
     auto runContext = New<TTestComputationRunContext>(options);
     return NConcurrency::WaitFor(BIND([&] {

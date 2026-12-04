@@ -11,6 +11,8 @@
 
 #include <yt/yt/core/concurrency/thread_affinity.h>
 
+#include <yt/yt/core/misc/finally.h>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -91,6 +93,10 @@ void TProcessFunctionComputationBase<TBase>::DoProcess(IInputContextPtr input, I
 {
     YT_VERIFY(Batch_);
     RefreshRuntimeContext();
+    RuntimeContext_->SetOutputSystemTimestampProvider(std::exchange(this->OutputSystemTimestampProvider_, {}));
+    auto resetTimestamp = Finally([runtimeContext = RuntimeContext_] {
+        runtimeContext->SetOutputSystemTimestampProvider({});
+    });
     Batch_->Process(input, output, RuntimeContext_);
 }
 

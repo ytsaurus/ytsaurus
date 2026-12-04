@@ -47,6 +47,7 @@ OUTPUT_QUEUE_SCHEMA = [
 ]
 
 GROUP_LOG_SCHEMA = [
+    {"name": "output_system_timestamp", "type": "uint64"},
     {"name": "group_id", "type": "string"},
     {"name": "last_message_id", "type": "string"},
     {"name": "count", "type": "int64"},
@@ -103,9 +104,10 @@ class TestSwiftStableBatchSource(FlowTestBase):
         self.client.create("table", self.group_log, attributes={"dynamic": True, "schema": GROUP_LOG_SCHEMA})
         self.client.mount_table(self.group_log, sync=True)
 
-    def prepare_pipeline_config(self, skip_if_expression=None, hold_writer=False):
+    def prepare_pipeline_config(self, skip_if_expression=None, hold_writer=False, request_output_timestamp=True):
         pipeline_config = get_yson_config(PIPELINE_CONFIG_PATH)
         reader = pipeline_config["spec"]["computations"]["Reader"]
+        reader["processing_function_parameters"]["request_output_timestamp"] = request_output_timestamp
         reader["processing_function_parameters"][
             "group_log_path"
         ] = f"<cluster={self.primary_cluster_name}>{self.group_log}"
@@ -159,7 +161,9 @@ class TestSwiftStableBatchSource(FlowTestBase):
 
     def select_group_log(self):
         return list(
-            self.client.select_rows(f"group_id, last_message_id, count, event_ids, ids_hash from [{self.group_log}]")
+            self.client.select_rows(
+                f"group_id, last_message_id, count, event_ids, ids_hash, output_system_timestamp from [{self.group_log}]"
+            )
         )
 
     @staticmethod
@@ -220,7 +224,7 @@ class TestSwiftStableBatchSource(FlowTestBase):
 
     def run_pipeline(self, problems):
         self.prepare_environment()
-        pipeline_config_path = self.prepare_pipeline_config()
+        pipeline_config_path = self.prepare_pipeline_config(request_output_timestamp=False)
 
         writer = self.start_writing()
         try:

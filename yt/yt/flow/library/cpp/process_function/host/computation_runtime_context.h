@@ -35,12 +35,15 @@ public:
         NYTree::IMapNodePtr dynamicParametersNode,
         std::optional<TUniqueSeqNo> epochUniqueSeqNo = std::nullopt);
 
+    void SetOutputSystemTimestampProvider(TOutputSystemTimestampProvider provider);
+
     IComputationTracerPtr GetComputationTracer() const override;
 
     TSystemTimestamp GetWatermark(const TStreamId& streamId) const override;
     TSystemTimestamp GetInputEventWatermark() const override;
     TWatermarkStatePtr GetEpochWatermarkState() const override;
     TSystemTimestamp GetCurrentTimestamp() const override;
+    TSystemTimestamp GetOutputSystemTimestamp() const override;
     TUniqueSeqNo GetEpochUniqueSeqNo() const override;
 
     const TComputationSpecPtr& GetSpec() const override;
@@ -82,6 +85,7 @@ private:
     //! The parsed dynamic parameters, reparsed only when DynamicParametersNode_ changes.
     NYTree::TYsonStructPtr DynamicParameters_;
     std::optional<TUniqueSeqNo> EpochUniqueSeqNo_;
+    TOutputSystemTimestampProvider OutputSystemTimestampProvider_;
 
     TStreamId GuessStreamId(std::optional<TStreamId> streamId) const;
 };

@@ -80,6 +80,7 @@ private:
     //! Set when the function has an end-of-epoch sync phase.
     ISyncProcessFunction* const SyncFunction_;
     const IRuntimeContextPtr Context_;
+    const std::optional<TSystemTimestamp> OutputSystemTimestamp_;
     TProcessFunctionContextPtr FrozenProcessFunctionContext_;
 
     TIntrusivePtr<TRecordingOutputCollector> Output_;

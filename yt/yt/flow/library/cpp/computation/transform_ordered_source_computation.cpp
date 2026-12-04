@@ -236,6 +236,7 @@ void TTransformOrderedSourceComputation::DoExecute(const IComputationRunContextP
             auto metaSetter = CreateUniqueMetaSetter(GetSpec(), uniqueSeqNo, now, EventTimestampAssigner_);
             auto outputCollector = New<TRootOutputCollector>(GetSpec(), metaSetter, /*supportsDistribute*/ true);
             PreloadKeyStates(inputContext);
+            OutputSystemTimestampProvider_ = HasReadDelays() ? TOutputSystemTimestampProvider{} : now;
             DoProcess(inputContext, outputCollector->SetParents(inputContext->GetMessages(), inputContext->GetTimers(), {}));
             processResult = outputCollector->CollectResult();
         }

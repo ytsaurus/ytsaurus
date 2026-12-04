@@ -24,6 +24,7 @@ SRCS(
     key_visitor_ut.cpp
     lineage_accumulator_ut.cpp
     message_filter_ut.cpp
+    output_system_timestamp_ut.cpp
     meta_setter_ut.cpp
     registry_ut.cpp
     resource_ut.cpp
@@ -50,6 +51,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/connectors/common
     yt/yt/flow/library/cpp/connectors/random
     yt/yt/flow/library/cpp/distributed_throttler
+    yt/yt/flow/library/cpp/process_function/host
     yt/yt/flow/library/cpp/tables/unittests/mock
     yt/yt/library/profiling/solomon
     yt/yt/library/query/engine

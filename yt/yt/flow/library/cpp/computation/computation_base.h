@@ -672,6 +672,8 @@ protected:
     const IEventTimestampAssignerPtr EventTimestampAssigner_;
     const IMessageFilterPtr Filter_;
 
+    TOutputSystemTimestampProvider OutputSystemTimestampProvider_;
+
 private:
     struct TStreamMessageCounters
     {
