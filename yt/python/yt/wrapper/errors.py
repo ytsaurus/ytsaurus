@@ -53,6 +53,8 @@ def create_response_error(underlying_error):
     sample_error = YtResponseError(underlying_error)
     if sample_error.is_request_queue_size_limit_exceeded():
         error = YtRequestQueueSizeLimitExceeded(underlying_error)
+    elif sample_error.is_request_memory_pressure():
+        error = YtRequestMemoryPressure(underlying_error)
     elif sample_error.is_master_disconnected():
         error = YtMasterDisconnectedError(underlying_error)
     elif sample_error.is_concurrent_operations_limit_reached():
@@ -131,6 +133,13 @@ def create_http_response_error(underlying_error, url, request_headers, response_
 
 class YtRequestQueueSizeLimitExceeded(YtResponseError):
     """Request queue size limit exceeded error.
+       It is used in retries.
+    """
+    pass
+
+
+class YtRequestMemoryPressure(YtResponseError):
+    """Request is dropped due to memory pressure.
        It is used in retries.
     """
     pass
