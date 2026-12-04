@@ -265,6 +265,7 @@ DEFINE_ENUM(EMasterReign,
     ((ForbidNonExternalSequoiaChunkOwners)                          (3407))  // babenko
     ((FixSecondaryIndexMovementFlag)                                (3408))  // sabdenovch
     ((RemoveChunkWiseAccountingMigrationAccount_27_1)               (3409))  // theevilbird
+    ((ConfigureSolomonExporterViaDynConfig_27_1)                    (3410))  // ivanzhukov
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");
