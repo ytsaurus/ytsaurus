@@ -46,8 +46,10 @@ std::optional<TTimestampFilter> BuildTimestampFilter(
                 spec->Format);
     }
     TTimestampFilter filter{.Column = spec->Column};
-    if (*upperBound != InfinitySystemTimestamp && upperBound->Underlying() <= std::numeric_limits<ui64>::max() / multiplier) {
-        filter.UpperBound = upperBound->Underlying() * multiplier;
+    auto seconds = upperBound->Underlying();
+    if (seconds < std::numeric_limits<ui64>::max() / multiplier) {
+        // Include every timestamp that rounds down to the last matching second.
+        filter.UpperBound = (seconds + 1) * multiplier - 1;
     }
     return filter;
 }
@@ -86,9 +88,9 @@ bool MatchesTimestampFilter(const TUnversionedValue& value, const TTimestampFilt
         case EValueType::Null:
             return true;
         case EValueType::Int64:
-            return !filter.UpperBound || value.Data.Int64 < 0 || static_cast<ui64>(value.Data.Int64) < *filter.UpperBound;
+            return !filter.UpperBound || value.Data.Int64 < 0 || static_cast<ui64>(value.Data.Int64) <= *filter.UpperBound;
         case EValueType::Uint64:
-            return !filter.UpperBound || value.Data.Uint64 < *filter.UpperBound;
+            return !filter.UpperBound || value.Data.Uint64 <= *filter.UpperBound;
         default:
             THROW_ERROR_EXCEPTION("State timestamp column %Qv must contain an integer, got %Qlv",
                 filter.Column,
@@ -111,7 +113,7 @@ std::string BuildTimestampFilterPredicate(
         ? MakeUnversionedInt64Value(static_cast<i64>(*filter.UpperBound))
         : MakeUnversionedUint64Value(*filter.UpperBound);
     auto column = NQueryClient::NAst::FormatId(filter.Column);
-    return Format("(is_null(%v) or %v < %v)", column, column, placeholders->Bind("time_filter_bound", value));
+    return Format("(is_null(%v) or %v <= %v)", column, column, placeholders->Bind("time_filter_bound", value));
 }
 
 TFuture<TTableSchemaPtr> GetOrFetchListingSchema(

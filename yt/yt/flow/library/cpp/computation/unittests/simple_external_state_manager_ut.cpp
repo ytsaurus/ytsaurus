@@ -347,7 +347,7 @@ TEST_F(TSimpleExternalStateManagerTest, ListFiltersTimestampsAndCachesSchema)
     });
     EXPECT_CALL(*Client_, GetNode(NYPath::TYPath("//table/@schema"), _))
         .WillOnce(testing::Return(MakeFuture(NYson::ConvertToYsonString(schema))));
-    EXPECT_CALL(*Client_, SelectRows(testing::HasSubstr("is_null(timestamp) or timestamp < {time_filter_bound}"), _))
+    EXPECT_CALL(*Client_, SelectRows(testing::HasSubstr("is_null(timestamp) or timestamp <= {time_filter_bound}"), _))
         .Times(2)
         .WillRepeatedly([this] (const auto&, const auto&) {
             return MakeFuture(NApi::TSelectRowsResult{

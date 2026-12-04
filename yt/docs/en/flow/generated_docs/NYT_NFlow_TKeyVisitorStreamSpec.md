@@ -6,11 +6,11 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 #|
 || **Parameter** | **Description** ||
 || `time_filter` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TTimerCondition](./all_yson_structs#NYT_NFlow_TTimerCondition)`>`
-Visits states whose timestamp is strictly below the selected watermark. Rows with a `null` timestamp match any bound, including zero. The bound is recomputed before each range read; by default it follows the computation's input and source streams, independently of `upstream_streams`.
+Visits states whose timestamp in whole seconds is at or below the selected watermark. Millisecond timestamps are rounded down to seconds. A `null` timestamp counts as zero. The bound is recomputed before each range read; by default it follows the computation's input and source streams, independently of `upstream_streams`.
 The filter also applies to the final pass using the watermark available at each range read; completion does not wait for later watermark advances.
 Each scanned external manager or joiner must configure `timestamp.column`. The optional `timestamp.format` supports `seconds` (default) and `milli_seconds`. The column must have an integer type. Dynamic tables apply the predicate before the row limit; static-table joiners count only matching rows toward the limit.
 Filtering internal states is not supported yet: listing them with this option returns an error from the state manager. Set `names = []` and select external sources with `external_names`.
-For example, `time_filter = {delay = "7d";}` selects states older than the minimum input event watermark minus seven days. ||
+For example, `time_filter = {delay = "7d";}` selects states at least seven days older than the minimum input event watermark. ||
 || `names` | **Type**: `std::optional<THashSet<std::string>>`
  ||
 || `external_names` | **Type**: `std::optional<THashSet<std::string>>`
