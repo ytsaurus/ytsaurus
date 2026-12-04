@@ -252,6 +252,7 @@ DEFINE_ENUM(EMasterReign,
     ((TransactionSupervisorCausalTimestamps_26_2)                   (3376))  // danilalexeev
     ((CleanupCrossCellCopyCompats)                                  (3377))  // h0pless
     ((RemoveChunkWiseAccountingMigrationAccount)                    (3378))  // theevilbird
+    ((ConfigureSolomonExporterViaDynConfig)                         (3379))  // ivanzhukov
 
     // 27.1 starts here.
     ((Start_27_1)                                                   (3400))  // ermolovd

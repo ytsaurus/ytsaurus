@@ -27,6 +27,8 @@
 
 #include <yt/yt/ytlib/security_client/public.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/config.h>
 #include <yt/yt/library/program/helpers.h>
@@ -301,8 +303,8 @@ void TBootstrap::OnDynamicConfigChanged(const TControllerAgentConfigPtr& config)
     TSingletonManager::Reconfigure(config);
 
     RpcServer_->OnDynamicConfigChanged(config->RpcServer);
-
     Connection_->GetMasterCellDirectorySynchronizer()->ApplyDynamicConfigOverride(config->MasterCellDirectorySynchronizer);
+    ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(config->SolomonExporter);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

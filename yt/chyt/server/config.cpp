@@ -970,6 +970,8 @@ void TClickHouseServerDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("yt", &TThis::Yt)
         .DefaultNew();
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

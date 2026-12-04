@@ -511,6 +511,8 @@ void TBootstrap::OnDynamicConfigChanged(
     if (TvmOnlyAuthenticationManager_) {
         TvmOnlyAuthenticationManager_->Reconfigure(newConfig->Auth);
     }
+
+    ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
 }
 
 void TBootstrap::HandleRequest(

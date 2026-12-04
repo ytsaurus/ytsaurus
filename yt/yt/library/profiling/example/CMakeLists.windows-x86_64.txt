@@ -23,6 +23,7 @@ target_link_libraries(profiling-example PUBLIC
   library-profiling-solomon
   library-profiling-tcmalloc
   library-profiling-perf
+  yt-yt-core
 )
 
 target_allocator(profiling-example

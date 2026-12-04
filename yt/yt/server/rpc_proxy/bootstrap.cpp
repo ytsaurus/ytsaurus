@@ -45,7 +45,9 @@
 
 #include <yt/yt/library/coredumper/public.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
 #include <yt/yt/library/profiling/solomon/public.h>
+#include <yt/yt/library/profiling/solomon/registry.h>
 
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/helpers.h>
@@ -57,8 +59,6 @@
 #include <yt/yt/library/auth_server/authentication_manager.h>
 
 #include <yt/yt/library/tracing/jaeger/sampler.h>
-
-#include <yt/yt/library/profiling/solomon/registry.h>
 
 #include <yt/yt/library/fusion/service_locator.h>
 
@@ -102,20 +102,20 @@ namespace NYT::NRpcProxy {
 using namespace NAdmin;
 using namespace NApi;
 using namespace NAuth;
-using namespace NBus;
 using namespace NBus::NTcp;
+using namespace NBus;
 using namespace NConcurrency;
+using namespace NFusion;
 using namespace NLogging;
 using namespace NMonitoring;
 using namespace NNet;
 using namespace NOrchid;
 using namespace NProfiling;
 using namespace NRpc;
+using namespace NServer;
 using namespace NShuffleServer;
 using namespace NSignature;
 using namespace NYTree;
-using namespace NFusion;
-using namespace NServer;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -584,14 +584,12 @@ void TBootstrap::OnDynamicConfigChanged(
     TSingletonManager::Reconfigure(newConfig);
 
     TraceSampler_->UpdateConfig(newConfig->Tracing);
-
     ApiService_->OnDynamicConfigChanged(newConfig->Api);
-
     BusServer_->Reconfigure(newConfig->BusServer);
     RpcServer_->OnDynamicConfigChanged(newConfig->RpcServer);
-
     QueryCorpusReporter_->Reconfigure(newConfig->Api->QueryCorpusReporter);
     AccessLogger_->Reconfigure(newConfig->AccessLogger);
+    ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
 
     ReconfigureMemoryLimits(newConfig->MemoryLimits);
     MemoryUsageTracker_->Reconfigure(newConfig->MemoryTracker);
