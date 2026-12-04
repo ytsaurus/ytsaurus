@@ -3,7 +3,7 @@ from yt_env_setup import (
 
 from yt_commands import (
     authors, create, ls, get, remove, raises_yt_error,
-    exists, set, copy, move, gc_collect, write_table, read_table, create_user,
+    exists, set, copy, move, gc_collect, write_table, read_table, create_user, get_driver,
     start_transaction, abort_transaction, commit_transaction, wait, lock,
     execute_batch, make_batch_request, get_batch_output, print_debug, make_ace,
     create_cypress_proxy_bypass_driver, create_tablet_cell_bundle, remove_tablet_cell_bundle,
@@ -565,20 +565,23 @@ class TestSequoiaInternals(YTEnvSetup):
         assert get(f"#{node_id}/m") == {"b": 0}
 
     @authors("danilalexeev")
-    def test_nodes_different_cell_tags(self):
-        cell_tags = builtins.set()
-        key = 0
+    def test_object_id_lookup_across_cells(self):
+        node_ids = {}
+        for index in itertools.count():
+            path = f"//tmp/{index}"
+            node_id = create("map_node", path)
+            node_ids[get(f"{path}/@native_cell_tag")] = node_id
+            if len(node_ids) == 2:
+                break
 
-        def create_and_check():
-            nonlocal key
-            create("map_node", f"//tmp/{key}")
-            cell_tag = get(f"//tmp/{key}/@native_cell_tag")
-            cell_tags.add(cell_tag)
-            key += 1
-            return len(cell_tags) > 1
+        primary_cell_tag = self.master_cell_tag_from_cell_index(0)
+        for cell_tag, node_id in node_ids.items():
+            assert get(f"#{node_id}/@id") == node_id
 
-        while not create_and_check():
-            pass
+            # A leading '&' keeps the lookup on the primary cell.
+            error = "Request involves Sequoia shard" if cell_tag == primary_cell_tag else f"No such object {node_id}"
+            with raises_yt_error(error):
+                get(f"&#{node_id}/@id")
 
     @authors("danilalexeev")
     def test_escaped_symbols(self):
@@ -832,6 +835,15 @@ class TestSequoiaInternals(YTEnvSetup):
         node_id = get("//@id")
         # Should not throw.
         get(f"#{node_id}/tmp")
+
+    @authors("danilalexeev")
+    def test_local_transaction_lookup(self):
+        tx = start_transaction(replicate_to_master_cell_tags=[10, 11])
+        try:
+            for driver in (get_driver(), get_driver(1)):
+                assert get(f"&#{tx}/@id", driver=driver) == tx
+        finally:
+            abort_transaction(tx)
 
     @authors("kvk1920")
     def test_sequoia_barrier_delay(self):
