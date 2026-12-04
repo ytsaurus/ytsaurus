@@ -537,6 +537,10 @@ TQueryId TQueryTrackerProxy::StartQuery(
     }
 
     auto accessControlObjects = ValidateAccessControlObjects(options.AccessControlObject, options.AccessControlObjects).value_or(std::vector<std::string>{});
+    std::optional<THashSet<std::string>> userSubjects;
+    if (!accessControlObjects.empty()) {
+        userSubjects = GetUserSubjectsOrThrow(user, StateClient_);
+    }
     VerifyAllAccessControlObjectsExist(accessControlObjects, StateClient_);
 
     auto annotations = options.Annotations ? ConvertToYsonString(options.Annotations) : EmptyMap;
@@ -550,7 +554,10 @@ TQueryId TQueryTrackerProxy::StartQuery(
     if (options.Annotations) {
         auto annotationsMap = options.Annotations->AsMap();
         if (annotationsMap->GetChildValueOrDefault("is_tutorial", false)) {
-            if (!HasQueryTrackerAdminAccess(GetUserSubjects(user, StateClient_), AdminsGroup_)) {
+            if (!userSubjects) {
+                userSubjects = TryGetUserSubjects(user, StateClient_);
+            }
+            if (!userSubjects || !HasQueryTrackerAdminAccess(*userSubjects, AdminsGroup_)) {
                 YT_TLOG_DEBUG("Attempt to create a tutorial failed; user has no Query Tracker admin access")
                     .With("User", user);
                 THROW_ERROR_EXCEPTION("Users without Query Tracker admin access cannot create tutorial queries. To create one contact your cluster administrator");
@@ -1054,11 +1061,18 @@ void TQueryTrackerProxy::AlterQuery(
     auto isTutorialChanged = false;
 
     auto accessControlObjects = ValidateAccessControlObjects(options.AccessControlObject, options.AccessControlObjects);
+    std::optional<THashSet<std::string>> userSubjects;
+    if (accessControlObjects && !accessControlObjects->empty()) {
+        userSubjects = GetUserSubjectsOrThrow(user, StateClient_);
+    }
 
     if (options.Annotations) {
         auto annotationsMap = options.Annotations->AsMap();
         if (annotationsMap->GetChildValueOrDefault("is_tutorial", false) != isTutorial) {
-            if (!HasQueryTrackerAdminAccess(GetUserSubjects(user, StateClient_), AdminsGroup_)) {
+            if (!userSubjects) {
+                userSubjects = TryGetUserSubjects(user, StateClient_);
+            }
+            if (!userSubjects || !HasQueryTrackerAdminAccess(*userSubjects, AdminsGroup_)) {
                 THROW_ERROR_EXCEPTION("Users without Query Tracker admin access cannot change tutorial flag. To change one contact your cluster administrator");
             }
             if (*query.State != EQueryState::Draft) {
