@@ -2,8 +2,6 @@
 
 #include "block_cache.h"
 #include "block_reorderer.h"
-#include "chunk_meta_extensions.h"
-#include "chunk_service_proxy.h"
 #include "chunk_writer.h"
 #include "config.h"
 #include "data_node_service_proxy.h"
@@ -17,27 +15,23 @@
 #include <yt/yt/ytlib/api/native/client.h>
 #include <yt/yt/ytlib/api/native/connection.h>
 
+#include <yt/yt/ytlib/chunk_client/medium_descriptor.h>
+#include <yt/yt/ytlib/chunk_client/medium_directory.h>
+#include <yt/yt/ytlib/chunk_client/medium_directory_synchronizer.h>
 #include <yt/yt/ytlib/chunk_client/session_id.h>
-
-#include <yt/yt/ytlib/journal_client/public.h>
 
 #include <yt/yt/ytlib/node_tracker_client/channel.h>
 
-#include <yt/yt/client/node_tracker_client/public.h>
-
-#include <yt/yt/ytlib/chunk_client/medium_directory.h>
-#include <yt/yt/ytlib/chunk_client/medium_descriptor.h>
-#include <yt/yt/ytlib/chunk_client/medium_directory_synchronizer.h>
-
-#include <yt/yt/client/rpc/helpers.h>
-
 #include <yt/yt/client/api/config.h>
-
-#include <yt/yt/client/node_tracker_client/node_directory.h>
 
 #include <yt/yt/client/chunk_client/chunk_replica.h>
 
+#include <yt/yt/client/node_tracker_client/node_directory.h>
+#include <yt/yt/client/node_tracker_client/public.h>
+
 #include <yt/yt/client/object_client/helpers.h>
+
+#include <yt/yt/client/rpc/helpers.h>
 
 #include <yt/yt/core/concurrency/async_semaphore.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
@@ -48,8 +42,6 @@
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/rpc/retrying_channel.h>
-
-#include <yt/yt/core/net/local_address.h>
 
 #include <library/cpp/yt/system/atomic_object.h>
 #include <library/cpp/yt/system/proc.h>
