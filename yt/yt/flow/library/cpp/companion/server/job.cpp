@@ -16,6 +16,8 @@
 
 #include <yt/yt/flow/library/cpp/process_function/host/computation.h>
 
+#include <yt/yt/core/actions/current_invoker.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <util/generic/map.h>
@@ -312,6 +314,7 @@ bool TJob::EnsureInitialized()
     auto context = New<TProcessFunctionContext>();
     context->InitContext = initContext;
     context->ComputationSpec = Spec_;
+    context->Invoker = GetCurrentInvoker();
     context->Logger = CompanionServerLogger()
         .WithTag("JobId", JobId_)
         .WithTag("ComputationId", ComputationId_)

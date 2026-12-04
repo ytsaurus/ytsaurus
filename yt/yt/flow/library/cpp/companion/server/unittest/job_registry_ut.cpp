@@ -1,6 +1,10 @@
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <yt/yt/core/actions/bind.h>
 #include <yt/yt/core/actions/invoker_util.h>
+
+#include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/flow/library/cpp/companion/server/job_registry.h>
 
@@ -39,6 +43,54 @@ TEST(TJobRegistryTest, PutAndAcquire)
     ASSERT_TRUE(replaced);
     EXPECT_EQ(replaced->Job, replacement);
     EXPECT_EQ(replaced->Invoker, execution->Invoker);
+    registry->ReleaseJob(jobId);
+}
+
+TEST(TJobRegistryTest, ReplacementBatchWaitsForSuspendedBatch)
+{
+    auto queue = New<NConcurrency::TActionQueue>("CompanionJobRegistry");
+    auto queueInvoker = queue->GetInvoker();
+    auto registry = New<TJobRegistry>(queueInvoker);
+    auto jobId = TJobId(TGuid::Create());
+    registry->PutJob(MakeJob(jobId));
+
+    auto execution = registry->AcquireJob(jobId);
+    ASSERT_TRUE(execution);
+
+    auto suspended = NewPromise<void>();
+    auto release = NewPromise<void>();
+    auto timeout = TDuration::Seconds(5);
+    auto first = BIND([queueInvoker, suspended, release, timeout] {
+        // The backing queue runs this only after the first callback yields.
+        queueInvoker->Invoke(BIND([suspended] {
+            suspended.Set();
+        }));
+        NConcurrency::WaitFor(release.ToFuture().WithTimeout(timeout)).ThrowOnError();
+    })
+        .AsyncVia(execution->Invoker)
+        .Run();
+    suspended.ToFuture().WithTimeout(timeout).BlockingGet().ThrowOnError();
+
+    registry->PutJob(MakeJob(jobId));
+    auto replacement = registry->AcquireJob(jobId);
+    ASSERT_TRUE(replacement);
+    auto second = BIND([] {
+    }).AsyncVia(replacement->Invoker)
+        .Run();
+
+    // Let runnable callbacks on the backing queue run before checking the second batch.
+    BIND([] {
+    }).AsyncVia(queue->GetInvoker())
+        .Run()
+        .WithTimeout(timeout)
+        .BlockingGet()
+        .ThrowOnError();
+    EXPECT_FALSE(second.IsSet());
+
+    release.Set();
+    first.WithTimeout(timeout).BlockingGet().ThrowOnError();
+    second.WithTimeout(timeout).BlockingGet().ThrowOnError();
+    registry->ReleaseJob(jobId);
     registry->ReleaseJob(jobId);
 }
 

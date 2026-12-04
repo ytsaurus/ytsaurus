@@ -18,6 +18,9 @@
 
 #include <yt/yt/flow/library/cpp/process_function/testing/entity_builders.h>
 
+#include <yt/yt/core/actions/current_invoker.h>
+#include <yt/yt/core/actions/invoker.h>
+
 #include <yt/yt/core/concurrency/scheduler_api.h>
 #include <yt/yt/core/concurrency/thread_pool_poller.h>
 
@@ -204,7 +207,7 @@ public:
             SawNoPartition = true;
         }
         SawNullClientsCache = !context->ClientsCache;
-        SawNullInvoker = !context->Invoker;
+        SawSerializedInvoker = context->Invoker && context->Invoker->IsSerialized();
         SawNullPrimaryClient = !context->RetryableClient;
         SawComputationSpec = context->ComputationSpec &&
             context->ComputationSpec->ProcessingFunction ==
@@ -216,6 +219,15 @@ public:
     void Init(const IRuntimeInitContextPtr& context) override
     {
         SawSameInitContext = context == ConstructorContext->InitContext;
+
+        auto invoker = ConstructorContext->Invoker;
+        THROW_ERROR_EXCEPTION_UNLESS(invoker, "Missing companion process function invoker");
+        auto callback = BIND([invoker] {
+            return GetCurrentInvoker() == invoker;
+        })
+            .AsyncVia(invoker)
+            .Run();
+        RanOnContextInvoker = NConcurrency::WaitFor(callback.WithTimeout(TDuration::Seconds(5))).ValueOrThrow();
         ++InitCount;
     }
 
@@ -225,7 +237,8 @@ public:
     static bool SawEnabledProfiler;
     static bool SawNoPartition;
     static bool SawNullClientsCache;
-    static bool SawNullInvoker;
+    static bool SawSerializedInvoker;
+    static bool RanOnContextInvoker;
     static bool SawNullPrimaryClient;
     static bool SawComputationSpec;
     static bool SawSameInitContext;
@@ -240,7 +253,8 @@ bool TUnittestContextConstructorFunction::SawStatusProfiler = false;
 bool TUnittestContextConstructorFunction::SawEnabledProfiler = false;
 bool TUnittestContextConstructorFunction::SawNoPartition = false;
 bool TUnittestContextConstructorFunction::SawNullClientsCache = false;
-bool TUnittestContextConstructorFunction::SawNullInvoker = false;
+bool TUnittestContextConstructorFunction::SawSerializedInvoker = false;
+bool TUnittestContextConstructorFunction::RanOnContextInvoker = false;
 bool TUnittestContextConstructorFunction::SawNullPrimaryClient = false;
 bool TUnittestContextConstructorFunction::SawComputationSpec = false;
 bool TUnittestContextConstructorFunction::SawSameInitContext = false;
@@ -816,7 +830,8 @@ TEST_F(TProcessBatchTest, ContextConstructorRunsBeforeInit)
     TUnittestContextConstructorFunction::SawEnabledProfiler = false;
     TUnittestContextConstructorFunction::SawNoPartition = false;
     TUnittestContextConstructorFunction::SawNullClientsCache = false;
-    TUnittestContextConstructorFunction::SawNullInvoker = false;
+    TUnittestContextConstructorFunction::SawSerializedInvoker = false;
+    TUnittestContextConstructorFunction::RanOnContextInvoker = false;
     TUnittestContextConstructorFunction::SawNullPrimaryClient = false;
     TUnittestContextConstructorFunction::SawComputationSpec = false;
     TUnittestContextConstructorFunction::SawSameInitContext = false;
@@ -831,7 +846,8 @@ TEST_F(TProcessBatchTest, ContextConstructorRunsBeforeInit)
     EXPECT_TRUE(TUnittestContextConstructorFunction::SawEnabledProfiler);
     EXPECT_TRUE(TUnittestContextConstructorFunction::SawNoPartition);
     EXPECT_TRUE(TUnittestContextConstructorFunction::SawNullClientsCache);
-    EXPECT_TRUE(TUnittestContextConstructorFunction::SawNullInvoker);
+    EXPECT_TRUE(TUnittestContextConstructorFunction::SawSerializedInvoker);
+    EXPECT_TRUE(TUnittestContextConstructorFunction::RanOnContextInvoker);
     EXPECT_TRUE(TUnittestContextConstructorFunction::SawNullPrimaryClient);
     EXPECT_TRUE(TUnittestContextConstructorFunction::SawComputationSpec);
     EXPECT_TRUE(TUnittestContextConstructorFunction::SawSameInitContext);
