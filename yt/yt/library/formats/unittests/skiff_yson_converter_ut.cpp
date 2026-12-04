@@ -229,6 +229,47 @@ TEST(TYsonSkiffConverterTest, SimpleTypes)
         "\"var_int32\", \"var_int64\", \"yson32\", got \"string32\"");
 }
 
+TEST(TYsonSkiffConverterTest, RejectsWrongLengthTzDatetimePayloads)
+{
+    const auto logicalType = TzDatetime();
+    const auto schema = CreateTupleSchema({
+        CreateSimpleTypeSchema(EWireType::Uint32),
+        CreateSimpleTypeSchema(EWireType::Uint16),
+    });
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, schema, R"("abcde")"),
+        "Invalid length of TzType<unsigned int>: 5");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ConvertYsonHex(logicalType, schema, R"("abcdefg")"),
+        "Invalid length of TzType<unsigned int>: 7");
+
+    for (auto hex : {"000000", "00000000", "0000000001"}) {
+        SCOPED_TRACE(hex);
+        EXPECT_THROW_WITH_SUBSTRING(
+            ConvertHexToTextYson(logicalType, schema, hex),
+            "Premature end of stream while parsing Skiff");
+    }
+}
+
+TEST(TYsonSkiffConverterTest, RejectsInvalidTzTupleChildren)
+{
+    const TComplexTypeFieldDescriptor field("datetime", TzDatetime());
+    const auto timeValueSchema = CreateSimpleTypeSchema(EWireType::Uint32);
+    const auto tzIdSchema = CreateSimpleTypeSchema(EWireType::Uint16);
+    const auto signedTzIdSchema = CreateSimpleTypeSchema(EWireType::Int16);
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateYsonToSkiffConverter(field, CreateTupleSchema({timeValueSchema})),
+        R"(Wire type "tuple" must have two children, got 1)");
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateYsonToSkiffConverter(field, CreateTupleSchema({timeValueSchema, tzIdSchema, tzIdSchema})),
+        R"(Wire type "tuple" must have two children, got 3)");
+    EXPECT_THROW_WITH_SUBSTRING(
+        CreateYsonToSkiffConverter(field, CreateTupleSchema({timeValueSchema, signedTzIdSchema})),
+        R"(Second child must have wire type "uint16", got "int16")");
+}
+
 TEST(TYsonSkiffConverterTest, Yson32)
 {
     CHECK_BIDIRECTIONAL_CONVERSION(
