@@ -576,6 +576,27 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
         sync_mount_table("//tmp/t")
 
     @authors("ponasenko-rs")
+    def test_serialization_state_leak_with_exclusive_locks_on_per_row_enabled(self):
+        sync_create_cells(1)
+
+        create_dynamic_table(
+            "//tmp/t",
+            schema=[
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "a", "type": "int64", "lock": "la"},
+            ],
+            serialization_type="per_row")
+        sync_mount_table("//tmp/t")
+
+        tx = start_transaction(type="tablet")
+        insert_rows("//tmp/t", [{"key": 0, "a": 0}], update=True, tx=tx)
+        commit_transaction(tx)
+
+        tablet_id = get("//tmp/t/@tablets/0/tablet_id")
+        orchid = self._find_tablet_orchid(get_tablet_leader_address(tablet_id), tablet_id)
+        assert len(orchid["serialization_state_keys_sample"]) == 0
+
+    @authors("ponasenko-rs")
     @pytest.mark.parametrize("key_count", [1, 10, 5000])
     def test_per_row_sequencer_with_shared_write_locks(self, key_count):
         sync_create_cells(1)
