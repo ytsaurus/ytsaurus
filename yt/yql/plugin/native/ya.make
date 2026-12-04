@@ -20,6 +20,12 @@ PEERDIR(
     library/cpp/resource
     library/cpp/yson
     library/cpp/yson/node
+    library/cpp/malloc/system
+    yt/cpp/mapreduce/client
+    yt/cpp/mapreduce/common
+    yt/yt/client
+    yt/yt/library/program
+    yt/yt/library/profiling
     yql/essentials/ast
     yql/essentials/core
     yql/essentials/core/facade
