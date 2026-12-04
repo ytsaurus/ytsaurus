@@ -293,7 +293,8 @@ struct IStrategy
     virtual TFuture<void> ValidateOperationPoolPermissions(
         const IOperation* operation,
         const std::string& user,
-        NYTree::EPermissionSet permissions) = 0;
+        NYTree::EPermissionSet permissions,
+        const TPoolPermissionValidationFilter& filter) = 0;
 
     virtual void ValidatePoolLimitsOnPoolChange(
         IOperation* operation,

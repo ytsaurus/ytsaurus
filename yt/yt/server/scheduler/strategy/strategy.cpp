@@ -774,19 +774,25 @@ public:
     TFuture<void> ValidateOperationPoolPermissions(
         const IOperation* operation,
         const std::string& user,
-        EPermissionSet permissions) override
+        EPermissionSet permissions,
+        const TPoolPermissionValidationFilter& filter) override
     {
         auto operationId = operation->GetId();
 
         std::vector<TFuture<void>> futures;
         const auto& state = GetOperationState(operationId);
         for (const auto& [treeId, poolName] : state->TreeIdToPoolNameMap()) {
-            if (auto tree = GetTree(treeId)) {
+            if (auto tree = GetTree(treeId); filter.Matches(tree)) {
                 futures.push_back(tree->ValidateOperationPoolPermissions(
                     operationId,
                     user,
                     permissions));
             }
+        }
+
+        if (futures.empty()) {
+            return MakeFuture(TError("No operation pool trees are eligible for permission validation")
+                .With("operation_id", operationId));
         }
 
         return AllSucceeded(futures);

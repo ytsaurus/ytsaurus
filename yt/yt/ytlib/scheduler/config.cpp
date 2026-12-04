@@ -3279,6 +3279,22 @@ bool TOperationRuntimeParametersUpdate::IsAllowedForPoolManagers() const
     return true;
 }
 
+std::optional<THashSet<std::string>> TOperationRuntimeParametersUpdate::ComputePoolTreeIdsForPermissionValidation() const
+{
+    YT_VERIFY(IsAllowedForPoolManagers());
+
+    if (Weight || SchedulingTagFilter || ControllerAgentTag || SchedulingOptionsPerPoolTree.empty()) {
+        return std::nullopt;
+    }
+
+    THashSet<std::string> treeIds;
+    treeIds.reserve(SchedulingOptionsPerPoolTree.size());
+    for (const auto& [treeId, _] : SchedulingOptionsPerPoolTree) {
+        treeIds.insert(treeId);
+    }
+    return treeIds;
+}
+
 EPermissionSet TOperationRuntimeParametersUpdate::GetRequiredPermissions() const
 {
     auto requiredPermissions = EPermissionSet(EPermission::Manage);
