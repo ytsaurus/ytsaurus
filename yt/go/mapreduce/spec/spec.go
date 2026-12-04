@@ -79,6 +79,10 @@ type UserScript struct {
 	Monitoring             map[string]any `yson:"monitoring,omitempty"`
 	EnableGpuCheck         *bool          `yson:"enable_gpu_check,omitempty"`
 
+	// CustomStatisticsCountLimit limits the number of unique custom statistic paths per job.
+	// Valid values range from 1 to 1024. The server defaults to 128 when this field is nil.
+	CustomStatisticsCountLimit *int `yson:"custom_statistics_count_limit,omitempty"`
+
 	// Following fields are used only in vanilla operations.
 	JobCount         int           `yson:"job_count,omitempty"`
 	OutputTablePaths []ypath.YPath `yson:"output_table_paths,omitempty"`
