@@ -45,6 +45,7 @@ void TComputationRuntimeContext::RefreshEpochState(
     NYTree::IMapNodePtr dynamicParametersNode,
     std::optional<TUniqueSeqNo> epochUniqueSeqNo)
 {
+    OutputSystemTimestampProvider_ = {};
     WatermarkState_ = std::move(watermarkState);
     const auto& node = dynamicParametersNode ? dynamicParametersNode : EmptyDynamicParametersNode_;
     if (DynamicParametersNode_ != node) {
@@ -85,6 +86,25 @@ TWatermarkStatePtr TComputationRuntimeContext::GetEpochWatermarkState() const
 TSystemTimestamp TComputationRuntimeContext::GetCurrentTimestamp() const
 {
     return GetEpochWatermarkState()->GetCurrentTimestamp();
+}
+
+void TComputationRuntimeContext::SetOutputSystemTimestampProvider(TOutputSystemTimestampProvider provider)
+{
+    OutputSystemTimestampProvider_ = std::move(provider);
+}
+
+TSystemTimestamp TComputationRuntimeContext::GetOutputSystemTimestamp() const
+{
+    if (const auto* timestamp = std::get_if<TSystemTimestamp>(&OutputSystemTimestampProvider_)) {
+        return *timestamp;
+    }
+
+    if (const auto* provider = std::get_if<TCallback<TSystemTimestamp()>>(&OutputSystemTimestampProvider_); provider && *provider) {
+        return (*provider)();
+    }
+
+    THROW_ERROR_EXCEPTION("The output system timestamp is unavailable outside Process or for this computation mode")
+        .With("computation_class_name", Spec_->ComputationClassName);
 }
 
 TUniqueSeqNo TComputationRuntimeContext::GetEpochUniqueSeqNo() const

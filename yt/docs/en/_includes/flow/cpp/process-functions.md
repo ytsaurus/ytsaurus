@@ -81,7 +81,7 @@ classDiagram
 - `IKeyedBatchProcessFunction` — processes by key using group-by, for keyed modes (swift map and transform). The worker groups the epoch’s input by key and calls `ProcessKey` for each key:
     - `ProcessKey(input, output, context)` — handles all input for a single key (messages, timers, and visits together). It’s no-op by default. Override it when your logic relies on the entire key batch at once (for example, to reconcile messages and timers via the key’s shared state).
 - `ISyncProcessFunction` — an optional mix-in for functions that commit side effects in a separate sync phase at the end of the epoch. You inherit it in addition to the granularity interface:
-    - `Sync(transaction, context)` — commits side effects in the `transaction`. The `context` gives access to runtime accessors. You must implement this method. It’s called only by a `Computation` adapter that has a sync phase — among the built-in adapters, that’s `TProcessFunctionComputation` (transform) and `TProcessFunctionTransformOrderedSourceComputation` (ordered source). The spec validation checks this match: you can’t attach a function with `Sync` to a `Computation` without a sync phase.
+    - `Sync(transaction, context)` — commits side effects in the `transaction`. The `context` gives access to runtime accessors. You must implement this method. It’s called only by a `Computation` adapter that has a sync phase — among the built-in adapters, that’s `TProcessFunctionComputation` (transform) and `TProcessFunctionTransformOrderedSourceComputation` (ordered source), and `TSwiftStableBatchSourceComputation`. The spec validation checks this match: you can’t attach a function with `Sync` to a `Computation` without a sync phase.
 
 In `Process` (`IBatchProcessFunction`) and `ProcessKey`, the `output` doesn’t have parent messages set — you must set them yourself via `output->SetParents(...)`. In the element-wise methods of `IProcessFunction` (`ProcessMessage`, `ProcessTimer`, `ProcessVisit`), they’re already set for the corresponding entity.
 
@@ -151,7 +151,7 @@ public:
 };
 ```
 
-`IProcessFunction` (one output per message) and `IKeyedBatchProcessFunction` are supported too: source messages have one key, the partition key, so `ProcessKey` gets the whole read. A function with `ISyncProcessFunction` can't run on this adapter. For a full example, see [tests/swift_stable_batch_source]({{source-root}}/yt/yt/flow/tests/swift_stable_batch_source).
+`IProcessFunction` (one output per message) and `IKeyedBatchProcessFunction` are supported too: source messages have one key, the partition key, so `ProcessKey` gets the whole read. A function with `ISyncProcessFunction` can persist side effects in the same epoch transaction as the read group metadata. Replaying a committed group can repeat `Process` and `Sync`. When `Process` runs, it receives the saved output system timestamp. `Sync` can run without a preceding `Process` call in that epoch, for example when `skip_if_expression` filters out every input. User writes must handle replay, for example by upserting with a stable key or deduplicating repeated appends. For a full example, see [tests/swift_stable_batch_source]({{source-root}}/yt/yt/flow/tests/swift_stable_batch_source).
 
 ## IRuntimeContext
 
@@ -160,6 +160,7 @@ public:
 | Method | Description |
 | --- | --- |
 | `GetWatermark(streamId)` / `GetInputEventWatermark()` | Event-time [watermarks](../../../flow/concepts/glossary.md#timestamps-and-watermarks) |
+| `GetOutputSystemTimestamp()` | Common `SystemTimestamp` of the current call's output messages; see below |
 | `GetSpec()` / `GetStreamSpecs()` / `GetKeySchema()` | Spec and stream schemas |
 | `MakeOutputMessageBuilder(streamId)` | Output message builder |
 | `ConvertToOutputMessage(message, streamId)` | Converts a message to the output stream’s schema |
@@ -168,6 +169,12 @@ public:
 | `MakeTimer(key, streamId, trigger, event)` | Creates a [timer](../../../flow/concepts/glossary.md#timer) |
 | `GetThrottlerOrThrow(throttlerId)` | Gets a distributed throttler |
 | `TryGetThrottler(throttlerId)` | Same, but returns `nullptr` if the throttler is not declared |
+
+`GetOutputSystemTimestamp()` is available during `Process` in transform mode, Swift stable batch source mode, and transform ordered source mode without `read_delays`. It returns the timestamp that the framework assigns to all outputs of that call, including on replay. In Swift stable batch source mode, the getter waits only if timestamp generation has not completed. User processing overlaps generation until the getter is called or the framework assigns timestamps to outputs. Other modes, companion execution, `Sync`, and access after `Process` returns throw an exception. `GetCurrentTimestamp()` retains its meaning: the controller's current timestamp, which can differ from the output timestamp.
+
+In a function graph, the getter exposes the host computation's output timestamp; metadata on internal graph streams follows the graph's existing rules. 
+
+A function can remember this timestamp during `Process` and persist its records in `Sync`. To collect those records using a system GC watermark, remove only records with a timestamp strictly below the watermark; delivering that watermark to a custom table must be arranged separately.
 
 ### Measuring part of an epoch {#epoch-part-tracing}
 

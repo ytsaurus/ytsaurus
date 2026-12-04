@@ -11,11 +11,15 @@
 
 #include <yt/yt/client/table_client/public.h>
 
+#include <yt/yt/core/actions/callback.h>
+
 #include <library/cpp/yt/memory/ref_counted.h>
 
 #include <library/cpp/yt/misc/enum.h>
 #include <library/cpp/yt/misc/guid.h>
 #include <library/cpp/yt/misc/strong_typedef.h>
+
+#include <variant>
 
 namespace NYT::NFlow {
 namespace NDistributedThrottler {
@@ -96,6 +100,9 @@ DECLARE_REFCOUNTED_TYPE(TVersionedFlowCoreTarget);
 
 // Essentially a unix timestamp (in seconds).
 YT_DEFINE_STRONG_TYPEDEF(TSystemTimestamp, ui64);
+
+using TOutputSystemTimestampProvider = std::variant<std::monostate, TSystemTimestamp, TCallback<TSystemTimestamp()>>;
+
 YT_DEFINE_STRONG_TYPEDEF(TUniqueSeqNo, ui64);
 
 static constexpr auto InfinitySystemTimestamp = TSystemTimestamp(0xffffffffffffffff);

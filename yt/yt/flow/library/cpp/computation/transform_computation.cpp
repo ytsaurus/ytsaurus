@@ -308,6 +308,7 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
                     task->Processor->ResultHandler(task, outputCollector->SetParents({}, {task->RootTimer}, {}));
                 });
             }
+            OutputSystemTimestampProvider_ = now;
             DoProcess(inputContext, outputCollector->SetParents(inputContext->GetMessages(), inputContext->GetTimers(), inputContext->GetVisits()));
             processResult = outputCollector->CollectResult();
             // A result is work of the epoch but not a lineage input: its outputs count against the firing of its root timer.

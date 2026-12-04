@@ -355,6 +355,11 @@ public:
         return Outer_->GetComputationTracer();
     }
 
+    TSystemTimestamp GetOutputSystemTimestamp() const override
+    {
+        return Outer_->GetOutputSystemTimestamp();
+    }
+
     NConcurrency::IThroughputThrottlerPtr GetThrottlerOrThrow(const TThrottlerId& throttlerId) override
     {
         return Outer_->GetThrottlerOrThrow(throttlerId);
