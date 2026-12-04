@@ -404,6 +404,8 @@ public:
             ColumnEvaluator_,
             RowBuffer_);
 
+        bool rowAffectedByWatermark = watermarkTimestamp > MinTimestamp;
+
         auto rowMaxDataTtl = ComputeRowMaxDataTtl();
 
         // Scan through input values.
@@ -471,10 +473,15 @@ public:
                 }
 
                 // Adjust safety limit by MinDataVersions.
-                if (std::distance(ColumnValues_.begin(), retentionBeginIt) > Config_->MinDataVersions) {
-                    retentionBeginIt -= Config_->MinDataVersions;
-                } else {
-                    retentionBeginIt = ColumnValues_.begin();
+                // NB: Watermark is functionally a delete timestamp for the versions it
+                // marks: rows affected by the watermark ignore MinDataVersions and may
+                // be deleted entirely. Rows unaffected by the watermark keep the floor.
+                if (!rowAffectedByWatermark) {
+                    if (std::distance(ColumnValues_.begin(), retentionBeginIt) > Config_->MinDataVersions) {
+                        retentionBeginIt -= Config_->MinDataVersions;
+                    } else {
+                        retentionBeginIt = ColumnValues_.begin();
+                    }
                 }
 
                 // Compute retention limit by MaxDataVersions and MaxDataTtl.
