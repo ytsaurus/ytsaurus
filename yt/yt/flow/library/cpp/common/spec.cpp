@@ -18,12 +18,15 @@
 
 #include <yt/yt/core/concurrency/config.h>
 #include <yt/yt/core/misc/configurable_singleton_def.h>
+#include <yt/yt/core/misc/topological_ordering.h>
 #include <yt/yt/core/rpc/config.h>
 #include <yt/yt/core/yson/consumer.h>
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 
 #include <library/cpp/iterator/concatenate.h>
+
+#include <util/generic/bitops.h>
 
 #include <algorithm>
 #include <cmath>
@@ -505,6 +508,42 @@ void TKeyCountPartitioningSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool TComputationSpec::UsesRangePartitioning() const
+{
+    return SourceStreams.empty() && (!InputStreamIds.empty() || !KeyVisitorStreams.empty());
+}
+
+void TComputationSpec::ValidateRangePartitioning() const
+{
+    if (!UsesRangePartitioning()) {
+        return;
+    }
+
+    if (GroupBySchema->GetColumnCount() < 1) {
+        THROW_ERROR_EXCEPTION("Range-partitioned computation should have non-empty group-by schema");
+    }
+    const auto& firstColumn = GroupBySchema->Columns()[0];
+    if (!ExperimentalEnableNonUintKey.value_or(ExperimentalEnableNonUintKeyDefault)) {
+        const auto requiredType = SimpleLogicalType(ESimpleLogicalValueType::Uint64);
+        if (*firstColumn.LogicalType() != *requiredType) {
+            THROW_ERROR_EXCEPTION("First column in GroupBySchema is expected to have type %Qv but it has %Qv",
+                *requiredType,
+                *firstColumn.LogicalType());
+        }
+    }
+    if (const auto& expression = firstColumn.Expression()) {
+        static const THashSet<std::string> forbiddenTokens = {
+            "bigb_hash",
+            "%",
+        };
+        for (const auto& token : forbiddenTokens) {
+            if (expression->find(token) != std::string::npos) {
+                THROW_ERROR_EXCEPTION("%Qv is not allowed for usage in expression of the first column", token);
+            }
+        }
+    }
+}
+
 void TComputationSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("computation_class_name", &TThis::ComputationClassName);
@@ -646,6 +685,30 @@ void TComputationSpec::Register(TRegistrar registrar)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::vector<TStreamId> BuildTopologicalStreamOrder(const TComputationSpec& spec)
+{
+    TIncrementalTopologicalOrdering<TStreamId> graph;
+    for (const auto& streamId : spec.InputStreamIds) {
+        graph.AddVertex(streamId);
+    }
+    for (const auto& [streamId, _] : spec.SourceStreams) {
+        graph.AddVertex(streamId);
+    }
+    for (const auto& [streamId, _] : spec.KeyVisitorStreams) {
+        graph.AddVertex(streamId);
+    }
+    for (const auto& [streamId, parentStreams] : spec.StreamsDependency) {
+        for (const auto& parentStreamId : parentStreams) {
+            if (streamId == parentStreamId && spec.TimerStreams.contains(streamId) && spec.AllowTimerSelfDependency) {
+                continue;
+            }
+            graph.AddEdge(parentStreamId, streamId);
+        }
+        graph.AddVertex(streamId);
+    }
+    return graph.GetOrdering();
+}
 
 THashSet<TStreamId> ComputeAllowedInputStreams(
     const THashSet<TStreamId>& allowedOutputStreams,
@@ -1629,6 +1692,32 @@ void TDynamicControllerConnectorSpec::Register(TRegistrar registrar)
 
     registrar.Parameter("orchid_update_period", &TThis::OrchidUpdatePeriod)
         .Default(TDuration::Seconds(1));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TStateCacheConfig::Register(TRegistrar registrar)
+{
+    constexpr int MaxShardCount = 65536;
+
+    registrar.Parameter("uncompressed_cache_shard_count", &TThis::UncompressedCacheShardCount)
+        .Default(16)
+        .InRange(1, MaxShardCount);
+    registrar.Parameter("compressed_cache_shard_count", &TThis::CompressedCacheShardCount)
+        .Default(16)
+        .InRange(1, MaxShardCount);
+
+    registrar.Postprocessor([] (TThis* config) {
+        if (!IsPowerOf2(config->UncompressedCacheShardCount)) {
+            THROW_ERROR_EXCEPTION("\"uncompressed_cache_shard_count\" must be power of two, actual: %v",
+                config->UncompressedCacheShardCount);
+        }
+
+        if (!IsPowerOf2(config->CompressedCacheShardCount)) {
+            THROW_ERROR_EXCEPTION("\"compressed_cache_shard_count\" must be power of two, actual: %v",
+                config->CompressedCacheShardCount);
+        }
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

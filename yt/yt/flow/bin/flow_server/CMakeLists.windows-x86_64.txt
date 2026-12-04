@@ -22,7 +22,7 @@ set_property(TARGET flow_server PROPERTY OUTPUT_NAME
 target_link_libraries(flow_server PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   library-cpp-companion
   library-cpp-computation

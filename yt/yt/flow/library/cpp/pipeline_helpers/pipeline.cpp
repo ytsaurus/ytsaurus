@@ -2,6 +2,7 @@
 
 #include <yt/yt/flow/library/cpp/common/checksum.h>
 #include <yt/yt/flow/library/cpp/common/flow_core_version.h>
+#include <yt/yt/flow/library/cpp/common/supported_features.h>
 
 #include <library/cpp/yt/logging/logger.h>
 
@@ -48,6 +49,27 @@ void SetTargetPipelineState(const TFlowExecuteTarget& target, const TYPath& root
     argument.TargetPipelineState = state;
     FlowExecute(target, root, argument);
 }
+
+namespace {
+
+//! Whether the controller accepts `allow_spec_update_without_stop`; older ones reject it as an
+//! unknown option, and the oldest have no get-supported-features at all.
+bool SupportsSpecUpdateWithoutStop(const TFlowExecuteTarget& target, const TYPath& root)
+{
+    try {
+        // Strings, not the enum: a newer controller may advertise features this runner does not know.
+        auto features = NYTree::ConvertTo<std::vector<std::string>>(
+            FlowExecute(target, root, "get-supported-features", NYson::TYsonString(TStringBuf("{}"))));
+
+        return std::ranges::find(features, FormatEnum(EControllerFeature::SpecUpdateWithoutStop)) != features.end();
+    } catch (const std::exception& ex) {
+        YT_TLOG_INFO("Controller does not report supported features")
+            .With(ex);
+        return false;
+    }
+}
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -406,10 +428,16 @@ void RunPipeline(
                     currentState);
             }
 
+            // Force would also restart the jobs of a pipeline found running again, so ask for it
+            // only where a pause is the state the specs are meant for.
+            bool updateOnPause = currentState == EPipelineState::Paused;
             if (enablePipelineStopOrPause) {
                 const auto desiredState = *graceful
                     ? EPipelineState::Stopped
                     : EPipelineState::Paused;
+                if (currentState != EPipelineState::Unknown) {
+                    updateOnPause = desiredState == EPipelineState::Paused;
+                }
 
                 if (currentState != desiredState && currentState != EPipelineState::Unknown) {
                     if (*graceful) {
@@ -451,7 +479,11 @@ void RunPipeline(
                 TSetPipelineSpecsArg arg;
                 arg.Spec = NYTree::ConvertToNode(spec);
                 arg.DynamicSpec = NYTree::ConvertToNode(dynamicSpec);
-                arg.AllowSpecUpdateOnPause = true;
+                if (SupportsSpecUpdateWithoutStop(target, root)) {
+                    arg.AllowSpecUpdateWithoutStop = updateOnPause;
+                } else {
+                    arg.AllowSpecUpdateOnPause = updateOnPause;
+                }
 
                 // TODO: Enable strict validation later.
                 // arg.ValidateStrict = true;

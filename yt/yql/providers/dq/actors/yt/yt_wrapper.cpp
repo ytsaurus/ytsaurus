@@ -355,6 +355,7 @@ namespace NYql {
             HFunc(TEvReadFile, OnReadFile)
             HFunc(TEvListNode, OnListNode)
             HFunc(TEvSetNode, OnSetNode)
+            HFunc(TEvMultisetAttributesNode, OnMultisetAttributesNode)
             HFunc(TEvGetNode, OnGetNode)
             HFunc(TEvRemoveNode, OnRemoveNode)
             HFunc(TEvCreateNode, OnCreateNode)
@@ -733,6 +734,28 @@ namespace NYql {
             } catch (const std::exception& ex) {
                 if (auto req = request.Lock()) {
                     req->Complete(new TEvSetNodeResponse(requestId, ex));
+                }
+            }
+        }
+
+        void OnMultisetAttributesNode(TEvMultisetAttributesNode::TPtr& ev, const TActorContext& ctx)
+        {
+            auto path = std::get<0>(*ev->Get());
+            auto attributes = std::get<1>(*ev->Get());
+            auto options = std::get<2>(*ev->Get());
+            auto requestId = ev->Get()->RequestId;
+            auto request = NewRequest<TRequest>(requestId, ev->Sender, ctx);
+
+            try {
+                YT_UNUSED_FUTURE(Client->MultisetAttributesNode(path, attributes, options)
+                    .Apply(BIND([=] (const TErrorOr<void>& result) {
+                        if (auto req = request.Lock()) {
+                            req->Complete(new TEvMultisetAttributesNodeResponse(requestId, result));
+                        }
+                    })));
+            } catch (const std::exception& ex) {
+                if (auto req = request.Lock()) {
+                    req->Complete(new TEvMultisetAttributesNodeResponse(requestId, ex));
                 }
             }
         }

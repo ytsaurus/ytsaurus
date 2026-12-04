@@ -2,11 +2,34 @@ package dq
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yt"
 )
+
+func (c *Controller) coordinatorDir(alias string) ypath.Path {
+	return c.root.Child(alias).Child("coordinator")
+}
+
+func (c *Controller) prepareCoordinatorDir(ctx context.Context, alias string) error {
+	dir := c.coordinatorDir(alias)
+	_, err := c.ytc.CreateNode(ctx, dir, yt.NodeMap, &yt.CreateNodeOptions{
+		IgnoreExisting: true,
+		Attributes: map[string]any{
+			"opaque": true,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create DQ coordinator directory %q: %w", dir, err)
+	}
+	// IgnoreExisting does not update attributes of an existing node.
+	if err := c.ytc.SetNode(ctx, dir.Attr("opaque"), true, nil); err != nil {
+		return fmt.Errorf("failed to make DQ coordinator directory %q opaque: %w", dir, err)
+	}
+	return nil
+}
 
 type runtimePaths struct {
 	StderrTable ypath.Path

@@ -7,14 +7,27 @@ import (
 type Config struct {
 	DefaultBinaryCypressPath *ypath.Path `yson:"default_binary_cypress_path"`
 	DefaultYTPrefix          *ypath.Path `yson:"default_yt_prefix"`
-	DefaultYTUser            *string     `yson:"default_yt_user"`
+
+	Credentials []CredentialsConfig `yson:"credentials"`
+
+	// Empty lists allow arbitrary user paths. Controller defaults are trusted.
+	// Allowed subtrees, including links inside them, must be managed by trusted owners.
+	AllowedFilePathPrefixes  []string `yson:"allowed_file_path_prefixes"`
+	AllowedLayerPathPrefixes []string `yson:"allowed_layer_path_prefixes"`
 
 	EnableDiscoveryHealthCheck *bool `yson:"enable_discovery_health_check"`
 
 	DefaultRuntimeDataPath *ypath.Path `yson:"default_runtime_data_path"`
 	EnableRuntimeData      *bool       `yson:"enable_runtime_data"`
 
-	DefaultSpeclet *Speclet `yson:"default_speclet"`
+	DefaultSpeclet map[string]any `yson:"default_speclet,omitempty"`
+}
+
+type CredentialsConfig struct {
+	ID       string   `yson:"id"`
+	User     string   `yson:"user"`
+	TokenEnv string   `yson:"token_env"`
+	Clusters []string `yson:"clusters"`
 }
 
 const (
@@ -54,12 +67,5 @@ func (c *Config) DefaultYTPrefixOrDefault() ypath.Path {
 	if c.DefaultYTPrefix != nil {
 		return *c.DefaultYTPrefix
 	}
-	return ypath.Path("//home/yql/dq_v2")
-}
-
-func (c *Config) DefaultYTUserOrDefault() string {
-	if c.DefaultYTUser != nil {
-		return *c.DefaultYTUser
-	}
-	return "yql_agent"
+	return ""
 }

@@ -521,7 +521,7 @@ void EnrichFromDockerImage(
         return layers;
     };
 
-    auto enrichFromDockerImage = [&] (TVolumePtr& rootVolume, bool isSidecar) {
+    auto enrichFromDockerImage = [&] (const TVolumePtr& rootVolume, bool isSidecar) {
         if (!isSidecar && spec->DockerImage) {
             NYT::NControllerAgent::NControllers::TDockerImageSpec dockerImage(*spec->DockerImage, config->DockerRegistry);
 
@@ -546,6 +546,7 @@ void EnrichFromDockerImage(
                         THROW_ERROR_EXCEPTION("Docker image %Qv sets an invalid environment variable %Qv", dockerImage.GetDockerImage(), key)
                             .With(ex);
                     }
+
                     // The image env is carried in its own channel so that the job proxy
                     // applies it verbatim, without $(...)-pattern substitution, as docker does.
                     // The image must not override the cluster-wide environment (e.g. HOME and TMPDIR pointing to the sandbox).
@@ -1132,6 +1133,7 @@ void ValidateAndEnrichVolumeSpec(
     TNonNullPtr<NScheduler::TUserJobSpec> providedSpec)
 {
     ValidateProvidedVolumeMountsSpec(providedSpec);
+
     // DockerImageEnvironment is derived from the docker image config during enrichment;
     // user-supplied entries would bypass environment name validation and, once
     // present, survive the emplace below and override the image values.

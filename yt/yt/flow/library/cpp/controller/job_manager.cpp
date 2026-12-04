@@ -4,15 +4,20 @@
 #include "job_balancer.h"
 #include "job_balancer_common.h"
 #include "job_manager.h"
+#include "partition_traverse.h"
 #include "state_manager.h"
 #include "yt_connector.h"
 
+#include <yt/yt/flow/library/cpp/common/computation.h>
 #include <yt/yt/flow/library/cpp/common/computation_controller.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/init_context.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/resource_controller.h>
 #include <yt/yt/flow/library/cpp/common/resource_manager.h>
+#include <yt/yt/flow/library/cpp/common/sink_controller.h>
+#include <yt/yt/flow/library/cpp/common/source_controller.h>
 #include <yt/yt/flow/library/cpp/common/state.h>
 #include <yt/yt/flow/library/cpp/common/trigger_condition.h>
 
@@ -44,6 +49,94 @@ constinit const auto Logger = ControllerLogger;
 
 //! This is the "infinity" value that we report to the LastPartitionOkTime metrics if the job had never been seen in "OK" state.
 static constexpr TDuration LastPartitionOkTimeInf = TDuration::Minutes(30);
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+void CreateSources(
+    NPartitioning::TComputationConnectorControllers* connectors,
+    const TComputationControllerContextPtr& context,
+    const TComputationSpecPtr& spec,
+    const TDynamicComputationSpecPtr& dynamicSpec)
+{
+    for (const auto& [streamId, sourceSpec] : spec->SourceStreams) {
+        auto dynamicSourceSpec = GetOrDefault(dynamicSpec->SourceStreams, streamId, New<TDynamicSourceSpec>());
+        auto sourceContext = New<TSourceControllerContext>();
+        static_cast<TComputationControllerContextBase&>(*sourceContext) = *context;
+        sourceContext->SourceStreamId = streamId;
+        sourceContext->SourceSpec = sourceSpec;
+        sourceContext->Profiler = sourceContext->Profiler.WithPrefix("/source").WithTag("stream_id", streamId.Underlying());
+        sourceContext->StatusProfiler = sourceContext->StatusProfiler->WithPrefix(Format("/sources/%v", streamId));
+        auto profilers = New<NPartitioning::TSourceGroupProfilers>(sourceContext->StatusProfiler->WithPrefix("/groups"));
+        sourceContext->GetGroupProfiler = BIND(&NPartitioning::TSourceGroupProfilers::Get, profilers);
+        connectors->SourceGroupProfilers.emplace(streamId, std::move(profilers));
+        sourceContext->Logger = sourceContext->Logger.WithTag("SourceStreamId", streamId);
+        auto dynamicSourceContext = New<TDynamicSourceControllerContext>();
+        dynamicSourceContext->DynamicSourceSpec = dynamicSourceSpec;
+        auto controller = TRegistry::Get()->CreateSourceController(sourceContext, dynamicSourceContext);
+        EmplaceOrCrash(connectors->Sources, streamId, controller);
+        for (const auto& [_, resource] : context->StaticResources) {
+            resource->GetCancelableContext()->PropagateTo(controller->GetCancelableContext());
+        }
+    }
+}
+
+void CreateSinks(
+    NPartitioning::TComputationConnectorControllers* connectors,
+    const TComputationControllerContextPtr& context,
+    const TComputationSpecPtr& spec,
+    const TDynamicComputationSpecPtr& dynamicSpec)
+{
+    for (const auto& [sinkId, sinkSpec] : spec->Sinks) {
+        auto dynamicSinkSpec = GetOrDefault(dynamicSpec->Sinks, sinkId, New<TDynamicSinkSpec>());
+        auto sinkContext = New<TSinkControllerContext>();
+        static_cast<TComputationControllerContextBase&>(*sinkContext) = *context;
+        sinkContext->SinkId = sinkId;
+        sinkContext->SinkSpec = sinkSpec;
+        sinkContext->Profiler = sinkContext->Profiler.WithPrefix("/sink").WithTag("sink_id", sinkId.Underlying());
+        sinkContext->StatusProfiler = sinkContext->StatusProfiler->WithPrefix(Format("/sinks/%v", sinkId));
+        sinkContext->Logger = sinkContext->Logger.WithTag("SinkId", sinkId);
+        auto dynamicSinkContext = New<TDynamicSinkControllerContext>();
+        dynamicSinkContext->DynamicSinkSpec = dynamicSinkSpec;
+        auto controller = TRegistry::Get()->CreateSinkController(sinkContext, dynamicSinkContext);
+        EmplaceOrCrash(connectors->Sinks, sinkId, controller);
+        for (const auto& [_, resource] : context->StaticResources) {
+            resource->GetCancelableContext()->PropagateTo(controller->GetCancelableContext());
+        }
+    }
+}
+
+void InitConnectors(const NPartitioning::TComputationConnectorControllers& connectors, const IInitContextPtr& initContext)
+{
+    for (const auto& [streamId, source] : connectors.Sources) {
+        auto sourceInitContext = initContext->WithPrefix(Format("%v/%v", SourcesStateNameSegment, streamId));
+        // Changing the source identity starts a fresh state under the new partition key namespace.
+        if (auto identity = source->GetSourceIdentity(); !identity.empty()) {
+            sourceInitContext = sourceInitContext->WithPrefix(identity);
+        }
+        source->Init(std::move(sourceInitContext));
+    }
+    for (const auto& [sinkId, sink] : connectors.Sinks) {
+        sink->Init(initContext->WithPrefix(Format("%v/%v", SinksStateNameSegment, sinkId)));
+    }
+}
+
+void ReconfigureConnectors(const NPartitioning::TComputationConnectorControllers& connectors, const TDynamicComputationControllerContextPtr& context)
+{
+    for (const auto& [streamId, source] : connectors.Sources) {
+        auto dynamicSourceContext = New<TDynamicSourceControllerContext>();
+        dynamicSourceContext->DynamicSourceSpec = GetOrDefault(context->DynamicComputationSpec->SourceStreams, streamId, New<TDynamicSourceSpec>());
+        source->Reconfigure(dynamicSourceContext);
+    }
+    for (const auto& [sinkId, sink] : connectors.Sinks) {
+        auto dynamicSinkContext = New<TDynamicSinkControllerContext>();
+        dynamicSinkContext->DynamicSinkSpec = GetOrDefault(context->DynamicComputationSpec->Sinks, sinkId, New<TDynamicSinkSpec>());
+        sink->Reconfigure(dynamicSinkContext);
+    }
+}
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -110,6 +203,13 @@ public:
                     .WithGlobal());
             context->StatusProfiler = Context_->StatusProfiler->WithPrefix(Format("/computation_controllers/%v", computationId.Underlying()));
             context->Logger = Logger().WithTag("ComputationId", computationId);
+            SourceWatermarkDiagnostics_.emplace(
+                computationId,
+                TSourceWatermarkDiagnostics{
+                    .Sensors = NProfiling::TSensorsOwner(context->Profiler),
+                    .Logger = context->Logger,
+                    .IdleStall = context->StatusProfiler->ErrorState("/idle_partitions_watermark_stall"),
+                });
             context->ClientsCache = Context_->ClientsCache;
             context->PipelinePath = Context_->PipelinePath;
             context->Invoker = Context_->MainCycleInvoker;
@@ -129,6 +229,9 @@ public:
             YT_TLOG_INFO("Creating controller")
                 .With("ComputationId", computationId);
             try {
+                auto& connectors = Connectors_[computationId];
+                CreateSources(&connectors, context, spec, dynamicSpec);
+                CreateSinks(&connectors, context, spec, dynamicSpec);
                 auto controller = TRegistry::Get()->CreateComputationController(context, dynamicContext);
                 ComputationControllers_[computationId] = controller;
                 for (const auto& [_, resource] : context->StaticResources) {
@@ -139,6 +242,7 @@ public:
                 }
                 auto initContext = StateManager_->CreateContext(computationId);
                 controller->Init(initContext);
+                InitConnectors(connectors, initContext);
             } catch (const std::exception& ex) {
                 THROW_ERROR_EXCEPTION("Failed to create computation controller")
                     .With("computation_id", computationId)
@@ -148,8 +252,11 @@ public:
 
         PartitioningCoordinator_ = New<NPartitioning::TPartitioningCoordinator>(
             ComputationControllers_,
+            Connectors_,
             Spec_,
             StateManager_->CreatePartitioningContext(),
+            StateManager_->GetUnclaimedLegacyPartitioningStates(),
+            Context_->VersionProvider,
             Logger(),
             PublicControllerLogger(),
             Profiler_.WithPrefix("/partitioning"),
@@ -240,6 +347,18 @@ public:
                     .With(*error);
             }
         }
+        for (const auto& [computationId, connectors] : Connectors_) {
+            for (const auto& [sourceStreamId, source] : connectors.Sources) {
+                if (auto error = source->GetStatus()) {
+                    return TError("Source controller %Qv of computation %Qv stopped", sourceStreamId, computationId).With(*error);
+                }
+            }
+            for (const auto& [sinkId, sink] : connectors.Sinks) {
+                if (auto error = sink->GetStatus()) {
+                    return TError("Sink controller %Qv of computation %Qv stopped", sinkId, computationId).With(*error);
+                }
+            }
+        }
         for (const auto& [resourceId, status] : ResourceManager_->CollectResourceStatuses()) {
             if (!status->LoadError.IsOK()) {
                 return TError("Controller resource %Qv stopped",
@@ -285,6 +404,7 @@ public:
                 dynamicContext->DynamicComputationSpec = New<TDynamicComputationSpec>();
             }
             controller->Reconfigure(dynamicContext);
+            ReconfigureConnectors(GetOrCrash(Connectors_, computationId), dynamicContext);
         }
 
         for (auto& [resourceId, entry] : ResourceControllers_) {
@@ -306,6 +426,40 @@ public:
             auto dynamicContext = New<TDynamicResourceControllerContext>();
             dynamicContext->DynamicResourceSpec = std::move(dynamicResourceSpec);
             entry.Controller->Reconfigure(dynamicContext);
+        }
+    }
+
+    void UpdatePartitionStatuses(const TFlowViewPtr& flowView) override
+    {
+        const auto& execution = flowView->State->ExecutionSpec;
+        const auto epoch = execution->GetEpoch();
+        const auto minUpdateTime = TInstant::Now() - execution->DynamicPipelineSpec->GetValue()->JobManager->LostJobTimeout;
+        THashMap<TComputationId, IComputationController::TPartitionStatuses> computationStatuses;
+        THashMap<TComputationId, THashMap<TSinkId, TSinkPartitionStatuses>> sinkStatuses;
+        for (const auto& [partitionId, partition] : execution->Layout->Partitions) {
+            if (!partition->CurrentJobId) {
+                continue;
+            }
+            const auto& report = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minUpdateTime);
+            if (!report || !report->PartitionStatus || report->IsFinished || !report->Error.IsOK() ||
+                report->JobId != *partition->CurrentJobId || !execution->Layout->Jobs.contains(report->JobId))
+            {
+                continue;
+            }
+            if (report->Epoch == epoch) {
+                computationStatuses[partition->ComputationId].emplace_back(partition, report->PartitionStatus);
+            }
+            if (partition->SourceKey) {
+                for (const auto& [sinkId, payload] : report->PartitionStatus->SinkStatuses) {
+                    sinkStatuses[partition->ComputationId][sinkId].emplace(*partition->SourceKey, TSinkPartitionStatus{.Status = payload});
+                }
+            }
+        }
+        for (const auto& [computationId, controller] : ComputationControllers_) {
+            controller->UpdatePartitionStatuses(GetOrDefaultReference(computationStatuses, computationId));
+            for (const auto& [sinkId, sink] : GetOrCrash(Connectors_, computationId).Sinks) {
+                sink->UpdatePartitionStatuses(GetOrDefaultReference(sinkStatuses[computationId], sinkId));
+            }
         }
     }
 
@@ -337,18 +491,18 @@ public:
                 groupedPartitions[partition->ComputationId].push_back(partitionId);
             }
         }
+        THashMap<TComputationId, TErrorOr<NPartitioning::TSourceProgress>> sourceProgress;
         {
             THashSet<TComputationId> uncoveredComputations;
             for (const auto& [computationId, _] : ComputationControllers_) {
-                if (!PartitioningCoordinator_->IsFullCoverage(
-                    computationId,
-                    groupedPartitions[computationId],
-                    flowView))
-                {
+                const auto& partitions = groupedPartitions[computationId];
+                auto snapshot = PartitioningCoordinator_->ObserveProgress(computationId, partitions, flowView);
+                if (!PartitioningCoordinator_->IsFullCoverage(snapshot.Topology, partitions, flowView)) {
                     YT_TLOG_INFO("Computation does not have full coverage")
                         .With("ComputationId", computationId);
                     uncoveredComputations.insert(computationId);
                 } else {
+                    sourceProgress.emplace(computationId, std::move(snapshot.SourceProgress));
                     YT_TLOG_INFO("Computation has full coverage")
                         .With("ComputationId", computationId);
                 }
@@ -410,11 +564,20 @@ public:
             auto computationSpec = GetOrCrash(spec->Computations, computationId);
             auto& current = traverseData->Computations[computationId];
             try {
-                auto processTraverseDataResult = GetOrCrash(ComputationControllers_, computationId)->ProcessPartitionTraverseData(nodes, current, flowView);
-                flowView->EphemeralState->StreamTraverseDataMetrics[computationId] = processTraverseDataResult->StreamMetrics;
-                current = processTraverseDataResult->AcceptedTraverseData;
-                if (processTraverseDataResult->ReadAlignmentEventWatermark) {
-                    readAlignmentEventWatermarks[computationId] = *processTraverseDataResult->ReadAlignmentEventWatermark;
+                auto result = AggregatePartitionTraverse(
+                    computationId,
+                    nodes,
+                    current,
+                    flowView,
+                    GetOrCrash(sourceProgress, computationId).ValueOrThrow());
+                if (!computationSpec->SourceStreams.empty() && computationSpec->WatermarkStrategy->WatermarkGenerator) {
+                    GetOrCrash(SourceWatermarkDiagnostics_, computationId).Publish(result.SourcePolicy, computationSpec);
+                }
+                PartitioningCoordinator_->UpdateSuppressedGroups(computationId, result.SourcePolicy.SuppressedGroups);
+                flowView->EphemeralState->StreamTraverseDataMetrics[computationId] = std::move(result.StreamMetrics);
+                current = std::move(result.AcceptedTraverseData);
+                if (result.ReadAlignmentEventWatermark) {
+                    readAlignmentEventWatermarks[computationId] = *result.ReadAlignmentEventWatermark;
                 }
             } catch (const std::exception& ex) {
                 // One failing computation must not abort the whole aggregation - that freezes the
@@ -709,8 +872,7 @@ public:
                     continue;
                 }
 
-                (*eph)->PendingGracefulRebalanceWorkerAddress = std::nullopt;
-                (*eph)->DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+                (*eph)->ClearGracefulRebalance();
 
                 const auto& workerGroup = GetOrCrash(Spec_->Computations, partition->ComputationId)->WorkerGroup;
                 auto balancerSpec = GetOrDefault(DynamicSpec_->JobManager->WorkerGroupOverride, workerGroup, DynamicSpec_->JobManager);
@@ -1014,8 +1176,7 @@ public:
                 .With("PartitionId", partitionId)
                 .With("TargetWorkerAddress", *targetWorkerAddress);
 
-            partitionState->PendingGracefulRebalanceWorkerAddress = std::nullopt;
-            partitionState->DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+            partitionState->ClearGracefulRebalance();
         }
     }
 
@@ -1164,16 +1325,20 @@ public:
                     return;
                 }
             }
-            createCount++;
             // A partition without a dynamic partition spec never reaches the worker: the heartbeat
             // response omits its job, which then dies by the status timeout with a misleading
             // "worker is lost" error. Name the real problem instead.
             const auto* partitionState = flowView->EphemeralState->Partitions.FindPtr(partitionId);
             if (!partitionState || !(*partitionState)->DynamicPartitionSpec->ComputationPartitionSpec) {
+                if (partition->SourceKey) {
+                    // A restored source owner waits for its first discovery result.
+                    return;
+                }
                 YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Creating job for a partition without dynamic partition spec; the job cannot start until the spec appears")
                     .With("PartitionId", partitionId)
                     .With("ComputationId", GetOrCrash(layout->Partitions, partitionId)->ComputationId);
             }
+            ++createCount;
             auto job = New<TJob>();
             job->JobId = TJobId(TGuid::Create());
             job->Generation = TUniqueSeqNo(Context_->VersionProvider->GenerateVersion().Underlying());
@@ -1320,21 +1485,33 @@ public:
     {
         for (const auto& [computationId, controller] : ComputationControllers_) {
             controller->Sync();
+            for (const auto& [_, source] : GetOrCrash(Connectors_, computationId).Sources) {
+                source->Sync();
+            }
+            for (const auto& [_, sink] : GetOrCrash(Connectors_, computationId).Sinks) {
+                sink->Sync();
+            }
         }
-        PartitioningCoordinator_->Sync();
-        StateManager_->Sync();
-        auto snapshot = New<TJobManagerState>();
-        // Immutable YSON payloads can be shared; only the mutable maps need a snapshot.
-        snapshot->Computations = State_->Computations;
-        return snapshot;
+        const auto& legacySinkStates = PartitioningCoordinator_->Sync();
+        return StateManager_->Sync(legacySinkStates);
     }
 
     void Commit(const TFlowViewPtr& flowView) override
     {
         PartitioningCoordinator_->Commit();
         for (const auto& [computationId, controller] : ComputationControllers_) {
-            controller->UpdateWatermarkState(flowView->State->ExecutionSpec->WatermarkState->GetValue());
+            const auto& watermark = flowView->State->ExecutionSpec->WatermarkState->GetValue();
+            controller->UpdateWatermarkState(watermark);
+            for (const auto& [_, sink] : GetOrCrash(Connectors_, computationId).Sinks) {
+                sink->UpdateWatermarkState(watermark);
+            }
             controller->Commit();
+            for (const auto& [_, source] : GetOrCrash(Connectors_, computationId).Sources) {
+                source->Commit();
+            }
+            for (const auto& [_, sink] : GetOrCrash(Connectors_, computationId).Sinks) {
+                sink->Commit();
+            }
         }
         if (BalanceSnapshotPending_) {
             BalanceSnapshotPending_ = false;
@@ -1361,6 +1538,8 @@ private:
     const IResourceManagerPtr ResourceManager_;
 
     THashMap<TComputationId, IComputationControllerPtr> ComputationControllers_;
+    THashMap<TComputationId, NPartitioning::TComputationConnectorControllers> Connectors_;
+    THashMap<TComputationId, TSourceWatermarkDiagnostics> SourceWatermarkDiagnostics_;
     NPartitioning::TPartitioningCoordinatorPtr PartitioningCoordinator_;
     THashMap<TWorkerGroupId, IStatusErrorStatePtr> InsufficientWorkersErrorStates_;
 
@@ -1390,6 +1569,14 @@ private:
     void StopControllers()
     {
         auto error = TError(NYT::EErrorCode::Canceled, "Job manager destroyed");
+        for (const auto& [_, connectors] : Connectors_) {
+            for (const auto& [_, source] : connectors.Sources) {
+                source->Stop(error);
+            }
+            for (const auto& [_, sink] : connectors.Sinks) {
+                sink->Stop(error);
+            }
+        }
         for (const auto& [_, controller] : ComputationControllers_) {
             controller->Stop(error);
         }

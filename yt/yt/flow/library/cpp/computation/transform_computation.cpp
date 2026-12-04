@@ -213,7 +213,7 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
             };
         }();
 
-        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec, GetDynamicPartitionSpec());
+        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec);
         const auto& allowedInputStreams = outputLimitsCheckResult.AllowedInputStreams;
 
         // The results have a batch of their own and, like the timers, wait while an output of their stream
@@ -308,6 +308,7 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
                     task->Processor->ResultHandler(task, outputCollector->SetParents({}, {task->RootTimer}, {}));
                 });
             }
+            OutputSystemTimestampProvider_ = now;
             DoProcess(inputContext, outputCollector->SetParents(inputContext->GetMessages(), inputContext->GetTimers(), inputContext->GetVisits()));
             processResult = outputCollector->CollectResult();
             // A result is work of the epoch but not a lineage input: its outputs count against the firing of its root timer.

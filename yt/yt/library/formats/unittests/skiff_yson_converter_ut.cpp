@@ -95,8 +95,9 @@ std::string ConvertHexToTextYson(
 
     TStdStringStream out;
     {
-        auto writer = TYsonWriter(&out, EYsonFormat::Text);
+        auto writer = TBufferedYsonWriter(&out, EYsonFormat::Text);
         ParseYsonStringBuffer(binaryOut.Str(), EYsonType::Node, &writer);
+        writer.Flush();
     }
     out.Finish();
 

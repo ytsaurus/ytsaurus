@@ -3,6 +3,7 @@ package dq
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"testing"
 
@@ -26,7 +27,7 @@ func TestOpaqueConfigAndTask(t *testing.T) {
     }`))
 	require.NoError(t, err)
 	speclet := parsed.(Speclet)
-	content, err := c.buildServiceConfig(speclet, "clique")
+	content, err := c.buildServiceConfig(speclet, "clique", "robot-dq-test")
 	require.NoError(t, err)
 	var config map[string]any
 	require.NoError(t, yson.Unmarshal(content, &config))
@@ -77,6 +78,7 @@ func TestRejectsSecretsAndInvalidLauncherFields(t *testing.T) {
 		`{coordinator={token="secret";};}`,
 		`{backend={token_file="/secret";};}`,
 		`{yt_token_file="/secret";}`,
+		`{yt_user="explicit-user";}`,
 		`{secure_vault={YT_TOKEN="secret";};}`,
 		`{backend={future_option=<token="secret";>{};};}`,
 		`{disk_request={additional_spec_yson="{account=hidden;};";};}`,
@@ -114,7 +116,7 @@ func TestUploadsOneConfigArtifact(t *testing.T) {
 	parsed, err := c.ParseSpeclet(yson.RawValue(`{backend={worker_capacity=10;};scheduler={new_parameter=123;};}`))
 	require.NoError(t, err)
 	oplet := strawberry.NewOplet(strawberry.OpletOptions{Alias: "clique", Logger: &nop.Logger{}})
-	files, err := c.appendOperationConfigs(context.Background(), oplet, parsed.(Speclet))
+	files, err := c.appendOperationConfigs(context.Background(), oplet, parsed.(Speclet), "robot-dq-test")
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 	require.Equal(t, serviceConfigFile, files[0].FileName)
@@ -191,6 +193,81 @@ func TestSharedDiskRequestTaskOption(t *testing.T) {
 			require.NoError(t, yson.Unmarshal(encoded, &actual))
 			require.NoError(t, yson.Unmarshal(raw, &expected))
 			require.Equal(t, expected["disk_request"], actual["disk_request"])
+		})
+	}
+}
+
+type coordinatorClient struct {
+	*artifactClient
+	createNode func(ypath.YPath, yt.NodeType, *yt.CreateNodeOptions) error
+	setNode    func(ypath.YPath, any) error
+}
+
+func (c *coordinatorClient) CreateNode(_ context.Context, path ypath.YPath, nodeType yt.NodeType, options *yt.CreateNodeOptions) (yt.NodeID, error) {
+	return yt.NodeID{}, c.createNode(path, nodeType, options)
+}
+
+func (c *coordinatorClient) SetNode(_ context.Context, path ypath.YPath, value any, _ *yt.SetNodeOptions) error {
+	return c.setNode(path, value)
+}
+
+func TestPrepareCoordinatorDirectory(t *testing.T) {
+	for _, scenario := range []string{"new", "existing", "create_error", "opaque_error"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := ypath.Path("//sys/strawberry/dq/clique/coordinator")
+			exists := scenario == "existing"
+			opaque := false
+			prepareError := errors.New("coordinator directory unavailable")
+			client := &coordinatorClient{artifactClient: &artifactClient{files: map[ypath.YPath]*configWriter{}}}
+			client.createNode = func(path ypath.YPath, nodeType yt.NodeType, options *yt.CreateNodeOptions) error {
+				if path != dir {
+					require.True(t, opaque, "coordination must be prepared before uploading config")
+					return nil
+				}
+				require.Equal(t, yt.NodeMap, nodeType)
+				require.True(t, options.IgnoreExisting)
+				if scenario == "create_error" {
+					return prepareError
+				}
+				if !exists {
+					opaque = options.Attributes["opaque"] == true
+					exists = true
+				}
+				return nil
+			}
+			client.setNode = func(path ypath.YPath, value any) error {
+				require.True(t, exists)
+				require.Equal(t, dir.Attr("opaque"), path)
+				require.Equal(t, true, value)
+				if scenario == "opaque_error" {
+					return prepareError
+				}
+				opaque = true
+				return nil
+			}
+			c := &Controller{
+				ytc: client, root: "//sys/strawberry/dq", cluster: "pythia",
+				credentials: &resolvedCredentials{User: "robot-dq", Token: "token"},
+			}
+			oplet := strawberry.NewOplet(strawberry.OpletOptions{Alias: "clique", Logger: &nop.Logger{}, Controller: c})
+			err := oplet.LoadFromYsonNode(yson.RawValue(`{speclet=<value={enable_runtime_data=%false;};>#;}`), []yt.ACE{})
+			require.NoError(t, err)
+			prepared, err := c.Prepare(context.Background(), oplet)
+			if scenario == "create_error" || scenario == "opaque_error" {
+				require.ErrorIs(t, err, prepareError)
+				require.Nil(t, prepared)
+				require.Empty(t, client.files)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, opaque)
+			var config map[string]any
+			require.NoError(t, yson.Unmarshal(client.files[c.artifactDir("clique").Child(serviceConfigFile)].Bytes(), &config))
+			require.Equal(t, dir.String(), config["coordinator"].(map[string]any)["prefix"])
+			// A second preparation keeps the same directory and configuration path.
+			_, err = c.Prepare(context.Background(), oplet)
+			require.NoError(t, err)
+			require.Len(t, client.files, 1)
 		})
 	}
 }

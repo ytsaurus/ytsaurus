@@ -62,6 +62,7 @@ const NLogging::TLogger Logger("FlowClient");
 //! The commands the runner sends while releasing a pipeline; only these bypass the RPC proxy.
 const THashSet<std::string> DirectCommands{
     "get-pipeline-state",
+    "get-supported-features",
     "set-target-pipeline-state",
     "set-pipeline-specs",
     "set-flow-core-target",
@@ -458,15 +459,24 @@ void TSetPipelineSpecsArg::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("expected_dynamic_spec_version", &TThis::ExpectedDynamicSpecVersion)
         .Default();
+    // TODO(pechatnov): Remove allow_spec_update_on_pause after 2027.03.10.
     registrar.Parameter("allow_spec_update_on_pause", &TThis::AllowSpecUpdateOnPause)
         .Default(false);
+    // Controllers that predate this option reject it, so it is sent only when set.
+    registrar.Parameter("allow_spec_update_without_stop", &TThis::AllowSpecUpdateWithoutStop)
+        .Default(false)
+        .DontSerializeDefault();
     registrar.Parameter("validate_strict", &TThis::ValidateStrict)
         .Default(false);
     registrar.Parameter("force", &TThis::Force)
         .Default(false);
     registrar.Postprocessor([] (TThis* arg) {
+        if (arg->AllowSpecUpdateOnPause) {
+            arg->AllowSpecUpdateWithoutStop = true;
+        }
+
         if (arg->Force) {
-            arg->AllowSpecUpdateOnPause = true;
+            arg->AllowSpecUpdateWithoutStop = true;
             arg->ValidateStrict = false;
         }
     });

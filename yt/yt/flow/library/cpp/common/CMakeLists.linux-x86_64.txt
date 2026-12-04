@@ -61,6 +61,7 @@ target_link_libraries(library-cpp-common PUBLIC
   library-tvm-service
   cpp-yt-memory
   cpp-yt-misc
+  cpp-yt-string
   library-cpp-iterator
   cpp-containers-absl
   cpp-containers-insert_only_concurrent_cache
@@ -68,6 +69,7 @@ target_link_libraries(library-cpp-common PUBLIC
 )
 
 target_sources(library-cpp-common PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/availability_group.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/column_evaluator_cache.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/authenticator.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/buffer_warmup.cpp
@@ -75,9 +77,11 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/checksum.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/companion_state_adapter.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/controller/channel_provider.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/controller_lifecycle.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/computation_controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/computation.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/computation_statistics.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/computation_tracer.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/stream_statistics.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/describe_traits.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/distributing_tracker.cpp
@@ -92,6 +96,7 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/input_context.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/job_directory.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/key.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/key_column_names.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/lag.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message_batch.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/message_batcher.cpp

@@ -3,6 +3,7 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    availability_group.cpp
     column_evaluator_cache.cpp
     authenticator.cpp
     buffer_warmup.cpp
@@ -10,9 +11,11 @@ SRCS(
     checksum.cpp
     companion_state_adapter.cpp
     controller/channel_provider.cpp
+    controller_lifecycle.cpp
     computation_controller.cpp
     computation.cpp
     computation_statistics.cpp
+    computation_tracer.cpp
     stream_statistics.cpp
     describe_traits.cpp
     distributing_tracker.cpp
@@ -27,6 +30,7 @@ SRCS(
     input_context.cpp
     job_directory.cpp
     key.cpp
+    key_column_names.cpp
     lag.cpp
     message_batch.cpp
     message_batcher.cpp
@@ -98,6 +102,7 @@ PEERDIR(
     yt/yt/library/tvm/service
     library/cpp/yt/memory
     library/cpp/yt/misc
+    library/cpp/yt/string
     library/cpp/iterator
     library/cpp/containers/absl
     library/cpp/containers/insert_only_concurrent_cache

@@ -30,6 +30,8 @@ struct TResourceManagerContext
     NProfiling::TProfiler Profiler;
     IStatusProfilerPtr StatusProfiler;
     IInvokerPtr Invoker;
+    //! If set, limits simultaneous resource loads and residency by declared capabilities.
+    std::optional<THashMap<std::string, ssize_t>> Capabilities;
     //! Whether this manager runs on the controller (as opposed to a worker). Together with
     //! #Computations it scopes which always_on resources are eagerly loaded on this unit.
     bool IsController = false;

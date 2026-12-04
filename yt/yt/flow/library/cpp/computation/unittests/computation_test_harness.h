@@ -35,9 +35,13 @@ struct TComputationRunOptions
     NTableClient::TTableSchemaPtr OutputSchema = New<NTableClient::TTableSchema>();
     //! Schemas of the output streams that differ from #OutputSchema: two streams cannot share a schema.
     THashMap<TStreamId, NTableClient::TTableSchemaPtr> OutputSchemaOverrides;
+    //! Optional client dependencies; defaults provide successful transactions and an increasing clock.
+    NApi::ITransactionPtr Transaction;
+    NTransactionClient::ITimestampProviderPtr TimestampProvider;
     //! Returns the next batch of the input streams; the batches are empty if unset.
     std::function<std::vector<TInputMessageConstPtr>()> GetNextBatch;
-    //! Called on every commit of a transaction.
+    //! Called on every commit of the default mock transaction.
+    //! A supplied Transaction owns its commit observation; this callback is not installed on it.
     std::function<void()> OnCommit;
     std::function<void(std::span<const TMessageId> messageIds)> OnMarkPersisted;
     std::function<void(std::span<const TOutputMessageConstPtr> messages)> OnRegisterOutputMessages;

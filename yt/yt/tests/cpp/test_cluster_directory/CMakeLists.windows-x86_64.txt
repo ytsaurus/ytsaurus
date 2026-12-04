@@ -18,7 +18,7 @@ add_executable(cpp-integration-test-cluster-directory)
 target_link_libraries(cpp-integration-test-cluster-directory PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

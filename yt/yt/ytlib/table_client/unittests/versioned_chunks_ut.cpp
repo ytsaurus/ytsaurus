@@ -2687,6 +2687,7 @@ TEST(TScanFormatWriterTest, MemoryUtilizationSmallBlocks)
         for (int index = 0; index < PayloadSize; ++index) {
             buffer[index] = Letters[rng.Uniform(Letters.size())];
         }
+
         return TStringBuf(buffer, PayloadSize);
     };
 
@@ -2696,6 +2697,7 @@ TEST(TScanFormatWriterTest, MemoryUtilizationSmallBlocks)
     for (int batchIndex = 0; batchIndex < RowCount / 1000; ++batchIndex) {
         std::vector<TVersionedRow> rows;
         rows.reserve(1000);
+
         for (int i = 0; i < 1000; ++i) {
             auto row = TMutableVersionedRow::Allocate(&pool, 1, 6, 1, 0);
             row.Keys()[0] = MakeUnversionedUint64Value((batchIndex * 1000 + i) * 13, 0);

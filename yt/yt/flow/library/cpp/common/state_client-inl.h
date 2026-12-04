@@ -59,6 +59,12 @@ bool TConstStateAccessor<T>::IsInitialized() const noexcept
 }
 
 template <class T>
+TSystemTimestamp TConstStateAccessor<T>::GetTimestamp() const
+{
+    return EnsureState()->GetTimestamp();
+}
+
+template <class T>
 TStateHolder<T>* TConstStateAccessor<T>::EnsureState() const
 {
     if (!State_) {

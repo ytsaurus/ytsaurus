@@ -43,6 +43,11 @@ const std::string& TPortoVolumeBase::GetPath() const
     return VolumeMeta_.MountPath;
 }
 
+std::vector<std::string> TPortoVolumeBase::GetMountPaths() const
+{
+    return {GetPath()};
+}
+
 TFuture<void> TPortoVolumeBase::Link(
     TGuid tag,
     const std::string& target)
@@ -296,17 +301,15 @@ TFuture<void> TRWNbdVolume::DoRemove(
     std::string nbdDeviceId,
     INbdServerPtr nbdServer)
 {
-    // First, unregister device. At this point device is removed from NBD
-    // server but it remains in existing device connections.
     auto device = nbdServer->TryUnregisterDevice(nbdDeviceId);
 
-    // Second, flush device.
     auto flushFuture = OKFuture;
     if (device) {
         flushFuture = device->Flush();
     }
 
-    // Fourth, finalize device after volume removal.
+    // Existing NBD connections can still use the device after unregistration,
+    // so defer finalization until volume removal completes.
     auto postRemovalCleanup = BIND_NO_PROPAGATE(
         [device = std::move(device)] (const TLogger& Logger) -> TFuture<void> {
             if (device) {
@@ -319,7 +322,6 @@ TFuture<void> TRWNbdVolume::DoRemove(
         })
         .AsyncVia(nbdServer->GetInvoker());
 
-    // Third, remove volume. At this point NBD_CMD_DISK is processed and all device connections are terminated.
     return flushFuture
         .Apply(BIND(
             &TRWNbdVolume::DoRemoveVolumeCommon,
@@ -367,17 +369,15 @@ TFuture<void> TRONbdVolume::DoRemove(
     std::string nbdDeviceId,
     INbdServerPtr nbdServer)
 {
-    // First, unregister device. At this point device is removed from NBD
-    // server but it remains in existing device connections.
     auto device = nbdServer->TryUnregisterDevice(nbdDeviceId);
 
-    // Second, flush device.
     auto flushFuture = OKFuture;
     if (device) {
         flushFuture = device->Flush();
     }
 
-    // Fourth, finalize device after volume removal.
+    // Existing NBD connections can still use the device after unregistration,
+    // so defer finalization until volume removal completes.
     auto postRemovalCleanup = BIND_NO_PROPAGATE(
         [device = std::move(device)] (const TLogger& Logger) -> TFuture<void> {
             if (device) {
@@ -390,10 +390,9 @@ TFuture<void> TRONbdVolume::DoRemove(
         })
         .AsyncVia(nbdServer->GetInvoker());
 
-    // Third, remove volume. At this point NBD_CMD_DISK is processed and all device connections are terminated.
     return flushFuture
         .Apply(BIND(
-            &TRWNbdVolume::DoRemoveVolumeCommon,
+            &TRONbdVolume::DoRemoveVolumeCommon,
             "RO NBD",
             std::move(tagSet),
             std::move(location),
@@ -428,6 +427,13 @@ TOverlayVolume::TOverlayVolume(
 TOverlayVolume::~TOverlayVolume()
 {
     YT_UNUSED_FUTURE(Remove());
+}
+
+std::vector<std::string> TOverlayVolume::GetMountPaths() const
+{
+    auto paths = VolumeForUpperLayer_ ? VolumeForUpperLayer_->GetMountPaths() : std::vector<std::string>{};
+    paths.push_back(GetPath());
+    return paths;
 }
 
 TFuture<void> TOverlayVolume::DoRemove(

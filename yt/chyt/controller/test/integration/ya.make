@@ -10,6 +10,7 @@ ENDIF()
 
 GO_TEST_SRCS(
     api_test.go
+    medium_access_test.go
     monitoring_test.go
     resource_access_test.go
     strawberry_test.go
@@ -17,6 +18,7 @@ GO_TEST_SRCS(
 
 IF (NOT OPENSOURCE)
     GO_TEST_SRCS(
+        dq_test.go
         metrics_test.go
     )
 ENDIF()

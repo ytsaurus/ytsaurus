@@ -5,6 +5,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/yt/orm/ya_cpp.make.inc)
 SRCS(
     expression_evaluator.cpp
     filter_matcher.cpp
+    function_registry.cpp
 )
 
 PEERDIR(

@@ -1,0 +1,14 @@
+#pragma once
+
+#include <yt/yt/core/misc/public.h>
+
+namespace NYT::NDynamicTableAccessLog {
+
+////////////////////////////////////////////////////////////////////////////////
+
+DECLARE_REFCOUNTED_STRUCT(IAccessLogger)
+DECLARE_REFCOUNTED_STRUCT(TAccessLoggerConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NYT::NDynamicTableAccessLog

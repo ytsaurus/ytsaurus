@@ -29,6 +29,10 @@ namespace NYT::NFlow {
 struct IRuntimeContext
     : public TRefCounted
 {
+    //! The owning computation's tracer, or null when the host provides none.
+    //! Create epoch parts only on the computation's serialized invoker during an active epoch.
+    virtual IComputationTracerPtr GetComputationTracer() const = 0;
+
     //! Event-time watermark of |streamId|.
     virtual TSystemTimestamp GetWatermark(const TStreamId& streamId) const = 0;
     //! Minimal event-time watermark across all input streams.
@@ -37,6 +41,8 @@ struct IRuntimeContext
     virtual TWatermarkStatePtr GetEpochWatermarkState() const = 0;
     //! YT timestamp the controller acquired for the current epoch; trails real time by controller/heartbeat lag.
     virtual TSystemTimestamp GetCurrentTimestamp() const = 0;
+    //! System timestamp assigned by the computation to outputs of the current Process call. Throws when unavailable.
+    virtual TSystemTimestamp GetOutputSystemTimestamp() const;
     //! Globally unique, strictly increasing number minted from the cluster clock for the current
     //! epoch — physically a YT timestamp. Throws where none is published: in Swift computations,
     //! in process or in a companion.

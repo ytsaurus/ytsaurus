@@ -19,7 +19,7 @@ C++ companion SDK выполняет [process-функции](process-functions.
 ## Подключение исполняемого файла к воркеру {#wiring}
 
 1. Разместите исполняемый файл companion и его зависимости в окружении джоба-воркера. Используйте существующую [инструкцию развёртывания](../devops/vanilla/initial-deploy.md); путь в спецификации сам по себе не загружает исполняемый файл.
-1. Объявите ресурс `NYT::NFlow::NCompanion::TCompanionManager`. В его `parameters.entrypoint` задайте `executable` — абсолютный путь к исполняемому файлу в этом окружении. Поле `args` задаёт аргументы командной строки, а `env` — дополнительные переменные окружения.
+1. Объявите ресурс `NYT::NFlow::NCompanion::TCompanionManager` и задайте `yt_rpc` в `parameters.transport`. В `parameters.entrypoint` задайте `executable` — абсолютный путь к исполняемому файлу в этом окружении. Поле `args` задаёт аргументы командной строки, а `env` — дополнительные переменные окружения.
 1. Для каждого компьютейшена выберите [класс companion-компьютейшена](../concepts/companion.md#vidy-computation-ov-dlya-raboty-s-kompanonami) в `computation_class_name`, задайте `processing_function` и добавьте зависимость от менеджера на воркере под псевдонимом `CompanionManager` (`worker = %true`, `controller = %false`). Идентификатор компьютейшена должен совпадать с переданным в `AddTransform` или `AddSource`.
 1. Если стандартный раннер `flow_server` использует типы функций, зарегистрированные только в companion, задайте `abort_on_specs_parseability_error = %false` в конфигурации раннера. Раннер не может разобрать тип функции, которого нет в его реестре. Исполняемый файл companion всё равно должен корректно зарегистрировать выбранную функцию и схемы параметров.
 
@@ -27,7 +27,7 @@ C++ companion SDK выполняет [process-функции](process-functions.
 
 ## Запуск и границы выполнения {#execution}
 
-`RunCompanionMain` запускает сервер companion. Ему нужны переданные воркером `YT_FLOW_MODE=Worker` и `YT_FLOW_COMPANION_CONFIG` с положительным RPC-портом `port`. Пайплайн запускайте раннером; точка входа companion не реализует команду запуска пайплайна раннера.
+`RunCompanionMain` запускает сервер companion. Ему нужны переданные воркером `YT_FLOW_MODE=Worker` и `YT_FLOW_COMPANION_CONFIG` с параметром `transport = "yt_rpc"` и положительным RPC-портом `port`. Пайплайн запускайте раннером; точка входа companion не реализует команду запуска пайплайна раннера.
 
 C++ companion работает в одном многопоточном процессе. Обеспечьте безопасность конкурентного доступа к общим объектам.
 

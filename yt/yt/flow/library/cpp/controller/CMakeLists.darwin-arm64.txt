@@ -48,6 +48,7 @@ target_link_libraries(library-cpp-controller PUBLIC
   yt-library-cypress_election
   yt-library-lock_election
   yt-library-orchid
+  library-profiling-sensors_owner
   library-profiling-solomon
   library-query-engine_api
   server-lib-chaos_election
@@ -65,6 +66,8 @@ target_sources(library-cpp-controller PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/job_balancer_resource_queue.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/job_balancer_result.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/job_manager.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/partition_traverse.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/source_traverse.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/lease_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/lineage_aggregator.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/persisted_state_manager.cpp
@@ -74,6 +77,7 @@ target_sources(library-cpp-controller PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/state_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/stream_metrics.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/throttler_host.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/watermark.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/worker_coef_estimator.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/worker_tracker_service.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/worker_tracker.cpp

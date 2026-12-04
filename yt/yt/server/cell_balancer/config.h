@@ -168,6 +168,8 @@ struct TBundleControllerDynamicConfig
 
     bool UseZoneDocuments;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     REGISTER_YSON_STRUCT(TBundleControllerDynamicConfig);
 
     static void Register(TRegistrar registrar);

@@ -18,7 +18,7 @@ add_executable(unittester-client-cache)
 target_link_libraries(unittester-client-cache PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

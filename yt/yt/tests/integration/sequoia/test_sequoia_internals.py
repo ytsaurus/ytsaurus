@@ -103,6 +103,15 @@ class TestSequoiaInternals(YTEnvSetup):
         "select_subtree_rows_limit": 10**6,
     }
 
+    def _set_cypress_proxy_config(self, value, *, path=None):
+        proxies_path = "//sys/cypress_proxies"
+        config_path = f"{proxies_path}/@config"
+        set(f"{config_path}/{path}" if path else config_path, value)
+
+        proxies = ls(proxies_path)
+        assert len(proxies) == self.NUM_CYPRESS_PROXIES
+        self._wait_for_dynamic_config(proxies_path, get(config_path), proxies)
+
     @authors("kvk1920")
     def test_map_node_set_doesnt_cause_detach(self):
         set("//tmp/m1/m2/m3", {"abcde": 4}, recursive=True, force=True)
@@ -176,13 +185,11 @@ class TestSequoiaInternals(YTEnvSetup):
         # First off, check that root node cannot appear opaque.
         expected_string = f'<"id"="{root_id}";>{{"level_1"=<"id"="{level_1_id}";>#;}}'
         for limit in range(3):
-            set("//sys/cypress_proxies/@config/default_get_response_size_limit", limit)
-            sleep(0.5)
+            self._set_cypress_proxy_config(limit, path="default_get_response_size_limit")
             assert get(root, attributes=["id", "magic_word"]) == yson.loads(expected_string.encode())
 
         expected_string = f'<"id"="{root_id}";>{{"level_1"=<"id"="{level_1_id}";>{{"level_2"=<"id"="{level_2_id}";"magic_word"="abracadabra";>{{}};}};}}'
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 3)
-        sleep(0.5)
+        self._set_cypress_proxy_config(3, path="default_get_response_size_limit")
         assert get(root, attributes=["id", "magic_word"]) == yson.loads(expected_string.encode())
 
     @authors("danilalexeev")
@@ -217,14 +224,12 @@ class TestSequoiaInternals(YTEnvSetup):
             "level_1_map_1": {},
             "level_1_string": "level_1_value"
         }
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 1)
-        sleep(0.5)
+        self._set_cypress_proxy_config(1, path="default_get_response_size_limit")
         assert get(root) == expected_result
 
         # For limits 2-5: level_1_map_0 is still opaque.
         for limit in range(2, 6):
-            set("//sys/cypress_proxies/@config/default_get_response_size_limit", limit)
-            sleep(0.5)
+            self._set_cypress_proxy_config(limit, path="default_get_response_size_limit")
             assert get(root) == expected_result
 
         # limit=6: level_1_map_0's children now fit.
@@ -233,8 +238,7 @@ class TestSequoiaInternals(YTEnvSetup):
             "level_1_map_1": {},
             "level_1_string": "level_1_value"
         }
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 6)
-        sleep(0.5)
+        self._set_cypress_proxy_config(6, path="default_get_response_size_limit")
         assert get(root) == expected_result
 
         # Full tree.
@@ -246,14 +250,12 @@ class TestSequoiaInternals(YTEnvSetup):
             "level_1_map_1": {},
             "level_1_string": "level_1_value"
         }
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 100)
-        sleep(0.5)
+        self._set_cypress_proxy_config(100, path="default_get_response_size_limit")
         assert get(root) == expected_result
 
     @authors("h0pless")
     def test_get_opaques(self):
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 1)
-        sleep(0.5)
+        self._set_cypress_proxy_config(1, path="default_get_response_size_limit")
 
         root = "//tmp/root"
         create("map_node", root)
@@ -279,8 +281,7 @@ class TestSequoiaInternals(YTEnvSetup):
             f'{{"child_1"=<"id"="{child_1_id}";"opaque"=%true;>#;"child_2"=<"id"="{child_2_id}";"opaque"=%false;>{{}};}}'
         assert get(root, attributes=["opaque", "id"]) == yson.loads(expected_string.encode())
 
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 100)
-        sleep(0.5)
+        self._set_cypress_proxy_config(100, path="default_get_response_size_limit")
 
         expected_string = '<"opaque"=%false;>{"child_1"=<"opaque"=%false;>{"grandchild_1"=<"opaque"=%false;>{}};"child_2"=<"opaque"=%false;>{};}'
         assert get(root, attributes=["opaque"]) == yson.loads(expected_string.encode())
@@ -597,12 +598,11 @@ class TestSequoiaInternals(YTEnvSetup):
 
     @authors("danilalexeev")
     def test_mixed_read_write_batch(self):
-        set("//sys/cypress_proxies/@config", {
+        self._set_cypress_proxy_config({
             "object_service": {
                 "alert_on_mixed_read_write_batch": True,
             }
         })
-        sleep(0.5)
 
         results = execute_batch(
             [
@@ -627,7 +627,7 @@ class TestSequoiaInternals(YTEnvSetup):
         create("table", "//tmp/t")
         set(f"//sys/users/{username}/@request_limits/read_request_rate/clusterwide", 100)
 
-        set("//sys/cypress_proxies/@config", {
+        self._set_cypress_proxy_config({
             "object_service": {
                 "enable_per_user_request_weight_throttling": True,
                 "distributed_throttler": {
@@ -642,7 +642,6 @@ class TestSequoiaInternals(YTEnvSetup):
         })
 
         REQUEST_COUNT = 10
-        sleep(1)
 
         def measure_read_time():
             start_time = datetime.now()
@@ -818,9 +817,8 @@ class TestSequoiaInternals(YTEnvSetup):
 
     @authors("danilalexeev")
     def test_recursive_attributes_heavy(self):
-        set("//sys/cypress_proxies/@config/select_subtree_rows_limit", 100)
-        set("//sys/cypress_proxies/@config/vectorized_subbatch_size_overrides/descendants", 50)
-        sleep(0.5)
+        self._set_cypress_proxy_config(100, path="select_subtree_rows_limit")
+        self._set_cypress_proxy_config(50, path="vectorized_subbatch_size_overrides/descendants")
         MAP_SIZE = 123
         yson = {f"{i:03}": 42 for i in range(MAP_SIZE)}
         set("//tmp", {chr(ord('a') + i): yson for i in range(10)}, force=True)
@@ -916,6 +914,7 @@ class TestSequoiaInternals(YTEnvSetup):
 
 class TestSequoiaResolve(TestSequoiaInternals):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 2
     DELTA_CYPRESS_PROXY_DYNAMIC_CONFIG = {
         "object_service": {
             "allow_bypass_master_resolve": True,

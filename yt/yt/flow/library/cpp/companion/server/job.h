@@ -104,7 +104,9 @@ public:
     //! service runs batches of one job id on the registry's per-job invoker.
     [[nodiscard]] bool ProcessBatch(
         const NProto::NCompanion::TReqProcessBatch& request,
-        NProto::NCompanion::TResponseData* data);
+        NProto::NCompanion::TResponseData* data,
+        const std::vector<TSharedRef>& requestAttachments,
+        std::vector<TSharedRef>* responseAttachments);
 
 private:
     const TJobId JobId_;

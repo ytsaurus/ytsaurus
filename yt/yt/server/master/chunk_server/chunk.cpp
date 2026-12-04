@@ -84,9 +84,7 @@ TChunk::TChunk(TChunkId id)
     , UncompressedDataSize_(0)
     , DataWeight_(0)
     , ShardIndex_(GetChunkShardIndex(id))
-    , AggregatedRequisitionIndex_(IsErasure()
-        ? MigrationErasureChunkRequisitionIndex
-        : MigrationChunkRequisitionIndex)
+    , AggregatedRequisitionIndex_(EmptyChunkRequisitionIndex)
     , LocalRequisitionIndex_(AggregatedRequisitionIndex_)
 { }
 
@@ -287,6 +285,24 @@ void TChunk::RegisterMetadata(auto&& registrar)
                 this_->PerCellExportData_->begin(),
                 this_->PerCellExportData_->end(),
                 [] (auto pair) { return pair.second.RefCounter != 0; }));
+
+        // COMPAT(theevilbird)
+        if (context.GetVersion() < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount ||
+            (NCellMaster::EMasterReign::Start_27_1 <= context.GetVersion() &&
+             context.GetVersion() < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount_27_1))
+        {
+            auto verifyMigrationRequisition = [] (TChunkRequisitionIndex index) {
+                YT_VERIFY(index < MigrationChunkRequisitionIndex || MigrationErasureChunkRequisitionIndex < index);
+            };
+
+            verifyMigrationRequisition(this_->AggregatedRequisitionIndex_);
+            verifyMigrationRequisition(this_->LocalRequisitionIndex_);
+            if (this_->PerCellExportData_) {
+                for (const auto& [_, chunkExportData] : *this_->PerCellExportData_) {
+                    verifyMigrationRequisition(chunkExportData.ChunkRequisitionIndex);
+                }
+            }
+        }
 
         if (auto miscExt = this_->ChunkMeta_->FindExtension<TMiscExt>()) {
             // NB: For hunk chunks can still be not confirmed because we create meta when the chunk is referenced via hunk refs.

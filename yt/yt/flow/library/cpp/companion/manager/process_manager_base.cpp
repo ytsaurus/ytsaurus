@@ -1,6 +1,5 @@
 #include "process_manager_base.h"
 
-#include <yt/yt/flow/library/cpp/companion/client/companion_singleton_state.h>
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
@@ -69,7 +68,8 @@ TProcessManagerBase::TProcessManagerBase(
     const TDuration metricsCollectionInterval,
     const NLogging::TLogger logger,
     const NProfiling::TProfiler profiler,
-    const IStatusProfilerPtr& statusProfiler)
+    const IStatusProfilerPtr& statusProfiler,
+    TCompanionExecutionConfigPtr companionConfig)
     : Invoker_(invoker)
     , CompanionClient_(companionClient)
     , BackoffOptions_(backoffOptions)
@@ -85,7 +85,7 @@ TProcessManagerBase::TProcessManagerBase(
         Invoker_,
         BIND(&TProcessManagerBase::CollectCompanionMetrics, MakeWeak(this)),
         MetricsCollectionInterval_))
-    , CompanionConfig_(GetCompanionExecutionConfig())
+    , CompanionConfig_(std::move(companionConfig))
     , Logger(logger)
     , Profiler_(profiler)
     , RestartCounter_(Profiler_.Counter("/restarts"))

@@ -238,6 +238,17 @@ TError GetMaxFailedJobCountReachedError(int maxFailedJobCount)
         .With("max_failed_job_count", maxFailedJobCount);
 }
 
+TError MakeControllerCrashError(const TAssertionFailedException& ex, TOperationId operationId)
+{
+    return TError(
+        NScheduler::EErrorCode::OperationControllerCrashed,
+        "Operation controller crashed; please file a ticket at YTADMINREQ and attach a link to this operation")
+        .With("failed_condition", ex.GetExpression())
+        .With("stack_trace", ex.GetStackTrace())
+        .With("core_path", ex.GetCorePath())
+        .With("operation_id", operationId);
+}
+
 void ValidateLayerMedium(
     const std::vector<std::string>& allowedMedia,
     const TRichYPath& layerPath,
@@ -4119,7 +4130,10 @@ void TOperationControllerBase::OnJobRunning(
         // We actually got fresh running job statistics.
 
         UpdateJobMetrics(joblet, *jobSummary, /*isJobFinished*/ false);
+    }
 
+    // NB(coteeq): Brief statistics have no sense unless they came from JP.
+    if (jobSummary->Statistics && jobSummary->HasJobProxyStatistics) {
         TErrorOr<TBriefJobStatisticsPtr> briefStatisticsOrError;
 
         try {
@@ -5820,9 +5834,14 @@ void TOperationControllerBase::OnOperationCompleted(bool interrupted)
     }
 
     GetCancelableInvoker()->Invoke(
-        BIND([this, this_ = MakeStrong(this)] {
+        BIND([this, this_ = MakeStrong(this), interrupted] {
+            auto safeAssertionsGuard = CreateSafeAssertionGuard();
             try {
                 AbortAllJoblets(EAbortReason::OperationCompleted, /*honestly*/ true);
+
+                if (interrupted && AutoMergeTask_ && Spec_->AutoMerge->EnableTeleportRemainingChunks) {
+                    AutoMergeTask_->TeleportRemainingChunks();
+                }
 
                 BuildAndSaveProgress();
                 FlushOperationNode(/*checkFlushResult*/ true);
@@ -5830,6 +5849,11 @@ void TOperationControllerBase::OnOperationCompleted(bool interrupted)
                 LogProgress(/*force*/ true);
 
                 Host_->OnOperationCompleted();
+            } catch (const TAssertionFailedException& ex) {
+                RecordAssertionFailure(ex);
+                Error_ = MakeControllerCrashError(ex, OperationId_);
+                State_ = EControllerState::Failed;
+                Host_->OnOperationFailed(Error_);
             } catch (const std::exception& ex) {
                 // NB(coteeq): Nothing we can do about it. Agent should've been disconnected from master.
                 YT_TLOG_WARNING("Failed to complete operation")
@@ -6099,7 +6123,7 @@ void TOperationControllerBase::ProcessSafeException(const std::exception& ex)
     OnOperationFailed(error, /*flush*/ false, /*abortAllJoblets*/ false);
 }
 
-void TOperationControllerBase::ProcessSafeException(const TAssertionFailedException& ex)
+void TOperationControllerBase::RecordAssertionFailure(const TAssertionFailedException& ex)
 {
     TControllerAgentCounterManager::Get()->IncrementAssertionsFailed(OperationType_);
 
@@ -6107,14 +6131,12 @@ void TOperationControllerBase::ProcessSafeException(const TAssertionFailedExcept
         .With("FailedCondition", ex.GetExpression())
         .With("StackTrace", ex.GetStackTrace())
         .With("CorePath", ex.GetCorePath());
+}
 
-    auto error = TError(
-        NScheduler::EErrorCode::OperationControllerCrashed,
-        "Operation controller crashed; please file a ticket at YTADMINREQ and attach a link to this operation")
-        .With("failed_condition", ex.GetExpression())
-        .With("stack_trace", ex.GetStackTrace())
-        .With("core_path", ex.GetCorePath())
-        .With("operation_id", OperationId_);
+void TOperationControllerBase::ProcessSafeException(const TAssertionFailedException& ex)
+{
+    RecordAssertionFailure(ex);
+    auto error = MakeControllerCrashError(ex, OperationId_);
 
     OnOperationFailed(error, /*flush*/ false, /*abortAllJoblets*/ false);
 }
@@ -7974,9 +7996,11 @@ void TOperationControllerBase::GetUserFilesAttributes()
     if (validateBaseLayerMedium) {
         auto req = TYPathProxy::Get(BaseLayer_->GetObjectIdPath() + "/@");
         SetTransactionId(req, *BaseLayer_->TransactionId);
-        ToProto(req->mutable_attributes()->mutable_keys(), std::vector<std::string>{
-            "primary_medium",
-        });
+        ToProto(
+            req->mutable_attributes()->mutable_keys(),
+            std::vector<std::string>{
+                "primary_medium",
+            });
         batchReq->AddRequest(req, "get_base_layer_attributes");
     }
 

@@ -449,7 +449,7 @@ private:
             RequestOutputBlock(/*block*/ true);
             return;
         }
-        if (!GetDynamicPartitionSpec()->BlockedOutputStreams.contains(probe.BlockedOutputStreamId)) {
+        if (!GetDynamicContext()->DynamicPartitionSpec->BlockedOutputStreams.contains(probe.BlockedOutputStreamId)) {
             return;
         }
         probe.ResultsTakenWhileOutputBlocked += resultCount;
@@ -479,9 +479,13 @@ private:
     void RequestOutputBlock(bool block)
     {
         auto dynamicContext = CloneDynamicContext();
-        auto blockedStreams = block ? TStringBuf(Probe->BlockedOutputStreamId.Underlying()) : TStringBuf();
-        auto spec = Format("{computation_partition_spec={blocked_output_streams=[%v];};}", blockedStreams);
-        dynamicContext->DynamicPartitionSpec = ConvertTo<NFlow::TDynamicPartitionSpecPtr>(TYsonStringBuf(spec));
+        dynamicContext->DynamicPartitionSpec = CloneYsonStruct(dynamicContext->DynamicPartitionSpec);
+        auto& blockedStreams = dynamicContext->DynamicPartitionSpec->BlockedOutputStreams;
+        if (block) {
+            blockedStreams.insert(Probe->BlockedOutputStreamId);
+        } else {
+            blockedStreams.erase(Probe->BlockedOutputStreamId);
+        }
         Reconfigure(std::move(dynamicContext));
     }
 

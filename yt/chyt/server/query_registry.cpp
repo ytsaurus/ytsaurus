@@ -424,8 +424,9 @@ public:
         YT_ASSERT_INVOKER_AFFINITY(Invoker_);
 
         TStringStream stream;
-        TYsonWriter writer(&stream, EYsonFormat::Pretty);
+        TBufferedYsonWriter writer(&stream, EYsonFormat::Pretty);
         BuildYson(&writer);
+        writer.Flush();
         auto result = stream.Str();
 
         SignalSafeState_.SaveState(result);

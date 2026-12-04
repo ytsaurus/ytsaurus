@@ -848,6 +848,7 @@ TEST_W(TDescribeTest, DescribePipeline)
     auto statusDescription = DescribePipeline({.FlowView = FlowView, .Logger = TLogger("test"), .StatusOnly = true});
     ui64 messagesSize = statusDescription.Messages.size();
     EXPECT_GE(messagesSize, 1u);
+    EXPECT_FALSE(statusDescription.Partial);
 
     // Helper function to check if any message contains the expected text.
     auto containsText = [] (const std::vector<TMessage>& messages, const TString& text) {
@@ -1424,6 +1425,7 @@ TEST_W(TDescribeTest, DescribePipelineNoFlowView)
     EXPECT_EQ(statusDescription.WorkerCount, 0);
     EXPECT_FALSE(statusDescription.CurrentResourceUsage);
     EXPECT_EQ(statusDescription.ControllerBuildInfo, GetFlowCoreBuildInfo());
+    EXPECT_TRUE(statusDescription.Partial);
 
     EXPECT_THROW(DescribePipeline({.FlowView = nullptr, .Logger = TLogger("test")}), TErrorException);
 }

@@ -1,11 +1,10 @@
-#include <yt/yt/flow/library/cpp/common/unittests/mock/computation_controller.h>
-
 #include <yt/yt/flow/library/cpp/partitioning/partitioning_coordinator.h>
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
 #include <yt/yt/flow/library/cpp/common/persisted_state_control.h>
 
+#include <yt/yt/flow/library/cpp/common/unittests/mock/controller.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/state.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
 
@@ -35,7 +34,7 @@ using namespace NYson;
 ////////////////////////////////////////////////////////////////////////////////
 
 class TRangeController
-    : public TComputationControllerMockBase
+    : public TControllerMockBase<IComputationController>
 {
 public:
     struct TRangeParameters
@@ -48,9 +47,23 @@ public:
         { }
     };
 
+    struct TDynamicRangeParameters
+        : public TDynamicParameters
+        , public TDynamicPartitioningSpec
+    {
+        REGISTER_YSON_STRUCT(TDynamicRangeParameters);
+
+        static void Register(TRegistrar)
+        { }
+    };
+
     TIntrusivePtr<TRangeParameters> StaticPartitioningSpec = New<TRangeParameters>();
-    TDynamicPartitioningSpecPtr PartitioningSpec = New<TDynamicPartitioningSpec>();
-    TVersion SinkTopologyVersion;
+    TIntrusivePtr<TDynamicRangeParameters> PartitioningSpec = New<TDynamicRangeParameters>();
+
+    THashMap<TPartitionId, NYTree::IMapNodePtr> BuildDynamicPartitionSpec(const std::vector<TPartitionPtr>&) const override
+    {
+        return {};
+    }
 
     TParametersPtr GetParametersBase() const override
     {
@@ -59,45 +72,7 @@ public:
 
     TDynamicParametersPtr GetDynamicParametersBase() const override
     {
-        return {};
-    }
-
-    void Init(IInitContextPtr) override
-    { }
-
-    void Sync() override
-    { }
-
-    void Commit() override
-    { }
-
-    TProcessPartitionTraverseDataResultPtr ProcessPartitionTraverseData(
-        const THashMap<TPartitionId, TNodeTraverseDataPtr>&,
-        const TNodeTraverseDataPtr&,
-        const TFlowViewPtr&) override
-    {
-        YT_ABORT();
-    }
-
-    TPartitioningTopology DescribePartitioningTopology() override
-    {
-        return {.Value = TPartitioningTopology::TRange{}};
-    }
-
-    TPartitioningDescription DescribePartitioning(const TPartitioningStatus&) override
-    {
-        return {
-            .Value = TPartitioningDescription::TRange{
-                .PartitioningSpec = StaticPartitioningSpec,
-                .DynamicPartitioningSpec = PartitioningSpec,
-                .SinkTopologyVersion = SinkTopologyVersion,
-            },
-        };
-    }
-
-    double ComputePartitionWeight(const TPartitionId&, const TFlowViewPtr&) override
-    {
-        return 1;
+        return PartitioningSpec;
     }
 
     void UpdateWatermarkState(TWatermarkStatePtr) override
@@ -105,6 +80,31 @@ public:
 };
 
 DEFINE_REFCOUNTED_TYPE(TRangeController);
+
+class TChannelCountSinkController
+    : public TControllerMockBase<ISinkController>
+{
+public:
+    std::optional<i64> Count;
+
+    std::optional<i64> GetReceiverChannelCount() override
+    {
+        return Count;
+    }
+
+    TParametersPtr GetParametersBase() const override
+    {
+        return nullptr;
+    }
+
+    TDynamicParametersPtr GetDynamicParametersBase() const override
+    {
+        return nullptr;
+    }
+
+    void UpdateWatermarkState(TWatermarkStatePtr) override
+    { }
+};
 
 class TPartitioningTransactionTest
     : public ::testing::Test
@@ -115,6 +115,7 @@ protected:
     TInstant Now_ = TInstant::Seconds(1'789'400'000);
     TStateManagerMockPtr Storage_ = New<TStateManagerMock>();
     TIntrusivePtr<TRangeController> Controller_ = New<TRangeController>();
+    TIntrusivePtr<TChannelCountSinkController> Sink_ = New<TChannelCountSinkController>();
     TPipelineSpecPtr Spec_ = New<TPipelineSpec>();
     TFlowViewPtr FlowView_ = New<TFlowView>();
     NProfiling::TSolomonRegistryPtr Registry_ = New<NProfiling::TSolomonRegistry>();
@@ -194,8 +195,11 @@ protected:
         Coordinator_.Reset();
         Coordinator_ = New<TPartitioningCoordinator>(
             THashMap<TComputationId, IComputationControllerPtr>{{ComputationId_, Controller_}},
+            THashMap<TComputationId, TComputationConnectorControllers>{{ComputationId_, {.Sinks = {{"sink", Sink_}}}}},
             Spec_,
             Storage_->CreateContext(),
+            THashMap<TComputationId, TYsonString>{},
+            TestVersionProvider(),
             NLogging::TLogger("test"),
             NLogging::TLogger("test"),
             NProfiling::TProfiler(Registry_, "/partitioning"));
@@ -1289,11 +1293,11 @@ TEST_F(TPartitioningTransactionTest, ManualPartitionCountRemovesThroughputTeleme
 
 TEST_F(TPartitioningTransactionTest, RepartitionCounterSurvivesCollectionAndCountsOnlyCommits)
 {
-    Controller_->SinkTopologyVersion = TVersion(42);
+    Sink_->Count = 1;
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
     Coordinator_->Commit();
-    Controller_->SinkTopologyVersion = TVersion(43);
+    Sink_->Count = 2;
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
     Registry_->Collect();
@@ -1388,17 +1392,18 @@ TEST_F(TPartitioningTransactionTest, RepeatedPassCannotReplaceRollbackBoundary)
 
 TEST_F(TPartitioningTransactionTest, RollbackPreservesExistingSinkTopologyBoundary)
 {
-    Controller_->SinkTopologyVersion = TVersion(42);
+    Sink_->Count = 1;
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
-    EXPECT_EQ(ReadState()->LastAppliedSinkTopologyVersion, TVersion(42));
+    const auto applied = ReadState()->LastAppliedSinkTopologyVersion;
+    ASSERT_TRUE(applied);
 
     Coordinator_->BeginIteration(FlowView_);
     EXPECT_FALSE(ReadState()->LastAppliedSinkTopologyVersion);
     RunPass();
     Coordinator_->Commit();
     Coordinator_->BeginIteration(FlowView_);
-    EXPECT_EQ(ReadState()->LastAppliedSinkTopologyVersion, TVersion(42));
+    EXPECT_EQ(ReadState()->LastAppliedSinkTopologyVersion, applied);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

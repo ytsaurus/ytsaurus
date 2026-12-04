@@ -71,6 +71,29 @@ TSkipIfExpressionSelection SelectSkipIfExpression(
     return {.Expression = dynamicExpression, .Changed = changed};
 }
 
+TCallback<TSystemTimestamp()> CreateStableBatchOutputSystemTimestampProvider(
+    TFuture<ITimeProvider::TGlobalUniqueSeqNo> futureNow,
+    IComputationTracerPtr tracer,
+    std::optional<TSystemTimestamp> replayTimestamp)
+{
+    return BIND([futureNow = std::move(futureNow), tracer = std::move(tracer), replayTimestamp] {
+        if (replayTimestamp) {
+            return *replayTimestamp;
+        }
+
+        if (futureNow.IsSet()) {
+            return futureNow.GetOrCrash()
+                .ValueOrThrow()
+                .Timestamp;
+        }
+
+        TTraceContextGuard traceGuard(tracer->CreateEpochPartTraceContext("GenerateGlobalUniqueSeqNo"));
+        return WaitFor(futureNow)
+            .ValueOrThrow()
+            .Timestamp;
+    });
+}
+
 void ValidateSwiftStableBatchSourceSpecSpecifics(const TComputationSpec& spec)
 {
     static constexpr TStringBuf ClassName = "TSwiftStableBatchSourceComputation";
@@ -185,7 +208,7 @@ void TSwiftStableBatchSourceComputation::DoExecute(const IComputationRunContextP
         auto iterGuard = StartRunIteration(context);
         auto dynamicSpec = GetDynamicSpec();
 
-        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec, GetDynamicPartitionSpec());
+        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec);
         const auto partitionReadWatermark = WatermarkGenerator_->GetPartitionReadWatermark(OrderedSource_->GetReadEventWatermark());
         const bool alignmentCheck = dynamicSpec->Draining ||
             watermarkAligner->IsAllowToRead(partitionReadWatermark, GetEpochWatermarkState());
@@ -322,6 +345,11 @@ void TSwiftStableBatchSourceComputation::ProcessReadGroup(
 
     ThrottleInputBatch(allSourceMessages, {}, {});
 
+    auto outputSystemTimestampProvider = CreateStableBatchOutputSystemTimestampProvider(
+        futureNow,
+        Tracer_,
+        replayed ? std::optional(publicationTimes.Extract(firstMessageId)) : std::nullopt);
+
     TRootOutputCollector::TTransformResult result;
     auto inputContext = New<TInputContext>(allSourceMessages, std::vector<TInputTimerConstPtr>{});
     {
@@ -329,6 +357,7 @@ void TSwiftStableBatchSourceComputation::ProcessReadGroup(
         if (!allSourceMessages.empty()) {
             auto metaSetter = CreateSwiftStableBatchMetaSetter(GetSpec(), EventTimestampAssigner_);
             auto outputCollector = New<TRootOutputCollector>(GetSpec(), metaSetter, /*supportsDistribute*/ true);
+            OutputSystemTimestampProvider_ = outputSystemTimestampProvider;
             DoProcess(inputContext, outputCollector->SetParents(inputContext->GetMessages(), inputContext->GetTimers(), {}));
             result = outputCollector->CollectResult();
         }
@@ -353,18 +382,13 @@ void TSwiftStableBatchSourceComputation::ProcessReadGroup(
     // One cookie per group: it is released only when the whole group is delivered.
     auto watermarkGeneratorCookie = WatermarkGenerator_->RegisterRead(candidateOutputMessages);
 
-    const auto [now, uniqueSeqNo] = [&] {
-        TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("GenerateGlobalUniqueSeqNo"));
-        return WaitFor(futureNow)
-            .ValueOrThrow();
-    }();
+    const auto systemTimestamp = outputSystemTimestampProvider();
 
     TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.Start"));
 
     // Registered under the last batch, so the lower bound of any id of the group finds its entry,
     // also when a trim has cut the beginning of the group.
-    publicationTimes.Register(lastBatchFirstMessageId, now);
-    const auto systemTimestamp = publicationTimes.Extract(firstMessageId);
+    publicationTimes.Register(lastBatchFirstMessageId, systemTimestamp);
     for (auto& message : candidateOutputMessages) {
         message.SystemTimestamp = systemTimestamp;
     }
@@ -442,6 +466,11 @@ const IMessageFilterPtr& TSwiftStableBatchSourceComputation::GetFilter(const std
     }
 
     return it->second;
+}
+
+void TSwiftStableBatchSourceComputation::DoSync(IRetryableTransactionPtr transaction)
+{
+    DoSyncIfPresent(std::move(transaction));
 }
 
 void TSwiftStableBatchSourceComputation::ProcessDistributedMessages(const IComputationRunContextPtr& /*context*/, std::deque<TOutputMessageConstPtr>&& messages)

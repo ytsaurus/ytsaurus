@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -137,14 +136,7 @@ func getUserACLTree(ctx context.Context, cluster string, clusterACLCache *Cluste
 	if root == nil {
 		return nil, fmt.Errorf("ACL dump %s has no Cypress root", clusterACLCache.Version)
 	}
-	// The dumps split a path at every "/", including an escaped one, so the requested path is split the same way.
-	// TODO(ilyaibraev): Split by YPath components once Roren preprocessing does.
-	var components []string
-	// ["", "", "home", "dev", "test"][2:] -> ["home", "dev", "test"]
-	if path != "/" {
-		components = strings.Split(path, "/")[2:]
-	}
-	response.ACLTree = buildACLTree(root, permission, groups, components)
+	response.ACLTree = buildACLTree(root, permission, groups, cypresspath.Components(path)[1:])
 	return response, nil
 }
 

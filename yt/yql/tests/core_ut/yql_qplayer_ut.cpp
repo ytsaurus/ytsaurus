@@ -8,7 +8,7 @@
 #include <yql/essentials/core/qplayer/storage/memory/yql_qstorage_memory.h>
 #include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/utils/string/trim_indent.h>

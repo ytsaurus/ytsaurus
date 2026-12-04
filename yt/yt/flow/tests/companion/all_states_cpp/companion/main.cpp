@@ -1,3 +1,4 @@
+#include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/runtime_context.h>
@@ -9,6 +10,13 @@
 #include <yt/yt/flow/library/cpp/companion/server/pipeline.h>
 
 #include <yt/yt/library/profiling/sensor.h>
+
+#include <yt/yt/core/concurrency/delayed_executor.h>
+
+#include <util/string/hex.h>
+
+#include <util/system/file.h>
+#include <util/system/fs.h>
 
 namespace NYT::NFlow::NCompanionTest {
 
@@ -119,12 +127,155 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TSwiftJoinSourceFunction
+    : public IProcessFunction
+{
+public:
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        auto word = GetColumnValue<std::string>(message, "word");
+        auto builder = context->MakeOutputMessageBuilder(TStreamId(word == "filtered" ? "filtered" : "lookup"));
+        builder.Payload().Set<std::string>(word, "word");
+        builder.Payload().Set<std::string>(word == "missing" ? "absent" : "reference", "tag");
+        output->AddMessage(builder.Finish());
+    }
+};
+
+class TSwiftJoinFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& context) override
+    {
+        context->InitExternalStateClient(Metadata_, "/tag-metadata");
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        auto word = GetColumnValue<std::string>(message, "word");
+        i64 weight = -2;
+        if (message->StreamId == TStreamId("filtered")) {
+            // The reference exists, but the filtered stream must not preload it.
+            auto reference = Metadata_.GetState(MakeKey(TStringBuf("reference")));
+
+            THROW_ERROR_EXCEPTION_IF(reference.IsInitialized(), "Filtered batch received a reference row");
+        } else {
+            auto metadata = Metadata_.GetState(message);
+
+            THROW_ERROR_EXCEPTION_UNLESS(metadata.IsInitialized(), "Lookup batch did not receive joined state");
+
+            if (word == "missing") {
+                THROW_ERROR_EXCEPTION_UNLESS(metadata.IsEmpty(), "Missing reference row must be empty");
+                THROW_ERROR_EXCEPTION_IF(metadata->GetColumnValue<std::optional<i64>>("weight"), "Missing reference row has a weight");
+
+                weight = -1;
+            } else {
+                weight = metadata->GetColumnValue<i64>("weight");
+            }
+        }
+
+        const int outputCount = word == "replay" ? 2 : 1;
+        for (int ordinal = 0; ordinal < outputCount; ++ordinal) {
+            auto builder = context->MakeOutputMessageBuilder();
+            builder.Payload().Set<std::string>(word, "word");
+            builder.Payload().Set<i64>(weight, "tag_weight");
+            builder.Payload().Set<i64>(ordinal, "ordinal");
+            builder.Payload().Set<std::string>(std::string(message->MessageId.Underlying()), "parent_id");
+            output->AddMessage(builder.Finish());
+        }
+    }
+
+private:
+    TJoinedStateKeyClient<TSimpleExternalState> Metadata_;
+};
+
+struct TSwiftJoinDeliveryParameters
+    : public NYTree::TYsonStruct
+{
+    std::optional<std::string> ObservationsPath;
+    std::optional<std::string> ReleasePath;
+
+    REGISTER_YSON_STRUCT(TSwiftJoinDeliveryParameters);
+
+    static void Register(TRegistrar registrar)
+    {
+        registrar.Parameter("observations_path", &TThis::ObservationsPath)
+            .Default();
+        registrar.Parameter("release_path", &TThis::ReleasePath)
+            .Default();
+    }
+};
+
+// The Swift observer records both children while the final Transform holds acknowledgement.
+class TSwiftJoinDeliveryFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& context) override
+    {
+        Parameters_ = context->GetParameters<TSwiftJoinDeliveryParameters>();
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        auto word = GetColumnValue<std::string>(message, "word");
+        auto weight = GetColumnValue<i64>(message, "tag_weight");
+        auto ordinal = GetColumnValue<i64>(message, "ordinal");
+        if (word == "replay") {
+            if (Parameters_->ObservationsPath) {
+                auto parentId = GetColumnValue<std::string>(message, "parent_id");
+                auto suffix = TOutputMessageIdSuffix::FromSequenceNumber().Resolve(*message, ordinal);
+
+                YT_VERIFY(message->MessageId == GenerateInheritedMessageId(TMessageId(parentId), message->StreamId, suffix));
+
+                auto parentIdHex = HexEncode(parentId);
+                auto messageIdHex = HexEncode(message->MessageId.Underlying());
+                auto line = Format("%v\t%v\t%v\t%v\t%v\n", parentIdHex, messageIdHex, message->Key, ordinal, weight);
+                TFile::ForAppend(TString(*Parameters_->ObservationsPath)).Write(line.data(), line.size());
+            }
+
+            if (Parameters_->ReleasePath) {
+                TFile::ForAppend(TString(*Parameters_->ReleasePath + ".entered")).Close();
+                while (!NFs::Exists(TString(*Parameters_->ReleasePath))) {
+                    NConcurrency::TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(20));
+                }
+            }
+        }
+
+        auto builder = context->MakeOutputMessageBuilder();
+        builder.Payload().Set<std::string>(word, "word");
+        builder.Payload().Set<i64>(weight, "tag_weight");
+        builder.Payload().Set<i64>(ordinal, "ordinal");
+        output->AddMessage(builder.Finish());
+    }
+
+private:
+    TIntrusivePtr<TSwiftJoinDeliveryParameters> Parameters_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NFlow::NCompanionTest
 
 int main(int argc, const char** argv)
 {
+    using namespace NYT::NFlow::NCompanionTest;
+
     NYT::NFlow::NCompanionServer::TPipeline pipeline;
-    pipeline.AddSource<NYT::NFlow::NCompanionTest::TStatefulSourceFunction>("reader");
-    pipeline.AddTransform<NYT::NFlow::NCompanionTest::TWordCountAllStatesFunction>("counter");
+    pipeline.AddSource<TStatefulSourceFunction>("reader");
+    pipeline.AddTransform<TWordCountAllStatesFunction>("counter");
+    pipeline.AddSource<TSwiftJoinSourceFunction>("join-reader");
+    pipeline.AddTransform<TSwiftJoinFunction>("join");
+    pipeline.AddTransform<TSwiftJoinDeliveryFunction, TSwiftJoinDeliveryParameters>("observe");
+    pipeline.AddTransform<TSwiftJoinDeliveryFunction, TSwiftJoinDeliveryParameters>("gate");
     return NYT::NFlow::NCompanionServer::RunCompanionMain(argc, argv, std::move(pipeline));
 }

@@ -81,7 +81,7 @@ void TMasterHydraManagerConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("snapshot_background_thread_count", &TThis::SnapshotBackgroundThreadCount)
         .GreaterThanOrEqual(0)
-        .Default(0);
+        .Default(8);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -509,6 +509,8 @@ void TDynamicClusterConfig::Register(TRegistrar registrar)
     registrar.Parameter("queue_agent_server", &TThis::QueueAgentServer)
         .DefaultNew();
     registrar.Parameter("hydra_manager", &TThis::HydraManager)
+        .DefaultNew();
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
         .DefaultNew();
 
     registrar.Postprocessor([] (TThis* config) {

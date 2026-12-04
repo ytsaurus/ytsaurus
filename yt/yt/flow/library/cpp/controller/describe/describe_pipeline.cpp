@@ -403,6 +403,8 @@ void TPipelineDescription::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("deploy_info", &TThis::DeployInfo)
         .Default();
+    registrar.Parameter("partial", &TThis::Partial)
+        .Default(false);
 
     registrar.Parameter("streams", &TThis::Streams)
         .Default();
@@ -710,6 +712,7 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
         auto& message = pipeline.Messages.emplace_back();
         message.Text = Format("Flow view is not available (probably uninitialized)");
         message.Level = ELogLevel::Warning;
+        pipeline.Partial = true;
 
         return pipeline;
     }

@@ -1,6 +1,6 @@
 #include "config.h"
 
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/utils/log/log.h>
 
 #include <library/cpp/protobuf/util/pb_io.h>

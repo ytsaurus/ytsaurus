@@ -6,7 +6,6 @@
 #include "controller.h"
 #include "persisted_state_manager.h"
 #include "state_access.h"
-#include "supported_features.h"
 #include "yt_connector.h"
 
 #include <yt/yt/flow/library/cpp/common/authenticator.h>
@@ -17,6 +16,8 @@
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/state.h>
+#include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
+#include <yt/yt/flow/library/cpp/common/supported_features.h>
 
 #include <yt/yt/flow/library/cpp/controller/describe/describe_computation.h>
 #include <yt/yt/flow/library/cpp/controller/describe/describe_computations.h>
@@ -32,6 +33,7 @@
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/context.h>
+#include <yt/yt/flow/library/cpp/tables/failed_message_actions.h>
 #include <yt/yt/flow/library/cpp/tables/key_states.h>
 #include <yt/yt/flow/library/cpp/tables/partition_states.h>
 #include <yt/yt/flow/library/cpp/tables/state.h>
@@ -75,10 +77,15 @@ DEFINE_REFCOUNTED_TYPE(IFlowExecutorRuntime);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// The state rule allows Stopped, Paused with force=true, and Unknown (controller has not yet
-// observed the pipeline, e.g. first-time spec set). A dynamic-only change is allowed in any state.
+// The state rule allows Stopped, Unknown (controller has not yet observed the pipeline, e.g.
+// first-time spec set), and any other state but Completed with force=true, which outside Paused
+// also requires FlowCoreTarget to be set. A dynamic-only change is allowed in any state.
 // TODO(pechatnov): Tighten Unknown handling once the pipeline-creation flow is clarified.
-void ValidatePipelineSafeForSpecUpdate(const TObservedPipelineState& observed, bool staticSpecChanged, bool force)
+void ValidatePipelineSafeForSpecUpdate(
+    const TObservedPipelineState& observed,
+    bool staticSpecChanged,
+    bool force,
+    const TFlowCoreTarget& flowCoreTarget)
 {
     THROW_ERROR_EXCEPTION_UNLESS(observed.Synced, "FlowView is not synced");
 
@@ -91,20 +98,25 @@ void ValidatePipelineSafeForSpecUpdate(const TObservedPipelineState& observed, b
         return;
     }
 
-    if (state == EPipelineState::Paused && force) {
-        return;
-    }
-
     if (state == EPipelineState::Completed) {
         THROW_ERROR_EXCEPTION("Cannot modify pipeline spec in %Qlv state; recreate the pipeline to recover",
             state);
     }
 
-    THROW_ERROR_EXCEPTION("Cannot modify pipeline spec while pipeline is %Qlv; stop the pipeline first%v",
-        state,
-        state == EPipelineState::Paused
-            ? " (or pass force=true to apply on a paused pipeline)"
-            : "");
+    if (!force) {
+        THROW_ERROR_EXCEPTION("Cannot modify pipeline spec while pipeline is %Qlv; stop the pipeline first%v",
+            state,
+            state == EPipelineState::Paused
+                ? " (or pass force=true to apply on a paused pipeline)"
+                : " (or pass force=true to restart its jobs with the new spec if FlowCoreTarget is set)");
+    }
+
+    // Jobs may be running, and only a controller that stops them before applying the new spec may
+    // schedule it. The target pins scheduling to this controller version; an older leader never
+    // schedules the new spec, although its iterations may fail until a matching one takes over.
+    THROW_ERROR_EXCEPTION_IF(state != EPipelineState::Paused && flowCoreTarget.Underlying().empty(),
+        "Cannot force a pipeline spec update while pipeline is %Qlv and FlowCoreTarget is not set; pause the pipeline first",
+        state);
 }
 
 void ValidatePipelineSafeForFlowCoreTargetUpdate(const TObservedPipelineState& observed, bool allowOnPause)
@@ -452,6 +464,12 @@ TFlowExecutor::TFlowExecutor(IFlowExecutorRuntimePtr runtime)
     RegisterCommand("read-states", EPermission::Read, [this] (const auto& argument) {
         return Runtime_->ReadStates(argument);
     });
+    RegisterCommand("repair-failed-message", EPermission::Write, [this] (const auto& argument) {
+        return Runtime_->ActOnFailedMessage(argument, /*repair*/ true);
+    });
+    RegisterCommand("discard-failed-message", EPermission::Write, [this] (const auto& argument) {
+        return Runtime_->ActOnFailedMessage(argument, /*repair*/ false);
+    });
     RegisterCommand("delete-states", EPermission::Write, [this] (const auto& argument) {
         return Runtime_->DeleteStates(argument);
     });
@@ -727,6 +745,7 @@ private:
     TYsonString ReadStates(const TYsonString& argument) override;
 
     TYsonString DeleteStates(const TYsonString& argument) override;
+    TYsonString ActOnFailedMessage(const TYsonString& argument, bool repair) override;
 
 
     void AuthorizeCommand(EPermission permission, const std::string& user) override;
@@ -917,7 +936,7 @@ TSetPipelineSpecResult TLiveFlowExecutorRuntime::SetPipelineSpec(const TSetPipel
     specsArg.DynamicSpec = std::nullopt;
     specsArg.ExpectedSpecVersion = argument.ExpectedVersion;
     specsArg.ExpectedDynamicSpecVersion = std::nullopt;
-    specsArg.AllowSpecUpdateOnPause = argument.Force;
+    specsArg.AllowSpecUpdateWithoutStop = argument.Force;
     specsArg.ValidateStrict = false;
 
     auto specsResult = SetPipelineSpecs(specsArg);
@@ -1053,7 +1072,7 @@ TSetPipelineSpecsResult TLiveFlowExecutorRuntime::SetPipelineSpecs(const TSetPip
             // Node parameters of graphs are validated for the resulting pair of specs, regardless of strict validation.
             ValidateProcessFunctionGraphDynamicSpec(spec->GetValue(), dynamicSpec->GetValue());
 
-            ValidatePipelineSafeForSpecUpdate(observed, specChanged, argument.AllowSpecUpdateOnPause);
+            ValidatePipelineSafeForSpecUpdate(observed, specChanged, argument.AllowSpecUpdateWithoutStop, targetValue);
 
             if (argument.ValidateStrict) {
                 std::vector<TError> errors;
@@ -1765,6 +1784,83 @@ TYsonString TLiveFlowExecutorRuntime::ReadStates(const TYsonString& serializedAr
         }
     }
     return ConvertToYsonString(response, EYsonFormat::Pretty);
+}
+
+TYsonString TLiveFlowExecutorRuntime::ActOnFailedMessage(const TYsonString& serializedArgument, bool repair)
+{
+    auto argument = ConvertTo<NTables::TFailedMessageActionArg>(serializedArgument);
+    TComputationStreamSpecStoragePtr streamSpecs;
+    TComputationSpecPtr computationSpec;
+    if (repair) {
+        auto flowView = Controller_->GetFlowViewKeeper()->GetFlowView();
+
+        THROW_ERROR_EXCEPTION_UNLESS(flowView->IsSynced(), "FlowView is not synced");
+
+        auto computationIt = flowView->CurrentSpec->GetValue()->Computations.find(argument.ComputationId);
+
+        // clang-format off
+        THROW_ERROR_EXCEPTION_UNLESS(computationIt != flowView->CurrentSpec->GetValue()->Computations.end(), "Unknown computation %Qv",
+            argument.ComputationId);
+        // clang-format on
+
+        computationSpec = computationIt->second;
+        auto storage = New<TStreamSpecStorage>(
+            flowView->State->ExecutionSpec->StreamSpecStorageState,
+            CreatePayloadConverterCache(ColumnEvaluatorCache_));
+        streamSpecs = storage->GetComputationStreamSpecStorage(argument.ComputationId);
+    }
+
+    const auto retryCount = Config_->SetSpecRetryCount;
+    const auto retryPeriod = Config_->SetSpecRetryPeriod;
+    for (int attempt = 0;; ++attempt) {
+        try {
+            auto transaction = WaitFor(YTConnector_->StartTransaction(NTransactionClient::ETransactionType::Tablet))
+                .ValueOrThrow();
+            auto resolvedArgument = NTables::ResolveFailedMessageActionArg(
+                transaction,
+                YTConnector_->GetPipelinePath().GetPath(),
+                argument);
+            if (repair) {
+                // clang-format off
+                THROW_ERROR_EXCEPTION_UNLESS(computationSpec->InputStreamIds.contains(*resolvedArgument.StreamId), "Stream %Qv is not an input of computation %Qv",
+                    *resolvedArgument.StreamId,
+                    argument.ComputationId);
+                // clang-format on
+            }
+            auto status = NTables::ApplyFailedMessageAction(
+                transaction,
+                YTConnector_->GetPipelinePath().GetPath(),
+                resolvedArgument,
+                repair,
+                streamSpecs,
+                ColumnEvaluatorCache_,
+                Logger);
+            WaitFor(transaction->Commit())
+                .ThrowOnError();
+
+            YT_TLOG_INFO("Failed message action committed")
+                .With("Action", repair ? "Repair" : "Discard")
+                .With("ComputationId", resolvedArgument.ComputationId)
+                .With("StreamId", *resolvedArgument.StreamId)
+                .With("Key", *resolvedArgument.Key)
+                .WithFormat("MessageId", "%Qv", resolvedArgument.MessageId)
+                .With("Status", status);
+
+            // clang-format off
+            return BuildYsonStringFluently()
+                .BeginMap()
+                    .Item("replay_status").Value(status)
+                .EndMap();
+            // clang-format on
+        } catch (const TErrorException& exception) {
+            if (attempt + 1 >= retryCount ||
+                !exception.Error().FindMatching(NTabletClient::EErrorCode::TransactionLockConflict))
+            {
+                throw;
+            }
+            TDelayedExecutor::WaitForDuration(GetSpecUpdateRetryDelay(retryPeriod, attempt));
+        }
+    }
 }
 
 TYsonString TLiveFlowExecutorRuntime::DeleteStates(const TYsonString& serializedArgument)

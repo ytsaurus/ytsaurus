@@ -1426,6 +1426,13 @@ const TArtifactStatistics& TJob::GetArtifactStatistics() const
     return ArtifactStatistics_;
 }
 
+bool TJob::HasJobProxyStatistics() const
+{
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
+
+    return HasJobProxyStatistics_;
+}
+
 TYsonString TJob::GetStatistics() const
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
@@ -3073,7 +3080,7 @@ void TJob::Cleanup()
         ResourceHolder_->ReleaseNonSlotResources();
     }
 
-    // Unsubscribe job prior to volume removal.
+    // Removing a volume unregisters its NBD device, so the job can only look it up before removal.
     UnsubscribeJobFromNbdDevices();
 
     auto removeVolume = [this] (IVolumePtr volume) {
@@ -3222,9 +3229,9 @@ void TJob::UnsubscribeJobFromNbdDevices()
     if (auto nbdServer = Bootstrap_->GetNbdServer()) {
         for (const auto& deviceId : FSSecretary_->ReleaseNbdDeviceIds()) {
             if (auto device = nbdServer->FindDevice(deviceId)) {
-                YT_TLOG_DEBUG("Unsubscribing job from NBD device errors")
-                    .With("DeviceId", deviceId);
                 device->UnsubscribeError(NbdErrorInterrupter_);
+                YT_TLOG_DEBUG("Unsubscribed job from NBD device errors")
+                    .With("DeviceId", deviceId);
             } else {
                 YT_TLOG_DEBUG("Failed to unsubscribe job from NBD device errors; device not found")
                     .With("DeviceId", deviceId);
@@ -3786,6 +3793,7 @@ TUserSandboxOptions TJob::BuildUserSandboxOptions()
     options.InodeLimit = FSSecretary_->GetSandboxInodeLimit();
 
     options.RootVolumeParams = FSSecretary_->GetRootVolumeParams();
+    options.NonRootVolumeParams = FSSecretary_->GetNonRootVolumeParams();
 
     options.VirtualSandboxOptions = FSSecretary_->GetVirtualSandboxOptions();
 
@@ -3902,6 +3910,7 @@ TFuture<std::vector<TArtifactPtr>> TJob::DownloadArtifacts()
                         [this, this_ = MakeStrong(this), compressedDataSize, cacheEventState] {
                             UpdateFileArtifactStatistics(compressedDataSize, cacheEventState->CacheEventType);
                         }));
+
                     if (cacheEventState->CacheEventType == ECacheEventType::Miss) {
                         auto downloadCpuFinish = GetCpuInstant();
                         Invoker_->Invoke(BIND_NO_PROPAGATE(
@@ -4736,6 +4745,7 @@ void FillJobStatus(NControllerAgent::NProto::TJobStatus* status, const TJobPtr& 
     status->set_job_execution_completed(job->IsJobProxyCompleted());
     status->set_interruption_reason(ToProto(job->GetInterruptionReason()));
     status->set_progress(job->GetProgress());
+    status->set_has_job_proxy_statistics(job->HasJobProxyStatistics());
     *status->mutable_total_input_data_statistics() = job->GetTotalInputDataStatistics();
     ToProto(status->mutable_time_statistics(), job->GetTimeStatistics());
 

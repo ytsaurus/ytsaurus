@@ -75,6 +75,7 @@
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <array>
+#include <ranges>
 
 namespace NYT::NChunkServer {
 
@@ -424,11 +425,6 @@ TChunkReplicator::TChunkReplicator(
         ChunkRepairQueueBalancers_.emplace_back(
             Config_->RepairQueueBalancerWeightDecayFactor,
             Config_->RepairQueueBalancerWeightDecayInterval);
-
-        for (int medium = 0; medium < MaxMediumCount; ++medium) {
-            // We "balance" medium indexes, not the repair queues themselves.
-            ChunkRepairQueueBalancers_[priority].AddContender(medium);
-        }
     }
 
     const auto& configManager = Bootstrap_->GetConfigManager();
@@ -525,7 +521,7 @@ void TChunkReplicator::OnEpochFinished()
     ChunkListIdsWithFinishedRequisitionTraverse_.clear();
 
     for (int priority = 0; priority < RepairPriorityCount; ++priority) {
-        for (auto& queue : ChunkRepairQueues(priority)) {
+        for (auto& [_, queue] : ChunkRepairQueues(priority)) {
             for (auto chunkWithIndexes : queue) {
                 chunkWithIndexes.GetPtr()->SetRepairQueueIterator(
                     chunkWithIndexes.GetMediumIndex(),
@@ -1554,24 +1550,29 @@ void TChunkReplicator::ScheduleRepairJobs(IJobSchedulingContext* context)
     // NB: The order of the enum items is crucial! Part-missing chunks must
     // be repaired before part-decommissioned chunks.
     for (int priority = 0; priority < RepairPriorityCount; ++priority) {
-        TMediumMap<std::pair<TChunkRepairQueue::iterator, TChunkRepairQueue::iterator>> iteratorPerRepairQueue;
-        for (int mediumIndex = 0; mediumIndex < MaxMediumCount; ++mediumIndex) {
-            auto& chunkRepairQueue = ChunkRepairQueue(mediumIndex, priority);
-            if (!chunkRepairQueue.empty()) {
-                iteratorPerRepairQueue[mediumIndex] = std::pair(chunkRepairQueue.begin(), chunkRepairQueue.end());
+        // Keep medium indexes ordered to preserve tie-breaking between equal weights.
+        TCompactMediumMap<std::pair<TChunkRepairQueue::iterator, TChunkRepairQueue::iterator>> iteratorPerRepairQueue;
+        auto& chunkRepairQueues = ChunkRepairQueues(priority);
+        auto& chunkRepairQueueBalancer = ChunkRepairQueueBalancer(priority);
+
+        // Don't repair chunks on nodes without relevant medium.
+        // In particular, this avoids repairing non-cloud tables in the cloud.
+        for (const auto& location : node->DataNodeStatistics().chunk_locations()) {
+            auto mediumIndex = location.medium_index();
+            auto it = chunkRepairQueues.find(mediumIndex);
+            if (it != chunkRepairQueues.end() && !it->second.empty()) {
+                iteratorPerRepairQueue.emplace(mediumIndex, std::pair(it->second.begin(), it->second.end()));
+                chunkRepairQueueBalancer.TryAddContender(mediumIndex);
             }
         }
 
         while (std::ssize(chunks) < maxRepairJobs) {
-            auto winner = ChunkRepairQueueBalancer(priority).TakeWinnerIf(
-                [&] (int mediumIndex) {
-                    // Don't repair chunks on nodes without relevant medium.
-                    // In particular, this avoids repairing non-cloud tables in the cloud.
-                    const auto it = iteratorPerRepairQueue.find(mediumIndex);
-                    return node->HasMedium(mediumIndex)
-                        && it != iteratorPerRepairQueue.end()
-                        && it->second.first != it->second.second;
-                });
+            auto candidateMediumIndexes = iteratorPerRepairQueue
+                | std::views::filter([] (const auto& entry) {
+                    return entry.second.first != entry.second.second;
+                })
+                | std::views::keys;
+            auto winner = chunkRepairQueueBalancer.ChooseRangeWinner(candidateMediumIndexes);
 
             if (!winner) {
                 break; // Nothing to repair on relevant media.
@@ -2516,13 +2517,22 @@ void TChunkReplicator::OnProfiling(TSensorBuffer* buffer, TSensorBuffer* detaile
     buffer->AddGauge("/journal_refresh_queue_size", JournalRefreshScanner_->GetQueueSize());
     buffer->AddGauge("/journal_requisition_update_queue_size", JournalRequisitionUpdateScanner_->GetQueueSize());
 
+    const auto& chunkManager = Bootstrap_->GetChunkManager();
     for (int priority = 0; priority < RepairPriorityCount; ++priority) {
         TWithTagGuard tagGuard(buffer, "repair_queue_priority", ToString(priority));
 
         const auto& repairQueues = ChunkRepairQueues(priority);
-        for (int mediumIndex = 0; mediumIndex < std::ssize(repairQueues); ++mediumIndex) {
+        for (auto [_, medium] : chunkManager->Media()) {
+            if (!IsObjectAlive(medium)) {
+                continue;
+            }
+
+            auto mediumIndex = medium->GetIndex();
+            auto repairQueueIt = repairQueues.find(mediumIndex);
+            auto repairQueueSize = repairQueueIt == repairQueues.end() ? 0 : repairQueueIt->second.size();
+
             TWithTagGuard mediumIndexTagGuard(buffer, "medium_index", ToString(mediumIndex));
-            buffer->AddGauge("/repair_queue_size", repairQueues[mediumIndex].size());
+            buffer->AddGauge("/repair_queue_size", repairQueueSize);
         }
     }
     buffer->AddGauge("/awaiting_requisition_update_scheduling_chunk_count", ChunksAwaitingRequisitionUpdateScheduling_->GetQueueSize());
@@ -3254,7 +3264,7 @@ TChunkRepairQueue& TChunkReplicator::ChunkRepairQueue(int mediumIndex, int prior
     return ChunkRepairQueues_[priority][mediumIndex];
 }
 
-std::array<TChunkRepairQueue, MaxMediumCount>& TChunkReplicator::ChunkRepairQueues(int priority)
+TMediumMap<TChunkRepairQueue>& TChunkReplicator::ChunkRepairQueues(int priority)
 {
     return ChunkRepairQueues_[priority];
 }

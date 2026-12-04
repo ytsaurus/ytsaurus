@@ -44,6 +44,12 @@ TBatchInput ParseProcessBatchRequest(
     const TStreamSpecsPtr& messageStreamSpecs,
     const NTableClient::TTableSchemaPtr& keySchema);
 
+TBatchInput ParseProcessBatchRequest(
+    const NProto::NCompanion::TReqProcessBatch& request,
+    const TStreamSpecsPtr& messageStreamSpecs,
+    const NTableClient::TTableSchemaPtr& keySchema,
+    const std::vector<TSharedRef>& attachments);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 //! One output group: messages/timers attributed to the given parent entities.
@@ -64,6 +70,14 @@ void SerializeProcessBatchResponse(
     const std::vector<NCompanion::TStateHolder<std::string>>& internalStates,
     const std::vector<NCompanion::TStateHolder<TPayload>>& externalStates,
     const TStreamSpecsPtr& messageStreamSpecs);
+
+void SerializeProcessBatchResponse(
+    NProto::NCompanion::TResponseData* data,
+    const std::vector<TOutputGroup>& groups,
+    const std::vector<NCompanion::TStateHolder<std::string>>& internalStates,
+    const std::vector<NCompanion::TStateHolder<TPayload>>& externalStates,
+    const TStreamSpecsPtr& messageStreamSpecs,
+    std::vector<TSharedRef>* attachments);
 
 ////////////////////////////////////////////////////////////////////////////////
 

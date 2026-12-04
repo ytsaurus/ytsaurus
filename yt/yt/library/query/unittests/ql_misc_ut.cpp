@@ -276,6 +276,7 @@ TEST(TFingerprintTest, TransformNullableOutcomeSharesFoldingSetId)
             schema,
             &id,
             &variables);
+
         return id;
     };
 

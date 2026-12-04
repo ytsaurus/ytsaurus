@@ -2162,6 +2162,9 @@ class YTEnvSetup(object):
 
         self._abort_transactions(driver=driver)
 
+        # The upcoming gc_collect() calls wait for the zombie queue to drain.
+        yt_commands.set("//sys/@config/object_manager/gc_sweep_period", 10, driver=driver)
+
         if self.get_param("USE_SEQUOIA", cluster_index):
             scions = yt_commands.ls("//sys/scions", driver=driver)
             for scion in scions:

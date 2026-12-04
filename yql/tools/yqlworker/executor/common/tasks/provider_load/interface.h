@@ -9,6 +9,7 @@
 #include <yql/essentials/core/facade/yql_facade.h>
 #include <yql/essentials/core/yql_data_provider.h>
 #include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/defs/downloader.h>
 #include <yql/essentials/core/layers/remote_layer_provider.h>
 #include <yql/essentials/core/qplayer/storage/interface/yql_qstorage.h>
 #include <yql/essentials/core/url_lister/interface/url_lister.h>

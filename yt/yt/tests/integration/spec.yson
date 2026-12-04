@@ -1,5 +1,5 @@
 {
-    cluster=kolmogorov;
+    cluster=vanga;
     pool="yt-integration-tests";
     pool_trees=[
         "physical";

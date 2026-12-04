@@ -217,6 +217,8 @@ struct TPipelineDescription
     TNodeInfoPtr ControllerNodeInfo;
     //! Null when the deployment environment is not recognized.
     TDeployInfoPtr DeployInfo;
+    //! True when the controller has no flow view yet and the description holds only messages.
+    bool Partial = false;
 
     THashMap<TStreamId, TStream> Streams;
     THashMap<TStreamId, TSource> Sources;

@@ -1,5 +1,7 @@
 #include "simple_external_state_manager.h"
 
+#include "external_state_timestamp.h"
+
 #include <yt/yt/flow/library/cpp/common/companion_state_adapter.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/payload.h>
@@ -33,6 +35,38 @@ using NYT::FromProto;
 using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+int GetTimestampColumnIndex(const TTableSchemaPtr& schema, const TExternalStateTimestampSpecPtr& timestampSpec)
+{
+    if (!timestampSpec || !schema) {
+        return -1;
+    }
+    ValidateTimestampFilterColumn({.Column = timestampSpec->Column}, *schema);
+    return schema->GetColumnIndexOrThrow(timestampSpec->Column);
+}
+
+} // namespace
+
+TSimpleExternalState::TSimpleExternalState(
+    TPayload payload,
+    TTableSchemaPtr schema,
+    const TExternalStateTimestampSpecPtr& timestampSpec)
+    : Payload(std::move(payload))
+    , Schema(std::move(schema))
+    , TimestampFormat_(timestampSpec ? std::optional(timestampSpec->Format) : std::nullopt)
+    , TimestampColumnIndex_(GetTimestampColumnIndex(Schema, timestampSpec))
+{ }
+
+TSystemTimestamp TSimpleExternalState::GetTimestamp() const
+{
+    THROW_ERROR_EXCEPTION_UNLESS(TimestampFormat_, "State timestamp is not configured");
+    if (Payload.Underlying().GetCount() == 0) {
+        return ZeroSystemTimestamp;
+    }
+    return ParseToSystemTimestamp(GetColumn(TimestampColumnIndex_), *TimestampFormat_);
+}
 
 TUnversionedValue TSimpleExternalState::GetColumn(TStringBuf columnName) const
 {
@@ -430,10 +464,8 @@ TFuture<void> TSimpleExternalStateManager::PreloadKeyStates(const THashSet<TKey>
         if (auto cached = ExtractCachedState(key)) {
             ++cachedCount;
             NSimpleExternalState::EnsureSchema(EpochState_->StateSchema, cached->Schema, key);
+            auto state = New<TStateHolder>(cached->Payload, EpochState_->StateSchema, GetSpec()->Timestamp);
             EmplaceOrCrash(EpochState_->OldStates, key, cached->Payload);
-            auto state = New<TStateHolder>();
-            state->Get().Payload = cached->Payload;
-            state->Get().Schema = EpochState_->StateSchema;
             EmplaceOrCrash(EpochState_->States, key, std::move(state));
         } else {
             keysToLoad.push_back(key);
@@ -466,10 +498,8 @@ TFuture<void> TSimpleExternalStateManager::PreloadKeyStates(const THashSet<TKey>
                 if (EpochState_->States.contains(keys[i])) {
                     continue;
                 }
-                EmplaceOrCrash(EpochState_->OldStates, keys[i], loaded.Payloads[i]);
-                auto newState = New<TStateHolder>();
-                newState->Get().Payload = std::move(loaded.Payloads[i]);
-                newState->Get().Schema = EpochState_->StateSchema;
+                auto newState = New<TStateHolder>(loaded.Payloads[i], EpochState_->StateSchema, GetSpec()->Timestamp);
+                EmplaceOrCrash(EpochState_->OldStates, keys[i], std::move(loaded.Payloads[i]));
                 EmplaceOrCrash(EpochState_->States, keys[i], std::move(newState));
             }
         })
@@ -628,9 +658,7 @@ TFuture<void> TSimpleExternalStateJoiner::PreloadKeyStates(const THashSet<TKey>&
         }
         if (auto extraction = ExtractCachedState(key)) {
             NSimpleExternalState::EnsureSchema(StateSchema_, extraction->Schema, key);
-            auto state = New<TStateHolder>();
-            state->Get().Payload = std::move(extraction->Payload);
-            state->Get().Schema = StateSchema_;
+            auto state = New<TStateHolder>(std::move(extraction->Payload), StateSchema_, GetSpec()->Timestamp);
             EmplaceOrCrash(States_, key, std::move(state));
             EmplaceOrCrash(Cookies_, key, extraction->Cookie);
         } else {
@@ -657,9 +685,7 @@ TFuture<void> TSimpleExternalStateJoiner::PreloadKeyStates(const THashSet<TKey>&
             YT_VERIFY(std::ssize(keys) == std::ssize(loaded.Payloads));
             NSimpleExternalState::EnsureSchema(StateSchema_, loaded.StateSchema, keys.front());
             for (int i = 0; i < std::ssize(keys); ++i) {
-                auto state = New<TStateHolder>();
-                state->Get().Payload = std::move(loaded.Payloads[i]);
-                state->Get().Schema = StateSchema_;
+                auto state = New<TStateHolder>(std::move(loaded.Payloads[i]), StateSchema_, GetSpec()->Timestamp);
                 EmplaceOrCrash(States_, keys[i], std::move(state));
             }
         })

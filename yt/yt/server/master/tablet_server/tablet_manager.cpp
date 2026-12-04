@@ -2755,7 +2755,7 @@ public:
         for (auto* cellBase : cellManager->Cells(ECellarType::Tablet)) {
             YT_VERIFY(cellBase->GetType() == EObjectType::TabletCell);
             auto* cell = cellBase->As<TTabletCell>();
-            cell->GossipStatistics().Local() = NTabletServer::TTabletCellStatistics();
+            cell->GossipStatistics().Local() = TTabletCellStatistics();
             for (auto tablet : cell->Tablets()) {
                 if (tablet->Servant().GetCell() == cell) {
                     cell->GossipStatistics().Local() += tablet->GetTabletStatistics();
@@ -4507,6 +4507,7 @@ private:
         DefaultTabletCellBundle_ = nullptr;
         NonAvenueTabletCount_ = 0;
         MigrateLegacyBaseIOConfigs_ = false;
+        RecomputeAllTabletCellStatistics_ = false;
     }
 
     void SetZeroState() override

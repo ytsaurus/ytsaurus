@@ -37,7 +37,8 @@ public:
         const TDuration metricsCollectionInterval,
         const NLogging::TLogger logger,
         const NProfiling::TProfiler profiler,
-        const IStatusProfilerPtr& statusProfiler);
+        const IStatusProfilerPtr& statusProfiler,
+        TCompanionExecutionConfigPtr companionConfig);
 
     //! Starts auto-restartable companion process.
     void Start();

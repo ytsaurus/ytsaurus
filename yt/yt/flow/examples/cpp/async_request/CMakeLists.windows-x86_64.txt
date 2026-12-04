@@ -25,7 +25,7 @@ set_property(TARGET yt-flow-examples-cpp-async_request PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-examples-cpp-async_request PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-async_request-lib
   cpp-process_function-host

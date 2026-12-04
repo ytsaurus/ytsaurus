@@ -19,6 +19,10 @@ target_include_directories(server-lib-io PUBLIC
   ${PROJECT_BINARY_DIR}/yt
 )
 
+target_include_directories(server-lib-io PRIVATE
+  ${PROJECT_SOURCE_DIR}/contrib/libs/liburing/src/include
+)
+
 target_link_libraries(server-lib-io PUBLIC
   contrib-libs-cxxsupp
   yutil

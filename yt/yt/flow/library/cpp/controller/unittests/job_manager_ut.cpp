@@ -10,6 +10,7 @@
 #include <yt/yt/flow/library/cpp/common/watermark_history.h>
 #include <yt/yt/flow/library/cpp/computation/controller_base.h>
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
+#include <yt/yt/flow/library/cpp/connectors/random/source.h>
 #include <yt/yt/flow/library/cpp/controller/config.h>
 #include <yt/yt/flow/library/cpp/controller/job_balancer.h>
 #include <yt/yt/flow/library/cpp/controller/job_balancer_common.h>
@@ -225,35 +226,43 @@ YT_FLOW_DEFINE_COMPUTATION(TSimpleComputation);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TThrowingTraverseComputationController
-    : public TTransformComputation::TComputationController
+class TFailingFutureSourceController
+    : public TRandomSourceController
 {
-    using TTransformComputation::TComputationController::TComputationController;
+public:
+    using TRandomSourceController::TRandomSourceController;
 
-    TProcessPartitionTraverseDataResultPtr ProcessPartitionTraverseData(
-        const THashMap<TPartitionId, TNodeTraverseDataPtr>& /*traverseData*/,
-        const TNodeTraverseDataPtr& /*currentTraverseData*/,
-        const TFlowViewPtr& /*flowView*/) override
+    inline static TWeakPtr<TFailingFutureSourceController> LastInitialized;
+    bool FailListing = false;
+    TErrorOr<TFutureStreamInflight> FutureInflight = TError("Injected source progress failure");
+
+    void Init(IInitContextPtr context) override
     {
-        THROW_ERROR_EXCEPTION("Injected traverse failure");
+        TRandomSourceController::Init(std::move(context));
+        LastInitialized = MakeWeak(this);
+    }
+
+    std::optional<TSourceObservation> ObservePartitions(const THashSet<TKey>& ownedKeys) override
+    {
+        THROW_ERROR_EXCEPTION_IF(FailListing, "Injected source listing failure");
+        return TRandomSourceController::ObservePartitions(ownedKeys);
+    }
+
+    std::optional<TFutureStreamInflight> GetFutureInflight() override
+    {
+        return FutureInflight.ValueOrThrow();
     }
 };
 
-struct TBrokenTraverseComputation
-    : public TTransformComputation
+class TFailingFutureSource
+    : public TRandomSource
 {
-    using TTransformComputation::TTransformComputation;
-    using TComputationController = TThrowingTraverseComputationController;
-
-    std::vector<TMessage> DoTransform(const std::vector<TMessage>& /*messages*/)
-    {
-        return {};
-    }
+public:
+    using TRandomSource::TRandomSource;
+    using TSourceController = TFailingFutureSourceController;
 };
 
-DEFINE_REFCOUNTED_TYPE(TBrokenTraverseComputation);
-
-YT_FLOW_DEFINE_COMPUTATION(TBrokenTraverseComputation);
+YT_FLOW_DEFINE_SOURCE(TFailingFutureSource);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -380,7 +389,7 @@ TEST_F(TJobManagerTest, LocalResourceStopsComputationControllerWithoutRetainingI
     spec->Streams[TStreamId("input")] = New<TStreamSpec>();
     Prepare(spec, New<TDynamicPipelineSpec>());
     auto resource = TSimpleResource::LastCreated.Lock();
-    auto controller = GetOrCrash(JobManager->GetComputationControllers(), TComputationId("computation"));
+    IControllerLifecyclePtr controller = GetOrCrash(JobManager->GetComputationControllers(), TComputationId("computation"));
     ASSERT_TRUE(resource);
     EXPECT_FALSE(JobManager->GetStatus());
     resource->Stop(TError(TErrorCode(12345), "Fatal local resource failure"));
@@ -1566,15 +1575,19 @@ class TTraverseIsolationTest
     : public TJobManagerTest
 {
 public:
-    void PrepareTwoComputations()
+    void PrepareTwoComputations(bool failListing = false)
     {
         auto spec = New<TPipelineSpec>();
         spec->Computations["healthy"] = CreateGenericComputationSpec<TSimpleComputation>();
-        spec->Computations["broken"] = CreateGenericComputationSpec<TBrokenTraverseComputation>();
-        for (const auto& computationSpec : GetValues(spec->Computations)) {
-            computationSpec->InputStreamIds.clear();
-            computationSpec->KeyVisitorStreams["input"] = New<TKeyVisitorStreamSpec>();
-        }
+        auto& healthy = spec->Computations["healthy"];
+        healthy->InputStreamIds.clear();
+        healthy->KeyVisitorStreams["input"] = New<TKeyVisitorStreamSpec>();
+        auto& broken = spec->Computations["broken"];
+        broken = CreateGenericComputationSpec<TSimpleComputation>();
+        broken->InputStreamIds.clear();
+        auto source = New<TSourceSpec>();
+        source->SourceClassName = TypeName<TFailingFutureSource>();
+        broken->SourceStreams["input"] = std::move(source);
         auto dynamicSpec = New<TDynamicPipelineSpec>();
         dynamicSpec->JobManager->AsyncBalancing = false;
         for (const auto& computationId : {TComputationId("healthy"), TComputationId("broken")}) {
@@ -1585,6 +1598,7 @@ public:
         }
 
         Prepare(spec, dynamicSpec);
+        TFailingFutureSourceController::LastInitialized.Lock()->FailListing = failListing;
         FlowView->State->StartMutation();
         JobManager->DoPartitioning(FlowView);
 
@@ -1627,6 +1641,70 @@ TEST_F(TTraverseIsolationTest, FailingComputationDoesNotFreezeOthers)
 
     EXPECT_EQ(GetInputWatermark(FlowView, TComputationId("healthy")), TSystemTimestamp(100));
     EXPECT_EQ(GetInputWatermark(FlowView, TComputationId("broken")), TSystemTimestamp(50));
+}
+
+TEST_F(TTraverseIsolationTest, RecoversAfterSourceListingThrows)
+{
+    PrepareTwoComputations(/*failListing*/ true);
+    auto& partitions = FlowView->State->ExecutionSpec->Layout->Partitions;
+    ASSERT_GT(partitions.size(), 0u);
+    for (const auto& [_, partition] : partitions) {
+        EXPECT_EQ(partition->ComputationId, TComputationId("healthy"));
+    }
+    JobManager->AggregateTraverseData(FlowView);
+    EXPECT_EQ(FlowView->EphemeralState->TraverseUncoveredComputations, THashSet<TComputationId>{TComputationId("broken")});
+
+    FlowView->State->CommitMutation();
+    JobManager->Commit(FlowView);
+    auto source = TFailingFutureSourceController::LastInitialized.Lock();
+    source->FailListing = false;
+    auto keys = source->ListKeys();
+    ASSERT_TRUE(keys && !keys->empty());
+    JobManager->BeginIteration(FlowView);
+    FlowView->State->StartMutation();
+    JobManager->DoPartitioning(FlowView);
+    for (const auto& [_, partition] : partitions) {
+        if (partition->ComputationId == TComputationId("broken")) {
+            ASSERT_TRUE(partition->SourceKey);
+            EXPECT_EQ(keys->erase(SplitUniversalPartitionKey(*partition->SourceKey).second), 1u);
+        }
+    }
+    EXPECT_TRUE(keys->empty());
+    FlowView->State->CommitMutation();
+}
+
+TEST_F(TTraverseIsolationTest, KnownSourceKeysAreScheduledWhileProgressWaitsForTheFutureBound)
+{
+    PrepareTwoComputations();
+    const auto computationId = TComputationId("broken");
+    auto source = TFailingFutureSourceController::LastInitialized.Lock();
+    ASSERT_TRUE(source);
+    auto sourceKeys = source->ListKeys();
+    ASSERT_TRUE(sourceKeys && !sourceKeys->empty());
+    for (const auto& [_, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
+        if (partition->ComputationId == computationId) {
+            ASSERT_TRUE(partition->SourceKey);
+            EXPECT_EQ(partition->State, EPartitionState::Executing);
+            const auto [streamId, key] = SplitUniversalPartitionKey(*partition->SourceKey);
+            EXPECT_EQ(streamId, TStreamId("input"));
+            EXPECT_EQ(sourceKeys->erase(key), 1u);
+        }
+    }
+    EXPECT_TRUE(sourceKeys->empty());
+    FlowView->State->TraverseData->Computations[computationId] = MakeInputNode(/*epoch*/ 0, TSystemTimestamp(50));
+    JobManager->AggregateTraverseData(FlowView);
+    EXPECT_EQ(GetInputWatermark(FlowView, computationId), TSystemTimestamp(50));
+
+    FlowView->State->CommitMutation();
+    JobManager->Commit(FlowView);
+
+    TFutureStreamInflight future;
+    future.Bounds.MinSystemTimestamp = TSystemTimestamp(80);
+    future.Bounds.MinEventTimestamp = TSystemTimestamp(80);
+    source->FutureInflight = std::move(future);
+    JobManager->BeginIteration(FlowView);
+    JobManager->AggregateTraverseData(FlowView);
+    EXPECT_EQ(GetInputWatermark(FlowView, computationId), TSystemTimestamp(80));
 }
 
 TEST_F(TTraverseIsolationTest, SuccessfulComputationDoesNotRegressWatermark)

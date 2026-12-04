@@ -2,6 +2,8 @@
 
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
@@ -27,7 +29,8 @@ class TControlledInstanceResource
     : public TResourceMockBase
 {
 public:
-    TControlledInstanceResource(TResourceContextPtr, TDynamicResourceContextPtr)
+    TControlledInstanceResource(TResourceContextPtr context, TDynamicResourceContextPtr)
+        : IsController(context->IsController)
     {
         SubscribeReconfigured(BIND([this] (const TDynamicResourceContextPtr&) {
             if (FailReconfigure) {
@@ -35,6 +38,8 @@ public:
             }
         }));
     }
+
+    const bool IsController;
 
     TPromise<void> Started = NewPromise<void>();
     TPromise<void> Completion = NewPromise<void>();
@@ -142,9 +147,15 @@ protected:
 
     void SetUp() override
     {
+        CreateManager();
+    }
+
+    void CreateManager(std::optional<THashMap<std::string, ssize_t>> capabilities = {})
+    {
         auto context = New<TResourceManagerContext>();
         context->Invoker = Queue_->GetInvoker();
         context->StatusProfiler = CreateSyncStatusProfiler();
+        context->Capabilities = std::move(capabilities);
         Manager_ = CreateResourceManager(context);
     }
 
@@ -185,6 +196,275 @@ protected:
         return DynamicPointerCast<TControlledInstanceResource>(Manager_->Get(id));
     }
 };
+
+TEST_F(TResourceInstanceManagerTest, PreloadWaitsForRetiredConsumerToReleaseCapacity)
+{
+    CreateManager(THashMap<std::string, ssize_t>{{"memory", 100}});
+    auto oldId = Add(TResourceId("old"));
+    GetOrCrash(Specs_, TResourceId("old"))->RequiredCapabilities = {{"memory", 60}};
+    Reconfigure();
+    auto oldResource = Get(oldId);
+    oldResource->Completion.Set();
+    WaitFor(Manager_->Load({oldId}))
+        .ThrowOnError();
+
+    Instances_.erase(oldId);
+    auto newId = Add(TResourceId("new"));
+    GetOrCrash(Specs_, TResourceId("new"))->RequiredCapabilities = {{"memory", 60}};
+    GetOrCrash(DynamicSpecs_, newId)->Preload = true;
+    Reconfigure();
+    auto resource = Get(newId);
+    auto futureLoaded = Manager_->Load({newId});
+    FlushInvoker();
+    EXPECT_FALSE(resource->Started.IsSet());
+    EXPECT_FALSE(futureLoaded.IsSet());
+    EXPECT_EQ(GetOrCrash(Manager_->CollectResourceInstanceStatuses(), newId)->LoadState, EResourceLoadState::Loading);
+
+    oldResource.Reset();
+    WaitFor(resource->Started.ToFuture().WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+    EXPECT_FALSE(futureLoaded.IsSet());
+    resource->Completion.Set();
+    WaitFor(futureLoaded.WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+}
+
+TEST_F(TResourceInstanceManagerTest, CapacityAdmissionIsAtomicAcrossDimensions)
+{
+    CreateManager(THashMap<std::string, ssize_t>{{"memory", 100}, {"gpu", 2}});
+    auto firstId = Add(TResourceId("first"));
+    auto blockedId = Add(TResourceId("blocked"));
+    auto fittingId = Add(TResourceId("fitting"));
+    GetOrCrash(Specs_, TResourceId("first"))->RequiredCapabilities = {{"memory", 60}, {"gpu", 1}};
+    GetOrCrash(Specs_, TResourceId("blocked"))->RequiredCapabilities = {{"memory", 40}, {"gpu", 2}};
+    GetOrCrash(Specs_, TResourceId("fitting"))->RequiredCapabilities = {{"memory", 40}, {"gpu", 1}};
+    Reconfigure();
+    auto first = Get(firstId);
+    auto blocked = Get(blockedId);
+    auto fitting = Get(fittingId);
+    auto futureFirstLoaded = Manager_->Load({firstId});
+    WaitFor(first->Started.ToFuture().WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+    auto futureBlockedLoaded = Manager_->Load({blockedId});
+    FlushInvoker();
+    EXPECT_FALSE(blocked->Started.IsSet());
+    auto futureFittingLoaded = Manager_->Load({fittingId});
+    WaitFor(fitting->Started.ToFuture().WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+    first->Completion.Set();
+    fitting->Completion.Set();
+    WaitFor(AllSucceeded(std::vector{futureFirstLoaded, futureFittingLoaded}))
+        .ThrowOnError();
+
+    Instances_.erase(firstId);
+    Instances_.erase(fittingId);
+    Reconfigure();
+    auto futureFirstDestroyed = first->GetDestroyedFuture();
+    first.Reset();
+    WaitFor(futureFirstDestroyed.WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+    FlushInvoker();
+    EXPECT_FALSE(blocked->Started.IsSet());
+    fitting.Reset();
+    WaitFor(blocked->Started.ToFuture().WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+    blocked->Completion.Set();
+    WaitFor(futureBlockedLoaded.WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+}
+
+TEST_F(TResourceInstanceManagerTest, RemovedCapacityWaiterDoesNotLoadOrReserve)
+{
+    CreateManager(THashMap<std::string, ssize_t>{{"memory", 100}});
+    auto oldId = Add(TResourceId("old"));
+    auto waitingId = Add(TResourceId("waiting"));
+    auto dependencyId = Add(TResourceId("dependency"));
+    GetOrCrash(Specs_, TResourceId("old"))->RequiredCapabilities = {{"memory", 100}};
+    GetOrCrash(Specs_, TResourceId("waiting"))->RequiredCapabilities = {{"memory", 100}};
+    GetOrCrash(Specs_, TResourceId("waiting"))->Dependencies.emplace(TResourceId("dependency"), New<TResourceDescription>());
+    Reconfigure();
+    auto dependency = Get(dependencyId);
+    dependency->Completion.Set();
+    WaitFor(Manager_->Load({dependencyId}))
+        .ThrowOnError();
+    auto futureDependencyDestroyed = dependency->GetDestroyedFuture();
+    dependency.Reset();
+    auto old = Get(oldId);
+    old->Completion.Set();
+    WaitFor(Manager_->Load({oldId}))
+        .ThrowOnError();
+    auto waiting = Get(waitingId);
+    auto futureCanceled = Manager_->Load({waitingId});
+    FlushInvoker();
+    EXPECT_FALSE(waiting->Started.IsSet());
+    Instances_.erase(waitingId);
+    Instances_.erase(dependencyId);
+    Reconfigure();
+    EXPECT_FALSE(WaitFor(futureCanceled.WithTimeout(TDuration::Seconds(3))).IsOK());
+    WaitFor(futureDependencyDestroyed.WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+
+    Instances_.erase(oldId);
+    auto newId = Add(TResourceId("new"));
+    GetOrCrash(Specs_, TResourceId("new"))->RequiredCapabilities = {{"memory", 100}};
+    Reconfigure();
+    auto resource = Get(newId);
+    auto futureLoaded = Manager_->Load({newId});
+    old.Reset();
+    WaitFor(resource->Started.ToFuture().WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+    EXPECT_FALSE(waiting->Started.IsSet());
+    resource->Completion.Set();
+    WaitFor(futureLoaded.WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+}
+
+TEST_F(TResourceInstanceManagerTest, CapacityIsAcquiredAfterDependenciesLoad)
+{
+    CreateManager(THashMap<std::string, ssize_t>{{"memory", 100}});
+    auto parentId = Add(TResourceId("parent"));
+    auto dependencyId = Add(TResourceId("dependency"));
+    GetOrCrash(Specs_, TResourceId("parent"))->RequiredCapabilities = {{"memory", 40}};
+    GetOrCrash(Specs_, TResourceId("dependency"))->RequiredCapabilities = {{"memory", 60}};
+    GetOrCrash(Specs_, TResourceId("parent"))->Dependencies.emplace(TResourceId("dependency"), New<TResourceDescription>());
+    Reconfigure();
+    auto parent = Get(parentId);
+    auto dependency = Get(dependencyId);
+    auto futureLoaded = Manager_->Load({parentId});
+    WaitFor(dependency->Started.ToFuture().WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+    EXPECT_FALSE(parent->Started.IsSet());
+    dependency->Completion.Set();
+    WaitFor(parent->Started.ToFuture().WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+    parent->Completion.Set();
+    WaitFor(futureLoaded.WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+}
+
+TEST_F(TResourceInstanceManagerTest, FailedLoadKeepsCapacityUntilDestruction)
+{
+    CreateManager(THashMap<std::string, ssize_t>{{"memory", 100}});
+    auto failedId = Add(TResourceId("failed"));
+    auto newId = Add(TResourceId("new"));
+    GetOrCrash(Specs_, TResourceId("failed"))->RequiredCapabilities = {{"memory", 100}};
+    GetOrCrash(Specs_, TResourceId("new"))->RequiredCapabilities = {{"memory", 100}};
+    Reconfigure();
+    auto failed = Get(failedId);
+    failed->Completion.Set(TError("Load failed"));
+    EXPECT_FALSE(WaitFor(Manager_->Load({failedId})).IsOK());
+    auto resource = Get(newId);
+    auto futureLoaded = Manager_->Load({newId});
+    FlushInvoker();
+    EXPECT_FALSE(resource->Started.IsSet());
+    Instances_.erase(failedId);
+    Reconfigure();
+    FlushInvoker();
+    EXPECT_FALSE(resource->Started.IsSet());
+    failed.Reset();
+    WaitFor(resource->Started.ToFuture().WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+    resource->Completion.Set();
+    WaitFor(futureLoaded.WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+}
+
+TEST_F(TResourceInstanceManagerTest, ImpossibleCapabilityRequirementFailsWithoutLoading)
+{
+    CreateManager(THashMap<std::string, ssize_t>{{"memory", 100}});
+    auto id = Add();
+    GetOrCrash(Specs_, TResourceId("resource"))->RequiredCapabilities = {{"memory", 101}};
+    Reconfigure();
+    auto resource = Get(id);
+
+    auto error = WaitFor(Manager_->Load({id}).WithTimeout(TDuration::Seconds(3)));
+
+    EXPECT_FALSE(error.IsOK());
+    EXPECT_THAT(error.GetMessage(), ::testing::HasSubstr("unavailable capability"));
+    EXPECT_FALSE(resource->Started.IsSet());
+}
+
+TEST_F(TResourceInstanceManagerTest, ImpossibleDependencyCapabilityClosureFailsWithoutLoading)
+{
+    CreateManager(THashMap<std::string, ssize_t>{{"memory", 100}});
+    auto parentId = Add(TResourceId("parent"));
+    auto dependencyId = Add(TResourceId("dependency"));
+    GetOrCrash(Specs_, TResourceId("parent"))->RequiredCapabilities = {{"memory", 60}};
+    GetOrCrash(Specs_, TResourceId("dependency"))->RequiredCapabilities = {{"memory", 60}};
+    GetOrCrash(Specs_, TResourceId("parent"))->Dependencies.emplace(TResourceId("dependency"), New<TResourceDescription>());
+    Reconfigure();
+    auto parent = Get(parentId);
+    auto dependency = Get(dependencyId);
+
+    auto futureLoaded = Manager_->Load({parentId});
+
+    auto error = WaitFor(futureLoaded.WithTimeout(TDuration::Seconds(3)));
+    EXPECT_FALSE(error.IsOK());
+    EXPECT_THAT(error.GetMessage(), ::testing::HasSubstr("unavailable capability"));
+    EXPECT_FALSE(parent->Started.IsSet());
+    EXPECT_FALSE(dependency->Started.IsSet());
+}
+
+TEST_F(TResourceInstanceManagerTest, ImpossibleJobResourceSetFailsWithoutStartingLoads)
+{
+    CreateManager(THashMap<std::string, ssize_t>{{"memory", 100}});
+    auto firstId = Add(TResourceId("first"));
+    auto secondId = Add(TResourceId("second"));
+    GetOrCrash(Specs_, TResourceId("first"))->RequiredCapabilities = {{"memory", 60}};
+    GetOrCrash(Specs_, TResourceId("second"))->RequiredCapabilities = {{"memory", 60}};
+    Reconfigure();
+    auto first = Get(firstId);
+    auto second = Get(secondId);
+
+    auto error = WaitFor(Manager_->Load({firstId, secondId}).WithTimeout(TDuration::Seconds(3)));
+
+    EXPECT_FALSE(error.IsOK());
+    EXPECT_THAT(error.GetMessage(), ::testing::HasSubstr("unavailable capability"));
+    EXPECT_FALSE(first->Started.IsSet());
+    EXPECT_FALSE(second->Started.IsSet());
+
+    first->Completion.Set();
+    WaitFor(Manager_->Load({firstId}).WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+}
+
+TEST_F(TResourceInstanceManagerTest, SharedDependencyCapabilityIsCountedOnce)
+{
+    CreateManager(THashMap<std::string, ssize_t>{{"memory", 100}});
+    auto parentId = Add(TResourceId("parent"));
+    auto leftId = Add(TResourceId("left"));
+    auto rightId = Add(TResourceId("right"));
+    auto sharedId = Add(TResourceId("shared"));
+    GetOrCrash(Specs_, TResourceId("parent"))->RequiredCapabilities = {{"memory", 20}};
+    GetOrCrash(Specs_, TResourceId("left"))->RequiredCapabilities = {{"memory", 20}};
+    GetOrCrash(Specs_, TResourceId("right"))->RequiredCapabilities = {{"memory", 20}};
+    GetOrCrash(Specs_, TResourceId("shared"))->RequiredCapabilities = {{"memory", 40}};
+    GetOrCrash(Specs_, TResourceId("parent"))->Dependencies.emplace(TResourceId("left"), New<TResourceDescription>());
+    GetOrCrash(Specs_, TResourceId("parent"))->Dependencies.emplace(TResourceId("right"), New<TResourceDescription>());
+    GetOrCrash(Specs_, TResourceId("left"))->Dependencies.emplace(TResourceId("shared"), New<TResourceDescription>());
+    GetOrCrash(Specs_, TResourceId("right"))->Dependencies.emplace(TResourceId("shared"), New<TResourceDescription>());
+    Reconfigure();
+    auto parent = Get(parentId);
+    auto left = Get(leftId);
+    auto right = Get(rightId);
+    auto shared = Get(sharedId);
+    parent->Completion.Set();
+    left->Completion.Set();
+    right->Completion.Set();
+    shared->Completion.Set();
+
+    WaitFor(Manager_->Load({parentId, sharedId}).WithTimeout(TDuration::Seconds(3)))
+        .ThrowOnError();
+
+    EXPECT_TRUE(parent->Started.IsSet());
+    EXPECT_TRUE(left->Started.IsSet());
+    EXPECT_TRUE(right->Started.IsSet());
+    EXPECT_TRUE(shared->Started.IsSet());
+    EXPECT_EQ(parent->LoadCount, 1);
+    EXPECT_EQ(left->LoadCount, 1);
+    EXPECT_EQ(right->LoadCount, 1);
+    EXPECT_EQ(shared->LoadCount, 1);
+}
 
 TEST_F(TResourceInstanceManagerTest, LazyAndSharedLoad)
 {
@@ -761,6 +1041,7 @@ TEST_F(TResourceInstanceManagerTest, PendingLoadRetainsPredecessorUntilCompletio
 
 TEST_F(TResourceInstanceManagerTest, MissingDependencyCompletesCachedLoadWithError)
 {
+    CreateManager(THashMap<std::string, ssize_t>{});
     auto id = Add();
     Specs_.at(TResourceId("resource"))->Dependencies.emplace(TResourceId("missing"), New<TResourceDescription>());
     Reconfigure();
@@ -948,6 +1229,21 @@ TEST_F(TResourceInstanceManagerTest, RemovalCancelsWaitForRetainedPredecessor)
     EXPECT_FALSE(resource->Started.IsSet());
     oldResource.Reset();
     EXPECT_FALSE(WaitFor(loaded).IsOK());
+}
+
+TEST_F(TResourceInstanceManagerTest, ResourceContextPropagatesIsController)
+{
+    auto workerId = Add();
+    Reconfigure();
+    EXPECT_FALSE(Get(workerId)->IsController);
+
+    auto controllerContext = New<TResourceManagerContext>();
+    controllerContext->Invoker = Queue_->GetInvoker();
+    controllerContext->StatusProfiler = CreateSyncStatusProfiler();
+    controllerContext->IsController = true;
+    auto controllerManager = CreateResourceManager(std::move(controllerContext));
+    controllerManager->ReconfigureInstances(Specs_, Instances_, DynamicSpecs_);
+    EXPECT_TRUE(DynamicPointerCast<TControlledInstanceResource>(controllerManager->Get(workerId))->IsController);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -670,6 +670,8 @@ private:
 
         if (!InputManager_->GetInputTables()[0]->IsFile()) {
             keys.push_back("optimize_for");
+        } else {
+            keys.push_back("executable");
         }
 
         return keys;
@@ -957,6 +959,9 @@ private:
         YT_VERIFY(Spec_->CopyAttributes || Spec_->ForceCopySystemAttributes);
 
         auto systemAttributeKeys = BuildSystemAttributeKeys();
+        if (!InputTableAttributes_->Contains("executable")) {
+            std::erase(systemAttributeKeys, "executable");
+        }
         auto attributeKeys = systemAttributeKeys;
         if (Spec_->CopyAttributes) {
             // Filter out unneeded attributes.

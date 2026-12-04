@@ -32,6 +32,7 @@ import zstandard as zstd
 
 from builtins import set as Set
 from collections import Counter
+from pathlib import Path
 
 
 def rootfs_layers(*paths):
@@ -5269,19 +5270,37 @@ class TestLayerLocationImportOverflow(TestLayerLocationOverflowBase):
         self._assert_no_new_files(baseline)
 
 
-class TestLayerLocationVolumeCreateOverflow(TestLayerLocationOverflowBase):
-    def _warmup_cache(self):
-        map(
+class TestSlotLocationVolumeCreateOverflow(TestLocationOverflowBase):
+    _INODE_LIMIT = 1024
+
+    @classmethod
+    def modify_node_config(cls, config, cluster_index):
+        super().modify_node_config(config, cluster_index)
+        location = config["exec_node"]["slot_manager"]["locations"][0]
+        location["path"] = cls.location_path
+        location["disk_health_checker"] = {"check_period": 3600000}
+
+    def _warmup_cache(self, porto_place):
+        op = map(
             in_="//tmp/t_in",
             out="//tmp/t_out",
-            command="cat",
+            command=with_breakpoint("cat && BREAKPOINT"),
             spec={
+                "enable_root_volume_disk_quota": False,
                 "mapper": {
                     "layer_paths": ["//tmp/layer1", ROOTFS_LAYER_PATH],
                 },
             },
+            track=False,
         )
+        job_id, = wait_breakpoint(op)
+        try:
+            slot_dirs = [*porto_place.parent.glob("*/"), *porto_place.glob("*/")]
+        finally:
+            release_breakpoint(job_id=job_id)
+        op.track()
         self._wait_for_job_cleanup()
+        return sum(not path.exists() for path in slot_dirs)
 
     @authors("dann239")
     @pytest.mark.parametrize("volume_type", ["local_disk", "tmpfs"])
@@ -5293,11 +5312,16 @@ class TestLayerLocationVolumeCreateOverflow(TestLayerLocationOverflowBase):
         create("table", "//tmp/t_out")
         write_table("//tmp/t_in", [{"k": 0}])
 
-        self._warmup_cache()
+        porto_place = Path(self.location_path) / "0" / "porto_place"
+        slot_inodes = self._warmup_cache(porto_place)
 
-        self._fill_location()
+        # Leave just enough inodes to rebuild the slot directories before creating volumes/<id>.
+        filler = Path(self.location_path) / "filler_inodes"
+        filler.mkdir()
+        for i in range(os.statvfs(filler).f_favail - slot_inodes):
+            (filler / str(i)).touch()
 
-        baseline = self._location_files()
+        baseline = Set(porto_place.glob("*/*"))
 
         from_barrier = write_log_barrier(self.controller_agent_address)
         op = map(
@@ -5306,6 +5330,7 @@ class TestLayerLocationVolumeCreateOverflow(TestLayerLocationOverflowBase):
             command="true",
             spec={
                 "fail_on_job_restart": True,
+                "enable_root_volume_disk_quota": False,  # Prepare root in the layer location.
                 "mapper": {
                     "volumes": {
                         "1": {
@@ -5330,6 +5355,7 @@ class TestLayerLocationVolumeCreateOverflow(TestLayerLocationOverflowBase):
         assert op.get_job_count("aborted") == 1
 
         entry = self._read_abort_entry(op.id, from_barrier)
+        assert entry["error"]["attributes"]["abort_reason"] == "not_enough_disk_space"
         error = str(entry["error"])
         assert "Failed to prepare non-root volumes" in error
         assert f'Failed to create "{volume_type}" volume' in error
@@ -5337,7 +5363,7 @@ class TestLayerLocationVolumeCreateOverflow(TestLayerLocationOverflowBase):
 
         self._wait_for_job_cleanup()
         self._assert_location_enabled()
-        self._assert_no_new_files(baseline)
+        assert Set(porto_place.glob("*/*")) <= baseline
 
 
 class TestLayerLocationPostUnpackOverflow(TestLayerLocationOverflowBase):

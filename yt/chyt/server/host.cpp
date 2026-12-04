@@ -76,6 +76,7 @@
 
 #include <util/system/env.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -423,6 +424,17 @@ public:
     {
         GossipExecutor_->ScheduleOutOfBand();
         return Discovery_->Leave();
+    }
+
+    TFuture<void> StopElectionManager(TDuration timeout)
+    {
+        if (!ElectionManager_) {
+            return OKFuture;
+        }
+
+        return ElectionManager_->Stop()
+            .ToUncancelable()
+            .WithTimeout(std::min(Config_->ElectionManager->TransactionPingPeriod, timeout));
     }
 
     void ValidateCliquePermission(const std::string& user, EPermission permission) const
@@ -859,7 +871,7 @@ public:
         if (DB::CurrentThread::isInitialized()) {
             auto& status = DB::CurrentThread::get();
             const auto& context = status.getQueryContext();
-            if (context) {
+            if (context && context->getHostContext()) {
                 const auto* queryContext = GetQueryContext(context);
                 WriteToStderr("*** Current user: ");
                 WriteToStderr(queryContext->User);
@@ -1545,6 +1557,11 @@ void THost::HandleIncomingGossip(const TString& instanceId, EInstanceState state
 TFuture<void> THost::StopDiscovery()
 {
     return Impl_->StopDiscovery();
+}
+
+TFuture<void> THost::StopElectionManager(TDuration timeout)
+{
+    return Impl_->StopElectionManager(timeout);
 }
 
 void THost::ValidateCliquePermission(const std::string& user, EPermission permission) const

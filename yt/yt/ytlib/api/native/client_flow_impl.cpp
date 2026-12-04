@@ -6,6 +6,7 @@
 #include <yt/yt/ytlib/security_client/permission_cache.h>
 
 #include <yt/yt/flow/library/cpp/client/authentication.h>
+#include <yt/yt/flow/library/cpp/client/marker_validation.h>
 #include <yt/yt/flow/library/cpp/client/public.h>
 
 #include <yt/yt/flow/library/cpp/native_client/public.h>
@@ -153,20 +154,11 @@ TClient::TPipelineLeaderDescriptor TClient::DiscoverPipelineControllerLeader(con
     auto node = ConvertToNode(str);
     const auto& attributes = node->Attributes();
 
-    if (!attributes.Contains(PipelineFormatVersionAttribute)) {
-        THROW_ERROR_EXCEPTION(
-            "%v is not a valid pipeline; missing attribute %Qv",
-            pipelinePath,
-            PipelineFormatVersionAttribute);
-    }
-
-    if (auto version = attributes.Get<int>(PipelineFormatVersionAttribute);
-        version != CurrentPipelineFormatVersion)
-    {
-        THROW_ERROR_EXCEPTION(
-            "Invalid pipeline format version: expected %v, got %v",
-            CurrentPipelineFormatVersion,
-            version);
+    try {
+        ValidatePipelineFormatVersion(attributes);
+    } catch (const std::exception& ex) {
+        THROW_ERROR_EXCEPTION("Invalid Flow pipeline %v", pipelinePath)
+            .With(ex);
     }
 
     auto pipelineObjectId = attributes.Get<TObjectId>(IdAttribute);

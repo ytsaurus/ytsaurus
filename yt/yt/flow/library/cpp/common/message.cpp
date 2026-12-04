@@ -72,13 +72,22 @@ void FromProto(
     const NProto::TMessage& protoMessage,
     const TStreamSpecsPtr& specStorage)
 {
+    FromProto(message, protoMessage, specStorage, protoMessage.payload());
+}
+
+void FromProto(
+    TMessage* message,
+    const NProto::TMessage& protoMessage,
+    const TStreamSpecsPtr& specStorage,
+    const TProtobufString& serializedPayload)
+{
     YT_VERIFY(specStorage);
 
     message->MessageId = TMessageId(protoMessage.message_id());
     message->SystemTimestamp = FromProto<TSystemTimestamp>(protoMessage.system_timestamp());
     message->AlignmentTimestamp = FromProto<TSystemTimestamp>(protoMessage.alignment_timestamp());
     message->EventTimestamp = FromProto<TSystemTimestamp>(protoMessage.event_timestamp());
-    message->Payload = FromProto<TPayload>(protoMessage.payload());
+    message->Payload = FromProto<TPayload>(serializedPayload);
 
     const auto streamSpecId = FromProto<TStreamSpecId>(protoMessage.stream_spec_id());
     auto info = specStorage->GetStreamIdAndSchema(streamSpecId);

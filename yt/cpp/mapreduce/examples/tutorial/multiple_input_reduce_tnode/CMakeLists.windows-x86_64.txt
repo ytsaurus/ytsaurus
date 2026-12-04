@@ -18,7 +18,7 @@ add_executable(multiple_input_reduce_tnode)
 target_link_libraries(multiple_input_reduce_tnode PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-mapreduce-client
 )

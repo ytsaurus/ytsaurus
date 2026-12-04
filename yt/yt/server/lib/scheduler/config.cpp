@@ -701,6 +701,12 @@ void TStrategyTreeConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_guarantee_priority_scheduling", &TThis::EnableGuaranteePriorityScheduling)
         .Default(true);
 
+    registrar.Parameter("compute_promised_guarantee_fair_share_for_leaf_pools", &TThis::EnablePromisedGuaranteeFairShareForLeafPoolsComputation)
+        .Default(false);
+
+    registrar.Parameter("use_below_promised_guarantee_share_status", &TThis::UseBelowPromisedGuaranteeShareStatus)
+        .Default(false);
+
     registrar.Parameter("enable_step_function_for_gang_operations", &TThis::EnableStepFunctionForGangOperations)
         .Default(false);
     registrar.Parameter("enable_fifo_children_reordering_for_guarantee_utilization", &TThis::EnableFifoChildrenReorderingForGuaranteeUtilization)
@@ -1455,6 +1461,9 @@ void TSchedulerConfig::Register(TRegistrar registrar)
         .Default(69);
 
     registrar.Parameter("rpc_server", &TThis::RpcServer)
+        .DefaultNew();
+
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
         .DefaultNew();
 
     registrar.Parameter("master_cell_directory_synchronizer", &TThis::MasterCellDirectorySynchronizer)

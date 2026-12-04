@@ -10,6 +10,11 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+inline TSystemTimestamp IRuntimeContext::GetOutputSystemTimestamp() const
+{
+    THROW_ERROR_EXCEPTION("The output system timestamp is unavailable for this runtime context");
+}
+
 template <class T>
 TIntrusivePtr<T> IRuntimeContext::GetParameters() const
 {

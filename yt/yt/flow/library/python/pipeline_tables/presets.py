@@ -106,6 +106,14 @@ PIPELINE_TABLES_PRESET = {
             },
         },
     },
+    "repaired_messages": {
+        "$merge_presets": ["builtin:pipeline_sorted_table_preset"],
+        "clusters": {
+            "_all_data_clusters": {
+                "attributes": deepcopy(_PIPELINE_TABLE_DEFINITIONS["repaired_messages"]["attributes"]),
+            },
+        },
+    },
     "timers": {
         "$merge_presets": ["builtin:pipeline_sorted_table_preset"],
         "clusters": {

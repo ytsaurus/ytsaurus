@@ -1,5 +1,7 @@
 #include "expression_evaluator.h"
 
+#include "function_registry.h"
+
 #include <yt/yt/orm/library/query/helpers.h>
 #include <yt/yt/orm/library/query/query_rewriter.h>
 
@@ -202,16 +204,46 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+NQueryClient::TQueryEvaluationContextPtr CreateEvaluationContext(
+    const NQueryClient::TParsedSource& parsedQuery,
+    const TTableSchemaPtr& schema,
+    const TExpressionFunctionRegistry* functions)
+{
+    auto typeInferrers = functions ? functions->GetTypeInferrers() : nullptr;
+    if (!typeInferrers) {
+        return NQueryClient::CreateQueryEvaluationContext(parsedQuery, schema);
+    }
+
+    try {
+        return NQueryClient::CreateQueryEvaluationContext(
+            NQueryClient::PrepareExpression(parsedQuery, *schema, typeInferrers),
+            schema,
+            functions->GetFunctionProfilers());
+    } catch (const std::exception& ex) {
+        THROW_ERROR_EXCEPTION("Failed to create query evaluation context")
+            .With("source", parsedQuery.Source)
+            .With(ex);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TExpressionEvaluator
     : public TExpressionEvaluatorBase
 {
 public:
     TExpressionEvaluator(
         const NQueryClient::TParsedSource& parsedQuery,
-        std::vector<TColumnSchema> columns)
+        std::vector<TColumnSchema> columns,
+        const TExpressionFunctionRegistry* functions = nullptr)
         : TExpressionEvaluatorBase(parsedQuery.Source, std::move(columns))
-        , EvaluationContext_(NQueryClient::CreateQueryEvaluationContext(parsedQuery, Schema_))
+        , EvaluationContext_(CreateEvaluationContext(parsedQuery, Schema_, functions))
     { }
+
+    bool UsesFunctionContext() const override
+    {
+        return EvaluationContext_->Variables.HasFunctionContext();
+    }
 
 private:
     const NQueryClient::TQueryEvaluationContextPtr EvaluationContext_;
@@ -232,29 +264,43 @@ class TThreadSafeExpressionEvaluator
 public:
     TThreadSafeExpressionEvaluator(
         const NQueryClient::TParsedSource& parsedQuery,
-        std::vector<TColumnSchema> columns)
+        std::vector<TColumnSchema> columns,
+        const TExpressionFunctionRegistry* functions)
         : TExpressionEvaluatorBase(parsedQuery.Source, std::move(columns))
     {
-        auto context = NQueryClient::CreateQueryEvaluationContext(parsedQuery, Schema_);
+        auto context = CreateEvaluationContext(parsedQuery, Schema_, functions);
         // TODO(grigminakov): Empty opaque data alone does not guarantee thread safety.
         // Replace this temporary heuristic in YTORM-1835.
         if (context->Variables.GetOpaqueData().Empty()) {
             SharedEvaluationContext_ = std::move(context);
         } else {
-            PerThreadContexts_.emplace(std::move(context));
+            PerThreadContexts_.emplace(
+                std::move(context),
+                functions ? functions->GetFunctionProfilers() : nullptr);
         }
+    }
+
+    bool UsesFunctionContext() const override
+    {
+        return PerThreadContexts_ && PerThreadContexts_->HasFunctionContext;
     }
 
 private:
     struct TPerThreadContexts
     {
         const NQueryClient::TConstExpressionPtr PreparedExpression;
+        const NQueryClient::TConstFunctionProfilerMapPtr FunctionProfilers;
+        const bool HasFunctionContext;
         ::NThreading::TThreadLocalValue<
             NQueryClient::TQueryEvaluationContextPtr,
             ::NThreading::EThreadLocalImpl::StdThreadLocal> Contexts;
 
-        explicit TPerThreadContexts(NQueryClient::TQueryEvaluationContextPtr context)
+        TPerThreadContexts(
+            NQueryClient::TQueryEvaluationContextPtr context,
+            NQueryClient::TConstFunctionProfilerMapPtr functionProfilers)
             : PreparedExpression(context->Expression)
+            , FunctionProfilers(std::move(functionProfilers))
+            , HasFunctionContext(context->Variables.HasFunctionContext())
         {
             Contexts.GetRef() = std::move(context);
         }
@@ -285,7 +331,12 @@ private:
     {
         auto& context = PerThreadContexts_->Contexts.GetRef();
         if (!context) {
-            context = NQueryClient::CreateQueryEvaluationContext(PerThreadContexts_->PreparedExpression, Schema_);
+            context = PerThreadContexts_->FunctionProfilers
+                ? NQueryClient::CreateQueryEvaluationContext(
+                    PerThreadContexts_->PreparedExpression,
+                    Schema_,
+                    PerThreadContexts_->FunctionProfilers)
+                : NQueryClient::CreateQueryEvaluationContext(PerThreadContexts_->PreparedExpression, Schema_);
         }
 
         return *context;
@@ -410,7 +461,8 @@ IExpressionEvaluatorPtr CreateExpressionEvaluator(
 IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(
     std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
     std::vector<TTypedAttributePath> typedAttributePaths,
-    EExpressionEvaluatorMode mode)
+    EExpressionEvaluatorMode mode,
+    const TExpressionFunctionRegistry* functions)
 {
     ValidateAttributePaths(typedAttributePaths);
 
@@ -429,15 +481,16 @@ IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(
     astHead.Ast = rewriter.Run(queryExpression);
 
     if (mode == EExpressionEvaluatorMode::ThreadSafe) {
-        return New<TThreadSafeExpressionEvaluator>(*parsedQuery, std::move(columns));
+        return New<TThreadSafeExpressionEvaluator>(*parsedQuery, std::move(columns), functions);
     }
-    return New<TExpressionEvaluator>(*parsedQuery, std::move(columns));
+    return New<TExpressionEvaluator>(*parsedQuery, std::move(columns), functions);
 }
 
 IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(
     std::unique_ptr<NQueryClient::TParsedSource> parsedQuery,
     std::vector<TYPath> attributePaths,
-    EExpressionEvaluatorMode mode)
+    EExpressionEvaluatorMode mode,
+    const TExpressionFunctionRegistry* functions)
 {
     std::vector<TTypedAttributePath> typedAttributePaths;
     typedAttributePaths.reserve(attributePaths.size());
@@ -452,7 +505,8 @@ IExpressionEvaluatorPtr CreateOrmExpressionEvaluator(
     return CreateOrmExpressionEvaluator(
         std::move(parsedQuery),
         std::move(typedAttributePaths),
-        mode);
+        mode,
+        functions);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -36,6 +36,9 @@ type Speclet struct {
 
 	BinaryCypressPath *string `yson:"binary_cypress_path"`
 
+	YTProxy  *string `yson:"yt_proxy"`
+	YTPrefix *string `yson:"yt_prefix"`
+
 	InterconnectPort *int  `yson:"interconnect_port"`
 	SameActorPorts   *bool `yson:"same_actor_ports"`
 
@@ -178,7 +181,7 @@ func rejectSecrets(value any) error {
 		for key, item := range value {
 			normalized := strings.ToLower(strings.ReplaceAll(key, "_", ""))
 			if normalized == "token" || normalized == "tokenfile" || normalized == "vaultenv" || normalized == "yttoken" || normalized == "yttokenfile" || normalized == "vaultfiles" || normalized == "securevault" || normalized == "secrets" {
-				return fmt.Errorf("secrets and token source paths must be supplied through secure vault")
+				return fmt.Errorf("secrets and token source paths are not allowed in the DQ speclet")
 			}
 			if err := rejectSecrets(item); err != nil {
 				return err
@@ -248,6 +251,9 @@ func parseSpeclet(raw yson.RawValue) (Speclet, error) {
 	if err := rejectSecrets(data); err != nil {
 		return s, err
 	}
+	if _, ok := data["yt_user"]; ok {
+		return s, fmt.Errorf("yt_user must be configured in controller credentials")
+	}
 	if err := validateConfigOptionNames(data); err != nil {
 		return s, err
 	}
@@ -286,4 +292,11 @@ func parseSpeclet(raw yson.RawValue) (Speclet, error) {
 		}
 	}
 	return s, nil
+}
+
+func (s *Speclet) YTPrefixOrDefault(defaultPrefix string) string {
+	if s.YTPrefix != nil {
+		return *s.YTPrefix
+	}
+	return defaultPrefix
 }

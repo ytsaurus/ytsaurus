@@ -17,6 +17,8 @@ namespace NFraming {
     //@brief return size of whole frame depends on format
     inline size_t GetFrameSize(EFormat format, size_t dataSize) {
         switch (format) {
+            case EFormat::Transparent:
+                return dataSize;
             case EFormat::Auto:
             case EFormat::Protoseq:
                 return NPrivate::GetProtoseqFrameSize(dataSize);

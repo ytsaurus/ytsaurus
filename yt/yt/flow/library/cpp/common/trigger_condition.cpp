@@ -2,6 +2,7 @@
 
 #include "flow_view.h"
 #include "spec.h"
+#include "traverse.h"
 
 #include <limits>
 

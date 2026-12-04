@@ -266,7 +266,8 @@ public:
         , LoadThroughputThrottler_(New<TLoadThroughputThrottler>("yt_load", Logger(), WorkerProfiler()))
         , StateCache_(New<TStateCache>(
             GetDynamicPipelineSpec()->JobTracker->StateCache,
-            WorkerProfiler().WithPrefix("/state_cache")))
+            WorkerProfiler().WithPrefix("/state_cache"),
+            Context_->StateCacheConfig))
         , PerformanceCountersUpdater_(New<TPeriodicExecutor>(
             Context_->ControlInvoker,
             BIND(&TJobTracker::UpdatePerformanceCounters, MakeWeak(this)),
@@ -643,6 +644,7 @@ private:
         context->Profiler = WorkerProfiler();
         context->StatusProfiler = Context_->StatusProfiler->WithPrefix("/resource_manager");
         context->IsController = false;
+        context->Capabilities = Context_->Capabilities;
         return CreateResourceManager(std::move(context));
     }
 

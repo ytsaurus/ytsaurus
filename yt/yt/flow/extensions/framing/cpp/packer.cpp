@@ -11,6 +11,10 @@ std::string PackBatch(
     const std::string& dataColumn,
     const EFramingFormat framingFormat)
 {
+    if (framingFormat == EFramingFormat::Transparent && messages.size() > 1) {
+        THROW_ERROR_EXCEPTION("Cannot pack multiple messages without framing");
+    }
+
     TStringStream stream;
     NFraming::TPacker packer(static_cast<NFraming::EFormat>(framingFormat), stream);
     for (const auto& message : messages) {
@@ -45,11 +49,9 @@ std::vector<std::pair<std::string, std::vector<TOutputMessageConstPtr>>> PackBat
         }
         packer.Flush();
 
-        if (stream.Empty()) {
-            return;
+        if (!stream.Empty()) {
+            batchedMessages.emplace_back(std::move(stream).Str(), std::move(batch));
         }
-
-        batchedMessages.emplace_back(std::move(stream).Str(), std::move(batch));
         batchByteSize = 0;
         batch.clear();
     };
@@ -57,7 +59,10 @@ std::vector<std::pair<std::string, std::vector<TOutputMessageConstPtr>>> PackBat
     for (const auto& message : messages) {
         batch.push_back(message);
         batchByteSize += message->ByteSize;
-        if (batchByteSize >= maxBytesPerMessage || std::ssize(batch) >= maxRowsPerMessage) {
+        if (framingFormat == EFramingFormat::Transparent ||
+            batchByteSize >= maxBytesPerMessage ||
+            std::ssize(batch) >= maxRowsPerMessage)
+        {
             flush();
         }
     }

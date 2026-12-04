@@ -7,9 +7,9 @@
 
 #include <yt/yt/server/lib/cypress_proxy/config.h>
 
-#include <yt/yt/server/lib/rpc_proxy/access_checker.h>
-#include <yt/yt/server/lib/rpc_proxy/api_service.h>
-#include <yt/yt/server/lib/rpc_proxy/proxy_coordinator.h>
+#include <yt/yt/server/lib/api_service/access_checker.h>
+#include <yt/yt/server/lib/api_service/api_service.h>
+#include <yt/yt/server/lib/api_service/proxy_coordinator.h>
 
 #include <yt/yt/client/security_client/public.h>
 

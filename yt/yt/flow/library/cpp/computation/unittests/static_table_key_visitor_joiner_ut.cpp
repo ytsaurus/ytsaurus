@@ -613,7 +613,8 @@ protected:
         using ::testing::_;
 
         EXPECT_CALL(*Mock_, GetNode(_, _))
-            .WillRepeatedly([this] (const NYPath::TYPath& path, const NApi::TGetNodeOptions&) {
+            .WillRepeatedly([this] (const NYPath::TYPath& path, const NApi::TGetNodeOptions& options) {
+                EXPECT_EQ(options.ReadFrom, NApi::EMasterChannelKind::Cache);
                 if (path.EndsWith("/@dynamic")) {
                     return MakeFuture(NYson::ConvertToYsonString(false));
                 }
@@ -694,6 +695,9 @@ TEST_F(TStaticTableJoinerCursorTest, TimeFilterCountsAcceptedRowsAndRevisitsCapp
     filter.TimestampUpperBound = TSystemTimestamp(10);
     auto first = WaitFor(joiner->List(filter, 2, std::nullopt)).ValueOrThrow();
     EXPECT_EQ(first.Keys, (std::vector<TKey>{MakeKey(2u, "two"), MakeKey(4u, "four")}));
+    auto key = MakeKey(4u, "four");
+    WaitFor(joiner->PreloadKeyStates({key})).ThrowOnError();
+    EXPECT_EQ(joiner->GetState(key)->GetTimestamp(), TSystemTimestamp(9));
     filter.LowerKey = MakeKey(4u, "four");
     auto next = WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow();
     EXPECT_EQ(next.Keys, (std::vector<TKey>{MakeKey(4u, "four"), MakeKey(6u, "six")}));
@@ -709,23 +713,6 @@ TEST_F(TStaticTableJoinerCursorTest, TimeFilterCountsAcceptedRowsAndRevisitsCapp
                           }));
 }
 
-TEST_F(TStaticTableJoinerCursorTest, TimeFilterSupportsKeyColumnsAndValidatesTypes)
-{
-    AddSourceRow(1, "one", 0, "p");
-    AddSourceRow(2, "two", 0, "p");
-    Timestamp_ = New<TExternalStateTimestampSpec>();
-    Timestamp_->Column = "hash";
-    Timestamp_->Format = ETimestampFormat::MilliSeconds;
-    auto joiner = MakeCursorJoiner();
-    auto filter = MakeFilter({}, {});
-    filter.TimestampUpperBound = TSystemTimestamp(1);
-    EXPECT_EQ(WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow().Keys.size(), 2u);
-    Timestamp_->Column = "b";
-    joiner = MakeCursorJoiner();
-    filter.TimestampUpperBound = InfinitySystemTimestamp;
-    EXPECT_THROW(WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow(), std::exception);
-}
-
 TEST_F(TStaticTableJoinerCursorTest, TimeFilterValidationErrorsAreNotMarkedUnreadable)
 {
     auto filter = MakeFilter({}, {});
@@ -738,6 +725,18 @@ TEST_F(TStaticTableJoinerCursorTest, TimeFilterValidationErrorsAreNotMarkedUnrea
         joiner = MakeCursorJoiner(EUnavailableSourcePolicy::MarkUnreadable);
         EXPECT_THROW(WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow(), std::exception);
     }
+}
+
+TEST_F(TStaticTableJoinerCursorTest, RetainsListedRowAfterTimestampBindingError)
+{
+    AddSourceRow(1, "one", 0, "data");
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    Timestamp_->Column = "b";
+    auto joiner = MakeCursorJoiner();
+    auto key = MakeKey(1u, "one");
+    ASSERT_EQ(WaitFor(joiner->List(MakeFilter({}, {}), 10, std::nullopt)).ValueOrThrow().Keys, (std::vector<TKey>{key}));
+    EXPECT_THROW_WITH_SUBSTRING(WaitFor(joiner->PreloadKeyStates({key})).ThrowOnError(), "integer");
+    EXPECT_THROW_WITH_SUBSTRING(WaitFor(joiner->PreloadKeyStates({key})).ThrowOnError(), "integer");
 }
 
 TEST_F(TStaticTableJoinerCursorTest, ReusesReaderAcrossForwardLists)

@@ -1104,12 +1104,13 @@ TYsonString TClient::DoGetJobSpec(
 
     std::string jobSpecYsonBytes;
     TStdStringOutput jobSpecYsonBytesOutput(jobSpecYsonBytes);
-    TYsonWriter jobSpecYsonWriter(&jobSpecYsonBytesOutput);
+    TBufferedYsonWriter jobSpecYsonWriter(&jobSpecYsonBytesOutput);
 
     TProtobufParserOptions parserOptions{
         .SkipUnknownFields = true,
     };
     WriteProtobufMessage(&jobSpecYsonWriter, jobSpec, parserOptions);
+    jobSpecYsonWriter.Flush();
 
     return TYsonString(jobSpecYsonBytes);
 }

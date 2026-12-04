@@ -110,6 +110,11 @@ public:
         return Underlying_->GetProfiler();
     }
 
+    IComputationTracerPtr GetComputationTracer() const override
+    {
+        return Underlying_->GetComputationTracer();
+    }
+
     NHttp::IClientPtr GetHttpClient() const override
     {
         return Underlying_->GetHttpClient();
@@ -460,7 +465,16 @@ TInMemorySimpleExternalStateManagerPtr TTestStateEnvironment::RegisterExternalSt
     NTableClient::TTableSchemaPtr stateSchema,
     NTableClient::TTableSchemaPtr keySchema)
 {
-    auto manager = New<TInMemorySimpleExternalStateManager>(std::move(stateSchema), std::move(keySchema));
+    return RegisterExternalState(name, std::move(stateSchema), std::move(keySchema), nullptr);
+}
+
+TInMemorySimpleExternalStateManagerPtr TTestStateEnvironment::RegisterExternalState(
+    TStringBuf name,
+    NTableClient::TTableSchemaPtr stateSchema,
+    NTableClient::TTableSchemaPtr keySchema,
+    TExternalStateTimestampSpecPtr timestampSpec)
+{
+    auto manager = New<TInMemorySimpleExternalStateManager>(std::move(stateSchema), std::move(keySchema), std::move(timestampSpec));
     RegisterExternalState(name, manager);
     // Ends the manager's epoch with the harness epoch, as the worker's Sync would.
     RegisterEpochCommit([manager] (const IRetryableTransactionPtr& transaction) {
@@ -480,7 +494,16 @@ TInMemorySimpleExternalStateJoinerPtr TTestStateEnvironment::RegisterExternalSta
     NTableClient::TTableSchemaPtr stateSchema,
     NTableClient::TTableSchemaPtr keySchema)
 {
-    auto joiner = New<TInMemorySimpleExternalStateJoiner>(std::move(stateSchema), std::move(keySchema));
+    return RegisterExternalStateJoiner(name, std::move(stateSchema), std::move(keySchema), nullptr);
+}
+
+TInMemorySimpleExternalStateJoinerPtr TTestStateEnvironment::RegisterExternalStateJoiner(
+    TStringBuf name,
+    NTableClient::TTableSchemaPtr stateSchema,
+    NTableClient::TTableSchemaPtr keySchema,
+    TExternalStateTimestampSpecPtr timestampSpec)
+{
+    auto joiner = New<TInMemorySimpleExternalStateJoiner>(std::move(stateSchema), std::move(keySchema), std::move(timestampSpec));
     RegisterExternalStateJoiner(name, joiner);
     return joiner;
 }

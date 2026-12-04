@@ -73,6 +73,12 @@ Main data flow:
 
 **`helpers.h`** / **`job_resources_helpers.h`** — Per-tree runtime-parameter lookup, `TSchedulerTreeAlertDescriptor`, available / adjusted resource computations, and miscellaneous resource-formatting and pool-name helpers.
 
+**Promised guarantee fair share.**
+- `compute_promised_guarantee_fair_share` covers a pool's subtree; the tree option `compute_promised_guarantee_fair_share_for_leaf_pools` also covers pools whose enabled children are all operations. It uses each covered pool's strong and current integral guarantees; an ancestor's guarantee is not automatically passed to subpools.
+- Expanding coverage also expands High priority when `enable_guarantee_priority_scheduling` is enabled. Before enabling leaf-pool coverage, disable guarantee priority scheduling if this change in scheduling order is unwanted; doing so also removes High priority from explicitly marked pools.
+- An operation's deficit is `max(promised - usage, 0)` per resource. Pools and the root sum operation deficits, so one operation's excess usage does not offset another's deficit. Deficits ignore starvation tolerance and blocked resources, so a positive deficit need not imply a below-guarantee status.
+- `use_below_promised_guarantee_share_status` distinguishes `BelowPromisedGuaranteeShare` within the existing non-normal statuses. Starvation retains its tolerance and timeouts. `scheduling_status_without_tolerance` and its separate timestamps expose shortfalls without that tolerance for observation.
+
 **Notes:**
 - **Thread model.** Most control-path operations run on the scheduler's control thread. Fair share update runs on `FairShareUpdateInvoker`. Profiling runs on `FairShareProfilingInvoker` so it never blocks the control thread. Scheduling runs on per-node-shard invokers (multiple threads concurrently). `TResourceTree` and the per-operation state are explicitly designed for concurrent access from those shards.
 - **Tree indices.** `TPoolTreeElement::TreeIndex` is used extensively as an O(1) key into flat arrays (`TStaticAttributesList`, `TDynamicAttributesList`) inside the policy. Indices are assigned during post-update; they become invalid once the tree is restructured, so callers must never carry an index across fair-share-update boundaries.

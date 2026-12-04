@@ -14,6 +14,7 @@
 #include <yt/yt/flow/library/cpp/common/traverse.h>
 
 #include <yt/yt/flow/library/cpp/misc/counter.h>
+#include <yt/yt/flow/library/cpp/misc/cow_tree.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
 
 #include <yt/yt/flow/library/cpp/tables/timer_pages.h>
@@ -24,13 +25,15 @@
 #include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
+#include <library/cpp/int128/int128.h>
+
 #include <algorithm>
 #include <limits>
 #include <map>
 #include <queue>
 #include <ranges>
-#include <set>
 #include <tuple>
+#include <utility>
 
 namespace NYT::NFlow {
 
@@ -338,7 +341,7 @@ public:
     {
         if (!Pending_.RequiredWrites) {
             i64 requiredWrites = 0;
-            for (const auto& [key, change] : Pending_.Rows) {
+            for (const auto& [key, change] : std::as_const(Pending_.Rows)) {
                 requiredWrites += change.Write.has_value();
             }
             auto allowance = static_cast<long double>(TimerWriteMultiplier_ - 1) * requiredWrites;
@@ -357,7 +360,7 @@ public:
         // written within one transaction.
         std::vector<TTimerPageRowKey> erases;
         std::vector<TTimerPageRow> writes;
-        for (const auto& [rowKey, change] : Pending_.Rows) {
+        for (const auto& [rowKey, change] : std::as_const(Pending_.Rows)) {
             if (change.Erase) {
                 erases.push_back(rowKey);
             }
@@ -430,7 +433,10 @@ public:
                 }
             }
         }
-        Pending_ = {};
+        Pending_.Rows.clear();
+        Pending_.RequiredWrites.reset();
+        Pending_.DeletedPages.clear();
+        Pending_.Journal.clear();
         Deduplicated_.clear();
     }
 
@@ -500,7 +506,16 @@ public:
     }
 
 private:
-    using TTriggeredSet = std::set<TInputTimerConstPtr, TCompareTimersByOrder>;
+    class TTriggeredSet
+        : public TCowSet<TInputTimerConstPtr, TCompareTimersByOrder>
+    {
+    public:
+        TInputTimerConstPtr extract_front()
+        {
+            auto it = begin();
+            return ExtractAt(it);
+        }
+    };
 
     struct TPageState
     {
@@ -602,7 +617,7 @@ private:
 
     struct TPending
     {
-        std::map<TTimerPageRowKey, TRowChange> Rows;
+        TCowMap<TTimerPageRowKey, TRowChange> Rows;
         std::optional<i64> RequiredWrites;
         std::vector<TTimerPageMeta> DeletedPages;
         std::vector<TTimerJournalEntry> Journal;
@@ -1100,28 +1115,30 @@ private:
 
     void FetchPages(const std::vector<TStreamId>& streamIds, bool explore)
     {
-        using TTimerOrder = std::tuple<TSystemTimestamp, TMessageId, TStreamId>;
-        std::set<TTimerOrder> nearest;
-        auto include = [&] (TTimerOrder order) {
-            nearest.insert(std::move(order));
-            if (std::ssize(nearest) > ResidentLimit_) {
-                nearest.erase(std::prev(nearest.end()));
+        const i64 residentLimit = ResidentLimit_;
+        using TPageBound = std::pair<TSystemTimestamp, i64>;
+        std::priority_queue<TPageBound> nearest;
+        i128 residentCount = 0;
+        auto includePage = [&] (const TPageState& page) {
+            i64 count = page.Resident->Count;
+            if (count == 0) {
+                return;
+            }
+
+            auto end = page.Meta.End.value_or(InfinitySystemTimestamp);
+            // Erasures may leave a stale maximum, which is still a safe upper bound.
+            if (page.Resident->MaxTimestamp < end) {
+                end = TSystemTimestamp(page.Resident->MaxTimestamp.Underlying() + 1);
+            }
+
+            nearest.emplace(end, count);
+            residentCount += count;
+
+            while (residentCount - nearest.top().second >= residentLimit) {
+                residentCount -= nearest.top().second;
+                nearest.pop();
             }
         };
-        auto includeEntries = [&] (const TStreamId& streamId, TTimerPageData::TEntryRange entries) {
-            for (const auto& entry : entries) {
-                TTimerOrder order{entry.GetTimestamp(), entry.MessageId, streamId};
-                if (std::ssize(nearest) == ResidentLimit_ && order >= *nearest.rbegin()) {
-                    break;
-                }
-                include(std::move(order));
-            }
-        };
-        for (const auto& [key, change] : Pending_.Rows) {
-            if (change.Write && std::ranges::find(streamIds, change.Write->StreamId) != streamIds.end()) {
-                include({change.Write->TriggerTimestamp, change.Write->MessageId, change.Write->StreamId});
-            }
-        }
 
         struct TFamilyCursor
         {
@@ -1135,7 +1152,6 @@ private:
         for (const auto& streamId : streamIds) {
             auto& stream = GetOrCrash(Streams_, streamId);
             for (auto& [familyId, family] : stream.Families) {
-                includeEntries(streamId, family.Data.GetEntries());
                 cursors.push_back({.Family = &family, .NextPageIt = family.Pages.begin()});
             }
         }
@@ -1144,12 +1160,34 @@ private:
         auto enqueue = [&] (int index) {
             auto& cursor = cursors[index];
             while (cursor.NextPageIt != cursor.Family->Pages.end() && cursor.NextPageIt->second.Resident) {
+                includePage(cursor.NextPageIt->second);
                 ++cursor.NextPageIt;
             }
             if (cursor.NextPageIt != cursor.Family->Pages.end()) {
                 pages.emplace(cursor.NextPageIt->first, index);
             }
         };
+
+        auto hasEnoughEarlierTimers = [&] (TSystemTimestamp begin) {
+            i64 count = 0;
+            for (const auto& cursor : cursors) {
+                auto end = begin;
+                if (cursor.NextPageIt != cursor.Family->Pages.end()) {
+                    end = std::min(end, cursor.NextPageIt->first);
+                }
+
+                auto entries = cursor.Family->Data.GetEntries(ZeroSystemTimestamp, end);
+                const auto endIt = entries.end();
+                for (auto entryIt = entries.begin(); entryIt != endIt; ++entryIt) {
+                    if (++count >= residentLimit) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        };
+
         // The second pass revisits pages skipped before their reading became necessary.
         for (int pass = explore ? 0 : 1; pass < 2; ++pass) {
             pages = {};
@@ -1159,23 +1197,25 @@ private:
             while (!pages.empty()) {
                 auto [begin, index] = pages.top();
                 pages.pop();
-                // Equal triggers still need merging by ID.
-                bool beforeKnown = !nearest.empty() && begin <= std::get<0>(*nearest.rbegin());
-                if (!beforeKnown && (pass == 1 || std::ssize(nearest) == ResidentLimit_)) {
+                bool beforeKnown = !nearest.empty() && begin < nearest.top().first;
+                if (!beforeKnown && (pass == 1 || residentCount >= residentLimit)) {
                     break;
                 }
+
+                if (beforeKnown && residentCount >= residentLimit && hasEnoughEarlierTimers(begin)) {
+                    break;
+                }
+
                 auto& cursor = cursors[index];
                 auto& page = cursor.NextPageIt->second;
                 if (!page.IsOwned() && !beforeKnown && cursor.SharedPagesRead >= cursor.Family->SharedPageBatchSize) {
                     continue;
                 }
                 LoadPage(cursor.Family, &page);
-                includeEntries(page.Meta.StreamId, cursor.Family->Data.GetEntries(page.Meta.Begin, page.Meta.End));
                 if (!page.IsOwned()) {
                     ++cursor.SharedPagesRead;
                     cursor.FoundTimers |= page.Resident->Count > 0;
                 }
-                ++cursor.NextPageIt;
                 enqueue(index);
             }
         }
@@ -1195,7 +1235,8 @@ private:
         if (!page->IsOwned()) {
             keyRange = PartitionRange_;
         }
-        auto rows = WaitFor(Tables_->ReadPage(page->Meta, keyRange)).ValueOrThrow();
+        auto rows = WaitFor(Tables_->ReadPage(page->Meta, keyRange).AsUnique())
+            .ValueOrThrow();
         Metrics_.PageReads.Increment();
         ++PageReads_;
         OverlayPendingRows(*page, &rows);
@@ -1254,10 +1295,14 @@ private:
     // Init may load a destination page before its imported rows commit.
     void OverlayPendingRows(const TPageState& page, std::vector<TTimerPageRow>* rows)
     {
+        if (Pending_.Rows.empty()) {
+            return;
+        }
+
         std::vector<TTimerPageRow> overlaid;
         for (const auto& row : *rows) {
-            auto it = Pending_.Rows.find(row.RowKey);
-            if (it == Pending_.Rows.end() || (!it->second.Erase && !it->second.Write)) {
+            auto it = std::as_const(Pending_.Rows).find(row.RowKey);
+            if (it == Pending_.Rows.cend() || (!it->second.Erase && !it->second.Write)) {
                 overlaid.push_back(row);
             }
         }
@@ -1711,9 +1756,10 @@ private:
                 auto rowKey = MakeTimerPageRowKey(familyId, PageKind, *timer, /*dedupSlots*/ true);
                 // A row changed in this iteration is known without a lookup: a pending write is
                 // the slot's timer, a pending erasure means the stored row is gone.
-                if (auto it = Pending_.Rows.find(rowKey); it != Pending_.Rows.end()) {
+                if (auto it = std::as_const(Pending_.Rows).find(rowKey); it != Pending_.Rows.cend()) {
                     if (it->second.Write) {
-                        found(index, rowKey, *it->second.Write);
+                        auto pendingTimer = *it->second.Write;
+                        found(index, rowKey, pendingTimer);
                     }
                     continue;
                 }
@@ -2283,14 +2329,14 @@ private:
         }
     }
 
-    void WriteRow(TTimerPageRowKey rowKey, const TTimer& timer)
+    void WriteRow(const TTimerPageRowKey& rowKey, const TTimer& timer)
     {
-        Pending_.Rows[std::move(rowKey)].Write = timer;
+        Pending_.Rows[rowKey].Write = timer;
     }
 
-    void EraseRow(TTimerPageRowKey rowKey)
+    void EraseRow(const TTimerPageRowKey& rowKey)
     {
-        auto& change = Pending_.Rows[std::move(rowKey)];
+        auto& change = Pending_.Rows[rowKey];
         if (change.Write) {
             // The row was written in this iteration: nothing is stored yet.
             change.Write.reset();

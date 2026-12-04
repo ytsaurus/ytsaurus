@@ -27,7 +27,7 @@ target_include_directories(llvm-tblgen PRIVATE
 
 target_link_libraries(llvm-tblgen PUBLIC
   contrib-libs-cxxsupp
-  build-cow-on
+  build-cow-off
   contrib-libs-llvm18
   llvm18-lib-CodeGen
   llvm18-lib-Demangle

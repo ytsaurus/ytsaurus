@@ -4,7 +4,7 @@ Use a spec to describe the pipeline you want. Any high-level API to Flow generat
 
 A pipeline has two specs: `Spec` and `DynamicSpec`:
 
-- `Spec` is a static object that contains the topology of the entire pipeline. You can change this object only if the pipeline is stopped. The system guarantees that at runtime, every part of the system has the same view of the `Spec`.
+- `Spec` is a static object that contains the topology of the entire pipeline. You can change this object only if the pipeline is stopped, or with a forced update that restarts the running jobs with the new spec without a drain (see [set-pipeline-spec](../../../flow/tools/cli.md)). The system guarantees that at runtime, every part of the system has the same view of the `Spec`.
 - `DynamicSpec` is the dynamic part of the spec. You can change it at any time, and the changes apply asynchronously to all parts of the system. `DynamicSpec` usually stores buffer sizes, timeouts, the number of partitions, and so on.
 
 The node’s `Config` is also an important part. Unlike the spec, you set the config exactly once per release, and you can’t change it dynamically. In the future, some config parameters might move to the specs.

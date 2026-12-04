@@ -22,6 +22,31 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TKey MakeUniversalPartitionKey(const TStreamId& streamId, const TKey& sourceKey)
+{
+    NTableClient::TUnversionedOwningRowBuilder builder;
+    builder.AddValue(NTableClient::MakeUnversionedStringValue(streamId.Underlying(), 0));
+    for (auto value : sourceKey.Underlying()) {
+        value.Id += 1;
+        builder.AddValue(value);
+    }
+    return TKey(TKey::TUnderlying(builder.FinishRow()));
+}
+
+std::pair<TStreamId, TKey> SplitUniversalPartitionKey(const TKey& partitionKey)
+{
+    auto streamId = NTableClient::FromUnversionedValue<TStreamId>(partitionKey.Underlying()[0]);
+    NTableClient::TUnversionedOwningRowBuilder builder;
+    for (int i = 1; i < partitionKey.Underlying().GetCount(); ++i) {
+        auto value = partitionKey.Underlying()[i];
+        value.Id -= 1;
+        builder.AddValue(value);
+    }
+    return {streamId, TKey(TKey::TUnderlying(builder.FinishRow()))};
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TKey MinKey()
 {
     static const TKey minKey = TKey(TKey::TUnderlying(NTableClient::MinKey()));

@@ -9,7 +9,7 @@ Maps the timestamp of an external state to an integer table column.
 || **Parameter** | **Description** ||
 || `column` | **Type**: `std::string`
 **Required parameter**
-Name of the table column containing the state timestamp. The column must have an integer type. ||
+Name of the integer value column containing the state timestamp. Key columns are unsupported. ||
 || `format` | **Type**: [NYT::NFlow::ETimestampFormat](./all_yson_structs#NYT_NFlow_ETimestampFormat)
 **Default value**: `seconds`
 Timestamp representation: Unix time in `seconds` (default) or `milli_seconds`. Other formats are not supported. ||

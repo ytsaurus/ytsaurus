@@ -88,6 +88,7 @@ struct TResourceContext
     NYPath::TRichYPath PipelinePath;
     NFileStorage::IFileStoragePtr FileStorage;
     IInvokerPtr Invoker;
+    bool IsController = false;
 
     // Observability.
     NLogging::TLogger Logger;

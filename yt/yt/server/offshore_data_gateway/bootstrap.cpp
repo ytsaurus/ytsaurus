@@ -48,9 +48,11 @@
 
 #include <yt/yt/library/orchid/orchid_service.h>
 
-#include <yt/yt/library/program/build_attributes.h>
-
 #include <yt/yt/library/profiling/sensor.h>
+
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
+#include <yt/yt/library/program/build_attributes.h>
 
 namespace NYT::NOffshoreDataGateway {
 
@@ -285,6 +287,7 @@ private:
         TSingletonManager::Reconfigure(newConfig);
 
         StorageThreadPool_->SetThreadCount(newConfig->StorageThreadCount);
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
 
         YT_TLOG_DEBUG("Updated offshore data gateway dynamic config")
             .With("OldConfig", ConvertToYsonString(oldConfig, EYsonFormat::Text))

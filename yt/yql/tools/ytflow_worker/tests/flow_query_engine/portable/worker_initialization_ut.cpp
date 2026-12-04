@@ -8,6 +8,7 @@
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/job_directory.h>
 #include <yt/yt/flow/library/cpp/common/payload_converter.h>
+#include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/misc/node_info.h>
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
@@ -72,6 +73,7 @@ TEST_W(TWorkerInitializationTest, CreatesRpcClientAndIdleJobTrackerWithoutCluste
 
     auto converterCache = CreatePayloadConverterCache(CreateFastColumnEvaluatorCache());
     auto context = New<NWorker::TJobTrackerContext>();
+    context->StateCacheConfig = New<TStateCacheConfig>();
     context->WorkerNodeInfo = New<TNodeInfo>();
     context->WorkerNodeInfo->VcpuFactor = 1;
     context->WorkerNodeInfo->VcpuLimit = 1000;

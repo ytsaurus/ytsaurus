@@ -132,7 +132,7 @@ public:
     bool IsFifoChildrenReorderingForGuaranteeUtilizationEnabled() const override;
     bool CanAcceptFreeVolume() const override;
     bool ShouldDistributeFreeVolumeAmongChildren() const override;
-    bool ShouldComputePromisedGuaranteeFairShare() const override;
+    bool IsPromisedGuaranteeFairShareComputationEnabled() const override;
     bool IsPriorityStrongGuaranteeAdjustmentEnabled() const override;
     bool IsPriorityStrongGuaranteeAdjustmentDonorshipEnabled() const override;
 
@@ -228,6 +228,7 @@ struct TTestFairShareUpdateOptions
     // TODO(ignat): delete this option if no necessity will be found on production clusters.
     bool EnableImprovedFairShareByFitFactorComputationDistributionGap = false;
     bool EnableFastFifoFairShareByFitFactorComputation = false;
+    bool EnablePromisedGuaranteeFairShareForLeafPoolsComputation = false;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

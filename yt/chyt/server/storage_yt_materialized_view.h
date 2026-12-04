@@ -27,6 +27,7 @@ struct IStorageYtMaterializedView
 struct TMaterializedViewConfiguration
 {
     std::string CreateStatement;
+    std::string Creator;
     EMaterializedViewSourceType SourceType;
     NYPath::TYPath SourcePath;
     NYPath::TYPath TargetPath;

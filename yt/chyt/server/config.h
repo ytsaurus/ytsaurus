@@ -1066,6 +1066,7 @@ struct TClickHouseServerDynamicConfig
     : public TSingletonsDynamicConfig
 {
     TYtDynamicConfigPtr Yt;
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TClickHouseServerDynamicConfig);
 

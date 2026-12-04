@@ -140,8 +140,9 @@ struct TActiveQuery
 NYson::TYsonString SerializeProtoToYson(const google::protobuf::Message& message)
 {
     TStringStream ysonStream;
-    NYson::TYsonWriter ysonWriter(&ysonStream, NYson::EYsonFormat::Binary);
+    NYson::TBufferedYsonWriter ysonWriter(&ysonStream, NYson::EYsonFormat::Binary);
     NYson::WriteProtobufMessage(&ysonWriter, message);
+    ysonWriter.Flush();
     ysonStream.Finish();
     return NYson::TYsonString(ysonStream.Str());
 }

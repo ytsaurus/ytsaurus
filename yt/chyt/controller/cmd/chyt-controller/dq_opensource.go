@@ -14,6 +14,8 @@ func registerDQController(cfs map[string]strawberry.ControllerFactory, config ap
 func registerDQClusterInitializer(
 	familyToInitializerFactory map[string]strawberry.ClusterInitializerFactory,
 	families []string,
+	proxy string,
+	dqConfig yson.RawValue,
 ) {
 }
 

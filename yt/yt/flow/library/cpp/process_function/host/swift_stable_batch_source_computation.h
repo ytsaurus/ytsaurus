@@ -50,6 +50,12 @@ TSkipIfExpressionSelection SelectSkipIfExpression(
     const TMessageId& lastBatchFirstMessageId,
     const std::optional<std::string>& dynamicExpression);
 
+//! Resolves a read group's output timestamp, reusing |replayTimestamp| on replay.
+TCallback<TSystemTimestamp()> CreateStableBatchOutputSystemTimestampProvider(
+    TFuture<ITimeProvider::TGlobalUniqueSeqNo> futureNow,
+    IComputationTracerPtr tracer,
+    std::optional<TSystemTimestamp> replayTimestamp);
+
 //! The checks of #TSwiftStableBatchSourceComputation beyond those of every ordered source computation.
 void ValidateSwiftStableBatchSourceSpecSpecifics(const TComputationSpec& spec);
 
@@ -84,7 +90,10 @@ private:
 
 public:
     static constexpr bool RequiresProcessingFunction = true;
+    static constexpr bool InvokesProcessFunctionSync = true;
     static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::AfterDependentOutputs;
+
+    void DoSync(IRetryableTransactionPtr transaction) override;
 
     YT_FLOW_EXTEND_PARAMETERS(TExtendedParameters);
     YT_FLOW_EXTEND_DYNAMIC_PARAMETERS(TExtendedDynamicParameters);

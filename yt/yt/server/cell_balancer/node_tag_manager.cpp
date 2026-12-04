@@ -612,11 +612,12 @@ THashMap<std::string, TNodeTagManager::TDataCenterStatus> TNodeTagManager::GetDa
             dataCenter,
             perDataCenterAliveNodes,
             Input_.TabletNodes);
-        bool perBundleForbidden = targetConfig->ForbiddenDataCenters.count(dataCenter) != 0;
+        bool perBundleForbidden = targetConfig->ForbiddenDataCenters.contains(dataCenter) ||
+            targetConfig->NodesForbiddenDataCenters.contains(dataCenter);
 
         dataCentersOrder.push_back({
             .Unfeasible = availableNodeCount < requiredPerDataCenterNodeCount,
-            .Forbidden = dataCenterInfo->Forbidden || perBundleForbidden,
+            .Forbidden = dataCenterInfo->Forbidden || dataCenterInfo->NodesForbidden || perBundleForbidden,
             .AssignedTabletCellCount = -1 * assignedTabletCellCount,
             .RequiredNodeAssignmentCount = requiredPerDataCenterNodeCount - assignedNodeCount,
             .DataCenter = dataCenter,
@@ -738,15 +739,6 @@ void TNodeTagManager::SetNodeTags()
         if (status.Active && !status.HaveEnoughAssignedNodes) {
             allActiveDataCentersHaveEnoughNodes = false;
         }
-    }
-
-    if (!targetConfig->ForbiddenDataCenters.empty()) {
-        Mutations_->AlertsToFire.push_back({
-            .Id = "bundle_has_forbidden_dc",
-            .BundleName = BundleName_,
-            .Description = Format("Data centers %v are forbidden for bundle %Qv",
-                targetConfig->ForbiddenDataCenters,
-                BundleName_)});
     }
 
     // Create and process bundle node assignments/releasements.

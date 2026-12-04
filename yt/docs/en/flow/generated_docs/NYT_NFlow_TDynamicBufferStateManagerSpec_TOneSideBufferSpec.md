@@ -30,10 +30,10 @@ Pool size for distribution using the FairShare algorithm based on utilization. |
 Replaces `fair_share_pool` for workers in the listed [worker groups](../concepts/worker_groups.md), for installations where some workers have substantially more memory. A worker in several listed groups uses the maximum value, so the pool reflects the memory actually available to that worker. ||
 || `job_guarantee` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `5Mi`
-Minimum buffer size for a single job. ||
+Minimum buffer limit of each stream of a job. In V2 it is a hard minimum of every stream limit except `job_overrides`, idle streams included, granted on top of `fair_share_pool` even when the pool is exhausted. A value above [`v2_floor`](./all_yson_structs#NYT_NFlow_TDynamicBufferStateManagerSpec) raises the minimum limit of low-rate streams to `job_guarantee`. Per side, the limits of non-override streams on a worker sum to at most `fair_share_pool` + their number × `job_guarantee`; lower `job_guarantee` for pipelines with many streams per worker. A value of 0 allows deadlocks in the computation graph. ||
 || `job_limit` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `500Mi`
-Maximum buffer size for a single job. ||
+Maximum buffer limit of each stream of a job. The effective cap is the larger of `job_limit` and `job_guarantee`; explicit `job_overrides` may exceed both. ||
 || `max_duration` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1m`
 Upper bound of the time window used to calculate buffer size, also used by V1. Increase it explicitly when long batches need larger windows. ||

@@ -5,6 +5,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 SRCS(
     adapter_test_context.cpp
     async_processor_ut.cpp
+    output_system_timestamp_ut.cpp
     graph_ut.cpp
     process_function_ut.cpp
     registry_ut.cpp

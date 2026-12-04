@@ -32,7 +32,7 @@ target_include_directories(unittester-ytlib PRIVATE
 target_link_libraries(unittester-ytlib PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
@@ -73,6 +73,7 @@ target_sources(unittester-ytlib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/unittests/distributed_chunk_session_pool_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/unittests/distributed_chunk_session_seal_monitor_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/unittests/downed_cell_tracker_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/unittests/dynamic_table_access_log_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/unittests/encoded_row_stream_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/unittests/encoding_writer_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/ytlib/unittests/multi_chunk_writer_ut.cpp

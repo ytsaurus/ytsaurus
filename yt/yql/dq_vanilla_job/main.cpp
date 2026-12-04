@@ -31,7 +31,7 @@ int main(int argc, const char* argv[]) {
 
     if (argc > 1) {
         if (!strcmp(argv[1], "-V")) {
-            Cerr << ToString(GetProgramCommitId()) << Endl;
+            Cerr << GetProgramHash() << Endl;
             return 0;
         } else if (!strcmp(argv[1], "tasks_runner_proxy")) {
             NKikimr::NMiniKQL::IStatsRegistryPtr statsRegistry = NKikimr::NMiniKQL::CreateDefaultStatsRegistry();

@@ -226,7 +226,7 @@ public:
 
     void Start() noexcept;
 
-    void Send(TRoutedTask task) noexcept;
+    void Send(std::deque<TRoutedTask> tasks) noexcept;
 
     void Reconfigure(const TDynamicMessageDistributorSpecPtr& dynamicSpec) noexcept;
 
@@ -278,7 +278,10 @@ private:
     TInstant UpdateGaugesInstant_ = TInstant::Zero();
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, SentTasksLock_);
-    std::vector<TRoutedTask> SentTasks_;
+    std::vector<std::deque<TRoutedTask>> SentTasks_;
+
+    // Counts handed-off tasks in benchmarks.
+    friend class TMessageDistributorBenchmarkPeer;
 
 private:
     std::vector<TTask> DoStopJob(const TJobId& jobId) noexcept;
@@ -328,11 +331,44 @@ protected:
     const NLogging::TLogger Logger;
 
 private:
+    //! Routing-thread state of a destination worker.
+    struct TDestinationWorkerState
+        : public TRefCounted
+    {
+        const TWorkerConnectionPtr Connection;
+
+        //! Tasks routed in the current pass; batching amortizes the lock and invoker enqueue
+        //! that a per-message send would pay.
+        std::deque<TRoutedTask> PendingTasks;
+
+        explicit TDestinationWorkerState(TWorkerConnectionPtr connection);
+    };
+
+    using TDestinationWorkerStatePtr = TIntrusivePtr<TDestinationWorkerState>;
+
     struct TDestinationJobState
     {
-        TFuture<void> CanRouteFuture;
-        TWorkerConnectionPtr Connection;
+        const i64 RoutingGateGeneration;
+
+        //! Null if no messages were routed to the job yet.
+        TDestinationWorkerStatePtr Worker;
+
+        explicit TDestinationJobState(i64 routingGateGeneration);
     };
+
+    //! Destination of a task in a particular job directory snapshot.
+    struct TTaskRoute
+    {
+        bool SourceJobAlive = false;
+        //! Null for an unknown computation.
+        std::optional<TKey> Key;
+        //! Points into the snapshot; null when no executing partition owns the key.
+        const TMessageRoute* Route = nullptr;
+    };
+
+    // Drives routing passes directly in benchmarks.
+    friend class TMessageDistributorBenchmarkPeer;
+    friend class TMessageDistributorTestPeer;
 
     const TMessageDistributorStatePtr State_;
     const IJobDirectoryPtr JobDirectory_;
@@ -358,12 +394,14 @@ private:
     //! only. Source liveness uses the latest snapshot from JobDirectory_, not this one.
     TJobDirectorySnapshotPtr RoutingSnapshot_;
 
-    THashMap<std::string, TWorkerConnectionPtr> WorkerAddressToConnection_;
+    THashMap<std::string, TDestinationWorkerStatePtr> DestinationWorkerStates_;
     THashMap<TJobId, TDestinationJobState> DestinationJobStates_;
 
     //! Gate: a newly added destination job becomes routable only after every job removed in the
     //! same reconfiguration has returned its tasks. Serialized-thread only.
     TFuture<void> CanRouteToNewJobsFuture_ = OKFuture;
+    i64 RoutingGateGeneration_ = 0;
+    i64 CompletedRoutingGateGeneration_ = 0;
 
 private:
     static void ProcessUnknownTasks(TWeakPtr<TMessageDistributor> weakThis);
@@ -371,7 +409,20 @@ private:
     //! Routes everything currently in UnknownTasks_; returns whether any task was routed.
     bool DoProcessUnknownTasks() noexcept;
 
-    bool TryRouteTask(const TJobDirectorySnapshotPtr& routingSnapshot, TTask& task, const std::optional<TKey>& key) noexcept;
+    //! Computes the source liveness against |latestSnapshot| and the destination of each task against
+    //! |routingSnapshot|.
+    std::vector<TTaskRoute> ComputeTaskRoutes(
+        const TJobDirectorySnapshotPtr& latestSnapshot,
+        const TJobDirectorySnapshotPtr& routingSnapshot,
+        const std::vector<TTask*>& tasks) noexcept;
+
+    //! On success moves |task| to its worker's pending tasks; a worker that had none
+    //! is added to |workersWithPendingTasks|.
+    bool TryRouteTask(
+        TTask& task,
+        const TTaskRoute& taskRoute,
+        i64 completedRoutingGateGeneration,
+        std::vector<TDestinationWorkerState*>* workersWithPendingTasks) noexcept;
 
     void EnqueueProducedTasks(std::vector<TTask>&& tasks) noexcept;
 
@@ -381,6 +432,8 @@ private:
 
     //! Stops removed jobs/workers, refreshes the routing gate and advances RoutingSnapshot_.
     void DoOnSnapshotPublished(const TJobDirectorySnapshotPtr& snapshot) noexcept;
+
+    void UpdateRoutingGate(std::vector<TFuture<void>> gateFutures) noexcept;
 
     void DoReconfigure() noexcept;
 };

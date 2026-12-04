@@ -1791,6 +1791,93 @@ TEST_F(TSchedulingPolicyTest, GuaranteePriorityScheduling)
         /*expectedMediumPriorityOperations*/ {operationElementA1, operationElementA2, operationElementB1, operationElementB2});
 }
 
+TEST_F(TSchedulingPolicyTest, PromisedGuaranteeDeficitShare)
+{
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetCpu(100);
+    nodeResources.SetMemory(100);
+    nodeResources.DiskQuota() = CreateDiskQuota(100);
+    auto execNode = CreateTestExecNode(nodeResources);
+
+    auto strategyHost = CreateTestStrategyHost({execNode});
+    InitializeTestSchedulingPolicy(strategyHost);
+
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+    auto poolA = CreateTestPool(strategyHost.Get(), "poolA");
+    poolA->AttachParent(rootElement.Get());
+
+    auto poolBGuaranteeConfig = New<TJobResourcesConfig>();
+    poolBGuaranteeConfig->Cpu = 70;
+
+    auto parentPoolConfig = New<TPoolConfig>();
+    parentPoolConfig->StrongGuaranteeResources = poolBGuaranteeConfig;
+    auto parentPool = CreateTestPool(strategyHost.Get(), "parentPool", parentPoolConfig);
+    parentPool->AttachParent(rootElement.Get());
+
+    auto poolBConfig = New<TPoolConfig>();
+    poolBConfig->ComputePromisedGuaranteeFairShare = true;
+    poolBConfig->StrongGuaranteeResources = poolBGuaranteeConfig;
+    auto poolB = CreateTestPool(strategyHost.Get(), "poolB", poolBConfig);
+    poolB->AttachParent(parentPool.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetCpu(10);
+    allocationResources.SetMemory(10);
+    allocationResources.DiskQuota() = CreateDiskQuota(0);
+
+    // Operation in an uncovered pool: the promised guarantee fair share is zero, so is the deficit.
+    auto operationA1 = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(2, allocationResources));
+    auto operationElementA1 = CreateTestOperationElement(strategyHost.Get(), operationA1, poolA.Get());
+
+    // Demand 40 CPU, usage 10 CPU, promised guarantee 35 CPU: deficit is 25 CPU.
+    auto operationB1 = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(3, allocationResources));
+    auto operationElementB1 = CreateTestOperationElement(strategyHost.Get(), operationB1, poolB.Get());
+    // Demand 60 CPU, usage 50 CPU, promised guarantee 35 CPU: the deficit is clamped to zero.
+    auto operationB2 = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(1, allocationResources));
+    auto operationElementB2 = CreateTestOperationElement(strategyHost.Get(), operationB2, poolB.Get());
+
+    auto startAllocations = [&] (const TPoolTreeOperationElementPtr& operationElement, int allocationCount) {
+        for (int allocationIndex = 0; allocationIndex < allocationCount; ++allocationIndex) {
+            SchedulingPolicy_->OnAllocationStartedInTest(operationElement.Get(), TAllocationId(TGuid::Create()), allocationResources);
+        }
+    };
+    startAllocations(operationElementA1, /*allocationCount*/ 1);
+    startAllocations(operationElementB1, /*allocationCount*/ 1);
+    startAllocations(operationElementB2, /*allocationCount*/ 5);
+
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    auto getCpuDeficit = [] (const TPoolTreeElementPtr& element) {
+        return element->PostUpdateAttributes().PromisedGuaranteeDeficitShare[EJobResourceType::Cpu];
+    };
+
+    EXPECT_NEAR(0.0, getCpuDeficit(operationElementA1), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(poolA), 1e-7);
+
+    EXPECT_NEAR(0.25, getCpuDeficit(operationElementB1), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(operationElementB2), 1e-7);
+    // Clamp-then-sum: the pool aggregates per-operation deficits, so B2's overshoot
+    // does not cancel B1's deficit (the pool-level gap would only be 0.1).
+    EXPECT_NEAR(0.25, getCpuDeficit(poolB), 1e-7);
+    EXPECT_NEAR(0.0, parentPool->Attributes().PromisedGuaranteeFairShare.Total[EJobResourceType::Cpu], 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(parentPool), 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(rootElement), 1e-7);
+
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    EXPECT_NEAR(0.25, getCpuDeficit(poolB), 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(parentPool), 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(rootElement), 1e-7);
+
+    startAllocations(operationElementB1, /*allocationCount*/ 3);
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    EXPECT_NEAR(0.0, getCpuDeficit(operationElementB1), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(poolB), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(parentPool), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(rootElement), 1e-7);
+}
+
 TEST_F(TSchedulingPolicyTest, BuildDynamicAttributesListFromSnapshot)
 {
     TJobResourcesWithQuota nodeResources;

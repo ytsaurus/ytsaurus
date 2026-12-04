@@ -860,7 +860,7 @@ class Test(FlowTestBase):
                     metrics = streams.get("random", {}).get("inflight_metrics", {})
                     if not any("read_delay_estimate" in name for name in status.get("retryable_errors", {})):
                         return False
-                    held = status.get("partition_status", {}).get("read_delay", {})
+                    held = status.get("partition_status", {}).get("computation_status", {}).get("read_delay", {})
                     if held.get("held_count") != 0 or held.get("held_byte_size") != 0:
                         return False
                     ratios = []
@@ -946,7 +946,7 @@ class Test(FlowTestBase):
                     status = (
                         view["feedback"]["partition_job_statuses"].get(partition_id, {}).get("current_job_status", {})
                     )
-                    held = status.get("partition_status", {}).get("read_delay", {})
+                    held = status.get("partition_status", {}).get("computation_status", {}).get("read_delay", {})
                     threshold = held.get("event_threshold", 0)
                     required = held.get("required_event_threshold", 0)
                     # This input is 2h20m old; the 3h gate holds its sole raw batch.

@@ -55,7 +55,7 @@ For special techniques related to data types, see [Read options](../../../../../
 | boolean               | BooleanType        | BooleanType           |       |
 | string                | StringType         | StringType            |       |
 | binary                | BinaryType         | BinaryType            |       |
-| any/yson              | BinaryType         | YsonType              | `YsonType` is a custom SPYT type (see [section below](#yson-type)) |
+| any/yson | BinaryType or Variant | YsonType or Variant | Variant is available with the corresponding setting or type hint; see [YSON as Variant](#yson-as-variant). |
 | int8                  | ByteType           | ByteType              |       |
 | uint8                 | ShortType          | ShortType             |       |
 | int16                 | ShortType          | ShortType             |       |
@@ -118,6 +118,7 @@ In the notations below, `inner`, `key`, `value` are nested element types. Each o
 | Interval64Type        | interval64            |       |
 | UInt64Type            | uint64                |       |
 | YsonType              | any                   | `YsonType` is a custom SPYT type (see [section below](#yson-type)) |
+| VariantType | any | Top-level Variant; see [YSON as Variant](#yson-as-variant). |
 
 ### Redefining type via schema_hint { #schema-hint }
 
@@ -156,6 +157,10 @@ Wide types were introduced after standard ones and are preferred for data outsid
 Learn more about temporal types in {{product-name}} in the [Temporal types](../../../../../user-guide/storage/data-types.md#temporal_types) section.
 
 
+### Casting UInt64 to Decimal { #uint64-decimal }
+
+Starting with SPYT 2.12.0, casting `UInt64Type` to `DecimalType` preserves the unsigned value, including values above `2^63 - 1`. Choose decimal precision and scale that can hold the result, and verify boundary values on the Spark version in use.
+
 ### YsonType { #yson-type }
 
 `YsonType` is a custom UDT (User Defined Type) storing data as YSON bytes.
@@ -165,3 +170,18 @@ Learn more about temporal types in {{product-name}} in the [Temporal types](../.
 
 
 Learn more about working with `YsonType` in the [Python API](../../../../../user-guide/data-processing/spyt/API/spyt-python.md) and [Scala API](../../../../../user-guide/data-processing/spyt/API/spyt-scala.md) sections.
+
+### YSON as Spark Variant { #yson-as-variant }
+
+Starting with Spark 4.0 in SPYT 2.12.0, top-level YSON columns can be read as Spark `Variant`. This is disabled by default: set `spark.yt.read.ysonAsVariant.enabled=true` before reading the table. An explicit schema or `schema_hint` determines the specified column type independently of this setting.
+
+```python
+import spyt
+from pyspark.sql import functions as F
+
+spark.conf.set("spark.yt.read.ysonAsVariant.enabled", "true")
+df = spark.read.yt("//path/to/table")  # payload is a YSON column in YT
+df.select(F.expr("variant_get(payload, '$.name', 'string')").alias("name")).show()
+```
+
+YSON can be read as Variant through Arrow when the other Arrow reading requirements are met. Top-level Variant values can be written to YT as YSON; writing a Variant nested in a Spark `struct` is not supported. Account for differences between YSON and Variant, including attributes, binary strings, NULL, and duplicate keys. The duplicate-key policy is controlled by `spark.sql.variant.allowDuplicateKeys`. Verify the result on data containing such values before replacing an existing conversion.

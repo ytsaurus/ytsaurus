@@ -40,6 +40,10 @@ else:
     EVENT_COUNT = 1000
 
 
+NOT_A_FLOW_PIPELINE_ERROR_CODE = 3310
+UNSUPPORTED_FLOW_PIPELINE_FORMAT_ERROR_CODE = 3311
+
+
 def generate_data(event_count, tablet_count):
     result = []
     for i in range(event_count):
@@ -84,6 +88,7 @@ class FlowExecuteTestBase(FlowTestBase):
     CHECK_SPEC_VERSIONS = _env_flag("FLOW_EXECUTE_CHECK_SPEC_VERSIONS")
     TEST_FLOW_CORE_TARGET = _env_flag("FLOW_EXECUTE_TEST_FLOW_CORE_TARGET")
     TEST_LEGACY_SPEC_RECOVERY = _env_flag("FLOW_EXECUTE_TEST_LEGACY_SPEC_RECOVERY")
+    CHECK_PIPELINE_MARKER_ERRORS = _env_flag("FLOW_EXECUTE_CHECK_PIPELINE_MARKER_ERRORS")
 
     def setup_method(self, method):
         super(FlowExecuteTestBase, self).setup_method(method)
@@ -174,6 +179,19 @@ class FlowExecuteTestBase(FlowTestBase):
         with pytest.raises(YtResponseError, match="Cannot discover pipeline controller"):
             self.client.flow_execute(self.pipeline_path, flow_command="list")
 
+        if self.CHECK_PIPELINE_MARKER_ERRORS:
+            not_a_pipeline = f"{self.work_yt_path}/not_a_pipeline"
+            self.client.create("map_node", not_a_pipeline)
+            with pytest.raises(YtResponseError) as error:
+                self.client.get_pipeline_state(not_a_pipeline)
+            assert error.value.contains_code(NOT_A_FLOW_PIPELINE_ERROR_CODE)
+
+            future_pipeline = f"{self.work_yt_path}/future_pipeline"
+            self.client.create("map_node", future_pipeline, attributes={"pipeline_format_version": 2})
+            with pytest.raises(YtResponseError) as error:
+                self.client.get_pipeline_state(future_pipeline)
+            assert error.value.contains_code(UNSUPPORTED_FLOW_PIPELINE_FORMAT_ERROR_CODE)
+
         # Require the controller to validate the proxy signature on every
         # incoming RPC. Combined with `flow_proxy_signature_enabled` on the
         # RPC proxy side this exercises the full sign/validate path end-to-end.
@@ -226,6 +244,8 @@ class FlowExecuteTestBase(FlowTestBase):
                 "update-worker",  # No test logic for this stub right now.
                 "get-worker-backtraces",  # Tested in working_pipeline_telemetry test.
                 "read-states",  # Tested in test_read_states.
+                "repair-failed-message",  # Tested in failed_messages.
+                "discard-failed-message",  # Tested in failed_messages.
                 "delete-states",  # Tested in test_delete_states.
                 "get-flow-core-target",
                 "set-flow-core-target",
@@ -238,7 +258,7 @@ class FlowExecuteTestBase(FlowTestBase):
                 assert res == known_commands
 
             features = self.client.flow_execute(self.pipeline_path, flow_command="get-supported-features")
-            assert features == ["dynamic_spec_patches"]
+            assert features == ["dynamic_spec_patches", "spec_update_without_stop"]
 
             # Test get-command-required-permission.
             res = self.client.flow_execute(
@@ -903,7 +923,7 @@ class FlowExecuteTestBase(FlowTestBase):
                 flow_argument={
                     "spec": static_spec,
                     "dynamic_spec": invalid_dynamic_spec,
-                    "allow_spec_update_on_pause": True,
+                    "allow_spec_update_without_stop": True,
                     "validate_strict": True,
                 },
             )
@@ -914,7 +934,7 @@ class FlowExecuteTestBase(FlowTestBase):
             flow_argument={
                 "spec": static_spec,
                 "dynamic_spec": dynamic_spec,
-                "allow_spec_update_on_pause": True,
+                "allow_spec_update_without_stop": True,
                 "validate_strict": True,
             },
         )
@@ -1738,7 +1758,7 @@ class FlowExecuteTestBase(FlowTestBase):
                     flow_argument={
                         "spec": new_spec,
                         "dynamic_spec": current_dynamic_spec["spec"],
-                        "allow_spec_update_on_pause": True,
+                        "allow_spec_update_without_stop": True,
                     },
                 )
 

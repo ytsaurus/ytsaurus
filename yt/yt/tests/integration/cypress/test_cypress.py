@@ -75,25 +75,20 @@ class TestCypressConfig(YTEnvSetup):
 
     @authors("h0pless")
     def test_strong_ordering_tags_config(self):
-        initial_config = get("//sys/@config/sequoia_manager")
-
         # Expected initial configuration.
         assert not get("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags")
         assert get("//sys/@config/sequoia_manager/use_fine_grained_ordering_tags")
 
-        try:
-            # Both true.
-            set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", True)
-            # Inverted.
-            set("//sys/@config/sequoia_manager/use_fine_grained_ordering_tags", False)
-            # Both false.
-            with raises_yt_error("Cannot disable both coarse and fine grained strong ordering tags"):
-                set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", False)
+        # Both true.
+        set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", True)
+        # Inverted.
+        set("//sys/@config/sequoia_manager/use_fine_grained_ordering_tags", False)
+        # Both false.
+        with raises_yt_error("Cannot disable both coarse and fine grained strong ordering tags"):
+            set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", False)
 
-            # Default is "true" and it's not serialized.
-            assert not exists("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags")
-        finally:
-            set("//sys/@config/sequoia_manager", initial_config)
+        # Default is "true" and it's not serialized.
+        assert not exists("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags")
 
 
 ##################################################################
@@ -1530,6 +1525,28 @@ class TestCypress(YTEnvSetup):
         assert not get("//tmp/l2&/@broken")
         remove("//tmp/l1")
         assert get("//tmp/l2&/@broken")
+
+    @authors("h0pless")
+    def test_link_broken_under_tx(self):
+        create("table", "//tmp/table")
+        link("//tmp/table", "//tmp/link")
+        tx = start_transaction()
+        remove("//tmp/table", tx=tx)
+        assert not get("//tmp/link&/@broken")
+        assert get("//tmp/link&/@broken", tx=tx)
+
+    @authors("h0pless")
+    def test_link_broken_under_tx_snapshot(self):
+        table_id = create("table", "//tmp/table")
+        link("//tmp/table", "//tmp/path_link")
+        link(f"#{table_id}", "//tmp/id_link")
+
+        tx = start_transaction()
+        lock("//tmp/table", mode="snapshot", tx=tx)
+        remove("//tmp/table")
+
+        assert get("//tmp/path_link&/@broken", tx=tx)
+        assert not get("//tmp/id_link&/@broken", tx=tx)
 
     @authors("babenko", "danilalexeev")
     def test_link_as_copy_target_fail(self):

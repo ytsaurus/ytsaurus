@@ -1,5 +1,10 @@
 #include "companion_proxy.h"
 
+#include <yt/yt/core/bus/tcp/client.h>
+#include <yt/yt/core/bus/tcp/config.h>
+
+#include <yt/yt/core/rpc/bus/channel.h>
+
 #include <contrib/libs/grpc/include/grpc/impl/grpc_types.h>
 
 namespace NYT::NFlow::NCompanion {
@@ -31,9 +36,22 @@ NRpc::NGrpc::TChannelConfigPtr BuildCompanionChannelConfig(const std::string& ad
 
 TCompanionProxy CreateCompanionProxy(const std::string& address)
 {
-    auto channel = NYT::NRpc::NGrpc::CreateGrpcChannel(BuildCompanionChannelConfig(address));
-    auto proxy = TCompanionProxy(std::move(channel));
-    return proxy;
+    return CreateCompanionProxy(address, ECompanionTransport::Grpc);
+}
+
+TCompanionProxy CreateCompanionProxy(const std::string& address, ECompanionTransport transport)
+{
+    switch (transport) {
+        case ECompanionTransport::Grpc:
+            return TCompanionProxy(NRpc::NGrpc::CreateGrpcChannel(BuildCompanionChannelConfig(address)));
+
+        case ECompanionTransport::YTRpc: {
+            auto config = NBus::NTcp::TBusClientConfig::CreateTcp(address);
+            return TCompanionProxy(NRpc::NBus::CreateBusChannel(NBus::NTcp::CreateBusClient(std::move(config))));
+        }
+    }
+
+    YT_ABORT();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

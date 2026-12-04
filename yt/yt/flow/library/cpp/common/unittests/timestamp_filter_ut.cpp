@@ -46,7 +46,7 @@ TEST(TTimestampFilterTest, StrictIntegerComparison)
     EXPECT_TRUE(MatchesTimestampFilter(MakeUnversionedUint64Value(9), filter));
     EXPECT_FALSE(MatchesTimestampFilter(MakeUnversionedUint64Value(10), filter));
     EXPECT_FALSE(MatchesTimestampFilter(MakeUnversionedUint64Value(std::numeric_limits<ui64>::max()), filter));
-    EXPECT_FALSE(MatchesTimestampFilter(MakeUnversionedNullValue(), filter));
+    EXPECT_TRUE(MatchesTimestampFilter(MakeUnversionedNullValue(), filter));
     EXPECT_THROW(MatchesTimestampFilter(MakeUnversionedStringValue("1"), filter), std::exception);
     EXPECT_THROW(MatchesTimestampFilter(MakeUnversionedDoubleValue(1.0), filter), std::exception);
 }
@@ -55,6 +55,7 @@ TEST(TTimestampFilterTest, ZeroBound)
 {
     TTimestampFilter zero{.Column = "timestamp", .UpperBound = 0};
     EXPECT_TRUE(MatchesTimestampFilter(MakeUnversionedInt64Value(-1), zero));
+    EXPECT_TRUE(MatchesTimestampFilter(MakeUnversionedNullValue(), zero));
     EXPECT_FALSE(MatchesTimestampFilter(MakeUnversionedInt64Value(0), zero));
     EXPECT_FALSE(MatchesTimestampFilter(MakeUnversionedUint64Value(0), zero));
 }
@@ -67,7 +68,7 @@ TEST(TTimestampFilterTest, LargeBoundsDoNotWrap)
     EXPECT_TRUE(MatchesTimestampFilter(MakeUnversionedInt64Value(std::numeric_limits<i64>::max()), aboveSigned));
     TTimestampFilter unbounded{.Column = "timestamp"};
     EXPECT_TRUE(MatchesTimestampFilter(MakeUnversionedUint64Value(std::numeric_limits<ui64>::max()), unbounded));
-    EXPECT_FALSE(MatchesTimestampFilter(MakeUnversionedNullValue(), unbounded));
+    EXPECT_TRUE(MatchesTimestampFilter(MakeUnversionedNullValue(), unbounded));
 }
 
 TEST(TTimestampFilterTest, PredicateBindsMatchingIntegerTypeAndQuotesColumn)
@@ -83,7 +84,7 @@ TEST(TTimestampFilterTest, PredicateBindsMatchingIntegerTypeAndQuotesColumn)
         auto bound = values->GetChildOrThrow("time_filter_bound");
         EXPECT_EQ(bound->GetType(), type == EValueType::Int64 ? NYTree::ENodeType::Int64 : NYTree::ENodeType::Uint64);
         EXPECT_EQ(NYTree::ConvertTo<ui64>(bound), 2000u);
-        EXPECT_EQ(predicate, "(not is_null(`event-time`) and `event-time` < {time_filter_bound})");
+        EXPECT_EQ(predicate, "(is_null(`event-time`) or `event-time` < {time_filter_bound})");
     }
 }
 
@@ -101,9 +102,9 @@ TEST(TTimestampFilterTest, PredicateOmitsUnrepresentableUpperBound)
     TSelectPlaceholders placeholders;
     auto signedSchema = New<TTableSchema>(std::vector<TColumnSchema>{TColumnSchema("timestamp", EValueType::Int64)});
     TTimestampFilter beyondSigned{.Column = "timestamp", .UpperBound = static_cast<ui64>(std::numeric_limits<i64>::max()) + 1};
-    EXPECT_EQ(BuildTimestampFilterPredicate(beyondSigned, *signedSchema, &placeholders), "not is_null(timestamp)");
+    EXPECT_EQ(BuildTimestampFilterPredicate(beyondSigned, *signedSchema, &placeholders), "true");
     auto unsignedSchema = New<TTableSchema>(std::vector<TColumnSchema>{TColumnSchema("timestamp", EValueType::Uint64)});
-    EXPECT_EQ(BuildTimestampFilterPredicate({.Column = "timestamp"}, *unsignedSchema, &placeholders), "not is_null(timestamp)");
+    EXPECT_EQ(BuildTimestampFilterPredicate({.Column = "timestamp"}, *unsignedSchema, &placeholders), "true");
 }
 
 ////////////////////////////////////////////////////////////////////////////////

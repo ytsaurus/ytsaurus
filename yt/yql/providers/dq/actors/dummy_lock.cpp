@@ -23,7 +23,7 @@ public:
         : TRichActor<TDummyLock>(&TDummyLock::Handler)
         , LockName(lockName)
         , Attributes(lockAttributes)
-        , Revision(GetProgramCommitId())
+        , Revision(GetProgramHash())
     {
         Y_UNUSED(LockName);
         Y_UNUSED(Attributes);

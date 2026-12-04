@@ -7,7 +7,8 @@ from yt.common import wait
 
 
 class TestChunkSpecCache(ClickHouseTestBase):
-    def _create_table(self, path="//tmp/t"):
+    def _create_table(self):
+        path = f"{self.tmp_path}/t"
         create(
             "table",
             path,
@@ -29,7 +30,7 @@ class TestChunkSpecCache(ClickHouseTestBase):
     def test_chunk_spec_cache_hit_on_repeated_query(self):
         self._create_table()
         rows = [{"key": i, "value": "v" + str(i)} for i in range(5)]
-        write_table("//tmp/t", rows)
+        write_table(f"{self.tmp_path}/t", rows)
 
         config_patch = {
             "yt": {
@@ -41,7 +42,7 @@ class TestChunkSpecCache(ClickHouseTestBase):
         with Clique(1, config_patch=config_patch) as clique:
             hit_counter, miss_counter = self._get_counters(clique)
 
-            query = 'select * from "//tmp/t" order by key'
+            query = f'select * from "{self.tmp_path}/t" order by key'
 
             result = clique.make_query(query)
             assert result == rows
@@ -67,7 +68,7 @@ class TestChunkSpecCache(ClickHouseTestBase):
     def test_chunk_spec_cache_invalidated_on_table_change(self):
         self._create_table()
         rows = [{"key": i, "value": "v" + str(i)} for i in range(5)]
-        write_table("//tmp/t", rows)
+        write_table(f"{self.tmp_path}/t", rows)
 
         config_patch = {
             "yt": {
@@ -80,7 +81,7 @@ class TestChunkSpecCache(ClickHouseTestBase):
         with Clique(1, config_patch=config_patch) as clique:
             hit_counter, miss_counter = self._get_counters(clique)
 
-            query = 'select * from "//tmp/t" order by key'
+            query = f'select * from "{self.tmp_path}/t" order by key'
 
             result = clique.make_query(query)
             assert result == rows
@@ -88,7 +89,7 @@ class TestChunkSpecCache(ClickHouseTestBase):
             miss_delta_after_first_query = miss_counter.get_delta()
 
             new_rows = [{"key": i, "value": "v" + str(i)} for i in range(5, 10)]
-            write_table("<append=%true>//tmp/t", new_rows)
+            write_table(f"<append=%true>{self.tmp_path}/t", new_rows)
             rows += new_rows
 
             result = clique.make_query(query)
@@ -107,9 +108,9 @@ class TestChunkSpecCache(ClickHouseTestBase):
         self._create_table()
         rows = [{"key": i, "value": "v" + str(i)} for i in range(5)]
         for row in rows:
-            write_table("<append=%true>//tmp/t", [row])
+            write_table(f"<append=%true>{self.tmp_path}/t", [row])
 
-        account = get("//tmp/t/@account")
+        account = get(f"{self.tmp_path}/t/@account")
         set("//sys/accounts/{}/@merge_job_rate_limit".format(account), 10)
         set("//sys/accounts/{}/@chunk_merger_node_traversal_concurrency".format(account), 1)
 
@@ -127,17 +128,17 @@ class TestChunkSpecCache(ClickHouseTestBase):
         with Clique(1, config_patch=config_patch) as clique:
             hit_counter, miss_counter = self._get_counters(clique)
 
-            query = 'select * from "//tmp/t" order by key'
+            query = f'select * from "{self.tmp_path}/t" order by key'
 
             result = clique.make_query(query)
             assert result == rows
             wait(lambda: miss_counter.get_delta() > 0,)
             miss_delta_after_first_query = miss_counter.get_delta()
 
-            chunk_ids_before_merge = get("//tmp/t/@chunk_ids")
-            set("//tmp/t/@chunk_merger_mode", "deep")
-            wait(lambda: get("//tmp/t/@chunk_ids") != chunk_ids_before_merge,)
-            wait(lambda: get("//tmp/t/@chunk_merger_info")["revision"] > 0,)
+            chunk_ids_before_merge = get(f"{self.tmp_path}/t/@chunk_ids")
+            set(f"{self.tmp_path}/t/@chunk_merger_mode", "deep")
+            wait(lambda: get(f"{self.tmp_path}/t/@chunk_ids") != chunk_ids_before_merge,)
+            wait(lambda: get(f"{self.tmp_path}/t/@chunk_merger_info")["revision"] > 0,)
 
             result = clique.make_query(query)
             assert result == rows

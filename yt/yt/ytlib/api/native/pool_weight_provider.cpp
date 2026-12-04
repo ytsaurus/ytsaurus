@@ -133,6 +133,7 @@ private:
             YT_TLOG_WARNING("Expected a finite positive value as weight, falling back to default")
                 .With("Weight", weight)
                 .With("Pool", poolName);
+
             return DefaultPoolWeight;
         } else {
             return weight;

@@ -62,7 +62,7 @@ public:
         double oneDivByZero = 0.0);
 
     //! Computes per-resource max(Epsilon(), 1e-3 * TJobResources::Quantum() / totalLimits).
-    //! Zero total limits yield Epsilon().
+    //! Resources with zero total limits yield zero.
     static TResourceVector ComputeAdaptiveEpsilon(const TJobResources& totalLimits);
 
     static constexpr TResourceVector Epsilon()

@@ -9,7 +9,7 @@
 || `pause-pipeline` | Остановить Pipeline немедленно ||
 || `get-pipeline-state` | Получить текущее состояние Pipeline ||
 || `get-flow-view` | Посмотреть Flow View &mdash; описание всего пайплайна с точки зрения контроллера ||
-|| `get-pipeline-spec`, `set-pipeline-spec` | Посмотреть/изменить текущую [Spec](../../../flow/concepts/glossary.md#spec-and-dynamic-spec). Требует остановки Pipeline ||
+|| `get-pipeline-spec`, `set-pipeline-spec` | Посмотреть/изменить текущую [Spec](../../../flow/concepts/glossary.md#spec-and-dynamic-spec). Требует остановки Pipeline; с `force=true` принимается в любом состоянии, кроме `completed`: работающие джобы перезапускаются с новой спекой без дрейна с ограничениями [хотфикса](../../../flow/devops/vanilla/releases.md#hotfix), а вне `paused` должен быть задан FlowCoreTarget ||
 || `get-pipeline-dynamic-spec` | Посмотреть effective или base DynamicSpec ||
 || `set-pipeline-dynamic-spec`, `remove-pipeline-dynamic-spec` | Изменить базовую DynamicSpec до следующего релиза ||
 || `get-pipeline-dynamic-spec-patches` | Получить действующие патчи и текущую версию состояния ||

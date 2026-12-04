@@ -20,7 +20,7 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
 
     @authors("ivanzhukov", "max42", "buyval01")
     def test_dict(self, clique):
-        create("table", "//tmp/t", attributes={"schema": [
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [
             {
                 "name": "a",
                 "type_v3": {
@@ -30,46 +30,46 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
                 },
             },
         ]})
-        write_table("//tmp/t", [{"a": []}, {"a": [["k1", "v1"], ["k2", "v2"]]}])
+        write_table(f"{self.tmp_path}/t", [{"a": []}, {"a": [["k1", "v1"], ["k2", "v2"]]}])
 
-        assert get_schema_from_description(clique.make_query('describe `//tmp/t`')) == [
+        assert get_schema_from_description(clique.make_query(f'describe `{self.tmp_path}/t`')) == [
             {"name": "a", "type": "Map(String, String)"},
         ]
-        assert clique.make_query("select toTypeName(a) as ta from `//tmp/t` limit 1") == [
+        assert clique.make_query(f"select toTypeName(a) as ta from `{self.tmp_path}/t` limit 1") == [
             {"ta": "Map(String, String)"}
         ]
-        assert clique.make_query("select * from `//tmp/t`") == [
+        assert clique.make_query(f"select * from `{self.tmp_path}/t`") == [
             {"a": {}},
             {"a": {"k1": "v1", "k2": "v2"}}
         ]
-        clique.make_query("insert into `//tmp/t`(a) values ({'k1': 'v2', 'k3': 'v3'}), (CAST((['k3', 'k4'], ['v3', 'v4']), 'Map(String, String)'))")
-        assert_items_equal(clique.make_query("select mapKeys(a) as keys from `//tmp/t`"), [
+        clique.make_query(f"insert into `{self.tmp_path}/t`(a) values ({{'k1': 'v2', 'k3': 'v3'}}), (CAST((['k3', 'k4'], ['v3', 'v4']), 'Map(String, String)'))")
+        assert_items_equal(clique.make_query(f"select mapKeys(a) as keys from `{self.tmp_path}/t`"), [
             {"keys": []},
             {"keys": ["k1", "k2"]},
             {"keys": ["k1", "k3"]},
             {"keys": ["k3", "k4"]},
         ])
-        assert_items_equal(clique.make_query("select mapValues(a) as values from `//tmp/t`"), [
+        assert_items_equal(clique.make_query(f"select mapValues(a) as values from `{self.tmp_path}/t`"), [
             {"values": []},
             {"values": ["v1", "v2"]},
             {"values": ["v2", "v3"]},
             {"values": ["v3", "v4"]},
         ])
-        assert_items_equal(clique.make_query("select a['k1'] as k1 from `//tmp/t`"), [
+        assert_items_equal(clique.make_query(f"select a['k1'] as k1 from `{self.tmp_path}/t`"), [
             {"k1": ""},
             {"k1": "v1"},
             {"k1": "v2"},
             {"k1": ""},
         ])
-        clique.make_query('create table "//tmp/tt" engine YtTable() as select * from "//tmp/t"')
-        assert clique.make_query("select toTypeName(a) as ta from `//tmp/tt` limit 1") == [
+        clique.make_query(f'create table "{self.tmp_path}/tt" engine YtTable() as select * from "{self.tmp_path}/t"')
+        assert clique.make_query(f"select toTypeName(a) as ta from `{self.tmp_path}/tt` limit 1") == [
             {"ta": "Map(String, String)"}
         ]
-        assert_items_equal(read_table("//tmp/t"), read_table("//tmp/tt"))
+        assert_items_equal(read_table(f"{self.tmp_path}/t"), read_table(f"{self.tmp_path}/tt"))
 
     @authors("ivanzhukov", "max42")
     def test_struct(self, clique):
-        create("table", "//tmp/t", attributes={"schema": [
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [
             {
                 "name": "a",
                 "type_v3": {
@@ -87,18 +87,18 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
                 },
             },
         ]})
-        write_table("//tmp/t", [{"a": {"s": "foo", "i": 42}}])
+        write_table(f"{self.tmp_path}/t", [{"a": {"s": "foo", "i": 42}}])
 
-        assert get_schema_from_description(clique.make_query('describe `//tmp/t`', settings={"print_pretty_type_names": 0})) == [
+        assert get_schema_from_description(clique.make_query(f'describe `{self.tmp_path}/t`', settings={"print_pretty_type_names": 0})) == [
             {"name": "a", "type": "Tuple(s String, i Int64)"},
         ]
-        assert clique.make_query("select toTypeName(a) as ta from `//tmp/t`", settings={"print_pretty_type_names": 0}) == [
+        assert clique.make_query(f"select toTypeName(a) as ta from `{self.tmp_path}/t`", settings={"print_pretty_type_names": 0}) == [
             {"ta": "Tuple(s String, i Int64)"}
         ]
-        assert clique.make_query("select * from `//tmp/t`") == [
+        assert clique.make_query(f"select * from `{self.tmp_path}/t`") == [
             {"a": {"s": "foo", "i": 42}}
         ]
-        assert clique.make_query("select a.1 as s, a.2 as i from `//tmp/t`") == [
+        assert clique.make_query(f"select a.1 as s, a.2 as i from `{self.tmp_path}/t`") == [
             {"s": "foo", "i": 42}
         ]
         # TODO(max42): CHYT-529.
@@ -113,7 +113,7 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
 
     @authors("ivanzhukov", "dakovalkov")
     def test_decimal(self, clique):
-        create("table", "//tmp/t", attributes={"schema": [
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [
             {
                 "name": "decimal32",
                 "type_v3": decimal_type(9, 2),
@@ -143,9 +143,9 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
             "decimal128_no_yql": encode_decimal("123456789.123456789", 38, 10),
             "decimal256": encode_decimal("123456789.123456789", 70, 10),
         }
-        write_table("//tmp/t", [row])
+        write_table(f"{self.tmp_path}/t", [row])
 
-        assert get_schema_from_description(clique.make_query('describe "//tmp/t"')) == [
+        assert get_schema_from_description(clique.make_query(f'describe "{self.tmp_path}/t"')) == [
             {"name": "decimal32", "type": "Decimal(9, 2)"},
             {"name": "decimal64", "type": "Decimal(15, 5)"},
             {"name": "decimal128", "type": "Decimal(30, 10)"},
@@ -153,7 +153,7 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
             {"name": "decimal256", "type": "Decimal(70, 10)"},
         ]
 
-        assert clique.make_query('select * from "//tmp/t"') == [{
+        assert clique.make_query(f'select * from "{self.tmp_path}/t"') == [{
             "decimal32": 1.1,
             "decimal64": 1234.1234,
             "decimal128": 123456789.123456789,
@@ -161,8 +161,8 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
             "decimal256": 123456789.123456789,
         }]
 
-        create_query = '''
-                create table "//tmp/tout" engine YtTable() as select
+        create_query = f'''
+                create table "{self.tmp_path}/tout" engine YtTable() as select
                     toDecimal32(10.5, 5) as decimal32,
                     toDecimal64(100.005, 10) as decimal64,
                     CAST(0.000005, 'Decimal(35, 15)') as decimal128,
@@ -171,7 +171,7 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
 
         clique.make_query(create_query)
 
-        assert normalize_schema_v3(get("//tmp/tout/@schema")) == make_schema(
+        assert normalize_schema_v3(get(f"{self.tmp_path}/tout/@schema")) == make_schema(
             [
                 {
                     "name": "decimal32",
@@ -198,7 +198,7 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
             unique_keys=False,
         )
 
-        assert read_table("//tmp/tout") == [{
+        assert read_table(f"{self.tmp_path}/tout") == [{
             "decimal32": encode_decimal("10.5", 9, 5),
             "decimal64": encode_decimal("100.005", 18, 10),
             "decimal128": encode_decimal("0.000005", 35, 15),
@@ -211,23 +211,23 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
     @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
     def test_optional_null(self, clique, optimize_for):
         schema = [{"name": "a", "type_v3": "null"}]
-        create("table", "//tmp/t1", attributes={"schema": schema, "optimize_for": optimize_for})
-        write_table("//tmp/t1", [{"a": yson.YsonEntity()}])
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": schema, "optimize_for": optimize_for})
+        write_table(f"{self.tmp_path}/t1", [{"a": yson.YsonEntity()}])
 
         schema = [{"name": "a", "type_v3": optional_type("null")}]
-        create("table", "//tmp/t2", attributes={"schema": schema})
-        concatenate(["//tmp/t1"], "//tmp/t2")
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": schema})
+        concatenate([f"{self.tmp_path}/t1"], f"{self.tmp_path}/t2")
 
-        assert get("//tmp/t1/@chunk_ids") == get("//tmp/t2/@chunk_ids")
+        assert get(f"{self.tmp_path}/t1/@chunk_ids") == get(f"{self.tmp_path}/t2/@chunk_ids")
 
-        write_table("<append=%true>//tmp/t2", [{"a": [yson.YsonEntity()]}])
+        write_table(f"<append=%true>{self.tmp_path}/t2", [{"a": [yson.YsonEntity()]}])
 
-        assert clique.make_query('select a from "//tmp/t2"') == [{"a": yson.YsonEntity()}] * 2
+        assert clique.make_query(f'select a from "{self.tmp_path}/t2"') == [{"a": yson.YsonEntity()}] * 2
 
     @authors("ivanzhukov", "dakovalkov")
     def test_low_cardinality(self, clique):
-        clique.make_query("""
-                create table "//tmp/t0" engine YtTable() as
+        clique.make_query(f"""
+                create table "{self.tmp_path}/t0" engine YtTable() as
                 select
                     toLowCardinality(str) as lc_str,
                     toLowCardinality(nullable_str) as lc_nullable_str,
@@ -240,7 +240,7 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
                     [0, 1, 1, Null] as nullable_int
             """, settings={"allow_suspicious_low_cardinality_types": 1})
 
-        assert normalize_schema_v3(get("//tmp/t0/@schema")) == make_schema(
+        assert normalize_schema_v3(get(f"{self.tmp_path}/t0/@schema")) == make_schema(
             [
                 {
                     "name": "lc_str",
@@ -262,21 +262,21 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
             strict=True,
             unique_keys=False,
         )
-        assert read_table("//tmp/t0") == [
+        assert read_table(f"{self.tmp_path}/t0") == [
             {"lc_str": "a", "lc_nullable_str": None, "lc_int": 1, "lc_nullable_int": 0},
             {"lc_str": "bc", "lc_nullable_str": "ab", "lc_int": 2, "lc_nullable_int": 1},
             {"lc_str": "a", "lc_nullable_str": "b", "lc_int": 3, "lc_nullable_int": 1},
             {"lc_str": "cde", "lc_nullable_str": "ab", "lc_int": 1, "lc_nullable_int": None},
         ]
 
-        clique.make_query("""
-                create table "//tmp/t1" engine YtTable() as
+        clique.make_query(f"""
+                create table "{self.tmp_path}/t1" engine YtTable() as
                 select
                     CAST(['abc', 'bcd'], 'Array(LowCardinality(String))') as lc_arr,
                     CAST(tuple(1, 'abcd'), 'Tuple(LowCardinality(UInt8), LowCardinality(String))') as lc_tup
             """, settings={"allow_suspicious_low_cardinality_types": 1})
 
-        assert normalize_schema_v3(get("//tmp/t1/@schema")) == make_schema(
+        assert normalize_schema_v3(get(f"{self.tmp_path}/t1/@schema")) == make_schema(
             [
                 {
                     "name": "lc_arr",
@@ -290,7 +290,7 @@ class TestComposite(ClickHouseTestBaseWithSharedClique):
             strict=True,
             unique_keys=False,
         )
-        assert read_table("//tmp/t1") == [{"lc_arr": ["abc", "bcd"], "lc_tup": [1, "abcd"]}]
+        assert read_table(f"{self.tmp_path}/t1") == [{"lc_arr": ["abc", "bcd"], "lc_tup": [1, "abcd"]}]
 
 
 @enable_sequoia

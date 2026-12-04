@@ -280,7 +280,7 @@ public:
     i64 GetLoggedSequenceNumber() const;
     i64 GetExpectedSequenceNumber() const;
     i64 GetCommittedSequenceNumber() const;
-    void SetSequenceNumber(i64 number);
+    void SetSequenceNumber(i64 appliedSequenceNumber, i64 loggedSequenceNumber);
 
     void BuildMonitoring(NYTree::TFluentMap fluent);
 
