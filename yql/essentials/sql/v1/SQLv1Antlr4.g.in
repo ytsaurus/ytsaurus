@@ -92,6 +92,7 @@ sql_stmt_core:
   | drop_symlink_stmt
   | kill_session_stmt
   | checksum_table_stmt
+  | merge_stmt
 ;
 
 expr:
@@ -1141,6 +1142,28 @@ into_simple_table_ref: simple_table_ref (ERASE BY pure_column_list)?;
 delete_stmt: BATCH? DELETE FROM simple_table_ref (WHERE expr | ON into_values_source)? returning_columns_list?;
 update_stmt: BATCH? UPDATE simple_table_ref (SET set_clause_choice (WHERE expr)? | ON into_values_source)  returning_columns_list?;
 
+merge_stmt: MERGE INTO simple_table_ref_core (AS an_id)?
+    USING named_single_source
+    ON expr
+    merge_when_clause+;
+
+merge_when_clause:
+    WHEN merge_match_type merge_branch_condition* THEN merge_action
+;
+
+merge_match_type:
+    MATCHED
+    | NOT MATCHED BY (TARGET | SOURCE)
+;
+
+merge_branch_condition: AND expr;
+
+merge_action:
+    DELETE
+    | UPDATE SET set_clause_choice
+    | INSERT into_values_source
+;
+
 /// out of 2003 standard
 set_clause_choice: set_clause_list | multiple_column_assignment;
 
@@ -1431,6 +1454,7 @@ keyword_expr_uncompat:
   | JSON_EXISTS
   | JSON_VALUE
   | JSON_QUERY
+  | MATCHED
   | NOT
   | NULL
   | PROCESS
@@ -1607,6 +1631,7 @@ keyword_as_compat:
   | LOGIN
   | ENCODING
   | MANAGE
+  | MERGE
   | MATCH
   | MATCHES
   | MATCH_RECOGNIZE
@@ -1689,6 +1714,7 @@ keyword_as_compat:
   | SEQUENCE
   | SESSION
   | SOURCE
+  | TARGET
   | START
   | STATISTICS
   | STORED
@@ -1857,6 +1883,7 @@ keyword_compat: (
   | LOGIN
   | ENCODING
   | MANAGE
+  | MERGE
   | MATCH
   | MATCHES
   | MATCH_RECOGNIZE
@@ -1939,6 +1966,7 @@ keyword_compat: (
   | SEQUENCE
   | SESSION
   | SOURCE
+  | TARGET
   | START
   | STATISTICS
   | STORED
@@ -2242,6 +2270,8 @@ LOCAL: L O C A L;
 LOGIN: L O G I N;
 ENCODING: E N C O D I N G;
 MANAGE: M A N A G E;
+MERGE: M E R G E;
+MATCHED: M A T C H E D;
 MATCH: M A T C H;
 MATCHES: M A T C H E S;
 MATCH_RECOGNIZE: M A T C H '_' R E C O G N I Z E;
@@ -2339,6 +2369,7 @@ SECRET: S E C R E T;
 SEQUENCE: S E Q U E N C E;
 SESSION: S E S S I O N;
 SOURCE: S O U R C E;
+TARGET: T A R G E T;
 START: S T A R T;
 STORED: S T O R E D;
 STATISTICS: S T A T I S T I C S;

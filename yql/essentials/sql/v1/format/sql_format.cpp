@@ -1247,6 +1247,51 @@ private:
         VisitAllFields(TRule_drop_secret_stmt::GetDescriptor(), msg);
     }
 
+    void VisitMerge(const TRule_merge_stmt& msg) {
+        VisitKeyword(msg.GetToken1());
+        VisitKeyword(msg.GetToken2());
+        Visit(msg.GetRule_simple_table_ref_core3());
+
+        if (msg.HasBlock4()) {
+            const auto& block = msg.GetBlock4();
+            VisitKeyword(block.GetToken1());
+            Visit(block.GetRule_an_id2());
+        }
+
+        NewLine();
+
+        VisitKeyword(msg.GetToken5());
+        Visit(msg.GetRule_named_single_source6());
+
+        NewLine();
+
+        VisitKeyword(msg.GetToken7());
+        Visit(msg.GetRule_expr8());
+
+        for (const auto& clause_block : msg.GetBlock9()) {
+            const auto& clause = clause_block.GetRule_merge_when_clause1();
+
+            NewLine();
+
+            VisitKeyword(clause.GetToken1());
+            Visit(clause.GetRule_merge_match_type2());
+
+            for (const auto& cond_block : clause.GetBlock3()) {
+                const auto& cond = cond_block.GetRule_merge_branch_condition1();
+
+                VisitKeyword(cond.GetToken1());
+                Visit(cond.GetRule_expr2());
+            }
+
+            VisitKeyword(clause.GetToken4());
+
+            NewLine();
+            PushCurrentIndent();
+            Visit(clause.GetRule_merge_action5());
+            PopCurrentIndent();
+        }
+    }
+
     void VisitIntoTable(const TRule_into_table_stmt& msg) {
         NewLine();
         VisitAllFields(TRule_into_table_stmt::GetDescriptor(), msg);
@@ -3463,6 +3508,7 @@ TStaticData::TStaticData()
           {TRule_create_secret_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitCreateSecret)},
           {TRule_alter_secret_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAlterSecret)},
           {TRule_drop_secret_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDropSecret)},
+          {TRule_merge_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitMerge)}
       })
     , ObfuscatingVisitDispatch({
           {TToken::GetDescriptor(), MakeObfuscatingFunctor(&TObfuscatingVisitor::VisitToken)},
