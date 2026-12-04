@@ -29,6 +29,8 @@ SRCS(
     worker_coef_estimator.cpp
     worker_tracker_service.cpp
     worker_tracker.cpp
+    window_status.cpp
+    window_progress_tracker.cpp
     worker.cpp
     yt_connector.cpp
 )

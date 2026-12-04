@@ -1,6 +1,7 @@
 #include <yt/yt/flow/library/cpp/worker/config.h>
 #include <yt/yt/flow/library/cpp/worker/job_tracker.h>
 
+#include <yt/yt/flow/library/cpp/common/progress.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/misc/node_info.h>
@@ -42,6 +43,30 @@ TEST(TWorkerStateCacheConfigTest, RejectsInvalidShardCounts)
          }) {
         EXPECT_THROW_WITH_SUBSTRING(NYTree::ConvertTo<TWorkerConfigPtr>(NYson::TYsonStringBuf(yson)), "shard_count");
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TJobInputProgressTest, InterruptCompletesEveryInputAtTheCurrentEpoch)
+{
+    const TStreamId known("known");
+    const TStreamId missing("missing");
+    auto input = New<TStreamProgress>();
+    input->Epoch = 1;
+    input->SystemWatermark = TSystemTimestamp(11);
+    input->EventWatermark = TSystemTimestamp(7);
+
+    const auto streams = BuildWindowInputProgress({known, missing}, {{known, input}}, EPartitionState::Interrupting, /*epoch*/ 2);
+    for (const auto& streamId : {known, missing}) {
+        const auto& stream = GetOrCrash(streams, streamId);
+        EXPECT_EQ(stream->State, EStreamState::Completed);
+        EXPECT_EQ(stream->Epoch, 2);
+    }
+    const auto& completed = GetOrCrash(streams, known);
+    EXPECT_EQ(completed->SystemWatermark, input->SystemWatermark);
+    EXPECT_EQ(completed->EventWatermark, input->EventWatermark);
+    EXPECT_EQ(input->Epoch, 1);
+    EXPECT_EQ(input->State, EStreamState::Active);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

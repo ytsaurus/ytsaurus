@@ -1,3 +1,5 @@
+#include "computation_test_harness.h"
+
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/flow/library/cpp/common/controller/channel_provider.h>
@@ -7,6 +9,8 @@
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
+#include <yt/yt/flow/library/cpp/computation/stores/input_store.h>
+#include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
@@ -443,6 +447,7 @@ TEST(TComputationTraverseTest, ReportTimeAdvancesOutputEventWatermark)
                 /*systemWatermark*/ TSystemTimestamp(1),
                 /*eventWatermark*/ TSystemTimestamp(2))},
         });
+        computation->SetInputProgress({});
         computation->Run(nullptr);
         return computation->GetStatus();
     })
@@ -456,6 +461,69 @@ TEST(TComputationTraverseTest, ReportTimeAdvancesOutputEventWatermark)
     const auto& output = GetOrCrash(status->NodeTraverse->Streams, TraverseOutputStreamId);
     EXPECT_EQ(output->SystemWatermark, TSystemTimestamp(1));
     EXPECT_EQ(output->EventWatermark, TSystemTimestamp(2));
+}
+
+class TWindowFinishTestComputation
+    : public TTransformComputation
+{
+public:
+    using TTransformComputation::TTransformComputation;
+
+private:
+    void DoExecute(
+        const IComputationRunContextPtr& context,
+        NTracing::TTraceContextGuard&& /*initTraceContextGuard*/) override
+    {
+        auto evaluate = [&] (std::optional<i64> inputEpoch, bool outputEmpty) {
+            TInputProgress progress;
+            if (inputEpoch) {
+                auto input = New<TStreamProgress>();
+                input->Epoch = *inputEpoch;
+                input->State = EStreamState::Completed;
+                input->SystemWatermark = TSystemTimestamp(10);
+                progress.emplace(TraverseInputStreamId, std::move(input));
+            }
+            SetInputProgress(std::move(progress));
+            SetInputTraverse({});
+
+            auto iteration = StartRunIteration(context);
+            EXPECT_EQ(InputStore_->GetSystemWatermark(), inputEpoch ? TSystemTimestamp(10) : ZeroSystemTimestamp);
+            auto inputInflight = New<TInflightStreamTraverseData>();
+            inputInflight->Empty = true;
+            auto outputInflight = New<TInflightStreamTraverseData>();
+            outputInflight->Empty = outputEmpty;
+            bool finished = UpdateStatus(
+                /*reportTime*/ TSystemTimestamp(20),
+                /*systemWatermark*/ TSystemTimestamp(10),
+                {{TraverseInputStreamId, inputInflight}, {TraverseOutputStreamId, outputInflight}});
+            FinishRunIteration();
+            return finished;
+        };
+
+        EXPECT_FALSE(evaluate(std::nullopt, /*outputEmpty*/ true));
+        EXPECT_FALSE(evaluate(GetSpecGeneration() - 1, /*outputEmpty*/ true));
+        EXPECT_FALSE(evaluate(GetSpecGeneration(), /*outputEmpty*/ false));
+        EXPECT_TRUE(evaluate(GetSpecGeneration(), /*outputEmpty*/ true));
+    }
+};
+
+YT_FLOW_DEFINE_COMPUTATION(TWindowFinishTestComputation);
+
+TEST(TComputationInputProgressTest, FinishesWithCurrentCompletedInputAndEmptyLocalInflights)
+{
+    auto spec = New<TComputationSpec>();
+    spec->ComputationClassName = TypeName<TWindowFinishTestComputation>();
+    spec->InputStreamIds.insert(TraverseInputStreamId);
+    spec->OutputStreamIds.insert(TraverseOutputStreamId);
+    spec->StreamsDependency[TraverseOutputStreamId] = {TraverseInputStreamId};
+    spec->GroupBySchema = NComputationTesting::GetTestKeySchema();
+
+    const auto error = NComputationTesting::RunComputation({.Spec = spec}, [] (auto context, auto dynamicContext) {
+        context->ProgressMode = EProgressMode::InflightWindows;
+        dynamicContext->SpecGeneration = 1;
+        return New<TWindowFinishTestComputation>(std::move(context), std::move(dynamicContext));
+    });
+    EXPECT_TRUE(error.IsOK()) << ToString(error);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

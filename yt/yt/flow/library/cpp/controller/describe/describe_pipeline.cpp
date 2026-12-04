@@ -636,12 +636,17 @@ void FillStreamStateMessage(
             for (const auto& partitionDesc : GetOrDefault(intermediateDescriptions, computationId)) {
                 if (partitionDesc.PartitionJobStatus && partitionDesc.PartitionJobStatus->CurrentJobStatus) {
                     const auto& jobStatus = partitionDesc.PartitionJobStatus->CurrentJobStatus;
-                    if (jobStatus->FromPartitionTraverseData && jobStatus->FromPartitionTraverseData->Node) {
-                        const auto& nodeStreams = jobStatus->FromPartitionTraverseData->Node->Streams;
-                        if (nodeStreams.contains(streamId) && nodeStreams.at(streamId)->State == EStreamState::Active) {
-                            info.ExamplePartition = partitionDesc.Partition->PartitionId;
-                            break;
-                        }
+                    auto isActive = [&] (const auto& streams) {
+                        const auto* stream = streams.FindPtr(streamId);
+                        return stream && *stream && (*stream)->State == EStreamState::Active;
+                    };
+                    const auto& traverse = jobStatus->FromPartitionTraverseData;
+                    const bool active = pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows
+                        ? isActive(jobStatus->StreamReports)
+                        : traverse && traverse->Node && isActive(traverse->Node->Streams);
+                    if (active) {
+                        info.ExamplePartition = partitionDesc.Partition->PartitionId;
+                        break;
                     }
                 }
             }

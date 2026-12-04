@@ -166,6 +166,31 @@ TEST_F(TBlockedStreamComputerTest, OneInterruptingRangePartition)
     }
 }
 
+TEST_F(TBlockedStreamComputerTest, WindowCompletionOnlyUnblocksTheCurrentJobAndEpoch)
+{
+    Spec->ExperimentalProgressMode = EProgressMode::InflightWindows;
+    auto partition = CreateInterruptingPartition(MakeUintKey(10));
+    partition->CurrentJobId = TJobId(TGuid::Create());
+    auto status = New<TPartitionJobStatus>();
+    status->CurrentJobId = partition->CurrentJobId;
+    status->CurrentJobStatus = New<TJobStatus>();
+    status->CurrentJobStatus->JobId = *partition->CurrentJobId;
+    status->CurrentJobStatus->Epoch = FlowView->State->ExecutionSpec->GetEpoch();
+    status->LastCompletedOutputStreamIds.insert(StreamA);
+    FlowView->Feedback->PartitionJobStatuses[partition->PartitionId] = status;
+
+    auto blocked = [&] {
+        TBlockedStreamComputer computer(FlowView, {partition->PartitionId}, TLogger("test"));
+        return GetBlockedStreams(computer, MakeUintKey(10));
+    };
+    EXPECT_THAT(blocked(), ::testing::ElementsAre(StreamB));
+    --status->CurrentJobStatus->Epoch;
+    EXPECT_THAT(blocked(), ::testing::ElementsAre(StreamA, StreamB));
+    ++status->CurrentJobStatus->Epoch;
+    partition->CurrentJobId = TJobId(TGuid::Create());
+    EXPECT_THAT(blocked(), ::testing::ElementsAre(StreamA, StreamB));
+}
+
 TEST_F(TBlockedStreamComputerTest, OneInterruptingSourceKeyPartition)
 {
 

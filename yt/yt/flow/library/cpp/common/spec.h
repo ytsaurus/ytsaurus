@@ -804,6 +804,7 @@ struct TPipelineSpec
     THashMap<TStreamId, TStreamSpecPtr> Streams;
 
     TFailureHandlerSpecPtr FailureHandler;
+    EProgressMode ExperimentalProgressMode = EProgressMode::Traverse;
 
     REGISTER_YSON_STRUCT(TPipelineSpec);
 

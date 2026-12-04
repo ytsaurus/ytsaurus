@@ -21,6 +21,8 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/authenticator.h>
 
+#include <yt/yt/flow/library/cpp/computation/universal_controller.h>
+
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_batching_async_sink_base.h>
 #include <yt/yt/flow/library/cpp/connectors/common/sink_controller_base.h>
 
@@ -862,6 +864,149 @@ TEST_F(TControllerTest, FailedPersistenceRetriesSinkTopologyRecreation)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_F(TControllerTest, InputMessagesWatermarkRequiresCurrentReportAfterPersistenceFailure)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    ControllerConfig->FeedbackPeriod = TDuration::MilliSeconds(10);
+    SeedPersistedSpec(R"({
+        experimental_progress_mode = inflight_windows;
+        computations = {producer = {
+            computation_class_name = "NYT::NFlow::TSwiftPassthroughOrderedSourceComputation";
+            source_streams = {source = {source_class_name = "NYT::NFlow::TRandomSource";};};
+            output_stream_ids = [output];
+        };};
+        streams = {output = {schema = [];};};
+    })");
+    SeedPersistedDynamicSpec(R"({
+        target_state = working;
+        computations = {producer = {source_streams = {source = {parameters = {partition_count = 1;};};};};};
+    })");
+    SetPersistedPipelineState(EPipelineState::Working);
+
+    const auto& local = PersistedStateManagerLocalState;
+    const auto& state = local->FlowView->State;
+    state->AttachToControl(local->PersistedMasterControl);
+    local->PersistedMasterControl->Recover();
+    auto partition = New<TPartition>();
+    partition->PartitionId = TPartitionId(TGuid::Create());
+    partition->ComputationId = TComputationId("producer");
+    partition->SourceKey = MakeUniversalPartitionKey("source", MakeKey(0));
+    partition->StateTimestamp = TInstant::Now();
+    auto job = New<TJob>();
+    job->JobId = TJobId(TGuid::Create());
+    job->PartitionId = partition->PartitionId;
+    job->WorkerAddress = "worker";
+    job->WorkerIncarnationId = TIncarnationId(TGuid::Create());
+    state->StartMutation();
+    state->ExecutionSpec->Layout->CreatePartition(partition);
+    state->ExecutionSpec->Layout->CreateJob(job);
+    state->CommitMutation();
+    Prepare();
+    EXPECT_CALL(*YTConnector, GetLeadershipPublishTime())
+        .WillRepeatedly(Return(TInstant::Zero()));
+    EXPECT_CALL(*Transaction, GetId())
+        .WillRepeatedly(Return(TGuid::Create()));
+    EXPECT_CALL(*Transaction, SubscribeAborted(_))
+        .Times(AnyNumber());
+    EXPECT_CALL(*Transaction, Abort(_))
+        .WillRepeatedly(Return(OKFuture));
+
+    const auto failedAt = NewPromise<TSystemTimestamp>();
+    const auto retry = NewPromise<void>();
+    const auto firstCandidate = ::testing::Truly([] (const TFlowStatePtr& candidate) {
+        return candidate->Progress && candidate->Progress->InputSystemWatermark == TSystemTimestamp(100);
+    });
+    EXPECT_CALL(*PersistedStateManager, PersistFlowState(firstCandidate, _))
+        .WillOnce([failedAt, retry] (const TFlowStatePtr& candidate, const TPipelineImportantVersionsPtr&) {
+            failedAt.Set(candidate->CurrentTimestamp);
+            WaitFor(retry.ToFuture())
+                .ThrowOnError();
+            THROW_ERROR_EXCEPTION(NFlow::EErrorCode::SpecVersionMismatch, "Injected persistence failure");
+        });
+
+    const auto advanced = NewPromise<void>();
+    EXPECT_CALL(*PersistedStateManager, AdvanceInputMessagesWatermark(_))
+        .WillRepeatedly([local, advanced] (TSystemTimestamp watermark) {
+            EXPECT_EQ(watermark, TSystemTimestamp(200));
+            auto guard = Guard(local->Lock);
+            const auto& persisted = local->FlowView->State->Progress;
+            ASSERT_TRUE(persisted);
+            EXPECT_EQ(persisted->InputSystemWatermark, watermark);
+            advanced.TrySet();
+        });
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stop = Finally([&] {
+            retry.TrySet();
+            StopLeading();
+        });
+
+        auto view = [&] {
+            return Controller->GetFlowViewKeeper()->GetFlowView();
+        };
+        ASSERT_TRUE(WaitForCondition([&] {
+            return view()->EphemeralState->TraverseUncoveredComputations.contains(partition->ComputationId);
+        }));
+        const auto epoch = view()->State->ExecutionSpec->GetEpoch();
+        auto report = New<TJobStatus>();
+        report->JobId = job->JobId;
+        report->Epoch = epoch;
+        for (const auto& streamId : {TStreamId("source"), TStreamId("output")}) {
+            report->StreamReports[streamId] = New<TStreamProgressReport>();
+        }
+        auto heartbeat = [&] {
+            report->UpdateTime = TInstant::Now();
+            Controller->RegisterJobStatus(job->JobId, CloneYsonStruct(report));
+        };
+        heartbeat();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return !view()->EphemeralState->TraverseUncoveredComputations.contains(partition->ComputationId);
+        }));
+
+        // Date both commits after the controller first observed the source partition.
+        const auto coveredAt = view()->State->CurrentTimestamp;
+        ASSERT_TRUE(WaitForCondition([&] {
+            return view()->State->CurrentTimestamp > coveredAt;
+        }));
+        auto setCommit = [&] (TSystemTimestamp time, TSystemTimestamp watermark) {
+            auto point = New<TInflightPoint>();
+            point->Epoch = epoch;
+            point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(time.Underlying());
+            for (const auto& [streamId, stream] : report->StreamReports) {
+                point->Bounds[streamId].MinSystemTimestamp = watermark;
+                stream->SystemWatermark = watermark;
+            }
+            return point;
+        };
+        report->InflightHistory = {setCommit(view()->State->CurrentTimestamp, TSystemTimestamp(100))};
+        heartbeat();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return failedAt.IsSet();
+        }));
+        const auto failedTime = WaitFor(failedAt.ToFuture())
+            .ValueOrThrow();
+
+        // The owner cannot identify its current commit while the controller retries persistence.
+        const auto second = setCommit(failedTime, TSystemTimestamp(200));
+        report->InflightHistory.clear();
+        heartbeat();
+        retry.Set();
+        ASSERT_TRUE(WaitForCondition([&] {
+            return view()->State->CurrentTimestamp > failedTime;
+        }));
+        EXPECT_EQ(view()->State->Progress->InputSystemWatermark, ZeroSystemTimestamp);
+        EXPECT_FALSE(advanced.IsSet());
+
+        report->InflightHistory = {second};
+        heartbeat();
+        EXPECT_TRUE(WaitForCondition([&] {
+            return advanced.IsSet();
+        }));
+    });
+}
+
 TEST_F(TControllerTest, KeyCountLatestStatusSurvivesPersistenceRetry)
 {
     ControllerConfig->WarmUpTime = TDuration::Zero();
@@ -936,7 +1081,8 @@ TEST_F(TControllerTest, KeyCountLatestStatusSurvivesPersistenceRetry)
         .WillRepeatedly([local, failNext, failed, retry] (const TFlowStatePtr& flowState, const TPipelineImportantVersionsPtr& expected) {
             if (failNext->exchange(false)) {
                 failed.Set();
-                WaitFor(retry.ToFuture()).ThrowOnError();
+                WaitFor(retry.ToFuture())
+                    .ThrowOnError();
                 THROW_ERROR_EXCEPTION(NFlow::EErrorCode::SpecVersionMismatch, "Injected persistence failure");
             }
             auto guard = Guard(local->Lock);
@@ -2627,6 +2773,38 @@ TEST_F(TControllerTest, ValidationOnlySpecErrorPausesPipeline)
     });
 }
 
+TEST_F(TControllerTest, PausesRecoveredWindowPipelineWithMissingProducer)
+{
+    ControllerConfig->WarmUpTime = TDuration::Zero();
+    ControllerConfig->SchedulerPeriod = TDuration::MilliSeconds(10);
+    SeedPersistedSpec(R"({
+        experimental_progress_mode = inflight_windows;
+        computations = {consumer = {
+            computation_class_name = "NYT::NFlow::TSwiftPassthroughComputation";
+            input_stream_ids = [input];
+            output_stream_ids = [output];
+            streams_dependency = {output = [input];};
+        };};
+        streams = {input = {schema = [];}; output = {schema = [];};};
+    })");
+    SeedPersistedDynamicSpec("{target_state=working;}");
+    SetPersistedPipelineState(EPipelineState::Working);
+    Prepare();
+
+    ExecuteViaControlQueue([&] {
+        StartLeadingAndWaitReady();
+        auto stop = Finally([&] {
+            StopLeading();
+        });
+        ASSERT_TRUE(WaitForCondition([&] {
+            return GetPersistedPipelineState() == EPipelineState::Paused;
+        }));
+        const auto errors = RootStatusProfiler->GetStatus().Errors;
+        ASSERT_TRUE(errors.contains("/spec_validation"));
+        EXPECT_THAT(ToString(GetOrCrash(errors, "/spec_validation")), ::testing::HasSubstr("does not have producer"));
+    });
+}
+
 TEST_F(TControllerTest, ValidationOnlyDynamicSpecErrorIsFixedByDynamicOnlyUpdate)
 {
     ControllerConfig->WarmUpTime = TDuration::Zero();
@@ -3323,15 +3501,14 @@ TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
     auto controller = New<StrictMock<TMockController>>();
     EXPECT_CALL(*controller, GetFlowViewKeeper())
         .WillRepeatedly(Return(flowViewKeeper));
-    EXPECT_CALL(*controller, RegisterWorkerStatus(_, _))
-        .Times(AnyNumber());
+    EXPECT_CALL(*controller, RegisterWorkerStatus(TStringBuf(lateWorker->RpcAddress), _)).Times(1);
+    EXPECT_CALL(*controller, RegisterJobStatus(lateJobId, _)).Times(1);
 
-    TWorkerInfo lateWorkerInfo;
-    static_cast<TNodeInfoBase&>(lateWorkerInfo) = static_cast<const TNodeInfoBase&>(*lateWorker);
-    lateWorkerInfo.State = EWorkerState::Registered;
-    auto workerTracker = New<StrictMock<TMockWorkerTracker>>();
-    EXPECT_CALL(*workerTracker, HandleWorkerHeartbeat(lateWorker->RpcAddress, _, _))
-        .WillOnce(Return(lateWorkerInfo));
+    auto controlQueue = CreateEnumIndexedFairShareActionQueue<EControlQueue>("HeartbeatTracker");
+    auto connector = New<StrictMock<TMockYTConnector>>();
+    EXPECT_CALL(*connector, ValidateLeader()).Times(AnyNumber());
+    auto workerTracker = CreateWorkerTracker(controlQueue, connector, New<TNodeInfo>());
+    const auto connection = workerTracker->RegisterWorker(*lateWorker, {}, {}).ConnectionIncarnationId;
 
     auto authenticator = New<StrictMock<TMockPipelineAuthenticator>>();
     EXPECT_CALL(*authenticator, CreateSelfRpcAuthenticator())
@@ -3350,13 +3527,21 @@ TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
     server->Start();
 
     TWorkerTrackerServiceProxy proxy(NRpc::CreateLocalChannel(server));
-    auto request = proxy.Heartbeat();
-    request->set_worker_rpc_address(lateWorker->RpcAddress);
-    ToProto(request->mutable_connection_incarnation_id(), NWorker::TIncarnationId(TGuid::Create()));
-    request->set_heartbeat_seq_no(1);
-    request->set_execution_spec_versions(ToProto(ConvertToYsonString(New<TExecutionSpecVersions>())));
-    request->set_worker_status(ToProto(ConvertToYsonString(New<TWorkerStatus>())));
-    auto response = WaitFor(request->Invoke())
+    auto sendHeartbeat = [&] (NWorker::TIncarnationId incarnation, ui64 seqNo) {
+        auto request = proxy.Heartbeat();
+        request->set_worker_rpc_address(lateWorker->RpcAddress);
+        ToProto(request->mutable_connection_incarnation_id(), incarnation);
+        request->set_heartbeat_seq_no(seqNo);
+        request->set_execution_spec_versions(ToProto(ConvertToYsonString(New<TExecutionSpecVersions>())));
+        request->set_worker_status(ToProto(ConvertToYsonString(New<TWorkerStatus>())));
+        auto* job = request->add_running_jobs();
+        ToProto(job->mutable_job_id(), lateJobId);
+        auto status = New<TJobStatus>();
+        status->JobId = lateJobId;
+        job->set_job_status(ToProto(ConvertToYsonString(status)));
+        return WaitFor(request->Invoke());
+    };
+    auto response = sendHeartbeat(connection, 2)
         .ValueOrThrow();
 
     ASSERT_EQ(response->jobs_dynamic_computation_partition_specs_size(), 1);
@@ -3370,6 +3555,29 @@ TEST(TWorkerTrackerServiceTest, HeartbeatDeliversDynamicSpecsOfLateWorkerJobs)
     EXPECT_EQ(
         deliveredSpec->ComputationPartitionSpec->GetChildValueOrThrow<std::string>("worker_address"),
         lateWorker->RpcAddress);
+
+    EXPECT_CALL(*controller, RegisterJobStatus(lateJobId, _))
+        .WillOnce([] (const TJobId&, TJobStatusPtr) {
+            THROW_ERROR_EXCEPTION("Cannot collect job statistics");
+        });
+    EXPECT_CALL(*controller, RegisterWorkerStatus(TStringBuf(lateWorker->RpcAddress), _))
+        .WillOnce([] (TStringBuf, TWorkerStatusPtr) {
+            THROW_ERROR_EXCEPTION("Cannot collect worker statistics");
+        });
+    EXPECT_CALL(*controller, EnsureIsLeader()).Times(2);
+    auto degraded = sendHeartbeat(connection, 3)
+        .ValueOrThrow();
+    EXPECT_EQ(degraded->jobs_dynamic_computation_partition_specs_size(), 1);
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        sendHeartbeat(connection, 1)
+            .ThrowOnError(),
+        "Wrong heartbeat seq no");
+    workerTracker->RegisterWorker(*lateWorker, {}, {});
+    EXPECT_THROW_WITH_SUBSTRING(
+        sendHeartbeat(connection, 3)
+            .ThrowOnError(),
+        "Wrong worker connection incarnation id");
 
     YT_UNUSED_FUTURE(server->Stop());
 }

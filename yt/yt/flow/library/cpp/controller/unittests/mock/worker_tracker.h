@@ -27,7 +27,8 @@ struct TMockWorkerTracker
     MOCK_METHOD(TWorkerInfo, HandleWorkerHeartbeat, (
         const std::string& address,
         NWorker::TIncarnationId connectionIncarnationId,
-        ui64 heartbeatSeqNo),
+        ui64 heartbeatSeqNo,
+        const std::function<void(const TWorkerInfo&)>& publishStatuses),
         (override));
     MOCK_METHOD(void, Reconfigure, (
         const TDynamicPipelineSpecPtr& dynamicSpec),

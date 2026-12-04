@@ -9,6 +9,7 @@ namespace NYT::NFlow::NController {
 
 struct TSourceWatermarkPartition
 {
+    TPartitionId PartitionId;
     TAvailabilityGroupOrigin Origin;
     TSystemTimestamp EventWatermark;
     std::optional<TSystemTimestamp> IdleTimestamp;
@@ -29,6 +30,7 @@ struct TAvailabilityGroupStatistics
 
 struct TSourceWatermarkPolicyResult
 {
+    THashMap<TPartitionId, TSystemTimestamp> AdvancedEventWatermarks;
     TSuppressedAvailabilityGroupsBySource SuppressedGroups;
     THashMap<TStreamId, THashMap<std::string, TAvailabilityGroupStatistics>> Groups;
     TPartitionRuleCounters Idle;
@@ -51,6 +53,11 @@ std::vector<TSystemTimestamp> ComputePartitionEventWatermarks(
     const std::vector<TSourceWatermarkPartition>& partitions,
     const TWatermarkGeneratorSpecPtr& spec,
     TSourceWatermarkPolicyResult* result);
+
+//! Reports event watermarks raised by source rules, breaking idle ties by partition id.
+TSourceWatermarkPolicyResult ComputeSourceWatermarkPolicy(
+    std::vector<TSourceWatermarkPartition> partitions,
+    const TWatermarkGeneratorSpecPtr& spec);
 
 ////////////////////////////////////////////////////////////////////////////////
 

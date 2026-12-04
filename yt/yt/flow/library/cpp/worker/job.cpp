@@ -131,14 +131,14 @@ public:
         i64 specGeneration,
         TJobSpecPtr jobSpec,
         TDynamicJobSpecPtr dynamicJobSpec,
-        TToPartitionTraverseDataPtr traverseData,
+        TJobInputProgress inputProgress,
         TWatermarkStatePtr watermarkState)
         : JobContext_(std::move(jobContext))
         , StreamLimitUsageStates_(std::move(streamLimitUsageStates))
         , SpecGeneration_(specGeneration)
         , JobSpec_(std::move(jobSpec))
         , DynamicJobSpec_(std::move(dynamicJobSpec))
-        , TraverseData_(std::move(traverseData))
+        , InputProgress_(std::move(inputProgress))
         , WatermarkState_(std::move(watermarkState))
         , Logger(
             WorkerLogger()
@@ -303,26 +303,25 @@ public:
         Computation_->UpdateWatermarkState(WatermarkState_);
     }
 
-    TFuture<void> UpdateTraverseData(TToPartitionTraverseDataPtr traverse) override
+    TFuture<void> UpdateInputProgress(TJobInputProgress progress) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
         ReconfigureFuture_ = ReconfigureFuture_
-            .Apply(BIND_NO_PROPAGATE(&TJob::UpdateTraverseDataSync, MakeWeak(this), traverse)
+            .Apply(BIND_NO_PROPAGATE(&TJob::UpdateInputProgressSync, MakeWeak(this), Passed(std::move(progress)))
                     .AsyncVia(ControlSerializedInvoker_))
             .ToUncancelable();
 
         return ReconfigureFuture_;
     }
 
-    void UpdateTraverseDataSync(TToPartitionTraverseDataPtr traverse)
+    void UpdateInputProgressSync(TJobInputProgress progress)
     {
         YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(ControlSerializedInvoker_);
 
-        TraverseData_ = std::move(traverse);
         YT_VERIFY(InitializePromise_.IsSet());
-        Computation_->SetInputTraverse(TraverseData_->InputStreams);
-        YT_TLOG_DEBUG("Traverse data updated");
+        SetInputProgress(Computation_, progress);
+        YT_TLOG_DEBUG("Input progress updated");
     }
 
     void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo) override
@@ -419,21 +418,27 @@ public:
         {
             try {
                 auto computationStatus = Computation_->GetStatus();
+                if (!computationStatus->InflightHistory.empty()) {
+                    Computation_->TrimInflightHistory(computationStatus->InflightHistory.back()->CommitTimestamp);
+                }
+                if (JobSpec_->ProgressMode == EProgressMode::InflightWindows && status->Error.IsOK()) {
+                    status->InflightHistory = std::move(computationStatus->InflightHistory);
+                    status->StreamReports = std::move(computationStatus->StreamReports);
+                }
                 status->ObservedKeys = std::move(computationStatus->ObservedKeys);
                 RuntimeCounters_->NonEmptyIterationCount.store(computationStatus->NonEmptyIterationCount);
                 if (computationStatus->NodeTraverse) {
                     auto traverseData = New<TFromPartitionTraverseData>();
                     traverseData->Node = std::move(computationStatus->NodeTraverse);
-                    // NB: No need to clamp stream->Epoch here — GetNodeTraverse() already returns nullptr
-                    // if any stream's Epoch < PendingSpecGeneration_, so the traverse data is always fresh.
-                    status->FromPartitionTraverseData = traverseData;
-                    if (!GotFirstTraverseDataTime_.has_value()) {
-                        GotFirstTraverseDataTime_ = status->UpdateTime;
-                    }
-                    status->InitedTime = GotFirstTraverseDataTime_;
-
+                    status->FromPartitionTraverseData = std::move(traverseData);
                     YT_TLOG_INFO("Report status")
                         .With("TraverseData", ConvertToYsonString(status->FromPartitionTraverseData, NYson::EYsonFormat::Text));
+                }
+                if (status->FromPartitionTraverseData || !status->StreamReports.empty()) {
+                    if (!FirstProgressReportTime_.has_value()) {
+                        FirstProgressReportTime_ = status->UpdateTime;
+                    }
+                    status->InitedTime = FirstProgressReportTime_;
 
                     if (!JobSpec_->ComputationSpec->InputStreamIds.empty()) {
                         auto guard = Guard(Lock_);
@@ -471,6 +476,8 @@ public:
             } catch (const std::exception& ex) {
                 status->Error = TError(ex);
                 status->FromPartitionTraverseData = nullptr;
+                status->InflightHistory.clear();
+                status->StreamReports.clear();
                 CancelableContext_->Cancel(status->Error);
             }
         }
@@ -637,7 +644,7 @@ private:
     i64 SpecGeneration_;
     const TJobSpecPtr JobSpec_;
     TDynamicJobSpecPtr DynamicJobSpec_;
-    TToPartitionTraverseDataPtr TraverseData_;
+    const TJobInputProgress InputProgress_;
     TWatermarkStatePtr WatermarkState_;
 
     TPromise<void> InitializePromise_ = NewPromise<void>();
@@ -661,7 +668,7 @@ private:
     const TCancelableContextPtr CancelableContext_ = New<TCancelableContext>();
 
     TInstant StartTime_;
-    std::optional<TInstant> GotFirstTraverseDataTime_;
+    std::optional<TInstant> FirstProgressReportTime_;
 
     bool IsFinished_ = false;
     std::optional<TInstant> FinishTime_;
@@ -713,7 +720,7 @@ private:
             JobSpec_,
             DynamicJobSpec_,
             WatermarkState_,
-            TraverseData_,
+            InputProgress_,
             JobContext_,
             JobSerializedInvoker_,
             JobContext_->PoolInvoker,
@@ -806,7 +813,7 @@ private:
         const TJobSpecPtr& jobSpec,
         const TDynamicJobSpecPtr& dynamicJobSpec,
         const TWatermarkStatePtr& watermarkState,
-        const TToPartitionTraverseDataPtr& partitionData,
+        const TJobInputProgress& inputProgress,
         const TJobContextPtr& jobContext,
         const IInvokerPtr& jobSerializedInvoker,
         const IInvokerPtr& jobPoolInvoker,
@@ -817,6 +824,7 @@ private:
         auto computationContext = New<TComputationContext>();
         computationContext->ComputationSpec = jobSpec->ComputationSpec;
         computationContext->FailureHandlerEnabled = jobSpec->FailureHandlerEnabled;
+        computationContext->ProgressMode = jobSpec->ProgressMode;
         computationContext->FlowCoreTarget = jobContext->FlowCoreTarget;
         computationContext->ClientsCache = jobContext->ClientsCache;
         computationContext->PipelinePath = jobContext->PipelinePath;
@@ -882,9 +890,18 @@ private:
 
         // Fire-and-forget: new spec will be applied at the start of the first run iteration.
         computation->UpdateWatermarkState(watermarkState);
-        computation->SetInputTraverse(partitionData->InputStreams);
+        SetInputProgress(computation, inputProgress);
 
         return computation;
+    }
+
+    static void SetInputProgress(const IComputationPtr& computation, const TJobInputProgress& progress)
+    {
+        if (const auto* inputs = std::get_if<TInputProgress>(&progress)) {
+            computation->SetInputProgress(*inputs);
+        } else {
+            computation->SetInputTraverse(std::get<TToPartitionTraverseDataPtr>(progress)->InputStreams);
+        }
     }
 
     static TKeyHeavyHittersCounterPtr CreateGlobalHeavyHitterCounter(const TComputationSpecPtr& spec)
@@ -995,7 +1012,7 @@ IJobPtr CreateJob(
     i64 specGeneration,
     TJobSpecPtr jobSpec,
     TDynamicJobSpecPtr dynamicJobSpec,
-    TToPartitionTraverseDataPtr traverseData,
+    TJobInputProgress inputProgress,
     TWatermarkStatePtr watermarkState)
 {
     return New<TJob>(
@@ -1004,7 +1021,7 @@ IJobPtr CreateJob(
         specGeneration,
         std::move(jobSpec),
         std::move(dynamicJobSpec),
-        std::move(traverseData),
+        std::move(inputProgress),
         std::move(watermarkState));
 }
 

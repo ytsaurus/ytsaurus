@@ -1212,22 +1212,19 @@ TEST_F(TOrderedSourceTest, ExtraAvailabilityErrorStateOutvotesHealthyRead)
         return Source->BuildInflight();
     });
     TDelayedExecutor::WaitForDuration(TDuration::Seconds(1));
-    {
-        const auto inflight = RunInInvoker([&] () {
-            return Source->BuildInflight();
-        });
-        ASSERT_TRUE(inflight->InflightMetrics->UnavailableTimestamp);
-    }
+    std::optional<TSystemTimestamp> observation;
+    RunInInvoker([&] {
+        Source->RefreshUnavailableTimestamp(&observation);
+    });
+    ASSERT_TRUE(observation);
 
     RunInInvoker([&] () {
         Source->SetExtraError(TError());
     });
-    {
-        const auto inflight = RunInInvoker([&] () {
-            return Source->BuildInflight();
-        });
-        ASSERT_FALSE(inflight->InflightMetrics->UnavailableTimestamp);
-    }
+    RunInInvoker([&] {
+        Source->RefreshUnavailableTimestamp(&observation);
+    });
+    ASSERT_FALSE(observation);
 }
 
 TEST_F(TOrderedSourceTest, HealthyStateDoesNotVouchForABrokenOne)
