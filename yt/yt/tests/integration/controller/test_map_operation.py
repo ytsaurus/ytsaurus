@@ -2723,7 +2723,8 @@ for row in sys.stdin.buffer:
             wait(lambda: get("#{0}/@replication_status/default/lost".format(chunk_ids[0])))
 
             # Wait for the job to be aborted due to failed chunks.
-            wait(lambda: op.get_job_count("aborted") > 0)
+            # NB(coteeq): The abort may hang for a bit in the CI, so the timeout is increased.
+            wait(lambda: op.get_job_count("aborted") > 0, timeout=60)
 
             def get_unavailable_chunks_orchid():
                 path = "/controller_orchid/unavailable_input_chunks"
