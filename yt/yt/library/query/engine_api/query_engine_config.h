@@ -45,6 +45,8 @@ struct TQueryEngineDynamicConfig
     std::optional<EStatisticsAggregation> StatisticsAggregation;
     std::optional<bool> UseOrderByInJoinSubqueries;
     std::optional<bool> EnableParallelizeUnorderedGroupBy;
+    std::optional<bool> EnableGroupBySplitLimitedScanIntoUnionScansOptimization;
+    i64 GroupByUnionScanMaxConcurrentSubqueries;
     std::optional<int> ExpressionBuilderVersion;
     int MaxProjectionCount;
     std::optional<NCodegen::EOptimizationLevel> OptimizationLevel;
@@ -54,6 +56,7 @@ struct TQueryEngineDynamicConfig
     std::optional<int> TruncatedQueryLengthForTracing;
     std::optional<bool> AllowHeavyRangeInferenceInJoins;
     std::optional<bool> AllowReverseScanForOrderBy; // COMPAT(dtorilov): Remove after 26.1.
+    std::optional<bool> EnableScalarSubqueryOrderByAndLimit; // COMPAT(dtorilov): Remove after 26.2.
     std::optional<bool> PrefetchJoinTables;
 
     std::optional<bool> AllowMultipleJoinSubqueriesForNonLookupJoins;
@@ -61,6 +64,7 @@ struct TQueryEngineDynamicConfig
     std::optional<i64> JoinCacheSize;
 
     std::optional<int> MaxSubsplitsPerTablet;
+    std::optional<int> MaxJitStackFrameSize;
 
     REGISTER_YSON_STRUCT(TQueryEngineDynamicConfig);
 

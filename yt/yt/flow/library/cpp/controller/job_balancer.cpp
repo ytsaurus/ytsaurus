@@ -4,6 +4,7 @@
 #include "job_balancer_common.h"
 #include "job_balancer_greedy.h"
 #include "job_balancer_resource_queue.h"
+#include "resource_instances.h"
 #include "worker_coef_estimator.h"
 
 #include <util/generic/map.h>
@@ -89,7 +90,7 @@ struct TPartitionDistributionInfo
     EPartitionState State{};
     //! ComputationId from TPartition.
     TComputationId ComputationId;
-    //! ComputationController->ComputePartitionWeight
+    //! Partition weight used by the balancer.
     double Weight = 0.;
     //! Id of an original job if any.
     TJobId JobId;
@@ -111,13 +112,13 @@ struct TPartitionDistributionInfo
     bool Movable = true;
     //! CPU usage divided by the coefficient of the worker it was measured on, blended across the switch.
     std::optional<double> NormalizedInputCpuUsage;
-    //! Memory usage in bytes from the status of an active job, if there's one.
+    //! Measured job memory plus the input buffer bytes its streams hold or want, if memory metrics exist.
     std::optional<double> InputMemoryUsage;
     //! Calculated complexity (Cp from the formula above).
     double Complexity{};
     //! Calculated normalized CPU usage (Kc *  Wp * Cp).
     double NormalizedCpuUsage{};
-    //! Calculated normalized memory usage: the raw usage when known, otherwise the computation
+    //! Calculated normalized memory usage: #InputMemoryUsage when known, otherwise the computation
     //! average per weight unit times the weight. The memory worker coefficient is always 1.
     double NormalizedMemoryUsage{};
     //! Time a job has been active.
@@ -156,6 +157,25 @@ EBalanceResource PickBottleneckResource(const TResourceVector& weights, const TR
             resultShare = share;
             result = resource;
         }
+    }
+    return result;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Inflated input buffer bytes the job's streams hold or want, summed over the streams.
+i64 ComputeJobInputBufferBytes(const TJobStatusPtr& jobStatus)
+{
+    // Input payloads are allocated outside the job's allocation tag; output buffers are already measured.
+    const auto* streams = jobStatus->InputLimits.FindPtr(InputBufferBytesLimitType);
+    if (!streams) {
+        return 0;
+    }
+    i64 result = 0;
+    for (const auto& [streamId, limitStatus] : *streams) {
+        // Resident bytes floor the demand: a stream over its shrunken limit, or one reporting no
+        // demand (v1 buffer manager, an override, a job before its first manage tick), still holds them.
+        result += std::max(limitStatus.Demand.value_or(0), limitStatus.Used);
     }
     return result;
 }
@@ -1163,7 +1183,8 @@ public:
     using TPartitionLocations = THashMap<TPartitionId, std::string>;
 
     TRebalanceActionsVerifier(const TFlowViewPtr& flowView, const TDynamicJobBalancerSpecPtr& balancerSpec)
-        : FlowView_(flowView)
+        : WorkersWaitingForResources_(NController::CollectWorkersWaitingForStartupResources(flowView))
+        , FlowView_(flowView)
         , BalancerSpec_(balancerSpec)
     { }
 
@@ -1185,8 +1206,18 @@ public:
         const TFlowLayoutPtr& layout = executionSpec->Layout;
         TRebalanceActions result = TRebalanceActions::NewSequencedAs(actions);
 
+        THashSet<TPartitionId> waitingPartitions;
+        for (const auto& transaction : actions.Transactions) {
+            for (const auto& action : transaction.Actions) {
+                if (action.Type == ERebalanceActionType::Add && WorkersWaitingForResources_.contains(action.WorkerAddress)) {
+                    waitingPartitions.insert(action.PartitionId);
+                }
+            }
+        }
+
         auto checker = [&] (const TRebalanceActions::TRebalanceAction& action) {
-            if (!layout->Partitions.contains(action.PartitionId)) {
+            // Count balancing can emit the source Del and destination Add in separate transactions.
+            if (waitingPartitions.contains(action.PartitionId) || !layout->Partitions.contains(action.PartitionId)) {
                 return false;
             }
 
@@ -1204,6 +1235,9 @@ public:
                 }
             } else if (action.Type == ERebalanceActionType::Del) {
                 if (!whereIs.contains(action.PartitionId) || whereIs[action.PartitionId] != action.WorkerAddress) {
+                    return false;
+                }
+                if (action.Info.JobId != GetOrCrash(layout->Partitions, action.PartitionId)->CurrentJobId.value_or(TJobId())) {
                     return false;
                 }
                 // The decision may predate a restart of the partition's job.
@@ -1267,7 +1301,9 @@ public:
                 auto* ephemeralStatePtr = FlowView_->EphemeralState->Partitions.FindPtr(partitionId);
                 if (ephemeralStatePtr && (*ephemeralStatePtr)->PendingGracefulRebalanceWorkerAddress.has_value()) {
                     const auto& targetAddress = *(*ephemeralStatePtr)->PendingGracefulRebalanceWorkerAddress;
-                    if (GetOrDefault(FlowView_->State->Workers, targetAddress, nullptr)) {
+                    if (GetOrDefault(FlowView_->State->Workers, targetAddress, nullptr) &&
+                        !WorkersWaitingForResources_.contains(targetAddress))
+                    {
                         whereIs[partitionId] = targetAddress;
                     }
                 }
@@ -1308,7 +1344,7 @@ public:
     {
         TBackInsertable result;
         std::copy_if(workers.begin(), workers.end(), std::back_inserter(result), [&] (const std::string& worker) {
-            return FlowView_->State->Workers.contains(worker);
+            return FlowView_->State->Workers.contains(worker) && !WorkersWaitingForResources_.contains(worker);
         });
         return result;
     }
@@ -1329,6 +1365,8 @@ public:
     }
 
 private:
+    const THashSet<std::string> WorkersWaitingForResources_;
+
     TFlowViewPtr FlowView_;
     TDynamicJobBalancerSpecPtr BalancerSpec_;
     THashMap<TWorkerGroupId, bool> WarmupProtectionActive_;
@@ -1350,8 +1388,14 @@ public:
     //! Do the rebalancing.
     TRebalanceActions DoFastBalancing();
     TRebalanceActions DoSlowBalancing(const TInstant& until);
+
     void ApplyAll(const TRebalanceActions& actions);
     double GetTotalScore() const;
+
+    double GetWorkerCoef(const std::string& address) const
+    {
+        return Data_.GetWorkerCoef(address);
+    }
 
     //! Verifies that deferred actions still make some sense.
     TRebalanceActions ValidateDeferredActions(const TRebalanceActions& deferredActions);
@@ -1470,6 +1514,7 @@ void TPartitionDistributionData::CollectPartitions(
 {
     const auto& layout = flowView->State->ExecutionSpec->Layout;
     const auto& histories = flowView->State->BalancerState->PartitionHistories;
+    const auto waitingWorkers = NController::CollectWorkersWaitingForStartupResources(flowView);
     THashMap<TJobId, TPartitionId> jobIdToPartitionId;
     const bool useHistory = balancerSpec->BalancerMetricsSource == EBalancerMetricsSource::Partition;
     const bool warmupProtection = IsWarmupProtectionActive(flowView, balancerSpec, workerGroup);
@@ -1483,7 +1528,7 @@ void TPartitionDistributionData::CollectPartitions(
             continue;
         }
         auto controller = GetOrCrash(controllers, partition->ComputationId);
-        double weight = controller->ComputePartitionWeight(partitionId, flowView);
+        double weight = ComputePartitionWeight(*partition, *controller);
         THROW_ERROR_EXCEPTION_IF(std::isnan(weight), "Partition weight is none");
         TPartitionDistributionInfo& info = PartitionInfos_[partitionId];
         info.State = partition->State;
@@ -1521,7 +1566,7 @@ void TPartitionDistributionData::CollectPartitions(
             if (ephemeralStatePtr && (*ephemeralStatePtr)->PendingGracefulRebalanceWorkerAddress.has_value()) {
                 const auto& targetAddress = *(*ephemeralStatePtr)->PendingGracefulRebalanceWorkerAddress;
                 auto targetWorker = GetOrDefault(flowView->State->Workers, targetAddress, nullptr);
-                if (targetWorker) {
+                if (targetWorker && !waitingWorkers.contains(targetAddress)) {
                     info.Worker = targetWorker;
                 }
             }
@@ -1532,8 +1577,8 @@ void TPartitionDistributionData::CollectPartitions(
         }
     }
 
-    for (const auto& [partitionId, partitionJobStatus] : flowView->Feedback->PartitionJobStatuses) {
-        auto& currentJobStatus = partitionJobStatus->CurrentJobStatus;
+    for (const auto& [partitionId, partition] : layout->Partitions) {
+        const auto& currentJobStatus = GetStatusOfCurrentJob(flowView, partition);
         auto it2 = PartitionInfos_.find(partitionId);
         if (it2 == PartitionInfos_.end()) {
             continue;
@@ -1563,6 +1608,10 @@ void TPartitionDistributionData::CollectPartitions(
                 info.InputMemoryUsage = *currentJobStatus->PerformanceMetrics->MemoryUsage30s;
             } else {
                 info.InputMemoryUsage = currentJobStatus->PerformanceMetrics->MemoryUsageCurrent;
+            }
+            // Preserve computation-average estimation for partitions without memory metrics.
+            if (info.InputMemoryUsage) {
+                *info.InputMemoryUsage += ComputeJobInputBufferBytes(currentJobStatus);
             }
             info.TimeSinceStart = TInstant::Now() - currentJobStatus->StartTime;
 
@@ -1701,6 +1750,26 @@ void TPartitionDistributionData::LoadWorkerCoefs(const TFlowViewPtr& flowView, c
     }
 }
 
+//! Drops a persisted worker-coefficient state that holds a non-finite value or a non-positive
+//! edge weight. Runs whatever the coefficient mode, so that the state does not outlive the mode
+//! that wrote it.
+void ResetPoisonedWorkerCoefs(const TFlowViewPtr& flowView, const TDynamicJobBalancerSpecPtr& balancerSpec, const TWorkerGroupId& workerGroup)
+{
+    auto* groupState = flowView->State->BalancerState->Groups.FindPtr(workerGroup);
+    if (!groupState) {
+        return;
+    }
+    TWorkerCoefEstimator estimator(*groupState, MakeWorkerCoefEstimatorConfig(balancerSpec));
+    int edgeCount = estimator.GetEdgeCount();
+    int coefCount = std::ssize((*groupState)->WorkerLogCoefs);
+    if (estimator.ResetIfPoisoned()) {
+        YT_TLOG_EVENT(NController::BalancerLogger, NLogging::ELogLevel::Warning, "Poisoned worker coef state dropped")
+            .With("WorkerGroup", workerGroup)
+            .With("Edges", edgeCount)
+            .With("Coefs", coefCount);
+    }
+}
+
 //! Turns the partitions that have moved and matured on their new worker into worker-coefficient
 //! observations, then re-solves the group's coefficients. Runs in the synchronous part of the
 //! balancing so that the persisted state is updated in the controller's mutation.
@@ -1743,7 +1812,8 @@ void UpdateWorkerCoefs(const TFlowViewPtr& flowView, const TDynamicJobBalancerSp
 
     int observations = 0;
     for (const auto& partition : moved) {
-        const auto& status = flowView->Feedback->GetCurrentJobStatus(partition->PartitionId);
+        // Right after a graceful move the feedback still holds the status the history was taken from.
+        const auto& status = GetStatusOfCurrentJob(flowView, partition);
         if (GetJobMetricsMaturity(status, now) < 1.) {
             continue;
         }
@@ -1754,8 +1824,9 @@ void UpdateWorkerCoefs(const TFlowViewPtr& flowView, const TDynamicJobBalancerSp
         // to the hardware.
         bool sameImplementation = history->FlowCoreVersion && history->FlowCoreVersion == metrics->FlowCoreVersion &&
             history->PipelineSpecVersion && history->PipelineSpecVersion == metrics->PipelineSpecVersion;
+        bool comparable = sameImplementation && history->MessagesPerSecond && metrics->MessagesPerSecond10m;
         std::optional<double> observation;
-        if (sameImplementation && history->MessagesPerSecond && metrics->MessagesPerSecond10m) {
+        if (comparable) {
             observation = estimator.MakeObservation(history->CpuUsage, *history->MessagesPerSecond, *metrics->CpuUsage10m, *metrics->MessagesPerSecond10m);
         }
         if (observation) {
@@ -1773,6 +1844,15 @@ void UpdateWorkerCoefs(const TFlowViewPtr& flowView, const TDynamicJobBalancerSp
                 .With("RateAfter", *metrics->MessagesPerSecond10m)
                 .With("Observation", *observation)
                 .With("Weight", weight);
+        } else if (comparable) {
+            YT_TLOG_EVENT(NController::BalancerLogger, NLogging::ELogLevel::Debug, "Worker coef observation rejected")
+                .With("Partition", partition->PartitionId)
+                .With("From", history->WorkerAddress)
+                .With("To", job->WorkerAddress)
+                .With("CpuBefore", history->CpuUsage)
+                .With("RateBefore", *history->MessagesPerSecond)
+                .With("CpuAfter", *metrics->CpuUsage10m)
+                .With("RateAfter", *metrics->MessagesPerSecond10m);
         }
         // Taken into account exactly once; the balancer runs on the job's own metrics from now on.
         histories.erase(partition->PartitionId);
@@ -1925,8 +2005,9 @@ TDistributionEmulation::TDistributionEmulation(
 
 void TDistributionEmulation::CollectWorkers(const TFlowViewPtr& flowView, const TPartitionDistributionData& partitionData, const TWorkerGroupId& workerGroup)
 {
+    const auto waitingWorkers = NController::CollectWorkersWaitingForStartupResources(flowView);
     for (const auto& [address, worker] : flowView->State->Workers) {
-        if (!WorkerBelongsToGroup(worker, workerGroup)) {
+        if (!WorkerBelongsToGroup(worker, workerGroup) || waitingWorkers.contains(address)) {
             continue;
         }
         auto& entry = Workers_[address];
@@ -3142,8 +3223,8 @@ TRebalanceActions TBalancer::ValidateDeferredActions(const TRebalanceActions& de
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! Returns fast actions (as diff) and slow actions (full history, since that can be amended later on).
-std::pair<TRebalanceActions, TRebalanceActions> RebalanceJobs(
+//! Continues slow balancing, retaining deferred actions that still improve the placement.
+TRebalanceActions RebalanceJobs(
     const TFlowViewPtr& flowView,
     const TControllersMap& controllers,
     const TDynamicJobBalancerSpecPtr& balancerSpec,
@@ -3157,19 +3238,12 @@ std::pair<TRebalanceActions, TRebalanceActions> RebalanceJobs(
     TRebalanceActionsVerifier verifier(flowView, balancerSpec);
 
     balancer.ApplyAll(alreadyApplied);
-    auto fastActions = TRebalanceActions::NewSequencedAs(alreadyApplied);
-    fastActions.Merge(balancer.DoFastBalancing());
-
-    auto allFastActions = alreadyApplied;
-    allFastActions = verifier.Verify(allFastActions);
-    allFastActions.Merge(fastActions);
-
-    auto deferredVerified = verifier.VerifyWithPreapplied(allFastActions, alreadyAppliedDeferred);
+    auto deferredVerified = verifier.VerifyWithPreapplied(alreadyApplied, alreadyAppliedDeferred);
     auto deferredValidated = balancer.ValidateDeferredActions(deferredVerified);
     balancer.ApplyAll(deferredValidated);
     auto slowActions = balancer.DoSlowBalancing(until);
     deferredValidated.Merge(slowActions);
-    return {fastActions, deferredValidated};
+    return deferredValidated;
 }
 
 bool ShouldApplySlowActionsNow(
@@ -3238,20 +3312,6 @@ bool ShouldApplySlowActionsNow(
     return apply;
 }
 
-THashMap<std::string, double> GetWorkerCoefs(
-    const TFlowViewPtr& flowView,
-    const TControllersMap& controllers,
-    const TDynamicJobBalancerSpecPtr& balancerSpec,
-    const TWorkerGroupId& workerGroup)
-{
-    TPartitionDistributionData data(flowView, controllers, balancerSpec, workerGroup);
-    THashMap<std::string, double> result;
-    for (const auto& [workerAddress, _] : flowView->State->Workers) {
-        result[workerAddress] = data.GetWorkerCoef(workerAddress);
-    }
-    return result;
-}
-
 THashMap<std::string, double> GetWorkerQueueSizes(
     const TFlowViewPtr& flowView,
     const TWorkerGroupId& workerGroup)
@@ -3274,23 +3334,6 @@ THashMap<std::string, double> GetWorkerQueueSizes(
     return result;
 }
 
-std::pair<THashMap<TComputationId, TDistributionStat>, TDistributionStat> GetBalancerIncomingData(
-    const TFlowViewPtr& flowView,
-    const TControllersMap& controllers,
-    const TDynamicJobBalancerSpecPtr& balancerSpec,
-    const TWorkerGroupId& workerGroup)
-{
-    TPersistentBalanceManagerPtr temporaryPersistentManager = New<TPersistentBalanceManager>();
-    TBalancer balancer(flowView, controllers, balancerSpec, workerGroup, temporaryPersistentManager);
-
-    // These feed per-worker CPU gauges, so project the CPU component of the stats.
-    THashMap<TComputationId, TDistributionStat> cpuByComputations;
-    for (const auto& [computationId, stats] : balancer.GetWorkerDistributionByComputations()) {
-        cpuByComputations[computationId] = stats[EBalanceResource::Cpu];
-    }
-    return {std::move(cpuByComputations), balancer.GetWorkerDistributionOverall()[EBalanceResource::Cpu]};
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 
 class TBalanceAsyncSynchronizer
@@ -3303,19 +3346,18 @@ class TBalanceAsyncSynchronizer
             : Profiler_(profiler)
         { }
 
-        void Update(const THashMap<std::string, double>& workerCoefs, const TFlowViewPtr& flowView)
+        void Update(const TBalancer& balancer, const TFlowViewPtr& flowView)
         {
-            for (const auto& [workerAddress, workerCoef] : workerCoefs) {
+            for (const auto& [workerAddress, worker] : flowView->State->Workers) {
                 const auto& gauge = GetOrInsert(Gauges_, workerAddress, [&] {
                     // Use worker name if available, otherwise fall back to address.
-                    auto worker = GetOrDefault(flowView->State->Workers, workerAddress, nullptr);
-                    const std::string& metricKey = worker && !worker->Name.empty() ? worker->Name : workerAddress;
+                    const std::string& metricKey = !worker->Name.empty() ? worker->Name : workerAddress;
                     return NProfiling::TGauge(Profiler_.Gauge("/" + metricKey));
                 });
-                gauge.Update(workerCoef);
+                gauge.Update(balancer.GetWorkerCoef(workerAddress));
             }
 
-            DropMissingKeys(Gauges_, workerCoefs);
+            DropMissingKeys(Gauges_, flowView->State->Workers);
         }
 
     private:
@@ -3356,8 +3398,10 @@ class TBalanceAsyncSynchronizer
             : Profiler_(profiler)
         { }
 
-        void Update(const THashMap<TComputationId, TDistributionStat>& distributionByComputation, const TDistributionStat& distributionOverall, const TFlowViewPtr& flowView)
+        void Update(const TBalancer& balancer, const TFlowViewPtr& flowView)
         {
+            const auto& distributionByComputation = balancer.GetWorkerDistributionByComputations();
+            const auto& distributionOverall = balancer.GetWorkerDistributionOverall()[EBalanceResource::Cpu];
             const auto& computationsRange = distributionByComputation | std::views::keys;
             THashSet<std::optional<TComputationId>> computations(computationsRange.begin(), computationsRange.end());
             computations.insert(std::nullopt);
@@ -3382,7 +3426,7 @@ class TBalanceAsyncSynchronizer
             };
 
             for (const auto& [computationId, distributionStat] : distributionByComputation) {
-                updateForComputation(computationId, distributionStat);
+                updateForComputation(computationId, distributionStat[EBalanceResource::Cpu]);
             }
             updateForComputation(std::nullopt, distributionOverall);
             DropMissingKeys(Gauges_, computations);
@@ -3391,6 +3435,98 @@ class TBalanceAsyncSynchronizer
     private:
         NProfiling::TProfiler Profiler_;
         THashMap<std::optional<TComputationId>, THashMap<std::string, NProfiling::TGauge>> Gauges_;
+    };
+
+    //! The criterion of the resource_queue balancer: per-worker projected queues and the group verdict.
+    class TResourceQueueMetrics
+    {
+    public:
+        TResourceQueueMetrics(const NProfiling::TProfiler& profiler)
+            : Profiler_(profiler)
+        { }
+
+        void Update(const TResourceQueueRoundStats& stats, const TFlowViewPtr& flowView)
+        {
+            for (const auto& [workerAddress, workerStats] : stats.Workers) {
+                const auto& gauges = GetOrInsert(WorkerGauges_, workerAddress, [&] {
+                    auto worker = GetOrDefault(flowView->State->Workers, workerAddress, nullptr);
+                    const std::string& metricKey = worker && !worker->Name.empty() ? worker->Name : workerAddress;
+                    return TWorkerGauges{
+                        .QueueSize = Profiler_.Gauge("/queue_size/" + metricKey),
+                        .ProjectedQueue = Profiler_.Gauge("/projected_queue/" + metricKey),
+                        .Load = Profiler_.Gauge("/load/" + metricKey),
+                        .Capacity = Profiler_.Gauge("/capacity/" + metricKey),
+                        .Underloaded = Profiler_.Gauge("/underloaded/" + metricKey),
+                        .Enrolled = Profiler_.Gauge("/enrolled/" + metricKey),
+                    };
+                });
+                gauges.QueueSize.Update(workerStats.QueueSize);
+                gauges.ProjectedQueue.Update(workerStats.ProjectedQueue);
+                gauges.Load.Update(workerStats.Load);
+                gauges.Capacity.Update(workerStats.Capacity);
+                gauges.Underloaded.Update(workerStats.Underloaded ? 1. : 0.);
+                gauges.Enrolled.Update(workerStats.Enrolled ? 1. : 0.);
+            }
+            DropMissingKeys(WorkerGauges_, stats.Workers);
+
+            if (!GroupGauges_) {
+                GroupGauges_ = TGroupGauges{
+                    .Mean = Profiler_.Gauge("/mean"),
+                    .Deviation = Profiler_.Gauge("/deviation"),
+                    .TargetDeviation = Profiler_.Gauge("/target_deviation"),
+                    .AboveZeroLevel = Profiler_.Gauge("/above_zero_level"),
+                    .Imbalance = Profiler_.Gauge("/imbalance"),
+                    .Balanced = Profiler_.Gauge("/balanced"),
+                    .TentativeMoves = Profiler_.Gauge("/tentative_moves"),
+                    .NewDeviation = Profiler_.Gauge("/new_deviation"),
+                    .Accepted = Profiler_.Gauge("/accepted"),
+                };
+            }
+            GroupGauges_->Mean.Update(stats.Mean);
+            GroupGauges_->Deviation.Update(stats.Deviation);
+            GroupGauges_->TargetDeviation.Update(stats.TargetDeviation);
+            GroupGauges_->AboveZeroLevel.Update(stats.AboveZeroLevel ? 1. : 0.);
+            GroupGauges_->Imbalance.Update(stats.Imbalance);
+            GroupGauges_->Balanced.Update(stats.Balanced ? 1. : 0.);
+            GroupGauges_->TentativeMoves.Update(stats.TentativeMoves);
+            GroupGauges_->NewDeviation.Update(stats.NewDeviation);
+            GroupGauges_->Accepted.Update(stats.Accepted ? 1. : 0.);
+        }
+
+        //! Drops all gauges, so a group that switched balancers does not keep reporting its last round.
+        void Reset()
+        {
+            WorkerGauges_.clear();
+            GroupGauges_.reset();
+        }
+
+    private:
+        struct TWorkerGauges
+        {
+            NProfiling::TGauge QueueSize;
+            NProfiling::TGauge ProjectedQueue;
+            NProfiling::TGauge Load;
+            NProfiling::TGauge Capacity;
+            NProfiling::TGauge Underloaded;
+            NProfiling::TGauge Enrolled;
+        };
+
+        struct TGroupGauges
+        {
+            NProfiling::TGauge Mean;
+            NProfiling::TGauge Deviation;
+            NProfiling::TGauge TargetDeviation;
+            NProfiling::TGauge AboveZeroLevel;
+            NProfiling::TGauge Imbalance;
+            NProfiling::TGauge Balanced;
+            NProfiling::TGauge TentativeMoves;
+            NProfiling::TGauge NewDeviation;
+            NProfiling::TGauge Accepted;
+        };
+
+        NProfiling::TProfiler Profiler_;
+        THashMap<std::string, TWorkerGauges> WorkerGauges_;
+        std::optional<TGroupGauges> GroupGauges_;
     };
 
     //! Stores all the data that should be passed from JobManager to balancer instance.
@@ -3405,6 +3541,7 @@ class TBalanceAsyncSynchronizer
     TWorkerCoefMetrics WorkerCoefMetrics_;
     TWorkerQueueMetrics WorkerQueueMetrics_;
     TBalancerIncomingMetrics IncomingMetrics_;
+    TResourceQueueMetrics ResourceQueueMetrics_;
     TSequenceIdGeneratorPtr SequenceIdGenerator_ = New<TSequenceIdGenerator>();
     TSequenceIdGeneratorPtr DeferredSequenceIdGenerator_ = New<TSequenceIdGenerator>();
     TWorkerGroupId WorkerGroup_;
@@ -3430,41 +3567,24 @@ public:
         , WorkerCoefMetrics_(profiler.WithPrefix("/worker_coefs"))
         , WorkerQueueMetrics_(profiler.WithPrefix("/worker_queue_sizes"))
         , IncomingMetrics_(profiler.WithPrefix("/incoming_metrics"))
+        , ResourceQueueMetrics_(profiler.WithPrefix(workerGroup.Underlying().empty()
+                ? "/resource_queue/default"
+                : Format("/resource_queue/groups/%v", workerGroup.Underlying())))
         , WorkerGroup_(workerGroup)
         , AppliedActions_(SequenceIdGenerator_)
         , DeferredAppliedActions_(DeferredSequenceIdGenerator_)
     { }
 
-    //! Emits worker_coefs / worker_queue_sizes / incoming_metrics gauges for this worker group.
-    //! Called synchronously from DoBalance so the metrics are emitted regardless of balancer
-    //! type. Previously these lived inside the async balancing loop, which is only awakened
-    //! by Push() — and only the CpuAware async branch calls Push(), so non-CpuAware groups
-    //! never saw any of these metrics.
-    void UpdateMetrics(
+    void Push(
         const TFlowViewPtr& flowView,
         const THashMap<TComputationId, IComputationControllerPtr>& controllers,
-        const TDynamicJobBalancerSpecPtr& balancerSpec)
-    {
-        auto workerCoefsUpdate = GetWorkerCoefs(flowView, controllers, balancerSpec, WorkerGroup_);
-        WorkerCoefMetrics_.Update(workerCoefsUpdate, flowView);
-        auto workerQueueSizes = GetWorkerQueueSizes(flowView, WorkerGroup_);
-        WorkerQueueMetrics_.Update(workerQueueSizes, flowView);
-        auto incomingMetrics = GetBalancerIncomingData(flowView, controllers, balancerSpec, WorkerGroup_);
-        IncomingMetrics_.Update(incomingMetrics.first, incomingMetrics.second, flowView);
-    }
-
-    void Push(const TFlowViewPtr& flowView,
-        const THashMap<TComputationId, IComputationControllerPtr>& controllers,
-        const TDynamicJobBalancerSpecPtr& balancerSpec)
+        const TDynamicJobBalancerSpecPtr& balancerSpec) override
     {
         auto startDataLock = Guard(StartDataLock_);
         auto appliedActionsLock = Guard(AppliedActionsLock_);
         StartData_ = {flowView->CopyPtr(), controllers, balancerSpec};
         StartData_.FlowView->State = flowView->State->Clone();
-        // Create snapshot for consistent data. Pass committed=false so the snapshot also reflects
-        // the uncommitted changes of the in-flight mutation (e.g. removed jobs), keeping it consistent
-        // with the shared live feedback/ephemeral state the balancer reads (YTFLOW-625).
-        StartData_.FlowView->State->CreateSnapshot(/*committed*/ false);
+        StartData_.FlowView->State->CreateSnapshot();
         StartData_.FlowView->EphemeralState = CloneYsonStruct(flowView->EphemeralState);
         FlowViewEpoch_++;
         size_t originalCount = AppliedActions_.Transactions.size();
@@ -3538,18 +3658,14 @@ public:
                     }
 
                     YT_TLOG_EVENT(NController::BalancerLogger, NLogging::ELogLevel::Debug, "Going to balancing with already applied actions")
-                        .With("FastActions", alreadyApplied.Transactions.size())
+                        .With("AppliedActions", alreadyApplied.Transactions.size())
                         .With("DeferredActions", alreadyAppliedDeferred.Transactions.size());
 
-                    auto [fastActions, slowActions] = RebalanceJobs(startData.FlowView, startData.Controllers, startData.BalancerSpec, strongThis->WorkerGroup_, TInstant::Now() + startData.BalancerSpec->RebalanceSyncPeriod, PersistentManager_, alreadyApplied, alreadyAppliedDeferred);
+                    auto slowActions = RebalanceJobs(startData.FlowView, startData.Controllers, startData.BalancerSpec, strongThis->WorkerGroup_, TInstant::Now() + startData.BalancerSpec->RebalanceSyncPeriod, PersistentManager_, alreadyApplied, alreadyAppliedDeferred);
                     YT_TLOG_EVENT(NController::BalancerLogger, NLogging::ELogLevel::Debug, "Returned from balancing")
-                        .With("FastActions", fastActions.Transactions.size())
                         .With("DeferredActions", slowActions.Transactions.size());
 
                     auto appliedActionsLock = Guard(AppliedActionsLock_);
-                    AppliedActions_.Merge(fastActions);
-                    YT_TLOG_EVENT(NController::BalancerLogger, NLogging::ELogLevel::Debug, "Fast actions merge completed")
-                        .With("SequenceId", AppliedActions_.GetSequenceId());
                     DeferredAppliedActions_ = slowActions;
                     TRebalanceActionsVerifier verifier(startData.FlowView, startData.BalancerSpec);
                     DeferredAppliedActions_ = verifier.VerifyWithPreapplied(AppliedActions_, DeferredAppliedActions_);
@@ -3612,12 +3728,6 @@ public:
         return result;
     }
 
-    TRebalanceResult PullActionsVerify(const TFlowViewPtr& flowView, const TDynamicJobBalancerSpecPtr& balancerSpec)
-    {
-        auto verifier = TRebalanceActionsVerifier(flowView, balancerSpec);
-        return PrepareResult(verifier.Verify(PullActionsUnverified()));
-    }
-
     TRebalanceResult DoBalance(
         const TFlowViewPtr& flowView,
         const THashMap<TComputationId, IComputationControllerPtr>& controllers,
@@ -3625,26 +3735,28 @@ public:
         std::optional<TDuration> timeSinceSynced,
         EPipelineState targetState) override
     {
-        UpdateMetrics(flowView, controllers, balancerSpec);
+        ResetPoisonedWorkerCoefs(flowView, balancerSpec, WorkerGroup_);
         PrunePartitionHistories(flowView, balancerSpec, WorkerGroup_);
+        const bool cpuAware = balancerSpec->BalancerType == EJobBalancerType::CpuAware;
+        if (cpuAware && balancerSpec->WorkerCoefMode == EWorkerCoefMode::Probing) {
+            UpdateWorkerCoefs(flowView, balancerSpec, WorkerGroup_);
+        }
+
+        const bool syncBalancing = cpuAware && !balancerSpec->AsyncBalancing;
+        YT_ASSERT(!syncBalancing || !IsRunning_);
+        TBalancer balancer(flowView, controllers, balancerSpec, WorkerGroup_, syncBalancing ? PersistentManager_ : New<TPersistentBalanceManager>());
+        // Report the inputs before fast balancing changes the emulated placement.
+        WorkerCoefMetrics_.Update(balancer, flowView);
+        WorkerQueueMetrics_.Update(GetWorkerQueueSizes(flowView, WorkerGroup_), flowView);
+        IncomingMetrics_.Update(balancer, flowView);
 
         const auto& layout = flowView->State->ExecutionSpec->Layout;
         NBalancer::TRebalanceResult rebalanceResult;
 
         if (balancerSpec->BalancerType == EJobBalancerType::Greedy) {
             rebalanceResult = DoBalanceGreedy(flowView, controllers, WorkerGroup_);
-        } else if (balancerSpec->BalancerType == EJobBalancerType::CpuAware) {
-            if (balancerSpec->WorkerCoefMode == EWorkerCoefMode::Probing) {
-                UpdateWorkerCoefs(flowView, balancerSpec, WorkerGroup_);
-            }
+        } else if (cpuAware) {
             if (balancerSpec->AsyncBalancing) {
-                // The pushed snapshot reflects the in-flight mutation (CreateSnapshot(committed=false)),
-                // so it is always consistent with the live feedback/ephemeral state the balancer reads.
-                // There is no longer any layout/spec combination that needs deferring (YTFLOW-625):
-                // previously a mid-spec-change snapshot could reference a dropped computation and crash
-                // the balancer, now the snapshot carries the mutation that interrupts those partitions.
-                Push(flowView, controllers, balancerSpec);
-
                 // Only this group's strays release the buffer: a jobless partition of another group
                 // says nothing about this group and must not flush its moves ahead of the sync delay.
                 const auto& computations = flowView->CurrentSpec->GetValue()->Computations;
@@ -3675,32 +3787,46 @@ public:
                 }
 
                 if (shouldDoPull) {
-                    rebalanceResult = PullActionsVerify(flowView, balancerSpec);
+                    auto fastActions = balancer.DoFastBalancing();
+                    TRebalanceActionsVerifier verifier(flowView, balancerSpec);
+                    auto backgroundActions = verifier.VerifyWithPreapplied(fastActions, PullActionsUnverified());
+                    rebalanceResult = PrepareResult(fastActions);
+                    auto backgroundResult = PrepareResult(backgroundActions);
+                    rebalanceResult.Actions.insert(
+                        rebalanceResult.Actions.end(),
+                        backgroundResult.Actions.begin(),
+                        backgroundResult.Actions.end());
+                    // Only background actions advance the acknowledged sequence.
+                    rebalanceResult.SequenceId = backgroundResult.SequenceId;
                     YT_TLOG_INFO("Pulled rebalance actions")
-                        .With("Count", rebalanceResult.Actions.size())
+                        .With("Count", backgroundResult.Actions.size())
                         .With("SequenceId", rebalanceResult.SequenceId);
                 }
             } else {
-                rebalanceResult = DoBalanceSync(flowView, controllers, balancerSpec);
+                rebalanceResult = DoBalanceSync(balancer, flowView, controllers, balancerSpec);
             }
         } else if (balancerSpec->BalancerType == EJobBalancerType::ResourceQueue) {
             rebalanceResult = DoBalanceResourceQueue(flowView, balancerSpec, WorkerGroup_);
+            ResourceQueueMetrics_.Update(rebalanceResult.ResourceQueueStats, flowView);
         } else {
             THROW_ERROR_EXCEPTION("Unknown balancer type: %v", balancerSpec->BalancerType);
+        }
+        if (balancerSpec->BalancerType != EJobBalancerType::ResourceQueue) {
+            ResourceQueueMetrics_.Reset();
         }
 
         return rebalanceResult;
     }
 
     TRebalanceResult DoBalanceSync(
+        TBalancer& balancer,
         const TFlowViewPtr& flowView,
         const THashMap<TComputationId, IComputationControllerPtr>& controllers,
         const TDynamicJobBalancerSpecPtr& balancerSpec)
     {
-        YT_ASSERT(!IsRunning_);
         AppliedActions_ = TRebalanceActions(SequenceIdGenerator_);
-        auto [fastActions, slowActions] =
-            RebalanceJobs(flowView, controllers, balancerSpec, WorkerGroup_, TInstant::Now() + balancerSpec->RebalanceSyncPeriod, PersistentManager_, AppliedActions_, TRebalanceActions(DeferredSequenceIdGenerator_));
+        auto fastActions = balancer.DoFastBalancing();
+        auto slowActions = balancer.DoSlowBalancing(TInstant::Now() + balancerSpec->RebalanceSyncPeriod);
         auto verifier = TRebalanceActionsVerifier(flowView, balancerSpec);
         auto resultActions = verifier.Verify(fastActions);
         auto slowActionsVerified = verifier.VerifyWithPreapplied(resultActions, slowActions);

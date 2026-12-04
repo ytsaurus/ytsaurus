@@ -1,21 +1,29 @@
 
+#include "local_job_proxy.h"
+#include "resource_manager.h"
 #include "yt_wrapper.h"
 
-#include <yql/essentials/utils/yql_panic.h>
-#include <yql/essentials/utils/log/log.h>
+#include <yt/yql/providers/dq/actors/events/events.h>
 
 #include <yt/yql/providers/dq/global_worker_manager/coordination_helper.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/actor_helpers.h>
-#include <yt/yql/providers/dq/actors/yt/resource_manager.h>
-#include <contrib/ydb/library/yql/providers/dq/actors/events/events.h>
+
+#include <yt/cpp/mapreduce/interface/fluent.h>
 
 #include <contrib/ydb/library/actors/core/events.h>
 #include <contrib/ydb/library/actors/core/hfunc.h>
+
+#include <contrib/ydb/library/yql/providers/dq/actors/actor_helpers.h>
+
 #include <library/cpp/yson/node/node_io.h>
 
-#include <util/system/fs.h>
+#include <yql/essentials/utils/yql_panic.h>
 
-#include <yt/cpp/mapreduce/interface/fluent.h>
+#include <yql/essentials/utils/log/log.h>
+
+#include <util/folder/tempdir.h>
+
+#include <util/system/env.h>
+#include <util/system/fs.h>
 
 namespace NYql {
 
@@ -31,6 +39,8 @@ public:
         : TRichActor<TYtResourceDownloader>(&TYtResourceDownloader::Handler)
         , Options(options)
         , Coordinator(coordinator)
+        // Different downloaders can download same ObjectId, so to prevent conflicts each downloader creates its own tempdir
+        , TempDir(TTempDir::NewTempDir(options.TmpDir))
     {
     }
 
@@ -58,19 +68,30 @@ private:
     void Bootstrap(const NActors::TActorContext& ctx) {
         YtWrapper = Coordinator->GetWrapper(
             ctx.ActorSystem(),
-            Options.YtBackend.GetProxyAddress(),
+            Options.UploadClusterAddress,
             Options.YtBackend.GetUser(),
-            Options.YtBackend.GetToken());
+            Options.YtBackend.GetToken(),
+            GetResourceDownloadProxySocket(Options.YtBackend, Options.UploadClusterAddress, GetEnv("YT_JOB_PROXY_SOCKET_PATH")));
         DownloadFile();
     }
 
     void DownloadFile() {
+        // Another source may have completed while this downloader was waiting to retry.
+        while (CurrentFileId < Options.Files.size() && Options.FileCache->Contains(Options.Files[CurrentFileId].LocalFileName)) {
+            ++CurrentFileId;
+            Retry = 0;
+        }
+        if (CurrentFileId == Options.Files.size()) {
+            PassAway();
+            return;
+        }
+
         TString remotePath = Options.UploadPrefix + "/";
         NYT::NApi::TFileReaderOptions options;
 
         auto& file = Options.Files[CurrentFileId];
         remotePath += file.GetRemoteFileName(); /* md5 */
-        TString localFileName = Options.TmpDir + "/" + file.GetRemoteFileName();
+        TString localFileName = TempDir.Name() + "/" + file.GetRemoteFileName();
 
         YQL_CLOG(DEBUG, ProviderDq) << "Downloading file " << CurrentFileId+1 << "/" << Options.Files.size() << " " << remotePath << "->" << localFileName;
         auto message = MakeHolder<TEvReadFile>(NYT::NYPath::TYPath(remotePath), localFileName, options);
@@ -84,7 +105,7 @@ private:
     void SaveToCache() {
         auto& file = Options.Files[CurrentFileId];
         Options.FileCache->AddFile(
-            Options.TmpDir + "/" + file.GetRemoteFileName(), /* /tmp/md5 */
+            TempDir.Name() + "/" + file.GetRemoteFileName(),
             file.LocalFileName  /* md5 */);
     }
 
@@ -92,7 +113,7 @@ private:
         auto result = std::get<0>(*ev->Get());
         auto& file = Options.Files[CurrentFileId];
         const TString remotePath = Options.UploadPrefix + "/" + file.GetRemoteFileName();
-        const TString localFileName = Options.TmpDir + "/" + file.GetRemoteFileName();
+        const TString localFileName = TempDir.Name() + "/" + file.GetRemoteFileName();
 
         if (result.IsOK()) {
             SaveToCache();
@@ -123,6 +144,7 @@ private:
 
     TResourceManagerOptions Options;
     const ICoordinationHelper::TPtr Coordinator;
+    const TTempDir TempDir;
 
     TActorId YtWrapper;
 
@@ -135,7 +157,7 @@ IActor* CreateYtResourceDownloader(
     const TResourceManagerOptions& options,
     const ICoordinationHelper::TPtr& coordinator)
 {
-    Y_ABORT_UNLESS(!options.YtBackend.GetProxyAddress().empty());
+    Y_ABORT_UNLESS(!options.UploadClusterAddress.empty());
     Y_ABORT_UNLESS(!options.YtBackend.GetUser().empty());
     Y_ABORT_UNLESS(!options.Files.empty());
     Y_ABORT_UNLESS(!options.UploadPrefix.empty());

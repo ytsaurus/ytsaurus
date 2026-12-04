@@ -47,7 +47,7 @@ Additional options are passed in via `--params`:
 spark-launch-yt \
   --proxy <cluster-name> \
   --discovery-path my_discovery_path \
-  --params '{"spark_conf"={"spark.yt.jarCaching"="True";};"layer_paths"=["//.../ubuntu_xenial_app_lastest.tar.gz";...;];"operation_spec"={"max_failed_job_count"=100;};}'
+  --params '{"spark_conf"={"spark.yt.jarCaching"="True";};"layer_paths"=["//.../ubuntu_xenial_app_latest";...;];"operation_spec"={"max_failed_job_count"=100;};}'
 ```
 
 ### Spark configuration
@@ -188,9 +188,33 @@ ytsaurus-spyt==2.11.0
 pyspark==4.2.0
 ```
 
-#### Create a cluster with a docker image
+#### Start a cluster with a Docker image { #docker-image }
+
+To use one image for the master, workers, History Server, and dedicated driver workers, add `--docker-image` to `spark-launch-yt`.
 
 ```bash
 spark-launch-yt \
---params '{operation_spec={tasks={history={docker_image="MY_DOCKER_IMAGE"};master={docker_image="MY_DOCKER_IMAGE"};workers={docker_image="MY_DOCKER_IMAGE"}}}}'
+    --proxy cluster.example.org \
+    --discovery-path //home/user/spark/discovery \
+    --pool my-pool \
+    --worker-cores 2 \
+    --worker-memory 4G \
+    --worker-num 2 \
+    --docker-image registry.example.org/team/spark:1.0
 ```
+
+For a private registry, set the `SPYT_DOCKER_AUTH` environment variable in the process that runs the launch command. Its value is a YSON map with the registry username and password:
+
+```bash
+SPYT_DOCKER_AUTH='{username="<registry-user>"; password="<registry-password>"}' \
+spark-launch-yt \
+    --proxy cluster.example.org \
+    --discovery-path //home/user/spark/discovery \
+    --pool my-pool \
+    --worker-cores 2 \
+    --worker-memory 4G \
+    --worker-num 2 \
+    --docker-image registry.example.org/team/spark:1.0
+```
+
+SPYT writes this map to `secure_vault.docker_auth` in the {{product-name}} operation spec. When you run `spark-launch-yt`, you can also pass the map in `operation_spec.secure_vault.docker_auth` through `--params`. An explicit vault entry takes precedence over the environment variable.

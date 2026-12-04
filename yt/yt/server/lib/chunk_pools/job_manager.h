@@ -135,6 +135,9 @@ public:
     NTableClient::TChunkStripeStatisticsVector GetApproximateStripeStatistics() const;
 
     const TChunkStripeListPtr& GetStripeList(IChunkPoolOutput::TCookie cookie) const;
+    bool IsRemainingInput(IChunkPoolInput::TCookie inputCookie) const;
+
+    void DiscardPendingJobs();
 
     void InvalidateAllJobs();
 
@@ -293,7 +296,6 @@ private:
 
     void DoExtractCookie(IChunkPoolOutput::TCookie cookie);
 
-    PHOENIX_DECLARE_FRIEND();
     PHOENIX_DECLARE_TYPE(TJobManager, 0x7e42ef5b);
 };
 

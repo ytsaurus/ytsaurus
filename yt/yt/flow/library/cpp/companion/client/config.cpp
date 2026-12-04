@@ -59,6 +59,9 @@ void TCompanionConfig::Register(TRegistrar registrar)
 
 void TCompanionExecutionConfig::Register(TRegistrar registrar)
 {
+    registrar.Parameter("transport", &TThis::Transport)
+        .Default(ECompanionTransport::Grpc)
+        .DontSerializeDefault();
     registrar.Parameter("cluster_url", &TThis::ClusterUrl)
         .Default();
     registrar.Parameter("pipeline_path", &TThis::PipelinePath)

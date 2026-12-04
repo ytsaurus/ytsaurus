@@ -19,7 +19,7 @@ from yt_commands import (
     update_pool_tree_config, update_user_to_default_pool_map,
     enable_op_detailed_logs, set_node_banned, set_all_nodes_banned,
     create_test_tables, PrepareTables, raises_yt_error,
-    update_pool_tree_config_option, update_scheduler_config)
+    update_pool_tree_config_option, update_scheduler_config, update_controller_agent_config)
 
 from yt_scheduler_helpers import (
     scheduler_orchid_pool_path, scheduler_orchid_default_pool_tree_path,
@@ -172,7 +172,7 @@ class TestResourceUsage(YTEnvSetup, PrepareTables):
             out="//tmp/t_out",
             spec={"pool": "big_pool"},
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         # Wait for fair share update.
         time.sleep(1)
@@ -591,7 +591,7 @@ class TestResourceUsage(YTEnvSetup, PrepareTables):
             spec={"job_count": 4, "pool": "high_cpu_pool"},
         )
 
-        wait_breakpoint()
+        wait_breakpoint([op1, op2])
 
         for resource in ["cpu", "user_slots"]:
             wait(lambda: are_almost_equal(get_pool_fair_share("subpool_1", resource), 1.0 / 3.0))
@@ -638,7 +638,7 @@ class TestResourceUsage(YTEnvSetup, PrepareTables):
             out="//tmp/t_out",
             spec={"job_count": 3, "mapper": {"cpu_limit": 0.87}},
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         def get_resource_usage(op):
             return op.get_runtime_progress("scheduling_info_per_pool_tree/default/resource_usage")
@@ -670,7 +670,7 @@ class TestResourceUsage(YTEnvSetup, PrepareTables):
                 "pool": "source_pool",
             },
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         move("//sys/pools/source_pool", "//sys/pools/destination_pool/source_pool")
 
@@ -902,7 +902,7 @@ class TestStrategyWithSlowController(YTEnvSetup, PrepareTables):
 
         # Occupy the cluster
         op0 = run_test_vanilla(with_breakpoint("BREAKPOINT"), job_count=5, pool="pool_with_guarantees")
-        wait_breakpoint(job_count=5)
+        wait_breakpoint(op0, job_count=5)
 
         # Run operations
         op1 = run_test_vanilla(with_breakpoint("BREAKPOINT"), job_count=10, pool="pool")
@@ -1182,7 +1182,7 @@ class TestSchedulerOperationLimits(YTEnvSetup):
             spec={"pool": "test_pool_2"},
         )
 
-        wait_breakpoint(job_count=2)
+        wait_breakpoint([op1, op3], job_count=2)
 
         # We sleep some time to make sure that op2 will not start.
         time.sleep(1)
@@ -1275,7 +1275,7 @@ class TestSchedulerOperationLimits(YTEnvSetup):
         op2 = map(track=False, command=command, in_=["//tmp/in"], out="//tmp/out2")
         op3 = map(track=False, command=command, in_=["//tmp/in"], out="//tmp/out3")
 
-        wait_breakpoint()
+        wait_breakpoint(op1)
 
         # Sleep some time to make sure that op2 and op3 will not start.
         time.sleep(1)
@@ -1309,7 +1309,7 @@ class TestSchedulerOperationLimits(YTEnvSetup):
             out="//tmp/out1",
             spec={"pool": "test_pool_1"},
         )
-        wait_breakpoint()
+        wait_breakpoint(op1)
 
         remove("//sys/pools/test_pool_1")
         create_pool("test_pool_1", parent_name="test_pool_2", wait_for_orchid=True)
@@ -1544,7 +1544,7 @@ class TestSchedulerOperationLimits(YTEnvSetup):
 
         op = run_test_vanilla(with_breakpoint("BREAKPOINT; sleep 0.5"), job_count=10, pool="test_pool")
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         rename_test_pool(check_usage=True)
         restore_test_pool(check_usage=True)
@@ -1768,6 +1768,57 @@ class TestLightweightOperations(YTEnvSetup, PrepareTables):
         move("//sys/pool_trees/default/root/lightweight_pool", "//sys/pool_trees/default/root/pool/lightweight_pool")
 
         self._check_operation_counts(5, 2, 3, 3, 0, 3, check_root=False)
+
+    @authors("yaishenka")
+    @pytest.mark.parametrize("finish_action", ["abort", "complete"])
+    @pytest.mark.parametrize("default_parent", ["<Root>", "research"])
+    def test_remove_pool_with_running_lightweight_operation(self, finish_action, default_parent):
+        def check_counts(pool_name, total, running, lightweight):
+            def check():
+                info = get(scheduler_orchid_pool_path(pool_name))
+                assert (
+                    info["operation_count"],
+                    info["running_operation_count"],
+                    info["lightweight_running_operation_count"],
+                ) == (total, running, lightweight)
+
+            wait_no_assert(check)
+
+        self._create_pools()
+        if default_parent != "<Root>":
+            create_pool(default_parent, attributes={"max_running_operation_count": 0})
+        update_pool_tree_config("default", {"default_parent_pool": default_parent})
+
+        connection_time_path = scheduler_orchid_path() + "/scheduler/service/last_connection_time"
+        connection_time = get(connection_time_path)
+
+        op = run_test_vanilla(with_breakpoint("BREAKPOINT"), pool="lightweight_pool")
+        self._wait_for_operation(op)
+        wait_breakpoint(op)
+        self._check_operation_counts(0, 0, 0, 1, 0, 1)
+        check_counts("<Root>", 1, 0, 1)
+
+        remove("//sys/pool_trees/default/root/lightweight_pool")
+
+        pool_path = scheduler_orchid_pool_path("lightweight_pool")
+        wait(lambda: get(pool_path + "/is_ephemeral"))
+        wait(lambda: not get(pool_path + "/effective_lightweight_operations_enabled"))
+        wait(lambda: get(pool_path + "/parent") == default_parent)
+        check_counts("lightweight_pool", 1, 1, 0)
+        check_counts("root", 0, 0, 0)
+        check_counts(default_parent, 1, 1, 0)
+        check_counts("<Root>", 1, 1, 0)
+
+        if finish_action == "abort":
+            op.abort()
+        else:
+            release_breakpoint()
+            op.track()
+
+        wait(lambda: not exists(pool_path))
+        for pool_name in ("root", default_parent, "<Root>"):
+            check_counts(pool_name, 0, 0, 0)
+        assert get(connection_time_path) == connection_time
 
     @authors("eshcherbin")
     def test_pending_operation_becomes_lightweight(self):
@@ -2162,6 +2213,7 @@ class TestSchedulerStuckOperations(YTEnvSetup):
     @authors("eshcherbin")
     def test_skip_limiting_ancestor_check_on_node_shortage(self):
         update_scheduler_config("operation_stuck_check", {"safe_timeout": 100000000})
+        update_controller_agent_config("fail_operations_in_empty_trees", False)
 
         set("//sys/pool_trees/default/@config/node_tag_filter", "!custom")
         create_pool_tree("custom_tree", config={"node_tag_filter": "custom"})
@@ -2182,7 +2234,7 @@ class TestSchedulerStuckOperations(YTEnvSetup):
             spec={"pool": "subpool", "pool_trees": ["custom_tree"]},
             task_patch={"cpu_limit": 2.0},
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         # Ensure that the controller has seen the available node and will not fail the operation.
         time.sleep(3.0)
@@ -2238,7 +2290,7 @@ class TestSchedulerStuckOperations(YTEnvSetup):
             track=False
         )
 
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         time.sleep(2.0)
 
@@ -2296,7 +2348,7 @@ class TestEphemeralPools(YTEnvSetup):
         op2 = run_test_vanilla(command, spec={"pool": "my_pool"})
 
         # Each operation has one job.
-        wait_breakpoint(job_count=2)
+        wait_breakpoint([op1, op2], job_count=2)
 
         pools_path = scheduler_orchid_default_pool_tree_path() + "/pools"
         pool = get(pools_path + "/root")
@@ -2442,7 +2494,7 @@ class TestEphemeralPools(YTEnvSetup):
             })
 
         op = run_test_vanilla(with_breakpoint("BREAKPOINT"), spec={"pool": "custom_pool"})
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         remove("//sys/pools/custom_pool")
         wait(lambda: exists(scheduler_orchid_default_pool_tree_path() + "/pools/custom_pool"))
@@ -2608,7 +2660,7 @@ class TestEphemeralPools(YTEnvSetup):
                     spec={"pool": "pool" + str(i)},
                 )
             )
-            wait_breakpoint(breakpoint_name)
+            wait_breakpoint(ops[-1], breakpoint_name)
 
         scheduling_info_per_pool_tree = "//sys/scheduler/orchid/scheduler/scheduling_info_per_pool_tree"
         assert builtins.set(["pool" + str(i) for i in range(1, 4)]) == builtins.set(
@@ -2684,7 +2736,7 @@ class TestEphemeralPools(YTEnvSetup):
         create_pool("ephemeral_hub", attributes={"create_ephemeral_subpools": True})
 
         op = run_test_vanilla(with_breakpoint("BREAKPOINT"), spec={"pool": "ephemeral_hub"})
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         set("//sys/pools/ephemeral_hub/@create_ephemeral_subpools", False)
 
@@ -3034,7 +3086,7 @@ class TestSchedulerPoolsReconfiguration(YTEnvSetup):
         create_pool("parent", attributes={"max_running_operation_count": 1})
         create_pool("child", parent_name="parent", attributes={"max_running_operation_count": 2})
         running_op = run_test_vanilla(with_breakpoint("BREAKPOINT"), job_count=1, spec={"pool": "child"})
-        wait_breakpoint()
+        wait_breakpoint(running_op)
         waiting_op = run_test_vanilla(with_breakpoint("BREAKPOINT"), job_count=1, spec={"pool": "child"})
         waiting_op.wait_for_state("pending")
         set("//sys/pools/parent/child/@max_running_operation_count", 0)
@@ -3116,12 +3168,11 @@ class TestSchedulerSuspiciousJobs(YTEnvSetup):
         if not running_jobs1 or not running_jobs2:
             assert False, "Failed to have running jobs in both operations"
 
-        time.sleep(5)
-
         job1_id = next(iter(running_jobs1.keys()))
         job2_id = next(iter(running_jobs2.keys()))
 
-        time.sleep(1)
+        wait(lambda: op1.get_job_phase(job1_id) == "running" and op2.get_job_phase(job2_id) == "running")
+        time.sleep(5)
 
         suspicious1 = get(op1.get_path() + "/controller_orchid/running_jobs/{}/suspicious".format(job1_id))
         suspicious2 = get(op2.get_path() + "/controller_orchid/running_jobs/{}/suspicious".format(job2_id))
@@ -3180,12 +3231,10 @@ class TestSchedulerSuspiciousJobs(YTEnvSetup):
         if not running_jobs:
             assert False, "Failed to have running jobs"
 
-        time.sleep(5)
-
         job_id = next(iter(running_jobs.keys()))
 
-        # Most part of the time we should be suspicious, let's check that
-        for i in range(30):
+        # Job preparation (incl. job proxy spawn) counts as activity and may take several seconds.
+        for i in range(300):
             suspicious = get(op.get_path() + "/controller_orchid/running_jobs/{}/suspicious".format(job_id))
             if suspicious:
                 break
@@ -4192,7 +4241,7 @@ class TestSatisfactionRatio(YTEnvSetup):
             job_count=3,
             task_patch={"cpu_limit": 4.0},
         )
-        wait_breakpoint(job_count=2)
+        wait_breakpoint(op1, job_count=2)
 
         op2 = run_sleeping_vanilla(spec={"pool": "pool"}, task_patch={"cpu_limit": 4.0})
 
@@ -5101,6 +5150,207 @@ class TestGuaranteePriorityScheduling(YTEnvSetup):
 
         wait(lambda: get(scheduler_orchid_operation_path(prod_op.id) + "/resource_usage/user_slots") == 2)
         wait(lambda: get(scheduler_orchid_operation_path(research_op.id) + "/resource_usage/user_slots") == 0)
+
+
+##################################################################
+
+
+class TestPromisedGuaranteeFairShareForLeafPools(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 1
+
+    DELTA_SCHEDULER_CONFIG = {
+        "scheduler": {
+            "fair_share_update_period": 100,
+        }
+    }
+
+    DELTA_NODE_CONFIG = {
+        "job_resource_manager": {
+            "resource_limits": {
+                "user_slots": 4,
+                "cpu": 4,
+            }
+        }
+    }
+
+    def setup_method(self, method):
+        super(TestPromisedGuaranteeFairShareForLeafPools, self).setup_method(method)
+        # Tests rely on the guaranteed operation staying pending with zero usage; pin the
+        # starvation timeout so preemption never hands it the guarantee mid-test.
+        update_pool_tree_config_option("default", "fair_share_starvation_timeout", 100000)
+
+    @authors("yaishenka")
+    def test_leaf_pools(self):
+        update_pool_tree_config_option(
+            "default", "compute_promised_guarantee_fair_share_for_leaf_pools", True,
+        )
+
+        create_pool("leaf", attributes={"strong_guarantee_resources": {"cpu": 3.0}})
+        create_pool("parent", attributes={"strong_guarantee_resources": {"cpu": 1.0}})
+        create_pool(
+            "child", parent_name="parent", attributes={"strong_guarantee_resources": {"cpu": 1.0}},
+        )
+
+        leaf_op = run_sleeping_vanilla(
+            job_count=4, task_patch={"cpu_limit": 1.0}, spec={"pool": "leaf"},
+        )
+        child_op = run_sleeping_vanilla(
+            job_count=2, task_patch={"cpu_limit": 1.0}, spec={"pool": "child"},
+        )
+
+        def promised_total_cpu(path):
+            return get(path + "/detailed_promised_guarantee_fair_share/total/cpu", default=None)
+
+        # Leaf pools and their operations get the promised guarantee fair share.
+        wait(lambda: are_almost_equal(promised_total_cpu(scheduler_orchid_pool_path("leaf")), 0.75))
+        wait(
+            lambda: are_almost_equal(
+                promised_total_cpu(scheduler_orchid_operation_path(leaf_op.id)), 0.75,
+            )
+        )
+        wait(
+            lambda: are_almost_equal(promised_total_cpu(scheduler_orchid_pool_path("child")), 0.25)
+        )
+        wait(
+            lambda: are_almost_equal(
+                promised_total_cpu(scheduler_orchid_operation_path(child_op.id)), 0.25,
+            )
+        )
+
+        # A non-leaf pool without the explicit mark is not covered.
+        wait(
+            lambda: are_almost_equal(promised_total_cpu(scheduler_orchid_pool_path("parent")), 0.0)
+        )
+
+    @authors("yaishenka")
+    def test_promised_guarantee_deficit_share(self):
+        update_pool_tree_config_option(
+            "default", "compute_promised_guarantee_fair_share_for_leaf_pools", True,
+        )
+
+        create_pool("leaf", attributes={"strong_guarantee_resources": {"cpu": 3.0}})
+        create_pool("other")
+
+        # Fill the node so that the guaranteed operation stays pending with zero usage.
+        greedy_op = run_sleeping_vanilla(
+            job_count=4, task_patch={"cpu_limit": 1.0}, spec={"pool": "other"},
+        )
+        wait(
+            lambda: get(
+                scheduler_orchid_operation_path(greedy_op.id) + "/resource_usage/cpu", default=None,
+            ) == 4.0
+        )
+
+        leaf_op = run_sleeping_vanilla(
+            job_count=4, task_patch={"cpu_limit": 1.0}, spec={"pool": "leaf"},
+        )
+
+        def deficit_cpu(path):
+            return get(path + "/promised_guarantee_deficit_share/cpu", default=None)
+
+        # The pending operation's deficit equals its whole promised guarantee share.
+        wait(
+            lambda: are_almost_equal(deficit_cpu(scheduler_orchid_operation_path(leaf_op.id)), 0.75)
+        )
+        wait(lambda: are_almost_equal(deficit_cpu(scheduler_orchid_pool_path("leaf")), 0.75))
+
+        # The greedy operation has no promised guarantee, hence no deficit.
+        wait(lambda: are_almost_equal(deficit_cpu(scheduler_orchid_pool_path("other")), 0.0))
+        wait(
+            lambda: are_almost_equal(
+                deficit_cpu(scheduler_orchid_operation_path(greedy_op.id)), 0.0,
+            )
+        )
+
+    @authors("yaishenka")
+    def test_below_promised_guarantee_share_status(self):
+        update_pool_tree_config_option(
+            "default", "compute_promised_guarantee_fair_share_for_leaf_pools", True,
+        )
+
+        create_pool("leaf", attributes={"strong_guarantee_resources": {"cpu": 3.0}})
+        create_pool("other")
+
+        # Fill the node so that the guaranteed operation stays pending with zero usage.
+        greedy_op = run_sleeping_vanilla(
+            job_count=4, task_patch={"cpu_limit": 1.0}, spec={"pool": "other"},
+        )
+        wait(
+            lambda: get(
+                scheduler_orchid_operation_path(greedy_op.id) + "/resource_usage/cpu", default=None,
+            ) == 4.0
+        )
+
+        leaf_op = run_sleeping_vanilla(
+            job_count=4, task_patch={"cpu_limit": 1.0}, spec={"pool": "leaf"},
+        )
+
+        leaf_op_path = scheduler_orchid_operation_path(leaf_op.id)
+
+        # The new status is disabled by default: the pending operation is merely below fair share.
+        wait(lambda: get(leaf_op_path + "/scheduling_status", default=None) == "below_fair_share")
+        wait(
+            lambda: get(leaf_op_path + "/scheduling_status_without_tolerance", default=None)
+            == "below_fair_share"
+        )
+        wait(lambda: isinstance(get(leaf_op_path + "/below_fair_share_since", default=None), str))
+        wait(
+            lambda: isinstance(
+                get(leaf_op_path + "/below_fair_share_without_tolerance_since", default=None), str,
+            )
+        )
+        assert not isinstance(get(leaf_op_path + "/below_promised_guarantee_share_since"), str)
+        assert not isinstance(
+            get(leaf_op_path + "/below_promised_guarantee_share_without_tolerance_since"), str,
+        )
+
+        update_pool_tree_config_option("default", "use_below_promised_guarantee_share_status", True)
+
+        wait(
+            lambda: get(leaf_op_path + "/scheduling_status", default=None)
+            == "below_promised_guarantee_share"
+        )
+        wait(
+            lambda: get(leaf_op_path + "/scheduling_status_without_tolerance", default=None)
+            == "below_promised_guarantee_share"
+        )
+        wait(lambda: isinstance(get(leaf_op_path + "/below_fair_share_since", default=None), str))
+        wait(
+            lambda: isinstance(
+                get(leaf_op_path + "/below_promised_guarantee_share_since", default=None), str,
+            )
+        )
+        wait(
+            lambda: isinstance(
+                get(
+                    leaf_op_path + "/below_promised_guarantee_share_without_tolerance_since",
+                    default=None,
+                ),
+                str,
+            )
+        )
+        wait(
+            lambda: get(
+                scheduler_orchid_pool_path("leaf") + "/scheduling_status_without_tolerance",
+                default=None,
+            ) == "below_promised_guarantee_share"
+        )
+
+        # The greedy operation is not below its promised guarantee: its usage meets its demand
+        # and it has no promised guarantee fair share.
+        greedy_op_path = scheduler_orchid_operation_path(greedy_op.id)
+        wait(lambda: get(greedy_op_path + "/scheduling_status", default=None) == "normal")
+        wait(
+            lambda: get(greedy_op_path + "/scheduling_status_without_tolerance", default=None)
+            == "normal"
+        )
+        assert not isinstance(get(greedy_op_path + "/below_promised_guarantee_share_since"), str)
+        assert not isinstance(
+            get(greedy_op_path + "/below_promised_guarantee_share_without_tolerance_since"), str,
+        )
 
 
 ##################################################################

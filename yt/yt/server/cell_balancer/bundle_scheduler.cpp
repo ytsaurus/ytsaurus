@@ -20,6 +20,7 @@ namespace NYT::NCellBalancer {
 
 using namespace NBundleControllerClient;
 using namespace NLogging;
+using namespace NYTree;
 using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -41,11 +42,11 @@ std::string GenerateShortNameForBundle(
         return shortName;
     }
 
-    shortName.resize(maxLength - 1);
+    shortName = shortName.substr(0, maxLength - 1);
 
     for (int index = 1; index < 100; ++index) {
         if (index == 10) {
-            shortName.resize(maxLength - 2);
+            shortName = shortName.substr(0, maxLength - 2);
         }
 
         auto proposed = Format("%v%v", shortName, index);
@@ -124,6 +125,8 @@ void CalculateResourceUsage(TSchedulerInputState& input)
     THashMap<std::string, TInstanceResourcesPtr> aliveResources;
     THashMap<std::string, TInstanceResourcesPtr> allocatedResources;
     THashMap<std::string, TInstanceResourcesPtr> targetResources;
+    THashMap<std::string, TSchedulerInputState::TDataCenterResourceMap> targetResourcesPerDataCenter;
+    THashMap<std::string, TSchedulerInputState::TDataCenterResourceMap> resourceQuotasPerDataCenter;
 
     auto calculateResources = [] (
         const auto& aliveNames,
@@ -158,7 +161,7 @@ void CalculateResourceUsage(TSchedulerInputState& input)
 
             TBundleControllerStatePtr bundleState;
             if (auto it = input.BundleStates.find(bundleName); it != input.BundleStates.end()) {
-                bundleState = NYTree::CloneYsonStruct(it->second);
+                bundleState = CloneYsonStruct(it->second);
             }
 
             auto perDCaliveNodes = GetAliveNodes(
@@ -199,12 +202,43 @@ void CalculateResourceUsage(TSchedulerInputState& input)
             targetResource->NetBytes = nodeGuarantee->NetBytes.value_or(0) * targetConfig->TabletNodeCount + proxyGuarantee->NetBytes.value_or(0) * targetConfig->RpcProxyCount;
 
             targetResources[bundleName] = targetResource;
+
+            if (auto it = input.Zones.find(bundleInfo->Zone); it != input.Zones.end()) {
+                const auto& zoneInfo = it->second;
+                int nodeCount = GetTargetDataCenterInstanceCount(targetConfig->TabletNodeCount, zoneInfo);
+                int proxyCount = GetTargetDataCenterInstanceCount(targetConfig->RpcProxyCount, zoneInfo);
+
+                auto targetResourcePerDataCenter = New<TInstanceResources>();
+                targetResourcePerDataCenter->Vcpu = nodeGuarantee->Vcpu * nodeCount + proxyGuarantee->Vcpu * proxyCount;
+                targetResourcePerDataCenter->Memory = nodeGuarantee->Memory * nodeCount + proxyGuarantee->Memory * proxyCount;
+                targetResourcePerDataCenter->NetBytes = nodeGuarantee->NetBytes.value_or(0) * nodeCount + proxyGuarantee->NetBytes.value_or(0) * proxyCount;
+                for (const auto& [dataCenterName, _] : zoneInfo->DataCenters) {
+                    targetResourcesPerDataCenter[bundleName][dataCenterName] = CloneYsonStruct(targetResourcePerDataCenter);
+                }
+
+                if (const auto& quota = bundleInfo->ResourceQuota) {
+                    int quotaDataCenterCount = zoneInfo->QuotaDataCenterCount.value_or(std::ssize(zoneInfo->DataCenters));
+
+                    auto quotaPerDataCenter = New<TInstanceResources>();
+                    quotaPerDataCenter->Vcpu = quota->Vcpu() / quotaDataCenterCount;
+                    quotaPerDataCenter->Memory = quota->Memory / quotaDataCenterCount;
+                    if (quota->Network > 0) {
+                        quotaPerDataCenter->NetBytes = quota->Network / quotaDataCenterCount;
+                    }
+
+                    for (const auto& [dataCenterName, _] : zoneInfo->DataCenters) {
+                        resourceQuotasPerDataCenter[bundleName][dataCenterName] = CloneYsonStruct(quotaPerDataCenter);
+                    }
+                }
+            }
         }
     }
 
     input.BundleResourceAlive = aliveResources;
     input.BundleResourceAllocated = allocatedResources;
     input.BundleResourceTarget = targetResources;
+    input.BundleResourceTargetPerDataCenter = std::move(targetResourcesPerDataCenter);
+    input.BundleResourceQuotaPerDataCenter = std::move(resourceQuotasPerDataCenter);
 }
 
 TDuration GetEffectiveOfflineInstanceGracePeriod(const TSchedulerInputState& input)
@@ -655,7 +689,7 @@ void InitializeBundleChangedStates(const TSchedulerInputState& input, TScheduler
 
         auto& bundleState = mutations->ChangedStates[bundleName];
         if (auto it = input.BundleStates.find(bundleName); it != input.BundleStates.end()) {
-            bundleState = NYTree::CloneYsonStruct(it->second);
+            bundleState = CloneYsonStruct(it->second);
         } else {
             bundleState = New<TBundleControllerState>();
         }
@@ -728,6 +762,16 @@ void ManageInstances(
         mutations->NodesToCleanup = ScanForObsoleteCypressNodes(input, input.TabletNodes);
         mutations->ProxiesToCleanup = ScanForObsoleteCypressNodes(input, input.RpcProxies);
     }
+
+    for (const auto& [allocationId, allocation] : input.StuckAllocations) {
+        mutations->AlertsToFire.push_back(TAlert{
+            .Id = "stuck_instance_allocation",
+            .BundleName = allocation->BundleName + ":archived",
+            .DataCenter = allocation->AllocationState->DataCenter,
+            .Description = Format("Allocation request %v was archived as stuck and requires manual cleanup",
+                allocationId),
+        });
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -758,7 +802,7 @@ TCpuLimitsPtr GetBundleEffectiveCpuLimits(
     const TBundleInfoPtr& bundleInfo,
     const TSchedulerInputState& input)
 {
-    auto currentCpuLimits = NYTree::CloneYsonStruct(bundleInfo->TargetConfig->CpuLimits);
+    auto currentCpuLimits = CloneYsonStruct(bundleInfo->TargetConfig->CpuLimits);
 
     if (bundleInfo->NodeTagFilter.empty()) {
         return currentCpuLimits;
@@ -807,6 +851,53 @@ TCpuLimitsPtr GetBundleEffectiveCpuLimits(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void ValidateBundleMemoryLimits(
+    const TBundleInfoPtr& bundleInfo,
+    const TZoneInfoPtr& zoneInfo,
+    bool enableNetworkLimits)
+{
+    const auto& targetConfig = bundleInfo->TargetConfig;
+    auto validateLimits = [&] (const TMemoryLimitBoundsPtr& overrides) {
+        auto bounds = NYTree::CloneYsonStruct(zoneInfo->TabletNodeMemoryLimitBounds);
+        for (auto member : {
+            &TMemoryLimitBounds::CompressedBlockCache,
+            &TMemoryLimitBounds::KeyFilterBlockCache,
+            &TMemoryLimitBounds::LookupRowCache,
+            &TMemoryLimitBounds::TabletDynamic,
+            &TMemoryLimitBounds::TabletStatic,
+            &TMemoryLimitBounds::UncompressedBlockCache,
+            &TMemoryLimitBounds::VersionedChunkMeta,
+            &TMemoryLimitBounds::Reserved,
+            &TMemoryLimitBounds::Query,
+        }) {
+            const auto& overrideRange = overrides.Get()->*member;
+            auto& range = bounds.Get()->*member;
+            if (overrideRange.Min) {
+                range.Min = overrideRange.Min;
+            }
+            if (overrideRange.Max) {
+                range.Max = overrideRange.Max;
+            }
+        }
+
+        bounds->ValidateMemoryLimits(targetConfig->MemoryLimits);
+    };
+
+    const auto& resources = targetConfig->TabletNodeResourceGuarantee;
+    for (const auto& [_, instanceSize] : zoneInfo->TabletNodeSizes) {
+        const auto& sizeResources = instanceSize->ResourceGuarantee;
+        bool sameResources = sizeResources->Vcpu == resources->Vcpu &&
+            sizeResources->Memory == resources->Memory &&
+            (!enableNetworkLimits || sizeResources->NetBytes == resources->NetBytes);
+        if (sameResources) {
+            validateLimits(instanceSize->MemoryLimitBounds);
+            return;
+        }
+    }
+
+    zoneInfo->TabletNodeMemoryLimitBounds->ValidateMemoryLimits(targetConfig->MemoryLimits);
+}
+
 void ManageBundlesDynamicConfig(TSchedulerInputState& input, TSchedulerMutations* mutations)
 {
     TBundlesDynamicConfig freshConfig;
@@ -824,14 +915,37 @@ void ManageBundlesDynamicConfig(TSchedulerInputState& input, TSchedulerMutations
             continue;
         }
 
+        if (auto zoneIt = input.Zones.find(bundleInfo->Zone); zoneIt != input.Zones.end()) {
+            try {
+                ValidateBundleMemoryLimits(bundleInfo, zoneIt->second, input.Config->EnableNetworkLimits);
+            } catch (const TErrorException& ex) {
+                YT_TLOG_WARNING("Bundle memory limits are out of bounds")
+                    .With("BundleName", bundleName)
+                    .With("Zone", bundleInfo->Zone)
+                    .With(ex.Error());
+
+                mutations->AlertsToFire.push_back({
+                    .Id = "invalid_bundle_memory_limits",
+                    .BundleName = bundleName,
+                    .Description = ex.Error().GetMessage(),
+                });
+
+                if (auto it = input.BundlesDynamicConfig.find(bundleInfo->NodeTagFilter); it != input.BundlesDynamicConfig.end()) {
+                    freshConfig.emplace(it->first, it->second);
+                }
+                continue;
+            }
+        }
+
         auto bundleConfig = New<TBundleDynamicConfig>();
         bundleConfig->CpuLimits = GetBundleEffectiveCpuLimits(bundleName, bundleInfo, input);
-        bundleConfig->MemoryLimits = NYTree::CloneYsonStruct(bundleInfo->TargetConfig->MemoryLimits);
-        bundleConfig->MediumThroughputLimits = NYTree::CloneYsonStructs(bundleInfo->TargetConfig->MediumThroughputLimits);
+        bundleConfig->MemoryLimits = CloneYsonStruct(bundleInfo->TargetConfig->MemoryLimits);
+        bundleConfig->MediumThroughputLimits = CloneYsonStructs(bundleInfo->TargetConfig->MediumThroughputLimits);
+        bundleConfig->FairSharePoolWeights = bundleInfo->TargetConfig->FairSharePoolWeights;
         freshConfig[bundleInfo->NodeTagFilter] = bundleConfig;
     }
 
-    if (AreNodesEqual(ConvertTo<NYTree::IMapNodePtr>(freshConfig), ConvertTo<NYTree::IMapNodePtr>(input.BundlesDynamicConfig))) {
+    if (AreNodesEqual(ConvertTo<IMapNodePtr>(freshConfig), ConvertTo<IMapNodePtr>(input.BundlesDynamicConfig))) {
         return;
     }
 
@@ -856,7 +970,7 @@ TIndexedEntries<TBundleControllerState> GetActuallyChangedStates(
             continue;
         }
 
-        if (AreNodesEqual(ConvertTo<NYTree::INodePtr>(it->second), ConvertTo<NYTree::INodePtr>(possiblyChangedState))) {
+        if (AreNodesEqual(ConvertTo<INodePtr>(it->second), ConvertTo<INodePtr>(possiblyChangedState))) {
             unchangedBundleStates.push_back(bundleName);
         } else {
             YT_TLOG_DEBUG("Bundle state changed")
@@ -1178,7 +1292,7 @@ void InitializeBundleTargetConfig(TSchedulerInputState& input, TSchedulerMutatio
         const auto& zoneInfo = zoneIt->second;
         if (!zoneInfo->TabletNodeSizes.empty()) {
             auto& front = *zoneInfo->TabletNodeSizes.begin();
-            targetConfig->TabletNodeResourceGuarantee = NYTree::CloneYsonStruct(front.second->ResourceGuarantee);
+            targetConfig->TabletNodeResourceGuarantee = CloneYsonStruct(front.second->ResourceGuarantee);
             targetConfig->TabletNodeResourceGuarantee->Type = front.first;
             targetConfig->CpuLimits = front.second->DefaultConfig->CpuLimits;
             targetConfig->MemoryLimits = front.second->DefaultConfig->MemoryLimits;
@@ -1186,7 +1300,7 @@ void InitializeBundleTargetConfig(TSchedulerInputState& input, TSchedulerMutatio
 
         if (!zoneInfo->RpcProxySizes.empty()) {
             auto& front = *zoneInfo->RpcProxySizes.begin();
-            targetConfig->RpcProxyResourceGuarantee = NYTree::CloneYsonStruct(front.second->ResourceGuarantee);
+            targetConfig->RpcProxyResourceGuarantee = CloneYsonStruct(front.second->ResourceGuarantee);
             targetConfig->RpcProxyResourceGuarantee->Type = front.first;
         }
     }
@@ -1217,20 +1331,43 @@ void MiscBundleChecks(const TSchedulerInputState& input, TSchedulerMutations* mu
                 .Description = "Hotfix mode is enabled for the bundle",
             });
         }
+
+        if (const auto& targetConfig = bundleInfo->TargetConfig;
+            targetConfig && (!targetConfig->ForbiddenDataCenters.empty() ||
+                !targetConfig->NodesForbiddenDataCenters.empty() ||
+                !targetConfig->RpcProxiesForbiddenDataCenters.empty()))
+        {
+            mutations->AlertsToFire.push_back({
+                .Id = "bundle_has_forbidden_dc",
+                .BundleName = bundleName,
+                .Description = Format("Data centers are forbidden for bundle %Qv "
+                    "(all instances: %v, nodes: %v, RPC proxies: %v)",
+                    bundleName,
+                    targetConfig->ForbiddenDataCenters,
+                    targetConfig->NodesForbiddenDataCenters,
+                    targetConfig->RpcProxiesForbiddenDataCenters),
+            });
+        }
     }
 
     for (const auto& [zoneName, zoneInfo] : input.Zones) {
         for (const auto& [dataCenterName, dataCenter] : zoneInfo->DataCenters) {
-            if (dataCenter->Forbidden) {
+            bool nodesForbidden = dataCenter->Forbidden || dataCenter->NodesForbidden;
+            bool rpcProxiesForbidden = dataCenter->Forbidden || dataCenter->RpcProxiesForbidden;
+            if (nodesForbidden || rpcProxiesForbidden) {
                 YT_TLOG_WARNING("Data center is forbidden")
                     .With("Zone", zoneName)
-                    .With("DataCenter", dataCenterName);
+                    .With("DataCenter", dataCenterName)
+                    .With("NodesForbidden", nodesForbidden)
+                    .With("RpcProxiesForbidden", rpcProxiesForbidden);
 
                 mutations->AlertsToFire.push_back({
                     .Id = "dc_is_forbidden",
                     .DataCenter = dataCenterName,
-                    .Description = Format("Data center %Qv is forbidden",
-                        dataCenterName),
+                    .Description = Format("Data center %Qv is forbidden (nodes: %v, RPC proxies: %v)",
+                        dataCenterName,
+                        nodesForbidden,
+                        rpcProxiesForbidden),
                 });
             }
         }
@@ -1290,7 +1427,7 @@ TIndexedEntries<TBundleControllerState> MergeBundleStates(
     TIndexedEntries<TBundleControllerState> results = schedulerState.BundleStates;
 
     for (const auto& [bundleName, state] : mutations.ChangedStates) {
-        results[bundleName] = NYTree::CloneYsonStruct(state);
+        results[bundleName] = CloneYsonStruct(state);
     }
 
     return results;

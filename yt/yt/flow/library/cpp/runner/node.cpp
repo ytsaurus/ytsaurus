@@ -2,9 +2,11 @@
 
 #include "admin_http_handlers.h"
 #include "admin_service.h"
+#include "companion_profiling_proxy.h"
 #include "config.h"
 #include "debug_build_warning.h"
 #include "endpoint_provider.h"
+#include "jobtruck_log_writer.h"
 #include "network_bandwidth.h"
 #include "node_info.h"
 #include "porto_tracker.h"
@@ -16,6 +18,8 @@
 #include <yt/yt/flow/library/cpp/companion/client/companion_singleton_state.h>
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 
+#include <yt/yt/flow/library/cpp/companion/manager/companion_manager.h>
+
 #include <yt/yt/flow/library/cpp/controller/config.h>
 #include <yt/yt/flow/library/cpp/controller/controller.h>
 #include <yt/yt/flow/library/cpp/controller/controller_service.h>
@@ -25,6 +29,8 @@
 #include <yt/yt/flow/library/cpp/controller/worker_tracker.h>
 #include <yt/yt/flow/library/cpp/controller/worker_tracker_service.h>
 #include <yt/yt/flow/library/cpp/controller/yt_connector.h>
+
+#include <yt/yt/flow/library/cpp/distributed_throttler/factory.h>
 
 #include <yt/yt/flow/library/cpp/worker/buffer_state_manager.h>
 #include <yt/yt/flow/library/cpp/worker/config.h>
@@ -236,6 +242,30 @@ private:
     NWorker::IControllerConnectorPtr ControllerConnector_;
 
 private:
+    static void PatchLogManagerConfig(
+        TFlowNodeConfigPtr config,
+        TRichYPath pipelinePath,
+        EFlowRunMode mode)
+    {
+        if (!Any(mode & EFlowRunMode::Controller)) {
+            return;
+        }
+
+        static const std::string QueueWriterName = "ControllerLogWriter";
+        static const std::string JobtruckWriterName = "JobtruckLogWriter";
+        static const std::string PublicControllerCategory = "PublicFlowController";
+
+        auto logManagerConfig = config->GetSingletonConfig<TLogManagerConfig>();
+        EmplaceOrCrash(logManagerConfig->Writers, QueueWriterName, GetQueueLogWriterConfig(pipelinePath));
+        EmplaceOrCrash(logManagerConfig->Writers, JobtruckWriterName, GetJobtruckLogWriterConfig(pipelinePath));
+
+        auto ruleConfig = New<TRuleConfig>();
+        ruleConfig->IncludeCategories = THashSet<std::string>({PublicControllerCategory});
+        ruleConfig->Writers = {QueueWriterName, JobtruckWriterName};
+        ruleConfig->MinLevel = ELogLevel::Info;
+        logManagerConfig->Rules.push_back(ruleConfig);
+    }
+
     void DoRunNode()
     {
         // Unconditional configuring.
@@ -253,6 +283,7 @@ private:
 
         TErrorCodicils::Initialize();
         RegisterQueueLogWriterFactory();
+        RegisterJobtruckLogWriterFactory();
 
         // Config-dependent configuring.
         Mode_ = ParseMode();
@@ -263,7 +294,7 @@ private:
         }
         Config_ = ConvertTo<TFlowNodeConfigPtr>(config);
         // YT ports override fixed ports on shared-network hosts: 0/1 serve the node and 2/3
-        // serve companion RPC/monitoring. Missing port 3 disables only companion metrics.
+        // serve companion RPC/monitoring. Missing port 3 disables only companion metrics and profiling.
         if (const char* port0Env = std::getenv("YT_PORT_0")) {
             int rpcPort = FromString<int>(port0Env);
             Config_->RpcPort = rpcPort;
@@ -430,7 +461,9 @@ private:
                 CreateVirtualNode(
                     IYPathService::FromProducer(
                         BIND([port = Config_->Companion->Port] (IYsonConsumer* consumer) {
-                            auto proxy = NCompanion::CreateCompanionProxy(Format("localhost:%v", port));
+                            auto proxy = NCompanion::CreateCompanionProxy(
+                                Format("localhost:%v", port),
+                                NCompanion::TCompanionManager::GetLoadedTransport(port));
                             auto req = proxy.GetJfr();
                             auto rsp = WaitFor(req->Invoke()).ValueOrThrow();
 
@@ -460,6 +493,14 @@ private:
             "flow_node");
 
         RegisterAdminHttpHandlers(HttpServer_);
+
+        if (Any(Mode_ & EFlowRunMode::Worker) && Config_->Companion && Config_->Companion->MonitoringPort != 0) {
+            RegisterCompanionProfilingProxy(
+                HttpServer_,
+                Config_->HttpClientConfig,
+                HttpPoller_,
+                Config_->Companion->MonitoringPort);
+        }
 
         auto clientsCacheConfig = CloneYsonStruct(Config_->ClientsCache);
         if (!clientsCacheConfig->DefaultConnection->ProxyRole.has_value()) {
@@ -571,12 +612,17 @@ private:
         auto workerGroups = GetWorkerGroups();
         auto workerCapabilities = GetWorkerCapabilities();
 
+        MessageServiceThreadPool_ = NConcurrency::CreateThreadPool(Config_->Worker->MessageServiceThreads, "MsgService");
+
         auto jobTrackerContext = New<NWorker::TJobTrackerContext>();
+        jobTrackerContext->StateCacheConfig = Config_->Worker->StateCache;
         jobTrackerContext->WorkerNodeInfo = NodeInfo_;
+        jobTrackerContext->Capabilities = workerCapabilities;
         jobTrackerContext->ClientsCache = CommonYTConnector_->GetClientsCache();
         jobTrackerContext->PipelinePath = Config_->Path;
         jobTrackerContext->PipelinePath.SetCluster(Config_->ClusterUrl);
         jobTrackerContext->ControlInvoker = ControlQueue_->GetInvoker(NController::EControlQueue::Default);
+        jobTrackerContext->InputBufferPoolInvoker = MessageServiceThreadPool_->GetInvoker();
         jobTrackerContext->MessageDistributor = MessageDistributor_;
         jobTrackerContext->InputManager = InputManager_;
         jobTrackerContext->PipelineAuthenticator = PipelineAuthenticator_;
@@ -591,13 +637,6 @@ private:
             jobTrackerContext->WorkerGroups.push_back(TWorkerGroupId(group));
         }
         jobTrackerContext->FileStorage = FileStorage_;
-        // ControllerConnector_ is created just below; at call time it is always
-        // initialized (jobs start running only after worker setup is complete).
-        jobTrackerContext->DistributedThrottlerChannel = [this] () -> NRpc::IChannelPtr {
-            return ControllerConnector_ ? ControllerConnector_->GetControllerChannel() : nullptr;
-        };
-        JobTracker_ = NWorker::CreateJobTracker(jobTrackerContext);
-
         ControllerConnector_ = NWorker::CreateControllerConnector(
             NodeInfo_,
             workerGroups,
@@ -607,11 +646,16 @@ private:
             PipelineAuthenticator_->CreateSelfCredentialsInjectingChannelFactory(ChannelFactory_),
             MessageDistributor_,
             JobDirectory_,
-            JobTracker_,
             streamSpecStorage,
             Config_->IgnoreSingletonsDynamicConfig,
-            WorkerStatusProfiler_);
-        ControllerConnector_->Initialize();
+            WorkerStatusProfiler_,
+            Config_->Worker->InitialControllerConnector);
+        jobTrackerContext->ControllerChannel = ControllerConnector_->GetControllerChannel();
+        jobTrackerContext->ThrottlerFactory = NDistributedThrottler::CreateWorkerThrottlerFactory(
+            New<TDynamicPipelineSpec>()->Throttlers,
+            jobTrackerContext->ControllerChannel);
+        JobTracker_ = NWorker::CreateJobTracker(jobTrackerContext);
+        ControllerConnector_->Initialize(JobTracker_);
 
         SetNodeByYPath(
             OrchidRoot_,
@@ -622,8 +666,6 @@ private:
             OrchidRoot_,
             "/job_tracker",
             CreateVirtualNode(JobTracker_->CreateOrchidService()->Via(ControlQueue_->GetInvoker(NController::EControlQueue::StaticOrchid))));
-
-        MessageServiceThreadPool_ = NConcurrency::CreateThreadPool(Config_->Worker->MessageServiceThreads, "MsgService");
 
         RpcServer_->RegisterService(NWorker::CreateMessageService(
             InputManager_,
@@ -648,6 +690,10 @@ private:
             NController::PublicControllerLogger(),
             {},
             NController::ControllerProfiler());
+        SetJobtruckLogWriterContext(
+            CommonYTConnector_->GetClient(),
+            NodeInfo_,
+            ControllerStatusProfiler_->ErrorState("/jobtruck_log_writer"));
 
         WorkerTracker_ = CreateWorkerTracker(ControlQueue_, ControllerYTConnector_, NodeInfo_);
         ControllerThreadPool_ = NConcurrency::CreateFairShareThreadPool(Config_->Controller->ControllerThreads, "Controller");
@@ -846,26 +892,6 @@ private:
             tracerConfig->CollectorChannelConfig->Address = Format("%v%v", pipelineYTAttributes.MonitoringProject, JaegerCollectorAddressSuffix);
         }
         return tracerConfig;
-    }
-
-    static void PatchLogManagerConfig(TFlowNodeConfigPtr config, NYPath::TRichYPath pipelinePath, EFlowRunMode mode)
-    {
-        if (!Any(mode & EFlowRunMode::Controller)) {
-            return;
-        }
-        static const std::string logWriterName = "ControllerLogWriter";
-        auto logManagerConfig = config->GetSingletonConfig<NLogging::TLogManagerConfig>();
-        EmplaceOrCrash(logManagerConfig->Writers, logWriterName, GetQueueLogWriterConfig(pipelinePath));
-
-        auto ruleConfig = New<NLogging::TRuleConfig>();
-        ruleConfig->IncludeCategories = THashSet<std::string>({
-            "PublicFlowController",
-        });
-        ruleConfig->Writers = {
-            TString(logWriterName),
-        };
-        ruleConfig->MinLevel = NLogging::ELogLevel::Info;
-        logManagerConfig->Rules.push_back(ruleConfig);
     }
 };
 

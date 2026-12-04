@@ -1293,6 +1293,7 @@ public:
             .WithTag("GroupId", GroupId_)
             .WithTag("RealmId", RealmId_))
         , Profiler_(std::move(profiler))
+        , IsLeader_(Profiler_.Gauge("/leader"))
         , Config_(config)
         , DistributedThrottlerService_(New<TDistributedThrottlerService>(
             std::move(rpcServer),
@@ -1311,7 +1312,6 @@ public:
         YT_TLOG_INFO("Starting distributed throttler factory")
             .With("MemberPriority", MemberPriority_);
 
-        IsLeader_ = Profiler_.Gauge("/leader");
         IsLeader_.Update(0);
 
         auto* attributes = MemberClient_->GetAttributes();
@@ -1490,8 +1490,8 @@ private:
     const TRealmId RealmId_;
 
     const NLogging::TLogger Logger;
-    TProfiler Profiler_;
-    TGauge IsLeader_;
+    const TProfiler Profiler_;
+    const TGauge IsLeader_;
 
     TAtomicIntrusivePtr<TDistributedThrottlerConfig> Config_;
 
@@ -1839,6 +1839,10 @@ private:
 
         auto* attributes = MemberClient_->GetAttributes();
         attributes->SetYson(LocalThrottlersAttributeKey, yson);
+        guard.Release();
+
+        YT_TLOG_DEBUG("Member attribute updated")
+            .With("Attribute", LocalThrottlersAttributeKey);
     }
 
     void UpdateGlobalThrottlersAttribute()

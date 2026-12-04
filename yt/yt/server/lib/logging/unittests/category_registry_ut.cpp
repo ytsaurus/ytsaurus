@@ -32,8 +32,9 @@ TEST(TCategoryRegistryTest, Basic)
     auto schemafulLogger = CreateSchemafulLogger("CategoryRegistrySchemafulLogger", schema);
 
     TStringStream output;
-    TYsonWriter writer(&output);
+    TBufferedYsonWriter writer(&output);
     TStructuredCategoryRegistry::Get()->DumpCategories(&writer);
+    writer.Flush();
 
     auto categories = ConvertToNode(TYsonString(output.Str()))->AsMap();
     EXPECT_EQ(categories->GetKeys().size(), size_t(1));

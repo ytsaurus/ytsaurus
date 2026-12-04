@@ -48,9 +48,10 @@ class TTaskEventCallback
 public:
     struct TSnapshot
     {
-        TString Progress;
         NYql::NProto::TTaskResult TaskResult;
         THashMap<EProgressPart, ui32> LatestPartRevisions;
+        THashMap<TString, std::pair<ui32, TString>> LatestProgressPartRevisions;
+        std::optional<ui32> ProgressTruncatedRevision;
     };
 
     ::NThreading::TFuture<void> Notify(const NYql::NProto::TTaskResult& result, ui64 /*sentTime*/) override
@@ -58,7 +59,8 @@ public:
         TGuard guard(Lock_);
         UpdateTaskResultData(TaskResult_, result, &LatestPartRevisions_);
         if (result.HasProgress()) {
-            ProgressMerger_.MergeWith(result.GetProgress());
+            ++ProgressRevision_;
+            ProgressMerger_.MergeWith(result.GetProgress(), ProgressRevision_);
         }
 
         if (IsTaskTerminal(result.GetStatus()) && !IsFinished_) {
@@ -74,18 +76,26 @@ public:
         return DonePromise_.ToFuture();
     }
 
-    TSnapshot GetSnapshot()
+    TSnapshot GetSnapshot(std::optional<ui32> progressRevision = std::nullopt)
     {
         TGuard guard(Lock_);
         return {
-            .Progress = ProgressMerger_.ToYsonString(),
             .TaskResult = TaskResult_,
             .LatestPartRevisions = LatestPartRevisions_,
+            .LatestProgressPartRevisions = ProgressMerger_.GetLatestProgressPartRevisions(progressRevision),
+            .ProgressTruncatedRevision = ProgressMerger_.GetTruncationRevision(),
         };
+    }
+
+    NYql::NProto::TTaskResult GetTaskResult()
+    {
+        TGuard guard(Lock_);
+        return TaskResult_;
     }
 
 private:
     mutable TMutex Lock_;
+    ui32 ProgressRevision_ = 0;
     NYql::NProto::TTaskResult TaskResult_;
     THashMap<EProgressPart, ui32> LatestPartRevisions_;
     NYT::NYqlPlugin::TProgressMerger ProgressMerger_;
@@ -130,8 +140,9 @@ struct TActiveQuery
 NYson::TYsonString SerializeProtoToYson(const google::protobuf::Message& message)
 {
     TStringStream ysonStream;
-    NYson::TYsonWriter ysonWriter(&ysonStream, NYson::EYsonFormat::Binary);
+    NYson::TBufferedYsonWriter ysonWriter(&ysonStream, NYson::EYsonFormat::Binary);
     NYson::WriteProtobufMessage(&ysonWriter, message);
+    ysonWriter.Flush();
     ysonStream.Finish();
     return NYson::TYsonString(ysonStream.Str());
 }
@@ -198,6 +209,7 @@ public:
     {
         NYql::NWorkerApi::TMsgBusWorkerApiConfig busConfig;
         busConfig.Port = QtWorkerInspectorPort_;
+        busConfig.BindLoopbackOnly = false;
 
         WorkerApi_ = NYql::NWorkerApi::MakeMsgBusWorkerApi(std::move(busConfig));
 
@@ -213,12 +225,13 @@ public:
 
     TClustersResult GetUsedClusters(
         TQueryId queryId,
+        TUserContext userContext,
         TString queryText,
         TYsonString settings,
         std::vector<TQueryFile> files) override
     {
         YT_VERIFY(YqlPluginForGetUsedClusters_);
-        return YqlPluginForGetUsedClusters_->GetUsedClusters(queryId, queryText, settings, files);
+        return YqlPluginForGetUsedClusters_->GetUsedClusters(queryId, std::move(userContext), queryText, settings, files);
     }
 
     TClustersResult GetClustersInfo(TQueryId queryId) override
@@ -252,7 +265,7 @@ public:
 
     TQueryResult Run(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TYsonString credentials,
         TString queryText,
@@ -263,11 +276,15 @@ public:
     {
         try {
             auto action = ExecuteModeToProto(executeMode);
-            auto data = BuildTaskData(queryId, user, queryIdentityToken, queryText, settings, credentials, files, queryType);
+            auto data = BuildTaskData(queryId, userContext, queryIdentityToken, queryText, settings, credentials, files, queryType);
             auto callback = RunTaskToCompletion(queryId, action, std::move(data), /*persist*/ true);
 
             auto snapshot = callback->GetSnapshot();
-            return TaskResultToYqlResult(snapshot.TaskResult, std::move(snapshot.Progress));
+            return TaskResultToYqlResult(
+                snapshot.TaskResult,
+                snapshot.LatestPartRevisions,
+                snapshot.LatestProgressPartRevisions,
+                snapshot.ProgressTruncatedRevision);
         } catch (const NYql::NWorkerApi::TRunTaskError& ex) {
             if (ex.GetReason() == NYql::NWorkerApi::TRunTaskError::EReason::REJECTED) {
                 THROW_ERROR_EXCEPTION(NYqlClient::EErrorCode::YqlAgentNotReady, "%v", ex.GetMessage());
@@ -282,9 +299,9 @@ public:
         }
     }
 
-    TQueryResult GetProgress(TQueryId queryId, std::optional<ui32> revision) override
+    TQueryResult GetProgress(TQueryId queryId, TProgressOptions progressOptions) override
     {
-        TTaskEventCallback::TSnapshot snapshot;
+        std::shared_ptr<TTaskEventCallback> callback;
 
         {
             TGuard guard(ActiveQueriesLock_);
@@ -294,14 +311,17 @@ public:
                     .YsonError = MessageToYtErrorYson(Format("No progress for query: %v", queryId)),
                 };
             }
-            snapshot = it->second.Callback->GetSnapshot();
+            callback = it->second.Callback;
         }
 
+        auto snapshot = callback->GetSnapshot(progressOptions.ProgressRevision);
         return TaskResultToYqlResult(
             snapshot.TaskResult,
-            std::move(snapshot.Progress),
             snapshot.LatestPartRevisions,
-            revision);
+            snapshot.LatestProgressPartRevisions,
+            snapshot.ProgressTruncatedRevision,
+            progressOptions.MainRevision,
+            progressOptions.ProgressRevision);
     }
 
     TAbortResult Abort(TQueryId queryId) override
@@ -408,20 +428,20 @@ public:
 
     TGetDeclaredParametersInfoResult GetDeclaredParametersInfo(
         TQueryId queryId,
-        TString user,
+        TUserContext userContext,
         TString queryIdentityToken,
         TString queryText,
         TYsonString settings,
         TYsonString credentials) override
     {
-        auto data = BuildTaskData(queryId, user, queryIdentityToken, queryText, settings, credentials, /*files*/ {});
+        auto data = BuildTaskData(queryId, userContext, queryIdentityToken, queryText, settings, credentials, /*files*/ {});
         auto callback = RunTaskToCompletion(
             queryId,
             NYql::NProto::ETaskAction::EXTRACT_PARAMS_META,
             std::move(data),
             /*persist*/ false);
 
-        auto taskResult = std::move(callback->GetSnapshot().TaskResult);
+        auto taskResult = callback->GetTaskResult();
         if (taskResult.GetStatus() == NYql::NProto::ETaskStatus::ERROR) {
             if (taskResult.IssuesSize() > 0) {
                 NYql::TIssues issues;
@@ -527,7 +547,7 @@ private:
 
     NYql::NProto::TTaskData BuildTaskData(
         TQueryId queryId,
-        const TString& user,
+        const TUserContext& userContext,
         const TString& queryIdentityToken,
         const TString& queryText,
         const TYsonString& settings,
@@ -542,7 +562,7 @@ private:
 
         return builder->Build(TTaskDataBuildContext{
             .QueryId = queryId,
-            .User = user,
+            .UserContext = userContext,
             .QueryText = queryText,
             .Settings = settings,
             .Credentials = credentials,

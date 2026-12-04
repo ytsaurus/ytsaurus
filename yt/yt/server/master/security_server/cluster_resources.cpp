@@ -1,5 +1,6 @@
 #include "cluster_resources.h"
 
+#include "account.h"
 #include "private.h"
 #include "cluster_resource_limits.h"
 #include "helpers.h"
@@ -10,6 +11,8 @@
 #include <yt/yt/server/master/chunk_server/medium_base.h>
 
 #include <yt/yt/server/lib/security_server/proto/security_manager.pb.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
 
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -157,29 +160,24 @@ TClusterResources::TMediaDiskSpace TClusterResources::GetPatchedDiskSpace(
     return diskSpace;
 }
 
-void TClusterResources::Save(NCellMaster::TSaveContext& context) const
+void TClusterResources::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-    Save(context, DiskSpace_);
-    Save(context, NodeCount_);
-    Save(context, ChunkCount_);
-    Save(context, TabletCount_);
-    Save(context, TabletStaticMemory_);
-    Save(context, ChunkHostCellMasterMemory_);
-    Save(context, DetailedMasterMemory_.DetailedMasterMemory());
+    PHOENIX_REGISTER_FIELD(1, DiskSpace_);
+    PHOENIX_REGISTER_FIELD(2, NodeCount_);
+    PHOENIX_REGISTER_FIELD(3, ChunkCount_);
+    PHOENIX_REGISTER_FIELD(4, TabletCount_);
+    PHOENIX_REGISTER_FIELD(5, TabletStaticMemory_);
+    PHOENIX_REGISTER_FIELD(6, ChunkHostCellMasterMemory_);
+    registrar.template PropertyField<7,
+        [] (const TThis* this_) -> const auto& {
+            return this_->DetailedMasterMemory_.MasterMemoryArray();
+        },
+        [] (TThis* this_, TDetailedMasterMemory::TMasterMemoryArray memory) {
+            this_->DetailedMasterMemory_.MasterMemoryArray() = std::move(memory);
+        }>("DetailedMasterMemory_")();
 }
 
-void TClusterResources::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-    Load(context, DiskSpace_);
-    Load(context, NodeCount_);
-    Load(context, ChunkCount_);
-    Load(context, TabletCount_);
-    Load(context, TabletStaticMemory_);
-    Load(context, ChunkHostCellMasterMemory_);
-    Load(context, DetailedMasterMemory_.DetailedMasterMemory());
-}
+PHOENIX_DEFINE_TYPE(TClusterResources);
 
 void TClusterResources::Save(NCypressServer::TSerializeNodeContext& context) const
 {
@@ -194,7 +192,7 @@ void TClusterResources::Save(NCypressServer::TSerializeNodeContext& context) con
     Save(context, TabletCount_);
     Save(context, TabletStaticMemory_);
     Save(context, ChunkHostCellMasterMemory_);
-    Save(context, DetailedMasterMemory_.DetailedMasterMemory());
+    Save(context, DetailedMasterMemory_.MasterMemoryArray());
 }
 
 void TClusterResources::Load(NCypressServer::TMaterializeNodeContext& context)
@@ -211,7 +209,7 @@ void TClusterResources::Load(NCypressServer::TMaterializeNodeContext& context)
     Load(context, TabletCount_);
     Load(context, TabletStaticMemory_);
     Load(context, ChunkHostCellMasterMemory_);
-    Load(context, DetailedMasterMemory_.DetailedMasterMemory());
+    Load(context, DetailedMasterMemory_.MasterMemoryArray());
 }
 
 bool TClusterResources::IsPersistentlyEmpty() const
@@ -384,7 +382,7 @@ namespace {
 // detailed way. #committed is only relevant iff #multicellStatistics is provided.
 void DoSerializeClusterResources(
     const TClusterResources& clusterResources,
-    const TAccountMulticellStatistics* multicellStatistics,
+    const TCellToStatistics* multicellStatistics,
     bool committed,
     TFluentMap& fluent,
     const TBootstrap* bootstrap,
@@ -541,6 +539,62 @@ void SerializeRichClusterResources(
         .EndMap();
 }
 
+static void SerializeAccountGroupResourceUsage(
+    const TAccount* account,
+    TMasterCellGroupId groupId,
+    bool committed,
+    bool recursive,
+    TFluentMap fluent,
+    const TBootstrap* bootstrap)
+{
+    const TClusterResources* clusterResources = nullptr;
+    const TCellToStatistics* multicellStatistics = nullptr;
+
+    TClusterResources nonRecursiveResourceUsage;
+    TCellToStatistics nonRecursiveMulticellStatistics;
+    bool serializePerCell = bootstrap->IsPrimaryMaster() && groupId == account->GetUniversumGroupId();
+
+    const auto& clusterStatistics = account->GetStatistics(groupId);
+
+    if (recursive) {
+        clusterResources = committed
+            ? &clusterStatistics.CommittedResourceUsage
+            : &clusterStatistics.ResourceUsage;
+        if (serializePerCell) {
+            multicellStatistics = &account->CellToStatistics();
+        }
+    } else {
+        nonRecursiveResourceUsage =
+            (committed ? clusterStatistics.CommittedResourceUsage : clusterStatistics.ResourceUsage)
+            - account->ComputeTotalChildrenResourceUsage(committed, groupId);
+        clusterResources = &nonRecursiveResourceUsage;
+        if (serializePerCell) {
+            nonRecursiveMulticellStatistics = SubtractAccountCellStatistics(
+                account->CellToStatistics(),
+                account->ComputeTotalChildrenCellStatistics());
+            multicellStatistics = &nonRecursiveMulticellStatistics;
+        }
+    }
+
+    YT_ASSERT(clusterResources);
+
+    // Zero disk space usage should nevertheless be serialized if there's a
+    // non-zero limit for that medium.
+    TCompactVector<int, 4> additionalMediumIndexes;
+    for (auto [mediumIndex, _] : account->GetResourceLimits(groupId).DiskSpace()) {
+        additionalMediumIndexes.push_back(mediumIndex);
+    }
+
+    DoSerializeClusterResources(
+        *clusterResources,
+        multicellStatistics,
+        committed,
+        fluent,
+        bootstrap,
+        /*serializeTabletResources*/ true,
+        additionalMediumIndexes);
+}
+
 void SerializeAccountClusterResourceUsage(
     const TAccount* account,
     bool committed,
@@ -548,56 +602,15 @@ void SerializeAccountClusterResourceUsage(
     NYson::IYsonConsumer* consumer,
     const TBootstrap* bootstrap)
 {
-    const TClusterResources* clusterResources = nullptr;
-    const TAccountMulticellStatistics* multicellStatistics = nullptr;
-
-    TClusterResources nonRecursiveResourceUsage;
-    TAccountMulticellStatistics nonRecursiveMulticellStatistics;
-
-    const auto& clusterStatistics = account->ClusterStatistics();
-
-    if (recursive) {
-        clusterResources = committed
-            ? &clusterStatistics.CommittedResourceUsage
-            : &clusterStatistics.ResourceUsage;
-        multicellStatistics = &account->MulticellStatistics();
-    } else {
-        nonRecursiveResourceUsage =
-            (committed ? clusterStatistics.CommittedResourceUsage : clusterStatistics.ResourceUsage)
-            - account->ComputeTotalChildrenResourceUsage(committed);
-        nonRecursiveMulticellStatistics = SubtractAccountMulticellStatistics(
-            account->MulticellStatistics(),
-            account->ComputeTotalChildrenMulticellStatistics());
-        clusterResources = &nonRecursiveResourceUsage;
-        multicellStatistics = &nonRecursiveMulticellStatistics;
-    }
-
-    YT_ASSERT(clusterResources);
-    YT_ASSERT(multicellStatistics);
-
-    auto fluent = BuildYsonFluently(consumer)
-        .BeginMap();
-
-    // Zero disk space usage should nevertheless be serialized if there's a
-    // non-zero limit for that medium.
-    TCompactVector<int, 4> additionalMediumIndexes;
-    for (auto [mediumIndex, _] : account->ClusterResourceLimits().DiskSpace()) {
-        additionalMediumIndexes.push_back(mediumIndex);
-    }
-
-    const auto& multicellManager = bootstrap->GetMulticellManager();
-    DoSerializeClusterResources(
-        *clusterResources,
-        // Secondary cells don't store statistics of other cells.
-        multicellManager->IsPrimaryMaster() ? multicellStatistics : nullptr,
-        committed,
-        fluent,
+    SerializeAccountResources(
+        consumer,
         bootstrap,
-        /*serializeTabletResources*/ true,
-        additionalMediumIndexes);
-
-    fluent
-        .EndMap();
+        [&] (auto groupId, TFluentMap fluent) {
+            SerializeAccountGroupResourceUsage(account, groupId, committed, recursive, fluent, bootstrap);
+        },
+        [&] (auto groupId) {
+            return bootstrap->IsPrimaryMaster() || account->CellGroupToStatistics().contains(groupId);
+        });
 }
 
 void DeserializeClusterResources(

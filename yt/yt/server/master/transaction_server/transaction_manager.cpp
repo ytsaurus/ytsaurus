@@ -109,6 +109,8 @@
 #include <yt/yt/core/misc/id_generator.h>
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+
 #include <yt/yt/core/rpc/response_keeper.h>
 #include <yt/yt/core/rpc/authentication_identity.h>
 
@@ -155,6 +157,17 @@ using NTransactionSupervisor::NProto::NTransactionSupervisor::TRspAbortTransacti
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::optional<TInstant> GetDeadline(const auto& ctx)
+{
+    return ctx->GetTimeout().transform([&] (TDuration timeout) -> TInstant {
+        return ctx->GetStartTime().value_or(TInstant::Now()) + timeout;
+    });
+}
+
+////////////////////////////////////////////////////////////////////////////////
 
 class TTransactionContextGuard
 {
@@ -258,6 +271,8 @@ private:
     std::optional<TSequoiaRevisionGuard> SequoiaRevisionGuard_;
 };
 
+////////////////////////////////////////////////////////////////////////////////
+
 //! When a mirrored Cypress transaction is used as a prerequisite for another
 //! transaction commit (e.g. for committing Sequoia transactions), the
 //! prerequisite check is implemented by issuing a lease from prerequisite
@@ -307,6 +322,12 @@ public:
                 }
             }
         }
+    }
+
+    void Clear()
+    {
+        TransactionToReferencedLeases_.clear();
+        LeaseToReferencingTransactions_.clear();
     }
 
     void RefLease(TTransaction* transaction, ILease* lease)
@@ -411,6 +432,8 @@ private:
     THashMap<TTransaction*, TCompactFlatSet<ILease*, 2>> TransactionToReferencedLeases_;
     THashMap<ILease*, TCompactFlatSet<TTransaction*, 4>> LeaseToReferencingTransactions_;
 };
+
+////////////////////////////////////////////////////////////////////////////////
 
 } // namespace
 
@@ -596,6 +619,9 @@ public:
         // Coordinator: TReqCommitCypressTransaction, late prepare
         // Participant: TReqCommitTransaction, commit only
         RegisterTransactionActionHandlers<NProto::TReqCommitCypressTransaction>({
+            .GenerateStrongOrderingTags = BIND_NO_PROPAGATE(
+                &TTransactionManager::GenerateStrongOrderingTagsCommitCypressTransactionInSequoia,
+                Unretained(this)),
             .Prepare = BIND_NO_PROPAGATE(
                 &TTransactionManager::HydraPrepareCommitCypressTransactionInSequoia,
                 Unretained(this)),
@@ -606,6 +632,9 @@ public:
         // TODO(kvk1920): consider renaming TReqCommitTransaction ->
         // TReqCommitForeignTransaction.
         RegisterTransactionActionHandlers<NProto::TReqCommitTransaction>({
+            .GenerateStrongOrderingTags = BIND_NO_PROPAGATE(
+                &TTransactionManager::GenerateStrongOrderingTagsCommitTransactionInSequoia,
+                Unretained(this)),
             .Commit = BIND_NO_PROPAGATE(
                 &TTransactionManager::HydraCommitCommitForeignTransactionInSequoia,
                 Unretained(this)),
@@ -883,6 +912,8 @@ public:
 
         const auto& objectManager = Bootstrap_->GetObjectManager();
         auto transactionId = objectManager->GenerateId(transactionObjectType, hintId);
+
+        MaybeLogMirroredTransactionReplicationDestination(transactionId, replicatedToCellTags);
 
         auto transactionHolder = TPoolAllocator::New<TTransaction>(transactionId);
         // COMPAT(shakurov): this is a hotfix. Replace TryInsert with Insert and remove TryInsert altogether.
@@ -1341,7 +1372,7 @@ public:
 
         TTransactionContextGuard guard(Bootstrap_, transaction, /*commitTimestamp*/ std::nullopt);
         TransactionAborted_.Fire(transaction);
-        RunAbortTransactionActions(transaction, options, /*requireLegacyBehavior*/ false);
+        RunAbortTransactionActions(transaction, options);
 
         const auto& objectManager = Bootstrap_->GetObjectManager();
         for (const auto& entry : transaction->ExportedObjects()) {
@@ -1828,11 +1859,13 @@ public:
                     return multicellManager->FindMasterChannel(cellTag, EPeerKind::Leader);
                 })));
 
+            const auto& sequoiaManagerConfig = Bootstrap_->GetConfigManager()->GetConfig()->SequoiaManager;
             asyncResults.push_back(RunTransactionReplicationSession(
                 /*syncWithUpstream*/ false,
                 Bootstrap_,
                 leaseAgnosticPrerequisiteTransactionIds,
-                IsMirroringToSequoiaEnabled()));
+                IsMirroringToSequoiaEnabled(),
+                sequoiaManagerConfig->ReplicateCypressTransactionsViaSeparateSequoiaTransactionPerCoordinator));
         }
 
         if (!cellIdsToSyncWith.empty()) {
@@ -1910,6 +1943,10 @@ public:
 
         MaybeValidateWritePermission(transaction);
 
+        if (!persistent && !options.PrerequisiteTransactionIds.empty()) {
+            THROW_ERROR_EXCEPTION("Prerequisite transactions are not supported for a transient transaction commit");
+        }
+
         auto state = transaction->GetState(persistent);
         YT_VERIFY(state == ETransactionState::Active);
 
@@ -1923,8 +1960,13 @@ public:
 
         try {
             const auto& leaseManager = Bootstrap_->GetLeaseManager();
+            // RefLease crashes if the same lease is referenced twice.
+            THashSet<TTransactionId> referencedPrerequisiteTransactionIds;
             for (auto prerequisiteTransactionId : options.PrerequisiteTransactionIds) {
                 if (IsCypressTransactionMirroredToSequoia(prerequisiteTransactionId)) {
+                    if (!referencedPrerequisiteTransactionIds.insert(prerequisiteTransactionId).second) {
+                        continue;
+                    }
                     if (auto* lease = leaseManager->FindLease(prerequisiteTransactionId)) {
                         LeasePersistentReferenceTracker_.RefLease(transaction, lease); // May throw on inactive lease.
                     } else {
@@ -2038,6 +2080,22 @@ public:
 
         YT_TLOG_DEBUG("Transaction abort prepared")
             .With("TransactionId", transaction->GetId());
+    }
+
+    THashSet<std::string> GenerateStrongOrderingTags(TTransactionId transactionId) override
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        auto* transaction = FindTransaction(transactionId);
+        if (!IsObjectAlive(transaction)) {
+            YT_TLOG_DEBUG("Cannot fetch strong ordering tags; no such Sequoia transaction")
+                .With("TransactionId", transactionId)
+                .With("CellTag", Bootstrap_->GetCellTag());
+
+            return {};
+        }
+
+        return TTransactionManagerBase::GenerateStrongOrderingTags(transaction);
     }
 
     void CommitTransaction(
@@ -2278,7 +2336,7 @@ public:
                     .AsyncVia(EpochAutomatonInvoker_));
         }
 
-        context->ReplyFrom(responseFuture);
+        context->ReplyFrom(responseFuture.WithDeadline(GetDeadline(context)));
     }
 
     // COMPAT(h0pless): Remove this after CTxS will be used by clients to manipulate Cypress transactions.
@@ -2350,7 +2408,7 @@ public:
                     .AsyncVia(EpochAutomatonInvoker_));
         }
 
-        context->ReplyFrom(responseFuture);
+        context->ReplyFrom(responseFuture.WithDeadline(GetDeadline(context)));
         return true;
     }
 
@@ -2495,11 +2553,13 @@ public:
 
         auto mutation = CreateMutation(HydraManager_, request);
         mutation->SetMutationId(context->GetMutationId(), context->IsRetry());
+
         context->ReplyFrom(DoAbortTransaction(
             std::move(mutation),
             transaction,
             force,
-            context->GetAuthenticationIdentity()));
+            context->GetAuthenticationIdentity())
+            .WithDeadline(GetDeadline(context)));
     }
 
     // COMPAT(h0pless): Remove this after CTxS will be used by clients to manipulate Cypress transactions.
@@ -2536,7 +2596,8 @@ public:
             std::move(mutation),
             transaction,
             force,
-            context->GetAuthenticationIdentity()));
+            context->GetAuthenticationIdentity())
+            .WithDeadline(GetDeadline(context)));
         return true;
     }
 
@@ -2658,11 +2719,13 @@ private:
         TTimestamp Timestamp = NullTimestamp;
         i64 RefCount = 1;
 
-        void Persist(const NCellMaster::TPersistenceContext& context)
+        using TSaveContext = NCellMaster::TSaveContext;
+        using TLoadContext = NCellMaster::TLoadContext;
+
+        PHOENIX_DECLARE_TYPE(TTimestampHolder, 0x743671ec)
         {
-            using ::NYT::Persist;
-            Persist(context, Timestamp);
-            Persist(context, RefCount);
+            PHOENIX_REGISTER_FIELD(1, Timestamp);
+            PHOENIX_REGISTER_FIELD(2, RefCount);
         }
     };
 
@@ -2992,6 +3055,38 @@ private:
         PrepareTransactionCommit(transactionId, options);
     }
 
+    THashSet<std::string> GenerateStrongOrderingTagsForTransactionCommit(auto* request)
+    {
+        YT_VERIFY(HasHydraContext());
+
+        const auto& config = Bootstrap_->GetConfigManager()->GetConfig();
+        if (!config->SequoiaManager->UseFineGrainedOrderingTags) {
+            return {};
+        }
+
+        auto transactionId = FromProto<TTransactionId>(request->transaction_id());
+        YT_VERIFY(IsCypressTransactionMirroredToSequoia(transactionId));
+
+        auto* transaction = FindTransaction(transactionId);
+        if (!IsObjectAlive(transaction)) {
+            return {};
+        }
+
+        THashSet<std::string> tags;
+        for (const auto& branchedNode : transaction->BranchedNodes()) {
+            tags.insert(ToString(branchedNode->GetId()));
+        }
+
+        return tags;
+    }
+
+    THashSet<std::string> GenerateStrongOrderingTagsCommitTransactionInSequoia(
+        TTransaction* /*sequoiaTransaction*/,
+        NProto::TReqCommitTransaction* request)
+    {
+        return GenerateStrongOrderingTagsForTransactionCommit(request);
+    }
+
     void HydraCommitCommitForeignTransactionInSequoia(
         TTransaction* /*sequoiaTransaction*/,
         NProto::TReqCommitTransaction* request,
@@ -3080,6 +3175,13 @@ private:
 
             throw;
         }
+    }
+
+    THashSet<std::string> GenerateStrongOrderingTagsCommitCypressTransactionInSequoia(
+        TTransaction* /*sequoiaTransaction*/,
+        NProto::TReqCommitCypressTransaction* request)
+    {
+        return GenerateStrongOrderingTagsForTransactionCommit(request);
     }
 
     void HydraCommitCommitCypressTransactionInSequoia(
@@ -3275,7 +3377,24 @@ private:
         for (const auto& protoTransactionId : request->transaction_ids()) {
             auto transactionId = FromProto<TTransactionId>(protoTransactionId);
             YT_VERIFY(CellTagFromId(transactionId) == Bootstrap_->GetCellTag());
-            auto* transaction = FindTransaction(transactionId);
+
+            bool externalize = false;
+            if (GetDynamicConfig()->EnableLazyTransactionExternalization) {
+                if (IsExternalizedTransactionType(TypeFromId(transactionId))) {
+                    externalize = true;
+                }
+            } else {
+                YT_TLOG_DEBUG_IF(
+                    IsExternalizedTransactionType(TypeFromId(transactionId)),
+                    "Lazy transaction externalization is disabled but someone requested it")
+                    .With("TransactionId", transactionId)
+                    .WithIf(
+                        static_cast<bool>(context),
+                        "RequestId",
+                        YT_LAZY(context->GetRequestId()));
+            }
+
+            auto* transaction = FindTransaction(externalize ? OriginalFromExternalizedTransactionId(transactionId) : transactionId);
 
             if (!IsObjectAlive(transaction)) {
                 NProto::TReqNoteNoSuchTransaction noSuchTransactionRequest;
@@ -3287,16 +3406,24 @@ private:
                 continue;
             }
 
-            YT_VERIFY(transaction->IsNative());
-
-            if (transaction->IsReplicatedToCell(destinationCellTag)) {
-                skippedTransactionIds.push_back(transactionId);
-                // Don't post anything.
-                continue;
+            if (externalize) {
+                if (transaction->IsExternalizedToCell(destinationCellTag)) {
+                    skippedTransactionIds.push_back(transactionId);
+                    // Don't post anything.
+                    continue;
+                }
+                ExternalizeTransaction(transaction, {destinationCellTag});
+                YT_VERIFY(transaction->IsExternalizedToCell(destinationCellTag));
+            } else {
+                if (transaction->IsReplicatedToCell(destinationCellTag)) {
+                    skippedTransactionIds.push_back(transactionId);
+                    // Don't post anything.
+                    continue;
+                }
+                MaybeLogMirroredTransactionReplicationDestination(transactionId, {destinationCellTag});
+                ReplicateTransaction(transaction, {destinationCellTag});
+                YT_VERIFY(transaction->IsReplicatedToCell(destinationCellTag));
             }
-
-            ReplicateTransaction(transaction, {destinationCellTag});
-            YT_VERIFY(transaction->IsReplicatedToCell(destinationCellTag));
 
             postedTransactionIds.push_back(transactionId);
         }
@@ -3439,9 +3566,10 @@ private:
         auto* transaction = GetTransactionOrThrow(transactionId);
         auto& bulkInsertState = transaction->BulkInsertState();
 
+        THashSet<TTableId> tableIdsSet;
         for (const auto& [externalCellTag, tableIds] : lockableDynamicTablesToAdd) {
             for (auto tableId : tableIds) {
-                if (bulkInsertState.HasConflict(tableId)) {
+                if (bulkInsertState.HasConflict(tableId) || !tableIdsSet.insert(tableId).second) {
                     THROW_ERROR_EXCEPTION("Duplicate lockable dynamic table")
                         .With("transaction_id", transactionId)
                         .With("topmost_transaction_id", transaction->GetTopmostTransaction()->GetId())
@@ -3564,10 +3692,12 @@ private:
                     }
                     auto* cellLeaseTransactionIds = FindCellLeaseTransactionIds(cellId);
                     if (!cellLeaseTransactionIds) {
-                        THROW_ERROR_EXCEPTION("Requested to revoke leases from missing cell")
-                            .With("transaction_id", transaction->GetId())
-                            .With("cell_id", cellId)
-                            .With("cell_type", cellType);
+                        if (!GetDynamicConfig()->IgnoreMissingLeaseCellsOnForcedTransactionAbort) {
+                            THROW_ERROR_EXCEPTION("Requested to revoke leases from missing cell")
+                                .With("transaction_id", transaction->GetId())
+                                .With("cell_id", cellId)
+                                .With("cell_type", cellType);
+                        }
                     }
                     UnregisterTransactionLease(transaction, cellId, cellLeaseTransactionIds);
                 }
@@ -3978,13 +4108,18 @@ private:
     {
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
         YT_VERIFY(HasHydraContext());
-        YT_VERIFY(cellLeaseTransactionIds);
 
         if (!transaction->LeaseCellIds().erase(cellId)) {
             return false;
         }
 
-        EraseOrCrash(*cellLeaseTransactionIds, transaction->GetId());
+        if (cellLeaseTransactionIds) {
+            EraseOrCrash(*cellLeaseTransactionIds, transaction->GetId());
+        } else {
+            YT_LOG_ALERT("Unregistering transaction lease for a missing cell (TransactionId: %v, MissingCellId: %v)",
+                GetObjectId(transaction),
+                cellId);
+        }
 
         auto discountTransactionLease = [&] (TTransaction* transaction) {
             transaction->SetSuccessorTransactionLeaseCount(
@@ -4320,6 +4455,8 @@ private:
 
         StuckTransactions_.clear();
         ClearBarriers();
+        LeasePersistentReferenceTracker_.Clear();
+        BoomerangTracker_->Clear();
     }
 
     void OnStartLeading() override
@@ -4870,7 +5007,7 @@ private:
         }
 
         auto userId = transaction->GetInitiatorId();
-        auto it = UserIdToActiveTransactionCount_.insert({userId, 0}).first;
+        auto it = UserIdToActiveTransactionCount_.emplace(userId, 0).first;
         if (--it->second < 0) {
             YT_TLOG_ALERT("User active transaction count went negative and was reset to zero")
                 .With("UserId", userId)
@@ -4943,9 +5080,43 @@ private:
 
         FlushUserActiveTransactionCountAlertThresholdExceededReports();
     }
+
+    void MaybeLogMirroredTransactionReplicationDestination(TTransactionId transactionId, const TCellTagSet& destinationCellTags)
+    {
+        if (!IsCypressTransactionMirroredToSequoia(transactionId) || destinationCellTags.empty()) {
+            return;
+        }
+
+        constexpr static auto AllowedRoles =
+            EMasterCellRoles::CypressNodeHost |
+            EMasterCellRoles::SequoiaNodeHost |
+            EMasterCellRoles::TransactionCoordinator |
+            EMasterCellRoles::ExTransactionCoordinator;
+
+        const auto& multicellManager = Bootstrap_->GetMulticellManager();
+
+        TCellTagSet unexpectedCellTags;
+        for (auto cellTag : destinationCellTags) {
+            auto roles = multicellManager->GetMasterCellRoles(cellTag);
+            if (Any(roles & AllowedRoles)) {
+                continue;
+            }
+
+            unexpectedCellTags.insert(cellTag);
+        }
+
+        YT_TLOG_TRACE_IF(!unexpectedCellTags.empty(),
+            "Starting mirrored Cypress transaction with replication to master cells with unexpected roles")
+            .With("TransactionId", transactionId)
+            .With("UnexpectedCellTags", unexpectedCellTags);
+    }
 };
 
 DEFINE_ENTITY_MAP_ACCESSORS(TTransactionManager, Transaction, TTransaction, TransactionMap_);
+
+////////////////////////////////////////////////////////////////////////////////
+
+PHOENIX_DEFINE_TYPE(TTransactionManager::TTimestampHolder);
 
 ////////////////////////////////////////////////////////////////////////////////
 

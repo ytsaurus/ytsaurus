@@ -34,16 +34,19 @@
 #include "virtual.h"
 
 #include <yt/yt/server/master/cell_master/bootstrap.h>
+#include <yt/yt/server/master/cell_master/config.h>
 #include <yt/yt/server/master/cell_master/config_manager.h>
 #include <yt/yt/server/master/cell_master/cypress_integration.h>
-#include <yt/yt/server/master/cell_server/cypress_integration.h>
 #include <yt/yt/server/master/cell_master/hydra_facade.h>
 #include <yt/yt/server/master/cell_master/multicell_manager.h>
 
 #include <yt/yt/server/master/cell_server/cell_map_type_handler.h>
+#include <yt/yt/server/master/cell_server/cypress_integration.h>
 
 #include <yt/yt/server/master/chunk_server/chunk_manager.h>
 #include <yt/yt/server/master/chunk_server/cypress_integration.h>
+
+#include <yt/yt/server/master/cypress_server/proto/cypress_manager.pb.h>
 
 #include <yt/yt/server/master/file_server/file_node_type_handler.h>
 
@@ -73,6 +76,7 @@
 #include <yt/yt/server/master/security_server/security_manager.h>
 #include <yt/yt/server/master/security_server/user.h>
 
+#include <yt/yt/server/master/sequoia_server/config.h>
 #include <yt/yt/server/master/sequoia_server/context.h>
 #include <yt/yt/server/master/sequoia_server/prelock_tracker.h>
 
@@ -96,6 +100,7 @@
 #include <yt/yt/server/lib/cellar_agent/helpers.h>
 
 #include <yt/yt/server/lib/hydra/hydra_context.h>
+#include <yt/yt/server/lib/hydra/mutation.h>
 
 #include <yt/yt/server/lib/misc/interned_attributes.h>
 
@@ -501,6 +506,10 @@ public:
             externalCellTag = NotReplicatedCellTagSentinel;
         }
 
+        if (isExternalizable && IsSequoiaId(hintId) && !external) {
+            THROW_ERROR_EXCEPTION("Sequoia chunk owners cannot be non-external");
+        }
+
         if (externalCellTag == multicellManager->GetPrimaryCellTag()) {
             THROW_ERROR_EXCEPTION("Cannot place externalizable nodes at primary cell");
         }
@@ -724,7 +733,7 @@ public:
 
     void RegisterMovedIndex(TSecondaryIndex* source, TTableNode* clonedTrunkNode, bool isIndexTable) override
     {
-        auto [it, inserted] = ClonedSecondaryIndices_.insert({source, {}});
+        auto [it, inserted] = ClonedSecondaryIndices_.emplace(source, TClonedSecondaryIndexState{});
 
         if (isIndexTable) {
             it->second.ClonedIndexTable = clonedTrunkNode;
@@ -755,13 +764,15 @@ public:
 
         for (auto it : GetIteratorsSortedByKey(ClonedSecondaryIndices_)) {
             const auto& [sourceSecondaryIndex, state] = *it;
-            YT_LOG_ALERT_AND_THROW_UNLESS(state.SourceIndexedTable,
-                "Source indexed table missing during index move validation (SecondaryIndexId: %v)",
-                sourceSecondaryIndex->GetId());
+            YT_TLOG_ALERT_AND_THROW_UNLESS(
+                state.SourceIndexedTable,
+                "Source indexed table missing during index move validation")
+                .With("SecondaryIndexId", sourceSecondaryIndex->GetId());
 
-            YT_LOG_ALERT_AND_THROW_UNLESS(state.SourceIndexTable,
-                "Source index table missing during index move validation (SecondaryIndexId: %v)",
-                sourceSecondaryIndex->GetId());
+            YT_TLOG_ALERT_AND_THROW_UNLESS(
+                state.SourceIndexTable,
+                "Source index table missing during index move validation")
+                .With("SecondaryIndexId", sourceSecondaryIndex->GetId());
 
             tableManager->ValidateSecondaryIndexCreationAndGetTables(
                 sourceSecondaryIndex->GetKind(),
@@ -829,10 +840,10 @@ private:
 
     struct TClonedSecondaryIndexState
     {
-        TTableNode* ClonedIndexedTable = {};
-        TTableNode* ClonedIndexTable = {};
-        TTableNode* SourceIndexedTable = {};
-        TTableNode* SourceIndexTable = {};
+        TTableNode* ClonedIndexedTable = nullptr;
+        TTableNode* ClonedIndexTable = nullptr;
+        TTableNode* SourceIndexedTable = nullptr;
+        TTableNode* SourceIndexTable = nullptr;
     };
     THashMap<TSecondaryIndex*, TClonedSecondaryIndexState> ClonedSecondaryIndices_;
 
@@ -844,7 +855,6 @@ private:
         TCellTagSet ExternalCellTags;
     };
     std::vector<TCreatedExternalObject> CreatedExternalObjects_;
-
 
     void RegisterCreatedNode(TCypressNode* trunkNode)
     {
@@ -1208,7 +1218,7 @@ private:
                 auto result = std::accumulate(resourceUsage.begin(), resourceUsage.end(), LocalCellResourceUsage_);
 
                 TStringStream output;
-                TYsonWriter writer(&output, EYsonFormat::Binary);
+                TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
                 SerializeRichClusterResources(result, &writer, Bootstrap_);
                 writer.Flush();
                 Promise_.Set(TYsonString(output.Str()));
@@ -1372,6 +1382,7 @@ public:
 
         RegisterMethod(BIND_NO_PROPAGATE(&TCypressManager::HydraUpdateAccessStatistics, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TCypressManager::HydraTouchNodes, Unretained(this)));
+        RegisterMethod(BIND_NO_PROPAGATE(&TCypressManager::HydraEnqueueSymlinksToSequoia, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TCypressManager::HydraCreateForeignNode, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TCypressManager::HydraCloneForeignNode, Unretained(this)));
         RegisterMethod(BIND_NO_PROPAGATE(&TCypressManager::HydraLockForeignNode, Unretained(this)));
@@ -1952,7 +1963,10 @@ public:
                 THROW_ERROR std::move(error).Error;
             });
 
-        if (IsLockRedundant(trunkNode, transaction, request)) {
+        auto enableRecursiveNodeRemovalLocking = GetDynamicConfig()->EnableRecursiveNodeRemovalLocking;
+        if ((!transaction || !recursive || !enableRecursiveNodeRemovalLocking) &&
+            IsLockRedundant(trunkNode, transaction, request))
+        {
             return GetVersionedNode(trunkNode, transaction);
         }
 
@@ -2046,6 +2060,12 @@ public:
             }
         }
 
+        // Local unbranching may release the last reference and post foreign object removal.
+        // Post the foreign unlock first so that the foreign snapshot reference is released before removal.
+        if (trunkNode->IsExternal()) {
+            PostUnlockForeignNodeRequest(trunkNode, transaction, explicitOnly);
+        }
+
         // Again, the order is crucial: first unbranch (or update) nodes, then destroy locks.
 
         if (strongestLockModeBefore != strongestLockModeAfter) {
@@ -2053,10 +2073,6 @@ public:
         }
 
         RemoveTransactionNodeLocks(trunkNode, transaction, explicitOnly);
-
-        if (trunkNode->IsExternal()) {
-            PostUnlockForeignNodeRequest(trunkNode, transaction, explicitOnly);
-        }
 
         YT_TLOG_DEBUG("Node explicitly unlocked")
             .With("NodeId", trunkNode->GetId())
@@ -2411,7 +2427,8 @@ public:
             [&] (TCheckLockErrorConflict error) -> TCreateLockResult {
                 // Should we wait?
                 if (!waitable ||
-                    error.Error.GetCode() == NSequoiaClient::EErrorCode::SequoiaRetriableError) // TODO(ivpiskarev): remove after YT-28954.
+                    (!GetDynamicConfig()->CheckPendingLocksAfterPrelockRelease &&
+                        error.Error.GetCode() == NSequoiaClient::EErrorCode::SequoiaRetriableError))
                 {
                     THROW_ERROR std::move(error).Error;
                 }
@@ -3868,8 +3885,15 @@ private:
     {
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
 
+        YT_VERIFY(transaction->NestedTransactions().empty());
+
+        const auto& prelockTracker = Bootstrap_->GetPrelockTracker();
+        auto unlockedNodes = prelockTracker->OnTransactionFinished(transaction);
+
         MergeBranchedNodes(transaction);
         ReleaseLocks(transaction, transaction->GetParent());
+
+        CheckPendingLocksAfterPrelocksRelease(std::move(unlockedNodes));
     }
 
     void OnTransactionAborted(TTransaction* transaction)
@@ -3878,12 +3902,30 @@ private:
 
         YT_VERIFY(transaction->NestedTransactions().empty());
 
+        const auto& prelockTracker = Bootstrap_->GetPrelockTracker();
+        auto unlockedNodes = prelockTracker->OnTransactionFinished(transaction);
+
         RemoveBranchedNodes(transaction);
         ReleaseLocks(transaction, false);
+
+        CheckPendingLocksAfterPrelocksRelease(std::move(unlockedNodes));
     }
 
+    void CheckPendingLocksAfterPrelocksRelease(TCompactVector<TNodeId, 8> unlockedNodes)
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
 
+        if (!GetDynamicConfig()->CheckPendingLocksAfterPrelockRelease) {
+            return;
+        }
 
+        SortUnique(unlockedNodes);
+        for (auto nodeId : unlockedNodes) {
+            if (auto* trunkNode = FindNode(TVersionedNodeId(nodeId))) {
+                CheckPendingLocks(trunkNode);
+            }
+        }
+    }
 
     template <NMpl::CInvocable<void(TCypressNode*)> TDoCheck, NMpl::CInvocable<bool()> TIsCheckFinished>
     struct TCheckSubtreeTrunkNodesTraverser
@@ -5140,6 +5182,70 @@ private:
         securityManager->ValidatePermission(schema, EPermission::Create);
     }
 
+    void HydraEnqueueSymlinksToSequoia(NProto::TReqEnqueueSymlinksToSequoia* /*request*/)
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        const auto& config = GetDynamicConfig();
+        if (!config->EnableSymlinkBackfill) {
+            return;
+        }
+
+        if (!Bootstrap_->GetConfigManager()->GetConfig()->SequoiaManager->EnableGroundUpdateQueues) {
+            YT_TLOG_ALERT("Cannot backfill Cypress symlinks while ground update queues are disabled");
+            return;
+        }
+
+        std::vector<TVersionedNodeId> linkIds;
+        for (auto [nodeId, node] : NodeMap_) {
+            // Snapshot branches must not introduce path mappings for their transaction.
+            if (node->GetType() != EObjectType::Link ||
+                !IsObjectAlive(node->GetTrunkNode()) ||
+                !node->GetReachable() ||
+                node->GetLockMode() == ELockMode::Snapshot)
+            {
+                continue;
+            }
+
+            linkIds.push_back(nodeId);
+            if (std::ssize(linkIds) > config->SymlinkBackfillMaxLinkCount) {
+                YT_TLOG_ALERT("Cannot backfill Cypress symlinks: candidate link count exceeds the limit")
+                    .With("LinkCountLimit", config->SymlinkBackfillMaxLinkCount);
+                return;
+            }
+        }
+
+        std::sort(linkIds.begin(), linkIds.end());
+
+        int linkCount = 0;
+        for (auto nodeId : linkIds) {
+            auto* node = GetNode(nodeId)->As<TLinkNode>();
+            if (!node->ImmutableSequoiaProperties()) {
+                // When a reachable node is branched, it does not produce new resolve rows.
+                if (!node->IsTrunk() && node->GetOriginator()->GetReachable()) {
+                    continue;
+                }
+
+                auto pathRootType = EPathRootType::Other;
+                auto path = GetNodePath(node->GetTrunkNode(), node->GetTransaction(), &pathRootType);
+                if (pathRootType != EPathRootType::RootNode && pathRootType != EPathRootType::PortalExit) {
+                    continue;
+                }
+
+                node->ImmutableSequoiaProperties() = std::make_unique<TCypressNode::TImmutableSequoiaProperties>(
+                    NYPath::DirNameAndBaseName(path).second,
+                    path,
+                    node->GetParent()->GetId());
+            }
+
+            EnqueueCypressLinkResolveRows(Bootstrap_, node);
+            ++linkCount;
+        }
+
+        YT_TLOG_INFO("Cypress symlink resolve rows enqueued")
+            .With("LinkCount", linkCount);
+    }
+
     void HydraUpdateAccessStatistics(NProto::TReqUpdateAccessStatistics* request) noexcept
     {
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
@@ -5658,10 +5764,27 @@ private:
         return configManager->GetConfig()->CypressManager;
     }
 
-    void OnDynamicConfigChanged(TDynamicClusterConfigPtr /*oldConfig*/)
+    void OnDynamicConfigChanged(TDynamicClusterConfigPtr oldConfig)
     {
+        const auto& config = GetDynamicConfig();
         RecursiveResourceUsageCache_->SetExpirationTimeout(
-            GetDynamicConfig()->RecursiveResourceUsageCacheExpirationTimeout);
+            config->RecursiveResourceUsageCacheExpirationTimeout);
+
+        if (IsActiveLeader() &&
+            !oldConfig->CypressManager->EnableSymlinkBackfill &&
+            config->EnableSymlinkBackfill)
+        {
+            YT_UNUSED_FUTURE(CreateMutation(
+                Bootstrap_->GetHydraFacade()->GetHydraManager(),
+                NProto::TReqEnqueueSymlinksToSequoia{})
+                ->CommitAndLog(Logger()));
+        }
+
+        if (oldConfig->CypressManager->CheckPendingLocksAfterPrelockRelease &&
+            !GetDynamicConfig()->CheckPendingLocksAfterPrelockRelease)
+        {
+            YT_TLOG_ALERT("Some pending locks waiting on prelocks may never become acquired");
+        }
     }
 };
 

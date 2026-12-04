@@ -2,20 +2,7 @@
 
 #include "public.h"
 
-#include <yt/yt/server/master/object_server/object.h>
-
-#include <yt/yt/server/master/security_server/acl.h>
-
-#include <yt/yt/server/master/cell_master/public.h>
-#include <yt/yt/server/master/cell_master/serialize.h>
-
 #include <yt/yt/server/master/cell_server/cell_bundle.h>
-
-#include <yt/yt/core/misc/arithmetic_formula.h>
-
-#include <yt/yt/core/profiling/public.h>
-
-#include <library/cpp/yt/memory/ref_tracked.h>
 
 namespace NYT::NChaosServer {
 
@@ -35,8 +22,8 @@ public:
 
     void RemoveMetadataCell(TChaosCell* cell);
 
-    void Save(NCellMaster::TSaveContext& context) const override;
-    void Load(NCellMaster::TLoadContext& context) override;
+private:
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TChaosCellBundle, 0xf589a066);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TChaosCellBundle)

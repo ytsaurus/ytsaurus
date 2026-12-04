@@ -53,8 +53,9 @@ public:
             Logger))
     {
         TNbdProfilerCounters::Get()->GetCounter(
-            TNbdProfilerCounters::MakeTagSet(SensorTag_), "/device/created")
-                .Increment(1);
+            TNbdProfilerCounters::MakeTagSet(SensorTag_),
+            "/device/created")
+            .Increment(1);
 
         YT_TLOG_INFO("Created chunk block device")
             .With("Size", Config_->Size)
@@ -64,8 +65,9 @@ public:
     ~TChunkBlockDevice()
     {
         TNbdProfilerCounters::Get()->GetCounter(
-            TNbdProfilerCounters::MakeTagSet(SensorTag_), "/device/removed")
-                .Increment(1);
+            TNbdProfilerCounters::MakeTagSet(SensorTag_),
+            "/device/removed")
+            .Increment(1);
 
         YT_TLOG_INFO("Destructing chunk block device")
             .With("Size", Config_->Size)

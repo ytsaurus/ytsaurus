@@ -49,7 +49,7 @@ bool TBaseCompositeElement::ShouldDistributeFreeVolumeAmongChildren() const
     return false;
 }
 
-bool TBaseCompositeElement::ShouldComputePromisedGuaranteeFairShare() const
+bool TBaseCompositeElement::IsPromisedGuaranteeFairShareComputationEnabled() const
 {
     return false;
 }

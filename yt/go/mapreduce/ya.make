@@ -7,6 +7,7 @@ SRCS(
     client_options.go
     crypto.go
     debug.go
+    file_locks.go
     io.go
     job.go
     job_state.go
@@ -40,6 +41,7 @@ ENDIF()
 
 GO_TEST_SRCS(
     client_test.go
+    cross_cluster_prepare_test.go
     io_test.go
     main_test.go
     prepare_test.go

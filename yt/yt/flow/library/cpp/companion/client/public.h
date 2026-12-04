@@ -8,7 +8,14 @@ namespace NYT::NFlow::NCompanion {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+inline constexpr size_t MaxCompanionBatchRpcSize = 1_GB;
+
 struct TExtenedMessage;
+
+DEFINE_ENUM(ECompanionTransport,
+    ((Grpc)  (0))
+    ((YTRpc) (1) ("YtRpc"))
+);
 
 DEFINE_ENUM(ECompanionComputationType,
     ((Source)       (0))

@@ -40,6 +40,8 @@
 
 #include <yt/yt/core/yson/string.h>
 
+#include <library/cpp/yt/memory/non_null_ptr.h>
+
 namespace NYT::NExecNode {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -174,7 +176,12 @@ public:
 
     const NJobAgent::TArtifactStatistics& GetArtifactStatistics() const;
 
+    bool HasJobProxyStatistics() const;
     NYson::TYsonString GetStatistics() const;
+    NYson::TYsonString GetStatisticsForHeartbeat(NControllerAgent::EJobStatisticsWireFlags wireFlags) const;
+    void FillStatisticsForHeartbeat(
+        TNonNullPtr<NControllerAgent::NProto::TJobStatus> status,
+        NControllerAgent::EJobStatisticsWireFlags wireFlags) const;
     NChunkClient::NProto::TDataStatistics GetTotalInputDataStatistics() const;
     std::vector<NChunkClient::NProto::TDataStatistics> GetOutputDataStatistics() const;
 
@@ -184,9 +191,10 @@ public:
 
     void UpdateUserJobMonitoring();
 
-    void SetStatistics(const NYson::TYsonString& statisticsYson);
-    void SetTotalInputDataStatistics(NChunkClient::NProto::TDataStatistics dataStatistics);
-    void SetOutputDataStatistics(std::vector<NChunkClient::NProto::TDataStatistics> dataStatistics);
+    void SetStatistics(
+        const NYson::TYsonString& statisticsYson,
+        NChunkClient::NProto::TDataStatistics inputDataStatistics,
+        std::vector<NChunkClient::NProto::TDataStatistics> outputDataStatistics);
 
     TBriefJobInfo GetBriefInfo() const;
     NYTree::IYPathServicePtr GetOrchidService();
@@ -281,6 +289,9 @@ public:
 
     bool HasUserJobSpec() const noexcept;
 
+    //! Requires the filesystem description to be configured from the job spec.
+    bool HasRootVolumeLayers() const;
+
 private:
     DECLARE_THREAD_AFFINITY_SLOT(JobThread);
 
@@ -339,6 +350,8 @@ private:
     std::optional<NJobAgent::TJobProfile> JobProxyPeakMemoryProfile_;
     NControllerAgent::TCoreInfos CoreInfos_;
 
+    bool FailRequested_ = false;
+
     bool InterruptionRequested_ = false;
     NConcurrency::TDelayedExecutorCookie InterruptionTimeoutCookie_;
     TInstant InterruptionDeadline_;
@@ -346,6 +359,16 @@ private:
     bool GracefulAbortRequested_ = false;
 
     NYson::TYsonString StatisticsYson_ = NYson::TYsonString(TStringBuf("{}"));
+    NYson::TYsonString StatisticsWithoutDataYson_ = NYson::TYsonString(TStringBuf("{}"));
+    mutable NYson::TYsonString CompactStatisticsYson_;
+    mutable NYson::TYsonString CompactStatisticsWithoutDataYson_;
+    bool HasJobProxyStatistics_ = false;
+    //! Data statistics included in the full StatisticsYson_.
+    //! Output statistics cover the first FullYsonOutputTableCount_ tables.
+    bool HasInputDataStatisticsInFullYson_ = false;
+    int FullYsonOutputTableCount_ = 0;
+    //! Captured from the configuration passed to job proxy.
+    std::optional<int> StatisticsOutputTableCountLimit_;
 
     using TGpuStatisticsWithUpdateTime = std::pair<TGpuStatistics, std::optional<TInstant>>;
     std::vector<TGpuStatisticsWithUpdateTime> GpuStatistics_;
@@ -574,7 +597,7 @@ private:
 
     TNetworkAttributes BuildNetworkAttributes(NControllerAgent::TNetworkProject networkProject) const;
 
-    TArtifactDownloadOptions MakeArtifactDownloadOptions();
+    TArtifactDownloadContext MakeArtifactDownloadContext();
 
     // Start async artifacts download.
     TFuture<std::vector<TArtifactPtr>> DownloadArtifacts();
@@ -599,10 +622,9 @@ private:
 
     void UpdateIOStatistics(const TStatistics& statistics);
 
-    void UpdateArtifactStatistics(
+    void UpdateFileArtifactStatistics(
         i64 compressedDataSize,
-        bool cacheHit,
-        bool isLayer);
+        ECacheEventType cacheEventType);
 
     std::vector<TShellCommandConfigPtr> GetSetupCommands();
 
@@ -645,6 +667,10 @@ private:
     void Finalize(EJobState finalState, TError error);
 
     void OnJobFinalized();
+
+    bool HasInput() const;
+
+    void UpdateStatisticsYson(TStatistics statisticsWithoutData);
 
     void DeduceAndSetFinishedJobState();
 

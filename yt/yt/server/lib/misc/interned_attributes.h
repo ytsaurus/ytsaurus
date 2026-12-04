@@ -16,6 +16,7 @@
     XX(AccountResourceUsageLeaseIds, account_resource_usage_lease_ids) \
     XX(AccountStatistics, account_statistics) \
     XX(Acl, acl) \
+    XX(AcquirePrelock, acquire_prelock) \
     XX(AcquisitionTime, acquisition_time) \
     XX(ActionId, action_id) \
     XX(ActionIds, action_ids) \
@@ -161,6 +162,7 @@
     XX(DesiredTabletCount, desired_tablet_count) \
     XX(DesiredTabletSize, desired_tablet_size) \
     XX(DestroyedChunkReplicaCount, destroyed_chunk_replica_count) \
+    XX(DetailedChunkReplicationStatistics, detailed_chunk_replication_statistics) \
     XX(DetailedMasterMemoryUsage, detailed_master_memory_usage) \
     XX(DisableSchedulerJobs, disable_scheduler_jobs) \
     XX(DisableTabletBalancer, disable_tablet_balancer) \
@@ -323,9 +325,11 @@
     XX(LeaseTransactionIds, lease_transaction_ids) \
     XX(LeasesState, leases_state) \
     XX(LifeStage, life_stage) \
+    XX(LocalDetailedChunkReplicationStatistics, local_detailed_chunk_replication_statistics) \
     XX(LocalExportedObjectCount, local_exported_object_count) \
     XX(LocalHealth, local_health) \
     XX(LocalJobs, local_jobs) \
+    XX(LocalLostChunkIds, local_lost_chunk_ids) \
     XX(LocalPartLossTime, local_part_loss_time) \
     XX(LocalReplicationStatus, local_replication_status) \
     XX(LocalRequisition, local_requisition) \
@@ -336,6 +340,7 @@
     XX(LockMode, lock_mode) \
     XX(LockedNodeIds, locked_node_ids) \
     XX(Locks, locks) \
+    XX(LostChunkIds, lost_chunk_ids) \
     XX(LostVitalChunkCount, lost_vital_chunk_count) \
     XX(LowerLimit, lower_limit) \
     XX(MaintenanceRequests, maintenance_requests) \
@@ -450,6 +455,7 @@
     XX(ProfilingMode, profiling_mode) \
     XX(ProfilingTag, profiling_tag) \
     XX(ProjectId, project_id) \
+    XX(ProlongedChunkCount, prolonged_chunk_count) \
     XX(ProxyKind, proxy_kind) \
     XX(PullReplicationChunkCount, pull_replication_chunk_count) \
     XX(PullReplicationQueueSize, pull_replication_queue_size) \
@@ -641,6 +647,7 @@
     XX(Version, version) \
     XX(VersionedResourceUsage, versioned_resource_usage) \
     XX(ViolatedResourceLimits, violated_resource_limits) \
+    XX(ViolatedResourceLimitsPerCell, violated_resource_limits_per_cell) \
     XX(Virtual, virtual) \
     XX(Vital, vital) \
     XX(VitalQueueConsumer, vital_queue_consumer) \

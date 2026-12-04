@@ -3,6 +3,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/providers/common/metrics/metrics_registry.h>
 
+#include <util/generic/hash_set.h>
+
 using namespace NYql::NDq;
 using ESuspendStatus = IScheduler::ESuspendStatus;
 
@@ -30,9 +32,159 @@ IScheduler::TPtr MakeRunningLimiterScheduler(
         targetCapacity);
 }
 
+NActors::TActorId MakeSender() {
+    static ui64 LocalId = 1;
+    return NActors::TActorId(1, 0, LocalId++, 0);
+}
+
+using TProcessedTasks = std::tuple<size_t, size_t, size_t>;
+
+TProcessedTasks RunHardReserveScenario(
+    size_t smallRequests,
+    size_t largeRequests,
+    ui32 largeRequestSize,
+    const IScheduler::TProcessLimits& limits,
+    bool keepReserveForLiteralRequests)
+{
+    NYql::NProto::TDqConfig::TScheduler cfg;
+    cfg.SetKeepReserveForLiteralRequests(keepReserveForLiteralRequests);
+    const auto scheduler = IScheduler::Make(cfg);
+    for (size_t i = 0; i < smallRequests; ++i) {
+        scheduler->Suspend({MakeRequest(1U, "small"), {}});
+    }
+    for (size_t i = 0; i < largeRequests; ++i) {
+        scheduler->Suspend({MakeRequest(largeRequestSize, "large"), {}});
+    }
+
+    size_t small = 0;
+    size_t large = 0;
+    scheduler->Process(limits, [&] (const IScheduler::TWaitInfo& wait) {
+        (wait.Request.GetCount() == 1 ? small : large) += wait.Request.GetCount();
+        return true;
+    });
+    return {small, large, scheduler->UpdateMetrics()};
+}
+
 }
 
 Y_UNIT_TEST_SUITE(TSchedulerTest) {
+    Y_UNIT_TEST(HardReserveQuotas) {
+        struct TCase {
+            size_t SmallRequests;
+            size_t LargeRequests;
+            ui32 LargeRequestSize;
+            IScheduler::TProcessLimits Limits;
+            bool KeepReserveForLiteralRequests;
+            TProcessedTasks Expected;
+        };
+        const TVector<TCase> cases = {
+            {0, 1, 100, {.TotalSlots = 100, .FreeSlots = 100, .LargeSlotsBudget = 100}, false, {0, 100, 0}},
+            {0, 1, 100, {.TotalSlots = 100, .FreeSlots = 100, .LargeSlotsBudget = 100}, true, {0, 0, 1}},
+            {8, 1, 2, {.TotalSlots = 10, .FreeSlots = 10, .LargeSlotsBudget = 2}, false, {8, 2, 0}},
+            {10, 25, 3, {.TotalSlots = 100, .FreeSlots = 100, .LargeSlotsBudget = 90}, true, {10, 75, 0}},
+            {4, 1, 2, {.TotalSlots = 4, .FreeSlots = 4, .LargeSlotsBudget = 0}, true, {4, 0, 1}},
+        };
+
+        for (const auto& scenario : cases) {
+            const auto actual = RunHardReserveScenario(
+                scenario.SmallRequests,
+                scenario.LargeRequests,
+                scenario.LargeRequestSize,
+                scenario.Limits,
+                scenario.KeepReserveForLiteralRequests);
+            UNIT_ASSERT_VALUES_EQUAL(std::get<0>(actual), std::get<0>(scenario.Expected));
+            UNIT_ASSERT_VALUES_EQUAL(std::get<1>(actual), std::get<1>(scenario.Expected));
+            UNIT_ASSERT_VALUES_EQUAL(std::get<2>(actual), std::get<2>(scenario.Expected));
+        }
+    }
+
+    Y_UNIT_TEST(UserLimiterDoesNotReleaseReservedSlotsToLargeRequests) {
+        NYql::NProto::TDqConfig::TScheduler cfg;
+        cfg.SetLimitTasksPerWindow(true);
+        const auto scheduler = IScheduler::Make(cfg);
+
+        scheduler->Suspend({MakeRequest(5U, "limited"), {}});
+        scheduler->Process(10, 10, [] (const IScheduler::TWaitInfo&) { return true; });
+
+        scheduler->Suspend({MakeRequest(1U, "limited"), {}});
+        scheduler->Suspend({MakeRequest(2U, "large"), {}});
+
+        size_t allocatedTasks = 0;
+        const auto processor = [&] (const IScheduler::TWaitInfo& wait) {
+            allocatedTasks += wait.Request.GetCount();
+            return true;
+        };
+        scheduler->Process(
+            {.TotalSlots = 10, .FreeSlots = 4, .LargeSlotsBudget = 0},
+            processor);
+
+        UNIT_ASSERT_VALUES_EQUAL(allocatedTasks, 0);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 2);
+    }
+
+    Y_UNIT_TEST(ZeroLargeBudgetDoesNotRetryRejectedLiteral) {
+        const auto scheduler = IScheduler::Make();
+        scheduler->Suspend({MakeRequest(1U, "small"), {}});
+        scheduler->Suspend({MakeRequest(2U, "large"), {}});
+
+        size_t attempts = 0;
+        scheduler->Process(
+            {.TotalSlots = 10, .FreeSlots = 10, .LargeSlotsBudget = 0},
+            [&] (const IScheduler::TWaitInfo& wait) {
+                ++attempts;
+                UNIT_ASSERT_VALUES_EQUAL(wait.Request.GetCount(), 1);
+                return false;
+            });
+
+        UNIT_ASSERT_VALUES_EQUAL(attempts, 1);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 2);
+    }
+
+    Y_UNIT_TEST(HardReserveKeepsRunningLimitedLargeRequestsFromBlockingLiterals) {
+        const auto scheduler = MakeRunningLimiterScheduler(10);
+        scheduler->Suspend({MakeRequest(5U, "limited"), {}});
+        scheduler->Process(10, 10, [] (const IScheduler::TWaitInfo&) { return true; });
+
+        scheduler->Suspend({MakeRequest(2U, "limited"), {}});
+        for (int i = 0; i < 5; ++i) {
+            scheduler->Suspend({MakeRequest(1U, "literal"), {}});
+        }
+
+        size_t allocated = 0;
+        scheduler->Process(
+            {.TotalSlots = 10, .FreeSlots = 5, .LargeSlotsBudget = 2},
+            [&] (const IScheduler::TWaitInfo& wait) {
+                UNIT_ASSERT_VALUES_EQUAL(wait.Request.GetCount(), 1);
+                ++allocated;
+                return true;
+            });
+
+        UNIT_ASSERT_VALUES_EQUAL(allocated, 5);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 1);
+    }
+
+    Y_UNIT_TEST(HardReserveKeepsRunningLimitedLiteralsFromBlockingLargeRequests) {
+        const auto scheduler = MakeRunningLimiterScheduler(10);
+        scheduler->Suspend({MakeRequest(5U, "limited"), {}});
+        scheduler->Process(20, 20, [] (const IScheduler::TWaitInfo&) { return true; });
+
+        scheduler->Suspend({MakeRequest(1U, "limited"), {}});
+        scheduler->Suspend({MakeRequest(4U, "large1"), {}});
+        scheduler->Suspend({MakeRequest(4U, "large2"), {}});
+
+        size_t allocated = 0;
+        scheduler->Process(
+            {.TotalSlots = 20, .FreeSlots = 10, .LargeSlotsBudget = 8},
+            [&] (const IScheduler::TWaitInfo& wait) {
+                UNIT_ASSERT_VALUES_EQUAL(wait.Request.GetCount(), 4);
+                allocated += wait.Request.GetCount();
+                return true;
+            });
+
+        UNIT_ASSERT_VALUES_EQUAL(allocated, 8);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 1);
+    }
+
     Y_UNIT_TEST(SimpleFifo) {
         const auto scheduler = IScheduler::Make();
         UNIT_ASSERT(scheduler);
@@ -372,6 +524,112 @@ Y_UNIT_TEST_SUITE(TSchedulerTest) {
         UNIT_ASSERT_VALUES_EQUAL(
             sensors->GetSubgroup("component", "scheduler")->GetCounter("KnownUsers")->Val(),
             0);
+    }
+
+    Y_UNIT_TEST(TimeoutScanIsBoundedAndMakesProgress) {
+        const auto scheduler = IScheduler::Make();
+        THashSet<NActors::TActorId> regularSenders;
+        THashSet<NActors::TActorId> timeoutSenders;
+        for (size_t index = 0; index < 3; ++index) {
+            const auto sender = MakeSender();
+            regularSenders.insert(sender);
+            UNIT_ASSERT(scheduler->Suspend({MakeRequest(1U, "regular"), sender}).Status == ESuspendStatus::Accepted);
+        }
+        for (size_t index = 0; index < 5; ++index) {
+            auto request = MakeRequest(1U, "timeout");
+            request.SetAllocationTimeoutMs(100);
+            const auto sender = MakeSender();
+            timeoutSenders.insert(sender);
+            UNIT_ASSERT(scheduler->Suspend({request, sender}).Status == ESuspendStatus::Accepted);
+        }
+
+        THashSet<NActors::TActorId> visited;
+        THashSet<NActors::TActorId> removed;
+        const auto processBatch = [&] (bool remove) {
+            size_t visits = 0;
+            scheduler->ProcessAllocationTimeoutRequests(2, [&] (const IScheduler::TWaitInfo& info) {
+                UNIT_ASSERT(++visits <= 2);
+                UNIT_ASSERT(info.Request.GetAllocationTimeoutMs());
+                UNIT_ASSERT(timeoutSenders.contains(info.Sender));
+                visited.insert(info.Sender);
+                if (remove) {
+                    UNIT_ASSERT(removed.insert(info.Sender).second);
+                }
+                return remove;
+            });
+        };
+        for (size_t pass = 0; pass < timeoutSenders.size(); ++pass) {
+            processBatch(false);
+        }
+        UNIT_ASSERT(visited == timeoutSenders);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), regularSenders.size() + timeoutSenders.size());
+
+        for (size_t pass = 0; pass < timeoutSenders.size(); ++pass) {
+            processBatch(true);
+        }
+        UNIT_ASSERT(removed == timeoutSenders);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), regularSenders.size());
+        THashSet<NActors::TActorId> remaining;
+        scheduler->ForEach([&] (const IScheduler::TWaitInfo& info) {
+            remaining.insert(info.Sender);
+        });
+        UNIT_ASSERT(remaining == regularSenders);
+
+        scheduler->ProcessAll([] (const IScheduler::TWaitInfo&) {
+            return true;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 0U);
+    }
+
+    Y_UNIT_TEST(TimeoutRemovesOnlyTheTimedRequestOfSender) {
+        const auto scheduler = IScheduler::Make();
+        const auto sender = MakeSender();
+        auto regular = MakeRequest(1U, "user");
+        regular.SetTraceId("regular");
+        auto timed = regular;
+        timed.SetTraceId("timed");
+        timed.SetAllocationTimeoutMs(100);
+        UNIT_ASSERT(scheduler->Suspend({regular, sender}).Status == ESuspendStatus::Accepted);
+        UNIT_ASSERT(scheduler->Suspend({timed, sender}).Status == ESuspendStatus::Accepted);
+
+        scheduler->ProcessAllocationTimeoutRequests(1, [] (const IScheduler::TWaitInfo& info) {
+            UNIT_ASSERT_VALUES_EQUAL(info.Request.GetTraceId(), "timed");
+            return true;
+        });
+        UNIT_ASSERT(!scheduler->HasAllocationTimeoutRequests());
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 1U);
+        scheduler->Process(1, 1, [] (const IScheduler::TWaitInfo& info) {
+            UNIT_ASSERT_VALUES_EQUAL(info.Request.GetTraceId(), "regular");
+            return true;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->UpdateMetrics(), 0U);
+    }
+
+    Y_UNIT_TEST(TimeoutTrackingEndsWhenRequestLeavesQueue) {
+        const auto scheduler = IScheduler::Make();
+        auto request = MakeRequest(1U, "user");
+        request.SetAllocationTimeoutMs(100);
+        for (const auto* trace : {"allocate", "cancel", "cleanup"}) {
+            request.SetTraceId(trace);
+            UNIT_ASSERT(scheduler->Suspend({request, {}}).Status == ESuspendStatus::Accepted);
+        }
+
+        scheduler->Process(3, 3, [] (const IScheduler::TWaitInfo& info) {
+            return info.Request.GetTraceId() == "allocate";
+        });
+        scheduler->ProcessAll([] (const IScheduler::TWaitInfo& info) {
+            return info.Request.GetTraceId() == "cancel";
+        });
+
+        size_t visits = 0;
+        scheduler->ProcessAllocationTimeoutRequests(3, [&] (const IScheduler::TWaitInfo& info) {
+            UNIT_ASSERT_VALUES_EQUAL(info.Request.GetTraceId(), "cleanup");
+            ++visits;
+            return false;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(visits, 1U);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->Cleanup().size(), 1U);
+        UNIT_ASSERT(!scheduler->HasAllocationTimeoutRequests());
     }
 
     // A large request rejected because LargeWaitList is full must not leave user state behind.
@@ -964,5 +1222,121 @@ Y_UNIT_TEST_SUITE(TSchedulerTest) {
             return true;
         });
         UNIT_ASSERT_VALUES_EQUAL(fullCapacityScheduler->UpdateMetrics(), 1U);
+    }
+
+    Y_UNIT_TEST(OnlyMandatoryClustersConsumeClusterSlots)
+    {
+        auto request = MakeRequest(6U, "user");
+        request.SetAllocationTimeoutMs(100);
+        request.AddWorkerFilterPerTask()->SetClusterName("a");
+        auto* filter = request.AddWorkerFilterPerTask();
+        filter->SetClusterName("a");
+        filter->SetClusterNameHint("b");
+        filter->AddFile()->SetObjectId("missing");
+        request.AddWorkerFilterPerTask()->SetClusterName("b");
+        request.AddWorkerFilterPerTask()->SetClusterNameHint("c");
+        request.AddWorkerFilterPerTask()->AddAddress("host");
+        request.AddWorkerFilterPerTask()->AddNodeId(42);
+
+        const IScheduler::TWaitInfo waitInfo(request, {});
+        UNIT_ASSERT_VALUES_EQUAL(waitInfo.RequiredSlotsPerCluster.Value("a", 0), 2);
+        UNIT_ASSERT_VALUES_EQUAL(waitInfo.RequiredSlotsPerCluster.Value("b", 0), 1);
+        size_t totalRequiredSlots = 0;
+        for (const auto& cluster : waitInfo.RequiredSlotsPerCluster) {
+            totalRequiredSlots += cluster.second;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(totalRequiredSlots, 3);
+    }
+
+    Y_UNIT_TEST(AllocationTimeoutStartsOnlyWhenClassified)
+    {
+        auto request = MakeRequest(1U, "user");
+        request.SetAllocationTimeoutMs(100);
+        IScheduler::TWaitInfo waitInfo(request, {});
+
+        const auto now = TMonotonic::Seconds(1000);
+        UNIT_ASSERT(waitInfo.GetAllocationStatus() == EAllocationStatus::NotAllocatedUnclassified);
+        UNIT_ASSERT(!waitInfo.IsAllocationTimeoutCountdownStarted());
+        UNIT_ASSERT_VALUES_EQUAL(waitInfo.GetAllocationTimeoutElapsed(now), TDuration::Zero());
+        UNIT_ASSERT(!waitInfo.IsAllocationTimeoutExpired(now));
+
+        waitInfo.ApplyAllocationStatus(EAllocationStatus::NotAllocatedUnclassified, now);
+        UNIT_ASSERT(!waitInfo.IsAllocationTimeoutCountdownStarted());
+        UNIT_ASSERT(!waitInfo.IsAllocationTimeoutExpired(now + TDuration::Seconds(1)));
+    }
+
+    Y_UNIT_TEST(ShortagePreservesCountdownUntilDeadline)
+    {
+        auto request = MakeRequest(1U, "user");
+        request.SetAllocationTimeoutMs(100);
+        for (const auto start : {TMonotonic::Zero(), TMonotonic::Seconds(1000)}) {
+            IScheduler::TWaitInfo waitInfo(request, {});
+            waitInfo.ApplyAllocationStatus(EAllocationStatus::NotAllocatedNoFreeCapacity, start);
+            UNIT_ASSERT_C(waitInfo.GetAllocationStatus() == EAllocationStatus::NotAllocatedNoFreeCapacity, start);
+            UNIT_ASSERT_C(waitInfo.IsAllocationTimeoutCountdownStarted(), start);
+            UNIT_ASSERT_VALUES_EQUAL_C(waitInfo.GetAllocationTimeoutElapsed(start), TDuration::Zero(), start);
+            UNIT_ASSERT_C(!waitInfo.IsAllocationTimeoutExpired(start), start);
+
+            waitInfo.ApplyAllocationStatus(
+                EAllocationStatus::NotAllocatedNoFreeCapacity,
+                start + TDuration::MilliSeconds(99));
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                waitInfo.GetAllocationTimeoutElapsed(start + TDuration::MilliSeconds(99)),
+                TDuration::MilliSeconds(99), start);
+            UNIT_ASSERT_C(!waitInfo.IsAllocationTimeoutExpired(start + TDuration::MilliSeconds(99)), start);
+            UNIT_ASSERT_C(waitInfo.IsAllocationTimeoutExpired(start + TDuration::MilliSeconds(100)), start);
+        }
+    }
+
+    Y_UNIT_TEST(RecoveryResetsCountdown)
+    {
+        auto request = MakeRequest(1U, "user");
+        request.SetAllocationTimeoutMs(100);
+        const auto start = TMonotonic::Seconds(1000);
+
+        for (const auto elapsed : {TDuration::MilliSeconds(99), TDuration::MilliSeconds(100)}) {
+            IScheduler::TWaitInfo waitInfo(request, {});
+            waitInfo.ApplyAllocationStatus(EAllocationStatus::NotAllocatedNoFreeCapacity, start);
+            waitInfo.ApplyAllocationStatus(EAllocationStatus::NotAllocatedUnclassified, start + elapsed);
+
+            UNIT_ASSERT_C(waitInfo.GetAllocationStatus() == EAllocationStatus::NotAllocatedUnclassified, elapsed);
+            UNIT_ASSERT_C(!waitInfo.IsAllocationTimeoutCountdownStarted(), elapsed);
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                waitInfo.GetAllocationTimeoutElapsed(start + TDuration::Seconds(1)),
+                TDuration::Zero(), elapsed);
+            UNIT_ASSERT_C(!waitInfo.IsAllocationTimeoutExpired(start + TDuration::Seconds(1)), elapsed);
+
+            const auto restart = start + elapsed + TDuration::MilliSeconds(1);
+            waitInfo.ApplyAllocationStatus(EAllocationStatus::NotAllocatedNoFreeCapacity, restart);
+            UNIT_ASSERT_C(waitInfo.IsAllocationTimeoutCountdownStarted(), elapsed);
+            UNIT_ASSERT_VALUES_EQUAL_C(waitInfo.GetAllocationTimeoutElapsed(restart), TDuration::Zero(), elapsed);
+            UNIT_ASSERT_C(!waitInfo.IsAllocationTimeoutExpired(restart), elapsed);
+            UNIT_ASSERT_C(!waitInfo.IsAllocationTimeoutExpired(restart + TDuration::MilliSeconds(99)), elapsed);
+            UNIT_ASSERT_C(waitInfo.IsAllocationTimeoutExpired(restart + TDuration::MilliSeconds(100)), elapsed);
+        }
+    }
+
+    Y_UNIT_TEST(DisabledTimeoutNeverStartsCountdown)
+    {
+        const auto now = TMonotonic::Seconds(1000);
+        for (const bool explicitZero : {false, true}) {
+            auto request = MakeRequest(1U, "user");
+            if (explicitZero) {
+                request.SetAllocationTimeoutMs(0);
+            }
+            IScheduler::TWaitInfo waitInfo(request, {});
+
+            waitInfo.ApplyAllocationStatus(EAllocationStatus::NotAllocatedNoFreeCapacity, TMonotonic{});
+            waitInfo.ApplyAllocationStatus(EAllocationStatus::NotAllocatedNoFreeCapacity, now);
+            UNIT_ASSERT(waitInfo.GetAllocationStatus() == EAllocationStatus::NotAllocatedNoFreeCapacity);
+            UNIT_ASSERT(!waitInfo.IsAllocationTimeoutCountdownStarted());
+            UNIT_ASSERT_VALUES_EQUAL(waitInfo.GetAllocationTimeoutElapsed(now), TDuration::Zero());
+            UNIT_ASSERT(!waitInfo.IsAllocationTimeoutExpired(now));
+
+            waitInfo.ApplyAllocationStatus(EAllocationStatus::NotAllocatedUnclassified, now);
+            UNIT_ASSERT(waitInfo.GetAllocationStatus() == EAllocationStatus::NotAllocatedUnclassified);
+            UNIT_ASSERT(!waitInfo.IsAllocationTimeoutCountdownStarted());
+            UNIT_ASSERT(!waitInfo.IsAllocationTimeoutExpired(now));
+        }
     }
 }

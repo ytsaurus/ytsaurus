@@ -10,11 +10,19 @@ SRCS(
     controller_service_ut.cpp
     controller_ut.cpp
     dyntable_election_manager_ut.cpp
+    flow_executor_ut.cpp
+    input_messages_watermark_ut.cpp
     job_manager_ut.cpp
+    lease_manager_ut.cpp
     lineage_aggregator_ut.cpp
+    idle_partition_ut.cpp
+    availability_groups_ut.cpp
+    late_data_partitions_ut.cpp
     partitioning_ut.cpp
     resource_balancer_ut.cpp
+    resource_instances_ut.cpp
     state_manager_ut.cpp
+    stream_metrics_ut.cpp
     worker_coef_estimator_ut.cpp
     yt_connector_ut.cpp
 )
@@ -30,6 +38,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/computation
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/partitioning
+    yt/yt/flow/library/cpp/process_function/host
     yt/yt/library/query/engine
     yt/yt/client/unittests/mock
     yt/yt/core/test_framework

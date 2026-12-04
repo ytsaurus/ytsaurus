@@ -10,6 +10,7 @@
 #include "job_splitter.h"
 #include "private.h"
 #include "probing_job_manager.h"
+#include "slow_start_manager.h"
 #include "speculative_job_manager.h"
 
 #include <yt/yt/server/controller_agent/tentative_tree_eligibility.h>
@@ -114,6 +115,7 @@ public:
 
     virtual TCompositePendingJobCount GetPendingJobCount() const;
     TCompositePendingJobCount GetPendingJobCountDelta();
+    TCompositePendingJobCount GetPendingJobCountWithSlowStart() const;
     bool HasNoPendingJobs() const;
     bool HasNoPendingJobs(const std::string& poolTree) const;
 
@@ -129,6 +131,8 @@ public:
     bool IsStderrTableEnabled() const;
 
     bool IsCoreTableEnabled() const;
+
+    bool IsJournalNbdEnabled() const;
 
     virtual TDuration GetLocalityTimeout() const;
     virtual i64 GetLocality(NNodeTrackerClient::TNodeId nodeId) const;
@@ -444,6 +448,8 @@ private:
 
     THashMap<std::string, std::optional<i64>> MaximumUsedTmpfsSizes_;
 
+    i64 JournalNbdMemoryUsage_ = 0;
+
     mutable std::optional<TExtendedJobResources> CachedMinNeededResources_;
 
     bool CompletedFired_ = false;
@@ -461,6 +467,8 @@ private:
     TExperimentJobManager ExperimentJobManager_;
     TJobCollectiveManager JobCollectiveManager_;
     std::array<IExtraJobManager*, 4> JobManagers_ = {&SpeculativeJobManager_, &ProbingJobManager_, &ExperimentJobManager_, &JobCollectiveManager_};
+
+    std::unique_ptr<ISlowStartManager> SlowStartManager_;
 
     //! Time of first job scheduling.
     std::optional<TInstant> StartTime_;
@@ -590,7 +598,6 @@ private:
         const std::optional<NTableClient::TRowsDigest>& rowsDigest,
         TJobId jobId);
 
-    PHOENIX_DECLARE_FRIEND();
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TTask, 0x81ab3cd3);
 };
 

@@ -7,10 +7,10 @@
 #include "dynamic_config_manager.h"
 #include "query_corpus_reporter.h"
 
-#include <yt/yt/server/lib/rpc_proxy/api_service.h>
-#include <yt/yt/server/lib/rpc_proxy/profilers.h>
-#include <yt/yt/server/lib/rpc_proxy/private.h>
-#include <yt/yt/server/lib/rpc_proxy/proxy_coordinator.h>
+#include <yt/yt/server/lib/api_service/api_service.h>
+#include <yt/yt/server/lib/api_service/profilers.h>
+#include <yt/yt/server/lib/api_service/private.h>
+#include <yt/yt/server/lib/api_service/proxy_coordinator.h>
 
 #include <yt/yt/server/lib/shuffle_server/shuffle_service.h>
 
@@ -27,6 +27,9 @@
 
 #include <yt/yt/ytlib/cell_master_client/cell_directory_synchronizer.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
+
 #include <yt/yt/ytlib/transaction_client/config.h>
 
 #include <yt/yt/ytlib/queue_client/registration_manager.h>
@@ -42,7 +45,9 @@
 
 #include <yt/yt/library/coredumper/public.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
 #include <yt/yt/library/profiling/solomon/public.h>
+#include <yt/yt/library/profiling/solomon/registry.h>
 
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/helpers.h>
@@ -54,8 +59,6 @@
 #include <yt/yt/library/auth_server/authentication_manager.h>
 
 #include <yt/yt/library/tracing/jaeger/sampler.h>
-
-#include <yt/yt/library/profiling/solomon/registry.h>
 
 #include <yt/yt/library/fusion/service_locator.h>
 
@@ -74,6 +77,7 @@
 #include <yt/yt/core/bus/server.h>
 
 #include <yt/yt/core/bus/tcp/config.h>
+#include <yt/yt/core/bus/tcp/dispatcher.h>
 #include <yt/yt/core/bus/tcp/server.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
@@ -98,20 +102,20 @@ namespace NYT::NRpcProxy {
 using namespace NAdmin;
 using namespace NApi;
 using namespace NAuth;
-using namespace NBus;
 using namespace NBus::NTcp;
+using namespace NBus;
 using namespace NConcurrency;
+using namespace NFusion;
 using namespace NLogging;
 using namespace NMonitoring;
 using namespace NNet;
 using namespace NOrchid;
 using namespace NProfiling;
 using namespace NRpc;
+using namespace NServer;
 using namespace NShuffleServer;
 using namespace NSignature;
 using namespace NYTree;
-using namespace NFusion;
-using namespace NServer;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -179,10 +183,13 @@ void TBootstrap::DoInitialize()
 
     ReconfigureMemoryLimits(Config_->MemoryLimits);
 
+    AccessLogger_ = NDynamicTableAccessLog::CreateAccessLogger(New<NDynamicTableAccessLog::TAccessLoggerConfig>());
+
     NApi::NNative::TConnectionOptions connectionOptions;
     connectionOptions.ConnectionInvoker = GetWorkerInvoker(ConnectionExecutionPoolName, DefaultExecutionTag);
     connectionOptions.RetryRequestQueueSizeLimitExceeded = Config_->RetryRequestQueueSizeLimitExceeded;
     connectionOptions.CreateQueueConsumerRegistrationManager = true;
+    connectionOptions.AccessLogger = AccessLogger_;
     Connection_ = NApi::NNative::CreateConnection(
         Config_->ClusterConnection,
         std::move(connectionOptions),
@@ -350,12 +357,6 @@ void TBootstrap::DoStart()
 
     QueryCorpusReporter_ = MakeQueryCorpusReporter(RootClient_);
 
-    // NB(pavook):
-    // We don't wait for key rotation completion anywhere in bootstrap, because proxy bootstrap
-    // should be possible even in master read-only mode.
-    // So, we just throw on all signature-requiring operations until the key rotation actually happens.
-    YT_UNUSED_FUTURE(SignatureComponents_->StartRotation());
-
     auto createApiService = [&] (const NAuth::IAuthenticationManagerPtr& authenticationManager) {
         return CreateApiService(
             Config_->ApiService,
@@ -417,7 +418,14 @@ void TBootstrap::DoStart()
 
     YT_TLOG_INFO("Dynamic config loaded");
 
+    // NB(pavook):
+    // We don't wait for key rotation completion anywhere in bootstrap, because proxy bootstrap
+    // should be possible even in master read-only mode.
+    // So, we just throw on all signature-requiring operations until the key rotation actually happens.
+    YT_UNUSED_FUTURE(SignatureComponents_->StartRotation());
+
     QueryCorpusReporter_->Reconfigure(DynamicConfigManager_->GetConfig()->Api->QueryCorpusReporter);
+    AccessLogger_->Reconfigure(DynamicConfigManager_->GetConfig()->AccessLogger);
 
     if (Config_->DiscoveryService->Enable) {
         DiscoveryService_ = CreateDiscoveryService(
@@ -576,13 +584,12 @@ void TBootstrap::OnDynamicConfigChanged(
     TSingletonManager::Reconfigure(newConfig);
 
     TraceSampler_->UpdateConfig(newConfig->Tracing);
-
     ApiService_->OnDynamicConfigChanged(newConfig->Api);
-
     BusServer_->Reconfigure(newConfig->BusServer);
     RpcServer_->OnDynamicConfigChanged(newConfig->RpcServer);
-
     QueryCorpusReporter_->Reconfigure(newConfig->Api->QueryCorpusReporter);
+    AccessLogger_->Reconfigure(newConfig->AccessLogger);
+    ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
 
     ReconfigureMemoryLimits(newConfig->MemoryLimits);
     MemoryUsageTracker_->Reconfigure(newConfig->MemoryTracker);
@@ -606,6 +613,16 @@ void TBootstrap::OnDynamicConfigChanged(
     if (TvmOnlyAuthenticationManager_) {
         TvmOnlyAuthenticationManager_->Reconfigure(newConfig->Auth);
     }
+
+    NTcp::TDispatcher::Get()->GetXferPoller()->SetWorkerPool(
+        newConfig->UseWorkerPoolForBusXfer
+            ? WorkerPool_
+            : nullptr);
+
+    NRpc::TDispatcher::Get()->SetWorkerPool(
+        newConfig->UseWorkerPoolForRpc
+            ? WorkerPool_
+            : nullptr);
 }
 
 void TBootstrap::OnBundleDynamicConfigChanged(

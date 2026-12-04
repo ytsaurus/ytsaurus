@@ -2,6 +2,7 @@
 
 #include "job_balancer_common.h"
 #include "job_balancer_resource_queue.h"
+#include "resource_instances.h"
 
 #include <yt/yt/flow/library/cpp/common/computation_controller.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
@@ -27,6 +28,7 @@ struct TPartitionInfo
     TComputationId ComputationId;
     double Rps{1};
     std::optional<TWorkerId> WorkerId;
+    std::optional<TWorkerId> PendingWorkerId;
     TDuration TimeSinceStart;
 };
 
@@ -49,6 +51,7 @@ struct TWorkerInfo
 struct TComputationInfo
 {
     THashMap<TResourceId, double> ResourceConsumptionMultiplier;
+    THashSet<TResourceId> RequiredResources;
     THashSet<TWorkerId> Workers;
     THashSet<TWorkerId> HeldWorkers;
     std::vector<TWorkerId> TechnicallyPossibleWorkers;
@@ -61,6 +64,7 @@ struct TResourceInfo
 {
     THashMap<std::string, ssize_t> RequiredCapabilities;
     bool IsPreloadable{};
+    bool AlwaysOn{};
 };
 
 struct TResourceBalanceContext
@@ -139,6 +143,9 @@ TResourceBalanceContext CollectResourceContext(
                 continue;
             }
             it->second.WorkerId = job->WorkerAddress;
+            if (auto state = flowView->EphemeralState->Partitions.FindPtr(job->PartitionId)) {
+                it->second.PendingWorkerId = (*state)->PendingGracefulRebalanceWorkerAddress;
+            }
         }
 
         // Compute per-computation weighted-average Rps.
@@ -328,6 +335,7 @@ TResourceBalanceContext CollectResourceContext(
         TResourceInfo resourceInfo;
         resourceInfo.RequiredCapabilities = resourceSpec->RequiredCapabilities;
         resourceInfo.IsPreloadable = resourceSpec->PreloadRequired;
+        resourceInfo.AlwaysOn = resourceSpec->AlwaysOn;
         context.Resources[resourceId] = std::move(resourceInfo);
     }
 
@@ -339,8 +347,22 @@ TResourceBalanceContext CollectResourceContext(
         }
         TComputationInfo computationInfo;
         const auto& computationSpec = GetOrCrash(pipelineSpec->Computations, computationId);
+        std::vector<TResourceId> pending;
         for (const auto& [resourceId, resourceDescription] : computationSpec->RequiredResourceIds) {
             computationInfo.ResourceConsumptionMultiplier.emplace(resourceId, 0.);
+            if (resourceDescription->Worker) {
+                pending.push_back(resourceId);
+            }
+        }
+        while (!pending.empty()) {
+            auto resourceId = pending.back();
+            pending.pop_back();
+            if (!computationInfo.RequiredResources.insert(resourceId).second) {
+                continue;
+            }
+            for (const auto& [dependencyId, _] : GetOrCrash(pipelineSpec->Resources, resourceId)->Dependencies) {
+                pending.push_back(dependencyId);
+            }
         }
         context.Computations[computationId] = std::move(computationInfo);
     }
@@ -678,15 +700,20 @@ TResourceBalanceContext CollectResourceContext(
         }
     }
 
-    // A resource is deployed on a worker if:
-    //   (a) it is required by a computation that has at least one partition on this worker, OR
-    //   (b) it was preloaded (issued or completed) on this worker.
-    //
+    // Metrics above describe the source; placement below must preserve an in-flight move.
+    for (auto& [partitionId, partitionInfo] : context.Partitions) {
+        if (partitionInfo.PendingWorkerId && context.Workers.contains(*partitionInfo.PendingWorkerId)) {
+            partitionInfo.WorkerId = partitionInfo.PendingWorkerId;
+            partitionInfo.TimeSinceStart = TDuration::Zero();
+        } else {
+            partitionInfo.PendingWorkerId.reset();
+        }
+    }
+
     // Resources that have been removed from the spec are skipped: they do not participate
     // in placement and are released in Step 5. Until the worker applies that Del the resource
     // still occupies its capabilities, so the worker may be oversubscribed for one round.
-    // The worker drops removed preloads before it starts new ones, so an Add issued in the
-    // same round does not run ahead of the release.
+    // Worker admission waits for retired resources to release their capabilities.
     for (auto& [workerAddress, workerInfo] : context.Workers) {
         for (const auto& resourceId : workerInfo.PreloadResourceIssued) {
             if (!context.Resources.contains(resourceId)) {
@@ -713,8 +740,53 @@ TResourceBalanceContext CollectResourceContext(
         }
         const auto& computationInfo = GetOrCrash(context.Computations, partitionInfo.ComputationId);
         auto& workerInfo = GetOrCrash(context.Workers, *partitionInfo.WorkerId);
-        for (const auto& [resourceId, consumptionMultiplier] : computationInfo.ResourceConsumptionMultiplier) {
+        for (const auto& resourceId : computationInfo.RequiredResources) {
             workerInfo.DeployedResources.insert(resourceId);
+        }
+    }
+
+    THashMap<TWorkerId, std::vector<TResourceId>> alwaysOnResources;
+    for (const auto& [instanceId, instance] : layout->ResourceInstances) {
+        auto workerIt = context.Workers.find(instance->WorkerAddress);
+        auto resourceIt = context.Resources.find(instance->ResourceId);
+        if (workerIt == context.Workers.end() || resourceIt == context.Resources.end()) {
+            continue;
+        }
+
+        const auto& worker = GetOrCrash(flowView->State->Workers, instance->WorkerAddress);
+        if (instance->WorkerIncarnationId != worker->IncarnationId) {
+            continue;
+        }
+
+        if (resourceIt->second.AlwaysOn) {
+            alwaysOnResources[instance->WorkerAddress].push_back(instance->ResourceId);
+        } else if (!resourceIt->second.IsPreloadable) {
+            // An assigned instance can outlive the last partition that loaded it.
+            auto status = GetOrDefault(flowView->Feedback->WorkerStatuses, instance->WorkerAddress);
+            auto instanceStatus = status && status->WorkerIncarnationId == worker->IncarnationId
+                ? GetOrDefault(status->ResourceInstanceStatuses, instanceId)
+                : nullptr;
+            if (instanceStatus && instanceStatus->ResourceId == instance->ResourceId &&
+                (instanceStatus->LoadState == EResourceLoadState::Loading ||
+                    instanceStatus->LoadState == EResourceLoadState::Loaded))
+            {
+                workerIt->second.DeployedResources.insert(instance->ResourceId);
+            }
+        }
+    }
+    for (auto& [workerAddress, pending] : alwaysOnResources) {
+        auto& deployed = GetOrCrash(context.Workers, workerAddress).DeployedResources;
+        THashSet<TResourceId> visited;
+        while (!pending.empty()) {
+            auto resourceId = pending.back();
+            pending.pop_back();
+            if (!visited.insert(resourceId).second) {
+                continue;
+            }
+            deployed.insert(resourceId);
+            for (const auto& [dependencyId, _] : GetOrCrash(pipelineSpec->Resources, resourceId)->Dependencies) {
+                pending.push_back(dependencyId);
+            }
         }
     }
 
@@ -774,8 +846,8 @@ TResourceBalanceContext CollectResourceContext(
             // Compute the aggregate required capabilities for this computation:
             // sum of RequiredCapabilities over all its resources.
             THashMap<std::string, ssize_t> aggregatedRequired;
-            for (const auto& [resourceId, consumptionMultiplier] : computationInfo.ResourceConsumptionMultiplier) {
-                auto resourceInfo = GetOrCrash(context.Resources, resourceId);
+            for (const auto& resourceId : computationInfo.RequiredResources) {
+                const auto& resourceInfo = GetOrCrash(context.Resources, resourceId);
                 for (const auto& [capName, capValue] : resourceInfo.RequiredCapabilities) {
                     aggregatedRequired[capName] += capValue;
                 }
@@ -806,6 +878,9 @@ TResourceBalanceContext CollectResourceContext(
             continue;
         }
         GetOrCrash(context.Computations, partitionInfo.ComputationId).Workers.insert(*partitionInfo.WorkerId);
+        if (partitionInfo.PendingWorkerId) {
+            GetOrCrash(context.Computations, partitionInfo.ComputationId).HeldWorkers.insert(*partitionInfo.WorkerId);
+        }
     }
 
     // A requested preload is held while it loads, up to |preloading_timeout| after the request.
@@ -836,7 +911,7 @@ TResourceBalanceContext CollectResourceContext(
         for (auto& [computationId, computationInfo] : context.Computations) {
             bool allIssued = true;
             bool anyHeld = false;
-            for (const auto& [resourceId, consumptionMultiplier] : computationInfo.ResourceConsumptionMultiplier) {
+            for (const auto& resourceId : computationInfo.RequiredResources) {
                 auto resourceIt = context.Resources.find(resourceId);
                 if (resourceIt == context.Resources.end() || !resourceIt->second.IsPreloadable) {
                     continue;
@@ -855,7 +930,7 @@ TResourceBalanceContext CollectResourceContext(
                 .With("Worker", workerAddress);
             computationInfo.Workers.insert(workerAddress);
             computationInfo.HeldWorkers.insert(workerAddress);
-            for (const auto& [resourceId, consumptionMultiplier] : computationInfo.ResourceConsumptionMultiplier) {
+            for (const auto& resourceId : computationInfo.RequiredResources) {
                 if (!workerInfo.DeployedResources.insert(resourceId).second) {
                     continue;
                 }
@@ -1040,26 +1115,190 @@ TRebalanceResult DoBalanceResourceQueue(
 
     static constexpr double kEpsilon = 1e-9;
 
-    // Helper: check if worker w can host computation c (capability check for new resources).
-    auto canHostComputation = [&] (const TWorkerId& workerAddress, const TComputationId& computationId) -> bool {
-        const auto& computationInfo = GetOrCrash(context.Computations, computationId);
-        const auto& deployed = GetOrCrash(context.Workers, workerAddress).DeployedResources;
-        const auto& remaining = GetOrCrash(context.Workers, workerAddress).RemainingCapabilities;
-
-        for (const auto& [resourceId, consumptionMultiplier] : computationInfo.ResourceConsumptionMultiplier) {
-            if (deployed.contains(resourceId)) {
-                continue; // Already deployed, no extra capability needed.
+    THashMap<TWorkerId, THashSet<TResourceId>> resourcesOutsideGroup;
+    const auto& layout = flowView->State->ExecutionSpec->Layout;
+    const auto& pipelineSpec = flowView->CurrentSpec->GetValue();
+    for (const auto& [jobId, job] : layout->Jobs) {
+        auto computationId = GetOrCrash(layout->Partitions, job->PartitionId)->ComputationId;
+        if (context.Computations.contains(computationId)) {
+            continue;
+        }
+        std::vector<TWorkerId> workerAddresses{job->WorkerAddress};
+        if (auto state = flowView->EphemeralState->Partitions.FindPtr(job->PartitionId)) {
+            if ((*state)->PendingGracefulRebalanceWorkerAddress) {
+                workerAddresses.push_back(*(*state)->PendingGracefulRebalanceWorkerAddress);
             }
-            auto resourceIt = context.Resources.find(resourceId);
-            if (resourceIt == context.Resources.end()) {
+        }
+        for (const auto& workerAddress : workerAddresses) {
+            if (!context.Workers.contains(workerAddress)) {
                 continue;
             }
-            for (const auto& [capName, capValue] : resourceIt->second.RequiredCapabilities) {
-                auto remainIt = remaining.find(capName);
-                ssize_t available = (remainIt != remaining.end()) ? remainIt->second : 0;
-                if (available < capValue) {
+            std::vector<TResourceId> pending;
+            for (const auto& [resourceId, description] : GetOrCrash(pipelineSpec->Computations, computationId)->RequiredResourceIds) {
+                if (description->Worker) {
+                    pending.push_back(resourceId);
+                }
+            }
+            auto& retained = resourcesOutsideGroup[workerAddress];
+            auto& workerInfo = GetOrCrash(context.Workers, workerAddress);
+            while (!pending.empty()) {
+                auto resourceId = pending.back();
+                pending.pop_back();
+                if (!retained.insert(resourceId).second) {
+                    continue;
+                }
+                const auto& resourceSpec = GetOrCrash(pipelineSpec->Resources, resourceId);
+                if (workerInfo.DeployedResources.insert(resourceId).second) {
+                    for (const auto& [name, amount] : resourceSpec->RequiredCapabilities) {
+                        workerInfo.RemainingCapabilities[name] -= amount;
+                    }
+                }
+                for (const auto& [dependencyId, _] : resourceSpec->Dependencies) {
+                    pending.push_back(dependencyId);
+                }
+            }
+        }
+    }
+
+    const NController::TResourcePreloadDependencies preloadDependencies(pipelineSpec);
+    THashMap<TWorkerId, THashSet<TResourceId>> autoAssignedResources;
+    for (const auto& [workerAddress, _] : context.Workers) {
+        const auto& worker = GetOrCrash(flowView->State->Workers, workerAddress);
+        autoAssignedResources.emplace(workerAddress, NController::CollectAutoAssignedResourceRoots(pipelineSpec, worker));
+    }
+
+    auto computeReleasedResources = [&] (
+        const TWorkerId& workerAddress,
+        const THashSet<TComputationId>& removedComputations,
+        const std::optional<TComputationId>& addedComputation = {}) {
+        const auto& workerInfo = GetOrCrash(context.Workers, workerAddress);
+        THashSet<TResourceId> released;
+        for (const auto& computationId : removedComputations) {
+            for (const auto& resourceId : GetOrCrash(context.Computations, computationId).RequiredResources) {
+                if (workerInfo.DeployedResources.contains(resourceId)) {
+                    released.insert(resourceId);
+                }
+            }
+        }
+        THashSet<TResourceId> desiredPreloads(workerInfo.PreloadResourceHeld.begin(), workerInfo.PreloadResourceHeld.end());
+        for (const auto& [computationId, computationInfo] : context.Computations) {
+            if (removedComputations.contains(computationId) || !computationInfo.Workers.contains(workerAddress)) {
+                continue;
+            }
+            for (const auto& resourceId : computationInfo.RequiredResources) {
+                if (GetOrCrash(context.Resources, resourceId).IsPreloadable) {
+                    desiredPreloads.insert(resourceId);
+                }
+            }
+        }
+        if (addedComputation) {
+            const auto& computationInfo = GetOrCrash(context.Computations, *addedComputation);
+            for (const auto& resourceId : computationInfo.RequiredResources) {
+                if (GetOrCrash(context.Resources, resourceId).IsPreloadable) {
+                    desiredPreloads.insert(resourceId);
+                }
+            }
+        }
+        if (auto it = resourcesOutsideGroup.find(workerAddress); it != resourcesOutsideGroup.end()) {
+            for (const auto& resourceId : it->second) {
+                if (GetOrCrash(context.Resources, resourceId).IsPreloadable) {
+                    desiredPreloads.insert(resourceId);
+                }
+            }
+        }
+        std::vector<TResourceId> retained(desiredPreloads.begin(), desiredPreloads.end());
+        if (auto it = resourcesOutsideGroup.find(workerAddress); it != resourcesOutsideGroup.end()) {
+            retained.insert(retained.end(), it->second.begin(), it->second.end());
+        }
+        const auto unavailable = preloadDependencies.ComputeUnavailableResources(desiredPreloads);
+        for (const auto& resourceId : GetOrCrash(autoAssignedResources, workerAddress)) {
+            if (!unavailable.contains(resourceId)) {
+                retained.push_back(resourceId);
+            }
+        }
+        for (const auto& [resourceId, resourceInfo] : context.Resources) {
+            if (resourceInfo.AlwaysOn && workerInfo.DeployedResources.contains(resourceId)) {
+                retained.push_back(resourceId);
+            }
+        }
+        THashSet<TResourceId> visited;
+        while (!retained.empty()) {
+            auto resourceId = retained.back();
+            retained.pop_back();
+            if (!visited.insert(resourceId).second) {
+                continue;
+            }
+            released.erase(resourceId);
+            for (const auto& [dependencyId, _] : GetOrCrash(pipelineSpec->Resources, resourceId)->Dependencies) {
+                retained.push_back(dependencyId);
+            }
+        }
+        return released;
+    };
+
+    THashMap<TWorkerId, THashMap<TComputationId, THashSet<TResourceId>>> releasableByDonor;
+    auto canHostComputation = [&] (
+        const TWorkerId& workerAddress,
+        const TComputationId& computationId,
+        const THashSet<TComputationId>& removedComputations = {},
+        const THashSet<TResourceId>& reservedResources = {}) {
+        const auto& computationInfo = GetOrCrash(context.Computations, computationId);
+        const auto& workerInfo = GetOrCrash(context.Workers, workerAddress);
+        if (removedComputations.size() == 1 && reservedResources.empty()) {
+            // Adding a computation can only retain more resources than removing the donor alone.
+            const auto& donor = *removedComputations.begin();
+            auto [it, inserted] = releasableByDonor[workerAddress].try_emplace(donor);
+            if (inserted) {
+                it->second = computeReleasedResources(workerAddress, removedComputations);
+            }
+            auto available = workerInfo.RemainingCapabilities;
+            for (const auto& resourceId : it->second) {
+                if (!computationInfo.RequiredResources.contains(resourceId)) {
+                    for (const auto& [name, amount] : GetOrCrash(context.Resources, resourceId).RequiredCapabilities) {
+                        available[name] += std::max<ssize_t>(0, amount);
+                    }
+                }
+            }
+            for (const auto& resourceId : computationInfo.RequiredResources) {
+                if (!workerInfo.DeployedResources.contains(resourceId)) {
+                    for (const auto& [name, amount] : GetOrCrash(context.Resources, resourceId).RequiredCapabilities) {
+                        available[name] -= amount;
+                    }
+                }
+            }
+            for (const auto& [name, amount] : available) {
+                if (amount < 0) {
                     return false;
                 }
+            }
+        }
+
+        auto deployed = workerInfo.DeployedResources;
+        auto remaining = workerInfo.RemainingCapabilities;
+        if (!removedComputations.empty()) {
+            for (const auto& resourceId : computeReleasedResources(workerAddress, removedComputations, computationId)) {
+                deployed.erase(resourceId);
+                for (const auto& [name, amount] : GetOrCrash(context.Resources, resourceId).RequiredCapabilities) {
+                    remaining[name] += amount;
+                }
+            }
+        }
+        auto requiredResources = reservedResources;
+        requiredResources.insert(computationInfo.RequiredResources.begin(), computationInfo.RequiredResources.end());
+        for (const auto& resourceId : requiredResources) {
+            if (deployed.contains(resourceId)) {
+                continue;
+            }
+            for (const auto& [name, amount] : GetOrCrash(context.Resources, resourceId).RequiredCapabilities) {
+                remaining[name] -= amount;
+                if (remaining[name] < 0) {
+                    return false;
+                }
+            }
+        }
+        for (const auto& [name, amount] : remaining) {
+            if (amount < 0) {
+                return false;
             }
         }
         return true;
@@ -1067,11 +1306,12 @@ TRebalanceResult DoBalanceResourceQueue(
 
     // Helper: add computation c to worker w — update deployed resources and remaining caps.
     auto addComputationToWorker = [&] (const TWorkerId& workerAddress, const TComputationId& computationId) {
+        releasableByDonor.erase(workerAddress);
         const auto& computationInfo = GetOrCrash(context.Computations, computationId);
         auto& deployed = GetOrCrash(context.Workers, workerAddress).DeployedResources;
         auto& remaining = GetOrCrash(context.Workers, workerAddress).RemainingCapabilities;
 
-        for (const auto& [resourceId, consumptionMultiplier] : computationInfo.ResourceConsumptionMultiplier) {
+        for (const auto& resourceId : computationInfo.RequiredResources) {
             if (deployed.contains(resourceId)) {
                 continue;
             }
@@ -1087,51 +1327,15 @@ TRebalanceResult DoBalanceResourceQueue(
         GetOrCrash(context.Computations, computationId).Workers.insert(workerAddress);
     };
 
-    // Helper: remove computation c from worker w — free deployed resources that are no longer
-    // needed by any other computation still assigned to that worker (or by preload state).
-    // Does NOT update computationInfo.Workers — the caller must do that.
-    auto removeComputationFromWorker = [&] (const TWorkerId& workerAddress, const TComputationId& computationId) {
-        // Collect resources still needed on this worker by other computations.
-        THashSet<TResourceId> stillNeeded;
-        for (const auto& [otherComputationId, otherComputationInfo] : context.Computations) {
-            if (otherComputationId == computationId) {
-                continue; // Skip the computation being removed.
-            }
-            if (!otherComputationInfo.Workers.contains(workerAddress)) {
-                continue;
-            }
-            for (const auto& [resourceId, consumptionMultiplier] : otherComputationInfo.ResourceConsumptionMultiplier) {
-                stillNeeded.insert(resourceId);
-            }
-        }
-
-        // Also keep resources pinned by preload state (issued or completed).
-        const auto& workerInfo = GetOrCrash(context.Workers, workerAddress);
-        for (const auto& resourceId : workerInfo.PreloadResourceIssued) {
-            stillNeeded.insert(resourceId);
-        }
-        for (const auto& resourceId : workerInfo.PreloadResourceCompleted) {
-            stillNeeded.insert(resourceId);
-        }
-
-        // Free capabilities for resources that are no longer needed on this worker.
-        auto& deployed = GetOrCrash(context.Workers, workerAddress).DeployedResources;
-        auto& remaining = GetOrCrash(context.Workers, workerAddress).RemainingCapabilities;
-        const auto& computationInfo = GetOrCrash(context.Computations, computationId);
-        for (const auto& [resourceId, consumptionMultiplier] : computationInfo.ResourceConsumptionMultiplier) {
-            if (stillNeeded.contains(resourceId)) {
-                continue; // Still required by another computation or preload.
-            }
-            if (!deployed.contains(resourceId)) {
-                continue; // Not deployed (defensive check).
-            }
-            deployed.erase(resourceId);
-            auto resourceIt = context.Resources.find(resourceId);
-            if (resourceIt == context.Resources.end()) {
-                continue;
-            }
-            for (const auto& [capName, capValue] : resourceIt->second.RequiredCapabilities) {
-                remaining[capName] += capValue;
+    auto removeComputationsFromWorker = [&] (
+        const TWorkerId& workerAddress,
+        const THashSet<TComputationId>& computationIds,
+        const TComputationId& addedComputation) {
+        auto& workerInfo = GetOrCrash(context.Workers, workerAddress);
+        for (const auto& resourceId : computeReleasedResources(workerAddress, computationIds, addedComputation)) {
+            workerInfo.DeployedResources.erase(resourceId);
+            for (const auto& [name, amount] : GetOrCrash(context.Resources, resourceId).RequiredCapabilities) {
+                workerInfo.RemainingCapabilities[name] += amount;
             }
         }
     };
@@ -1396,17 +1600,21 @@ TRebalanceResult DoBalanceResourceQueue(
                 if (starvingComputationInfo.Workers.contains(workerAddress)) {
                     continue; // Already hosting cStarving.
                 }
-                if (!canHostComputation(workerAddress, cStarving)) {
-                    continue;
-                }
-
                 for (const auto& [cSurplus, surplusComputationInfo] : context.Computations) {
                     if (cSurplus == cStarving) {
                         continue;
                     }
                     if (!surplusComputationInfo.Workers.contains(workerAddress) ||
-                        surplusComputationInfo.HeldWorkers.contains(workerAddress))
+                        surplusComputationInfo.HeldWorkers.contains(workerAddress) ||
+                        (surplusComputationInfo.Workers.size() == 1 && surplusComputationInfo.Consumption > 0.))
                     {
+                        continue;
+                    }
+                    double surplusLoadOnWorker = GetOrDefault(
+                        GetOrCrash(context.Workers, workerAddress).ComputationLoad,
+                        cSurplus,
+                        0.);
+                    if (!(surplusLoadOnWorker < bestSurplusLoad) || !canHostComputation(workerAddress, cStarving, {cSurplus})) {
                         continue;
                     }
                     // cSurplus must currently be non-starving.
@@ -1428,15 +1636,9 @@ TRebalanceResult DoBalanceResourceQueue(
                         continue; // cSurplus would starve more than cStarving — skip.
                     }
 
-                    double surplusLoadOnWorker = GetOrDefault(
-                        GetOrCrash(context.Workers, workerAddress).ComputationLoad,
-                        cSurplus,
-                        0.);
-                    if (surplusLoadOnWorker < bestSurplusLoad) {
-                        bestSurplusLoad = surplusLoadOnWorker;
-                        bestWorker = workerAddress;
-                        bestSurplus = cSurplus;
-                    }
+                    bestSurplusLoad = surplusLoadOnWorker;
+                    bestWorker = workerAddress;
+                    bestSurplus = cSurplus;
                 }
             }
 
@@ -1455,7 +1657,7 @@ TRebalanceResult DoBalanceResourceQueue(
                 .With("SurplusLoadOnWorker", bestSurplusLoad);
 
             // Remove w from cSurplus (no replacement).
-            removeComputationFromWorker(*bestWorker, *bestSurplus);
+            removeComputationsFromWorker(*bestWorker, {*bestSurplus}, cStarving);
             GetOrCrash(context.Computations, *bestSurplus).Workers.erase(*bestWorker);
 
             // Add w to cStarving.
@@ -1470,19 +1672,8 @@ TRebalanceResult DoBalanceResourceQueue(
     }
 
     // =========================================================================
-    // Step 4: Steal a worker from any computation (with replacement).
+    // Step 4: Free a worker by moving computations to replacement workers.
     // =========================================================================
-    //
-    // For each still-starving computation cStarving:
-    //   Find a worker w in TechnicallyPossibleWorkers[cStarving] where:
-    //     - Any computation cSurplus (including starving ones) is present.
-    //     - cSurplus has an alternative worker w2 it can move to.
-    //   If found:
-    //     - Remove w from cSurplus.Workers.
-    //     - Add w2 to cSurplus.Workers (replacement).
-    //     - Add w to cStarving.Workers.
-    //   Prefer the cSurplus with the smallest load on w (cheapest to move).
-    //   Bound: stop after O(numWorkers) total moves.
 
     starvingQueue = buildStarvingQueue();
 
@@ -1494,6 +1685,20 @@ TRebalanceResult DoBalanceResourceQueue(
     {
         int maxMoves = static_cast<int>(context.Workers.size());
         int movesDone = 0;
+        THashMap<TComputationId, std::vector<std::pair<TWorkerId, bool>>> replacementWorkers;
+
+        auto getReplacementWorkers = [&] (const TComputationId& computationId) -> const auto& {
+            auto [it, inserted] = replacementWorkers.try_emplace(computationId);
+            if (inserted) {
+                const auto& computationInfo = GetOrCrash(context.Computations, computationId);
+                for (const auto& workerAddress : computationInfo.TechnicallyPossibleWorkers) {
+                    if (!computationInfo.Workers.contains(workerAddress)) {
+                        it->second.emplace_back(workerAddress, canHostComputation(workerAddress, computationId));
+                    }
+                }
+            }
+            return it->second;
+        };
 
         while (!starvingQueue.empty() && movesDone < maxMoves) {
             auto [starvation, cStarving] = starvingQueue.top();
@@ -1505,85 +1710,131 @@ TRebalanceResult DoBalanceResourceQueue(
             }
 
             std::optional<TWorkerId> bestWorker;
-            std::optional<TComputationId> bestSurplus;
-            std::optional<TWorkerId> bestAltWorker;
+            THashMap<TComputationId, TWorkerId> bestReplacements;
             double bestSurplusLoad = std::numeric_limits<double>::max();
 
             for (const auto& workerAddress : starvingComputationInfo.TechnicallyPossibleWorkers) {
                 if (starvingComputationInfo.Workers.contains(workerAddress)) {
-                    continue; // Already hosting cStarving.
-                }
-                if (!canHostComputation(workerAddress, cStarving)) {
                     continue;
                 }
 
-                for (const auto& [cSurplus, surplusComputationInfo] : context.Computations) {
-                    if (cSurplus == cStarving) {
-                        continue;
-                    }
-                    if (!surplusComputationInfo.Workers.contains(workerAddress) ||
-                        surplusComputationInfo.HeldWorkers.contains(workerAddress))
+                const auto& workerInfo = GetOrCrash(context.Workers, workerAddress);
+                std::vector<TComputationId> candidates;
+                for (const auto& [computationId, computationInfo] : context.Computations) {
+                    if (computationId != cStarving &&
+                        computationInfo.Workers.contains(workerAddress) &&
+                        !computationInfo.HeldWorkers.contains(workerAddress))
                     {
-                        continue;
+                        candidates.push_back(computationId);
                     }
+                }
+                std::sort(candidates.begin(), candidates.end(), [&] (const auto& lhs, const auto& rhs) {
+                    double lhsLoad = GetOrDefault(workerInfo.ComputationLoad, lhs, 0.);
+                    double rhsLoad = GetOrDefault(workerInfo.ComputationLoad, rhs, 0.);
+                    return lhsLoad != rhsLoad ? lhsLoad < rhsLoad : lhs < rhs;
+                });
 
-                    // Find an alternative worker w2 for cSurplus.
+                THashSet<TComputationId> removedComputations;
+                THashMap<TComputationId, TWorkerId> replacements;
+                THashMap<TWorkerId, THashSet<TResourceId>> reservedResources;
+                THashMap<TWorkerId, double> reservedLoad;
+                double surplusLoad = 0.;
+                for (const auto& cSurplus : candidates) {
+                    const auto& surplusComputationInfo = GetOrCrash(context.Computations, cSurplus);
                     std::optional<TWorkerId> altWorker;
                     double altRelativeLoad = std::numeric_limits<double>::max();
-                    for (const auto& w2 : surplusComputationInfo.TechnicallyPossibleWorkers) {
-                        if (surplusComputationInfo.Workers.contains(w2)) {
-                            continue;
-                        }
-                        if (!canHostComputation(w2, cSurplus)) {
+                    std::optional<TWorkerId> standaloneWorker;
+                    double standaloneRelativeLoad = std::numeric_limits<double>::max();
+                    for (const auto& [w2, fitsWithoutReservations] : getReplacementWorkers(cSurplus)) {
+                        auto it = reservedResources.find(w2);
+                        bool fits = it == reservedResources.end()
+                            ? fitsWithoutReservations
+                            : canHostComputation(w2, cSurplus, /*removedComputations*/ {}, it->second);
+                        if (!fits) {
+                            if (fitsWithoutReservations) {
+                                const auto& w2Info = GetOrCrash(context.Workers, w2);
+                                double rel = w2Info.TotalLoad / std::max(w2Info.TotalCapacity, kEpsilon);
+                                if (rel < standaloneRelativeLoad) {
+                                    standaloneRelativeLoad = rel;
+                                    standaloneWorker = w2;
+                                }
+                            }
                             continue;
                         }
                         const auto& w2Info = GetOrCrash(context.Workers, w2);
-                        double rel = w2Info.TotalLoad / std::max(w2Info.TotalCapacity, kEpsilon);
+                        double rel = (w2Info.TotalLoad + GetOrDefault(reservedLoad, w2, 0.)) /
+                            std::max(w2Info.TotalCapacity, kEpsilon);
                         if (rel < altRelativeLoad) {
                             altRelativeLoad = rel;
                             altWorker = w2;
                         }
                     }
 
+                    double load = GetOrDefault(workerInfo.ComputationLoad, cSurplus, 0.);
                     if (!altWorker) {
-                        continue; // cSurplus has nowhere else to go.
+                        if (standaloneWorker && load < bestSurplusLoad &&
+                            canHostComputation(workerAddress, cStarving, {cSurplus}))
+                        {
+                            bestSurplusLoad = load;
+                            bestWorker = workerAddress;
+                            bestReplacements = {{cSurplus, *standaloneWorker}};
+                        }
+                        continue;
                     }
 
-                    double surplusLoadOnWorker = GetOrDefault(
-                        GetOrCrash(context.Workers, workerAddress).ComputationLoad,
-                        cSurplus,
-                        0.);
-                    if (surplusLoadOnWorker < bestSurplusLoad) {
-                        bestSurplusLoad = surplusLoadOnWorker;
-                        bestWorker = workerAddress;
-                        bestSurplus = cSurplus;
-                        bestAltWorker = altWorker;
+                    removedComputations.insert(cSurplus);
+                    replacements.emplace(cSurplus, *altWorker);
+                    auto& reserved = reservedResources[*altWorker];
+                    reserved.insert(surplusComputationInfo.RequiredResources.begin(), surplusComputationInfo.RequiredResources.end());
+                    reservedLoad[*altWorker] += load;
+                    surplusLoad += load;
+                    if (canHostComputation(workerAddress, cStarving, removedComputations)) {
+                        for (const auto& candidate : candidates) {
+                            if (!removedComputations.erase(candidate)) {
+                                continue;
+                            }
+                            if (canHostComputation(workerAddress, cStarving, removedComputations)) {
+                                replacements.erase(candidate);
+                                surplusLoad -= GetOrDefault(workerInfo.ComputationLoad, candidate, 0.);
+                            } else {
+                                removedComputations.insert(candidate);
+                            }
+                        }
+                        if (surplusLoad < bestSurplusLoad) {
+                            bestSurplusLoad = surplusLoad;
+                            bestWorker = workerAddress;
+                            bestReplacements = std::move(replacements);
+                        }
+                        break;
                     }
                 }
             }
 
-            if (!bestWorker || !bestSurplus || !bestAltWorker) {
+            if (!bestWorker) {
                 YT_TLOG_DEBUG("ResourceQueue: Step 4 no viable redistribution found for starving computation")
                     .With("Computation", cStarving)
                     .With("Starvation", starvation);
-                continue; // No viable redistribution found.
+                continue;
             }
 
-            YT_TLOG_DEBUG("ResourceQueue: Step 4 stealing worker with replacement")
-                .With("StarvingComputation", cStarving)
-                .With("SurplusComputation", *bestSurplus)
-                .With("Worker", *bestWorker)
-                .With("AltWorker", *bestAltWorker)
-                .With("SurplusLoadOnWorker", bestSurplusLoad);
+            THashSet<TComputationId> removedComputations;
+            for (const auto& [computationId, _] : bestReplacements) {
+                removedComputations.insert(computationId);
+            }
+            removeComputationsFromWorker(*bestWorker, removedComputations, cStarving);
+            for (const auto& [cSurplus, altWorker] : bestReplacements) {
+                YT_TLOG_DEBUG("ResourceQueue: Step 4 stealing worker with replacement")
+                    .With("StarvingComputation", cStarving)
+                    .With("SurplusComputation", cSurplus)
+                    .With("Worker", *bestWorker)
+                    .With("AltWorker", altWorker)
+                    .With("SurplusLoadOnWorker", GetOrDefault(GetOrCrash(context.Workers, *bestWorker).ComputationLoad, cSurplus, 0.));
 
-            // Move cSurplus from bestWorker to bestAltWorker.
-            removeComputationFromWorker(*bestWorker, *bestSurplus);
-            GetOrCrash(context.Computations, *bestSurplus).Workers.erase(*bestWorker);
-            addComputationToWorker(*bestAltWorker, *bestSurplus);
-
-            // Add bestWorker to cStarving.
+                GetOrCrash(context.Computations, cSurplus).Workers.erase(*bestWorker);
+                addComputationToWorker(altWorker, cSurplus);
+            }
             addComputationToWorker(*bestWorker, cStarving);
-
+            replacementWorkers.clear();
             ++movesDone;
         }
 
@@ -1671,6 +1922,29 @@ TRebalanceResult DoBalanceResourceQueue(
         }
     }
 
+    // Evacuation is committed only after all placement decisions have been made.
+    for (auto& [partitionId, partitionInfo] : context.Partitions) {
+        if (!partitionInfo.WorkerId) {
+            continue;
+        }
+        auto& computationInfo = GetOrCrash(context.Computations, partitionInfo.ComputationId);
+        if (computationInfo.Workers.contains(*partitionInfo.WorkerId)) {
+            continue;
+        }
+        rebalanceResult.Actions.push_back(TRebalanceResultAction{
+            .Type = ERebalanceActionType::Del,
+            .PartitionId = partitionId,
+            .WorkerAddress = *partitionInfo.WorkerId,
+        });
+        auto& workerInfo = GetOrCrash(context.Workers, *partitionInfo.WorkerId);
+        double load = partitionInfo.Rps * computationInfo.TotalConsumptionMultiplier;
+        workerInfo.TotalLoad -= load;
+        workerInfo.ComputationLoad[partitionInfo.ComputationId] -= load;
+        partitionInfo.WorkerId.reset();
+        partitionInfo.TimeSinceStart = TDuration::Zero();
+        computationInfo.StrayPartitions.push_back(partitionId);
+    }
+
     // =========================================================================
     // Step 5: Compute preload actions.
     // =========================================================================
@@ -1678,11 +1952,6 @@ TRebalanceResult DoBalanceResourceQueue(
     // Based on the virtual computation-to-worker mapping (computationInfo.Workers),
     // determine which preloadable resources need to be started or stopped on
     // which workers.
-    //
-    // desiredWorkerResources[w] = union of all resources needed by all computations
-    // whose Workers set includes w.
-    // This is built from computationInfo.Workers (the virtual plan from Steps 2-4) and
-    // computationInfo.ResourceConsumptionMultiplier (resources required by each computation per spec).
     //
     // For each worker w:
     //   - For each preloadable resource r in desiredWorkerResources[w] that is NOT
@@ -1695,12 +1964,9 @@ TRebalanceResult DoBalanceResourceQueue(
     // Also build workerPreloadReady[w]: set of preloadable resources that are
     // completed on w (used in Step 6 to filter eligible workers).
 
-    // Build desiredWorkerResources[w] from the virtual computation-to-worker mapping.
-    // computationInfo.Workers = workers virtually assigned to c (from Steps 2-4).
-    // computationInfo.ResourceConsumptionMultiplier = resources required by c (from spec via CollectResourceContext).
-    THashMap<TWorkerId, THashSet<TResourceId>> desiredWorkerResources;
+    auto desiredWorkerResources = resourcesOutsideGroup;
     auto desireComputationResources = [&] (const TWorkerId& workerAddress, const TComputationInfo& computationInfo) {
-        for (const auto& [resourceId, consumptionMultiplier] : computationInfo.ResourceConsumptionMultiplier) {
+        for (const auto& resourceId : computationInfo.RequiredResources) {
             desiredWorkerResources[workerAddress].insert(resourceId);
         }
     };
@@ -1709,8 +1975,7 @@ TRebalanceResult DoBalanceResourceQueue(
             desireComputationResources(workerAddress, computationInfo);
         }
     }
-    // A resource stays desired while partitions using it run on the worker: Steps 3-4 drop a
-    // worker from a computation's plan without evacuating them, and a job cannot lose its model.
+
     for (const auto& [partitionId, partitionInfo] : context.Partitions) {
         if (!partitionInfo.WorkerId) {
             continue;
@@ -1814,7 +2079,7 @@ TRebalanceResult DoBalanceResourceQueue(
     auto isPreloadReady = [&] (const TWorkerId& workerAddress, const TComputationId& computationId) -> bool {
         const auto& computationInfo = GetOrCrash(context.Computations, computationId);
         const auto& ready = workerPreloadReady[workerAddress];
-        for (const auto& [resourceId, consumptionMultiplier] : computationInfo.ResourceConsumptionMultiplier) {
+        for (const auto& resourceId : computationInfo.RequiredResources) {
             auto resourceIt = context.Resources.find(resourceId);
             if (resourceIt == context.Resources.end()) {
                 continue;
@@ -2068,6 +2333,29 @@ TRebalanceResult DoBalanceResourceQueue(
     bool equalizationWorthTrying = aboveZeroLevel &&
         baselineMetric.Deviation > kEpsilon &&
         baselineMetric.Deviation >= improvementThreshold;
+    // Expose the criterion as the balancer sees it: the same values that gate Step 8.
+    TResourceQueueRoundStats roundStats;
+    for (const auto& [workerAddress, workerInfo] : context.Workers) {
+        const auto& state = GetOrDefault(baselineState, workerAddress, TEmulatedWorker{});
+        roundStats.Workers[workerAddress] = TResourceQueueWorkerStats{
+            .QueueSize = workerInfo.TotalQueueSize,
+            .ProjectedQueue = computeProjectedAvgQueue(workerAddress, state),
+            .Load = workerInfo.TotalLoad,
+            .Capacity = workerInfo.TotalCapacity,
+            .Underloaded = workerInfo.Underloaded,
+            .Enrolled = enrolledWorkers.contains(workerAddress),
+        };
+    }
+    roundStats.Mean = baselineMetric.Mean;
+    roundStats.Deviation = baselineMetric.Deviation;
+    roundStats.TargetDeviation = balancerSpec->RebalanceTargetDeviation;
+    roundStats.AboveZeroLevel = aboveZeroLevel;
+    roundStats.Balanced = !equalizationWorthTrying;
+    // Deviation > 0 implies Mean > 0: projected queues are non-negative.
+    roundStats.Imbalance = aboveZeroLevel && baselineMetric.Deviation > kEpsilon
+        ? baselineMetric.Deviation / baselineMetric.Mean
+        : 0.;
+
     if (!equalizationWorthTrying) {
         YT_TLOG_DEBUG("ResourceQueue: Step 8 skipped, nothing to equalize")
             .With("WorkerGroup", workerGroup)
@@ -2241,6 +2529,11 @@ TRebalanceResult DoBalanceResourceQueue(
         .With("NewMean", newMetric.Mean)
         .With("ImprovementThreshold", improvementThreshold)
         .With("Accepted", equalizationAccepted);
+
+    roundStats.TentativeMoves = std::ssize(tentativeMoves) / 2; // A move is a Del and an Add.
+    roundStats.NewDeviation = newMetric.Deviation;
+    roundStats.Accepted = equalizationAccepted;
+    rebalanceResult.ResourceQueueStats = std::move(roundStats);
 
     if (equalizationAccepted) {
         for (auto& action : tentativeMoves) {

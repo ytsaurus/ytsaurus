@@ -8,12 +8,14 @@ SRCS(
     protobuf_format_ut.proto
 
     arrow_parser_ut.cpp
+    arrow_writer_statistics_ut.cpp
     blob_writer_ut.cpp
     dsv_parser_ut.cpp
     dsv_writer_ut.cpp
     protobuf_format_ut.cpp
     schemaful_dsv_parser_ut.cpp
     schemaful_dsv_writer_ut.cpp
+    schemaful_writer_ut.cpp
     skiff_format_ut.cpp
     skiff_yson_converter_ut.cpp
     value_examples.cpp

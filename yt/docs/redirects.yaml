@@ -28,6 +28,10 @@ common:
       to: /api/python/start.md
       type: redirect
 
+    - from: /flow/kotlin/index.md
+      to: /flow/kotlin/getting-started.md
+      type: redirect
+
     - from: /user-guide/data-processing/index.md
       to: /user-guide/data-processing/overview.md
       type: redirect
@@ -1038,6 +1042,10 @@ ru:
 
     - from: /flow/extensions/solomon.md
       to: /flow/extensions/monium.md
+      type: redirect
+
+    - from: /flow/extensions/logbroker-static-table-export.md
+      to: /flow/extensions/static-table-export.md
       type: redirect
 
     - from: /flow/file-providers/sandbox.md

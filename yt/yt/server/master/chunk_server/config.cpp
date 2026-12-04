@@ -42,6 +42,7 @@ void TChunkManagerConfig::Register(TRegistrar registrar)
         .Default(false);
 
     registrar.Parameter("repair_queue_balancer_weight_decay_interval", &TThis::RepairQueueBalancerWeightDecayInterval)
+        .GreaterThan(TDuration::Zero())
         .Default(TDuration::Seconds(60));
     registrar.Parameter("repair_queue_balancer_weight_decay_factor", &TThis::RepairQueueBalancerWeightDecayFactor)
         .Default(0.5);
@@ -79,6 +80,12 @@ void TDomesticMediumConfig::Register(TRegistrar registrar)
     registrar.Parameter("max_erasure_journal_replicas_per_rack", &TThis::MaxErasureJournalReplicasPerRack)
         .GreaterThanOrEqual(0)
         .Default(std::numeric_limits<int>::max());
+    registrar.Parameter("storage_data_centers", &TThis::StorageDataCenters)
+        .Default()
+        .DontSerializeDefault();
+    registrar.Parameter("banned_storage_data_centers", &TThis::BannedStorageDataCenters)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("prefer_local_host_for_dynamic_tables", &TThis::PreferLocalHostForDynamicTables)
         .Default(true);
 
@@ -363,6 +370,8 @@ void TDynamicDataNodeTrackerConfig::Register(TRegistrar registrar)
         .Default(false);
     registrar.Parameter("enable_location_indexes_in_data_node_heartbeats", &TThis::EnableLocationIndexesInDataNodeHeartbeats)
         .Default(false);
+    registrar.Parameter("send_full_medium_directory_to_nodes", &TThis::SendFullMediumDirectoryToNodes)
+        .Default(false);
     registrar.Parameter("use_location_indexes_in_sequoia_chunk_confirmation", &TThis::UseLocationIndexesInSequoiaChunkConfirmation)
         .Alias("enable_location_indexes_in_chunk_confirmation")
         .Default(false);
@@ -629,8 +638,8 @@ void TDynamicSequoiaChunkReplicasConfig::Register(TRegistrar registrar)
         .Default(5'000'000)
         .GreaterThanOrEqual(0);
 
-    registrar.Parameter("sleep_duration_before_sequoia_replica_modifications", &TThis::SleepDurationBeforeSequoiaReplicaModifications)
-        .Default(std::nullopt)
+    registrar.Parameter("always_show_master_last_seen_replicas", &TThis::AlwaysShowMasterLastSeenReplicas)
+        .Default(false)
         .DontSerializeDefault();
 
     registrar.Postprocessor([] (TThis* config) {
@@ -740,6 +749,10 @@ void TDynamicChunkManagerTestingConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("disable_sequoia_chunk_refresh", &TThis::DisableSequoiaChunkRefresh)
         .Default(false);
+
+    registrar.Parameter("sleep_duration_before_sequoia_replica_modifications", &TThis::SleepDurationBeforeSequoiaReplicaModifications)
+        .Default(std::nullopt)
+        .DontSerializeDefault();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -768,6 +781,24 @@ void TDynamicConsistentReplicaPlacementConfig::Register(TRegistrar registrar)
         .GreaterThanOrEqual(std::max(
             ChunkReplicaIndexBound,
             NChunkClient::MaxReplicationFactor));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TDynamicChunkProlongatorConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("enable", &TThis::Enable)
+        .Default(false);
+
+    registrar.Parameter("max_queue_size", &TThis::MaxQueueSize)
+        .Default(100'000)
+        .GreaterThanOrEqual(0);
+
+    registrar.Parameter("queue_ttl", &TThis::QueueTtl)
+        .Default(TDuration::Minutes(30));
+
+    registrar.Parameter("queue_trim_period", &TThis::QueueTrimPeriod)
+        .Default(TDuration::Minutes(1));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1061,8 +1092,17 @@ void TDynamicChunkManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_repair_via_replication", &TThis::EnableRepairViaReplication)
         .Default(false);
 
+    registrar.Parameter("enable_repair_via_replication_for_lost_chunks", &TThis::EnableRepairViaReplicationForLostChunks)
+        .Default(false)
+        .DontSerializeDefault();
+
     registrar.Parameter("max_lost_vital_chunks_to_log", &TThis::MaxLostVitalChunksToLog)
         .Default(100)
+        .DontSerializeDefault();
+
+    registrar.Parameter("max_lost_chunks_to_report_in_detailed_replication_statistics", &TThis::MaxLostChunksToReportInDetailedReplicationStatistics)
+        .Default(500)
+        .GreaterThan(0)
         .DontSerializeDefault();
 
     registrar.Parameter("always_fetch_non_online_replicas", &TThis::AlwaysFetchNonOnlineReplicas)
@@ -1094,8 +1134,12 @@ void TDynamicChunkManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("max_verbose_logging_enabled_duration", &TThis::MaxVerboseLoggingEnabledDuration)
         .Default(TDuration::Days(1));
 
-    registrar.Parameter("set_empty_requisition_index_on_import", &TThis::SetEmptyRequisitionIndexOnImport)
-        .Default(true);
+    registrar.Parameter("recompute_historically_non_vital_on_requisition_update", &TThis::RecomputeHistoricallyNonVitalOnRequisitionUpdate)
+        .Default(false)
+        .DontSerializeDefault();
+
+    registrar.Parameter("chunk_prolongator", &TThis::ChunkProlongator)
+        .DefaultNew();
 
     registrar.Postprocessor([] (TThis* config) {
         for (const auto& dataCenter : config->BannedStorageDataCenters) {
@@ -1126,14 +1170,14 @@ void TDynamicChunkManagerConfig::Register(TRegistrar registrar)
                 if (dataNodeTrackerConfig->MaxConcurrentChunkReplicasDuringIncrementalHeartbeat <
                     sequoiaReplicasConfig->MaxReplicasInIncrementalHeartbeatBatch * 2)
                 {
-                    // We should allow at least 2x of MaxReplicasInIncrementalHeartbeatBatch for batching not to stuck.
-                    THROW_ERROR_EXCEPTION("max_concurrent_chunk_replicas_during_incremental_heartbeat should be at lest 2x of Sequoia max_replicas_in_incremental_heartbeat_batch");
+                    // We should allow at least twice of MaxReplicasInIncrementalHeartbeatBatch so that batching does not get stuck.
+                    THROW_ERROR_EXCEPTION("max_concurrent_chunk_replicas_during_incremental_heartbeat should be at least twice of Sequoia max_replicas_in_incremental_heartbeat_batch");
                 }
             } else {
                 if (dataNodeTrackerConfig->MaxConcurrentIncrementalHeartbeats <=
                     sequoiaReplicasConfig->MaxRequestsInIncrementalHeartbeatBatch)
                 {
-                    THROW_ERROR_EXCEPTION("max_concurrent_incremental_heartbeats should be grater than Sequoia max_requests_in_incremental_heartbeat_batch");
+                    THROW_ERROR_EXCEPTION("max_concurrent_incremental_heartbeats should be greater than Sequoia max_requests_in_incremental_heartbeat_batch");
                 }
             }
         }
@@ -1158,6 +1202,13 @@ void TDynamicChunkServiceConfig::Register(TRegistrar registrar)
     registrar.Parameter("default_per_user_request_bytes_throttler", &TThis::DefaultPerUserRequestBytesThrottler)
         .Alias("default_per_user_request_bytes_throttler_config")
         .DefaultNew();
+
+    registrar.Parameter("use_lazy_transaction_externalization", &TThis::UseLazyTransactionExternalization)
+        .Default(false)
+        .DontSerializeDefault();
+
+    registrar.Parameter("alert_on_chunk_service_execute_batch", &TThis::AlertOnChunkServiceExecuteBatch)
+        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

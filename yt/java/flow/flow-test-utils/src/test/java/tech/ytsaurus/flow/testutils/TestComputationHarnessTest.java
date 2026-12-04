@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -926,6 +927,71 @@ class TestComputationHarnessTest {
     }
 
     @Nested
+    @DisplayName("Watermark Tests")
+    class WatermarkTests {
+
+        @Test
+        @DisplayName("Event and system watermarks reach user code per stream")
+        void testWatermarksReachUserCode() {
+            // Given: A computation recording the watermarks it sees.
+            var seen = new AtomicReference<List<Long>>();
+            var context = new PipelineContext();
+            context.registerComputation(Computation.builder()
+                    .setComputationId(COMPUTATION_ID)
+                    .setProcessFunction((RowFunction) (message, output, ctx) ->
+                            seen.set(Arrays.asList(
+                                    ctx.getEpochEventWatermark("inputStream-0"),
+                                    ctx.getEpochSystemWatermark("inputStream-0"),
+                                    ctx.getEpochInputEventWatermark(),
+                                    ctx.getEpochSystemWatermark("absent"))))
+                    .build());
+            var harness = TestComputationHarness.builder()
+                    .setPipelineContext(context)
+                    .setPipelineSpec(spec)
+                    .build();
+            var request = TestDoProcessRequest.builder(COMPUTATION_ID)
+                    .setMessages(extMessages(1))
+                    .addWatermark("inputStream-0", 100L)
+                    .addSystemWatermark("inputStream-0", 110L)
+                    .build();
+
+            // When: Processing the request.
+            harness.doProcess(request);
+
+            // Then: The system watermark leaves the event ones intact; an absent stream has none.
+            assertEquals(Arrays.asList(100L, 110L, 100L, null), seen.get());
+        }
+
+        @Test
+        @DisplayName("The minimum watermark covers only the input streams of the spec")
+        void testMinWatermarkCoversOnlyInputStreams() {
+            // Given: A computation recording the minimum watermark it sees.
+            var seen = new AtomicReference<Long>();
+            var context = new PipelineContext();
+            context.registerComputation(Computation.builder()
+                    .setComputationId(COMPUTATION_ID)
+                    .setProcessFunction((RowFunction) (message, output, ctx) ->
+                            seen.set(ctx.getEpochInputEventWatermark()))
+                    .build());
+            var harness = TestComputationHarness.builder()
+                    .setPipelineContext(context)
+                    .setPipelineSpec(spec)
+                    .build();
+            var request = TestDoProcessRequest.builder(COMPUTATION_ID)
+                    .setMessages(extMessages(1))
+                    .addWatermark("inputStream-0", 100L)
+                    .addWatermark("timerStream-0", 50L)
+                    .build();
+
+            // When: Processing the request.
+            harness.doProcess(request);
+
+            // Then: The timer stream watermark stays out of the minimum, as in C++.
+            assertEquals(100L, seen.get());
+        }
+    }
+
+    @Nested
     @DisplayName("DoProcess Tests")
     class DoProcessTests {
 
@@ -949,6 +1015,26 @@ class TestComputationHarnessTest {
                     () -> assertNotNull(response),
                     () -> assertEquals(5, response.getOutputMessagesFlatten().size())
             );
+        }
+
+        @Test
+        @DisplayName("doProcess: one harness serves several computations")
+        void testSeveralComputations() {
+            // Given: A harness hosting two computations; the companion keeps a separate job for each.
+            var context = ctx(COMPUTATION_ID, false);
+            context.registerComputation(passthroughSourceComputation(SOURCE_COMPUTATION_ID));
+            var harness = TestComputationHarness.builder()
+                    .setPipelineContext(context)
+                    .setPipelineSpec(spec)
+                    .build();
+
+            // When & Then: Requests alternating between the computations are all processed.
+            for (String computationId : List.of(COMPUTATION_ID, SOURCE_COMPUTATION_ID, COMPUTATION_ID)) {
+                var request = TestDoProcessRequest.builder(computationId)
+                        .setMessages(extMessages(2))
+                        .build();
+                assertEquals(2, harness.doProcess(request).getOutputMessagesFlatten().size());
+            }
         }
 
         @Test

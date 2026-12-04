@@ -46,6 +46,8 @@ class TReqCreateChunkLists;
 class TRspCreateChunkLists;
 class TReqUnstageChunkTree;
 class TRspUnstageChunkTree;
+class TReqUnstageChunkTrees;
+class TRspUnstageChunkTrees;
 class TReqAttachChunkTrees;
 class TRspAttachChunkTrees;
 class TReqDetachChunkTrees;
@@ -135,6 +137,7 @@ DEFINE_BIT_ENUM(ECrossMediumChunkStatus,
     ((Precarious)        (0x0200)) // All replicas are on transient media.
     ((MediumWiseLost)    (0x0400)) // Lost on some media, but not others.
     ((Deficient)         (0x0800)) // Underreplicated or {data,parity}-{missing,decommissioned} on some media.
+    ((Dead)              (0x1000)) // Chunk is not alive.
 );
 
 DEFINE_BIT_ENUM(EChunkScanKind,
@@ -171,10 +174,7 @@ constexpr TIncumbencyEpoch NullIncumbencyEpoch = 0;
 //! on any medium.
 constexpr TChunkRequisitionIndex EmptyChunkRequisitionIndex = 0;
 
-//! Refers to a requisition specifying default RF on default medium under the
-//! special migration account.
-// NB: After we've migrated to chunk-wise accounting, that account and this
-// index will be removed.
+// COMPAT(theevilbird): Remove all three below after 27.1.
 constexpr TChunkRequisitionIndex MigrationChunkRequisitionIndex = EmptyChunkRequisitionIndex + 1;
 
 //! Refers to a requisition specifying RF of 2 on default medium under the

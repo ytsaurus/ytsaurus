@@ -17,7 +17,7 @@ public:
     NKikimr::NMiniKQL::TScopedAlloc Alloc;
     NKikimr::NMiniKQL::TTypeEnvironment TypeEnv;
     NKikimr::NMiniKQL::TTypeBuilder TypeBuilder;
-    NKikimr::NMiniKQL::TMemoryUsageInfo MemUsage;
+    NKikimr::NMiniKQL::TMemoryUsageHolder MemUsage;
     NKikimr::NMiniKQL::THolderFactory HolderFactory;
     const NKikimr::NMiniKQL::TStructType* Type;
 

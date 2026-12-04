@@ -25,7 +25,7 @@ const char * auto_config_build[]
     "USE_ICU", "1",
     "USE_H3", "1",
     "USE_MYSQL", "",
-    "USE_RDKAFKA", "",
+    "USE_RDKAFKA", "1",
     "USE_CAPNP", "",
     "USE_BASE64", "1",
     "USE_HDFS", "",

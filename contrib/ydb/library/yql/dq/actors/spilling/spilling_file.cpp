@@ -16,6 +16,7 @@
 #include <util/thread/pool.h>
 #include <util/generic/guid.h>
 #include <util/folder/iterator.h>
+#include <util/generic/deque.h>
 #include <util/generic/vector.h>
 #include <util/folder/dirut.h>
 #include <util/system/user.h>
@@ -170,6 +171,7 @@ private:
             EvReadFileResponse,
             EvRemoveOldTmp,
             EvRetryStart,
+            EvDeleteFiles,
 
             LastEvent
         };
@@ -221,6 +223,9 @@ private:
             explicit TEvRetryStart(ui32 retriesLeft)
                 : RetriesLeft(retriesLeft) {}
         };
+
+        struct TEvDeleteFiles : public TEventLocal<TEvDeleteFiles, EvDeleteFiles> {
+        };
     };
 
     struct TFileDesc;
@@ -228,12 +233,15 @@ private:
 
 public:
     TDqLocalFileSpillingService(const TFileSpillingServiceConfig& config,
-        TIntrusivePtr<TSpillingCounters> counters)
+        TIntrusivePtr<TSpillingCounters> counters, THolder<IThreadPool> ioThreadPool)
         : Config_(config)
         , Counters_(counters)
+        , IoThreadPool_(std::move(ioThreadPool))
     {
-        IoThreadPool_ = CreateThreadPool(Config_.IoThreadPoolWorkersCount,
-            Config_.IoThreadPoolQueueSize, IThreadPool::TParams().SetThreadNamePrefix("DqSpilling"));
+        if (!IoThreadPool_) {
+            IoThreadPool_ = CreateThreadPool(Config_.IoThreadPoolWorkersCount,
+                Config_.IoThreadPoolQueueSize, IThreadPool::TParams().SetThreadNamePrefix("DqSpilling"));
+        }
     }
 
     void Bootstrap() {
@@ -248,7 +256,9 @@ public:
 
 protected:
     void PassAway() override {
+        Stopping_ = true;
         IoThreadPool_->Stop();
+        UnlinkFilesNow();
         IActor::PassAway();
         if (Config_.CleanupOnShutdown) {
             SessionRoot_.ForceDelete();
@@ -256,6 +266,11 @@ protected:
     }
 
 private:
+    void ReplyError(const TActorId& to, const TString& message, TSpillingCounters::TTypeCounters& tc) {
+        Send(to, new TEvDqSpilling::TEvError(message));
+        tc.Errors->Inc();
+    }
+
     void CreateSessionRoot(ui32 retriesLeft) {
         try {
             if (SessionRoot_.IsSymlink()) {
@@ -266,6 +281,7 @@ private:
             SessionRoot_.MkDir(DIR_MODE);
         } catch (const yexception& e) {
             const TString root = SessionRoot_.GetPath();
+            Counters_->StartupErrors->Inc();
             if (retriesLeft > 0) {
                 LOG_E("Cannot start DQ local file spilling service at " << root << ": " << e.what() << ". Retry "
                     << (MaxStartupRetries - retriesLeft + 1) << "/" << MaxStartupRetries
@@ -293,6 +309,7 @@ private:
             default:
                 LOG_E("DQ local file spilling service is not started, send error to client " << ev->Sender);
                 Send(ev->Sender, new TEvDqSpilling::TEvError("Spilling service is not started"));
+                Counters_->ServiceNotStarted->Inc();
         }
     }
 
@@ -305,6 +322,7 @@ private:
         hFunc(TEvDqSpilling::TEvRead, HandleWork)
         hFunc(TEvPrivate::TEvReadFileResponse, HandleWork)
         hFunc(TEvPrivate::TEvRemoveOldTmp, HandleWork)
+        hFunc(TEvPrivate::TEvDeleteFiles, HandleWork)
         hFunc(NMon::TEvHttpInfo, HandleWork)
         cFunc(TEvents::TEvPoison::EventType, PassAway)
     );
@@ -318,7 +336,8 @@ private:
         if (it != Files_.end()) {
             LOG_E("[OpenFile] Can not open file: already exists. TxId: " << msg.TxId << ", desc: " << msg.Description);
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError("File already exists"));
+            auto& tc = Counters_->GetTypeCounters(it->second.SpillingType);
+            ReplyError(ev->Sender, "File already exists", tc);
             return;
         }
 
@@ -359,6 +378,8 @@ private:
             closeOp->Client = it->first;
             closeOp->Service = SelfId();
             closeOp->ActorSystem = TlsActivationContext->ActorSystem();
+            closeOp->FilesToDelete = &FilesToDelete_;
+            closeOp->Stopping = &Stopping_;
             closeOp->FileHandles.reserve(fd.PartsList.size());
             closeOp->FileNames.reserve(fd.PartsList.size());
             for (auto& fp : fd.PartsList) {
@@ -368,10 +389,12 @@ private:
 
             if (!RunOp("CloseFile", std::move(closeOp), fd)) {
                 LOG_E("[CloseFile] Can not run operation");
+                FinishClose(it);
             }
         } else {
             MoveFileToClosed(it);
         }
+        EnqueueFileDeletes();
     }
 
     void HandleWork(TEvPrivate::TEvCloseFileResponse::TPtr& ev) {
@@ -384,18 +407,7 @@ private:
             return;
         }
 
-        auto& tc = Counters_->GetTypeCounters(it->second.SpillingType);
-        tc.FileDescriptors->Sub(it->second.PartsList.size());
-
-        ui64 blobs = 0;
-        for (auto& fp : it->second.PartsList) {
-            blobs += fp.Blobs.size();
-        }
-
-        tc.StoredBlobs->Sub(blobs);
-        tc.TotalSpaceUsed->Sub(it->second.TotalSize);
-
-        MoveFileToClosed(it);
+        FinishClose(it);
     }
 
     void HandleWork(TEvDqSpilling::TEvWrite::TPtr& ev) {
@@ -412,16 +424,15 @@ private:
         }
 
         auto& fd = it->second;
+        auto& tc = Counters_->GetTypeCounters(fd.SpillingType);
 
         if (fd.CloseAt) {
             LOG_E("[Write] File already closed. "
                 << "From: " << ev->Sender << ", blobId: " << msg.BlobId << ", bytes: " << msg.Blob.Size());
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError("File already closed"));
+            ReplyError(ev->Sender, "File already closed", tc);
             return;
         }
-
-        auto& tc = Counters_->GetTypeCounters(fd.SpillingType);
 
         if (Config_.MaxFileSize && fd.TotalSize + msg.Blob.Size() > Config_.MaxFileSize) {
             LOG_E("[Write] File size limit exceeded. "
@@ -430,8 +441,7 @@ private:
             const auto usedMb = (fd.TotalSize + msg.Blob.Size()) / 1024 / 1024;
             const auto limitMb = Config_.MaxFileSize / 1024 / 1024;
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError(std::format("File size limit exceeded: {}/{}Mb", usedMb, limitMb)));
-
+            ReplyError(ev->Sender, std::format("File size limit exceeded: {}/{}Mb", usedMb, limitMb), tc);
             tc.TooBigFileErrors->Inc();
             return;
         }
@@ -442,8 +452,7 @@ private:
 
             const auto usedMb = (TotalSize_ + msg.Blob.Size()) / 1024 / 1024;
             const auto limitMb = Config_.MaxTotalSize / 1024 / 1024;
-            Send(ev->Sender, new TEvDqSpilling::TEvError(std::format("Total size limit exceeded: {}/{}Mb", usedMb, limitMb)));
-
+            ReplyError(ev->Sender, std::format("Total size limit exceeded: {}/{}Mb", usedMb, limitMb), tc);
             tc.NoSpaceErrors->Inc();
             return;
         }
@@ -491,7 +500,8 @@ private:
             TString error = "[Write] Can not run operation";
             LOG_E(error);
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError(error));
+            ReplyError(ev->Sender, error, tc);
+            tc.QueueOverflowErrors->Inc();
         }
     }
 
@@ -504,11 +514,15 @@ private:
             LOG_E("[WriteFileResponse] Can not write file: not found. "
                 << "From: " << msg.Client << ", blobId: " << msg.BlobId << ", error: " << msg.Error);
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError("Internal error"));
+            Send(msg.Client, new TEvDqSpilling::TEvError("Internal error"));
             return;
         }
 
         auto& fd = it->second;
+
+        if (msg.Error) {
+            Counters_->GetTypeCounters(fd.SpillingType).IoErrors->Inc();
+        }
 
         fd.Error = std::move(msg.Error);
         fd.TotalWaitTime += msg.WaitTime;
@@ -527,9 +541,12 @@ private:
 
             tc.StoredBlobs->Inc();
             tc.TotalSpaceUsed->Add(blobDesc.Size);
+            ++fp->StoredBlobs;
+            fp->StoredSize += blobDesc.Size;
 
             if (msg.NewFileHandle) {
                 tc.FileDescriptors->Inc();
+                fp->Opened = true;
                 fp->FileHandle.Swap(msg.NewFileHandle);
             }
         } else {
@@ -537,12 +554,10 @@ private:
             if (!fd.Error) {
                 fd.Error = "File part not found";
             }
-
-            tc.IoErrors->Inc();
         }
 
         if (fd.Error) {
-            Send(msg.Client, new TEvDqSpilling::TEvError(*fd.Error));
+            ReplyError(msg.Client, *fd.Error, tc);
 
             fd.Ops.clear();
             fd.HasActiveOp = false;
@@ -558,7 +573,11 @@ private:
             TString error = "[WriteFileResponse] Can not run operation";
             LOG_E(error);
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError(error));
+            ReplyError(msg.Client, error, tc);
+            tc.QueueOverflowErrors->Inc();
+            if (fd.CloseAt) {
+                FinishClose(it);
+            }
             return;
         }
     }
@@ -576,11 +595,12 @@ private:
         }
 
         auto& fd = it->second;
+        auto& tc = Counters_->GetTypeCounters(fd.SpillingType);
 
         if (fd.CloseAt) {
             LOG_E("[Read] Can not read file: closed. From: " << ev->Sender << ", blobId: " << msg.BlobId);
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError("Closed"));
+            ReplyError(ev->Sender, "Closed", tc);
             return;
         }
 
@@ -588,7 +608,7 @@ private:
         if (partIt == fd.Parts.end()) {
             LOG_E("[Read] Can not read file: part not found. From: " << ev->Sender << ", blobId: " << msg.BlobId);
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError("File part not found"));
+            ReplyError(ev->Sender, "File part not found", tc);
 
             fd.Ops.clear();
             TMaybe<TString> err = "Part not found";
@@ -602,7 +622,7 @@ private:
         if (blobIt == fp->Blobs.end()) {
             LOG_E("[Read] Can not read file: blob not found in the part. From: " << ev->Sender << ", blobId: " << msg.BlobId);
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError("Blob not found in the file part"));
+            ReplyError(ev->Sender, "Blob not found in the file part", tc);
 
             fd.Ops.clear();
             TMaybe<TString> err = "Blob not found in the file part";
@@ -639,7 +659,8 @@ private:
             TString error = "[Read] Can not run operation";
             LOG_E(error);
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError(error));
+            ReplyError(ev->Sender, error, tc);
+            tc.QueueOverflowErrors->Inc();
         }
     }
 
@@ -653,11 +674,15 @@ private:
             LOG_E("[ReadFileResponse] Can not read file: not found. "
                 << "From: " << msg.Client << ", blobId: " << msg.BlobId << ", error: " << msg.Error);
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError("Internal error"));
+            Send(msg.Client, new TEvDqSpilling::TEvError("Internal error"));
             return;
         }
 
         auto& fd = it->second;
+
+        if (msg.Error) {
+            Counters_->GetTypeCounters(fd.SpillingType).IoErrors->Inc();
+        }
 
         fd.Error = std::move(msg.Error);
         fd.TotalWaitTime += msg.WaitTime;
@@ -677,9 +702,7 @@ private:
                 fd.TotalSize -= fp->Size;
                 TotalSize_ -= fp->Size;
 
-                tc.TotalSpaceUsed->Sub(fp->Size);
-                tc.StoredBlobs->Sub(fp->Blobs.size());
-                tc.FileDescriptors->Dec();
+                fp->SubStored(tc);
 
                 fd.Parts.erase(msg.BlobId);
                 fd.PartsList.remove_if([fp](const auto& x) { return &x == fp; });
@@ -691,7 +714,7 @@ private:
         }
 
         if (fd.Error) {
-            Send(msg.Client, new TEvDqSpilling::TEvError(*fd.Error));
+            ReplyError(msg.Client, *fd.Error, tc);
 
             fd.Ops.clear();
             fd.HasActiveOp = false;
@@ -707,7 +730,11 @@ private:
             TString error = "[ReadFileResponse] Can not run operation";
             LOG_E(error);
 
-            Send(ev->Sender, new TEvDqSpilling::TEvError(error));
+            ReplyError(msg.Client, error, tc);
+            tc.QueueOverflowErrors->Inc();
+            if (fd.CloseAt) {
+                FinishClose(it);
+            }
             return;
         }
     }
@@ -883,10 +910,15 @@ private:
             return true;
         }
 
-        fd.HasActiveOp = true;
+        if (!IoThreadPool_->AddAndOwn(std::move(op))) {
+            Counters_->SpillingIOQueueSize->Set(IoThreadPool_->Size());
+            EnqueueFileDeletes();
+            return false;
+        }
 
-        Counters_->SpillingIOQueueSize->Set(IoThreadPool_->Size() + 1);
-        return IoThreadPool_->AddAndOwn(std::move(op));
+        fd.HasActiveOp = true;
+        Counters_->SpillingIOQueueSize->Set(IoThreadPool_->Size());
+        return true;
     }
 
     bool RunNextOp(TFileDesc& fd) {
@@ -901,6 +933,52 @@ private:
         return RunOp(opName, std::move(op), fd);
     }
 
+    void FinishClose(TFilesIt it) {
+        auto& tc = Counters_->GetTypeCounters(it->second.SpillingType);
+        for (const auto& fp : it->second.PartsList) {
+            fp.SubStored(tc);
+        }
+
+        MoveFileToClosed(it);
+        EnqueueFileDeletes();
+    }
+
+    void HandleWork(TEvPrivate::TEvDeleteFiles::TPtr&) {
+        DeleteFilesScheduled_ = false;
+        EnqueueFileDeletes();
+    }
+
+    void EnqueueFileDeletes() {
+        if (Stopping_) {
+            return;
+        }
+
+        while (!FilesToDelete_.empty()) {
+            auto op = MakeHolder<TDeleteFileOp>();
+            op->FileName = FilesToDelete_.front();
+            if (!IoThreadPool_->AddAndOwn(std::move(op))) {
+                break;
+            }
+            FilesToDelete_.pop_front();
+        }
+
+        if (!FilesToDelete_.empty() && !DeleteFilesScheduled_) {
+            DeleteFilesScheduled_ = true;
+            Schedule(DeleteRetryDelay, new TEvPrivate::TEvDeleteFiles);
+        }
+    }
+
+    void UnlinkFilesNow() {
+        for (const auto& name : FilesToDelete_) {
+#ifdef REMOVE_FILES
+            if (name) {
+                ::unlink(name.c_str());
+            }
+#endif
+        }
+        FilesToDelete_.clear();
+    }
+
     void MoveFileToClosed(TFilesIt it) {
         TotalSize_ -= it->second.TotalSize;
         ClosedFiles_.emplace_back(TClosedFileDesc(std::move(it->second)));
@@ -911,13 +989,49 @@ private:
     }
 
 private:
+    struct TDeleteFileOp : public IObjectInQueue {
+        TString FileName;
+
+        void Process(void*) override {
+#ifdef REMOVE_FILES
+            if (FileName) {
+                ::unlink(FileName.c_str());
+            }
+#endif
+        }
+    };
+
     struct TCloseFileOp : public IObjectInQueue {
         TActorId Client;
         TActorId Service;
         TActorSystem* ActorSystem;
+        TDeque<TString>* FilesToDelete = nullptr;
+        bool* Stopping = nullptr;
         TVector<THolder<TFileHandle>> FileHandles;
         TVector<TString> FileNames;
         TInstant Ts = TInstant::Now();
+
+        ~TCloseFileOp() override {
+            for (auto& handle : FileHandles) {
+                handle.Reset();
+            }
+            FileHandles.clear();
+            if (FileNames.empty()) {
+                return;
+            }
+            if (Stopping && *Stopping) {
+                UnlinkFiles();
+                return;
+            }
+            if (FilesToDelete) {
+                for (auto& name : FileNames) {
+                    if (name) {
+                        FilesToDelete->push_back(std::move(name));
+                    }
+                }
+            }
+            FileNames.clear();
+        }
 
         void Process(void*) override {
             auto now = TInstant::Now();
@@ -928,19 +1042,25 @@ private:
 
             A_LOG_D("[CloseFile async] from: " << Client << ", waitTime: " << resp->WaitTime);
 
-            for (ui64 i = 0; i < FileHandles.size(); ++i) {
-                try {
-                    FileHandles[i].Reset();
-#ifdef REMOVE_FILES
-                    ::unlink(FileNames[i].c_str());
-#endif
-                } catch (const yexception& e) {
-                    A_LOG_E("[CloseFile async] error while closing file " << FileNames[i] << ": " << e.what());
-                }
+            for (auto& handle : FileHandles) {
+                handle.Reset();
             }
+            FileHandles.clear();
+            UnlinkFiles();
             resp->WorkTime = TInstant::Now() - now;
 
             ActorSystem->Send(Service, resp.Release());
+        }
+
+        void UnlinkFiles() {
+#ifdef REMOVE_FILES
+            for (const auto& name : FileNames) {
+                if (name) {
+                    ::unlink(name.c_str());
+                }
+            }
+#endif
+            FileNames.clear();
         }
     };
 
@@ -1002,7 +1122,7 @@ private:
 
             auto resp = MakeHolder<TEvPrivate::TEvReadFileResponse>();
             resp->Client = Client;
-            resp->WaitTime = TInstant::Now() - now;
+            resp->WaitTime = now - Ts;
             resp->BlobId = BlobId;
 
             try {
@@ -1060,9 +1180,20 @@ private:
             ui64 WriteBytes = 0;
             ui64 ReadBytes = 0;
             ui64 Size = 0; // also it is an offset for the next blob
+            ui64 StoredSize = 0;
+            ui64 StoredBlobs = 0;
+            bool Opened = false;
             TDuration WorkTime;
             TDuration WaitTime;
             bool Last = true;
+
+            void SubStored(TSpillingCounters::TTypeCounters& tc) const {
+                tc.TotalSpaceUsed->Sub(StoredSize);
+                tc.StoredBlobs->Sub(StoredBlobs);
+                if (Opened) {
+                    tc.FileDescriptors->Dec();
+                }
+            }
         };
 
         ui64 TotalSize = 0;
@@ -1109,6 +1240,7 @@ private:
 private:
     static constexpr ui32 MaxStartupRetries = 2;
     static constexpr TDuration StartupRetryDelay = TDuration::Seconds(1);
+    static constexpr TDuration DeleteRetryDelay = TDuration::Seconds(1);
 
     const TFileSpillingServiceConfig Config_;
     const TString Username_ = GetUsername();
@@ -1119,6 +1251,9 @@ private:
     TIntrusivePtr<TSpillingCounters> Counters_;
 
     THolder<IThreadPool> IoThreadPool_;
+    TDeque<TString> FilesToDelete_;
+    bool Stopping_ = false;
+    bool DeleteFilesScheduled_ = false;
     THashMap<TActorId, TFileDesc> Files_;
     TList<const TClosedFileDesc> ClosedFiles_;
     ui64 TotalSize_ = 0;
@@ -1136,9 +1271,10 @@ IActor* CreateDqLocalFileSpillingActor(TTxId txId, const TString& details, const
     return new TDqLocalFileSpillingActor(txId, details, client, removeBlobsAfterRead, spillingType);
 }
 
-IActor* CreateDqLocalFileSpillingService(const TFileSpillingServiceConfig& config, TIntrusivePtr<TSpillingCounters> counters)
+IActor* CreateDqLocalFileSpillingService(const TFileSpillingServiceConfig& config, TIntrusivePtr<TSpillingCounters> counters,
+    THolder<IThreadPool> ioThreadPool)
 {
-    return new TDqLocalFileSpillingService(config, counters);
+    return new TDqLocalFileSpillingService(config, counters, std::move(ioThreadPool));
 }
 
 } // namespace NYql::NDq

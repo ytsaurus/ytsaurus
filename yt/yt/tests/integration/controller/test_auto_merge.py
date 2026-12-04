@@ -3,7 +3,7 @@ from yt_env_setup import (
 
 from yt_commands import (
     authors, print_debug, wait, create, get, set, exists, ls,
-    create_account, read_table, write_file, sorted_dicts,
+    create_account, create_test_tables, read_table, write_file, sorted_dicts,
     write_table, map, reduce, merge, sync_create_cells, sync_mount_table,
     get_operation, assert_statistics, extract_statistic_v2,
     events_on_fs, wait_breakpoint, release_breakpoint,
@@ -46,6 +46,8 @@ class TestSchedulerAutoMergeBase(YTEnvSetup):
             "snapshot_period": 3000,
             "operations_update_period": 10,
             "chunk_unstage_period": 10,
+            "enable_unstage_chunk_trees_batching": True,
+            "testing_options": {"enable_events_on_fs": True},
         }
     }
 
@@ -274,6 +276,46 @@ class TestSchedulerAutoMerge(TestSchedulerAutoMergeBase):
         self._verify_auto_merge_job_types(op)
 
         assert get("//tmp/t_out/@row_count") == row_count
+
+    @authors("dann239")
+    def test_forced_completion_preserves_unmerged_rows(self):
+        create_test_tables(row_count=6)
+        events_on_fs().external_breakpoint("before_run")
+        op = map(
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            command="echo producer=$YT_JOB_ID",
+            spec={
+                "mapper": {"output_format": "dsv"},
+                "job_count": 6,
+                "auto_merge": {
+                    "mode": "manual",
+                    "chunk_count_per_merge_job": 2,
+                    "max_intermediate_chunk_count": 10,
+                },
+                "job_testing_options": {
+                    "events_on_fs": {
+                        "path": events_on_fs().get_path(),
+                        "breakpoints": ["before_run"],
+                    },
+                },
+            },
+            track=False,
+        )
+        mappers = wait_breakpoint(op, "before_run", job_count=6)
+        for mapper in mappers[:4]:
+            release_breakpoint("before_run", job_id=mapper)
+
+        # Two mappers and two merge jobs are paused.
+        # Finish one merge and leave the fifth mapper's chunk buffered.
+        waiting = wait_breakpoint(op, "before_run", job_count=4)
+        merge_job = next(job for job in waiting if job not in mappers)
+        release_breakpoint("before_run", job_id=merge_job)
+        release_breakpoint("before_run", job_id=mappers[4])
+        wait(lambda: op.get_job_count("completed") == 6)
+
+        op.complete(wait_until_finished=True)
+        assert sorted(row["producer"] for row in read_table("//tmp/t_out")) == sorted(mappers[:5])
 
     @authors("max42")
     def test_several_auto_merge_output_tables(self):
@@ -1136,6 +1178,7 @@ class TestSchedulerAutoMergeCARestarts(TestSchedulerAutoMergeBase):
             "snapshot_period": 1000,
             "operations_update_period": 10,
             "chunk_unstage_period": 10,
+            "enable_unstage_chunk_trees_batching": True,
             "testing_options": {
                 "enable_events_on_fs": True,
             },
@@ -1186,13 +1229,13 @@ class TestSchedulerAutoMergeCARestarts(TestSchedulerAutoMergeBase):
         def list_jobs(type):
             return builtins.set(op.list_jobs(type=type))
 
-        map_job_ids = wait_breakpoint("before_run", job_count=2)
+        map_job_ids = wait_breakpoint(op, "before_run", job_count=2)
         assert list_jobs("map") == builtins.set(map_job_ids)
 
         release_breakpoint("before_run", job_id=map_job_ids[0])
         release_breakpoint("before_run", job_id=map_job_ids[1])
 
-        auto_merge_job_id, = wait_breakpoint("before_run")
+        auto_merge_job_id, = wait_breakpoint(op, "before_run")
         assert list_jobs("unordered_merge") == {auto_merge_job_id}
 
         op.wait_for_fresh_snapshot()

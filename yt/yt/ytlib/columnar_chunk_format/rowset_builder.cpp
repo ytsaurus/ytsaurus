@@ -114,7 +114,7 @@ public:
         ui16 columnId,
         ui64* dataWeight) const = 0;
 
-    virtual size_t GetMemoryUsage() const = 0;
+    virtual i64 ComputeMemoryUsage() const = 0;
 };
 
 template <EValueType Type>
@@ -175,9 +175,9 @@ public:
         return position;
     }
 
-    size_t GetMemoryUsage() const override
+    i64 ComputeMemoryUsage() const override
     {
-        return TScanDataExtractor<Type>::DoGetMemoryUsage();
+        return TScanDataExtractor<Type>::DoComputeMemoryUsage();
     }
 
 private:
@@ -247,7 +247,7 @@ public:
         const TUnversionedValue& expected,
         ui32 rowIndex) = 0;
 
-    virtual size_t GetMemoryUsage() const = 0;
+    virtual i64 ComputeMemoryUsage() const = 0;
 };
 
 template <EValueType Type>
@@ -332,7 +332,7 @@ public:
         return AreValuesEqual<Type>(expected, value);
     }
 
-    size_t GetMemoryUsage() const override
+    i64 ComputeMemoryUsage() const override
     {
         return 0;
     }
@@ -379,6 +379,12 @@ public:
     {
         ptr = TScanVersionExtractor<Aggregate>::InitVersion(meta, ptr, spans, batchSize, newMeta);
         TDataExtractor::InitData(meta, ptr, spans, batchSize, tmpBuffers, meta->ChunkRowCount, newMeta);
+    }
+
+    i64 DoComputeMemoryUsage() const
+    {
+        return TScanVersionExtractor<Aggregate>::DoComputeMemoryUsage() +
+            TDataExtractor::DoComputeMemoryUsage();
     }
 };
 
@@ -579,14 +585,14 @@ public:
     // Returns data weight
     virtual ui64 ReadValue(TValueOutput* valueOutput, TReadSpan valueSpan) = 0;
 
-    virtual size_t GetMemoryUsage() const = 0;
+    virtual i64 ComputeMemoryUsage() const = 0;
 
     bool IsAggregate() const
     {
         return Aggregate_;
     }
 
-    size_t DoGetMemoryUsage() const
+    i64 DoComputeMemoryUsage() const
     {
         return sizeof(TValueColumnBase<ui32>);
     }
@@ -700,9 +706,9 @@ public:
         return position;
     }
 
-    size_t GetMemoryUsage() const override
+    i64 ComputeMemoryUsage() const override
     {
-        return TValueColumnBase<ui32>::DoGetMemoryUsage();
+        return TValueColumnBase<ui32>::DoComputeMemoryUsage();
     }
 
 private:
@@ -811,7 +817,7 @@ public:
         return Aggregate_;
     }
 
-    virtual size_t GetMemoryUsage() const = 0;
+    virtual i64 ComputeMemoryUsage() const = 0;
 
 private:
     // This field allows to check aggregate flag without calling virtual method.
@@ -911,10 +917,10 @@ public:
         return position;
     }
 
-    size_t GetMemoryUsage() const override
+    i64 ComputeMemoryUsage() const override
     {
-        return TValueColumnBase<TReadSpan>::DoGetMemoryUsage() +
-            TVersionedValueBase::DoGetMemoryUsage();
+        return TValueColumnBase<TReadSpan>::DoComputeMemoryUsage() +
+            TVersionedValueBase::DoComputeMemoryUsage();
     }
 
 private:
@@ -1755,6 +1761,8 @@ public:
             spansIt->Upper = savedUpperBound;
         }
 
+        MemoryGuard_.SetSize(ComputeMemoryUsage());
+
         return readCount - leftCount;
     }
 #endif
@@ -1831,9 +1839,10 @@ public:
         }
         CurrentResultOffset_ += readCount - leftCount;
 
+        MemoryGuard_.SetSize(ComputeMemoryUsage());
+
         return readCount - leftCount;
     }
-
 
 private:
     TMemoryHolder<TReadSpan> ReadListHolder_;
@@ -1853,18 +1862,32 @@ private:
         return ReadList_.Front().Lower;
     }
 
+    i64 ComputeMemoryUsage() const
+    {
+        auto totalMemoryUsage = TBase::ComputeMemoryUsage();
+        totalMemoryUsage += ColumnReadersMemorySize_ + MemoryPool_.GetCapacity();
+        for (const auto& column : KeyColumns_) {
+            totalMemoryUsage += column->ComputeMemoryUsage();
+        }
+        for (const auto& column : ValueColumns_) {
+            totalMemoryUsage += column->ComputeMemoryUsage();
+        }
+        totalMemoryUsage += ValueCounts_.GetSize();
+        totalMemoryUsage += ValueOutput_.GetSize();
+
+        return totalMemoryUsage;
+    }
+
 #ifdef FULL_UNPACK
     ui32 UpdateSegmentsFullUnpack(ui32 rowIndex, TReaderStatistics* readerStatistics)
     {
         // Timestamp column segment limit.
         ui32 segmentRowLimit = TBase::GetSegmentRowLimit();
-        size_t totalMemoryUsage = 0;
         if (rowIndex >= segmentRowLimit) {
             TCpuDurationIncrementingGuard timingGuard(&readerStatistics->DecodeTimestampSegmentTime);
 
             ++readerStatistics->UpdateSegmentCallCount;
             segmentRowLimit = TBase::UpdateSegment(rowIndex, &TmpBuffers_, NewMeta_);
-            totalMemoryUsage += TBase::GetMemoryUsage();
         }
 
         {
@@ -1874,7 +1897,6 @@ private:
                 if (rowIndex >= currentLimit) {
                     ++readerStatistics->UpdateSegmentCallCount;
                     currentLimit = column->UpdateSegment(rowIndex, &TmpBuffers_, NewMeta_);
-                    totalMemoryUsage += column->GetMemoryUsage();
                     Positions_[&column - KeyColumns_.begin()] = 0;
                 }
 
@@ -1889,15 +1911,12 @@ private:
                 if (rowIndex >= currentLimit) {
                     ++readerStatistics->UpdateSegmentCallCount;
                     currentLimit = column->UpdateSegment(rowIndex, &TmpBuffers_, NewMeta_);
-                    totalMemoryUsage += column->GetMemoryUsage();
                     Positions_[GetKeyColumnCount() + &column - ValueColumns_.begin()] = 0;
                 }
 
                 segmentRowLimit = std::min(segmentRowLimit, currentLimit);
             }
         }
-
-        MemoryGuard_.SetSize(ColumnReadersMemorySize_ + totalMemoryUsage + MemoryPool_.GetCapacity());
 
         return segmentRowLimit;
     }
@@ -1907,7 +1926,6 @@ private:
     {
         YT_VERIFY(!spans.empty());
         ui32 startRowIndex = spans.Front().Lower;
-        size_t totalMemoryUsage = 0;
 
         // Timestamp column segment limit.
         ui32 segmentRowLimit = TBase::GetSegmentRowLimit();
@@ -1916,7 +1934,6 @@ private:
 
             ++readerStatistics->UpdateSegmentCallCount;
             segmentRowLimit = TBase::UpdateSegment(resultRowOffset, spans, &TmpBuffers_, NewMeta_);
-            totalMemoryUsage += TBase::GetMemoryUsage();
         }
 
         {
@@ -1926,7 +1943,6 @@ private:
                 if (startRowIndex >= currentLimit) {
                     ++readerStatistics->UpdateSegmentCallCount;
                     currentLimit = column->UpdateSegment(resultRowOffset, spans, &TmpBuffers_, NewMeta_);
-                    totalMemoryUsage += column->GetMemoryUsage();
                     Positions_[&column - KeyColumns_.begin()] = 0;
                 }
 
@@ -1941,15 +1957,12 @@ private:
                 if (startRowIndex >= currentLimit) {
                     ++readerStatistics->UpdateSegmentCallCount;
                     currentLimit = column->UpdateSegment(resultRowOffset, spans, &TmpBuffers_, NewMeta_);
-                    totalMemoryUsage += column->GetMemoryUsage();
                     Positions_[GetKeyColumnCount() + &column - ValueColumns_.begin()] = 0;
                 }
 
                 segmentRowLimit = std::min(segmentRowLimit, currentLimit);
             }
         }
-
-        MemoryGuard_.SetSize(ColumnReadersMemorySize_ + totalMemoryUsage + MemoryPool_.GetCapacity());
 
         return segmentRowLimit;
     }

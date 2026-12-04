@@ -41,6 +41,7 @@
 
 #include <yt/yt/library/orchid/orchid_service.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
 #include <yt/yt/library/profiling/solomon/public.h>
 
 #include <yt/yt/library/program/build_attributes.h>
@@ -189,7 +190,7 @@ private:
             .With("User", Config_->User);
 
         AgentId_ = NNet::BuildServiceAddress(NNet::GetLocalHostName(), Config_->RpcPort);
-        GroupId_ = "/queue_agents";
+        GroupId_ = Config_->GroupId;
 
         NApi::NNative::TConnectionOptions connectionOptions;
         connectionOptions.RetryRequestQueueSizeLimitExceeded = true;
@@ -448,6 +449,8 @@ private:
 
         YT_VERIFY(DynamicState_);
         DynamicState_->Reconfigure(newConfig->DynamicState);
+
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
 
         YT_VERIFY(AlertManager_);
         YT_VERIFY(QueueAgentShardingManager_);

@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Set
 
 from ..computation import Computation, SourceComputation, _classify_callable
-from ..context import RequestContext
+from ..context import RequestContext, _is_proto_message_class
 from ..http_client import get_http_clients
 from ..job import Job
 from ..row import (
@@ -17,7 +17,7 @@ from ..row import (
     Visit,
     EMPTY_SCHEMA,
 )
-from ..state import ExternalState, State, StatesHolder
+from ..state import ExternalState, ProtoExternalState, State, StateFormat, StatesHolder
 from ..stream import RawStream, StreamIdsMapping, StreamSpecs
 from .response import ProcessResponse
 
@@ -70,10 +70,13 @@ class ComputationHarness:
         function=None,
         *,
         streams: Dict[str, TableSchema],
+        input_streams: Optional[List[str]] = None,
         key_schema: Optional[TableSchema] = None,
         internal_states: Optional[Set[str]] = None,
         external_states: Optional[Dict[str, TableSchema]] = None,
         joined_external_states: Optional[Dict[str, TableSchema]] = None,
+        proto_external_states: Optional[Dict[str, type]] = None,
+        joined_proto_external_states: Optional[Dict[str, type]] = None,
         parameters: Optional[Dict[str, Any]] = None,
         resources: Optional[Dict[str, Any]] = None,
         source: bool = False,
@@ -84,11 +87,28 @@ class ComputationHarness:
         self._internal_state_names = internal_states or set()
         self._external_state_schemas = external_states or {}
         self._joined_external_state_schemas = joined_external_states or {}
+        self._proto_external_states = proto_external_states or {}
+        self._joined_proto_external_states = joined_proto_external_states or {}
+        for schemas, messages in (
+            (self._external_state_schemas, self._proto_external_states),
+            (self._joined_external_state_schemas, self._joined_proto_external_states),
+        ):
+            if schemas.keys() & messages.keys():
+                raise ValueError("An external state cannot have both row and proto formats")
+            for name, proto_class in messages.items():
+                if not _is_proto_message_class(proto_class):
+                    raise TypeError(f"External state {name} requires a protobuf message class")
         self._parameters = parameters or {}
         # Companion-hosted resources by the alias the computation looks them up
         # under; stubs are fine, nothing here drives the resource lifecycle.
         self._resources = resources or {}
         self._source = source
+        # None omits input_stream_ids, so min_input_watermark uses every watermark supplied.
+        if input_streams is not None:
+            unknown = [stream_id for stream_id in input_streams if stream_id not in streams]
+            if unknown:
+                raise ValueError(f"Input streams {unknown} are not in streams")
+        self._input_streams = input_streams
 
         # Build stream infrastructure.
         self._stream_schemas = streams
@@ -164,6 +184,7 @@ class ComputationHarness:
         *,
         visits=None,
         watermarks=None,
+        system_watermarks=None,
         internal_states=None,
         external_states=None,
         joined_external_states=None,
@@ -174,16 +195,17 @@ class ComputationHarness:
             messages: Input messages (list of ExtendedMessage).
             timers: Input timers (list of Timer).
             visits: Input key visits (list of Visit).
-            watermarks: Per-stream watermarks (dict of stream_id -> int).
+            watermarks: Per-stream event watermarks (dict of stream_id -> int).
+            system_watermarks: Per-stream system watermarks (dict of stream_id -> int).
             internal_states: Pre-populated internal state.
                 ``{state_name: {key_payload: value}}`` where value is
                 State, bytes, dict (YSON-serialized), or protobuf message.
             external_states: Pre-populated external state.
                 ``{state_name: {key_payload: value}}`` where value is
-                ExternalState or Payload.
+                ExternalState, Payload, ProtoExternalState or a declared protobuf message.
             joined_external_states: Pre-populated read-only joined external state.
                 ``{state_name: {key_payload: value}}`` where value is
-                ExternalState or Payload.
+                ExternalState, Payload, ProtoExternalState or a declared protobuf message.
 
         Yields:
             ProcessResponse for assertions.
@@ -193,6 +215,7 @@ class ComputationHarness:
             timers=timers or [],
             visits=visits or [],
             watermarks=watermarks or {},
+            system_watermarks=system_watermarks or {},
             internal_states=internal_states or {},
             external_states=external_states or {},
             joined_external_states=joined_external_states or {},
@@ -207,6 +230,7 @@ class ComputationHarness:
         timers: List[Timer],
         visits: List[Any],
         watermarks: Dict[str, int],
+        system_watermarks: Dict[str, int],
         internal_states: Dict[str, Dict[Payload, Any]],
         external_states: Dict[str, Dict[Payload, Any]],
         joined_external_states: Dict[str, Dict[Payload, Any]],
@@ -217,10 +241,14 @@ class ComputationHarness:
             static_params["internal_states"] = list(self._internal_state_names)
 
         static_spec = {"parameters": static_params}
-        if self._external_state_schemas:
-            static_spec["external_state_managers"] = {name: {} for name in self._external_state_schemas}
-        if self._joined_external_state_schemas:
-            static_spec["external_state_joiners"] = {name: {} for name in self._joined_external_state_schemas}
+        if self._input_streams is not None:
+            static_spec["input_stream_ids"] = list(self._input_streams)
+        manager_names = self._external_state_schemas.keys() | self._proto_external_states.keys()
+        if manager_names:
+            static_spec["external_state_managers"] = {name: {} for name in manager_names}
+        joiner_names = self._joined_external_state_schemas.keys() | self._joined_proto_external_states.keys()
+        if joiner_names:
+            static_spec["external_state_joiners"] = {name: {} for name in joiner_names}
 
         job = Job(
             job_id="test-job",
@@ -260,8 +288,20 @@ class ComputationHarness:
                 holder.load(key_payload.row, state_obj)
             joined_holders[state_name] = holder
 
-        # Compute min watermark.
-        min_wm = min(watermarks.values()) if watermarks else 0
+        for proto_messages, preload, holders in (
+            (self._proto_external_states, external_states, ext_holders),
+            (self._joined_proto_external_states, joined_external_states, joined_holders),
+        ):
+            for name, proto_class in proto_messages.items():
+                holder = StatesHolder(
+                    name,
+                    self._key_schema,
+                    state_format=StateFormat.PROTO,
+                    proto_type=proto_class.DESCRIPTOR.full_name,
+                )
+                for key, value in preload.get(name, {}).items():
+                    holder.load(key.row, self._coerce_proto_external_state(value, proto_class))
+                holders[name] = holder
 
         # The companion hands its clients to every batch; the harness serves
         # the process-wide defaults so computations using ctx.http_client and
@@ -279,7 +319,8 @@ class ComputationHarness:
             external_states=ext_holders,
             joined_external_states=joined_holders,
             watermarks=watermarks,
-            min_watermark=min_wm,
+            system_watermarks=system_watermarks,
+            min_watermark=min(watermarks.values(), default=0),
             job=job,
             resources=dict(self._resources),
             http_client=clients.http,
@@ -314,3 +355,11 @@ class ComputationHarness:
         if isinstance(value, Payload):
             return ExternalState(reset=False, state=value)
         raise TypeError(f"Cannot coerce {type(value)} to ExternalState")
+
+    @staticmethod
+    def _coerce_proto_external_state(value, proto_class) -> ProtoExternalState:
+        if isinstance(value, ProtoExternalState):
+            return ProtoExternalState(reset=value.reset, state=value.state)
+        if isinstance(value, proto_class):
+            return ProtoExternalState(state=value.SerializeToString())
+        raise TypeError(f"Expected {proto_class.DESCRIPTOR.full_name} or ProtoExternalState, got {type(value)}")

@@ -797,8 +797,17 @@ public:
             validateHunkChunkType(FromProto<TChunkId>(descriptor.chunk_id()), "attach");
         }
 
+        const auto& chunkManager = Bootstrap_->GetChunkManager();
         for (const auto& descriptor : request->hunk_chunks_to_remove()) {
-            validateHunkChunkType(FromProto<TChunkId>(descriptor.chunk_id()), "detach");
+            auto chunkId = FromProto<TChunkId>(descriptor.chunk_id());
+            validateHunkChunkType(chunkId, "detach");
+
+            auto* chunk = chunkManager->GetChunkOrThrow(chunkId);
+            if (!tablet->GetHunkChunkList()->HasChild(chunk)) {
+                THROW_ERROR_EXCEPTION("Hunk chunk %v does not belong to tablet %v",
+                    chunkId,
+                    tablet->GetId());
+            }
         }
 
         auto* table = tablet->GetTable();
@@ -897,6 +906,34 @@ public:
                     .With("TableId", table->GetId())
                     .With("TabletId", tablet->GetId())
                     .With("StoreId", storeId);
+            }
+        }
+
+        {
+            auto prolongationCookie = TChunkProlongationCookie(tablet->GetId());
+            for (const auto& protoRemovedChunk : request->prolonged_chunks_to_remove()) {
+                auto chunkId = FromProto<TChunkId>(protoRemovedChunk);
+                chunkManager->ExpireProlongedChunk(chunkId, prolongationCookie);
+                auto erasedCount = tablet->ProlongedChunks().erase(chunkId);
+
+                YT_TLOG_ALERT_IF(erasedCount == 0,
+                    "Expired prolonged chunk already missing from tablet state on master")
+                    .With("TabletId", tablet->GetId())
+                    .With("ChunkId", chunkId);
+            }
+
+            auto prolongationInstant = GetCurrentMutationContext()->GetTimestamp();
+            for (const auto& protoProlongedChunk : request->prolonged_chunks_to_add()) {
+                auto chunkId = FromProto<TChunkId>(protoProlongedChunk);
+                auto [_, inserted] = tablet->ProlongedChunks().insert(chunkId);
+
+                if (inserted) {
+                    chunkManager->ProlongChunk(chunkId, prolongationCookie, prolongationInstant);
+                } else {
+                    YT_TLOG_DEBUG("Prolonged chunk already present in tablet state on master")
+                        .With("TabletId", tablet->GetId())
+                        .With("ChunkId", chunkId);
+                }
             }
         }
 
@@ -1005,6 +1042,24 @@ public:
         }
 
         AttachChunksToTablet(tablet, hunkChunksToAttach);
+
+        // COMPAT(akozhikhov): Now we have proper check in Prepare, drop this next version.
+        Y_UNUSED(EMasterReign::ValidateHunkChunksRemovalDuringPrepare);
+        std::erase_if(hunkChunksToDetach, [&] (TChunkTreeRawPtr chunk) {
+            if (HasParent(chunk, GetTabletChildParent(tablet, chunk))) {
+                return false;
+            }
+
+            YT_LOG_ALERT("Hunk chunk to detach does not belong to tablet; skipped "
+                "(TableId: %v, TabletId: %v, ChunkId: %v, UpdateReason: %v)",
+                table->GetId(),
+                tablet->GetId(),
+                chunk->GetId(),
+                updateReason);
+
+            return true;
+        });
+
         DetachChunksFromTablet(
             tablet,
             hunkChunksToDetach,
@@ -1041,13 +1096,13 @@ public:
         counters->UpdateTabletStoresHunkChunkCount.Increment(hunkChunksToAttach.size() + hunkChunksToDetach.size());
 
         if (request->throttle_at_master() && IsLeader()) {
-            const auto& bundle = table->TabletCellBundle();
+            auto bundle = table->GetTabletCellBundle();
             BIND(&IStoresUpdateThrottler::Acquire, StoresUpdateThrottler_)
                 .Via(StoresUpdateThrottlerInvoker_)
                 .Run(
                     bundle ? bundle->GetName() : "",
                     updateReason,
-                    ssize(chunksToAttach));
+                    ssize(chunksToAttach) + ssize(hunkChunksToAttach));
         }
 
         return NLogging::TLoggingTagList()
@@ -1073,9 +1128,9 @@ public:
             auto* chunk = chunkManager->FindChunk(chunkId);
             if (!IsObjectAlive(chunk)) {
                 YT_TLOG_ALERT("Requested to attach dead chunk to hunk tablet; ignored")
-                    .With("ChunkId", chunk->GetId())
-                    .With("HunkStorageId", tablet->GetId())
-                    .With("TableId", tablet->GetOwner()->GetId());
+                    .With("ChunkId", chunkId)
+                    .With("TabletId", tablet->GetId())
+                    .With("HunkStorageId", tablet->GetOwner()->GetId());
                 continue;
             }
 
@@ -1091,7 +1146,7 @@ public:
             auto* chunk = chunkManager->FindChunk(chunkId);
             if (!IsObjectAlive(chunk)) {
                 YT_TLOG_ALERT("Requested to detach dead chunk from hunk tablet; ignored")
-                    .With("ChunkId", chunk->GetId())
+                    .With("ChunkId", chunkId)
                     .With("TabletId", tablet->GetId())
                     .With("HunkStorageId", tablet->GetOwner()->GetId());
                 continue;
@@ -1105,10 +1160,10 @@ public:
         std::vector<TChunk*> chunksToMarkSealable;
         for (const auto& chunkToMarkSealable : request->stores_to_mark_sealable()) {
             auto chunkId = FromProto<TChunkId>(chunkToMarkSealable.store_id());
-            auto* chunk = chunkManager->GetChunk(chunkId);
+            auto* chunk = chunkManager->FindChunk(chunkId);
             if (!IsObjectAlive(chunk)) {
                 YT_TLOG_ALERT("Requested to mark dead chunk as sealable; ignored")
-                    .With("ChunkId", chunk->GetId())
+                    .With("ChunkId", chunkId)
                     .With("TabletId", tablet->GetId())
                     .With("HunkStorageId", tablet->GetOwner()->GetId());
                 continue;
@@ -1551,7 +1606,7 @@ private:
         }
 
         auto* table = owner->As<TTableNode>();
-        const auto& cellBundle = table->TabletCellBundle();
+        auto cellBundle = table->GetTabletCellBundle();
         if (!cellBundle) {
             return &nullCounters;
         }

@@ -1,8 +1,10 @@
 #include "decorated_automaton.h"
 
 #include "automaton.h"
+#include "causal_state_registry.h"
 #include "changelog.h"
 #include "config.h"
+#include "config_wrapper.h"
 #include "helpers.h"
 #include "serialize.h"
 #include "snapshot.h"
@@ -55,6 +57,8 @@
 
 #include <util/system/file.h>
 #include <util/system/spinlock.h>
+
+#include <limits>
 
 namespace NYT::NHydra {
 
@@ -280,6 +284,7 @@ public:
         , StateHash_(Owner_->StateHash_)
         , Timestamp_(Owner_->Timestamp_)
         , LogicalTime_(Owner_->GetLogicalTime())
+        , CausalTime_(Owner_->CausalTime_)
         , SelfPeerId_(owner->GetEpochContext()->CellManager->GetSelfPeerId())
     {
         Logger = Owner_->Logger().WithTag("SnapshotId", SnapshotId_);
@@ -311,6 +316,7 @@ public:
             meta.set_last_mutation_reign(Owner_->LastMutationReign_);
             meta.set_read_only(SnapshotReadOnly_);
             meta.set_logical_time(LogicalTime_.Underlying());
+            meta.set_causal_time(CausalTime_.Underlying());
             meta.set_last_logical_record_id(logicalAutomatonVersion.RecordId);
 
             SnapshotWriter_ = Owner_->SnapshotStore_->CreateWriter(SnapshotId_, meta);
@@ -338,6 +344,7 @@ protected:
     const ui64 StateHash_;
     const TInstant Timestamp_;
     const TLogicalTime LogicalTime_;
+    const TCausalTime CausalTime_;
     const int SelfPeerId_;
 
     ISnapshotWriterPtr SnapshotWriter_;
@@ -495,10 +502,10 @@ private:
 
     void RunChild() override
     {
-        CloseAllDescriptors({
-            STDERR_FILENO,
-            static_cast<int>(SnapshotChannel_->GetOutputFile()->GetHandle()),
-            static_cast<int>(LogChannel_->GetOutputFile()->GetHandle()),
+        auto snapshotFileFD = SnapshotChannel_->GetOutputFile()->GetHandle();
+        auto logChannelFD = LogChannel_->GetOutputFile()->GetHandle();
+        CloseDescriptors([&] (int descriptor) noexcept {
+            return descriptor != STDERR_FILENO && descriptor != snapshotFileFD && descriptor != logChannelFD;
         });
 
         TUnbufferedFileOutput snapshotOutput(*SnapshotChannel_->GetOutputFile());
@@ -826,6 +833,7 @@ struct TDecoratedAutomaton::TMutationApplicationResult
     // May be null if response keeper says so (or if it's disabled, suppressed etc.)
     std::function<void()> ResponseKeeperPromiseSetter;
     std::optional<i64> GroundUpdateQueueSequenceNumber;
+    TCausalTime CausalTime = TCausalTime(0);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -884,6 +892,9 @@ TDecoratedAutomaton::TDecoratedAutomaton(
     , SystemInvoker_(New<TSystemInvoker>(this))
     , SnapshotStore_(std::move(snapshotStore))
     , StateHashChecker_(std::move(stateHashChecker))
+    , CausalStateRegistry_(Options_.EnableCausalStateTracking
+        ? New<TCausalStateRegistry>(Config_->Get()->CausalStateRegistry, AutomatonInvoker_, profiler)
+        : nullptr)
     , SnapshotLoadTimeGauge_(profiler.TimeGauge("/snapshot_load_time"))
     , CompressedSnapshotSizeGauge_(profiler.Gauge("/compressed_snapshot_size"))
     , UncompressedSnapshotSizeGauge_(profiler.Gauge("/uncompressed_snapshot_size"))
@@ -918,6 +929,13 @@ void TDecoratedAutomaton::ResetState()
 
         ClearState();
         Automaton_->SetZeroState();
+        if (CausalStateRegistry_) {
+            CausalStateRegistry_->RegisterState({
+                .CausalTime = TCausalTime(0),
+                .SequenceNumber = 0,
+                .SegmentId = 0,
+            });
+        }
     }));
 }
 
@@ -931,6 +949,10 @@ void TDecoratedAutomaton::ClearState()
     ReliablyAppliedSequenceNumber_ = 0;
     StateHash_ = 0;
     Timestamp_ = {};
+    CausalTime_ = TCausalTime(0);
+    if (CausalStateRegistry_) {
+        CausalStateRegistry_->Clear();
+    }
 
     Automaton_->Clear();
 }
@@ -1036,6 +1058,7 @@ void TDecoratedAutomaton::LoadSnapshot(
     ui64 stateHash,
     TInstant timestamp,
     TLogicalTime logicalTime,
+    TCausalTime causalTime,
     IAsyncZeroCopyInputStreamPtr reader,
     bool prepareState)
 {
@@ -1056,6 +1079,7 @@ void TDecoratedAutomaton::LoadSnapshot(
         TSnapshotLoadContext snapshotLoadContext{
             .Reader = reader,
             .ReadOnly = readOnly,
+            .CausalTime = causalTime,
         };
         TSnapshotLoadContextGuard snapshotLoadContextGuard(&snapshotLoadContext);
 
@@ -1115,6 +1139,14 @@ void TDecoratedAutomaton::LoadSnapshot(
     MutationSizeSinceLastSnapshot_ = 0;
     LogicalClock_.Initialize(timestamp, lastMutationTerm, logicalTime);
     LastSnapshotIdUsedForRecovery_ = snapshotId;
+    CausalTime_ = causalTime;
+    if (CausalStateRegistry_) {
+        CausalStateRegistry_->RegisterState({
+            .CausalTime = causalTime,
+            .SequenceNumber = sequenceNumber,
+            .SegmentId = version.GetSegmentId(),
+        });
+    }
 }
 
 void TDecoratedAutomaton::CheckInvariants()
@@ -1138,6 +1170,16 @@ void TDecoratedAutomaton::ApplyMutationsDuringRecovery(const std::vector<TShared
     PublishMutationApplicationResults(std::move(results));
 }
 
+TCausalTime TDecoratedAutomaton::AdvanceCausalTime(TCausalTime dependency)
+{
+    YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+    auto time = std::max(CausalTime_, dependency).Underlying();
+    YT_VERIFY(time != std::numeric_limits<ui64>::max());
+    CausalTime_ = TCausalTime(time + 1);
+    return CausalTime_;
+}
+
 TDecoratedAutomaton::TMutationApplicationResult TDecoratedAutomaton::ApplyMutationDuringRecovery(const TSharedRef& recordData)
 {
     YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
@@ -1150,6 +1192,7 @@ TDecoratedAutomaton::TMutationApplicationResult TDecoratedAutomaton::ApplyMutati
 
     TMutationRequest request;
     request.Reign = header.reign();
+    request.CausalDependency = TCausalTime(header.causal_dependency());
     request.Type = header.mutation_type();
     request.MutationId = FromProto<TMutationId>(header.mutation_id());
     request.Data = std::move(requestData);
@@ -1166,6 +1209,7 @@ TDecoratedAutomaton::TMutationApplicationResult TDecoratedAutomaton::ApplyMutati
         header.random_seed(),
         header.prev_random_seed(),
         header.sequence_number(),
+        AdvanceCausalTime(request.CausalDependency),
         StateHash_,
         header.term(),
         SanitizedLocalHostName_);
@@ -1309,6 +1353,7 @@ void TDecoratedAutomaton::PublishMutationApplicationResults(std::vector<TMutatio
                     EMutationResponseOrigin::Commit,
                     result.ResponseData,
                     result.GroundUpdateQueueSequenceNumber,
+                    result.CausalTime,
                 });
             }
         } catch (const std::exception& ex) { // COMPAT(shakurov): Just being paranoid.
@@ -1373,6 +1418,7 @@ TDecoratedAutomaton::TMutationApplicationResult TDecoratedAutomaton::ApplyMutati
         mutation->RandomSeed,
         mutation->PrevRandomSeed,
         mutation->SequenceNumber,
+        AdvanceCausalTime(mutation->Request.CausalDependency),
         StateHash_,
         mutation->Term,
         SanitizedLocalHostName_);
@@ -1405,6 +1451,7 @@ TDecoratedAutomaton::TMutationApplicationResult TDecoratedAutomaton::ApplyMutati
     // e.g. when some follower is down. The handler could be holding something heavy and needs to be dropped.
     result.HandlerToReset = std::move(mutation->Request.Handler);
     result.GroundUpdateQueueSequenceNumber = mutationContext.GetGroundUpdateQueueSequenceNumber();
+    result.CausalTime = mutationContext.GetCausalTime();
     return result;
 }
 
@@ -1539,8 +1586,7 @@ void TDecoratedAutomaton::DoApplyMutation(
     MutationSizeSinceLastSnapshot_ += mutationSize;
 
     if (Config_->Get()->EnableStateHashChecker) {
-        const auto& cellManager = GetEpochContext()->CellManager;
-        auto peerId = cellManager->GetSelfPeerId();
+        auto peerId = GetEpochContext()->CellManager->GetSelfPeerId();
         StateHashChecker_->Report(sequenceNumber, StateHash_, peerId);
     }
 
@@ -1548,6 +1594,14 @@ void TDecoratedAutomaton::DoApplyMutation(
         if (RandomNumber<double>() <= invariantsCheckProbability) {
             CheckInvariants();
         }
+    }
+
+    if (CausalStateRegistry_) {
+        CausalStateRegistry_->RegisterState({
+            .CausalTime = mutationContext->GetCausalTime(),
+            .SequenceNumber = sequenceNumber,
+            .SegmentId = physicalMutationVersion.SegmentId,
+        });
     }
 }
 
@@ -1813,6 +1867,17 @@ bool TDecoratedAutomaton::GetReadOnly() const
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
     return ReadOnly_.load();
+}
+
+TCausalState TDecoratedAutomaton::GetCausalStateOrThrow(std::optional<TCausalTime> causalTime) const
+{
+    YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+    if (!CausalStateRegistry_) {
+        THROW_ERROR_EXCEPTION("Causal state tracking is disabled");
+    }
+
+    return CausalStateRegistry_->GetStateOrThrow(causalTime);
 }
 
 TLogicalTime TDecoratedAutomaton::GetLogicalTime() const

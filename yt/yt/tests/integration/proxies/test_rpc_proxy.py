@@ -1,3 +1,4 @@
+from .access_log_base import DynamicTableAccessLogBase, make_access_log_rule_and_writer
 from .proxy_format_config import _TestProxyFormatConfigBase
 
 from yt_env_setup import YTEnvSetup, Restarter, RPC_PROXIES_SERVICE, is_asan_build
@@ -13,7 +14,7 @@ from yt_commands import (
     map_reduce, sort, dump_job_context, sync_create_cells,
     sync_mount_table, sync_unmount_table, update_op_parameters, set_node_banned,
     set_account_disk_space_limit, create_dynamic_table, execute_command, Operation, raises_yt_error,
-    issue_token, discover_proxies)
+    issue_token, discover_proxies, get_driver, create_table_replica, sync_enable_table_replica)
 
 from yt_helpers import write_log_barrier, read_structured_log, read_structured_log_single_entry, profiler_factory
 
@@ -472,6 +473,116 @@ class TestRpcProxyStructuredLogging(YTEnvSetup):
 
         assert read_entry("SelectRows", from_barrier=b0, to_barrier=b1)["request"]["query"] == query
         assert read_entry("SelectRows", from_barrier=b1, to_barrier=b2)["request"]["query"] == query[:10]
+
+
+##################################################################
+
+
+class RpcProxyAccessLogTestBase(YTEnvSetup):
+    ENABLE_MULTIDAEMON = False  # Checks structured logs.
+    DRIVER_BACKEND = "rpc"
+    ENABLE_RPC_PROXY = True
+    NUM_RPC_PROXIES = 1
+    USE_DYNAMIC_TABLES = True
+
+    @classmethod
+    def _get_access_log_file(cls, proxy_index=0):
+        return os.path.join(cls.path_to_run, f"logs/rpc-proxy-{proxy_index}.access.yson.log")
+
+    @classmethod
+    def modify_rpc_proxy_config(cls, config, cluster_index, multidaemon_config, proxy_index):
+        super().modify_rpc_proxy_config(config, cluster_index, multidaemon_config, proxy_index)
+        if cluster_index != 0:
+            return
+
+        rule, writer = make_access_log_rule_and_writer(cls._get_access_log_file(proxy_index))
+
+        config["logging"]["flush_period"] = 100
+        config["logging"]["rules"].append(dict(rule, writers=["access"]))
+        config["logging"]["writers"]["access"] = writer
+
+    def _enable_access_logger(self):
+        set("//sys/rpc_proxies/@config", {"access_logger": {"enable": True}})
+
+
+##################################################################
+
+
+class TestRpcProxyDynamicTableAccessLog(
+    RpcProxyAccessLogTestBase,
+    TestRpcProxyStructuredLogging,
+    DynamicTableAccessLogBase,
+):
+    def _lookup_rows(self, path, keys, authenticated_user="root"):
+        lookup_rows(path, keys, authenticated_user=authenticated_user)
+
+    def _select_rows(self, query, authenticated_user="root"):
+        select_rows(query, authenticated_user=authenticated_user)
+
+
+##################################################################
+
+
+class TestRpcProxyDynamicTableAccessLogRemoteReplica(RpcProxyAccessLogTestBase):
+    NUM_REMOTE_CLUSTERS = 1
+
+    def _read_access_log(self, table_id):
+        return sorted(
+            (entry["user"], entry["method"], entry["path"])
+            for entry in read_structured_log(self._get_access_log_file())
+            if entry.get("id", None) == table_id)
+
+    @authors("atalmenev")
+    def test_remote_replica_access_log(self):
+        replica_driver = get_driver(cluster="remote_0")
+
+        sync_create_cells(1)
+        sync_create_cells(1, driver=replica_driver)
+
+        schema = [
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "value", "type": "string"},
+        ]
+
+        replicated_table_id = create(
+            "replicated_table",
+            "//tmp/replicated",
+            attributes={"dynamic": True, "schema": schema})
+        sync_mount_table("//tmp/replicated")
+
+        replica_id = create_table_replica(
+            "//tmp/replicated",
+            "remote_0",
+            "//tmp/replica",
+            attributes={"mode": "sync"})
+        create_dynamic_table("//tmp/replica", schema=schema, upstream_replica_id=replica_id, driver=replica_driver)
+        sync_mount_table("//tmp/replica", driver=replica_driver)
+        sync_enable_table_replica(replica_id)
+
+        replica_table_id = get("//tmp/replica/@id", driver=replica_driver)
+
+        self._enable_access_logger()
+
+        def logged():
+            lookup_rows("//tmp/replicated", [{"key": 1}])
+            select_rows("* from [//tmp/replicated]")
+            return (
+                len(self._read_access_log(replicated_table_id)) == 2
+                and len(self._read_access_log(replica_table_id)) == 2)
+
+        wait(logged)
+
+        assert self._read_access_log(replicated_table_id) == [
+            ("root", "LookupRows", "//tmp/replicated"),
+            ("root", "SelectRows", "//tmp/replicated"),
+        ]
+        assert self._read_access_log(replica_table_id) == [
+            ("root", "LookupRows", "//tmp/replica"),
+            ("root", "SelectRows", "//tmp/replica"),
+        ]
+
+
+##################################################################
 
 
 class TestRpcProxyDiscovery(YTEnvSetup):
@@ -1143,7 +1254,7 @@ class TestDumpJobContextRpcProxy(TestRpcProxyBase):
             spec={"mapper": {"input_format": "json", "output_format": "json"}},
         )
 
-        jobs = wait_breakpoint()
+        jobs = wait_breakpoint(op)
         # Wait till job starts reading input
         wait(lambda: get(op.get_path() + "/controller_orchid/running_jobs/" + jobs[0] + "/progress") >= 0.5)
 
@@ -1671,5 +1782,14 @@ class TestRpcProxySignaturesKeyRotation(TestRpcProxySignaturesBase):
         wait(lambda: exists(f"{new_path}/{owner}"))
 
         static_keys = frozenset(ls(owner_path))
+        with Restarter(self.Env, RPC_PROXIES_SERVICE):
+            pass
+
+        # Wait for a fresh rotation after restart, using the persisted dynamic config.
+        wait(lambda: exists(owner_path), ignore_exceptions=True)
+        dynamic_keys = frozenset(ls(f"{new_path}/{owner}"))
+        wait(lambda: frozenset(ls(f"{new_path}/{owner}")) != dynamic_keys)
+        assert frozenset(ls(owner_path)) == static_keys
+
         set("//sys/rpc_proxies/@config", {})
         wait(lambda: frozenset(ls(owner_path)) != static_keys)

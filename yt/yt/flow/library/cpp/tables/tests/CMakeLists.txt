@@ -12,7 +12,9 @@
 # Please refer to the build instructions in the repository for more information about manual
 # changes in this file.
 
+add_subdirectory(test_failed_message_actions)
 add_subdirectory(test_input_messages)
 add_subdirectory(test_key_states)
 add_subdirectory(test_partition_states)
 add_subdirectory(test_transaction_manager)
+add_subdirectory(test_timer_pages)

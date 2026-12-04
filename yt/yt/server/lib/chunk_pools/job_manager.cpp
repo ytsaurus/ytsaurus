@@ -469,7 +469,6 @@ private:
 
     std::optional<int> Current_;
 
-    PHOENIX_DECLARE_FRIEND();
     PHOENIX_DECLARE_TYPE(TJobOrder, 0xe7c3d856);
 };
 
@@ -769,6 +768,45 @@ const TChunkStripeListPtr& TJobManager::GetStripeList(IChunkPoolOutput::TCookie 
     YT_VERIFY(cookie < std::ssize(Jobs_));
     const auto& job = Jobs_[cookie];
     return job.StripeList();
+}
+
+bool TJobManager::IsRemainingInput(IChunkPoolInput::TCookie inputCookie) const
+{
+    YT_VERIFY(inputCookie >= 0);
+    if (inputCookie >= std::ssize(InputCookieToAffectedOutputCookies_)) {
+        return false;
+    }
+
+    return std::ranges::any_of(
+        InputCookieToAffectedOutputCookies_[inputCookie],
+        [this] (TOutputCookie outputCookie) {
+            const auto& job = Jobs_[outputCookie];
+            return job.StripeList() && job.GetState() != EJobState::Completed;
+        });
+}
+
+void TJobManager::DiscardPendingJobs()
+{
+    YT_VERIFY(JobCounter_->GetRunning() == 0);
+
+    std::optional<TOutputCookie> lastRetainedCookie;
+    for (auto nextCookie = JobOrder_->GetFirstCookie(); nextCookie;) {
+        auto cookie = *nextCookie;
+        nextCookie = JobOrder_->Next(cookie);
+        auto& job = Jobs_[cookie];
+        if (!job.StripeList() || job.GetState() != EJobState::Pending) {
+            lastRetainedCookie = cookie;
+            continue;
+        }
+        JobOrder_->Seek(cookie);
+        YT_VERIFY(JobOrder_->Remove() == cookie);
+        job.Remove();
+    }
+
+    if (lastRetainedCookie) {
+        // Removing the tail can leave the cursor unset while earlier jobs remain.
+        JobOrder_->Seek(*lastRetainedCookie);
+    }
 }
 
 void TJobManager::InvalidateAllJobs()

@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.UnaryOperator;
 
 import javax.persistence.Entity;
 
@@ -27,6 +28,7 @@ import tech.ytsaurus.ysontree.YTreeMapNode;
 import tech.ytsaurus.ysontree.YTreeNode;
 import tech.ytsaurus.ysontree.YTreeTextSerializer;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -54,7 +56,7 @@ class FlowLauncherTest {
             EXPECTED_JAVA_BIN_PATHS.get(JDK_MAJOR_VERSION),
             () -> "No expected java bin path for major version " + JDK_MAJOR_VERSION);
     private static final String EXPECTED_SYSTEM_LAYER =
-            "//porto_layers/base/focal/porto_layer_search_ubuntu_focal_app_lastest.tar.gz";
+            "//porto_layers/base/focal/porto_layer_search_ubuntu_focal_app_latest";
 
     // The java.home of the launcher JVM, the last resort java of a job without a JDK layer.
     private static final String LAUNCHER_JAVA_HOME = "/opt/java/openjdk";
@@ -90,7 +92,9 @@ class FlowLauncherTest {
         }
     }
 
-    /** Writes the in-memory config to a file under the test's temporary directory. */
+    /**
+     * Writes the in-memory config to a file under the test's temporary directory.
+     */
     private Path writeConfig(YTreeNode node) {
         try {
             Path path = tempDir.resolve("pipeline-" + System.nanoTime() + ".yson");
@@ -101,7 +105,9 @@ class FlowLauncherTest {
         }
     }
 
-    /** Drives the launcher end-to-end against the parsed test pipeline. */
+    /**
+     * Drives the launcher end-to-end against the parsed test pipeline.
+     */
     private void enrich() {
         YTreeMapNode root = config.mapNode();
         launcher.enrichForVanillaLaunch(
@@ -109,7 +115,9 @@ class FlowLauncherTest {
                 root.getOrThrow("spec").mapNode());
     }
 
-    /** A jar discovery stubbed to the given jars, without touching the host file system. */
+    /**
+     * A jar discovery stubbed to the given jars, without touching the host file system.
+     */
     private CompanionJars fakeJars(Path... jars) {
         List<Path> list = List.of(jars);
         return new CompanionJars() {
@@ -121,28 +129,42 @@ class FlowLauncherTest {
     }
 
     private YTreeMapNode worker() {
-        return config.mapNode().getOrThrow("vanilla").mapNode().getOrThrow("worker").mapNode();
+        return worker(config);
+    }
+
+    private static YTreeMapNode worker(YTreeNode config) {
+        var vanilla = config.mapNode().getOrThrow("vanilla").mapNode();
+        return vanilla.getOrThrow("worker").mapNode();
     }
 
     private YTreeMapNode controller() {
         return config.mapNode().getOrThrow("vanilla").mapNode().getOrThrow("controller").mapNode();
     }
 
-    /** Declares a minimal controller task in the config, as a hand-written spec would. */
+    /**
+     * Declares a minimal controller task in the config, as a hand-written spec would.
+     */
     private void declareController() {
         config.mapNode().getOrThrow("vanilla").mapNode()
                 .put("controller", YTree.mapBuilder().key("count").value(1).buildMap());
     }
 
     private YTreeMapNode companionResource() {
-        return config.mapNode()
-                .getOrThrow("spec").mapNode()
-                .getOrThrow("resources").mapNode()
-                .getOrThrow("CompanionManager").mapNode();
+        return companionResource(config);
+    }
+
+    private static YTreeMapNode companionResource(YTreeNode config) {
+        var spec = config.mapNode().getOrThrow("spec").mapNode();
+        var resources = spec.getOrThrow("resources").mapNode();
+        return resources.getOrThrow("CompanionManager").mapNode();
     }
 
     private YTreeMapNode companionParameters() {
-        return companionResource().getOrThrow("parameters").mapNode();
+        return companionParameters(config);
+    }
+
+    private static YTreeMapNode companionParameters(YTreeNode config) {
+        return companionResource(config).getOrThrow("parameters").mapNode();
     }
 
     @Test
@@ -735,12 +757,146 @@ class FlowLauncherTest {
         assertEquals(0, launcher.launch(pipelinePath, "/bin/true", Map.of(), List.of()));
     }
 
+    private Path recordingFlowServer() throws IOException {
+        Path script = tempDir.resolve("flow_server");
+        Files.writeString(script, """
+                #!/bin/sh
+                set -eu
+                cp "$2" "$0.config"
+                printf '%s' "$2" > "$0.config-path"
+                """);
+        assertTrue(script.toFile().setExecutable(true));
+        return script;
+    }
+
+    @Test
+    void testLaunchUsesTransformedConfigAfterStandardEnrichment() throws Exception {
+        Path script = recordingFlowServer();
+        byte[] binary = {(byte) 0xff, 0, (byte) 0x80};
+        byte[] original = Files.readAllBytes(Path.of(pipelinePath));
+        assertEquals(0, launcher.launch(pipelinePath, script.toString(), enriched -> {
+            assertTrue(worker(enriched).containsKey("local_files"));
+            var result = YTree.deepCopy(enriched);
+            result.mapNode().put("derived", YTree.bytesNode(binary));
+            return result;
+        }));
+        var submitted = loadConfig(script + ".config");
+        assertArrayEquals(binary, submitted.mapNode().getOrThrow("derived").bytesValue());
+        assertArrayEquals(original, Files.readAllBytes(Path.of(pipelinePath)));
+        Path temporary = Path.of(Files.readString(Path.of(script + ".config-path")));
+        assertFalse(Files.exists(temporary.getParent()));
+    }
+
+    @Test
+    void testPreviewAndLaunchShareEnrichmentValidationAndBinarySerialization() throws Exception {
+        Path script = recordingFlowServer();
+        env.setVar(FlowLauncher.ENV_VAR_YT_FLOW_BIN, script.toString());
+        byte[] original = Files.readAllBytes(Path.of(pipelinePath));
+        byte[] binary = {(byte) 0xff, 0, (byte) 0x80};
+        UnaryOperator<YTreeNode> transform = enriched -> {
+            assertTrue(worker(enriched).containsKey("local_files"));
+            var result = YTree.deepCopy(enriched);
+            result.mapNode().put("binary", YTree.bytesNode(binary));
+            result.getAttributes().put("keep", YTree.booleanNode(true));
+            return result;
+        };
+        Path preview = tempDir.resolve("preview.yson");
+
+        launcher.writeConfig(pipelinePath, preview, transform);
+
+        assertFalse(Files.exists(Path.of(script + ".config")));
+        var prepared = loadConfig(preview.toString());
+        assertArrayEquals(binary, prepared.mapNode().getOrThrow("binary").bytesValue());
+        assertEquals(YTree.booleanNode(true), prepared.getAttributes().get("keep"));
+        assertEquals(0, launcher.launch(pipelinePath, script.toString(), transform));
+        assertArrayEquals(Files.readAllBytes(preview), Files.readAllBytes(Path.of(script + ".config")));
+        assertArrayEquals(original, Files.readAllBytes(Path.of(pipelinePath)));
+    }
+
+    @Test
+    void testRejectedPreviewDoesNotOverwriteAnExistingOutput() throws IOException {
+        Path preview = tempDir.resolve("preview.yson");
+        Files.writeString(preview, "keep this output");
+        var original = Files.readAllBytes(preview);
+
+        assertThrows(IllegalStateException.class, () -> launcher.writeConfig(pipelinePath, preview, config -> {
+            companionParameters(config).remove("main_class");
+            return config;
+        }));
+
+        assertArrayEquals(original, Files.readAllBytes(preview));
+    }
+
+    @Test
+    void testPreviewCannotOverwriteItsSourceEvenThroughAnAlias() throws IOException {
+        Path input = writeConfig(config);
+        byte[] original = Files.readAllBytes(input);
+        Path alias = tempDir.resolve("input-alias.yson");
+        Files.createSymbolicLink(alias, input);
+        for (Path output : List.of(input, alias)) {
+            var error = assertThrows(IllegalArgumentException.class,
+                    () -> launcher.writeConfig(input.toString(), output, UnaryOperator.identity()));
+            assertTrue(error.getMessage().contains("must differ"), error.getMessage());
+            assertArrayEquals(original, Files.readAllBytes(input));
+        }
+    }
+
+    @Test
+    void testRejectedConfigTransformNeverStartsFlowServer() throws Exception {
+        Path script = recordingFlowServer();
+        assertThrows(IllegalArgumentException.class, () -> launcher.launch(pipelinePath, script.toString(), config -> {
+            throw new IllegalArgumentException("Invalid application spec");
+        }));
+        assertFalse(Files.exists(Path.of(script + ".config")));
+    }
+
+    @Test
+    void testFinalValidationChecksTheTransformedConfig() throws Exception {
+        Path script = recordingFlowServer();
+        assertThrows(IllegalStateException.class, () -> launcher.launch(pipelinePath, script.toString(), config -> {
+            companionParameters(config).remove("main_class");
+            return config;
+        }));
+        assertFalse(Files.exists(Path.of(script + ".config")));
+    }
+
+    @Test
+    void testNullTransformResultHasContextAndNeverStartsFlowServer() throws Exception {
+        Path script = recordingFlowServer();
+        var error = assertThrows(
+                NullPointerException.class,
+                () -> launcher.launch(pipelinePath, script.toString(), config -> null)
+        );
+        assertTrue(error.getMessage().contains("configTransform must return"), error.getMessage());
+        assertFalse(Files.exists(Path.of(script + ".config")));
+    }
+
+    @Test
+    void testMalformedTransformResultHasContextAndNeverStartsFlowServer() throws Exception {
+        Path script = recordingFlowServer();
+        for (var result : List.of(
+                YTree.node(List.of()),
+                YTree.entityNode(),
+                YTree.mapBuilder().buildMap(),
+                YTree.mapBuilder().key("spec").value(List.of()).buildMap()
+        )) {
+            var error = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> launcher.launch(pipelinePath, script.toString(), config -> result)
+            );
+            assertTrue(error.getMessage().contains("Pipeline config"), error.getMessage());
+            assertFalse(Files.exists(Path.of(script + ".config")));
+        }
+    }
+
     @Test
     void testTakesFlowBinFromEnvVarWithoutFlag() throws Exception {
         env.setVar(FlowLauncher.ENV_VAR_YT_FLOW_BIN, "/bin/true");
 
         assertEquals(0, launcher.launch(pipelinePath, null, Map.of(), List.of()));
         assertEquals(0, launcher.launch(pipelinePath, "", Map.of(), List.of()));
+        assertEquals(0, launcher.launch(pipelinePath, null, config -> config));
+        assertEquals(0, launcher.launch(pipelinePath, "", config -> config));
     }
 
     @Test

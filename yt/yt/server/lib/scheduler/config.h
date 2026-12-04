@@ -268,6 +268,9 @@ struct TGpuSchedulingPolicyConfig
 
     TDuration PlanUpdatePeriod;
 
+    bool EnableOverreservedModuleRepair;
+    TDuration OverreservedModuleRepairTimeout;
+
     TDuration ModuleReconsiderationTimeout;
 
     // TODO(eshcherbin): Rework how modules are configured.
@@ -517,6 +520,9 @@ struct TStrategyTreeConfig
     int MaxEventLogPoolBatchSize;
     int MaxEventLogOperationBatchSize;
 
+    int MaxAccumulatedUsageLogPoolBatchSize;
+    int MaxAccumulatedUsageLogOperationBatchSize;
+
     TDuration AccumulatedResourceDistributionUpdatePeriod;
 
     bool AllowAggressivePreemptionForGangOperations;
@@ -546,6 +552,10 @@ struct TStrategyTreeConfig
 
     bool EnableGuaranteePriorityScheduling;
 
+    bool EnablePromisedGuaranteeFairShareForLeafPoolsComputation;
+
+    bool UseBelowPromisedGuaranteeShareStatus;
+
     bool EnableStepFunctionForGangOperations;
     //! Hard gate: turns FIFO children reordering off tree-wide no matter what the pools ask for.
     bool EnableFifoChildrenReorderingForGuaranteeUtilization;
@@ -572,6 +582,9 @@ struct TStrategyTreeConfig
     bool EnableDetailedLogsForStarvingOperations;
 
     bool EnableDetailedLogsForSingleAllocationVanillaOperations;
+
+    //! Log operation_scheduling_started/finished events to the scheduler structured log.
+    bool EnableSchedulingStatusLogging;
 
     bool ConsiderSingleAllocationVanillaOperationsAsGang;
 
@@ -733,6 +746,12 @@ struct TTestingOptions
     // Testing option that enables sleeping after node state checking.
     TDelayConfigPtr NodeHeartbeatProcessingDelay;
 
+    bool PauseNodeHeartbeatsBeforeStateCheck;
+    bool PauseNodeHeartbeatsAfterStateCheck;
+
+    // Testing option that delays completion of operation scheduling suspension on a node shard.
+    TDelayConfigPtr OperationSchedulingSuspensionDelay;
+
     // Testing option that enables sleeping before handle nodes attributes.
     TDelayConfigPtr HandleNodesAttributesDelay;
 
@@ -741,6 +760,8 @@ struct TTestingOptions
 
     // Testing option that enables sleeping after creation of operation node, but before creation of secure vault node.
     TDelayConfigPtr SecureVaultCreationDelay;
+
+    TDelayConfigPtr OperationsCleanerFetchDelay;
 
     REGISTER_YSON_STRUCT(TTestingOptions);
 
@@ -772,6 +793,10 @@ struct TOperationsCleanerConfig
 
     //! Number of operations to remove in one subbatch request.
     int RemoveSubbatchSize;
+
+    //! Maximum number of operations in one parallel batch of lock count reads.
+    //! If unset, lock counts are fetched in a single batch.
+    std::optional<int> LockCountFetchSubbatchSize;
 
     //! Timeout for removal batch to be collected. If timeout expires then
     //! removal of smaller batch will be performed.
@@ -1145,6 +1170,8 @@ struct TSchedulerConfig
     int MinRequiredArchiveVersion;
 
     NRpc::TServerDynamicConfigPtr RpcServer;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     NCellMasterClient::TCellDirectorySynchronizerOverrideDynamicConfigPtr MasterCellDirectorySynchronizer;
 

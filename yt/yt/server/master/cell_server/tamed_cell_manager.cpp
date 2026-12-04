@@ -647,12 +647,17 @@ public:
         }
     }
 
-    const TCellSet* FindAssignedCells(const std::string& address) const override
+    TCellSet FindAssignedCells(const std::string& address, ECellarType cellarType) const override
     {
-        auto it = AddressToCell_.find(address);
-        return it != AddressToCell_.end()
-            ? &it->second
-            : nullptr;
+        TCellSet assignedCells;
+        if (auto it = AddressToCell_.find(address); it != AddressToCell_.end()) {
+            for (const auto& [cell, peerId] : it->second) {
+                if (cell->GetCellarType() == cellarType) {
+                    assignedCells.emplace_back(cell, peerId);
+                }
+            }
+        }
+        return assignedCells;
     }
 
     const IBundleNodeTrackerPtr& GetBundleNodeTracker() override
@@ -1820,7 +1825,7 @@ private:
             int availableSlots = node->GetAvailableSlotCount(cellarType);
             auto it = AddressToCell_.find(address);
             if (it != AddressToCell_.end() && availableSlots > 0) {
-                for (auto [cell, peerId] : it->second) {
+                for (const auto& [cell, peerId] : it->second) {
                     if (!IsObjectAlive(cell) || cell->GetCellarType() != cellarType) {
                         continue;
                     }
@@ -2671,19 +2676,19 @@ private:
 
         const auto& cypressManager = Bootstrap_->GetCypressManager();
         for (auto [nodeId, node] : cypressManager->Nodes()) {
-            // Also, tablet cell bundles are referenced by tablet owners in them...
-            if (IsTabletOwnerType(node->GetType())) {
-                auto* table = node->As<TTableNode>();
-                if (table->TabletCellBundle()) {
-                    ++refCounters[table->TabletCellBundle().Get()];
+            // Also, tablet cell bundles are referenced by trunk tablet owners in them...
+            if (IsTabletOwnerType(node->GetType()) && node->IsTrunk()) {
+                auto* tabletOwner = node->As<NTabletServer::TTabletOwnerBase>();
+                if (auto* cellBundle = tabletOwner->GetTabletCellBundle().Get()) {
+                    ++refCounters[cellBundle];
                 }
             }
 
-            // ... and chaos cell bundles are referenced by replicated chaos tables in them.
-            if (node->GetType() == EObjectType::ChaosReplicatedTable) {
+            // ... and chaos cell bundles are referenced by trunk replicated chaos tables in them.
+            if (node->GetType() == EObjectType::ChaosReplicatedTable && node->IsTrunk()) {
                 auto* table = node->As<TChaosReplicatedTableNode>();
-                if (table->ChaosCellBundle()) {
-                    ++refCounters[table->ChaosCellBundle().Get()];
+                if (auto* cellBundle = table->GetChaosCellBundle().Get()) {
+                    ++refCounters[cellBundle];
                 }
             }
 

@@ -2,6 +2,7 @@
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler.h>
+#include <yt/yt/core/concurrency/thread_pool_poller.h>
 
 #include <yt/yt/core/misc/proc.h>
 
@@ -15,7 +16,13 @@
 
 #include <library/cpp/yt/memory/blob.h>
 
+#include <atomic>
 #include <random>
+
+#ifdef _darwin_
+    #include <fcntl.h>
+    #include <sys/select.h>
+#endif
 
 
 namespace NYT::NPipeIO {
@@ -40,6 +47,235 @@ TEST(TPipeIOHolderTest, CanInstantiate)
     WaitUntilSet(readerHolder->Abort());
     WaitUntilSet(writerHolder->Abort());
 }
+
+TEST(TPipeTest, EmptyWriterEOF)
+{
+    auto pipe = TNamedPipe::Create("./empty_namedpipe");
+    auto reader = pipe->CreateAsyncReader();
+    auto read = reader->Read(TSharedMutableRef::Allocate(1));
+    EXPECT_FALSE(read.BlockingWait(TDuration::MilliSeconds(150)));
+    auto writer = pipe->CreateAsyncWriter();
+    WaitForFast(writer->Close())
+        .ThrowOnError();
+    EXPECT_EQ(0u, WaitForFast(read.WithTimeout(TDuration::Seconds(5))).ValueOrThrow());
+}
+
+TEST(TPipeTest, EmptyWriterEOFAfterClose)
+{
+    auto pipe = TNamedPipe::Create("./empty_closed_namedpipe");
+    auto reader = pipe->CreateAsyncReader();
+    auto writer = pipe->CreateAsyncWriter();
+    WaitForFast(writer->Close())
+        .ThrowOnError();
+    auto read = reader->Read(TSharedMutableRef::Allocate(1));
+    EXPECT_EQ(0u, WaitForFast(read.WithTimeout(TDuration::Seconds(5))).ValueOrThrow());
+}
+
+#ifdef _darwin_
+
+TEST(TPipeTest, RepeatedEOF)
+{
+    auto pipe = TNamedPipe::Create("./repeated_eof_namedpipe");
+    auto reader = pipe->CreateAsyncReader();
+    auto writer = pipe->CreateAsyncWriter();
+    WaitForFast(writer->Close().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+
+    for (int index = 0; index < 3; ++index) {
+        auto read = reader->Read(TSharedMutableRef::Allocate(1));
+        EXPECT_EQ(0u, WaitForFast(read.WithTimeout(TDuration::Seconds(5))).ValueOrThrow());
+    }
+    WaitForFast(reader->Abort().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+}
+
+TEST(TPipeTest, BufferedDataBeforeEOF)
+{
+    auto pipe = TNamedPipe::Create("./buffered_eof_namedpipe");
+    auto reader = pipe->CreateAsyncReader();
+    auto writer = pipe->CreateAsyncWriter();
+    WaitForFast(writer->Write(TSharedRef::FromString(std::string("xy"))).WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    WaitForFast(writer->Close().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+
+    auto buffer = TSharedMutableRef::Allocate(1);
+    for (char expected : std::string("xy")) {
+        EXPECT_EQ(1u, WaitForFast(reader->Read(buffer).WithTimeout(TDuration::Seconds(5))).ValueOrThrow());
+        EXPECT_EQ(expected, buffer.Begin()[0]);
+    }
+    for (int index = 0; index < 2; ++index) {
+        EXPECT_EQ(0u, WaitForFast(reader->Read(buffer).WithTimeout(TDuration::Seconds(5))).ValueOrThrow());
+    }
+    WaitForFast(reader->Abort().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+}
+
+TEST(TPipeTest, HighFileDescriptorEOF)
+{
+    constexpr int MinFD = FD_SETSIZE + 7;
+    if (auto limit = GetFileDescriptorLimit(); limit && *limit <= MinFD) {
+        GTEST_SKIP() << "RLIMIT_NOFILE is too low to exercise descriptors above FD_SETSIZE";
+    }
+
+    auto pipe = TNamedPipe::Create("./high_fd_namedpipe");
+    TFileDescriptorGuard fd(::open(pipe->GetPath().c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    ASSERT_GE(fd.Get(), 0);
+    TFileDescriptorGuard highFD(::fcntl(fd.Get(), F_DUPFD_CLOEXEC, MinFD));
+    ASSERT_GE(highFD.Get(), FD_SETSIZE);
+
+    auto poller = CreateThreadPoolPoller(/*threadCount*/ 1, "HighFDPipeTest");
+    auto reader = CreateInputConnectionFromFD(highFD.Release(), pipe->GetPath(), poller, pipe);
+    auto read = reader->Read(TSharedMutableRef::Allocate(1));
+    EXPECT_FALSE(read.BlockingWait(TDuration::MilliSeconds(150)));
+    auto writer = pipe->CreateAsyncWriter();
+    WaitForFast(writer->Close().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    EXPECT_EQ(0u, WaitForFast(read.WithTimeout(TDuration::Seconds(5))).ValueOrThrow());
+    WaitForFast(reader->Abort().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    poller->Shutdown();
+}
+
+// Counts Retry calls, not delayed executor callbacks.
+class TCountingPoller
+    : public IPoller
+{
+public:
+    explicit TCountingPoller(IPollerPtr underlying)
+        : Underlying_(std::move(underlying))
+    { }
+
+    void Shutdown() override
+    {
+        Underlying_->Shutdown();
+    }
+
+    bool TryRegister(const IPollablePtr& pollable, std::string poolName) override
+    {
+        return Underlying_->TryRegister(pollable, std::move(poolName));
+    }
+
+    void SetExecutionPool(const IPollablePtr& pollable, std::string poolName) override
+    {
+        Underlying_->SetExecutionPool(pollable, std::move(poolName));
+    }
+
+    TFuture<void> Unregister(const IPollablePtr& pollable) override
+    {
+        return Underlying_->Unregister(pollable);
+    }
+
+    void Arm(TFileDescriptor fd, const IPollablePtr& pollable, EPollControl control) override
+    {
+        Underlying_->Arm(fd, pollable, control);
+    }
+
+    void Retry(const IPollablePtr& pollable) override
+    {
+        ++RetryCount_;
+        Underlying_->Retry(pollable);
+    }
+
+    void Unarm(TFileDescriptor fd, const IPollablePtr& pollable) override
+    {
+        Underlying_->Unarm(fd, pollable);
+    }
+
+    IInvokerPtr GetInvoker() const override
+    {
+        return Underlying_->GetInvoker();
+    }
+
+    int GetRetryCount() const
+    {
+        return RetryCount_.load();
+    }
+
+private:
+    const IPollerPtr Underlying_;
+    std::atomic<int> RetryCount_ = 0;
+};
+
+TEST(TPipeTest, RetryOnlyWhileReadIsPending)
+{
+    auto poller = New<TCountingPoller>(CreateThreadPoolPoller(/*threadCount*/ 1, "PipePollTest"));
+    auto pipe = TNamedPipe::Create("./polling_namedpipe");
+    auto reader = CreateInputConnectionFromPath(pipe->GetPath(), poller, pipe);
+    auto writer = pipe->CreateAsyncWriter();
+    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(300));
+    EXPECT_EQ(0, poller->GetRetryCount());
+
+    auto buffer = TSharedMutableRef::Allocate(1);
+    auto dataRead = reader->Read(buffer);
+    WaitForPredicate([&] { return poller->GetRetryCount() >= 2; }, {
+        .IterationCount = 100,
+        .Period = TDuration::MilliSeconds(50),
+        .Message = "FIFO polling did not start",
+    });
+    EXPECT_FALSE(dataRead.IsSet());
+    WaitForFast(writer->Write(TSharedRef::FromString(std::string("x"))))
+        .ThrowOnError();
+    EXPECT_EQ(1u, WaitForFast(dataRead.WithTimeout(TDuration::Seconds(5))).ValueOrThrow());
+    EXPECT_EQ('x', buffer.Begin()[0]);
+    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(200));
+    auto idleRetryCount = poller->GetRetryCount();
+    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(300));
+    EXPECT_EQ(idleRetryCount, poller->GetRetryCount());
+
+    auto read = reader->Read(buffer);
+    EXPECT_FALSE(read.BlockingWait(TDuration::MilliSeconds(150)));
+    WaitForFast(writer->Close())
+        .ThrowOnError();
+    EXPECT_EQ(0u, WaitForFast(read.WithTimeout(TDuration::Seconds(5))).ValueOrThrow());
+    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(200));
+    auto eofRetryCount = poller->GetRetryCount();
+    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(300));
+    EXPECT_EQ(eofRetryCount, poller->GetRetryCount());
+    WaitForFast(reader->Abort().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    poller->Shutdown();
+}
+
+TEST(TPipeTest, AbortPendingPollingRead)
+{
+    auto poller = New<TCountingPoller>(CreateThreadPoolPoller(/*threadCount*/ 1, "PipeAbortTest"));
+    auto pipe = TNamedPipe::Create("./polling_abort_namedpipe");
+    auto reader = CreateInputConnectionFromPath(pipe->GetPath(), poller, pipe);
+    auto writer = pipe->CreateAsyncWriter();
+
+    auto read = reader->Read(TSharedMutableRef::Allocate(1));
+    WaitForPredicate([&] { return poller->GetRetryCount() >= 2; }, {
+        .IterationCount = 100,
+        .Period = TDuration::MilliSeconds(50),
+        .Message = "FIFO polling did not start",
+    });
+    EXPECT_FALSE(read.IsSet());
+    WaitForFast(reader->Abort().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    EXPECT_EQ(NNet::EErrorCode::Aborted, WaitForFast(read.WithTimeout(TDuration::Seconds(5))).GetCode());
+
+    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(200));
+    auto retryCount = poller->GetRetryCount();
+    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(300));
+    EXPECT_EQ(retryCount, poller->GetRetryCount());
+    WaitForFast(writer->Close().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    poller->Shutdown();
+}
+
+TEST(TPipeTest, AbortBeforeWriterOpened)
+{
+    auto pipe = TNamedPipe::Create("./abort_unopened_namedpipe");
+    auto reader = pipe->CreateAsyncReader();
+    auto read = reader->Read(TSharedMutableRef::Allocate(1));
+    EXPECT_FALSE(read.BlockingWait(TDuration::MilliSeconds(300)));
+    WaitForFast(reader->Abort().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    EXPECT_EQ(NNet::EErrorCode::Aborted, WaitForFast(read.WithTimeout(TDuration::Seconds(5))).GetCode());
+}
+
+#endif
 
 TEST(TPipeTest, PrematureEOF)
 {
@@ -200,8 +436,10 @@ TEST_F(TPipeReadWriteTest, ReadSomethingSpin)
 {
     std::string message("Hello pipe!\n");
     auto buffer = TSharedRef::FromString(message);
-    WaitForFast(Writer->Write(buffer)).ThrowOnError();
-    WaitForFast(Writer->Close()).ThrowOnError();
+    WaitForFast(Writer->Write(buffer))
+        .ThrowOnError();
+    WaitForFast(Writer->Close())
+        .ThrowOnError();
 
     auto data = TSharedMutableRef::Allocate(1);
     auto whole = TBlob(GetRefCountedTypeCookie<TDefaultBlobTag>());
@@ -224,8 +462,10 @@ TEST_F(TNamedPipeReadWriteTest, ReadSomethingSpin)
     std::string message("Hello pipe!\n");
     auto buffer = TSharedRef::FromString(message);
 
-    WaitForFast(Writer->Write(buffer)).ThrowOnError();
-    WaitForFast(Writer->Close()).ThrowOnError();
+    WaitForFast(Writer->Write(buffer))
+        .ThrowOnError();
+    WaitForFast(Writer->Close())
+        .ThrowOnError();
 
     auto data = TSharedMutableRef::Allocate(1);
     auto whole = TBlob(GetRefCountedTypeCookie<TDefaultBlobTag>());

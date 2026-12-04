@@ -4,6 +4,38 @@
 
 **Релизы:**
 
+{% cut "**v0.0.18**" %}
+
+**Дата релиза:** 2026-08-14
+
+
+**Страница релиза:** [v0.0.18](https://github.com/ytsaurus/ytsaurus/releases/tag/yt/chyt/controller/v0.0.18)
+
+
+**Docker-образ:** [ghcr.io/ytsaurus/strawberry:0.0.18](https://github.com/orgs/ytsaurus/packages/container/strawberry/1133321328?tag=0.0.18)
+
+
+#### Новые возможности
+
+- Прекращены бесконечные попытки перезапустить операцию при ошибках сигнала о неисправном состоянии. После настраиваемого количества последовательных сбоев oplet помечается как `Broken` ([902c7bc](https://github.com/ytsaurus/ytsaurus/commit/902c7bc08453873f7557e79ce2623a39b55130f4)).
+- Добавлена проверка прав доступа для сетевых проектов ([ba5fad9](https://github.com/ytsaurus/ytsaurus/commit/ba5fad9864242ddb2dd58e0e74aa260d05fc1fa5)).
+- Добавлен обработчик, предоставляющий метрики агента для активных и неисправных oplets ([9844d63](https://github.com/ytsaurus/ytsaurus/commit/9844d630faf3d101f602995e788a0539116f1ec7)).
+- Добавлена поддержка раздела конфигурации CHYT `dictionary_repository` и инициализация директории `storage_artifacts` ([d0c8921](https://github.com/ytsaurus/ytsaurus/commit/d0c892193a631108b48fdfeec72794ebb4beff51)).
+- Добавлен атрибут `chyt_running_version` ([f794179](https://github.com/ytsaurus/ytsaurus/commit/f79417970e645ef1cedfc3faef9a53fff02f30fe)).
+- Добавлены гистограммы длительности прохода по oplets ([ec124b9](https://github.com/ytsaurus/ytsaurus/commit/ec124b9a4f4bd8d2b7776b9b66cdef5fb3899a88)).
+- Добавлена поддержка ODBC для CHYT ([35e94c6](https://github.com/ytsaurus/ytsaurus/commit/35e94c6bc4296f8226bd0d60a35f5a538444cb82)).
+
+#### Исправления
+
+- Устранена взаимная блокировка между сборщиком операций и средством проверки джобов ([83c0bf9](https://github.com/ytsaurus/ytsaurus/commit/83c0bf9d1529aec7caf70db902c6d1d204ce162f)).
+- Предотвращено аварийное завершение при сбое инициализации discovery-клиента ([659a609](https://github.com/ytsaurus/ytsaurus/commit/659a609095b0d303c556386462dfd3fd391ac8a2)).
+- Обновлено условие перезапуска при расхождении версий CHYT ([d58548e](https://github.com/ytsaurus/ytsaurus/commit/d58548e3b0cd09bf417c4f0c4cfbb052ed34bc85)).
+
+
+{% endcut %}
+
+
+
 {% cut "**v0.0.17**" %}
 
 **Дата релиза:** 2026-04-03

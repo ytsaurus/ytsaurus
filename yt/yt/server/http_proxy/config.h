@@ -15,6 +15,8 @@
 
 #include <yt/yt/ytlib/cell_master_client/public.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/public.h>
+
 #include <yt/yt/ytlib/node_tracker_client/public.h>
 
 #include <yt/yt/ytlib/security_client/public.h>
@@ -214,6 +216,39 @@ struct TMemoryLimitsConfig
 
 DEFINE_REFCOUNTED_TYPE(TMemoryLimitsConfig)
 
+struct TCommandMemoryReservationConfig
+    : public NYTree::TYsonStruct
+{
+    //! Explicit reservation; overrides the estimate.
+    std::optional<i64> Reservation;
+
+    REGISTER_YSON_STRUCT(TCommandMemoryReservationConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TCommandMemoryReservationConfig)
+
+struct THeavyRequestMemoryReservationConfig
+    : public NYTree::TYsonStruct
+{
+    bool Enable;
+
+    //! Added to every reservation; covers response compression and transport buffers.
+    i64 Overhead;
+
+    //! Reservation for heavy commands without a known estimate.
+    i64 DefaultReservation;
+
+    THashMap<std::string, TCommandMemoryReservationConfigPtr> Commands;
+
+    REGISTER_YSON_STRUCT(THeavyRequestMemoryReservationConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(THeavyRequestMemoryReservationConfig)
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TApiConfig
@@ -256,6 +291,8 @@ struct TApiDynamicConfig
 
     TMemoryLimitRatiosConfigPtr DefaultMemoryLimitRatios;
     THashMap<std::string, TMemoryLimitRatiosConfigPtr> RoleToMemoryLimitRatios;
+
+    THeavyRequestMemoryReservationConfigPtr HeavyRequestMemoryReservation;
 
     // COMPAT(ignat): drop the option after 25.2.
     bool UseCompressionThreadPool;
@@ -312,6 +349,10 @@ struct TProxyBootstrapConfig
 {
     int Port;
     int ThreadCount;
+
+    //! If set, heavy driver commands (see NDriver::TCommandDescriptor::Heavy) are executed
+    //! in a dedicated thread pool of this size instead of the cluster connection thread pool.
+    std::optional<int> HeavyCommandThreadPoolSize;
 
     NHttp::TServerConfigPtr HttpServer;
     NHttps::TServerConfigPtr HttpsServer;
@@ -411,6 +452,8 @@ struct TProxyDynamicConfig
 
     TAccessCheckerDynamicConfigPtr AccessChecker;
 
+    NDynamicTableAccessLog::TAccessLoggerConfigPtr AccessLogger;
+
     NBus::NTcp::TBusServerDynamicConfigPtr BusServer;
 
     TMemoryLimitsConfigPtr MemoryLimits;
@@ -422,6 +465,12 @@ struct TProxyDynamicConfig
     TNodeMemoryTrackerConfigPtr MemoryTracker;
 
     NAuth::TAuthenticationManagerDynamicConfigPtr Auth;
+
+    //! Overrides the size of the heavy command thread pool.
+    //! Has no effect unless the pool is enabled in the static config.
+    std::optional<int> HeavyCommandThreadPoolSize;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TProxyDynamicConfig);
 

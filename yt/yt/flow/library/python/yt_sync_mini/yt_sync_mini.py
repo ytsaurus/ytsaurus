@@ -26,6 +26,7 @@ import yt.yson as yson
 from yt.wrapper.errors import YtResponseError
 
 from yt.yt.flow.library.python.pipeline_tables import PIPELINE_FILE_PRESET
+from yt.yt.flow.library.python.pipeline_tables import PIPELINE_NODES
 from yt.yt.flow.library.python.pipeline_tables import PIPELINE_ORDERED_TABLE_PRESET
 from yt.yt.flow.library.python.pipeline_tables import PIPELINE_QUEUES_PRESET
 from yt.yt.flow.library.python.pipeline_tables import PIPELINE_SORTED_TABLE_PRESET
@@ -221,11 +222,21 @@ def _build_schema(columns):
     )
 
 
+def _remove_unset_attributes(attributes):
+    # yt_sync uses None to remove individual attributes from existing tables.
+    for key, value in list(attributes.items()):
+        if value is None:
+            del attributes[key]
+        elif isinstance(value, dict):
+            _remove_unset_attributes(value)
+
+
 def _table_attributes(name, schema_columns, table_preset, common_attributes=None):
     """Build the final ``attributes`` dict for a single inner table."""
     attrs = _resolve_attributes(table_preset, LOCAL_PRESETS)
     if common_attributes:
         _deep_merge(attrs, common_attributes)
+    _remove_unset_attributes(attrs)
     attrs["schema"] = _build_schema(schema_columns)
     return attrs
 
@@ -338,16 +349,29 @@ def create_pipeline(client, path, *, tablet_cell_bundle=None):
         f"create pipeline node {path}",
     )
 
-    # 2. Inner tables, all in a single master transaction (matches
-    # NYT::NFlow::CreatePipelineNode semantics: either all tables are
+    # 2. Inner objects, all in a single master transaction (matches
+    # NYT::NFlow::CreatePipelineNode semantics: either all objects are
     # created and visible to the controller, or none are).
     pipeline_root = path.rstrip("/")
     table_definitions, queue_definitions = _get_pipeline_table_definitions()
     items = list(table_definitions.items()) + list(queue_definitions.items())
     presets = {**PIPELINE_TABLES_PRESET, **PIPELINE_QUEUES_PRESET}
+    inner_paths = list(PIPELINE_NODES) + [name for name, _ in items]
+    node_paths = sorted(
+        set(PIPELINE_NODES)
+        | {name[:slash] for name in inner_paths for slash, character in enumerate(name) if character == "/"}
+    )
 
     def create_inner_tables():
         with client.Transaction(type="master", attributes={"title": f"Create pipeline {path}"}):
+            for name in node_paths:
+                descriptor = PIPELINE_NODES.get(name, {"type": "map_node", "attributes": {}})
+                client.create(
+                    descriptor["type"],
+                    f"{pipeline_root}/{name}",
+                    ignore_existing=True,
+                    attributes=copy.deepcopy(descriptor["attributes"]),
+                )
             for name, descriptor in items:
                 table_preset = presets.get(name, {})
                 attributes = _table_attributes(

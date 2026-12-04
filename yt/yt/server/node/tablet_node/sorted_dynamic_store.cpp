@@ -121,9 +121,10 @@ void RecalculatePrepareTimestamp(TLockDescriptor* lock)
         : NotPreparedTimestamp;
 
     // COMPAT(savrus): An active transaction has NullTimestamp while its lock entry has NotPreparedTimestamp.
-    if (auto* context = TryGetCurrentMutationContext();
-        context == nullptr ||
-        GetCurrentMutationEffectiveReign() >= ETabletReign::FixSharedWriteLockPrepareTimestamp)
+    if (!HasMutationContext() ||
+        GetCurrentMutationEffectiveReign() >= ETabletReign::FixSharedWriteLockPrepareTimestamp ||
+        (GetCurrentMutationEffectiveReign() >= ETabletReign::FixSharedWriteLockPrepareTimestamp_26_1 &&
+         GetCurrentMutationEffectiveReign() < ETabletReign::Start_26_2))
     {
         sharedWritePrepareTimestamp = lock->SharedWriteTransactions.empty()
             ? NotPreparedTimestamp
@@ -261,6 +262,7 @@ public:
         , TabletSnapshot_(std::move(tabletSnapshot))
         , Timestamp_(timestamp)
         , ProduceAllVersions_(produceAllVersions)
+        , CheckAllLocks_(columnFilter.IsUniversal() || produceAllVersions)
         , Revision_(revision)
         , KeyColumnCount_(Store_->KeyColumnCount_)
         , SchemaColumnCount_(Store_->SchemaColumnCount_)
@@ -276,8 +278,6 @@ public:
             std::iota(FilteredKeyColumns_.begin(), FilteredKeyColumns_.end(), 0);
             FilteredValueColumns_.resize(SchemaColumnCount_ - KeyColumnCount_);
             std::iota(FilteredValueColumns_.begin(), FilteredValueColumns_.end(), KeyColumnCount_);
-
-            LockMask_.Enrich(ColumnLockCount_);
         } else {
             for (int columnIndex : columnFilter.GetIndexes()) {
                 if (columnIndex < Store_->KeyColumnCount_) {
@@ -291,6 +291,10 @@ public:
                 }
             }
         }
+
+        if (CheckAllLocks_) {
+            LockMask_.Enrich(ColumnLockCount_);
+        }
     }
 
 protected:
@@ -298,6 +302,7 @@ protected:
     const TTabletSnapshotPtr TabletSnapshot_;
     const TTimestamp Timestamp_;
     const bool ProduceAllVersions_;
+    const bool CheckAllLocks_;
     const TSortedDynamicStoreRevision Revision_;
 
     TColumnFilter::TIndexes FilteredKeyColumns_;
@@ -369,12 +374,25 @@ protected:
 
     TVersionedRow ProduceSingleRowVersion(TSortedDynamicRow dynamicRow)
     {
-        WaitOnBlockedRowTimer_.Record(Store_->WaitOnBlockedRow(dynamicRow, LockMask_, Timestamp_));
+        auto blockedRowWaitTime = Store_->WaitOnBlockedRow(dynamicRow, LockMask_, Timestamp_);
 
         // Prepare timestamps.
         std::array<TTimestamp, MaxColumnLockCount> latestWriteTimestampPerLock;
         auto latestWriteTimestamp = FillLatestWriteTimestamps(dynamicRow, latestWriteTimestampPerLock.data());
         auto latestDeleteTimestamp = GetLatestDeleteTimestamp(dynamicRow);
+
+        if (!CheckAllLocks_ && latestWriteTimestamp <= latestDeleteTimestamp) {
+            // An unrequested lock group can insert or resurrect the row. Only skip it
+            // when a committed write already establishes row existence at Timestamp_.
+            // Recheck after waiting on the projection, since that wait may commit a delete.
+            auto lockMask = LockMask_;
+            lockMask.Enrich(ColumnLockCount_);
+            blockedRowWaitTime += Store_->WaitOnBlockedRow(dynamicRow, lockMask, Timestamp_);
+            latestWriteTimestamp = FillLatestWriteTimestamps(dynamicRow, latestWriteTimestampPerLock.data());
+            latestDeleteTimestamp = GetLatestDeleteTimestamp(dynamicRow);
+        }
+
+        WaitOnBlockedRowTimer_.Record(blockedRowWaitTime);
 
         if (latestWriteTimestamp == NullTimestamp && latestDeleteTimestamp == NullTimestamp) {
             return TVersionedRow();
@@ -1001,6 +1019,32 @@ TSortedDynamicStore::TSortedDynamicStore(
 
 TSortedDynamicStore::~TSortedDynamicStore() = default;
 
+i64 TSortedDynamicStore::GetLockCount() const
+{
+    return StoreLockCount_;
+}
+
+i64 TSortedDynamicStore::Lock()
+{
+    YT_ASSERT(Atomicity_ == EAtomicity::Full);
+
+    auto result = ++StoreLockCount_;
+    YT_TLOG_TRACE("Store locked")
+        .With("Count", result);
+    return result;
+}
+
+i64 TSortedDynamicStore::Unlock()
+{
+    YT_ASSERT(Atomicity_ == EAtomicity::Full);
+    YT_ASSERT(StoreLockCount_ > 0);
+
+    auto result = --StoreLockCount_;
+    YT_TLOG_TRACE("Store unlocked")
+        .With("Count", result);
+    return result;
+}
+
 IVersionedReaderPtr TSortedDynamicStore::CreateFlushReader()
 {
     YT_VERIFY(FlushRevision_ != InvalidRevision);
@@ -1573,22 +1617,7 @@ void TSortedDynamicStore::CommitAndWriteRowPartsWithNoNeedForSerialization(
     YT_ASSERT((command == ESortedDynamicStoreCommand::Delete) == dynamicRow.GetDeleteLockFlag());
     YT_ASSERT(HasMutationContext() == !onAfterSnapshotLoaded);
 
-    // COMPAT(ponasenko-rs)
-    if (auto context = TryGetCurrentMutationContext();
-        context != nullptr && static_cast<ETabletReign>(context->Request().Reign) < ETabletReign::DoNotAccountPureLocksAsWritesWithData)
-    {
-        commandIsPureLock = false;
-    }
-
-    // COMPAT(ponasenko-rs)
-    bool newBehaviour = false;
-    if (auto context = TryGetCurrentMutationContext();
-        context == nullptr || static_cast<ETabletReign>(context->Request().Reign) >= ETabletReign::PerRowSequencerFixes)
-    {
-        newBehaviour = true;
-    }
-
-    if (newBehaviour && !onAfterSnapshotLoaded && command == ESortedDynamicStoreCommand::Delete) {
+    if (!onAfterSnapshotLoaded && command == ESortedDynamicStoreCommand::Delete) {
         DeleteRow(transaction, dynamicRow);
     }
 
@@ -1601,8 +1630,7 @@ void TSortedDynamicStore::CommitAndWriteRowPartsWithNoNeedForSerialization(
     for (int lockIndex = 0; lock < lockEnd; ++lock, ++lockIndex) {
         auto lockType = lockMask.Get(lockIndex);
 
-        if (newBehaviour &&
-            !onAfterSnapshotLoaded &&
+        if (!onAfterSnapshotLoaded &&
             lockType != ELockType::SharedWrite &&
             command == ESortedDynamicStoreCommand::Write)
         {
@@ -1656,13 +1684,6 @@ void TSortedDynamicStore::CommitPerRowsSerializedLockGroup(
     bool commandIsPureLock,
     bool onAfterSnapshotLoaded)
 {
-    // COMPAT(ponasenko-rs)
-    if (auto context = TryGetCurrentMutationContext();
-        context != nullptr && static_cast<ETabletReign>(context->Request().Reign) < ETabletReign::DoNotAccountPureLocksAsWritesWithData)
-    {
-        commandIsPureLock = false;
-    }
-
     auto* lock = row.BeginLocks(KeyColumnCount_) + lockIndex;
     CommitLockGroup(
         transaction,
@@ -1683,13 +1704,6 @@ void TSortedDynamicStore::CommitLockGroup(
 {
     // For onAfterSnapshotLoaded = true this function just updates lock states to be in sync with edit lists.
     YT_VERIFY(!onAfterSnapshotLoaded || lockType == ELockType::SharedWrite);
-
-    // COMPAT(ponasenko-rs)
-    if (auto context = TryGetCurrentMutationContext();
-        context != nullptr && static_cast<ETabletReign>(context->Request().Reign) < ETabletReign::DoNotAccountPureLocksAsWritesWithData)
-    {
-        commandIsPureLock = false;
-    }
 
     auto commitTimestamp = transaction->GetCommitTimestamp();
     // NB: This place may generate a lot of revisions in per-row serialized case.
@@ -1738,13 +1752,6 @@ void TSortedDynamicStore::CommitRow(TTransaction* transaction, TSortedDynamicRow
 {
     YT_ASSERT(Atomicity_ == EAtomicity::Full);
     YT_ASSERT(FlushRevision_ != MaxRevision);
-
-    // COMPAT(ponasenko-rs)
-    if (auto context = TryGetCurrentMutationContext();
-        context != nullptr && static_cast<ETabletReign>(context->Request().Reign) < ETabletReign::DoNotAccountPureLocksAsWritesWithData)
-    {
-        commandIsPureLock = false;
-    }
 
     auto commitTimestamp = transaction->GetCommitTimestamp();
 
@@ -1795,13 +1802,8 @@ void TSortedDynamicStore::AbortRow(TTransaction* transaction, TSortedDynamicRow 
                 lock->SharedWriteTransactions,
                 FindSharedWriteTransaction(lock->SharedWriteTransactions, transaction, /*abort*/ true));
 
-            // COMPAT(ponasenko-rs)
-            if (auto* context = TryGetCurrentMutationContext();
-                context == nullptr || static_cast<ETabletReign>(context->Request().Reign) >= ETabletReign::PerRowSequencerFixes)
-            {
-                if (Tablet_->GetSerializationType() == ETabletTransactionSerializationType::PerRow) {
-                    Unlock();
-                }
+            if (Tablet_->GetSerializationType() == ETabletTransactionSerializationType::PerRow) {
+                Unlock();
             }
         } else {
             YT_ASSERT(lockType != ELockType::Exclusive);
@@ -1902,8 +1904,6 @@ int TSortedDynamicStore::GetBlockingLockIndex(
     YT_ASSERT_THREAD_AFFINITY_ANY();
     YT_ASSERT(Atomicity_ == EAtomicity::Full);
 
-    lockMask.Enrich(ColumnLockCount_);
-
     const auto* lock = row.BeginLocks(KeyColumnCount_);
     for (int index = 0;
          index < ColumnLockCount_;
@@ -1936,6 +1936,8 @@ bool TSortedDynamicStore::CheckRowBlocking(
     TLockMask lockMask,
     TWriteContext* context)
 {
+    // Write conflict checks must compare Primary against every column group and vice versa.
+    lockMask.Enrich(ColumnLockCount_);
     auto timestamp = context->Transaction->GetStartTimestamp();
     int lockIndex = GetBlockingLockIndex(row, lockMask, timestamp);
     if (lockIndex < 0) {

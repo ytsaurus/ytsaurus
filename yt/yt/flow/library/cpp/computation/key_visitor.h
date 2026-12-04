@@ -8,6 +8,7 @@
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/public.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
+#include <yt/yt/flow/library/cpp/common/trigger_condition.h>
 #include <yt/yt/flow/library/cpp/common/visit.h>
 
 #include <yt/yt/flow/library/cpp/misc/counter.h>
@@ -42,7 +43,7 @@ struct TKeyVisitorContext
     TStreamId StreamId;
     TKeyVisitorStreamSpecPtr Spec;
     TKeyRange PartitionRange;
-    NTables::IKeyStatesPtr KeyStates;
+    TTimerTriggerCondition TimeFilterCondition;
     TJobStateManagerPtr StateManager;
     NTables::IKeyVisitorStatesPtr KeyVisitorStates;
     ITimeProviderPtr TimeProvider;
@@ -91,6 +92,9 @@ public:
     //! period, draining flag.
     void Reconfigure(TDynamicKeyVisitorContextPtr dynamicContext);
 
+    //! Updates the watermark snapshot used for timestamp filtering.
+    void UpdateWatermarkState(TWatermarkStatePtr watermarkState);
+
     //! Returns up to |batchSize| ready visits drained from the internal
     //! background-filled buffer. Synchronous: never yields the calling fiber.
     //! When draining or out of work yields an empty vector.
@@ -105,7 +109,7 @@ public:
 
     //! Single-entry inflight map; Empty becomes true once the Final pass is
     //! fully committed and the buffer is drained.
-    THashMap<TStreamId, TInflightStreamTraverseDataPtr> BuildInflight() const;
+    THashMap<TStreamId, TInflightStreamTraverseDataPtr> BuildInflight(TSystemTimestamp now) const;
 
     //! Persists the coverage diff produced since the last Sync.
     void Sync(NApi::IDynamicTableTransactionPtr transaction);
@@ -132,6 +136,8 @@ private:
     const IStatusErrorStatePtr ScanCapStallError_;
     //! Holds the most recent background-fill failure (List/seqno).
     const IStatusErrorStatePtr BackgroundFillError_;
+
+    TWatermarkStatePtr WatermarkState_;
 
     bool UpstreamCompleted_ = false;
     //! True after a Pending range has been chosen and until its read snapshot is

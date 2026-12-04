@@ -14,6 +14,13 @@ namespace NYT::NFlow::NCompanionServer {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! Epoch watermarks of one stream.
+struct TStreamWatermarks
+{
+    TSystemTimestamp EventWatermark;
+    TSystemTimestamp SystemWatermark;
+};
+
 //! Decoded ProcessBatch request: the whole epoch input of one job.
 struct TBatchInput
 {
@@ -23,7 +30,10 @@ struct TBatchInput
     THashMap<std::string, NCompanion::TStateHolder<std::string>> InternalStates;
     THashMap<std::string, NCompanion::TStateHolder<TPayload>> ExternalStates;
     THashMap<std::string, NCompanion::TStateHolder<TPayload>> JoinedExternalStates;
-    THashMap<TStreamId, TSystemTimestamp> Watermarks;
+    THashMap<TStreamId, TStreamWatermarks> Watermarks;
+    //! Epoch state; null when the worker sent none.
+    std::optional<TSystemTimestamp> CurrentTimestamp;
+    std::optional<TUniqueSeqNo> EpochUniqueSeqNo;
 };
 
 //! |messageStreamSpecs| must be the specs message payloads were serialized against:
@@ -33,6 +43,12 @@ TBatchInput ParseProcessBatchRequest(
     const NProto::NCompanion::TReqProcessBatch& request,
     const TStreamSpecsPtr& messageStreamSpecs,
     const NTableClient::TTableSchemaPtr& keySchema);
+
+TBatchInput ParseProcessBatchRequest(
+    const NProto::NCompanion::TReqProcessBatch& request,
+    const TStreamSpecsPtr& messageStreamSpecs,
+    const NTableClient::TTableSchemaPtr& keySchema,
+    const std::vector<TSharedRef>& attachments);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -54,6 +70,14 @@ void SerializeProcessBatchResponse(
     const std::vector<NCompanion::TStateHolder<std::string>>& internalStates,
     const std::vector<NCompanion::TStateHolder<TPayload>>& externalStates,
     const TStreamSpecsPtr& messageStreamSpecs);
+
+void SerializeProcessBatchResponse(
+    NProto::NCompanion::TResponseData* data,
+    const std::vector<TOutputGroup>& groups,
+    const std::vector<NCompanion::TStateHolder<std::string>>& internalStates,
+    const std::vector<NCompanion::TStateHolder<TPayload>>& externalStates,
+    const TStreamSpecsPtr& messageStreamSpecs,
+    std::vector<TSharedRef>* attachments);
 
 ////////////////////////////////////////////////////////////////////////////////
 

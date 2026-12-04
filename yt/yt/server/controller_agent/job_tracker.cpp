@@ -736,10 +736,7 @@ void TJobTracker::TInBarrier::Wait(TCallback&& onCanceled, const NLogging::TLogg
         return;
     }
 
-    auto callback = BIND([
-        onCanceled = std::forward<TCallback>(onCanceled),
-        Logger = Logger
-    ] (const TError& error) mutable {
+    auto callback = BIND([onCanceled = std::forward<TCallback>(onCanceled), Logger] (const TError& error) mutable {
         if (error.IsOK()) {
             return;
         }
@@ -964,7 +961,10 @@ TJobTracker::TJobTracker(TBootstrap* bootstrap, TJobReporterPtr jobReporter)
     , ThreadPool_(CreateThreadPool(Config_->HeavyInvokerThreadCount, "JobTrackerHeavy"))
     , JobEventsControllerQueue_(bootstrap->GetConfig()->ControllerAgent->JobEventsControllerQueue)
     , HeartbeatProtoMessageBytes_(NodeHeartbeatProfiler().WithHot().Counter("/proto_message_bytes"))
-    , HeartbeatDataStatisticsBytes_(NodeHeartbeatProfiler().WithHot().Counter("/data_statistics_bytes"))
+    , HeartbeatTotalOutputDataStatisticsBytes_(NodeHeartbeatProfiler().WithHot().Counter("/data_statistics_bytes"))
+    , HeartbeatTotalInputDataStatisticsBytes_(NodeHeartbeatProfiler().WithHot().Counter("/input_data_statistics_bytes"))
+    , HeartbeatTotalDataStatisticsBytes_(NodeHeartbeatProfiler().WithHot().Counter("/total_data_statistics_bytes"))
+    , HeartbeatStatisticsYsonBytes_(NodeHeartbeatProfiler().WithHot().Counter("/statistics_yson_bytes"))
     , HeartbeatEnqueuedControllerEvents_(NodeHeartbeatProfiler().WithHot().GaugeSummary("/enqueued_controller_events"))
     , SettleJobRequestWaitingOnBarriers_(SettleJobRequestProfiler().GaugeSummary("/settle_job_request_waiting_on_barriers"))
     , CancelledSettleJobRequestWaitingOnBarrierCount_(SettleJobRequestProfiler().WithHot().Counter("/cancelled_settle_job_request_waiting_on_barrier_count"))
@@ -1319,7 +1319,7 @@ void TJobTracker::SettleJob(const TJobTracker::TCtxSettleJobPtr& context)
         }
 
         if (operationInfo.Suspended) {
-            YT_TLOG_INFO("Operation is suspended, skip SettleJob request");
+            YT_TLOG_INFO("Operation is suspended; settle job request skipped");
 
             THROW_ERROR_EXCEPTION("Operation %v is suspended", operationId);
         }
@@ -1454,15 +1454,24 @@ IInvokerPtr TJobTracker::GetHeavyInvoker() const
 
 void TJobTracker::ProfileHeartbeatRequest(const NProto::TReqHeartbeat* request)
 {
-    i64 totalJobDataStatisticsSize = 0;
+    i64 totalOutputDataStatisticsSize = 0;
+    i64 totalInputDataStatisticsSize = 0;
+    i64 totalStatisticsYsonSize = 0;
     for (const auto& job : request->jobs()) {
         for (const auto& dataStatistics : job.output_data_statistics()) {
-            totalJobDataStatisticsSize += dataStatistics.ByteSizeLong();
+            totalOutputDataStatisticsSize += dataStatistics.ByteSizeLong();
         }
+        if (job.has_total_input_data_statistics()) {
+            totalInputDataStatisticsSize += job.total_input_data_statistics().ByteSizeLong();
+        }
+        totalStatisticsYsonSize += job.statistics().size();
     }
 
     HeartbeatProtoMessageBytes_.Increment(request->ByteSizeLong());
-    HeartbeatDataStatisticsBytes_.Increment(totalJobDataStatisticsSize);
+    HeartbeatTotalOutputDataStatisticsBytes_.Increment(totalOutputDataStatisticsSize);
+    HeartbeatTotalInputDataStatisticsBytes_.Increment(totalInputDataStatisticsSize);
+    HeartbeatTotalDataStatisticsBytes_.Increment(totalOutputDataStatisticsSize + totalInputDataStatisticsSize);
+    HeartbeatStatisticsYsonBytes_.Increment(totalStatisticsYsonSize);
     HeartbeatCount_.Increment();
     ReceivedJobCount_.Increment(request->jobs_size());
 }

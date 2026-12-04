@@ -181,6 +181,7 @@ public:
 
     bool CanInterruptJobs() const;
     bool HasRowLevelAcl() const;
+    bool HasSkippedInputChunks() const;
 
     void RegisterInputStripe(const NChunkPools::TChunkStripePtr& stripe, const TTaskPtr& task);
     NChunkClient::TInputChunkPtr GetInputChunk(
@@ -231,8 +232,6 @@ public:
         const std::optional<std::vector<std::string>>& attributeKeys) const;
 
 private:
-    PHOENIX_DECLARE_FRIEND();
-
     // NB: InputManager does not outlive its host.
     IInputManagerHost* Host_;
     NLogging::TSerializableLogger Logger;
@@ -271,6 +270,8 @@ private:
     bool InputHasOrderedDynamicStores_ = false;
     bool InputHasStaticTableWithHunks_ = false;
 
+    bool HasSkippedInputChunks_ = false;
+
     void FetchInputTablesAttributes();
 
     void InitInputChunkScrapers();
@@ -287,6 +288,7 @@ private:
         NChunkClient::TChunkId chunkId,
         const NChunkClient::TChunkReplicaList& replicas,
         TInputChunkDescriptor* descriptor);
+    void MarkInputChunkWaiting(TInputChunkDescriptor* descriptor);
 
     void RegisterUnavailableInputChunk(NChunkClient::TChunkId chunkId);
     void UnregisterUnavailableInputChunk(NChunkClient::TChunkId chunkId);

@@ -2,6 +2,7 @@
 
 This section contains a list of configuration parameters that can be passed when launching Spark tasks. This is done by specifying additional parameters via the `--conf` option of basic Spark commands, such as `spark-submit` and `spark-shell`, as well as {{product-name}} wrappers for them, such as `spark-submit-yt` and `spark-shell-yt`.
 
+[Configuration sources and priority](../../../../../user-guide/data-processing/spyt/direct-submit/desc.md#config-sources) are described in the direct submit section.
 
 ## Basic options { #main }
 
@@ -16,7 +17,9 @@ Most of the options are available starting with version 1.23.0, unless otherwis
 | `spark.yt.write.typeV3.enabled` (`spark.yt.write.writingTypeV3.enabled` before 1.75.2) | `true` | Writing of tables with a schema in [type_v3](../../../../../user-guide/storage/data-types.md) format instead of `type_v1`. | 1.75.3 |
 | `spark.yt.read.vectorized.capacity` | `1000` | Maximum number of rows in a batch for reading via the `wire` protocol. | - |
 | `spark.yt.read.arrow.enabled` | `true` | Use the `arrow` format to read data (if possible). | - |
+| `spark.yt.read.ysonAsVariant.enabled` | `false` | Starting with Spark 4.0, read top-level YSON columns without a schema hint as Spark Variant. | 2.12.0 |
 | `spark.hadoop.yt.timeout` | `30 seconds` | Timeout on reads from {{product-name}}. | - |
+| `spark.hadoop.yt.httpConnectProxy` | - | HTTP proxy address in `host:port` format. The client uses it for RPC proxy discovery and tunnels TCP connections using HTTP CONNECT. Local job-proxy Unix sockets connect directly. | 2.12.0 |
 | `spark.yt.read.typeV3.enabled` (`spark.yt.read.parsingTypeV3.enabled` before 1.75.2) | `true` | Reading of tables with a schema in [type_v3](../../../../../user-guide/storage/data-types.md) format instead of `type_v1`. | 1.75.3 |
 | `spark.yt.read.keyColumnsFilterPushdown.enabled` | `true` | Use Spark query filters to selectively read from {{product-name}}. | - |
 | `spark.yt.read.keyColumnsFilterPushdown.union.enabled` | `false` | Combine all filters into a continuous range for selective reading. | - |
@@ -30,6 +33,8 @@ Most of the options are available starting with version 1.23.0, unless otherwis
 | `spark.yt.streaming.transactional` | `false` | Enable [streaming transactional mode](../../../../../user-guide/data-processing/spyt/structured-streaming/exactly-once/transactional-mode.md) to guarantee `exactly‑once`. Requires `spark.ytsaurus.rpc.job.proxy.enabled = false` as well. | 2.10 |
 | `spark.hadoop.yt.user` | - | {{product-name}} user name. | - |
 | `spark.hadoop.yt.token` | - | {{product-name}} user token. | - |
+| `spark.hadoop.yt.clientAuthProvider` | - | Fully qualified name of a class implementing `tech.ytsaurus.spyt.wrapper.client.YtClientAuthProvider`. Supply its JAR with `--jars`. The class must be stateless and have a public no-argument constructor. The provider obtains credentials in the driver or executor JVM and returns a `YTsaurusClientAuth` | 2.12.0 |
+| `spark.hadoop.yt.clientAuthProviderConfig` | Empty string | Non-secret profile passed to the provider along with the client settings. Use one profile per {{product-name}} cluster within a Spark application | 2.12.0 |
 | `spark.yt.read.ytPartitioning.enabled` | `true` | Use table partitioning by {{product-name}}. | 1.72.0 |
 | `spark.yt.read.ytPartitioning.compressedSize.enabled` | `false` | Enable data partitioning when reading by the compressed size of the table. | 2.9.1 |
 | `spark.yt.read.planOptimization.enabled` | `false` | Optimize aggregations and joins on sorted input data. | - |
@@ -38,12 +43,13 @@ Most of the options are available starting with version 1.23.0, unless otherwis
 | `spark.yt.read.keyPartitioningSortedTables.unionLimit` | `1` | Maximum number of partition joins when switching from reading by index to reading by key. | - |
 | `spark.yt.read.transactional` | `true` | Use snapshot lock for reading if transaction is not specified. It is recommended to turn this option off when reading immutable data to improve reading performance. | 2.6.0 |
 | `spark.yt.read.listParentDirectories` | `true` | Batch read of attributes from parent directories when reading by a list of tables. Helps when reading a large number of tables from a single parent directory. | 2.7.5 |
-| `spark.yt.read.ytDistributedReading.enabled` | `false` | Use distributed API for reading data from {{product-name}}. This method reduces the number of requests to the {{product-name}} master when reading data, but is not yet compatible with the `spark.yt.read.planOptimization.enabled` option. Does not apply to ordered dynamic tables: they are read in the regular way. | 2.8.0 |
+| `spark.yt.read.ytDistributedReading.enabled` | `true` | Use distributed API for reading data from {{product-name}}. Enabled by default since SPYT 2.12.0. This method reduces the number of requests to the {{product-name}} master when reading data, but is not yet compatible with the `spark.yt.read.planOptimization.enabled` option. Does not apply to ordered dynamic tables: they are read in the regular way. | 2.8.0 |
 | `spark.yt.write.distributed.enabled` | `false` | Use distributed API for writing data to {{product-name}}. This method reduces the number of requests to the {{product-name}} master when writing data, but is only applicable to working with static tables. | 2.8.0 |
 | `spark.yt.read.ytOmitInaccessibleRows.enabled` | `true` | Skip inaccessible rows instead of throwing an error. | 2.9.0 |
 | `spark.yt.read.ytOmitInaccessibleColumns.enabled` | `true` | Skip inaccessible columns instead of throwing an error. | 2.9.0 |
 | `spark.ytsaurus.throttling.maxConcurrency` | `100` | Maximum number of concurrent operations in {{product-name}}. A value of `0` removes the limit. | 2.11.0 |
 | `spark.hadoop.ytsaurus.retry.requests.enabled` | `true` | Retry requests rejected by an overloaded proxy. Applies to clients with a fixed proxy address, including job proxy: clients with proxy discovery retry requests even without this option. Retries responses with the `RequestQueueSizeLimitExceeded`, `RpcRequestQueueSizeLimitExceeded` and `TooManyRequests` codes, as well as network timeouts and connection drops (the latter are retried without a pause). Only unary requests are retried: data reading and writing are stream‑based and are not retried. | 2.11.0 |
+| `spark.hadoop.ytsaurus.retry.additionalErrorCodes` | Empty list | Additional {{product-name}} error codes, comma separated, for retrying failed requests when `retry.requests.enabled` is enabled. A match in a nested error also retries the whole request. | 2.12.0 |
 | `spark.hadoop.ytsaurus.retry.maxRetries` | `3` | Number of times a request is retried after the first failed attempt. | 2.11.0 |
 | `spark.hadoop.ytsaurus.retry.initialBackoff` | `3 seconds` | Pause before the first retry. | 2.11.0 |
 | `spark.hadoop.ytsaurus.retry.maxBackoff` | `30 seconds` | Upper limit of the pause, which doubles after each retry. Applies only to the `RequestQueueSizeLimitExceeded` code; other cases are retried using `initialBackoff`. | 2.11.0 |
@@ -91,6 +97,19 @@ Most of the options are available starting with version 1.23.0, unless otherwis
 
 {wide-content title="Options for launching tasks directly"}
 
+## Proxy roles { #proxy-roles }
+
+The parameters specify string names of [RPC proxy roles](../../../../../admin-guide/cluster-access-proxy/index.md#proxy-role) for clients that use discovery. They do not apply to data clients using the local RPC proxy built into the job proxy.
+
+| **Parameter** | **Default value** | **Description** |
+| ------------ | ------------------------- | ------------ |
+| `spark.hadoop.yt.proxyRole` | Not set | The RPC proxy role of the application submission client. Also used inside the cluster if `spark.hadoop.yt.clusterProxyRole` is not set. |
+| `spark.hadoop.yt.clusterProxyRole` | Not set | The RPC proxy role of the driver and executors inside the {{product-name}} cluster. [Applicability restrictions](../../../../../user-guide/data-processing/spyt/direct-submit/desc.md#cluster-proxy-role). |
+
+If the role is not set in any of the [configuration sources](../../../../../user-guide/data-processing/spyt/direct-submit/desc.md#config-sources), discovery requests the `default` role.
+
+For more details, see [how roles are used](../../../../../user-guide/data-processing/spyt/direct-submit/desc.md#proxy-roles), [configuration examples](../../../../../user-guide/data-processing/spyt/launch.md#proxy-roles-examples), and [diagnosing `Cannot get rpc proxies`](../../../../../user-guide/data-processing/spyt/problems.md#cannot-get-rpc-proxies).
+
 ## Configuration options for the {{product-name}} Shuffle service { #shuffle }
 | **Parameter** | **Default value** | **Description** | **Starting with version** |
 | ------------ | ------------------------- | ------------ | ------------------ |
@@ -104,6 +123,7 @@ Most of the options are available starting with version 1.23.0, unless otherwis
 | `spark.ytsaurus.shuffle.config` | - | Shuffle configuration in [YSON](../../../../../user-guide/storage/yson.md) format. It is passed once when a shuffle is started and is shared by all writers and readers of that shuffle. May contain only the section of the used shuffle mode (other top-level keys fail shuffle registration): `{pull={reader=...;writer=...}}` when push-based shuffle is disabled (matches the [TableReader](../../../../../user-guide/storage/io-configuration.md#table_reader) and [TableWriter](../../../../../user-guide/storage/io-configuration.md#table_writer) configurations) or `{push={writer=...;reader=...;journal_writer=...;session_pool=...}}` when push-based shuffle is enabled | 2.12.0 |
 | `spark.ytsaurus.shuffle.write.config` | - | Deprecated since 2.12.0 and has no effect. Use `spark.ytsaurus.shuffle.config` with `{pull={writer=...}}` instead. | 2.7.0 |
 | `spark.ytsaurus.shuffle.read.config` | - | Deprecated since 2.12.0 and has no effect. Use `spark.ytsaurus.shuffle.config` with `{pull={reader=...}}` instead. | 2.7.0 |
+| `spark.ytsaurus.shuffle.push.config` | - | Deprecated since 2.12.0 and has no effect. Use `spark.ytsaurus.shuffle.config` with the `{push={...}}` section. | 2.12.0 |
 
 {wide-content title="Configuration options for the {{product-name}} Shuffle service"}
 

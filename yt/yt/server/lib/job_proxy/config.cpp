@@ -8,6 +8,8 @@
 
 namespace NYT::NJobProxy {
 
+static constexpr auto DefaultIOConsumedReportWindow = TDuration::Minutes(1);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void TJobProxyTestingConfig::Register(TRegistrar registrar)
@@ -347,6 +349,11 @@ void TJobProxyInternalConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_job_io_statistics", &TThis::EnableJobIoStatistics)
         .Default(false);
 
+    registrar.Parameter("io_consumed_report_window", &TThis::IOConsumedReportWindow)
+        .Default(DefaultIOConsumedReportWindow)
+        .GreaterThan(TDuration::Zero())
+        .DontSerializeDefault();
+
     registrar.Parameter("job_io_meter_max_history_duration", &TThis::JobIoMeterMaxHistoryDuration)
         .Default(TDuration::Hours(1));
 
@@ -443,7 +450,8 @@ void TJobProxyInternalConfig::Register(TRegistrar registrar)
         .DefaultNew();
 
     registrar.Parameter("statistics_output_table_count_limit", &TThis::StatisticsOutputTableCountLimit)
-        .Default();
+        .Default()
+        .GreaterThanOrEqual(0);
 
     registrar.Parameter("dns_over_rpc_resolver", &TThis::DnsOverRpcResolver)
         .Default();
@@ -492,7 +500,7 @@ void TJobProxyInternalConfig::Register(TRegistrar registrar)
         .GreaterThan(0);
 
     registrar.Parameter("oom_score_adj_on_exceeded_memory_reserve", &TThis::OomScoreAdjOnExceededMemoryReserve)
-        .Default()
+        .Default(800)
         .GreaterThanOrEqual(-1000)
         .LessThanOrEqual(1000);
 
@@ -511,9 +519,9 @@ void TJobProxyInternalConfig::Register(TRegistrar registrar)
         .Default(false);
 
     registrar.Parameter("enable_grpc_server", &TThis::EnableGrpcServer)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("enable_http_server", &TThis::EnableHttpServer)
-        .Default(false);
+        .Default(true);
 
     registrar.Parameter("private_bus_server", &TThis::PrivateBusServer)
         .DefaultNew();
@@ -552,6 +560,11 @@ void TJobProxyDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("enable_job_io_statistics", &TThis::EnableJobIoStatistics)
         .Default(false);
+
+    registrar.Parameter("io_consumed_report_window", &TThis::IOConsumedReportWindow)
+        .Default(DefaultIOConsumedReportWindow)
+        .GreaterThan(TDuration::Zero())
+        .DontSerializeDefault();
 
     registrar.Parameter("enable_job_shell_seccomp", &TThis::EnableJobShellSeccopm)
         .Default(true);
@@ -599,7 +612,7 @@ void TJobProxyDynamicConfig::Register(TRegistrar registrar)
         .GreaterThan(0);
 
     registrar.Parameter("oom_score_adj_on_exceeded_memory_reserve", &TThis::OomScoreAdjOnExceededMemoryReserve)
-        .Default()
+        .Default(800)
         .GreaterThanOrEqual(-1000)
         .LessThanOrEqual(1000);
 
@@ -625,9 +638,9 @@ void TJobProxyDynamicConfig::Register(TRegistrar registrar)
         .Default(false);
 
     registrar.Parameter("enable_grpc_server", &TThis::EnableGrpcServer)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("enable_http_server", &TThis::EnableHttpServer)
-        .Default(false);
+        .Default(true);
 
     registrar.Parameter("job_proxy_peak_memory_profiler", &TThis::JobProxyPeakMemoryProfiler)
         .DefaultNew();

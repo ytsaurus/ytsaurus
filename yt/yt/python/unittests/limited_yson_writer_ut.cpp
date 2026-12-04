@@ -61,6 +61,42 @@ TEST(TLimitedYsonWriterTest, RequiredListAfterAttributesIsClosed)
     EXPECT_EQ("<\"a\"=\"\";>[]", writer.GetResult());
 }
 
+TEST(TLimitedYsonWriterTest, BufferedAndFlushedOutputHaveTheSameCutoff)
+{
+    for (auto format : {NYson::EYsonFormat::Text, NYson::EYsonFormat::Binary}) {
+        for (int limit = 0; limit <= 256; ++limit) {
+            TLimitedYsonWriter bufferedWriter(limit, format);
+            TLimitedYsonWriter flushedWriter(limit, format);
+            auto emit = [&] (auto callback) {
+                callback(bufferedWriter);
+                callback(flushedWriter);
+                flushedWriter.GetResult();
+            };
+
+            emit([] (auto& writer) { writer.OnBeginAttributes(); });
+            emit([] (auto& writer) { writer.OnKeyedItem("attr"); });
+            emit([] (auto& writer) { writer.OnStringScalar("\n\t\"\\"); });
+            emit([] (auto& writer) { writer.OnEndAttributes(); });
+            emit([] (auto& writer) { writer.OnBeginMap(); });
+            emit([] (auto& writer) { writer.OnKeyedItem("items"); });
+            emit([] (auto& writer) { writer.OnBeginList(); });
+            for (const auto& value : {std::string("\n\t\"\\"), std::string(128, 'a'), std::string("tail")}) {
+                emit([] (auto& writer) { writer.OnListItem(); });
+                emit([&] (auto& writer) { writer.OnStringScalar(value); });
+            }
+            emit([] (auto& writer) { writer.OnListItem(); });
+            emit([] (auto& writer) { writer.OnRaw("[1;2;]", NYson::EYsonType::Node); });
+            emit([] (auto& writer) { writer.OnEndList(); });
+            emit([] (auto& writer) { writer.OnKeyedItem("tail"); });
+            emit([] (auto& writer) { writer.OnInt64Scalar(42); });
+            emit([] (auto& writer) { writer.OnEndMap(); });
+
+            EXPECT_EQ(flushedWriter.GetResult(), bufferedWriter.GetResult())
+                << "format: " << static_cast<int>(format) << ", limit: " << limit;
+        }
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace

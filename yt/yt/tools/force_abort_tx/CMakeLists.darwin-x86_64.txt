@@ -18,7 +18,7 @@ add_executable(force_abort_tx)
 target_link_libraries(force_abort_tx PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-ytlib
 )
@@ -37,6 +37,7 @@ target_link_options(force_abort_tx PRIVATE
 
 target_sources(force_abort_tx PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/tools/force_abort_tx/main.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/force_abort_tx/secrets_os.cpp
 )
 
 

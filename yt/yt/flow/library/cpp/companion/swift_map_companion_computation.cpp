@@ -1,5 +1,7 @@
 #include "swift_map_companion_computation.h"
 
+#include <yt/yt/flow/library/cpp/common/spec.h>
+
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
 
 namespace NYT::NFlow::NCompanion {
@@ -12,9 +14,36 @@ TSwiftMapCompanionComputation::TSwiftMapCompanionComputation(
     : TCompanionComputationBaseAdapter<TSwiftMapComputation>(std::move(context), std::move(dynamicContext))
 { }
 
-void TSwiftMapCompanionComputation::DoInit(IJobInitContextPtr /*initContext*/)
+void TSwiftMapCompanionComputation::ValidateSpec(const TComputationSpec& spec)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(spec.TimerStreams.empty(),
+        "TSwiftMapCompanionComputation does not support \"timer_streams\"");
+    THROW_ERROR_EXCEPTION_UNLESS(spec.KeyVisitorStreams.empty(),
+        "TSwiftMapCompanionComputation does not support \"key_visitor_streams\"");
+
+    for (const auto& [name, joinerSpec] : spec.ExternalStateJoiners) {
+        THROW_ERROR_EXCEPTION_UNLESS(joinerSpec->AutoPreload, "External state joiner %Qv must enable \"auto_preload\" for TSwiftMapCompanionComputation", name);
+
+        auto visitorDriven = TRegistry::Get()->IsExternalStateJoinerVisitorDriven(joinerSpec->ExternalStateJoinerClassName);
+
+        THROW_ERROR_EXCEPTION_IF(visitorDriven, "External state joiner %Qv uses visitor-driven class %Qv, which requires key visits. TSwiftMapCompanionComputation supports message-driven joiners", name, joinerSpec->ExternalStateJoinerClassName);
+    }
+}
+
+void TSwiftMapCompanionComputation::DoInit(IJobInitContextPtr initContext)
 {
     InitCompanionJob();
+    JoinedStateAdapters_ = CreateJoinedStateAdapters(initContext);
+}
+
+void TSwiftMapCompanionComputation::AddWatermarks(
+    const TCompanionProcessRequestPtr& request,
+    const TComputationSpec& spec,
+    const TWatermarkStatePtr& watermarkState)
+{
+    for (const auto& streamId : spec.InputStreamIds) {
+        request->Watermarks.push_back(MakeStreamWatermark(watermarkState, streamId));
+    }
 }
 
 void TSwiftMapCompanionComputation::DoProcess(IInputContextPtr input, IOutputCollectorPtr output)
@@ -33,6 +62,9 @@ void TSwiftMapCompanionComputation::DoProcess(IInputContextPtr input, IOutputCol
         request->Messages.push_back(message);
         messageMap[message->MessageId] = message;
     }
+
+    AddJoinedExternalStates(request, JoinedStateAdapters_, input);
+    AddWatermarks(request, *GetSpec(), GetEpochWatermarkState());
 
     // Request to Companion.
     auto response = DoProcessWithCompanion(request);

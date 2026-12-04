@@ -35,10 +35,15 @@ DEFINE_REFCOUNTED_TYPE(TJobManagerContext);
 struct IJobManager
     : public TRefCounted
 {
-    virtual void BeginIteration() = 0;
+    //! Returns the first fatal resource or controller error, or nullopt if healthy.
+    virtual std::optional<TError> GetStatus() const = 0;
+
+    virtual void BeginIteration(const TFlowViewPtr& committedFlowView) = 0;
 
     virtual void CheckCompletedPartitions(const TFlowViewPtr& flowView) = 0;
     virtual void RemoveFailedJobs(const TFlowViewPtr& flowView) = 0;
+
+    virtual void UpdatePartitionStatuses(const TFlowViewPtr& flowView) = 0;
 
     // modify |flowView| inplace
     virtual void AggregateTraverseData(const TFlowViewPtr& flowView) = 0;

@@ -5,9 +5,11 @@ from yt_dynamic_tables_base import map_in_parallel
 
 from yt_env_setup import (
     Restarter,
+    MASTERS_SERVICE,
     NODES_SERVICE,
     CHAOS_NODES_SERVICE,
     RPC_PROXIES_SERVICE,
+    with_portals_dir,
 )
 
 from yt_commands import (
@@ -24,7 +26,7 @@ from yt_commands import (
     create_table_replica, sync_enable_table_replica, get_tablet_infos, get_table_mount_info, set_node_banned,
     suspend_chaos_cells, resume_chaos_cells, merge, add_maintenance, remove_maintenance,
     sync_freeze_table, lock, get_tablet_errors, create_tablet_cell_bundle, create_area, link,
-    execute_batch, make_batch_request, ping_chaos_lease, get_safe_trim_row_count)
+    execute_batch, make_batch_request, ping_chaos_lease, get_safe_trim_row_count, remove_tablet_cell_bundle)
 
 from yt_helpers import profiler_factory
 
@@ -51,7 +53,7 @@ class TestChaos(ChaosTestBase):
     # TODO(nadya73): split this test suite.
     ENABLE_MULTIDAEMON = True
     NUM_REMOTE_CLUSTERS = 2
-    NUM_TEST_PARTITIONS = 40
+    NUM_TEST_PARTITIONS = 60
     NUM_SECONDARY_MASTER_CELLS_REMOTE_0 = 1
     NUM_SECONDARY_MASTER_CELLS_REMOTE_1 = 1
 
@@ -79,13 +81,16 @@ class TestChaos(ChaosTestBase):
         "31": {"roles": ["chunk_host", "cypress_node_host"]},
     }
 
-    def setup_method(self, method):
-        super(TestChaos, self).setup_method(method)
-
+    @pytest.fixture
+    def native_driver(self):
         native_config = deepcopy(self.Env.configs["driver"])
         native_config["connection_type"] = "native"
         native_config["api_version"] = 3
-        self.native_driver = Driver(native_config)
+        driver = Driver(native_config)
+        try:
+            yield driver
+        finally:
+            driver.terminate()
 
     @authors("savrus")
     def test_virtual_maps(self):
@@ -169,6 +174,15 @@ class TestChaos(ChaosTestBase):
 
         for index, driver in enumerate(self._get_drivers()):
             _check(get("#{0}/@peers".format(cell_id), driver=driver), index)
+
+        def shortcut_points_to_leader():
+            for index, driver in enumerate(self._get_drivers()):
+                peers = get(f"#{cell_id}/@peers", driver=driver)
+                if peers[index].get("state") == "leading":
+                    return get(f"#{cell_id}/orchid/hydra/state", driver=driver) == "leading"
+            return False
+
+        wait(shortcut_points_to_leader, ignore_exceptions=True)
 
     @authors("savrus")
     def test_remove_chaos_cell(self):
@@ -1004,6 +1018,74 @@ class TestChaos(ChaosTestBase):
         sync_rows = _pull_rows(2, True)
         assert async_rows == sync_rows
 
+    @authors("akozhikhov")
+    @pytest.mark.parametrize("content_type", ["queue", "data"])
+    @pytest.mark.parametrize("mode", ["async", "sync"])
+    def test_ordered_replica_hunk_storage(self, content_type, mode):
+        cell_id = self._sync_create_chaos_bundle_and_cell()
+        replicas = [
+            {"cluster_name": "primary", "content_type": "queue", "mode": "sync", "enabled": True, "replica_path": "//tmp/t"},
+            {"cluster_name": "remote_0", "content_type": content_type, "mode": mode, "enabled": True, "replica_path": "//tmp/r"},
+            # Keep replication logs until their flushed hunk references have been checked.
+            {"cluster_name": "primary", "content_type": "data", "mode": "async", "enabled": False, "replica_path": "//tmp/disabled"},
+        ]
+        schema = [
+            {"name": "$timestamp", "type": "uint64"},
+            {"name": "key", "type": "int64"},
+            {"name": "value", "type": "string", "max_inline_hunk_size": 8},
+            {"name": "extra_value", "type": "string", "max_inline_hunk_size": 8},
+        ]
+        card_id, _ = self._create_chaos_tables(
+            cell_id, replicas, ordered=True, schema=schema,
+            mount_tables=False, sync_replication_era=False)
+        for replica in replicas[:2]:
+            path = replica["replica_path"]
+            driver = get_driver(cluster=replica["cluster_name"])
+            hunk_storage_attributes = {}
+            if get(f"{path}/@external", driver=driver):
+                hunk_storage_attributes["external_cell_tag"] = get(f"{path}/@external_cell_tag", driver=driver)
+            hunk_storage_id = create("hunk_storage", "//tmp/h", attributes=hunk_storage_attributes, driver=driver)
+            set(f"{path}/@hunk_storage_id", hunk_storage_id, driver=driver)
+            sync_mount_table("//tmp/h", driver=driver)
+            sync_mount_table(path, driver=driver)
+        self._sync_replication_era(card_id, replicas[:2])
+
+        # Exercise rows with zero, one, and two external hunks, including the inline-size boundary.
+        values = [
+            ("", "short"),
+            ("short", ""),
+            ("boundary", "tiny"),
+            ("large payload" * 20, "extra payload" * 20),
+            ("tiny", "boundary"),
+        ]
+        rows = [{"key": i, "value": value, "extra_value": extra_value}
+                for i, (value, extra_value) in enumerate(values)]
+        for batch in [rows[:2], rows[2:]]:
+            self._insert_rows_with_hunk_storage("//tmp/t", [dict(row, **{"$tablet_index": 0}) for row in batch])
+
+        driver = get_driver(cluster="remote_0")
+
+        def check_rows():
+            return select_rows("key, value, extra_value from [//tmp/r]", driver=driver) == rows
+
+        wait(check_rows)
+        source_timestamps = select_rows("[$timestamp] from [//tmp/t]")
+        assert select_rows("[$timestamp] from [//tmp/r]", driver=driver) == source_timestamps
+
+        sync_unmount_table("//tmp/r", driver=driver)
+        refs = [ref
+                for chunk_id in get("//tmp/r/@chunk_ids", driver=driver)
+                if get(f"#{chunk_id}/@chunk_type", driver=driver) == "table"
+                for ref in get(f"#{chunk_id}/@hunk_chunk_refs", driver=driver)]
+        payloads = [value for row_values in values for value in row_values if len(value) >= 8]
+        assert sum(ref["hunk_count"] for ref in refs) == len(payloads)
+        assert sum(ref["total_hunk_length"] for ref in refs) == sum(len(value) for value in payloads)
+        assert all(get("#{}/@chunk_type".format(ref["chunk_id"]), driver=driver) == "journal" for ref in refs)
+        sync_mount_table("//tmp/r", driver=driver)
+        self._sync_replication_era(card_id, replicas[:2])
+        assert check_rows()
+        assert select_rows("[$timestamp] from [//tmp/r]", driver=driver) == source_timestamps
+
     @authors("savrus")
     @pytest.mark.parametrize("mode", ["sync", "async"])
     def test_queue_replica_enable_disable(self, mode):
@@ -1100,7 +1182,14 @@ class TestChaos(ChaosTestBase):
 
         # Duplicated paths in replication card are prohibited.
         with pytest.raises(YtResponseError):
-            alter_table_replica(replica_ids[1], replica_path=replicas[0]["replica_path"])
+            alter_table_replica(
+                replica_ids[1],
+                mode="async",
+                enabled=False,
+                replica_path=replicas[0]["replica_path"])
+
+        assert get(f"#{card_id}/@replicas/{replica_ids[1]}/mode") == "sync"
+        assert get(f"#{card_id}/@replicas/{replica_ids[1]}/state") == "enabled"
 
         # Moving queue replicas.
         self._sync_alter_replica(card_id, replicas, replica_ids, 3, mode="sync")
@@ -1300,14 +1389,31 @@ class TestChaos(ChaosTestBase):
         replica_ids = self._create_chaos_table_replicas(replicas, replication_card_id=card_id)
         assert len(replica_ids) == 2
 
+        self._create_sorted_table("//tmp/t", upstream_replica_id=replica_ids[0])
+
+        card_attributes = (
+            "era",
+            "coordinator_cell_ids",
+            "replicas",
+            "replication_collocation_id",
+            "replicated_table_options",
+            "collocated_replication_card_ids",
+        )
+        assert builtins.set(card_attributes) <= builtins.set(ls("//tmp/t/@"))
+
         wait(lambda: get("#{0}/@era".format(card_id)) == 1)
 
         assert get("//tmp/crt/@era") == get("#{0}/@era".format(card_id))
         wait(lambda: get("//tmp/crt/@coordinator_cell_ids") == get("#{0}/@coordinator_cell_ids".format(card_id)))
+        for attribute in card_attributes:
+            if attribute != "replicas":
+                assert get("//tmp/t/@" + attribute) == get("//tmp/crt/@" + attribute)
         card = get("#{0}/@".format(card_id))
 
         crt_replicas = get("//tmp/crt/@replicas")
+        table_replicas = get("//tmp/t/@replicas")
         assert len(crt_replicas) == 2
+        assert len(table_replicas) == 2
 
         def _assert_replicas_equal(lhs, rhs):
             return all(lhs[key] == rhs[key] for key in ("cluster_name", "replica_path", "mode", "state", "content_type"))
@@ -1316,7 +1422,8 @@ class TestChaos(ChaosTestBase):
             replica = card["replicas"][replica_id]
             del replica["history"]
             del replica["replication_progress"]
-            _assert_replicas_equal(replica, crt_replicas[replica_id])
+            assert _assert_replicas_equal(replica, crt_replicas[replica_id])
+            assert _assert_replicas_equal(table_replicas[replica_id], crt_replicas[replica_id])
 
     @authors("babenko")
     def test_chaos_replicated_table_replication_card_ownership(self):
@@ -1386,19 +1493,14 @@ class TestChaos(ChaosTestBase):
 
         self._sync_alter_replica(card_id, replicas, replica_ids, 0, mode="sync")
 
-        # Wait for updated replica progress is reported back to chaos node.
-        timestamp = generate_timestamp()
-        wait(lambda: get(f"//tmp/crt/@replicas/{replica_ids[0]}/replication_lag_timestamp") > timestamp)
-
-        assert len(_get_in_sync_replicas("//tmp/t")) == 1
-        assert len(_get_in_sync_replicas("//tmp/crt")) == 1
+        # Replication progress is cached independently from the master attributes.
+        wait(lambda: _get_in_sync_replicas("//tmp/t") == [replica_ids[0]])
+        wait(lambda: _get_in_sync_replicas("//tmp/crt") == [replica_ids[0]])
 
         self._sync_alter_replica(card_id, replicas, replica_ids, 0, enabled=False)
 
         rows = [{"key": 0, "value": "0"}]
         insert_rows("//tmp/crt", rows)
-
-        timestamp = generate_timestamp()
 
         sync_unmount_table("//tmp/t")
         alter_table_replica(replica_ids[0], enabled=True)
@@ -1407,15 +1509,9 @@ class TestChaos(ChaosTestBase):
         assert len(_get_in_sync_replicas("//tmp/crt")) == 0
 
         sync_mount_table("//tmp/t")
-        # Wait for updated replica progress is reported back to chaos node.
-        wait(lambda: get(f"//tmp/crt/@replicas/{replica_ids[0]}/replication_lag_timestamp") > timestamp)
 
-        # Trigger era switch so chaos caches get updated
-        alter_table_replica(replica_ids[2], enabled=False)
-        self._sync_alter_replica(card_id, replicas, replica_ids, 2, enabled=True)
-
-        assert len(_get_in_sync_replicas("//tmp/t")) == 1
-        assert len(_get_in_sync_replicas("//tmp/crt")) == 1
+        wait(lambda: _get_in_sync_replicas("//tmp/t") == [replica_ids[0]])
+        wait(lambda: _get_in_sync_replicas("//tmp/crt") == [replica_ids[0]])
 
     @authors("savrus")
     def test_async_get_in_sync_replicas(self):
@@ -1551,6 +1647,24 @@ class TestChaos(ChaosTestBase):
         wait(lambda: not exists("#{0}".format(card_id)))
 
     @authors("babenko")
+    def test_chaos_replicated_table_bundle_under_transaction(self):
+        cell_id = self._sync_create_chaos_bundle_and_cell(name="chaos_bundle")
+        set("//sys/chaos_cell_bundles/chaos_bundle/@metadata_cell_id", cell_id)
+        bundle_id = get("//sys/chaos_cell_bundles/chaos_bundle/@id")
+
+        create("chaos_replicated_table", "//tmp/crt", attributes={"chaos_cell_bundle": "chaos_bundle"})
+
+        # Branched nodes do not carry a chaos cell bundle; it must be taken from trunk.
+        tx = start_transaction()
+        lock("//tmp/crt", mode="snapshot", tx=tx)
+        attribute_keys = ls("//tmp/crt/@", tx=tx)
+        assert "chaos_cell_bundle" in attribute_keys
+        assert "chaos_cell_bundle_id" in attribute_keys
+        assert get("//tmp/crt/@chaos_cell_bundle", tx=tx) == "chaos_bundle"
+        assert get("//tmp/crt/@chaos_cell_bundle_id", tx=tx) == bundle_id
+        abort_transaction(tx)
+
+    @authors("babenko")
     def test_create_chaos_table_replica_for_chaos_replicated_table(self):
         cell_id = self._sync_create_chaos_bundle_and_cell()
         card_id = create_replication_card(chaos_cell_id=cell_id)
@@ -1571,6 +1685,7 @@ class TestChaos(ChaosTestBase):
         assert attributes["cluster_name"] == "remote_0"
 
     @authors("h0pless")
+    @with_portals_dir
     def test_chaos_replicated_table_node_type_handler(self):
         def branch_my_table():
             tx = start_transaction()
@@ -1629,9 +1744,9 @@ class TestChaos(ChaosTestBase):
 
         # Cross shard copy if portals are enabled
         if self.ENABLE_TMP_PORTAL:
-            create("portal_entrance", "//non_tmp", attributes={"exit_cell_tag": 12})
-            copy("//tmp/table", "//non_tmp/table_copy")
-            assert get("//tmp/table/@schema") == get("//non_tmp/table_copy/@schema")
+            create("portal_entrance", "//portals/p", attributes={"exit_cell_tag": 12})
+            copy("//tmp/table", "//portals/p/table_copy")
+            assert get("//tmp/table/@schema") == get("//portals/p/table_copy/@schema")
 
     @authors("savrus")
     def test_chaos_table_alter(self):
@@ -2189,11 +2304,9 @@ class TestChaos(ChaosTestBase):
         )
 
         queue_shards = [[], [1], [2], [3], [4]]
-        for queue in replicas[1:]:
-            replica_path = queue["replica_path"]
-            reshard_table(replica_path, queue_shards)
-            sync_mount_table(replica_path)
-        sync_mount_table(replicas[0]["replica_path"])
+        queue_paths = [replica["replica_path"] for replica in replicas[1:]]
+        map_in_parallel(lambda path: reshard_table(path, queue_shards, driver=primary), queue_paths)
+        self._mount_replicas(replicas)
         self._sync_replication_era(card_id, replicas)
 
         def _check(row_count: int):
@@ -2201,11 +2314,13 @@ class TestChaos(ChaosTestBase):
             keys = [{"key": i} for i in range(len(queue_shards))]
             insert_rows("//tmp/q0", rows)
             wait(lambda: lookup_rows("//tmp/t", keys) == rows)
-            for queue in replicas[1:]:
-                replica_path = queue["replica_path"]
+
+            def _check_queue(replica_path):
                 wait(lambda: get(replica_path + "/@tablets/0/trimmed_row_count", driver=primary) == row_count)
                 sync_flush_table(replica_path, driver=primary)
                 wait(lambda: len(get(replica_path + "/@chunk_ids", driver=primary)) == 0)
+
+            map_in_parallel(_check_queue, queue_paths)
 
         _check(1)
         _check(2)
@@ -2699,14 +2814,14 @@ class TestChaos(ChaosTestBase):
 
         assert _get_coordinator_suspension_status(coordinator_cell_id) == "normal"
         suspend_coordinator(coordinator_cell_id)
-        assert _get_coordinator_suspension_status(coordinator_cell_id) in {"suspending", "suspended"}
         # NB: Chaos cell orchid reads from follower do not sync with upstream.
+        wait(lambda: _get_coordinator_suspension_status(coordinator_cell_id) in {"suspending", "suspended"})
         wait(lambda: self._get_chaos_cell_orchid(coordinator_cell_id, "/coordinator_manager/internal/suspended"))
         assert _get_coordinator_suspension_status(coordinator_cell_id) == "suspended"
         wait(lambda: get("#{0}/@coordinator_cell_ids".format(card_id)) == [cell_id])
 
         resume_coordinator(coordinator_cell_id)
-        assert _get_coordinator_suspension_status(coordinator_cell_id) == "normal"
+        wait(lambda: _get_coordinator_suspension_status(coordinator_cell_id) == "normal")
         wait(lambda: not self._get_chaos_cell_orchid(coordinator_cell_id, "/coordinator_manager/internal/suspended"))
         wait(lambda: sorted(get("#{0}/@coordinator_cell_ids".format(card_id))) == sorted(chaos_cell_ids))
 
@@ -2766,7 +2881,7 @@ class TestChaos(ChaosTestBase):
             {"cluster_name": "remote_0", "content_type": "queue", "mode": "sync", "enabled": True, "replica_path": "//tmp/q1"},
             {"cluster_name": "remote_1", "content_type": "data", "mode": "sync", "enabled": True, "replica_path": "//tmp/r"}
         ]
-        card_id, replica_ids = self._create_chaos_tables(cell_id, replicas)
+        self._create_chaos_tables(cell_id, replicas)
         _, remote_driver0, remote_driver1 = self._get_drivers()
 
         values0 = [{"key": 0, "value": "0"}]
@@ -3347,14 +3462,30 @@ class TestChaos(ChaosTestBase):
         data_values = []
         prev_commit_timestamp = 0
 
+        commit_res = None
+
+        def __insistent_insert(values, tx_driver):
+            nonlocal commit_res
+            tx = start_transaction(type="tablet", driver=tx_driver)
+            try:
+                insert_rows("//tmp/t", values, tx=tx, driver=tx_driver)
+                commit_res = commit_transaction(tx, driver=tx_driver)
+                print_debug("Commit results: ", commit_res, ", idx: ", idx)
+                return True
+            except YtError as err:
+                print_debug("YtError: ", err)
+                if err.contains_text(
+                    "Table uses upstream_replica_id that is not present in replication card"
+                ):
+                    return False
+                raise
+
         for idx, tx_driver in enumerate(self._get_drivers()):
             values = [{"$tablet_index": 0, "key": i + batch_size * idx, "value": str(i)} for i in range(batch_size)]
             data_values.extend(({"key": i + batch_size * idx, "value": str(i)} for i in range(batch_size)))
 
-            tx = start_transaction(type="tablet", driver=tx_driver)
-            insert_rows("//tmp/t", values, tx=tx, driver=tx_driver)
-            commit_res = commit_transaction(tx, driver=tx_driver)
-            print_debug("Commit results: ", commit_res, ", idx: ", idx)
+            # Rpc_proxy caches might be not in the consistent state yet.
+            wait(lambda: __insistent_insert(values, tx_driver))
             primary_commit_timestamp = commit_res["primary_commit_timestamp"]
             assert primary_commit_timestamp != 0
 
@@ -3518,7 +3649,7 @@ class TestChaos(ChaosTestBase):
         set("//sys/chaos_cell_bundles/c/@metadata_cell_id", cell_id)
 
         replicated_table_options = {
-            "enable_replicated_table_tracker": True,
+            "enable_replicated_table_tracker": False,
             "tablet_cell_bundle_name_ttl": 1000,
             "tablet_cell_bundle_name_failure_interval": 100,
             "preferred_sync_replica_clusters": ["primary"],
@@ -3528,8 +3659,6 @@ class TestChaos(ChaosTestBase):
             "replicated_table_options": replicated_table_options
         })
         card_id = get("//tmp/crt/@replication_card_id")
-        options = get("//tmp/crt/@replicated_table_options")
-        assert options["enable_replicated_table_tracker"]
 
         replicas = [
             {"cluster_name": "primary", "content_type": "data", "mode": "sync", "enabled": True, "replica_path": "//tmp/t"},
@@ -3543,6 +3672,9 @@ class TestChaos(ChaosTestBase):
             set("//sys/@config/tablet_manager/replicated_table_tracker/use_new_replicated_table_tracker", True, driver=driver)
 
         self._sync_replication_era(card_id, replicas)
+
+        alter_replication_card(card_id, enable_replicated_table_tracker=True)
+        assert get("//tmp/crt/@replicated_table_options/enable_replicated_table_tracker")
 
         for driver in self._get_drivers():
             set("//sys/@config/tablet_manager/replicated_table_tracker/replicator_hint/banned_replica_clusters", ["primary"], driver=driver)
@@ -3655,12 +3787,20 @@ class TestChaos(ChaosTestBase):
             "tablet_cell_bundle_name_failure_interval": 100,
         }
 
-        def _create_supertable(prefix, clusters, sync_cluster):
+        clusters = self.get_cluster_names()
+
+        def _create_supertable(args):
+            prefix, sync_cluster = args
             return self._create_chaos_supertable(prefix, clusters, sync_cluster, "c", replicated_table_options)
 
-        clusters = self.get_cluster_names()
-        crt1, card1, replicas1, replica_ids1 = _create_supertable("//tmp/a", clusters, clusters[0])
-        crt2, card2, replicas2, replica_ids2 = _create_supertable("//tmp/b", clusters, clusters[1])
+        # Each helper creates missing cells in every replica cluster, but only waits
+        # for its own cells. Prepare them before concurrent setup can reuse them.
+        map_in_parallel(lambda driver: sync_create_cells(1, driver=driver), self._get_drivers())
+        supertables = map_in_parallel(_create_supertable, [
+            ("//tmp/a", clusters[0]),
+            ("//tmp/b", clusters[1]),
+        ])
+        (crt1, card1, replicas1, _), (crt2, card2, replicas2, _) = supertables
 
         for crt in [crt1, crt2]:
             assert get("{0}/@collocated_replication_card_ids".format(crt)) == []
@@ -3671,9 +3811,16 @@ class TestChaos(ChaosTestBase):
         })
 
         cards = sorted([card1, card2])
-        for crt in [crt1, crt2]:
+        for crt, table_replicas in [(crt1, replicas1), (crt2, replicas2)]:
             assert get("{0}/@replication_collocation_id".format(crt)) == collocation_id
             assert sorted(get("{0}/@collocated_replication_card_ids".format(crt))) == cards
+
+            replica = table_replicas[0]
+            driver = get_driver(cluster=replica["cluster_name"])
+            path = replica["replica_path"]
+            assert get("{0}/@replication_collocation_id".format(path), driver=driver) == collocation_id
+            assert sorted(get("{0}/@collocated_replication_card_ids".format(path), driver=driver)) == cards
+            assert get("{0}/@replicated_table_options".format(path), driver=driver) == get("{0}/@replicated_table_options".format(crt))
 
         collocation = self._get_chaos_cell_orchid(cell_id, "/chaos_manager/replication_card_collocations/{0}".format(collocation_id))
         assert collocation["state"] == "normal"
@@ -3702,15 +3849,17 @@ class TestChaos(ChaosTestBase):
         alter_replication_card(card2, enable_replicated_table_tracker=True)
 
         if snapshotting == "snapshot":
-            for cell in cells:
-                def _get_snapshots(cell):
+            def _build_snapshot(cell):
+                def _get_snapshot_counts():
                     return [
                         len(ls("//sys/chaos_cells/{0}/{1}/snapshots".format(cell, index), driver=driver))
                         for index, driver in enumerate(self._get_drivers())
                     ]
-                snapshots = _get_snapshots(cell)
+                snapshot_counts = _get_snapshot_counts()
                 build_snapshot(cell_id=cell)
-                wait(lambda: all(new > old for new, old in zip(_get_snapshots(cell), snapshots)))
+                wait(lambda: all(new > old for new, old in zip(_get_snapshot_counts(), snapshot_counts)))
+
+            map_in_parallel(_build_snapshot, cells)
             with self.CellsDisabled(clusters=self.get_cluster_names(), chaos_bundles=["c"]):
                 pass
 
@@ -3956,7 +4105,10 @@ class TestChaos(ChaosTestBase):
                 data_replicas.append(replica)
                 data_replica_ids.append(replica_id)
 
-        sync_create_cells(1)
+        map_in_parallel(
+            lambda driver: sync_create_cells(1, driver=driver),
+            self._get_drivers(),
+        )
         create("replicated_table", "//tmp/rt", attributes={"schema": schema, "dynamic": True})
         if reshard:
             reshard_table("//tmp/rt", [[], [3], [6]])
@@ -3968,7 +4120,7 @@ class TestChaos(ChaosTestBase):
             sync_enable_table_replica(replica_id)
             rt_replica_ids.append(replica_id)
 
-        self._create_replica_tables(replicas, replica_ids, mount_tables=False)
+        self._create_replica_tables(replicas, replica_ids, create_tablet_cells=False, mount_tables=False)
         for replica in replicas:
             driver = get_driver(cluster=replica["cluster_name"])
             path = replica["replica_path"]
@@ -3987,12 +4139,15 @@ class TestChaos(ChaosTestBase):
                     wait(lambda: lookup_rows(path, keys, driver=driver) == values)
 
         def _switch(new_replica_ids):
-            for replica, new_id in zip(data_replicas, new_replica_ids):
+            def _switch_replica(replica_and_id):
+                replica, new_id = replica_and_id
                 driver = get_driver(cluster=replica["cluster_name"])
                 path = replica["replica_path"]
                 sync_unmount_table(path, driver=driver)
                 alter_table(path, upstream_replica_id=new_id, driver=driver)
                 sync_mount_table(path, driver=driver)
+
+            map_in_parallel(_switch_replica, zip(data_replicas, new_replica_ids))
 
         values = None
         keys = [{"key": i} for i in range(10)]
@@ -4024,7 +4179,13 @@ class TestChaos(ChaosTestBase):
     @pytest.mark.parametrize("first", ["chaos", "replicated"])
     @pytest.mark.parametrize("mode", ["sync", "async"])
     def test_ordered_switch_to_replicated_table(self, mode, first, tablet_count):
-        cell_id = self._sync_create_chaos_bundle_and_cell()
+        _, remote_driver0, remote_driver1 = self._get_drivers()
+        cell_id, _, _, _ = map_in_parallel(lambda create_cells: create_cells(), [
+            self._sync_create_chaos_bundle_and_cell,
+            lambda: sync_create_cells(1),
+            lambda: sync_create_cells(1, driver=remote_driver0),
+            lambda: sync_create_cells(1, driver=remote_driver1),
+        ])
         set("//sys/chaos_cell_bundles/c/@metadata_cell_id", cell_id)
         schema = yson.YsonList([
             {"name": "key", "type": "int64"},
@@ -4039,7 +4200,6 @@ class TestChaos(ChaosTestBase):
         ]
         replica_ids = self._create_chaos_table_replicas(replicas, table_path="//tmp/crt")
 
-        sync_create_cells(1)
         create("replicated_table", "//tmp/rt", attributes={"schema": schema, "dynamic": True, "preserve_tablet_index": True})
         if tablet_count > 1:
             reshard_table("//tmp/rt", tablet_count)
@@ -4051,26 +4211,29 @@ class TestChaos(ChaosTestBase):
             sync_enable_table_replica(replica_id)
             rt_replica_ids.append(replica_id)
 
-        self._create_replica_tables(replicas, replica_ids, mount_tables=False, ordered=True)
+        self._create_replica_tables(replicas, replica_ids, create_tablet_cells=False, mount_tables=False, ordered=True)
         if tablet_count > 1:
-            for replica in replicas:
+            def _reshard_replica(replica):
                 driver = get_driver(cluster=replica["cluster_name"])
                 path = replica["replica_path"]
                 reshard_table(path, tablet_count, driver=driver)
 
-        def _check(tablet_index, values):
+            map_in_parallel(_reshard_replica, replicas)
+
+        def _check_replica_tablet(args):
+            replica, tablet_index, expected_values = args
             import logging
             logger = logging.getLogger()
-            logger.debug("Expected: {0}".format(values))
+            logger.debug("Expected: {0}".format(expected_values))
 
-            for replica in replicas:
-                driver = get_driver(cluster=replica["cluster_name"])
-                path = replica["replica_path"]
-                query = "key, value from [{0}] where [$tablet_index] = {1}". format(path, tablet_index)
-                wait(lambda: select_rows(query, driver=driver) == values)
+            driver = get_driver(cluster=replica["cluster_name"])
+            path = replica["replica_path"]
+            query = "key, value from [{0}] where [$tablet_index] = {1}".format(path, tablet_index)
+            wait(lambda: select_rows(query, driver=driver) == expected_values)
 
         def _switch(new_replica_ids, progress=None):
-            for replica, new_id in zip(replicas, new_replica_ids):
+            def _switch_replica(args):
+                replica, new_id = args
                 driver = get_driver(cluster=replica["cluster_name"])
                 path = replica["replica_path"]
                 sync_unmount_table(path, driver=driver)
@@ -4078,6 +4241,8 @@ class TestChaos(ChaosTestBase):
                 if progress:
                     alter_table(path, replication_progress=progress, driver=driver)
                 sync_mount_table(path, driver=driver)
+
+            map_in_parallel(_switch_replica, zip(replicas, new_replica_ids))
 
         values = [[] for i in range(tablet_count)]
 
@@ -4104,8 +4269,11 @@ class TestChaos(ChaosTestBase):
             logger.debug("Inserting: {0}".format(new_values))
 
             insert_rows(table, new_values)
-            for tablet_index in range(tablet_count):
-                _check(tablet_index, values[tablet_index])
+            map_in_parallel(_check_replica_tablet, [
+                (replica, tablet_index, values[tablet_index])
+                for tablet_index in range(tablet_count)
+                for replica in replicas
+            ])
 
     @authors("ponasenko-rs")
     @pytest.mark.parametrize("mode", ["data/ordered", "ordered/replication_log"])
@@ -4306,7 +4474,12 @@ class TestChaos(ChaosTestBase):
     @pytest.mark.parametrize("tablet_count", [1, 3])
     @pytest.mark.parametrize("mode", ["sync", "async", "async_queue"])
     def test_schema_coexistence(self, schemas, tablet_count, mode):
-        cell_id = self._sync_create_chaos_bundle_and_cell()
+        primary_driver, remote_driver0, _ = self._get_drivers()
+        cell_id, _, _ = map_in_parallel(lambda create_cells: create_cells(), [
+            self._sync_create_chaos_bundle_and_cell,
+            lambda: sync_create_cells(1, driver=primary_driver),
+            lambda: sync_create_cells(1, driver=remote_driver0),
+        ])
 
         enabled = mode != "async_queue"
         replica_mode = "sync" if mode == "sync" else "async"
@@ -4320,7 +4493,6 @@ class TestChaos(ChaosTestBase):
             {"cluster_name": "remote_0", "content_type": "queue", "mode": replica_mode, "enabled": True, "replica_path": "//tmp/rqa"},
         ]
         card_id, replica_ids = self._create_chaos_tables(cell_id, replicas[:3], create_replica_tables=False, sync_replication_era=False)
-        _, remote_driver0, remote_driver1 = self._get_drivers()
 
         create("chaos_replicated_table", "//tmp/crt", attributes={
             "replication_card_id": card_id,
@@ -4334,18 +4506,40 @@ class TestChaos(ChaosTestBase):
                 return [[]] + [[i] for i in range(1, tablet_count)]
 
         schema1, schema2 = self._get_schemas_by_name(schemas)
-        self._create_replica_tables(replicas[:3], replica_ids[:3], schema=schema2, pivot_keys=_create_pivots(schema2))
-
         replica_ids.append(self._create_chaos_table_replica(replicas[3], replication_card_id=card_id, catchup=False))
-        self._create_replica_tables(replicas[3:4], replica_ids[3:4], schema=schema1, pivot_keys=_create_pivots(schema1))
-        self._sync_replication_era(card_id)
+
+        def _create_replica_group(args):
+            group_replicas, group_replica_ids, schema = args
+            self._create_replica_tables(
+                group_replicas,
+                group_replica_ids,
+                create_tablet_cells=False,
+                schema=schema,
+                pivot_keys=_create_pivots(schema),
+            )
+
+        map_in_parallel(_create_replica_group, [
+            (replicas[:3], replica_ids[:3], schema2),
+            (replicas[3:4], replica_ids[3:4], schema1),
+        ])
+
+        # Only this queue's progress is needed to initialize the remaining remote replicas.
+        self._sync_replication_era(card_id, replicas[3:4])
 
         sync_unmount_table("//tmp/rqs", driver=remote_driver0)
-        progress = get("#{0}/@replication_progress".format(replica_ids[3]))
+        progress = get("//tmp/rqs/@replication_progress", driver=remote_driver0)
         replica_ids.append(self._create_chaos_table_replica(replicas[4], replication_card_id=card_id, replication_progress=progress))
         replica_ids.append(self._create_chaos_table_replica(replicas[5], replication_card_id=card_id, replication_progress=progress))
-        sync_mount_table("//tmp/rqs", driver=remote_driver0)
-        self._create_replica_tables(replicas[4:], replica_ids[4:], schema=schema1, pivot_keys=_create_pivots(schema1), replication_progress=progress)
+        self._create_replica_tables(
+            replicas[4:],
+            replica_ids[4:],
+            create_tablet_cells=False,
+            mount_tables=False,
+            schema=schema1,
+            pivot_keys=_create_pivots(schema1),
+            replication_progress=progress,
+        )
+        self._mount_replicas(replicas[3:])
         self._sync_replication_era(card_id)
 
         assert get("//tmp/pd/@tablet_count") == tablet_count
@@ -4381,10 +4575,10 @@ class TestChaos(ChaosTestBase):
         # Force client to update its caches
         if mode != "async_queue":
             alter_table_replica(replica_ids[5], enabled=False)
-            self._sync_alter_replica(card_id, replicas, replica_ids, 5, enabled=True)
+            alter_table_replica(replica_ids[5], enabled=True)
         else:
             alter_table_replica(replica_ids[2], mode="async")
-            self._sync_alter_replica(card_id, replicas, replica_ids, 2, mode="async")
+        self._sync_replication_era(card_id)
 
         def _filter(rows, schema):
             columns = builtins.set([c["name"] for c in schema])
@@ -4638,7 +4832,7 @@ class TestChaos(ChaosTestBase):
         assert get_table_mount_info("//tmp/crt")["upper_cap_bound"][0] == 5
 
     @authors("osidorkin")
-    def test_crt_tablets_info(self):
+    def test_crt_tablets_info(self, native_driver):
         cell_id = self._sync_create_chaos_bundle_and_cell()
         set("//sys/chaos_cell_bundles/c/@metadata_cell_id", cell_id)
 
@@ -4684,7 +4878,7 @@ class TestChaos(ChaosTestBase):
         def _get_safe_trim_row_count(path: str, tablet_index: int):
             results = get_safe_trim_row_count(
                 [(path, tablet_index, ts)],
-                driver=self.native_driver
+                driver=native_driver
             )
             assert len(results) == 1
             return results[0]["value"]
@@ -4701,6 +4895,22 @@ class TestChaos(ChaosTestBase):
         assert len(tablet_infos) == 1
         assert tablet_infos[0]["total_row_count"] == 1
         assert tablet_infos[0]["trimmed_row_count"] == 1
+
+        sync_unmount_table("//tmp/q1")
+        tablet_infos = get_tablet_infos("//tmp/crt", [0])["tablets"]
+        assert len(tablet_infos) == 1
+        assert tablet_infos[0]["total_row_count"] == 1
+        assert tablet_infos[0]["trimmed_row_count"] == 1
+
+        sync_unmount_table("//tmp/q2")
+        message = "No valid answers from replicas"
+        with raises_yt_error(message) as errors:
+            get_tablet_infos("//tmp/crt", [0])
+        aggregate = errors[0].find_matching_error(predicate=lambda error: error.message == message)
+        assert aggregate is not None
+        assert sorted(
+            error["attributes"]["replica_id"] for error in aggregate.simplify()["inner_errors"]
+        ) == sorted(replica_ids[1:])
 
     @authors("sabdenovch")
     def test_chaos_async_hint(self):
@@ -4922,7 +5132,12 @@ class TestChaosSpecial(ChaosTestBase):
 
     @authors("ashishkin")
     def test_chaos_table_remove_column(self):
-        cell_id = self._sync_create_chaos_bundle_and_cell(name="chaos_bundle")
+        _, remote_driver0, remote_driver1 = self._get_drivers()
+        cell_id, _, _ = map_in_parallel(lambda create_cells: create_cells(), [
+            lambda: self._sync_create_chaos_bundle_and_cell(name="chaos_bundle"),
+            lambda: sync_create_cells(1, driver=remote_driver0),
+            lambda: sync_create_cells(1, driver=remote_driver1),
+        ])
         set("//sys/chaos_cell_bundles/chaos_bundle/@metadata_cell_id", cell_id)
 
         # create chaos tables federation
@@ -4948,13 +5163,12 @@ class TestChaosSpecial(ChaosTestBase):
             {"cluster_name": "remote_1", "content_type": "queue", "mode": "async", "enabled": True, "replica_path": "//tmp/q"},
         ]
         replica_ids = self._create_chaos_table_replicas(replicas, table_path="//tmp/crt")
-        self._create_replica_tables(replicas, replica_ids, schema=schema)
+        self._create_replica_tables(replicas, replica_ids, schema=schema, create_tablet_cells=False)
 
-        _, remote_driver0, remote_driver1 = self._get_drivers()
-        _validate_schema(schema, "//tmp/t", driver=remote_driver0)
-        _validate_schema(schema, "//tmp/q", driver=remote_driver0)
-        _validate_schema(schema, "//tmp/t", driver=remote_driver1)
-        _validate_schema(schema, "//tmp/q", driver=remote_driver1)
+        map_in_parallel(
+            lambda replica: _validate_schema(schema, replica["replica_path"], get_driver(cluster=replica["cluster_name"])),
+            replicas,
+        )
 
         card_id = get("//tmp/crt/@replication_card_id")
         self._sync_replication_era(card_id, replicas)
@@ -5001,21 +5215,26 @@ class TestChaosSpecial(ChaosTestBase):
         new_replica_ids = [None] * len(new_replicas)
 
         # create queue replicas
-        for i, r in enumerate(new_replicas):
-            if r["content_type"] == "data":
-                continue
+        queue_indexes = [i for i, replica in enumerate(new_replicas) if replica["content_type"] == "queue"]
+        for i in queue_indexes:
             new_replica_ids[i] = self._create_chaos_table_replica(new_replicas[i], table_path="//tmp/crt")
-            self._create_replica_tables([new_replicas[i]], [new_replica_ids[i]], schema=new_schema)
-            _validate_schema(new_schema, "//tmp/q.new", get_driver(cluster=r["cluster_name"]))
+        self._create_replica_tables(
+            [new_replicas[i] for i in queue_indexes],
+            [new_replica_ids[i] for i in queue_indexes],
+            schema=new_schema,
+            create_tablet_cells=False,
+        )
 
-        def _remove_replica(replica_id, driver):
+        map_in_parallel(
+            lambda replica: _validate_schema(new_schema, replica["replica_path"], get_driver(cluster=replica["cluster_name"])),
+            (new_replicas[i] for i in queue_indexes),
+        )
+
+        def _remove_replica(replica_id, replica_path, driver):
             alter_table_replica(replica_id, enabled=False, driver=driver)
             wait(lambda: get(f"#{replica_id}/@state", driver=driver) == "disabled")
             remove(f"#{replica_id}", driver=driver)
-
-        def _remove_table(path, driver):
-            sync_unmount_table(path, driver=driver)
-            remove(path, driver=driver)
+            remove(replica_path, driver=driver)
 
         def _get_replica_indexes(cluster_name, replicas):
             data_replica_index = -1
@@ -5034,21 +5253,18 @@ class TestChaosSpecial(ChaosTestBase):
             new_replica = new_replicas[data_replica_index]
             driver = get_driver(cluster=cluster_name)
 
-            create(
-                "table",
-                "//tmp/t.new",
-                schema=make_schema(new_schema, unique_keys=True),
-                driver=driver,
-            )
+            table_attributes = {"schema": make_schema(new_schema, unique_keys=True)}
+            self._update_mount_config(table_attributes)
+            create("table", "//tmp/t.new", attributes=table_attributes, driver=driver)
 
             timestamp = generate_timestamp(driver=driver)
             wait(lambda: get(f"//tmp/crt/@replicas/{replica_ids[data_replica_index]}/replication_lag_timestamp") > timestamp)
             sync_unmount_table("//tmp/t", driver=driver)
             merge(
-                in_="//tmp/t",
+                in_="//tmp/t{key,value}",
                 out=f"<output_timestamp={timestamp}>//tmp/t.new",
                 mode="ordered",
-                schema_inference_mode="from_output",
+                spec={"schema_inference_mode": "from_output"},
                 driver=driver
             )
             replication_progress = get("//tmp/t/@replication_progress", driver=driver)
@@ -5066,12 +5282,13 @@ class TestChaosSpecial(ChaosTestBase):
                 driver=driver
             )
             sync_mount_table("//tmp/t.new", driver=driver)
+            _validate_schema(new_schema, "//tmp/t.new", driver=driver)
 
             # remove old replicas and tables
-            for i in (data_replica_index, queue_replica_index):
-                _remove_replica(replica_ids[i], driver)
-            for t in ("//tmp/t", "//tmp/q"):
-                _remove_table(t, driver)
+            map_in_parallel(
+                lambda i: _remove_replica(replica_ids[i], replicas[i]["replica_path"], driver),
+                (data_replica_index, queue_replica_index),
+            )
 
             # check old data is present in new data replica
             _check_read_replica(values0, "//tmp/t.new", driver, new_schema)
@@ -5204,6 +5421,7 @@ class TestChaosSpecialRpcProxy(TestChaosSpecial):
 
 class TestChaosRpcProxy(TestChaos):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 60
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
     NUM_CHAOS_CACHES = 1
@@ -5216,6 +5434,19 @@ class TestChaosRpcProxy(TestChaos):
             "expiration_period": 0,
         },
     }
+
+    @authors("shamteev")
+    def test_pull_rows_requires_root(self):
+        create_user("careless_ai_user")
+        with raises_yt_error("PullRows is only allowed", code=yt_error_codes.AuthorizationErrorCode):
+            pull_rows(
+                "//tmp/nonexistent",
+                replication_progress={
+                    "segments": [{"lower_key": [], "timestamp": 0}],
+                    "upper_key": MAX_KEY,
+                },
+                upstream_replica_id="0-0-0-0",
+                authenticated_user="careless_ai_user")
 
     @authors("savrus")
     def test_in_sync_async_replicas(self):
@@ -5372,6 +5603,80 @@ class TestChaosNativeProxy(ChaosTestBase):
         assert response_parameters["replication_progress"]["segments"][0]["timestamp"] == 0
         assert response_parameters["replication_progress"]["segments"][1]["timestamp"] > 0
 
+    @authors("shamteev")
+    def test_partial_pull_rows_liveness(self):
+        metadata_cell_id = self._sync_create_chaos_bundle_and_cell()
+        set("//sys/chaos_cell_bundles/c/@metadata_cell_id", metadata_cell_id)
+
+        create_tablet_cell_bundle("b")
+        custom_bundle_id = get("//sys/tablet_cell_bundles/b/@id")
+        failed_area_ids = [
+            create_area("failed_area_0", cell_bundle_id=custom_bundle_id),
+            create_area("failed_area_1", cell_bundle_id=custom_bundle_id),
+        ]
+        create_area("healthy_area", cell_bundle_id=custom_bundle_id)
+
+        healthy_cell_ids = sync_create_cells(4, tablet_cell_bundle="b", area="healthy_area")
+        failed_cell_ids = [
+            sync_create_cells(1, tablet_cell_bundle="b", area="failed_area_0")[0],
+            sync_create_cells(1, tablet_cell_bundle="b", area="failed_area_1")[0],
+        ]
+
+        replicas = [
+            {"cluster_name": "primary", "content_type": "data", "mode": "sync", "enabled": True, "replica_path": "//tmp/pds"},
+            {"cluster_name": "primary", "content_type": "queue", "mode": "sync", "enabled": True, "replica_path": "//tmp/pqs0"},
+            {"cluster_name": "primary", "content_type": "queue", "mode": "sync", "enabled": True, "replica_path": "//tmp/pqs1"},
+            {"cluster_name": "primary", "content_type": "data", "mode": "async", "enabled": True, "replica_path": "//tmp/pda"},
+        ]
+
+        card_id, replica_ids = self._create_chaos_tables(
+            metadata_cell_id,
+            replicas,
+            create_tablet_cells=False,
+            create_replica_tables=False,
+            sync_replication_era=False)
+
+        self._create_replica_tables([replicas[0]], [replica_ids[0]], create_tablet_cells=False, mount_tables=False, tablet_cell_bundle="b")
+        sync_mount_table("//tmp/pds", target_cell_ids=[healthy_cell_ids[0]])
+
+        self._create_replica_tables([replicas[1]], [replica_ids[1]], pivot_keys=[[], [1]], create_tablet_cells=False, mount_tables=False, tablet_cell_bundle="b")
+        sync_mount_table("//tmp/pqs0", target_cell_ids=[failed_cell_ids[0], healthy_cell_ids[1]])
+
+        self._create_replica_tables([replicas[2]], [replica_ids[2]], pivot_keys=[[], [1]], create_tablet_cells=False, mount_tables=False, tablet_cell_bundle="b")
+        sync_mount_table("//tmp/pqs1", target_cell_ids=[healthy_cell_ids[2], failed_cell_ids[1]])
+
+        self._create_replica_tables([replicas[3]], [replica_ids[3]], create_tablet_cells=False, mount_tables=False, tablet_cell_bundle="b")
+        set("//tmp/pda/@mount_config", {
+            "replication_tick_period": 100,
+            "table_puller_force_same_cluster_queue": True,
+            "table_puller_max_partial_failures": 2,
+        })
+        sync_mount_table("//tmp/pda", target_cell_ids=[healthy_cell_ids[3]])
+
+        self._sync_replication_era(card_id, replicas)
+
+        timestamp = generate_timestamp()
+        tablet_id = get("//tmp/pda/@tablets/0/tablet_id")
+
+        def _is_caught_up():
+            progress = get(f"#{tablet_id}/orchid/replication_progress")
+            return min(segment["timestamp"] for segment in progress["segments"]) >= timestamp
+
+        wait(_is_caught_up)
+        sync_unmount_table("//tmp/pda")
+
+        rows = [
+            {"key": 0, "value": "0"},
+            {"key": 2, "value": "2"},
+        ]
+        insert_rows("//tmp/pds", rows)
+        timestamp = generate_timestamp()
+
+        with self.CellsDisabled(clusters=["primary"], area_ids=failed_area_ids):
+            sync_mount_table("//tmp/pda", target_cell_ids=[healthy_cell_ids[3]])
+            wait(_is_caught_up)
+            assert_items_equal(lookup_rows("//tmp/pda", [{"key": 0}, {"key": 2}]), rows)
+
     @authors("osidorkin")
     def test_chaos_replica_reconfigure_on_remount(self):
         cell_id = self._sync_create_chaos_bundle_and_cell()
@@ -5495,6 +5800,7 @@ class TestStandaloneChaosCache(ChaosTestBase):
 
     DELTA_DRIVER_CONFIG = {
         "replication_card_cache": deepcopy(REPLICATION_CARD_CACHE_CONFIG),
+        "enable_chaos_lease_transaction_participants": True,
     }
 
     def _create_native_driver(self):
@@ -5502,6 +5808,61 @@ class TestStandaloneChaosCache(ChaosTestBase):
         config["connection_type"] = "native"
         config["api_version"] = 3
         return Driver(config)
+
+    @authors("shamteev")
+    @pytest.mark.parametrize("enable_watching", [True, False])
+    def test_chaos_lease_participant_through_cache(self, enable_watching):
+        assert len(self.Env.configs["chaos_cache"]) == 1
+        cache_config = self.Env.configs["chaos_cache"][0]
+        cache_address = "{}:{}".format(self.Env.yt_config.fqdn, cache_config["rpc_port"])
+
+        card_cell = self._sync_create_chaos_bundle_and_cell(name="cards")
+        lease_cell = self._sync_create_chaos_bundle_and_cell(name="leases")
+        replicas = [
+            {"cluster_name": "primary", "content_type": "data", "mode": "sync", "enabled": True, "replica_path": "//tmp/t"},
+            {"cluster_name": "primary", "content_type": "queue", "mode": "sync", "enabled": True, "replica_path": "//tmp/r0"},
+        ]
+        card_id, _ = self._create_chaos_tables(card_cell, replicas)
+
+        wait(lambda: self._get_chaos_cell_orchid(
+            lease_cell,
+            "/chaos_lease_manager/internal/state") == "enabled")
+        lease_id = create_chaos_lease(lease_cell)
+        self._wait_for_chaos_lease_shortcuts(lease_cell, lease_id)
+
+        driver_config = deepcopy(self.Env.configs["driver"])
+        driver_config["connection_type"] = "native"
+        driver_config["api_version"] = 4
+        driver_config["chaos_lease_cache"] = {
+            "addresses": [cache_address],
+            "enable_watching": enable_watching,
+            "expire_after_successful_update_time": 60000,
+            "expire_after_failed_update_time": 1000,
+            "expire_after_access_time": 60000,
+            "refresh_time": 60000,
+            "expiration_period": 1000,
+        }
+        driver = Driver(driver_config)
+
+        for key in [0, 1]:
+            tx = start_transaction(type="tablet", prerequisite_transaction_ids=[lease_id], driver=driver)
+            insert_rows("//tmp/t", [{"key": key, "value": str(key)}], tx=tx, driver=driver)
+            commit_transaction(tx, driver=driver)
+            assert lookup_rows("//tmp/t", [{"key": key}]) == [{"key": key, "value": str(key)}]
+
+        remove(f"#{lease_id}")
+        if not enable_watching:
+            wait(lambda: lease_id not in self._get_chaos_cell_orchid(
+                lease_cell,
+                "/coordinator_manager/shortcuts"))
+        tx = start_transaction(type="tablet", prerequisite_transaction_ids=[lease_id], driver=driver)
+        insert_rows("//tmp/t", [{"key": 2, "value": "2"}], tx=tx, driver=driver)
+        with raises_yt_error("No such chaos lease|No such chaos object|Shortcut for chaos lease is not found"):
+            commit_transaction(tx, driver=driver)
+        assert lookup_rows("//tmp/t", [{"key": 2}]) == []
+        wait(lambda: not self._get_chaos_cell_orchid(
+            card_cell,
+            f"/coordinator_manager/shortcuts/{card_id}/alive_transaction_ids"))
 
     @authors("shamteev")
     def test_replication_card_cache_hit(self):
@@ -5812,7 +6173,7 @@ class TestChaosMetaCluster(ChaosTestBase):
     ENABLE_MULTIDAEMON = True
     NUM_REMOTE_CLUSTERS = 3
     NUM_CHAOS_NODES = 2
-    NUM_TEST_PARTITIONS = 3
+    NUM_TEST_PARTITIONS = 10
 
     DELTA_CHAOS_NODE_CONFIG = {
         "chaos_node": {
@@ -5865,6 +6226,8 @@ class TestChaosMetaCluster(ChaosTestBase):
         meta_cluster_names = [cluster_names[0]]
 
         cell_id = self._sync_create_chaos_bundle_and_cell(peer_cluster_names=peer_cluster_names, meta_cluster_names=meta_cluster_names)
+
+        self._sync_chaos_cell_peers(cell_id, peer_cluster_names)
 
         card_id = create_replication_card(chaos_cell_id=cell_id)
         replicas = [
@@ -5984,6 +6347,7 @@ class TestChaosMetaCluster(ChaosTestBase):
         _, _, remote_driver1, remote_driver2 = self._get_drivers()
 
         lease_id = create_chaos_lease(alpha_cell)
+        self._wait_for_chaos_lease_shortcuts(alpha_cell, lease_id, driver=remote_driver1)
         tx = start_transaction(type="tablet", prerequisite_transaction_ids=[lease_id])
 
         values = [{"key": 0, "value": "0"}]
@@ -6001,7 +6365,7 @@ class TestChaosMetaCluster(ChaosTestBase):
         values = [{"key": 1, "value": "0"}]
         insert_rows("//tmp/t", values, tx=tx)
 
-        with raises_yt_error("Shortcut for chaos lease is not found"):
+        with raises_yt_error("No such chaos lease|Shortcut for chaos lease is not found"):
             commit_transaction(tx)
 
     @authors("osidorkin")
@@ -6024,6 +6388,7 @@ class TestChaosMetaCluster(ChaosTestBase):
         self._create_chaos_tables(alpha_cell, replicas1)
 
         lease_id = create_chaos_lease(alpha_cell)
+        self._wait_for_chaos_lease_shortcuts(alpha_cell, lease_id, driver=self._get_drivers()[-2])
         tx = start_transaction(type="tablet", prerequisite_transaction_ids=[lease_id])
 
         values = [{"key": 0, "value": "0"}]
@@ -6060,6 +6425,7 @@ class TestChaosMetaCluster(ChaosTestBase):
 
         wait(lambda: lease_id in _get_shortcuts(alpha_cell))
         wait(lambda: lease_id in _get_shortcuts(beta_cell))
+        self._wait_for_chaos_lease_shortcuts(alpha_cell, lease_id, driver=drivers[alpha_cell])
 
         cluster_names = self.get_cluster_names()
         new_coordinator_cell = self._sync_create_chaos_cell(
@@ -6322,6 +6688,16 @@ class TestChaosMetaCluster(ChaosTestBase):
         )
         wait(lambda: exists(migrated_card_path, driver=drivers[-1]))
 
+        def _all_granted(cell, driver):
+            migrated_card_coordinators_path = "{0}/chaos_manager/replication_cards/{1}/coordinators".format(
+                self._get_chaos_cell_orchid_path(cell, driver=driver), card_id
+            )
+            coordinators = get(migrated_card_coordinators_path, driver=driver)
+            granted_coordinators = [coordinator for coordinator in coordinators.values() if coordinator == "granted"]
+            return len(granted_coordinators) == len(cells)
+
+        wait(lambda: _all_granted(cells[1], drivers[-1]))
+
         self._sync_replication_era(card_id, replicas)
 
         values = [{"key": 0, "value": "0"}]
@@ -6333,6 +6709,7 @@ class TestChaosMetaCluster(ChaosTestBase):
         wait(lambda: get("{0}/state".format(migration_path), driver=drivers[-2]) == "normal")
         wait(_migrated(migrated_card_path, origin=False, driver=drivers[-1]))
         wait(lambda: not exists(migrated_card_path, driver=drivers[-1]))
+        wait(lambda: _all_granted(cells[0], drivers[-2]))
 
         self._sync_replication_era(card_id, replicas)
 
@@ -6621,6 +6998,86 @@ class TestChaosMetaCluster(ChaosTestBase):
         with self.CellsDisabled(clusters=cluster_names[-2:-1], area_ids=[area_id]):
             wait(lambda: get(f"//sys/chaos_cells/{alpha_cell}/@health", driver=remote_driver1) == "failed")
             wait(lambda: get(f"//sys/chaos_cells/{alpha_cell}/@health", driver=remote_driver2) == "good")
+
+
+##################################################################
+
+
+class TestAlienCellSynchronizer(ChaosTestBase):
+    ENABLE_MULTIDAEMON = True
+    NUM_REMOTE_CLUSTERS = 2
+    NUM_NODES = 3
+    NUM_NODES_PRIMARY = 0
+    NUM_CHAOS_NODES = 1
+    NUM_CHAOS_NODES_REMOTE_0 = 1
+    NUM_CHAOS_NODES_REMOTE_1 = 2
+
+    @authors("shamteev")
+    def test_alien_cell_sync_does_not_wait_for_other_cluster(self):
+        alpha_cluster = "remote_0"
+        beta_cluster = "remote_1"
+        primary_driver = get_driver(cluster="primary")
+        set("//sys/@config/chaos_manager/alien_cell_synchronizer/enable_per_cluster_sync", True, driver=primary_driver)
+        create_chaos_cell_bundle(
+            "c",
+            peer_cluster_names=[alpha_cluster],
+            meta_cluster_names=["primary", beta_cluster],
+            independent_peers=False)
+        self._sync_create_chaos_cell(
+            name="c",
+            peer_cluster_names=[alpha_cluster],
+            meta_cluster_names=["primary", beta_cluster],
+            align_cell_tags=True)
+
+        beta_driver = get_driver(cluster=beta_cluster)
+        nodes = ls("//sys/chaos_nodes", driver=beta_driver)
+        set(f"//sys/chaos_nodes/{nodes[0]}/@user_tags", ["custom"], driver=beta_driver)
+
+        create_chaos_area(
+            "beta",
+            "c",
+            peer_cluster_names=[beta_cluster],
+            meta_cluster_names=["primary", alpha_cluster])
+        beta_area_id = get("//sys/chaos_cell_bundles/c/@areas/beta/id", driver=beta_driver)
+        set(f"#{beta_area_id}/@node_tag_filter", "custom", driver=beta_driver)
+        beta_cell = self._sync_create_chaos_cell(
+            name="c",
+            peer_cluster_names=[beta_cluster],
+            meta_cluster_names=["primary", alpha_cluster],
+            area="beta")
+        wait(lambda: get(f"#{beta_cell}/@peers", driver=beta_driver)[0].get("address") == nodes[0])
+        wait(lambda: get(f"#{beta_cell}/@peers", driver=primary_driver)[0].get("address") == nodes[0])
+
+        with Restarter(self.remote_envs[0], MASTERS_SERVICE):
+            set(f"#{beta_area_id}/@node_tag_filter", "!custom", driver=beta_driver)
+            wait(lambda: get(f"#{beta_cell}/@peers", driver=beta_driver)[0].get("address") == nodes[1])
+            wait(
+                lambda: get(f"#{beta_cell}/@peers", driver=primary_driver)[0].get("address")
+                == get(f"#{beta_cell}/@peers", driver=beta_driver)[0].get("address")
+                == nodes[1],
+                timeout=15)
+
+    @authors("shamteev")
+    def test_metadata_cluster_expires_without_sync(self):
+        primary_driver = get_driver(cluster="primary")
+        set("//sys/@config/chaos_manager/alien_cell_synchronizer/sync_period", 500, driver=primary_driver)
+        set("//sys/@config/chaos_manager/alien_cell_synchronizer/full_sync_period", 2000, driver=primary_driver)
+        set("//sys/@config/chaos_manager/alien_cell_synchronizer/enable_per_cluster_sync", True, driver=primary_driver)
+
+        cell_id = self._sync_create_chaos_bundle_and_cell(
+            name="c",
+            peer_cluster_names=["remote_0"],
+            meta_cluster_names=["primary"])
+        metadata_cell_path = "//sys/chaos_cell_bundles/c/@metadata_cell_id"
+        set(metadata_cell_path, cell_id, driver=primary_driver)
+        wait(lambda: exists(metadata_cell_path, driver=primary_driver))
+        assert get(metadata_cell_path, driver=primary_driver) == cell_id
+
+        with Restarter(self.remote_envs[0], MASTERS_SERVICE):
+            wait(lambda: not exists(metadata_cell_path, driver=primary_driver), timeout=15)
+
+        wait(lambda: exists(metadata_cell_path, driver=primary_driver), timeout=30)
+        assert get(metadata_cell_path, driver=primary_driver) == cell_id
 
 
 ##################################################################
@@ -7071,8 +7528,71 @@ class TestChaosSingleCluster(ChaosTestBase):
 
     ENABLE_MULTIDAEMON = True
 
+    DELTA_DRIVER_CONFIG = {
+        "enable_chaos_lease_transaction_participants": True,
+    }
+
     NUM_REMOTE_CLUSTERS = 0
     NUM_CHAOS_NODES = 1
+
+    @authors("dtorilov")
+    @pytest.mark.parametrize("ordered", [False, True])
+    @pytest.mark.parametrize("upper_timestamp", [0, 2])
+    def test_pull_rows_without_replication_progress(self, ordered, upper_timestamp):
+        sync_create_cells(1)
+        if ordered:
+            self._create_ordered_table("//tmp/t")
+        else:
+            self._create_sorted_table("//tmp/t")
+        sync_mount_table("//tmp/t")
+
+        tablet_id = get("//tmp/t/@tablets/0/tablet_id")
+        assert get(f"#{tablet_id}/orchid/upstream_replica_id") == "0-0-0-0"
+        assert isinstance(get(f"#{tablet_id}/orchid/replication_progress"), yson.YsonEntity)
+
+        rows = [{"key": 0, "value": "0"}]
+        insert_rows("//tmp/t", rows)
+
+        # Matching null replica IDs must not allow dereferencing missing tablet progress.
+        with raises_yt_error("replication progress is missing"):
+            pull_rows(
+                "//tmp/t",
+                upstream_replica_id="0-0-0-0",
+                replication_progress={
+                    "segments": [{"lower_key": [0], "timestamp": 1}],
+                    "upper_key": [1],
+                },
+                upper_timestamp=upper_timestamp,
+                timeout=10000)
+
+        assert select_rows("key, value from [//tmp/t]") == rows
+
+    @authors("shamteev")
+    @pytest.mark.parametrize("lease_count", [1, 2])
+    def test_chaos_lease_from_another_bundle(self, lease_count):
+        card_cell = self._sync_create_chaos_bundle_and_cell(name="cards")
+        lease_cell = self._sync_create_chaos_bundle_and_cell(name="leases", align_cell_tags=True)
+
+        replicas = [
+            {"cluster_name": "primary", "content_type": "data", "mode": "sync", "enabled": True, "replica_path": "//tmp/t"},
+            {"cluster_name": "primary", "content_type": "queue", "mode": "sync", "enabled": True, "replica_path": "//tmp/r0"},
+        ]
+        self._create_chaos_tables(card_cell, replicas)
+
+        wait(lambda: self._get_chaos_cell_orchid(
+            lease_cell,
+            "/chaos_lease_manager/internal/state") == "enabled")
+        lease_ids = [create_chaos_lease(lease_cell) for _ in range(lease_count)]
+
+        for lease_id in lease_ids:
+            self._wait_for_chaos_lease_shortcuts(lease_cell, lease_id)
+
+        tx = start_transaction(type="tablet", prerequisite_transaction_ids=lease_ids)
+        values = [{"key": 0, "value": "0"}]
+        insert_rows("//tmp/t", values, tx=tx)
+        commit_transaction(tx)
+
+        assert lookup_rows("//tmp/t", [{"key": 0}]) == values
 
     @authors("osidorkin")
     def test_multiple_chaos_slots_on_single_node(self):
@@ -7469,3 +7989,47 @@ class TestChaosWriteRetries(WriteRetriesBase, ChaosTestBase):
             [{"key": 10 * i + 1} for i in range(self.cell_count)],
             replica_consistency="sync",
             driver=self._get_data_driver()) == rows
+
+
+##################################################################
+
+
+class TestCellBundleRefCountersWithBranchedNodes(ChaosTestBase):
+    ENABLE_MULTIDAEMON = True
+    NUM_REMOTE_CLUSTERS = 0
+
+    # Check master invariants (in particular, cell bundle ref counters) after each mutation.
+    DELTA_MASTER_CONFIG = {
+        "hydra_manager": {
+            "invariants_check_probability": 1.0,
+        },
+    }
+
+    @authors("babenko")
+    def test_tablet_cell_bundle(self):
+        create_tablet_cell_bundle("b")
+        self._create_sorted_table("//tmp/t", tablet_cell_bundle="b")
+
+        tx = start_transaction()
+        lock("//tmp/t", mode="snapshot", tx=tx)
+        assert get("//tmp/t/@tablet_cell_bundle", tx=tx) == "b"
+        # Run more mutations while the table is branched.
+        set("//tmp/t/@foo", "bar")
+        abort_transaction(tx)
+
+        remove("//tmp/t")
+        remove_tablet_cell_bundle("b")
+        wait(lambda: not exists("//sys/tablet_cell_bundles/b"))
+
+    @authors("babenko")
+    def test_chaos_cell_bundle(self):
+        cell_id = self._sync_create_chaos_bundle_and_cell(name="chaos_bundle")
+        set("//sys/chaos_cell_bundles/chaos_bundle/@metadata_cell_id", cell_id)
+        create("chaos_replicated_table", "//tmp/crt", attributes={"chaos_cell_bundle": "chaos_bundle"})
+
+        tx = start_transaction()
+        lock("//tmp/crt", mode="snapshot", tx=tx)
+        assert get("//tmp/crt/@chaos_cell_bundle", tx=tx) == "chaos_bundle"
+        # Run more mutations while the table is branched.
+        set("//tmp/crt/@foo", "bar")
+        abort_transaction(tx)

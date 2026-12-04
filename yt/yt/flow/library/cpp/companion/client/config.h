@@ -57,6 +57,7 @@ DEFINE_REFCOUNTED_TYPE(TCompanionConfig);
 struct TCompanionExecutionConfig
     : public TCompanionConfig
 {
+    ECompanionTransport Transport;
     std::string ClusterUrl;
     NYPath::TYPath PipelinePath;
     TCompanionMonitoringConfigPtr Monitoring;

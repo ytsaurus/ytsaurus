@@ -202,7 +202,7 @@ A component responsible for creating and maintaining the current sizes of all (o
 
 ### Companion {#companion}
 
-A separate process launched on the same host as the [worker](#worker) and executing user code in [Python](../../../flow/python/getting-started.md), [Go](../../../flow/go/getting-started.md), [Java or Kotlin](../../../flow/java/getting-started.md), or C++. It interacts with the [worker](#worker) via gRPC. It runs [computations](#computation) outside the worker process, including non-C++ implementations and C++ code through the [C++ companion](../../../flow/concepts/companion.md#cpp-companion).
+A separate process launched on the same host as the [worker](#worker) and executing user code in [Python](../../../flow/python/getting-started.md), [Go](../../../flow/go/getting-started.md), [Java or Kotlin](../../../flow/java/getting-started.md), or C++. It runs [computations](#computation) outside the worker process, including non-C++ implementations and C++ code through the [C++ companion](../../../flow/concepts/companion.md#cpp-companion). C++ companions communicate with the worker over YT RPC. Python, Go, and JVM companions use gRPC.
 
 For more details, see the [Companion](../../../flow/concepts/companion.md) section.
 
@@ -219,6 +219,8 @@ For each message in Flow, the following timestamps can be used:
 - [StabilizedEventTimestamp](../../../flow/concepts/ordering.md#stabilized-event-timestamp) — a timestamp computed based on `AlignmentTimestamp`; it’s used as a non-decreasing approximation of `EventTimestamp` across the message stream (with a matching set of [keys](#key) in the [lineage](#lineage)).
 
 The first three timestamps are stored in the message itself, while `StabilizedEventTimestamp` is computed on the fly when needed.
+
+`EventTimestamp`, `SystemTimestamp`, and `AlignmentTimestamp` must be greater than zero and must not exceed `4102444800` seconds (2100-01-01T00:00:00Z). A message with any of these timestamps out of range is rejected when it is created, and the job fails. This also applies to source streams: reading a queue record that produces a Flow message fails if the record's write timestamp exceeds this bound, or if its create timestamp exceeds it and is used as `EventTimestamp`, that is, Flow queue metadata does not override it.
 
 [Watermark](../../../flow/concepts/watermarks.md) is a timestamp indicating that the system no longer expects older events to arrive. Each stream in the system maintains current `SystemWatermark` and `EventWatermark` values.
 
@@ -246,7 +248,7 @@ This section describes the pipeline lifecycle operations: from configuring it vi
 
 Any pipeline running on Flow is a combination of two YSON configs called `Spec` and `DynamicSpec`.
 
-- `Spec` — defines the pipeline’s static properties, its topology, node properties, connections between them, object types, etc. You can change the static spec only if the pipeline is stopped.
+- `Spec` — defines the pipeline’s static properties, its topology, node properties, connections between them, object types, etc. You can change the static spec only if the pipeline is stopped, or with a forced update that restarts the running jobs with the new spec without a drain (see [set-pipeline-spec](../../../flow/tools/cli.md)).
 - `DynamicSpec` — defines the pipeline’s dynamic properties.
 
 Accordingly, the specs contain the properties of all system components, both from the user layer (for example, the list of [computations](#computation) and the [stream](#stream) schemas between them) and from the system-level settings (compression codecs in system tables, buffer sizes, etc.).
@@ -336,4 +338,4 @@ It’s a synonym for the term “stage”{% if audience == "internal" %} — thi
 - [Stateful processing](../../../flow/concepts/stateful.md)
 - [Connectors](../../../flow/connectors/about.md)
 
-[*static_spec_upd]: You can change it only if the pipeline is stopped.
+[*static_spec_upd]: You can change it only if the pipeline is stopped, or with a forced update that restarts the running jobs without a drain.

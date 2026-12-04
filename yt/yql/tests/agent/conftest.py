@@ -1,5 +1,6 @@
 from conftest_lib.conftest_queries import *  # noqa
-from conftest_lib.conftest_queries import QueryTracker, update_query_tracker_environment
+from conftest_lib.conftest_queries import (
+    QueryTracker, build_query_tracker_config, update_query_tracker_environment)
 
 from common import merge_old_dynconfig_into_new_static
 
@@ -154,8 +155,6 @@ def build_yql_agent_config(cls):
             raise YtError("YQL_QTWORKER and YQL_SUBPROCESS_COUNT cannot be set together")
         config["enable_qtworker"] = True
         config["qtworker_path"] = yatest.common.binary_path("yt/yql/tools/qtworker/qtworker")
-        config["qtworker_worker_conf"] = yatest.common.source_path("yt/yql/cfg/tests/worker.conf")
-        config["qtworker_fs_conf"] = yatest.common.source_path("yt/yql/cfg/tests/fs.conf")
         config["qtworker_gateways_conf"] = yatest.common.source_path(
             "yt/yql/cfg/tests/gateways.conf")
         config["qtworker_udf_resolver_path"] = yatest.common.binary_path(
@@ -206,7 +205,8 @@ def yql_env(request):
         agent.yql_agent.run()
 
         qt = stack.enter_context(QueryTracker(cls.Env, getattr(cls, "NUM_QUERY_TRACKERS", 1),
-                                              dedicated_tablet_cell_bundle=QT_STATE_BUNDLE))
+                                              dedicated_tablet_cell_bundle=QT_STATE_BUNDLE,
+                                              config=build_query_tracker_config(cls)))
         update_query_tracker_environment(cls, qt)
 
         # Block on the agent only now; its init() probe query needs the query-tracker up.

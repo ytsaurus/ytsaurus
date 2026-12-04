@@ -1,3 +1,5 @@
+#include <yt/yt/flow/library/cpp/common/unittests/mock/resource.h>
+
 #include <yt/yt/core/test_framework/framework.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
 
@@ -5,12 +7,15 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
+#include <yt/yt/flow/library/cpp/common/watermark_history.h>
 #include <yt/yt/flow/library/cpp/computation/controller_base.h>
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
+#include <yt/yt/flow/library/cpp/connectors/random/source.h>
 #include <yt/yt/flow/library/cpp/controller/config.h>
 #include <yt/yt/flow/library/cpp/controller/job_balancer.h>
 #include <yt/yt/flow/library/cpp/controller/job_balancer_common.h>
 #include <yt/yt/flow/library/cpp/controller/job_manager.h>
+#include <yt/yt/flow/library/cpp/controller/resource_instances.h>
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
@@ -19,9 +24,12 @@
 #include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/core/concurrency/fair_share_thread_pool.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <util/system/type_name.h>
 
 #include <cmath>
+#include <functional>
 
 namespace NYT::NFlow::NController {
 namespace {
@@ -64,19 +72,20 @@ DECLARE_REFCOUNTED_CLASS(TSimpleResource);
 // Minimal registered resource: the job manager instantiates a resource controller for every
 // resource in the spec, so the specs built by these tests must name a registered class.
 class TSimpleResource
-    : public IResource
+    : public TResourceMockBase
 {
 public:
+    static TWeakPtr<TSimpleResource> LastCreated;
+
     TSimpleResource(TResourceContextPtr /*context*/, TDynamicResourceContextPtr /*dynamicContext*/)
-    { }
+    {
+        LastCreated = MakeWeak(this);
+    }
 
     TFuture<void> Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/) override
     {
         return OKFuture;
     }
-
-    void Reconfigure(const TDynamicResourceContextPtr& /*dynamicContext*/) override
-    { }
 
     TResourceRevisionState GetRevisionState() const override
     {
@@ -94,6 +103,8 @@ public:
     }
 };
 
+TWeakPtr<TSimpleResource> TSimpleResource::LastCreated;
+
 DEFINE_REFCOUNTED_TYPE(TSimpleResource);
 
 YT_FLOW_DEFINE_RESOURCE(TSimpleResource);
@@ -106,21 +117,46 @@ static TResourceSpecPtr MakeSimpleResourceSpec()
 }
 
 class TCapturingResourceController
-    : public IResourceController
+    : public TNullResourceController
 {
 public:
+    static THashMap<std::string, TWorkerStatusPtr> WorkerStatuses;
+    static std::optional<i64> PublishedRevisionId;
+    static TFuture<void> Discovery;
+    static std::optional<std::string> TargetSpec;
+    static i64 TargetRevisionId;
+
+    static TWeakPtr<TCapturingResourceController> LastCreated;
+    static THashMap<TResourceId, TWeakPtr<TCapturingResourceController>> Created;
+
     TCapturingResourceController(
-        TResourceControllerContextPtr /*context*/,
-        TDynamicResourceControllerContextPtr /*dynamicContext*/)
-    { }
+        TResourceControllerContextPtr context,
+        TDynamicResourceControllerContextPtr dynamicContext)
+        : TNullResourceController(context, std::move(dynamicContext))
+    {
+        LastCreated = MakeWeak(this);
+        Created[context->ResourceId] = MakeWeak(this);
+    }
 
     void Init(IInitContextPtr /*initContext*/) override
     { }
 
+    TFuture<void> GetPreparingFuture() override
+    {
+        return Discovery;
+    }
+
     TResourceRevisionPtr BuildTargetRevision() override
     {
+        auto result = Discovery.TryGet();
+        THROW_ERROR_EXCEPTION_UNLESS(result, "Resource discovery is pending");
+        result->ThrowOnError();
+        if (!TargetSpec) {
+            return nullptr;
+        }
         auto revision = New<TResourceRevision>();
-        revision->Spec = NYTree::ConvertToNode("target");
+        revision->RevisionId = TargetRevisionId;
+        revision->Spec = NYTree::ConvertToNode(*TargetSpec);
         return revision;
     }
 
@@ -142,10 +178,10 @@ public:
     {
         WorkerStatuses.clear();
         PublishedRevisionId.reset();
+        Discovery = OKFuture;
+        TargetSpec = "target";
+        TargetRevisionId = 123;
     }
-
-    static THashMap<std::string, TWorkerStatusPtr> WorkerStatuses;
-    static std::optional<i64> PublishedRevisionId;
 
 protected:
     TParametersPtr GetParametersBase() const override
@@ -159,8 +195,13 @@ protected:
     }
 };
 
+TWeakPtr<TCapturingResourceController> TCapturingResourceController::LastCreated;
+THashMap<TResourceId, TWeakPtr<TCapturingResourceController>> TCapturingResourceController::Created;
 THashMap<std::string, TWorkerStatusPtr> TCapturingResourceController::WorkerStatuses;
 std::optional<i64> TCapturingResourceController::PublishedRevisionId;
+TFuture<void> TCapturingResourceController::Discovery;
+std::optional<std::string> TCapturingResourceController::TargetSpec;
+i64 TCapturingResourceController::TargetRevisionId = 123;
 
 class TCapturingResource
     : public TSimpleResource
@@ -185,35 +226,43 @@ YT_FLOW_DEFINE_COMPUTATION(TSimpleComputation);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TThrowingTraverseComputationController
-    : public TTransformComputation::TComputationController
+class TFailingFutureSourceController
+    : public TRandomSourceController
 {
-    using TTransformComputation::TComputationController::TComputationController;
+public:
+    using TRandomSourceController::TRandomSourceController;
 
-    TProcessPartitionTraverseDataResultPtr ProcessPartitionTraverseData(
-        const THashMap<TPartitionId, TNodeTraverseDataPtr>& /*traverseData*/,
-        const TNodeTraverseDataPtr& /*currentTraverseData*/,
-        const TFlowViewPtr& /*flowView*/) override
+    inline static TWeakPtr<TFailingFutureSourceController> LastInitialized;
+    bool FailListing = false;
+    TErrorOr<TFutureStreamInflight> FutureInflight = TError("Injected source progress failure");
+
+    void Init(IInitContextPtr context) override
     {
-        THROW_ERROR_EXCEPTION("Injected traverse failure");
+        TRandomSourceController::Init(std::move(context));
+        LastInitialized = MakeWeak(this);
+    }
+
+    std::optional<TSourceObservation> ObservePartitions(const THashSet<TKey>& ownedKeys) override
+    {
+        THROW_ERROR_EXCEPTION_IF(FailListing, "Injected source listing failure");
+        return TRandomSourceController::ObservePartitions(ownedKeys);
+    }
+
+    std::optional<TFutureStreamInflight> GetFutureInflight() override
+    {
+        return FutureInflight.ValueOrThrow();
     }
 };
 
-struct TBrokenTraverseComputation
-    : public TTransformComputation
+class TFailingFutureSource
+    : public TRandomSource
 {
-    using TTransformComputation::TTransformComputation;
-    using TComputationController = TThrowingTraverseComputationController;
-
-    std::vector<TMessage> DoTransform(const std::vector<TMessage>& /*messages*/)
-    {
-        return {};
-    }
+public:
+    using TRandomSource::TRandomSource;
+    using TSourceController = TFailingFutureSourceController;
 };
 
-DEFINE_REFCOUNTED_TYPE(TBrokenTraverseComputation);
-
-YT_FLOW_DEFINE_COMPUTATION(TBrokenTraverseComputation);
+YT_FLOW_DEFINE_SOURCE(TFailingFutureSource);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -301,6 +350,7 @@ public:
 
     void SetUp() override
     {
+        TCapturingResourceController::Reset();
         Reset();
     }
 
@@ -325,6 +375,127 @@ std::vector<typename TMap::mapped_type> MapValues(const TMap& map)
         values.push_back(value);
     }
     return values;
+}
+
+TEST_F(TJobManagerTest, LocalResourceStopsComputationControllerWithoutRetainingIt)
+{
+    auto spec = New<TPipelineSpec>();
+    spec->Resources[TResourceId("resource")] = MakeSimpleResourceSpec();
+    auto computation = CreateGenericComputationSpec<TSimpleComputation>();
+    auto requirement = New<TResourceDescription>();
+    requirement->Controller = true;
+    computation->RequiredResourceIds[TResourceId("resource")] = requirement;
+    spec->Computations[TComputationId("computation")] = computation;
+    spec->Streams[TStreamId("input")] = New<TStreamSpec>();
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    auto resource = TSimpleResource::LastCreated.Lock();
+    IControllerLifecyclePtr controller = GetOrCrash(JobManager->GetComputationControllers(), TComputationId("computation"));
+    ASSERT_TRUE(resource);
+    EXPECT_FALSE(JobManager->GetStatus());
+    resource->Stop(TError(TErrorCode(12345), "Fatal local resource failure"));
+    ASSERT_TRUE(controller->GetStatus());
+    EXPECT_TRUE(controller->GetStatus().value().FindMatching(TErrorCode(12345)));
+    ASSERT_TRUE(JobManager->GetStatus());
+    EXPECT_THROW_WITH_SUBSTRING(JobManager->GetStatus()->ThrowOnError(), "Fatal local resource failure");
+    auto weakController = MakeWeak(controller);
+    controller.Reset();
+    JobManager.Reset();
+    EXPECT_TRUE(weakController.IsExpired());
+}
+
+TEST_F(TJobManagerTest, GetStatusReportsStoppedComputationController)
+{
+    auto spec = New<TPipelineSpec>();
+    spec->Computations[TComputationId("computation")] = CreateGenericComputationSpec<TSimpleComputation>();
+    spec->Streams[TStreamId("input")] = New<TStreamSpec>();
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    auto controller = GetOrCrash(JobManager->GetComputationControllers(), TComputationId("computation"));
+    EXPECT_FALSE(controller->GetStatus());
+
+    controller->Stop(TError(TErrorCode(12345), "Fatal computation controller failure"));
+    controller->Stop();
+
+    auto error = controller->GetStatus();
+    ASSERT_TRUE(error);
+    EXPECT_TRUE(error->FindMatching(TErrorCode(12345)));
+    ASSERT_TRUE(JobManager->GetStatus());
+    EXPECT_THROW_WITH_SUBSTRING(JobManager->GetStatus()->ThrowOnError(), "Fatal computation controller failure");
+}
+
+TEST_F(TJobManagerTest, ComputationControllerReconfigureContainsFailure)
+{
+    auto spec = New<TPipelineSpec>();
+    spec->Computations[TComputationId("computation")] = CreateGenericComputationSpec<TSimpleComputation>();
+    spec->Streams[TStreamId("input")] = New<TStreamSpec>();
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    auto controller = GetOrCrash(JobManager->GetComputationControllers(), TComputationId("computation"));
+    int reconfigureCount = 0;
+    controller->SubscribeReconfigured(BIND([&] (const TDynamicComputationControllerContextPtr&) {
+        ++reconfigureCount;
+        THROW_ERROR_EXCEPTION(TErrorCode(12344 + reconfigureCount), "Fatal computation controller reconfiguration");
+    }));
+    EXPECT_NO_THROW(JobManager->Reconfigure(New<TDynamicPipelineSpec>()));
+    ASSERT_TRUE(JobManager->GetStatus());
+    EXPECT_THROW_WITH_SUBSTRING(JobManager->GetStatus()->ThrowOnError(), "Fatal computation controller reconfiguration");
+    auto dynamicContext = New<TDynamicComputationControllerContext>();
+    dynamicContext->DynamicComputationSpec = New<TDynamicComputationSpec>();
+    EXPECT_NO_THROW(controller->Reconfigure(dynamicContext));
+    EXPECT_EQ(reconfigureCount, 2);
+    EXPECT_TRUE(controller->GetStatus().value().FindMatching(TErrorCode(12345)));
+}
+
+TEST_F(TJobManagerTest, GetStatusReportsStoppedResourceController)
+{
+    auto spec = New<TPipelineSpec>();
+    spec->Resources[TResourceId("resource")] = MakeCapturingResourceSpec();
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    EXPECT_FALSE(JobManager->GetStatus());
+    auto controller = TCapturingResourceController::LastCreated.Lock();
+    ASSERT_TRUE(controller);
+    controller->Stop(TError(TErrorCode(12345), "Fatal resource controller failure"));
+    controller->Stop(TError(TErrorCode(12346), "Later failure"));
+    ASSERT_TRUE(JobManager->GetStatus());
+    EXPECT_THROW_WITH_SUBSTRING(JobManager->GetStatus()->ThrowOnError(), "Fatal resource controller failure");
+    ASSERT_TRUE(controller->GetStatus());
+    EXPECT_TRUE(controller->GetStatus().value().FindMatching(TErrorCode(12345)));
+    EXPECT_FALSE(controller->GetStatus().value().FindMatching(TErrorCode(12346)));
+}
+
+TEST_F(TJobManagerTest, ResourceControllerReconfigureContainsFailure)
+{
+    auto spec = New<TPipelineSpec>();
+    spec->Resources[TResourceId("resource")] = MakeCapturingResourceSpec();
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    auto controller = TCapturingResourceController::LastCreated.Lock();
+    controller->SubscribeReconfigured(BIND([] (const TDynamicResourceControllerContextPtr&) {
+        THROW_ERROR_EXCEPTION("Fatal controller reconfiguration");
+    }));
+    auto dynamicSpec = New<TDynamicPipelineSpec>();
+    dynamicSpec->Resources[TResourceId("resource")] = New<TDynamicResourceSpec>();
+    dynamicSpec->Resources[TResourceId("resource")]->FileProviderDiscoverPeriod = TDuration::Seconds(42);
+    EXPECT_NO_THROW(JobManager->Reconfigure(dynamicSpec));
+    ASSERT_TRUE(JobManager->GetStatus());
+    EXPECT_THROW_WITH_SUBSTRING(JobManager->GetStatus()->ThrowOnError(), "Fatal controller reconfiguration");
+}
+
+TEST_F(TJobManagerTest, ResourceControllerDependenciesDoNotRetainConsumers)
+{
+    auto spec = New<TPipelineSpec>();
+    spec->Resources[TResourceId("root")] = MakeCapturingResourceSpec();
+    spec->Resources[TResourceId("child")] = MakeCapturingResourceSpec();
+    GetOrCrash(spec->Resources, TResourceId("child"))->Dependencies[TResourceId("root")] = New<TResourceDescription>();
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    auto root = GetOrCrash(TCapturingResourceController::Created, TResourceId("root")).Lock();
+    auto child = GetOrCrash(TCapturingResourceController::Created, TResourceId("child")).Lock();
+    ASSERT_TRUE(root);
+    ASSERT_TRUE(child);
+    root->Stop(TError(TErrorCode(12345), "Parent controller failure"));
+    ASSERT_TRUE(child->GetStatus());
+    EXPECT_TRUE(child->GetStatus().value().FindMatching(TErrorCode(12345)));
+    auto weakChild = MakeWeak(child);
+    child.Reset();
+    JobManager.Reset();
+    EXPECT_TRUE(weakChild.IsExpired());
 }
 
 TEST_F(TJobManagerTest, ReportsAndClearsInsufficientWorkers)
@@ -358,6 +529,100 @@ TEST_F(TJobManagerTest, ReportsAndClearsInsufficientWorkers)
     distributeJobs();
 
     EXPECT_TRUE(StatusProfiler->GetStatus().Errors.empty());
+}
+
+TEST_F(TJobManagerTest, MinimumWorkerCountRespectsStartupReadinessAndGroupOverrides)
+{
+    for (auto balancerType : {EJobBalancerType::CpuAware, EJobBalancerType::Greedy, EJobBalancerType::ResourceQueue}) {
+        for (bool useGroupOverride : {false, true}) {
+            SCOPED_TRACE(Format("Balancer: %v, GroupOverride: %v", balancerType, useGroupOverride));
+            Reset();
+            const TWorkerGroupId workerGroup(useGroupOverride ? "group" : "");
+            const TResourceId resourceId("always_on");
+            auto spec = New<TPipelineSpec>();
+            auto resource = MakeSimpleResourceSpec();
+            resource->AlwaysOn = true;
+            spec->Resources.emplace(resourceId, resource);
+            auto computation = CreateGenericComputationSpec<TSimpleComputation>(workerGroup);
+            auto description = New<TResourceDescription>();
+            description->Controller = false;
+            computation->RequiredResourceIds.emplace(resourceId, description);
+            spec->Computations.emplace(TComputationId("computation"), computation);
+            auto dynamicSpec = New<TDynamicPipelineSpec>();
+            auto groupSpec = New<TDynamicJobManagerGroupSpec>();
+            groupSpec->MinimumWorkerCount = 3;
+            groupSpec->BalancerType = balancerType;
+            if (useGroupOverride) {
+                dynamicSpec->JobManager->MinimumWorkerCount = 4;
+                dynamicSpec->JobManager->BalancerType = balancerType == EJobBalancerType::CpuAware
+                    ? EJobBalancerType::Greedy
+                    : EJobBalancerType::CpuAware;
+                dynamicSpec->JobManager->WorkerGroupOverride.emplace(workerGroup, groupSpec);
+            } else {
+                dynamicSpec->JobManager->MinimumWorkerCount = groupSpec->MinimumWorkerCount;
+                dynamicSpec->JobManager->BalancerType = balancerType;
+            }
+
+            Prepare(spec, dynamicSpec);
+            FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+            for (int index = 0; index < 3; ++index) {
+                auto worker = New<NFlow::TWorker>();
+                worker->RpcAddress = Format("worker-%v", index);
+                if (useGroupOverride) {
+                    worker->Groups.push_back(workerGroup);
+                }
+
+                FlowView->State->Workers.emplace(worker->RpcAddress, worker);
+            }
+
+            auto distributeJobs = [&] {
+                FlowView->State->StartMutation();
+                JobManager->DistributeJobs(FlowView);
+                FlowView->State->CommitMutation();
+            };
+
+            distributeJobs();
+            const auto& layout = FlowView->State->ExecutionSpec->Layout;
+            ASSERT_EQ(layout->ResourceInstances.size(), 3u);
+            for (const auto& [instanceId, instance] : layout->ResourceInstances) {
+                auto status = New<TWorkerStatus>();
+                status->WorkerIncarnationId = instance->WorkerIncarnationId;
+                auto instanceStatus = New<TWorkerResourceStatus>();
+                instanceStatus->ResourceId = resourceId;
+                instanceStatus->LoadState = instance->WorkerAddress == "worker-0"
+                    ? EResourceLoadState::Loaded
+                    : EResourceLoadState::Loading;
+                status->ResourceInstanceStatuses.emplace(instanceId, instanceStatus);
+                FlowView->Feedback->WorkerStatuses.emplace(instance->WorkerAddress, status);
+            }
+
+            distributeJobs();
+            const auto errors = StatusProfiler->GetStatus().Errors;
+            if (balancerType == EJobBalancerType::CpuAware) {
+                ASSERT_EQ(errors.size(), 1u);
+                const std::string errorKey = useGroupOverride
+                    ? "/insufficient_workers/groups/group"
+                    : "/insufficient_workers/default";
+                ASSERT_TRUE(errors.contains(errorKey));
+                EXPECT_EQ(
+                    GetOrCrash(errors, errorKey).GetMessage(),
+                    useGroupOverride
+                        ? "Too few workers in worker group \"group\" (Count: 1, Required: 3)"
+                        : "Too few workers (Count: 1, Required: 3)");
+            } else {
+                EXPECT_TRUE(errors.empty());
+            }
+
+            for (const auto& [_, status] : FlowView->Feedback->WorkerStatuses) {
+                for (const auto& [instanceId, instanceStatus] : status->ResourceInstanceStatuses) {
+                    instanceStatus->LoadState = EResourceLoadState::Loaded;
+                }
+            }
+
+            distributeJobs();
+            EXPECT_TRUE(StatusProfiler->GetStatus().Errors.empty());
+        }
+    }
 }
 
 TEST_F(TJobManagerTest, PipelineSpecRejectsControllerRequiredNamedFileProviders)
@@ -406,6 +671,7 @@ TEST_F(TJobManagerTest, ResourceControllerFeedbackIsFencedByWorkerIncarnation)
     auto spec = New<TPipelineSpec>();
     spec->Resources[resourceId] = MakeCapturingResourceSpec();
     Prepare(spec, New<TDynamicPipelineSpec>());
+    FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
 
     const std::string workerAddress = "worker";
     auto worker = New<NFlow::TWorker>();
@@ -441,78 +707,181 @@ TEST_F(TJobManagerTest, ResourceControllerFeedbackIsFencedByWorkerIncarnation)
     EXPECT_EQ(capturedStatus->ResourceStatuses.at(resourceId), resourceStatus);
 }
 
-TEST_F(TJobManagerTest, OnlyChangedDynamicResourceSpecBumpsPublishedRevision)
+TEST_F(TJobManagerTest, PublishesControllerRevisionWithoutReassigningId)
 {
     const TResourceId resourceId("resource");
     auto spec = New<TPipelineSpec>();
     spec->Resources[resourceId] = MakeCapturingResourceSpec();
-    auto dynamicSpec = New<TDynamicPipelineSpec>();
-    Prepare(spec, dynamicSpec);
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+    const auto& targets = FlowView->State->ExecutionSpec->ResourceTargetRevisions;
 
     JobManager->UpdateResourceControllers(FlowView);
-    const auto firstRevisionId = GetOrCrash(
-        FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue(),
-        resourceId)
-        ->RevisionId;
-
-    auto unrelatedDynamicSpec = CloneYsonStruct(dynamicSpec);
-    unrelatedDynamicSpec->JobManager->MinimumWorkerCount = 2;
-    JobManager->Reconfigure(unrelatedDynamicSpec);
+    EXPECT_EQ(GetOrCrash(targets->GetValue(), resourceId)->RevisionId,
+        TCapturingResourceController::TargetRevisionId);
+    auto version = targets->GetVersion();
     JobManager->UpdateResourceControllers(FlowView);
-    const auto secondRevisionId = GetOrCrash(
-        FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue(),
-        resourceId)
-        ->RevisionId;
+    EXPECT_EQ(targets->GetVersion(), version);
 
-    EXPECT_EQ(secondRevisionId, firstRevisionId);
-
-    auto changedDynamicSpec = CloneYsonStruct(unrelatedDynamicSpec);
-    auto dynamicResourceSpec = New<TDynamicResourceSpec>();
-    dynamicResourceSpec->FileProviderDiscoverPeriod = TDuration::Seconds(31);
-    changedDynamicSpec->Resources[resourceId] = std::move(dynamicResourceSpec);
-    JobManager->Reconfigure(changedDynamicSpec);
+    ++TCapturingResourceController::TargetRevisionId;
     JobManager->UpdateResourceControllers(FlowView);
-    const auto thirdRevisionId = GetOrCrash(
-        FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue(),
-        resourceId)
-        ->RevisionId;
-
-    EXPECT_GT(thirdRevisionId, secondRevisionId);
+    EXPECT_EQ(GetOrCrash(targets->GetValue(), resourceId)->RevisionId,
+        TCapturingResourceController::TargetRevisionId);
+    EXPECT_GT(targets->GetVersion(), version);
 }
 
-TEST_F(TJobManagerTest, RestoresPublishedResourceRevisionAfterRestartAndEarlyReconfigure)
+TEST_F(TJobManagerTest, CreatesResourceInstancesWhileDiscoveryIsPending)
 {
     const TResourceId resourceId("resource");
     auto spec = New<TPipelineSpec>();
     spec->Resources[resourceId] = MakeCapturingResourceSpec();
-    auto dynamicSpec = New<TDynamicPipelineSpec>();
-    Prepare(spec, dynamicSpec);
+    auto computation = CreateGenericComputationSpec<TSimpleComputation>();
+    auto requirement = New<TResourceDescription>();
+    requirement->Controller = false;
+    requirement->Worker = true;
+    computation->RequiredResourceIds[resourceId] = requirement;
+    spec->Computations[TComputationId("computation")] = computation;
+    Prepare(spec, New<TDynamicPipelineSpec>());
 
+    auto worker = New<NFlow::TWorker>();
+    worker->RpcAddress = "worker";
+    worker->IncarnationId = TIncarnationId(TGuid::Create());
+    FlowView->State->Workers[worker->RpcAddress] = worker;
+    FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+    const auto& layout = FlowView->State->ExecutionSpec->Layout;
+    auto discovery = NewPromise<void>();
+    TCapturingResourceController::Discovery = discovery.ToFuture();
+
+    FlowView->State->StartMutation();
     JobManager->UpdateResourceControllers(FlowView);
-    const auto firstRevisionId = GetOrCrash(
-        FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue(),
-        resourceId)
-        ->RevisionId;
+    JobManager->CheckCompletedPartitions(FlowView);
+    EXPECT_EQ(FlowView->State->ExecutionSpec->PipelineState->GetValue(), EPipelineState::Working);
+    EXPECT_EQ(layout->ResourceInstances.size(), 1);
+    EXPECT_TRUE(FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue().empty());
+    FlowView->State->CommitMutation();
 
-    JobManager = CreateJobManager(
-        JobManagerContext,
-        spec,
-        dynamicSpec,
-        FlowView->State->JobManagerState,
-        /*authenticator*/ nullptr);
-
-    auto changedDynamicSpec = CloneYsonStruct(dynamicSpec);
-    auto dynamicResourceSpec = New<TDynamicResourceSpec>();
-    dynamicResourceSpec->FileProviderDiscoverPeriod = TDuration::Seconds(31);
-    changedDynamicSpec->Resources[resourceId] = std::move(dynamicResourceSpec);
-    JobManager->Reconfigure(changedDynamicSpec);
+    discovery.Set();
+    FlowView->State->StartMutation();
     JobManager->UpdateResourceControllers(FlowView);
-    const auto secondRevisionId = GetOrCrash(
-        FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue(),
-        resourceId)
-        ->RevisionId;
+    JobManager->CheckCompletedPartitions(FlowView);
+    ASSERT_EQ(layout->ResourceInstances.size(), 1);
+    EXPECT_TRUE(FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue().contains(resourceId));
+    auto instanceId = layout->ResourceInstances.begin()->first;
+    FlowView->State->CommitMutation();
 
-    EXPECT_EQ(secondRevisionId, firstRevisionId);
+    auto nextDiscovery = NewPromise<void>();
+    TCapturingResourceController::Discovery = nextDiscovery.ToFuture();
+    FlowView->State->StartMutation();
+    JobManager->UpdateResourceControllers(FlowView);
+    JobManager->CheckCompletedPartitions(FlowView);
+    EXPECT_EQ(layout->ResourceInstances.size(), 1);
+    EXPECT_TRUE(layout->ResourceInstances.contains(instanceId));
+    FlowView->State->CommitMutation();
+}
+
+TEST_F(TJobManagerTest, KeepsPublishedTargetWhileDiscoveryIsPendingOrRejected)
+{
+    const TResourceId resourceId("resource");
+    auto spec = New<TPipelineSpec>();
+    spec->Resources[resourceId] = MakeCapturingResourceSpec();
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+    JobManager->UpdateResourceControllers(FlowView);
+    const auto& targets = FlowView->State->ExecutionSpec->ResourceTargetRevisions;
+    auto version = targets->GetVersion();
+    auto revision = GetOrCrash(targets->GetValue(), resourceId)->RevisionId;
+
+    auto discovery = NewPromise<void>();
+    TCapturingResourceController::Discovery = discovery.ToFuture();
+    JobManager->UpdateResourceControllers(FlowView);
+    EXPECT_EQ(targets->GetVersion(), version);
+    EXPECT_EQ(GetOrCrash(targets->GetValue(), resourceId)->RevisionId, revision);
+    EXPECT_TRUE(StatusProfiler->GetStatus().Errors.contains("/resource_controllers/resource/target_revision"));
+
+    TCapturingResourceController::Discovery = MakeFuture<void>(TError("Rejected resource parameters"));
+    JobManager->UpdateResourceControllers(FlowView);
+    EXPECT_EQ(targets->GetVersion(), version);
+    EXPECT_EQ(GetOrCrash(targets->GetValue(), resourceId)->RevisionId, revision);
+    EXPECT_TRUE(StatusProfiler->GetStatus().Errors.contains("/resource_controllers/resource/target_revision"));
+
+    TCapturingResourceController::Discovery = OKFuture;
+    JobManager->UpdateResourceControllers(FlowView);
+    EXPECT_EQ(targets->GetVersion(), version);
+    EXPECT_TRUE(StatusProfiler->GetStatus().Errors.empty());
+}
+
+TEST_F(TJobManagerTest, SuccessfulNullClearsPublishedResourceTarget)
+{
+    const TResourceId resourceId("resource");
+    auto spec = New<TPipelineSpec>();
+    spec->Resources[resourceId] = MakeCapturingResourceSpec();
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+    JobManager->UpdateResourceControllers(FlowView);
+    ASSERT_TRUE(FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue().contains(resourceId));
+
+    TCapturingResourceController::TargetSpec.reset();
+    JobManager->UpdateResourceControllers(FlowView);
+    EXPECT_TRUE(FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue().empty());
+    EXPECT_TRUE(StatusProfiler->GetStatus().Errors.empty());
+}
+
+TEST_F(TJobManagerTest, DiscardedPublicationDoesNotReplaceCommittedTarget)
+{
+    const TResourceId resourceId("resource");
+    auto spec = New<TPipelineSpec>();
+    spec->Resources[resourceId] = MakeCapturingResourceSpec();
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+    JobManager->UpdateResourceControllers(FlowView);
+    auto committedState = FlowView->State;
+    auto committedTarget = GetOrCrash(committedState->ExecutionSpec->ResourceTargetRevisions->GetValue(), resourceId);
+
+    FlowView->State = committedState->Clone();
+    TCapturingResourceController::TargetSpec = "replacement";
+    ++TCapturingResourceController::TargetRevisionId;
+    JobManager->UpdateResourceControllers(FlowView);
+    EXPECT_GT(GetOrCrash(FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue(), resourceId)->RevisionId,
+        committedTarget->RevisionId);
+
+    FlowView->State = committedState;
+    auto discovery = NewPromise<void>();
+    TCapturingResourceController::Discovery = discovery.ToFuture();
+    JobManager->UpdateResourceControllers(FlowView);
+    auto target = GetOrCrash(FlowView->State->ExecutionSpec->ResourceTargetRevisions->GetValue(), resourceId);
+    EXPECT_EQ(target->RevisionId, committedTarget->RevisionId);
+    EXPECT_TRUE(NYTree::AreNodesEqual(target->Spec, committedTarget->Spec));
+}
+
+TEST_F(TJobManagerTest, InactivePipelineDoesNotRepublishResourceTargets)
+{
+    const TResourceId resourceId("resource");
+    auto spec = New<TPipelineSpec>();
+    spec->Resources[resourceId] = MakeCapturingResourceSpec();
+    Prepare(spec, New<TDynamicPipelineSpec>());
+    FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+    const auto& executionSpec = FlowView->State->ExecutionSpec;
+    const auto& targets = executionSpec->ResourceTargetRevisions;
+
+    for (auto state : {EPipelineState::Stopped, EPipelineState::Paused, EPipelineState::Completed}) {
+        JobManager->UpdateResourceControllers(FlowView);
+        ASSERT_TRUE(targets->GetValue().contains(resourceId));
+        auto revisionId = GetOrCrash(targets->GetValue(), resourceId)->RevisionId;
+        executionSpec->PipelineState->TrySetValue(state, TestVersionProvider());
+        JobManager->UpdateResourceControllers(FlowView);
+        EXPECT_TRUE(targets->GetValue().empty());
+        JobManager->UpdateResourceControllers(FlowView);
+        EXPECT_TRUE(targets->GetValue().empty());
+
+        auto discovery = NewPromise<void>();
+        TCapturingResourceController::Discovery = discovery.ToFuture();
+        executionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+        JobManager->UpdateResourceControllers(FlowView);
+        EXPECT_TRUE(targets->GetValue().empty());
+        discovery.Set();
+        JobManager->UpdateResourceControllers(FlowView);
+        EXPECT_EQ(GetOrCrash(targets->GetValue(), resourceId)->RevisionId, revisionId);
+    }
 }
 
 TEST_F(TJobManagerTest, ReportsEachWorkerGroupMinimum)
@@ -741,6 +1110,12 @@ public:
         return layout->Jobs.at(*layout->Partitions.at(partitionId)->CurrentJobId);
     }
 
+    //! The id the feedback stamps on a status: the current job's, or none for a jobless partition.
+    TJobId GetCurrentJobId(const TPartitionId& partitionId)
+    {
+        return FlowView->State->ExecutionSpec->Layout->Partitions.at(partitionId)->CurrentJobId.value_or(TJobId());
+    }
+
     std::vector<TPartitionId> GetPartitionIds()
     {
         std::vector<TPartitionId> result;
@@ -866,10 +1241,79 @@ public:
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto partitionJobStatus = New<TPartitionJobStatus>();
             partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
+            partitionJobStatus->CurrentJobStatus->JobId = jobId;
             partitionJobStatus->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
             partitionJobStatus->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
 
             FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = partitionJobStatus;
+        }
+    }
+
+    void PrepareEvenPlacement()
+    {
+        PrepareBalancerTest(/*workerCount*/ 2, {TComputationDescription{/*PartitionCount*/ 4, {}}});
+        DistributeJobs();
+        SetCpuLoadUniform();
+        DistributeJobs();
+        auto jobCountByWorker = GetJobCountOnWorker();
+        ASSERT_EQ(jobCountByWorker[GetWorkerAddress(0)], 2);
+        ASSERT_EQ(jobCountByWorker[GetWorkerAddress(1)], 2);
+    }
+
+    THashMap<TPartitionId, std::string> GetWorkerByPartition()
+    {
+        THashMap<TPartitionId, std::string> result;
+        for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
+            result[job->PartitionId] = job->WorkerAddress;
+        }
+        return result;
+    }
+
+    THashMap<TPartitionId, i64> SplitByWorker(i64 onWorker0, i64 elsewhere)
+    {
+        THashMap<TPartitionId, i64> result;
+        for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
+            result[job->PartitionId] = job->WorkerAddress == GetWorkerAddress(0) ? onWorker0 : elsewhere;
+        }
+        return result;
+    }
+
+    i64 GetWorkerSpread(const THashMap<TPartitionId, i64>& valueByPartition)
+    {
+        THashMap<std::string, i64> valueByWorker;
+        for (const auto& [workerAddress, worker] : FlowView->State->Workers) {
+            valueByWorker[workerAddress] = 0;
+        }
+        for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
+            valueByWorker[job->WorkerAddress] += GetOrCrash(valueByPartition, job->PartitionId);
+        }
+        const auto& range = valueByWorker | std::views::values;
+        return std::ranges::max(range) - std::ranges::min(range);
+    }
+
+    static TJobEntityLimitStatus& GetInputBufferLimit(const TJobStatusPtr& status, TStringBuf streamId)
+    {
+        return status->InputLimits[std::string(InputBufferBytesLimitType)][TStreamId(streamId)];
+    }
+
+    void BalanceWithMemoryWeight(const std::function<void(const TJobPtr&, const TJobStatusPtr&)>& fill)
+    {
+        auto dynamicSpec = FlowView->CurrentDynamicSpec->GetValue();
+        dynamicSpec->JobManager->BalanceWeights[EBalanceResource::Memory] = 1.0;
+        dynamicSpec->JobManager->DisableEvenLoadGate = std::nullopt;
+        JobManager->Reconfigure(dynamicSpec);
+
+        for (int iteration = 0; iteration < 30; ++iteration) {
+            for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
+                auto status = New<TPartitionJobStatus>();
+                status->CurrentJobStatus = New<TJobStatus>();
+                status->CurrentJobStatus->JobId = jobId;
+                status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
+                status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
+                fill(job, status->CurrentJobStatus);
+                FlowView->Feedback->PartitionJobStatuses[job->PartitionId] = status;
+            }
+            DistributeJobs();
         }
     }
 
@@ -886,6 +1330,7 @@ public:
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto partitionJobStatus = New<TPartitionJobStatus>();
             partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
+            partitionJobStatus->CurrentJobStatus->JobId = jobId;
             if (slowWorkerAddresses.contains(job->WorkerAddress)) {
                 partitionJobStatus->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = slowWorkerFactor * BaseCpuLoad;
             } else {
@@ -963,6 +1408,7 @@ public:
 
             auto partitionJobStatus = New<TPartitionJobStatus>();
             partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
+            partitionJobStatus->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
             partitionJobStatus->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = (GetOrDefault(deviatingPartitions, partitionId, 1.0)) * BaseCpuLoad;
             partitionJobStatus->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
 
@@ -1129,15 +1575,19 @@ class TTraverseIsolationTest
     : public TJobManagerTest
 {
 public:
-    void PrepareTwoComputations()
+    void PrepareTwoComputations(bool failListing = false)
     {
         auto spec = New<TPipelineSpec>();
         spec->Computations["healthy"] = CreateGenericComputationSpec<TSimpleComputation>();
-        spec->Computations["broken"] = CreateGenericComputationSpec<TBrokenTraverseComputation>();
-        for (const auto& computationSpec : GetValues(spec->Computations)) {
-            computationSpec->InputStreamIds.clear();
-            computationSpec->KeyVisitorStreams["input"] = New<TKeyVisitorStreamSpec>();
-        }
+        auto& healthy = spec->Computations["healthy"];
+        healthy->InputStreamIds.clear();
+        healthy->KeyVisitorStreams["input"] = New<TKeyVisitorStreamSpec>();
+        auto& broken = spec->Computations["broken"];
+        broken = CreateGenericComputationSpec<TSimpleComputation>();
+        broken->InputStreamIds.clear();
+        auto source = New<TSourceSpec>();
+        source->SourceClassName = TypeName<TFailingFutureSource>();
+        broken->SourceStreams["input"] = std::move(source);
         auto dynamicSpec = New<TDynamicPipelineSpec>();
         dynamicSpec->JobManager->AsyncBalancing = false;
         for (const auto& computationId : {TComputationId("healthy"), TComputationId("broken")}) {
@@ -1148,6 +1598,7 @@ public:
         }
 
         Prepare(spec, dynamicSpec);
+        TFailingFutureSourceController::LastInitialized.Lock()->FailListing = failListing;
         FlowView->State->StartMutation();
         JobManager->DoPartitioning(FlowView);
 
@@ -1190,6 +1641,70 @@ TEST_F(TTraverseIsolationTest, FailingComputationDoesNotFreezeOthers)
 
     EXPECT_EQ(GetInputWatermark(FlowView, TComputationId("healthy")), TSystemTimestamp(100));
     EXPECT_EQ(GetInputWatermark(FlowView, TComputationId("broken")), TSystemTimestamp(50));
+}
+
+TEST_F(TTraverseIsolationTest, RecoversAfterSourceListingThrows)
+{
+    PrepareTwoComputations(/*failListing*/ true);
+    auto& partitions = FlowView->State->ExecutionSpec->Layout->Partitions;
+    ASSERT_GT(partitions.size(), 0u);
+    for (const auto& [_, partition] : partitions) {
+        EXPECT_EQ(partition->ComputationId, TComputationId("healthy"));
+    }
+    JobManager->AggregateTraverseData(FlowView);
+    EXPECT_EQ(FlowView->EphemeralState->TraverseUncoveredComputations, THashSet<TComputationId>{TComputationId("broken")});
+
+    FlowView->State->CommitMutation();
+    JobManager->Commit(FlowView);
+    auto source = TFailingFutureSourceController::LastInitialized.Lock();
+    source->FailListing = false;
+    auto keys = source->ListKeys();
+    ASSERT_TRUE(keys && !keys->empty());
+    JobManager->BeginIteration(FlowView);
+    FlowView->State->StartMutation();
+    JobManager->DoPartitioning(FlowView);
+    for (const auto& [_, partition] : partitions) {
+        if (partition->ComputationId == TComputationId("broken")) {
+            ASSERT_TRUE(partition->SourceKey);
+            EXPECT_EQ(keys->erase(SplitUniversalPartitionKey(*partition->SourceKey).second), 1u);
+        }
+    }
+    EXPECT_TRUE(keys->empty());
+    FlowView->State->CommitMutation();
+}
+
+TEST_F(TTraverseIsolationTest, KnownSourceKeysAreScheduledWhileProgressWaitsForTheFutureBound)
+{
+    PrepareTwoComputations();
+    const auto computationId = TComputationId("broken");
+    auto source = TFailingFutureSourceController::LastInitialized.Lock();
+    ASSERT_TRUE(source);
+    auto sourceKeys = source->ListKeys();
+    ASSERT_TRUE(sourceKeys && !sourceKeys->empty());
+    for (const auto& [_, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
+        if (partition->ComputationId == computationId) {
+            ASSERT_TRUE(partition->SourceKey);
+            EXPECT_EQ(partition->State, EPartitionState::Executing);
+            const auto [streamId, key] = SplitUniversalPartitionKey(*partition->SourceKey);
+            EXPECT_EQ(streamId, TStreamId("input"));
+            EXPECT_EQ(sourceKeys->erase(key), 1u);
+        }
+    }
+    EXPECT_TRUE(sourceKeys->empty());
+    FlowView->State->TraverseData->Computations[computationId] = MakeInputNode(/*epoch*/ 0, TSystemTimestamp(50));
+    JobManager->AggregateTraverseData(FlowView);
+    EXPECT_EQ(GetInputWatermark(FlowView, computationId), TSystemTimestamp(50));
+
+    FlowView->State->CommitMutation();
+    JobManager->Commit(FlowView);
+
+    TFutureStreamInflight future;
+    future.Bounds.MinSystemTimestamp = TSystemTimestamp(80);
+    future.Bounds.MinEventTimestamp = TSystemTimestamp(80);
+    source->FutureInflight = std::move(future);
+    JobManager->BeginIteration(FlowView);
+    JobManager->AggregateTraverseData(FlowView);
+    EXPECT_EQ(GetInputWatermark(FlowView, computationId), TSystemTimestamp(80));
 }
 
 TEST_F(TTraverseIsolationTest, SuccessfulComputationDoesNotRegressWatermark)
@@ -1402,6 +1917,323 @@ TEST_F(TInputSystemWatermarkTest, DoesNotAdvanceWithoutPartitionTraverseData)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TTimerReadyWatermarkTest
+    : public TJobManagerTest
+{
+public:
+    struct TPartitionStream
+    {
+        std::optional<ui64> SystemWatermark;
+        std::optional<ui64> MinTriggerTimestamp;
+        std::optional<i64> ReadyCount;
+    };
+
+    using TPartitionStreams = THashMap<TStreamId, TPartitionStream>;
+
+    const TComputationId ProducerId = TComputationId("producer");
+    const TComputationId ConsumerId = TComputationId("timers");
+    const TStreamId InputStreamId = TStreamId("stream");
+    const TStreamId TimerStreamId = TStreamId("timer");
+    const TStreamId EventTimerStreamId = TStreamId("event_timer");
+    const TStreamId SystemTimerStreamId = TStreamId("system_timer");
+
+    //! A producer feeds the input stream of a computation with timers of every time type.
+    void PreparePipeline()
+    {
+        auto spec = New<TPipelineSpec>();
+        auto producerSpec = CreateGenericComputationSpec<TSimpleComputation>();
+        producerSpec->InputStreamIds.clear();
+        producerSpec->KeyVisitorStreams["source"] = New<TKeyVisitorStreamSpec>();
+        producerSpec->OutputStreamIds.insert(InputStreamId);
+        spec->Computations[ProducerId] = std::move(producerSpec);
+
+        auto consumerSpec = CreateGenericComputationSpec<TSimpleComputation>();
+        consumerSpec->InputStreamIds = {InputStreamId};
+        auto addTimer = [&] (const TStreamId& timerStreamId, ETimeType timeType, THashMap<TStreamId, TDuration> streamsWithDelays) {
+            auto timerSpec = New<TTimerSpec>();
+            timerSpec->TimeType = timeType;
+            timerSpec->StreamsWithDelays = std::move(streamsWithDelays);
+            consumerSpec->TimerStreams[timerStreamId] = std::move(timerSpec);
+        };
+
+        addTimer(TimerStreamId, ETimeType::CurrentTime, {{InputStreamId, TDuration::Seconds(10)}});
+        addTimer(EventTimerStreamId, ETimeType::EventTime, {{InputStreamId, TDuration::Zero()}});
+        addTimer(SystemTimerStreamId, ETimeType::SystemTime, {{InputStreamId, TDuration::Seconds(5)}});
+        spec->Computations[ConsumerId] = std::move(consumerSpec);
+
+        auto dynamicSpec = New<TDynamicPipelineSpec>();
+        dynamicSpec->JobManager->AsyncBalancing = false;
+
+        for (const auto& [computationId, partitionCount] : {std::pair(ProducerId, 1u), std::pair(ConsumerId, 2u)}) {
+            dynamicSpec->Computations[computationId] = New<TDynamicComputationSpec>();
+            dynamicSpec->Computations[computationId]->Parameters->AddChild(
+                "desired_partition_count",
+                NYTree::ConvertToNode(partitionCount));
+        }
+
+        Prepare(spec, dynamicSpec);
+        FlowView->State->CurrentTimestamp = TSystemTimestamp(1000);
+        FlowView->State->StartMutation();
+        JobManager->DoPartitioning(FlowView);
+        SetProducerWatermarks(/*systemWatermark*/ 1000, /*eventWatermark*/ 1000);
+    }
+
+    std::vector<TPartitionId> GetPartitionIds(const TComputationId& computationId)
+    {
+        std::vector<TPartitionId> partitionIds;
+        for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
+            if (partition->ComputationId == computationId) {
+                partitionIds.push_back(partitionId);
+            }
+        }
+
+        Sort(partitionIds);
+        return partitionIds;
+    }
+
+    void SetNodeTraverseData(const TPartitionId& partitionId, const TComputationId& computationId, const std::function<void(const TStreamId&, const TStreamTraverseDataPtr&)>& fillStream)
+    {
+        const auto& extendedSpec = GetOrCrash(
+            FlowView->State->ExecutionSpec->ExtendedPipelineSpec->GetValue()->Computations,
+            computationId);
+        auto traverseData = New<TFromPartitionTraverseData>();
+        traverseData->Node = New<TNodeTraverseData>();
+        for (const auto& streamId : extendedSpec->AllStreamIds) {
+            auto stream = New<TStreamTraverseData>();
+            stream->Epoch = FlowView->State->ExecutionSpec->GetEpoch();
+            stream->SystemWatermark = stream->EventWatermark = FlowView->State->CurrentTimestamp;
+            fillStream(streamId, stream);
+            traverseData->Node->Streams[streamId] = std::move(stream);
+        }
+
+        auto status = New<TPartitionJobStatus>();
+        status->LastTraverseData = std::move(traverseData);
+        FlowView->Feedback->PartitionJobStatuses[partitionId] = std::move(status);
+    }
+
+    void SetProducerWatermarks(ui64 systemWatermark, ui64 eventWatermark)
+    {
+        for (const auto& partitionId : GetPartitionIds(ProducerId)) {
+            SetNodeTraverseData(partitionId, ProducerId, [&] (const TStreamId& /*streamId*/, const TStreamTraverseDataPtr& stream) {
+                stream->SystemWatermark = TSystemTimestamp(systemWatermark);
+                stream->EventWatermark = TSystemTimestamp(eventWatermark);
+            });
+        }
+    }
+
+    //! Unspecified streams report the current timestamp as their watermark and no timers.
+    void SetPartitionTraverseData(const std::vector<TPartitionStreams>& partitionStreams)
+    {
+        auto partitionIds = GetPartitionIds(ConsumerId);
+        ASSERT_EQ(std::ssize(partitionIds), std::ssize(partitionStreams));
+
+        for (int index = 0; index < std::ssize(partitionIds); ++index) {
+            SetNodeTraverseData(partitionIds[index], ConsumerId, [&] (const TStreamId& streamId, const TStreamTraverseDataPtr& stream) {
+                const auto* partitionStream = partitionStreams[index].FindPtr(streamId);
+                if (!partitionStream) {
+                    return;
+                }
+
+                if (partitionStream->SystemWatermark) {
+                    stream->SystemWatermark = TSystemTimestamp(*partitionStream->SystemWatermark);
+                }
+
+                if (partitionStream->MinTriggerTimestamp) {
+                    stream->MinTriggerTimestamp = TSystemTimestamp(*partitionStream->MinTriggerTimestamp);
+                }
+
+                stream->InflightMetrics->ReadyCount = partitionStream->ReadyCount;
+            });
+        }
+    }
+
+    //! One controller iteration: aggregation resolves ready watermarks, then the published watermarks are recorded.
+    void Iterate(ui64 now)
+    {
+        FlowView->State->CurrentTimestamp = TSystemTimestamp(now);
+        JobManager->AggregateTraverseData(FlowView);
+        JobManager->UpdateWatermarkState(FlowView);
+    }
+
+    //! Records one sample per iteration: the input stream's system watermark 900 + 10 i and event watermark 500 + 100 i at 1000 + 10 i.
+    void RecordHistory(int iterationCount)
+    {
+        for (int index = 0; index < iterationCount; ++index) {
+            auto now = 1000 + 10 * index;
+            FlowView->State->CurrentTimestamp = TSystemTimestamp(now);
+            SetProducerWatermarks(/*systemWatermark*/ 900 + 10 * index, /*eventWatermark*/ 500 + 100 * index);
+            // Old timers keep the advanced system watermarks of the timer streams low.
+            TPartitionStreams streams;
+            for (const auto& streamId : {TimerStreamId, EventTimerStreamId, SystemTimerStreamId}) {
+                streams[streamId] = {.SystemWatermark = 100};
+            }
+
+            ASSERT_NO_FATAL_FAILURE(SetPartitionTraverseData({streams, streams}));
+            Iterate(now);
+        }
+    }
+
+    TStreamTraverseDataPtr GetStream(const TStreamId& streamId)
+    {
+        return GetOrCrash(FlowView->State->TraverseData->Streams, TStreamId(Format("%v/%v", ConsumerId, streamId)));
+    }
+};
+
+TEST_F(TTimerReadyWatermarkTest, ResolvesCurrentTimeTimersPerPartition)
+{
+    PreparePipeline();
+    // The first partition holds old future timers, the second one has a timer due since 700.
+    ASSERT_NO_FATAL_FAILURE(SetPartitionTraverseData({
+        {{TimerStreamId, {.SystemWatermark = 100, .MinTriggerTimestamp = 2000}}, {EventTimerStreamId, {.SystemWatermark = 800}}},
+        {{TimerStreamId, {.SystemWatermark = 500, .MinTriggerTimestamp = 700}}, {EventTimerStreamId, {.SystemWatermark = 900}}},
+    }));
+
+    Iterate(/*now*/ 1000);
+
+    auto timerStream = GetStream(TimerStreamId);
+    EXPECT_EQ(timerStream->SystemWatermark, TSystemTimestamp(100));
+    EXPECT_EQ(timerStream->ReadyWatermark, TSystemTimestamp(700));
+    EXPECT_FALSE(timerStream->ReadyWatermarkUnknown);
+    EXPECT_EQ(GetStream(EventTimerStreamId)->ReadyWatermark, TSystemTimestamp(800));
+    EXPECT_FALSE(GetOrCrash(FlowView->State->TraverseData->Streams, InputStreamId)->ReadyWatermark);
+
+    const auto& traverseData = FlowView->State->TraverseData;
+    EXPECT_EQ(traverseData->UnitedTimerStream->ReadyWatermark, TSystemTimestamp(700));
+    EXPECT_EQ(traverseData->UnitedStream->ReadyWatermark, TSystemTimestamp(700));
+    EXPECT_FALSE(traverseData->UnitedKeyVisitorStream->ReadyWatermark);
+
+    // The resolved value is part of the persisted traverse data.
+    auto recovered = NYTree::ConvertTo<TPipelineTraverseDataPtr>(NYson::ConvertToYsonString(traverseData));
+    EXPECT_EQ(GetOrCrash(recovered->Streams, TStreamId("timers/timer"))->ReadyWatermark, TSystemTimestamp(700));
+}
+
+TEST_F(TTimerReadyWatermarkTest, PartitionWithoutTriggerTimestampUsesSystemWatermark)
+{
+    PreparePipeline();
+    ASSERT_NO_FATAL_FAILURE(SetPartitionTraverseData({
+        {{TimerStreamId, {.SystemWatermark = 100, .MinTriggerTimestamp = 2000}}},
+        {{TimerStreamId, {.SystemWatermark = 500}}},
+    }));
+
+    Iterate(/*now*/ 1000);
+
+    EXPECT_EQ(GetStream(TimerStreamId)->ReadyWatermark, TSystemTimestamp(500));
+}
+
+TEST_F(TTimerReadyWatermarkTest, NothingDueResolvesToNow)
+{
+    PreparePipeline();
+    ASSERT_NO_FATAL_FAILURE(SetPartitionTraverseData({
+        {{TimerStreamId, {.SystemWatermark = 100, .MinTriggerTimestamp = 2000}}},
+        {{TimerStreamId, {.SystemWatermark = 500, .MinTriggerTimestamp = 1005}}},
+    }));
+
+    Iterate(/*now*/ 1000);
+
+    EXPECT_EQ(GetStream(TimerStreamId)->ReadyWatermark, TSystemTimestamp(1000));
+}
+
+TEST_F(TTimerReadyWatermarkTest, ReadyWatermarkIsNotBelowAdvancedSystemWatermark)
+{
+    PreparePipeline();
+    ASSERT_NO_FATAL_FAILURE(SetPartitionTraverseData({
+        {{TimerStreamId, {.SystemWatermark = 100, .MinTriggerTimestamp = 2000}}},
+        {{TimerStreamId, {.SystemWatermark = 500, .MinTriggerTimestamp = 700}}},
+    }));
+    Iterate(/*now*/ 1000);
+
+    // The previous traverse holds a newer system watermark, so the advanced watermark exceeds the resolved one.
+    auto& node = GetOrCrash(FlowView->State->TraverseData->Computations, ConsumerId);
+    auto previousStream = GetOrCrash(node->Streams, TimerStreamId);
+    previousStream->SystemWatermark = TSystemTimestamp(900);
+    Iterate(/*now*/ 1000);
+
+    auto timerStream = GetStream(TimerStreamId);
+    EXPECT_EQ(timerStream->SystemWatermark, TSystemTimestamp(900));
+    EXPECT_EQ(timerStream->ReadyWatermark, TSystemTimestamp(900));
+}
+
+TEST_F(TTimerReadyWatermarkTest, ResolvesEveryTimeTypeWithItsOwnSource)
+{
+    PreparePipeline();
+    FlowView->State->WatermarkHistory->Event["unreferenced"].Append(/*instant*/ TSystemTimestamp(900), /*watermark*/ TSystemTimestamp(1), /*thinningFactor*/ 4);
+    ASSERT_NO_FATAL_FAILURE(RecordHistory(/*iterationCount*/ 4));
+    EXPECT_FALSE(FlowView->State->WatermarkHistory->Event.contains("unreferenced"));
+    EXPECT_EQ(GetKeys(FlowView->State->WatermarkHistory->Event), std::vector{InputStreamId});
+    EXPECT_EQ(GetKeys(FlowView->State->WatermarkHistory->System), std::vector{InputStreamId});
+
+    // A new leader recovers the persisted history.
+    FlowView->State->WatermarkHistory = NYTree::ConvertTo<TPipelineWatermarkHistoryPtr>(
+        NYson::ConvertToYsonString(FlowView->State->WatermarkHistory));
+
+    FlowView->State->CurrentTimestamp = TSystemTimestamp(1040);
+    SetProducerWatermarks(/*systemWatermark*/ 940, /*eventWatermark*/ 900);
+    ASSERT_NO_FATAL_FAILURE(SetPartitionTraverseData({
+        {
+            {TimerStreamId, {.SystemWatermark = 300, .MinTriggerTimestamp = 1015}},
+            {EventTimerStreamId, {.SystemWatermark = 100, .MinTriggerTimestamp = 650}},
+            {SystemTimerStreamId, {.SystemWatermark = 100, .MinTriggerTimestamp = 915}},
+        },
+        {
+            {TimerStreamId, {.SystemWatermark = 300, .MinTriggerTimestamp = 2000}},
+            {EventTimerStreamId, {.SystemWatermark = 200, .MinTriggerTimestamp = 2000}},
+            {SystemTimerStreamId, {.SystemWatermark = 100, .MinTriggerTimestamp = 905}},
+        },
+    }));
+    Iterate(/*now*/ 1040);
+
+    // Current time: due at the trigger timestamp.
+    EXPECT_EQ(GetStream(TimerStreamId)->ReadyWatermark, TSystemTimestamp(1015));
+    // Event time: the input event watermark first reached 650 at 1020.
+    EXPECT_EQ(GetStream(EventTimerStreamId)->ReadyWatermark, TSystemTimestamp(1020));
+    // System time: 905 + 5 was first reached at 1010, earlier than 915 + 5 at 1020.
+    EXPECT_EQ(GetStream(SystemTimerStreamId)->ReadyWatermark, TSystemTimestamp(1010));
+
+    const auto& traverseData = FlowView->State->TraverseData;
+    EXPECT_EQ(traverseData->UnitedTimerStream->ReadyWatermark, TSystemTimestamp(1010));
+    EXPECT_FALSE(traverseData->UnitedTimerStream->ReadyWatermarkUnknown);
+}
+
+TEST_F(TTimerReadyWatermarkTest, KeyBeforeHistoryOmitsReadyWatermarkUntilResolvable)
+{
+    PreparePipeline();
+    ASSERT_NO_FATAL_FAILURE(RecordHistory(/*iterationCount*/ 2));
+
+    // The event watermark history starts at 500, so the trigger timestamp 400 cannot be resolved.
+    FlowView->State->CurrentTimestamp = TSystemTimestamp(1020);
+    SetProducerWatermarks(/*systemWatermark*/ 920, /*eventWatermark*/ 700);
+    ASSERT_NO_FATAL_FAILURE(SetPartitionTraverseData({
+        {{EventTimerStreamId, {.SystemWatermark = 100, .MinTriggerTimestamp = 400, .ReadyCount = 3}}, {SystemTimerStreamId, {.SystemWatermark = 800}}},
+        {{EventTimerStreamId, {.SystemWatermark = 200, .MinTriggerTimestamp = 550, .ReadyCount = 2}}},
+    }));
+    Iterate(/*now*/ 1020);
+
+    auto eventStream = GetStream(EventTimerStreamId);
+    EXPECT_TRUE(eventStream->ReadyWatermarkUnknown);
+    EXPECT_FALSE(eventStream->ReadyWatermark);
+    EXPECT_EQ(eventStream->InflightMetrics->ReadyCount, 5);
+    EXPECT_EQ(GetStream(SystemTimerStreamId)->ReadyWatermark, TSystemTimestamp(800));
+    const auto& traverseData = FlowView->State->TraverseData;
+    EXPECT_TRUE(traverseData->UnitedTimerStream->ReadyWatermarkUnknown);
+    EXPECT_FALSE(traverseData->UnitedTimerStream->ReadyWatermark);
+    EXPECT_TRUE(traverseData->UnitedStream->ReadyWatermarkUnknown);
+
+    // Once the unresolvable timer is processed, the next aggregation resolves again: 550 was reached at 1010.
+    FlowView->State->CurrentTimestamp = TSystemTimestamp(1030);
+    ASSERT_NO_FATAL_FAILURE(SetPartitionTraverseData({
+        {{EventTimerStreamId, {.SystemWatermark = 100, .MinTriggerTimestamp = 550}}},
+        {},
+    }));
+    Iterate(/*now*/ 1030);
+
+    eventStream = GetStream(EventTimerStreamId);
+    EXPECT_FALSE(eventStream->ReadyWatermarkUnknown);
+    EXPECT_EQ(eventStream->ReadyWatermark, TSystemTimestamp(1010));
+    EXPECT_FALSE(FlowView->State->TraverseData->UnitedTimerStream->ReadyWatermarkUnknown);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TEST_F(TJobBalancerTest, NoCpuMetrics)
 {
     auto runTest = [&] (size_t workerCount, const std::vector<int>& partitionCounts) {
@@ -1519,6 +2351,7 @@ TEST_F(TJobBalancerTest, StrayManyOnePartitionComputations)
     for (const auto& [partitionId, partition] : FlowView->State->ExecutionSpec->Layout->Partitions) {
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobStatus = New<TJobStatus>();
+        status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
         status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
         status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
         FlowView->Feedback->PartitionJobStatuses[partitionId] = status;
@@ -1565,6 +2398,7 @@ TEST_F(TJobBalancerTest, MemoryWeightedBalancingSpreadsMemoryHeavyPartitions)
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
+            status->CurrentJobStatus->JobId = jobId;
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
             status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memoryByPartition.at(job->PartitionId);
             status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
@@ -1600,6 +2434,166 @@ TEST_F(TJobBalancerTest, MemoryWeightedBalancingSpreadsMemoryHeavyPartitions)
         << "Memory-weighted balancing must split the memory-heavy partitions across workers";
 }
 
+TEST_F(TJobBalancerTest, WorkerSpreadIncludesIdleWorkers)
+{
+    PrepareEvenPlacement();
+    auto bytesByPartition = SplitByWorker(/*onWorker0*/ 1_GB, /*elsewhere*/ 1_GB);
+
+    FlowView->State->StartMutation();
+    for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
+        job->WorkerAddress = GetWorkerAddress(0);
+        job->WorkerIncarnationId = GetOrCrash(FlowView->State->Workers, job->WorkerAddress)->IncarnationId;
+    }
+    FlowView->State->CommitMutation();
+
+    EXPECT_EQ(GetWorkerSpread(bytesByPartition), 4_GB);
+}
+
+TEST_F(TJobBalancerTest, MemoryWeightedBalancingCountsBufferDemand)
+{
+    constexpr i64 UniformMemory = 1_GB;
+    constexpr i64 HeavyDemand = 10_GB;
+    constexpr i64 LightDemand = 1_GB;
+
+    PrepareEvenPlacement();
+    auto demandByPartition = SplitByWorker(/*onWorker0*/ HeavyDemand, /*elsewhere*/ LightDemand);
+
+    // The measured memory is even everywhere, so only the demand can open the even-load gate.
+    BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
+        status->PerformanceMetrics->MemoryUsage30s = UniformMemory;
+        GetInputBufferLimit(status, "input").Demand = GetOrCrash(demandByPartition, job->PartitionId);
+    });
+
+    EXPECT_EQ(GetMinMaxDiffJobCount(), 0) << "The workers must still hold two partitions each";
+    EXPECT_EQ(GetWorkerSpread(demandByPartition), 0)
+        << "Buffer demand must count as memory and split the buffer-hungry partitions across workers";
+}
+
+TEST_F(TJobBalancerTest, MemoryWeightedBalancingAddsBufferDemandToMeasuredMemory)
+{
+    constexpr i64 HalfMemory = 5_GB;
+    constexpr i64 FullMemory = 10_GB;
+
+    PrepareEvenPlacement();
+    auto initialWorkerByPartition = GetWorkerByPartition();
+    auto memoryByPartition = SplitByWorker(/*onWorker0*/ HalfMemory, /*elsewhere*/ FullMemory);
+
+    BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
+        i64 memory = GetOrCrash(memoryByPartition, job->PartitionId);
+        status->PerformanceMetrics->MemoryUsage30s = memory;
+        GetInputBufferLimit(status, "input").Demand = FullMemory - memory;
+    });
+
+    EXPECT_EQ(GetWorkerByPartition(), initialWorkerByPartition)
+        << "Measured memory and buffer demand must add up to the same total on both workers";
+}
+
+TEST_F(TJobBalancerTest, MemoryWeightedBalancingSumsOnlyInputBufferDemand)
+{
+    constexpr i64 UniformMemory = 1_GB;
+    constexpr i64 HeavyDemand = 10_GB;
+    constexpr i64 LightDemand = 1_GB;
+
+    PrepareEvenPlacement();
+    auto initialWorkerByPartition = GetWorkerByPartition();
+    auto firstDemandByPartition = SplitByWorker(/*onWorker0*/ HeavyDemand, /*elsewhere*/ 4_GB);
+    auto secondDemandByPartition = SplitByWorker(/*onWorker0*/ LightDemand, /*elsewhere*/ 7_GB);
+    auto residentByPartition = SplitByWorker(/*onWorker0*/ 9_GB, /*elsewhere*/ LightDemand);
+    auto outputByPartition = SplitByWorker(/*onWorker0*/ HeavyDemand, /*elsewhere*/ LightDemand);
+
+    BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
+        status->PerformanceMetrics->MemoryUsage30s = UniformMemory;
+        auto& first = GetInputBufferLimit(status, "first");
+        first.Demand = GetOrCrash(firstDemandByPartition, job->PartitionId);
+        first.Used = GetOrCrash(residentByPartition, job->PartitionId);
+        auto& second = GetInputBufferLimit(status, "second");
+        second.Demand = GetOrCrash(secondDemandByPartition, job->PartitionId);
+        second.Used = LightDemand;
+        auto& output = status->OutputLimits[std::string(OutputBufferBytesLimitType)][TStreamId("output")];
+        output.Demand = GetOrCrash(outputByPartition, job->PartitionId);
+        output.Used = GetOrCrash(outputByPartition, job->PartitionId);
+    });
+
+    EXPECT_EQ(GetWorkerByPartition(), initialWorkerByPartition)
+        << "Equal total input demand must preserve placement regardless of resident and output bytes";
+}
+
+TEST_F(TJobBalancerTest, MemoryWeightedBalancingChargesOverriddenStreamsWhatTheyHold)
+{
+    constexpr i64 UniformMemory = 1_GB;
+    constexpr i64 HeavyUsed = 10_GB;
+    constexpr i64 LightUsed = 1_GB;
+
+    PrepareEvenPlacement();
+    auto usedByPartition = SplitByWorker(/*onWorker0*/ HeavyUsed, /*elsewhere*/ LightUsed);
+
+    BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
+        status->PerformanceMetrics->MemoryUsage30s = UniformMemory;
+        GetInputBufferLimit(status, "input").Used = GetOrCrash(usedByPartition, job->PartitionId);
+    });
+
+    EXPECT_EQ(GetMinMaxDiffJobCount(), 0) << "The workers must still hold two partitions each";
+    EXPECT_EQ(GetWorkerSpread(usedByPartition), 0)
+        << "An overridden stream must be charged its resident bytes and split across the workers";
+}
+
+TEST_F(TJobBalancerTest, MemoryWeightedBalancingChargesResidentBytesAboveDemand)
+{
+    constexpr i64 UniformMemory = 1_GB;
+    constexpr i64 UniformDemand = 1_GB;
+    constexpr i64 HeavyUsed = 10_GB;
+    constexpr i64 LightUsed = 1_GB;
+
+    PrepareEvenPlacement();
+    auto usedByPartition = SplitByWorker(/*onWorker0*/ HeavyUsed, /*elsewhere*/ LightUsed);
+
+    BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
+        status->PerformanceMetrics->MemoryUsage30s = UniformMemory;
+        auto& input = GetInputBufferLimit(status, "input");
+        input.Demand = UniformDemand;
+        input.Used = GetOrCrash(usedByPartition, job->PartitionId);
+    });
+
+    EXPECT_EQ(GetMinMaxDiffJobCount(), 0) << "The workers must still hold two partitions each";
+    EXPECT_EQ(GetWorkerSpread(usedByPartition), 0)
+        << "Resident bytes above the demand must be charged and split across the workers";
+}
+
+TEST_F(TJobBalancerTest, MemoryWeightedBalancingIgnoresBufferLimitWithoutDemand)
+{
+    constexpr i64 UniformMemory = 1_GB;
+    constexpr i64 HeavyLimit = 10_GB;
+    constexpr i64 LightLimit = 1_GB;
+
+    PrepareEvenPlacement();
+    auto limitByPartition = SplitByWorker(/*onWorker0*/ HeavyLimit, /*elsewhere*/ LightLimit);
+
+    BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
+        status->PerformanceMetrics->MemoryUsage30s = UniformMemory;
+        GetInputBufferLimit(status, "input").Limit = GetOrCrash(limitByPartition, job->PartitionId);
+    });
+
+    EXPECT_EQ(GetMinMaxDiffJobCount(), 0) << "The workers must still hold two partitions each";
+    EXPECT_GE(GetWorkerSpread(limitByPartition), HeavyLimit) << "A buffer limit with no demand behind it must not move jobs";
+}
+
+TEST_F(TJobBalancerTest, MemoryWeightedBalancingIgnoresBufferDemandWithoutMemoryMetrics)
+{
+    constexpr i64 HeavyDemand = 10_GB;
+    constexpr i64 LightDemand = 1_GB;
+
+    PrepareEvenPlacement();
+    auto demandByPartition = SplitByWorker(/*onWorker0*/ HeavyDemand, /*elsewhere*/ LightDemand);
+
+    BalanceWithMemoryWeight([&] (const TJobPtr& job, const TJobStatusPtr& status) {
+        GetInputBufferLimit(status, "input").Demand = GetOrCrash(demandByPartition, job->PartitionId);
+    });
+
+    EXPECT_EQ(GetMinMaxDiffJobCount(), 0) << "The workers must still hold two partitions each";
+    EXPECT_GE(GetWorkerSpread(demandByPartition), HeavyDemand)
+        << "Demand alone must not make a partition with no memory metric look measured";
+}
+
 //! A CPU-unweighted config ({cpu: 0, memory: 1}) is allowed by the spec and must balance by memory
 //! alone: bottleneck routing must not fall back to the zero-weighted CPU.
 TEST_F(TJobBalancerTest, CpuUnweightedConfigBalancesByMemory)
@@ -1622,6 +2616,7 @@ TEST_F(TJobBalancerTest, CpuUnweightedConfigBalancesByMemory)
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
+            status->CurrentJobStatus->JobId = jobId;
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
             status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memoryByPartition.at(job->PartitionId);
             status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
@@ -1751,6 +2746,7 @@ TEST_F(TJobBalancerTest, MemoryReliefSpreadsSinglePartitionComputations)
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
+            status->CurrentJobStatus->JobId = jobId;
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
             status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memoryByPartition.at(job->PartitionId);
             status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
@@ -1849,6 +2845,7 @@ TEST_F(TJobBalancerTest, MemoryReliefSkipsCappedComputationCandidate)
         for (const auto& [partitionId, memory] : memoryByPartition) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
+            status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
             status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memory;
             status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
@@ -1946,6 +2943,7 @@ TEST_F(TJobBalancerTest, MemoryReliefDoesNotClashWithPersistedSlowActions)
         for (const auto& [partitionId, load] : loadByPartition) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
+            status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage30s = load.first;
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = load.first;
             status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = load.second;
@@ -2044,6 +3042,7 @@ TEST_F(TJobBalancerTest, ForeignStrayPartitionsDoNotReleaseTheRebalanceBuffer)
         for (const auto& partitionId : balancedPartitions) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
+            status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage30s = BaseCpuLoad;
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
             status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
@@ -2143,6 +3142,7 @@ TEST_F(TJobBalancerTest, MemoryReliefConvergesAcrossThreeWorkers)
         for (const auto& [partitionId, memory] : memoryByPartition) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
+            status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
             status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memory;
             status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
@@ -2219,6 +3219,7 @@ TEST_F(TJobBalancerTest, OvercountKickEvictsAlongOverloadedResource)
     for (const auto& partitionId : partitionIds) {
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobStatus = New<TJobStatus>();
+        status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
         status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
         status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = partitionId == monsterId ? MonsterMemory : LightMemory;
         status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
@@ -2290,6 +3291,7 @@ TEST_F(TJobBalancerTest, StrayPlacementRoutesByPartitionShape)
     auto setLoad = [&] (const TPartitionId& partitionId, double cpu, double memory) {
         auto status = New<TPartitionJobStatus>();
         status->CurrentJobStatus = New<TJobStatus>();
+        status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
         status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = cpu;
         status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memory;
         status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
@@ -2378,6 +3380,7 @@ TEST_F(TJobBalancerTest, SlowBalancingSwapPartnerFollowsBottleneckResource)
         for (const auto& [partitionId, memory] : memoryByPartition) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
+            status->CurrentJobStatus->JobId = GetCurrentJobId(partitionId);
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
             status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memory;
             status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
@@ -2433,6 +3436,7 @@ TEST_F(TJobBalancerTest, MemoryUnweightedBalancingIgnoresMemory)
         for (const auto& [jobId, job] : FlowView->State->ExecutionSpec->Layout->Jobs) {
             auto status = New<TPartitionJobStatus>();
             status->CurrentJobStatus = New<TJobStatus>();
+            status->CurrentJobStatus->JobId = jobId;
             status->CurrentJobStatus->PerformanceMetrics->CpuUsage10m = BaseCpuLoad;
             status->CurrentJobStatus->PerformanceMetrics->MemoryUsage30s = memoryByPartition.at(job->PartitionId);
             status->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
@@ -2961,6 +3965,129 @@ TEST_F(TJobBalancerTest, ProbingLearnsFromMovedPartition)
     EXPECT_DOUBLE_EQ(restoredEdges.at(GetWorkerAddress(0)).at(GetWorkerAddress(1)).Obs, edge.Obs);
 }
 
+//! A graceful move creates the new job in the iteration whose feedback still holds the status of
+//! the job it replaced: that status is the history itself and must not be compared with it.
+TEST_F(TJobBalancerTest, ProbingWaitsForTheStatusOfTheNewJob)
+{
+    Reset();
+    PrepareBalancerTest(2, {{4, {}}});
+    DistributeJobs();
+    const TVersion specVersion(3);
+    SetMatureStatusesWithRates(BaseCpuLoad, 100.0, specVersion);
+
+    // Swap one partition of each worker, so that the layout stays even and nothing else moves.
+    std::optional<TPartitionId> movedId;
+    std::optional<TPartitionId> swappedId;
+    for (const auto& partitionId : GetPartitionIds()) {
+        auto& slot = GetJob(partitionId)->WorkerAddress == GetWorkerAddress(0) ? movedId : swappedId;
+        if (!slot) {
+            slot = partitionId;
+        }
+    }
+    ASSERT_TRUE(movedId && swappedId);
+    {
+        FlowView->State->StartMutation();
+        for (const auto& [partitionId, toWorker] : {std::pair(*movedId, GetWorkerAddress(1)), std::pair(*swappedId, GetWorkerAddress(0))}) {
+            NBalancer::RemoveJobKeepingMetrics(FlowView, GetJob(partitionId)->JobId, EJobFinishReason::Rebalanced);
+            auto job = New<TJob>();
+            job->JobId = TJobId(TGuid::Create());
+            job->WorkerAddress = toWorker;
+            job->WorkerIncarnationId = FlowView->State->Workers.at(toWorker)->IncarnationId;
+            job->PartitionId = partitionId;
+            FlowView->State->ExecutionSpec->Layout->CreateJob(job);
+        }
+        FlowView->State->CommitMutation();
+    }
+    // Only the first partition is to give an observation.
+    SetMetricsHistory(*swappedId, GetWorkerAddress(1), BaseCpuLoad, 100.0, TVersion(2));
+    ASSERT_TRUE(GetMetricsHistory(*movedId));
+
+    DistributeJobs();
+    EXPECT_TRUE(GetBalancerGroupState()->WorkerCoefEdges.empty());
+    EXPECT_TRUE(GetMetricsHistory(*movedId));
+    EXPECT_TRUE(GetMetricsHistory(*swappedId));
+
+    // The next feedback collection drops the previous jobs' statuses; the new jobs have none yet.
+    FlowView->Feedback->PartitionJobStatuses.erase(*movedId);
+    FlowView->Feedback->PartitionJobStatuses.erase(*swappedId);
+    DistributeJobs();
+    EXPECT_TRUE(GetBalancerGroupState()->WorkerCoefEdges.empty());
+    EXPECT_TRUE(GetMetricsHistory(*movedId));
+    EXPECT_TRUE(GetMetricsHistory(*swappedId));
+
+    // The new jobs report their own metrics: twice the CPU per message.
+    SetMatureStatusesWithRates(2 * BaseCpuLoad, 100.0, specVersion);
+    DistributeJobs();
+    const auto& state = GetBalancerGroupState();
+    ASSERT_EQ(state->WorkerCoefEdges.size(), 1u);
+    const auto& edge = state->WorkerCoefEdges.at(GetWorkerAddress(0)).at(GetWorkerAddress(1));
+    EXPECT_NEAR(edge.Obs, std::log(2.0), 1e-9);
+    EXPECT_DOUBLE_EQ(edge.Weight, 0.5);
+    EXPECT_FALSE(GetMetricsHistory(*movedId));
+    EXPECT_FALSE(GetMetricsHistory(*swappedId));
+}
+
+//! In the legacy coefficient mode the history is retired once the new job matures, not in the
+//! iteration of the move, where the feedback still shows the previous job as mature.
+TEST_F(TJobBalancerTest, LegacyModeKeepsHistoryUntilTheNewJobMatures)
+{
+    Reset();
+    PrepareBalancerTest(2, {{4, {}}});
+    FlowView->CurrentDynamicSpec->GetValue()->JobManager->WorkerCoefMode = EWorkerCoefMode::Legacy;
+    DistributeJobs();
+    SetMatureStatusesWithRates(BaseCpuLoad, 100.0, TVersion(3));
+
+    auto movedId = GetPartitionIds()[0];
+    auto fromWorker = GetJob(movedId)->WorkerAddress;
+    auto toWorker = fromWorker == GetWorkerAddress(0) ? GetWorkerAddress(1) : GetWorkerAddress(0);
+    {
+        FlowView->State->StartMutation();
+        NBalancer::RemoveJobKeepingMetrics(FlowView, GetJob(movedId)->JobId, EJobFinishReason::Rebalanced);
+        auto job = New<TJob>();
+        job->JobId = TJobId(TGuid::Create());
+        job->WorkerAddress = toWorker;
+        job->WorkerIncarnationId = FlowView->State->Workers.at(toWorker)->IncarnationId;
+        job->PartitionId = movedId;
+        FlowView->State->ExecutionSpec->Layout->CreateJob(job);
+        FlowView->State->CommitMutation();
+    }
+    ASSERT_TRUE(GetMetricsHistory(movedId));
+
+    DistributeJobs();
+    EXPECT_TRUE(GetMetricsHistory(movedId));
+
+    SetMatureStatusesWithRates(BaseCpuLoad, 100.0, TVersion(3));
+    DistributeJobs();
+    EXPECT_FALSE(GetMetricsHistory(movedId));
+}
+
+//! A job removed before the feedback has reported it leaves the history of its predecessor alone.
+TEST_F(TJobBalancerTest, JobRemovalIgnoresStatusOfPreviousJob)
+{
+    Reset();
+    PrepareBalancerTest(2, {{2, {}}});
+    DistributeJobs();
+    SetMatureStatusesWithRates(BaseCpuLoad, 100.0, TVersion(3));
+
+    auto partitionId = GetPartitionIds()[0];
+    auto firstWorker = GetJob(partitionId)->WorkerAddress;
+    auto otherWorker = firstWorker == GetWorkerAddress(0) ? GetWorkerAddress(1) : GetWorkerAddress(0);
+    FlowView->State->StartMutation();
+    NBalancer::RemoveJobKeepingMetrics(FlowView, GetJob(partitionId)->JobId, EJobFinishReason::Rebalanced);
+    auto job = New<TJob>();
+    job->JobId = TJobId(TGuid::Create());
+    job->WorkerAddress = otherWorker;
+    job->WorkerIncarnationId = FlowView->State->Workers.at(otherWorker)->IncarnationId;
+    job->PartitionId = partitionId;
+    FlowView->State->ExecutionSpec->Layout->CreateJob(job);
+    NBalancer::RemoveJobKeepingMetrics(FlowView, job->JobId, EJobFinishReason::Rebalanced);
+    FlowView->State->CommitMutation();
+
+    auto history = GetMetricsHistory(partitionId);
+    ASSERT_TRUE(history);
+    EXPECT_EQ(history->WorkerAddress, firstWorker);
+}
+
 //! A move across a pipeline spec change compares different implementations: no observation,
 //! but the history is retired all the same.
 TEST_F(TJobBalancerTest, ProbingSkipsObservationAcrossImplementations)
@@ -3004,6 +4131,69 @@ TEST_F(TJobBalancerTest, ProbingStateIsPerWorkerGroup)
     DistributeJobs();
     EXPECT_EQ(GetBalancerGroupState(GetWorkerGroupId(0))->WorkerCoefEdges.size(), 1u);
     EXPECT_TRUE(GetBalancerGroupState(GetWorkerGroupId(1))->WorkerCoefEdges.empty());
+}
+
+//! A persisted state with a non-finite value is dropped whatever the coefficient mode, so that it
+//! does not outlive the mode that wrote it.
+TEST_F(TJobBalancerTest, PoisonedWorkerCoefStateIsDroppedInLegacyMode)
+{
+    Reset();
+    PrepareBalancerTest(2, {{4, {}}});
+    FlowView->CurrentDynamicSpec->GetValue()->JobManager->WorkerCoefMode = EWorkerCoefMode::Legacy;
+    auto state = New<TBalancerGroupState>();
+    auto& edge = state->WorkerCoefEdges[GetWorkerAddress(0)][GetWorkerAddress(1)];
+    edge.From = GetWorkerAddress(0);
+    edge.To = GetWorkerAddress(1);
+    edge.Obs = std::nan("");
+    edge.Weight = 1.0;
+    edge.UpdatedAt = TInstant::Now();
+    state->WorkerLogCoefs[GetWorkerAddress(0)] = std::nan("");
+    // As the controller reads it back from the persisted document.
+    FlowView->State->BalancerState->Groups[TWorkerGroupId()] = ConvertTo<TBalancerGroupStatePtr>(NYson::ConvertToYsonString(state));
+    ASSERT_TRUE(std::isnan(GetBalancerGroupState()->WorkerLogCoefs.at(GetWorkerAddress(0))));
+
+    DistributeJobs();
+    ASSERT_TRUE(FlowView->State->BalancerState->Groups.contains(TWorkerGroupId()));
+    EXPECT_TRUE(GetBalancerGroupState()->WorkerCoefEdges.empty());
+    EXPECT_TRUE(GetBalancerGroupState()->WorkerLogCoefs.empty());
+}
+
+//! The first observation after a poisoned state is not lost with it, whichever part was poisoned.
+TEST_F(TJobBalancerTest, ProbingKeepsTheFirstObservationAfterPoisonedState)
+{
+    Reset();
+    PrepareBalancerTest(2, {{4, {}}});
+    DistributeJobs();
+    const TVersion specVersion(3);
+    SetMatureStatusesWithRates(BaseCpuLoad, 100.0, specVersion);
+    auto& edge = GetBalancerGroupState()->WorkerCoefEdges[GetWorkerAddress(1)]["gone"];
+    edge.From = GetWorkerAddress(1);
+    edge.To = "gone";
+    edge.Obs = std::nan("");
+    edge.Weight = 1.0;
+    edge.UpdatedAt = TInstant::Now();
+    GetBalancerGroupState()->WorkerLogCoefs[GetWorkerAddress(0)] = std::nan("");
+
+    std::optional<TPartitionId> movedId;
+    for (const auto& partitionId : GetPartitionIds()) {
+        if (GetJob(partitionId)->WorkerAddress == GetWorkerAddress(1)) {
+            movedId = partitionId;
+            break;
+        }
+    }
+    ASSERT_TRUE(movedId);
+    SetMetricsHistory(*movedId, GetWorkerAddress(0), 2 * BaseCpuLoad, 100.0, specVersion);
+
+    DistributeJobs();
+    const auto& state = GetBalancerGroupState();
+    ASSERT_EQ(state->WorkerCoefEdges.size(), 1u);
+    const auto& observed = state->WorkerCoefEdges.at(GetWorkerAddress(0)).at(GetWorkerAddress(1));
+    EXPECT_NEAR(observed.Obs, -std::log(2.0), 1e-9);
+    EXPECT_DOUBLE_EQ(observed.Weight, 0.5);
+    EXPECT_EQ(state->WorkerLogCoefs.size(), 2u);
+    for (const auto& [worker, logCoef] : state->WorkerLogCoefs) {
+        EXPECT_TRUE(std::isfinite(logCoef)) << worker;
+    }
 }
 
 //! A group that lost its last computation has no balancer to age its observations, so its
@@ -3378,6 +4568,33 @@ TEST_F(TJobBalancerTest, WorkerGroupAsync)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_F(TJobBalancerTest, KeyCountFailureSnapshotSurvivesOrdinaryCleanup)
+{
+    Reset();
+    PrepareBalancerTest(1, {TComputationDescription{2, {}}}, 1, TDuration::MilliSeconds(50));
+    auto dynamic = CloneYsonStruct(FlowView->State->ExecutionSpec->DynamicPipelineSpec->GetValue());
+    const auto& id = FlowView->State->ExecutionSpec->PipelineSpec->GetValue()->Computations.begin()->first;
+    auto computation = New<TDynamicComputationSpec>();
+
+    dynamic->Computations[id] = computation;
+    JobManager->Reconfigure(dynamic);
+    DistributeJobs();
+    auto& layout = FlowView->State->ExecutionSpec->Layout;
+    const auto partition = layout->Partitions.begin()->second;
+    ASSERT_TRUE(partition->CurrentJobId);
+    const auto jobId = *partition->CurrentJobId;
+    SimulateJobFinished(FlowView, partition->PartitionId, TError(NFlow::EErrorCode::PartitionKeyLimitExceeded, "Key limit"));
+    auto& status = FlowView->Feedback->PartitionJobStatuses[partition->PartitionId]->CurrentJobStatus;
+    const auto key = *partition->LowerKey == MinKey() ? MakeKey(0u) : *partition->LowerKey;
+    status->ObservedKeys = THashMap<TKey, TInstant>{{key, TInstant::Now()}};
+    FlowView->State->StartMutation();
+    JobManager->BeginIteration(FlowView);
+    JobManager->RemoveFailedJobs(FlowView);
+    FlowView->State->CommitMutation();
+    EXPECT_TRUE(layout->Jobs.contains(jobId));
+    EXPECT_EQ(status->ObservedKeys->size(), 1u);
+}
+
 TEST_F(TJobBalancerTest, GracefulShutdownErrorJobCompletesOnTargetWorker)
 {
     // Same scenario as GracefulMoveJobCompletesOnTargetWorker, but the worker reports
@@ -3649,6 +4866,78 @@ TEST_F(TJobBalancerTest, InvalidGracefulRebalanceIsCancelledBeforeJobFinishes)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TJobBalancerTest, KeyCountCreationCountsNewJobsWithinPass)
+{
+    PrepareBalancerTest(2, {{.PartitionCount = 3}});
+    auto dynamic = CloneYsonStruct(FlowView->CurrentDynamicSpec->GetValue());
+    const auto& controller = GetOrCrash(JobManager->GetComputationControllers(), GetComputationId(0));
+    DynamicPointerCast<TPartitioningSpec>(controller->GetParametersBase())->KeyCountPartitioning->Enable = true;
+    GetOrCrash(dynamic->Computations, GetComputationId(0))->Parameters->AddChild("max_partition_count", NYTree::ConvertToNode(2));
+    JobManager->Reconfigure(dynamic);
+
+    const auto& layout = FlowView->State->ExecutionSpec->Layout;
+    FlowView->State->StartMutation();
+    JobManager->DistributeJobs(FlowView);
+    EXPECT_EQ(layout->Jobs.size(), 2u);
+    JobManager->DistributeJobs(FlowView);
+    EXPECT_EQ(layout->Jobs.size(), 2u);
+    FlowView->State->CommitMutation();
+}
+
+TEST_F(TJobBalancerTest, KeyCountImmediateMoveReusesReleasedCapacity)
+{
+    PrepareBalancerTest(2, {{.PartitionCount = 4}});
+    auto dynamic = CloneYsonStruct(FlowView->CurrentDynamicSpec->GetValue());
+    dynamic->JobManager->GracefulMove = false;
+    const auto& controller = GetOrCrash(JobManager->GetComputationControllers(), GetComputationId(0));
+    DynamicPointerCast<TPartitioningSpec>(controller->GetParametersBase())->KeyCountPartitioning->Enable = true;
+    GetOrCrash(dynamic->Computations, GetComputationId(0))->Parameters->AddChild("max_partition_count", NYTree::ConvertToNode(4));
+    JobManager->Reconfigure(dynamic);
+
+    const auto& layout = FlowView->State->ExecutionSpec->Layout;
+    FlowView->State->StartMutation();
+    for (const auto& [id, partition] : layout->Partitions) {
+        auto job = New<TJob>();
+        job->JobId = TJobId(TGuid::Create());
+        job->PartitionId = id;
+        job->WorkerAddress = GetWorkerAddress(0);
+        job->WorkerIncarnationId = GetOrCrash(FlowView->State->Workers, GetWorkerAddress(0))->IncarnationId;
+        layout->CreateJob(job);
+    }
+    FlowView->State->CommitMutation();
+    SetCpuLoadUniform();
+
+    FlowView->State->StartMutation();
+    JobManager->DistributeJobs(FlowView);
+    EXPECT_EQ(layout->Jobs.size(), 4u);
+    EXPECT_GT(GetJobCountOnWorker()[GetWorkerAddress(1)], 0);
+    FlowView->State->CommitMutation();
+}
+
+TEST_F(TJobBalancerTest, KeyCountCreationHonorsCapDuringInheritedHandoff)
+{
+    PrepareBalancerTest(2, {{.PartitionCount = 2}});
+    auto dynamic = CloneYsonStruct(FlowView->CurrentDynamicSpec->GetValue());
+    auto computation = GetOrCrash(dynamic->Computations, GetComputationId(0));
+    const auto& controller = GetOrCrash(JobManager->GetComputationControllers(), GetComputationId(0));
+    DynamicPointerCast<TPartitioningSpec>(controller->GetParametersBase())->KeyCountPartitioning->Enable = true;
+    computation->Parameters->AddChild("max_partition_count", NYTree::ConvertToNode(1));
+    JobManager->Reconfigure(dynamic);
+    FlowView->CurrentDynamicSpec->TrySetValue(dynamic, TestVersionProvider());
+    FlowView->State->ExecutionSpec->DynamicPipelineSpec->TrySetValue(dynamic, TestVersionProvider());
+    const auto ids = GetPartitionIds();
+    const auto& layout = FlowView->State->ExecutionSpec->Layout;
+    FlowView->State->StartMutation();
+    auto retiring = CloneYsonStruct(GetOrCrash(layout->Partitions, ids[0]));
+    retiring->State = EPartitionState::Interrupting;
+    layout->UpdatePartition(retiring);
+    JobManager->DistributeJobs(FlowView);
+    EXPECT_EQ(layout->Jobs.size(), 1u);
+    EXPECT_TRUE(GetOrCrash(layout->Partitions, ids[0])->CurrentJobId);
+    EXPECT_FALSE(GetOrCrash(layout->Partitions, ids[1])->CurrentJobId);
+    FlowView->State->CommitMutation();
+}
 
 TEST_F(TJobBalancerTest, GracefulMoveDisabledDoesImmediateStop)
 {
@@ -4104,6 +5393,157 @@ TEST_F(TJobBalancerTest, EvenLoadGateGatesSynchronousBalancerWithDefaultThreshol
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_F(TJobBalancerTest, AlwaysOnLoadingWorkerDoesNotReceiveJobs)
+{
+    for (bool asyncBalancer : {false, true}) {
+        SCOPED_TRACE(asyncBalancer);
+        Reset();
+        PrepareBalancerTest(
+            /*workerCount*/ 2,
+            {{.PartitionCount = 10}},
+            /*exceedCountAllowed*/ 1,
+            TDuration::MilliSeconds(50),
+            /*cpuAwareBalancer*/ true,
+            asyncBalancer);
+        auto spec = FlowView->State->ExecutionSpec->PipelineSpec->GetValue();
+        auto resource = MakeSimpleResourceSpec();
+        resource->AlwaysOn = true;
+        const TResourceId resourceId("always_on");
+        spec->Resources.emplace(resourceId, resource);
+        auto description = New<TResourceDescription>();
+        description->Controller = false;
+        GetOrCrash(spec->Computations, GetComputationId(0))->RequiredResourceIds.emplace(resourceId, description);
+        FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
+
+        FlowView->State->StartMutation();
+        EnsureResourceInstances(FlowView);
+        FlowView->State->CommitMutation();
+        const auto& layout = FlowView->State->ExecutionSpec->Layout;
+        ASSERT_EQ(layout->ResourceInstances.size(), 2u);
+        TWorkerResourceStatusPtr loadingStatus;
+        for (const auto& [instanceId, instance] : layout->ResourceInstances) {
+            auto status = New<TWorkerStatus>();
+            status->WorkerIncarnationId = instance->WorkerIncarnationId;
+            auto instanceStatus = New<TWorkerResourceStatus>();
+            instanceStatus->ResourceId = resourceId;
+            instanceStatus->LoadState = EResourceLoadState::Loading;
+            status->ResourceInstanceStatuses.emplace(instanceId, instanceStatus);
+            FlowView->Feedback->WorkerStatuses[instance->WorkerAddress] = status;
+            if (instance->WorkerAddress == GetWorkerAddress(1)) {
+                loadingStatus = instanceStatus;
+            }
+        }
+
+        FlowView->State->StartMutation();
+        JobManager->DistributeJobs(FlowView);
+        FlowView->State->CommitMutation();
+        EXPECT_EQ(layout->Jobs.size(), 0u);
+
+        for (auto& [_, status] : GetOrCrash(FlowView->Feedback->WorkerStatuses, GetWorkerAddress(0))->ResourceInstanceStatuses) {
+            status->LoadState = EResourceLoadState::Loaded;
+        }
+
+        auto dynamicSpec = CloneYsonStruct(FlowView->CurrentDynamicSpec->GetValue());
+        dynamicSpec->JobManager->MinimumWorkerCount = 2;
+        JobManager->Reconfigure(dynamicSpec);
+        FlowView->State->StartMutation();
+        JobManager->DistributeJobs(FlowView);
+        FlowView->State->CommitMutation();
+        EXPECT_EQ(layout->Jobs.size(), 0u);
+        EXPECT_FALSE(StatusProfiler->GetStatus().Errors.empty());
+
+        dynamicSpec->JobManager->MinimumWorkerCount = 1;
+        JobManager->Reconfigure(dynamicSpec);
+        DistributeJobs();
+        EXPECT_EQ(GetJobCountOnWorker()[GetWorkerAddress(0)], 10);
+        EXPECT_EQ(GetJobCountOnWorker()[GetWorkerAddress(1)], 0);
+        EXPECT_EQ(layout->ResourceInstances.size(), 2u);
+
+        const auto partitionId = GetPartitionIds().front();
+        auto partitionState = FlowView->EphemeralState->GetPartitionState(partitionId);
+        partitionState->PendingGracefulRebalanceWorkerAddress = GetWorkerAddress(1);
+        partitionState->DynamicPartitionSpec->FinishAfterCurrentEpoch = true;
+        if (!asyncBalancer) {
+            SetCpuLoadUniform();
+            THashSet<TJobId> jobIds;
+            for (const auto& [jobId, _] : layout->Jobs) {
+                jobIds.insert(jobId);
+            }
+
+            FlowView->State->StartMutation();
+            JobManager->DistributeJobs(FlowView);
+            FlowView->State->CommitMutation();
+            for (auto jobId : jobIds) {
+                EXPECT_TRUE(layout->Jobs.contains(jobId));
+            }
+
+            EXPECT_EQ(GetJobCountOnWorker()[GetWorkerAddress(1)], 0);
+        }
+
+        SimulateJobFinished(FlowView, partitionId, TError(NFlow::EErrorCode::GracefulShutdown, "Job finished by graceful shutdown signal"));
+
+        FlowView->State->StartMutation();
+        JobManager->CheckCompletedPartitions(FlowView);
+        JobManager->RemoveFailedJobs(FlowView);
+        FlowView->State->CommitMutation();
+        EXPECT_FALSE(GetOrCrash(layout->Partitions, partitionId)->CurrentJobId.has_value());
+        EXPECT_FALSE(partitionState->PendingGracefulRebalanceWorkerAddress.has_value());
+        EXPECT_FALSE(partitionState->DynamicPartitionSpec->FinishAfterCurrentEpoch);
+        EXPECT_EQ(GetJobCountOnWorker()[GetWorkerAddress(1)], 0);
+
+        DistributeJobs();
+        EXPECT_EQ(GetJobCountOnWorker()[GetWorkerAddress(0)], 10);
+        EXPECT_EQ(GetJobCountOnWorker()[GetWorkerAddress(1)], 0);
+
+        if (!asyncBalancer) {
+            loadingStatus->LoadState = EResourceLoadState::Loaded;
+            SetCpuLoadUniform();
+            auto balancerSpec = CloneYsonStruct(FlowView->CurrentDynamicSpec->GetValue()->JobManager);
+            balancerSpec->AsyncBalancing = true;
+            balancerSpec->RebalanceDelayAfterPipelineSync = TDuration::Zero();
+            auto synchronizer = NBalancer::CreateBalanceAsyncSynchronizer(NProfiling::TProfiler(), TWorkerGroupId());
+            auto balance = [&] {
+                FlowView->State->StartMutation();
+                auto result = synchronizer->DoBalance(
+                    FlowView,
+                    JobManager->GetComputationControllers(),
+                    balancerSpec,
+                    TDuration::Seconds(1),
+                    EPipelineState::Working);
+                FlowView->State->CommitMutation();
+                return result;
+            };
+
+            synchronizer->StartBalancing(JobManagerContext->Invoker);
+            auto planned = balance();
+            auto deadline = TInstant::Now() + MaxBalanceWait;
+            while (planned.Actions.empty() && TInstant::Now() < deadline) {
+                NConcurrency::TDelayedExecutor::WaitForDuration(MinBalanceStep);
+                planned = balance();
+            }
+
+            synchronizer->StopBalancing();
+            ASSERT_FALSE(planned.Actions.empty());
+            THashSet<TPartitionId> movedPartitions;
+            for (const auto& action : planned.Actions) {
+                if (action.Type == NBalancer::ERebalanceActionType::Add && action.WorkerAddress == GetWorkerAddress(1)) {
+                    movedPartitions.insert(action.PartitionId);
+                }
+            }
+
+            ASSERT_FALSE(movedPartitions.empty());
+            loadingStatus->LoadState = EResourceLoadState::Loading;
+            for (const auto& action : balance().Actions) {
+                EXPECT_FALSE(movedPartitions.contains(action.PartitionId));
+            }
+
+            loadingStatus->LoadState = EResourceLoadState::Loaded;
+            DistributeJobs();
+            EXPECT_GT(GetJobCountOnWorker()[GetWorkerAddress(1)], 0);
+        }
+    }
+}
+
 TEST_F(TJobBalancerTest, PreloadAddActionAppliedToWorkerSpecs)
 {
     // Verify that when DoBalance (ResourceQueue) emits a PreloadResourceAction of type Add,
@@ -4167,6 +5607,7 @@ TEST_F(TJobBalancerTest, PreloadAddActionAppliedToWorkerSpecs)
         // Add partition job status so the balancer has metrics.
         auto partitionJobStatus = New<TPartitionJobStatus>();
         partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
+        partitionJobStatus->CurrentJobStatus->JobId = job->JobId;
         partitionJobStatus->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
         auto inputMetrics = New<TNodeInputMetrics>();
         inputMetrics->Global.MessagesPerSecond = 1.0;
@@ -4302,6 +5743,7 @@ TEST_F(TJobBalancerTest, PreloadDelActionAppliedToWorkerSpecs)
     dynamicSpec->Computations[compId]->Parameters->AddChild("desired_partition_count", NYTree::ConvertToNode(1u));
 
     Prepare(spec, dynamicSpec);
+    FlowView->State->ExecutionSpec->PipelineState->TrySetValue(EPipelineState::Working, TestVersionProvider());
 
     // Create partitions.
     FlowView->State->StartMutation();
@@ -4414,6 +5856,7 @@ TEST_F(TJobBalancerTest, PreloadAddPreservesExistingResources)
 
         auto partitionJobStatus = New<TPartitionJobStatus>();
         partitionJobStatus->CurrentJobStatus = New<TJobStatus>();
+        partitionJobStatus->CurrentJobStatus->JobId = job->JobId;
         partitionJobStatus->CurrentJobStatus->StartTime = TInstant::Now() - TDuration::Hours(1);
         auto inputMetrics = New<TNodeInputMetrics>();
         inputMetrics->Global.MessagesPerSecond = 1.0;

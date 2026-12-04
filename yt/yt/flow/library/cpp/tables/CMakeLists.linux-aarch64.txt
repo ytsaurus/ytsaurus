@@ -38,6 +38,7 @@ target_link_libraries(library-cpp-tables PUBLIC
   library-cpp-serializer
   library-cpp-common
   library-cpp-misc
+  library-query-base
   library-profiling-sensors_owner
 )
 
@@ -46,11 +47,14 @@ target_sources(library-cpp-tables PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/compact_output_messages.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/compact_partition_output_messages.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/context.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/failed_message_actions.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/failed_messages.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/input_messages.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/key_states.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/key_visitor_states.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/partition_states.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/state.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/timer_pages.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/timers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/tables/transaction_manager.cpp
 )

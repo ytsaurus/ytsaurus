@@ -1,4 +1,5 @@
 #include "java_companion_manager.h"
+#include "companion_entrypoint.h"
 #include "java_process_manager.h"
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
@@ -15,6 +16,11 @@ void TJavaCompanionManagerParameters::Register(TRegistrar registrar)
         .Default("");
     registrar.Parameter("main_class", &TThis::MainClass)
         .Default("");
+
+    registrar.Postprocessor([] (TThis* parameters) {
+        THROW_ERROR_EXCEPTION_UNLESS(parameters->Transport == ECompanionTransport::Grpc, "Java companions require transport grpc")
+            .With("transport", parameters->Transport);
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -25,6 +31,10 @@ TJavaCompanionManager::TJavaCompanionManager(TResourceContextPtr context, TDynam
 
 TProcessManagerBasePtr TJavaCompanionManager::CreateProcessManager()
 {
+    THashMap<std::string, std::string> environment;
+    if (const auto& entrypoint = GetParameters()->Entrypoint) {
+        environment = entrypoint->Env;
+    }
     return New<TJavaProcessManager>(
         GetContext()->Invoker,
         CompanionClient_,
@@ -38,7 +48,9 @@ TProcessManagerBasePtr TJavaCompanionManager::CreateProcessManager()
         GetContext()->StatusProfiler->WithPrefix("/companion_process_manager"),
         GetParameters()->JdkBinPath,
         GetParameters()->Classpath,
-        GetParameters()->MainClass);
+        GetParameters()->MainClass,
+        environment,
+        CompanionConfig_);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -359,6 +359,29 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// The Cypress root is "": //home/a\/b -> {"", "home", "a\\/b"}, / -> {""}.
+std::vector<TStringBuf> SplitPathComponents(const TStringBuf path)
+{
+    std::vector<TStringBuf> components;
+    std::optional<size_t> componentBegin;
+    for (size_t index = 0; index < path.size(); ++index) {
+        if (path[index] == '\\') {
+            ++index;
+        } else if (path[index] == '/') {
+            if (componentBegin.has_value()) {
+                components.push_back(path.substr(componentBegin.value(), index - componentBegin.value()));
+            }
+            componentBegin = index + 1;
+        }
+    }
+    if (componentBegin.has_value()) {
+        components.push_back(path.substr(componentBegin.value()));
+    }
+    return components;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TACLTrie
 {
 public:
@@ -369,10 +392,9 @@ public:
 
     void SetAcl(const TStringBuf path, bool inheritAcl, const TAcl& readAcl, const TAcl& writeAcl)
     {
-        std::vector<TString> pathParts = StringSplitter(path).Split('/');
         TSimpleSharedPtr<TACLTrieNode> node = Root_;
-        for (size_t i = 1; i < pathParts.size(); ++i) {
-            node = node->GetChild(pathParts[i]);
+        for (const auto& pathPart : SplitPathComponents(path)) {
+            node = node->GetChild(pathPart);
         }
         node->SetAcl(inheritAcl, readAcl, writeAcl);
     }
@@ -402,6 +424,36 @@ struct TRowAfterMap
         Path,
         ReadAcl,
         WriteAcl);
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TAclRowExtractor
+    : public IDoFn<TInputMessage, TRowAfterMap>
+{
+public:
+    void Do(const TInputMessage& row, TOutput<TRowAfterMap>& output)
+    {
+        TNode aclNode = NodeFromYsonString(row.GetAcl());
+        if (!row.GetInheritAcl() || (aclNode.IsList() && !aclNode.AsList().empty())) {
+            TRowAfterMap result;
+            result.Group = "root";
+            result.InheritAcl = row.GetInheritAcl();
+            result.Path = row.GetPath();
+
+            auto acls = MapAcl(aclNode);
+            result.ReadAcl = DumpAclToDict(std::move(acls[EAclPermission::Read]));
+            result.WriteAcl = DumpAclToDict(std::move(acls[EAclPermission::Write]));
+            output.Add(result);
+        }
+    }
+
+    TFnAttributes GetDefaultAttributes() const override
+    {
+        TFnAttributes attributes;
+        attributes.SetIsPure();
+        return attributes;
+    }
 };
 
 std::vector<TRowAfterMap> GetSortedRows(const TInputPtr<TRowAfterMap>& rowIterator)
@@ -463,41 +515,30 @@ void MakeAclTreePipeline(
     const TString& output,
     const TPipeline& pipeline)
 {
-    pipeline
-    | YtRead<TInputMessage>(input)
-    | "BulkAclCheckerParDo" >> ParDo([](const TInputMessage& row, TOutput<TRowAfterMap>& output) {
-        TNode aclNode = NodeFromYsonString(row.GetAcl());
-        if (!row.GetInheritAcl() || (aclNode.IsList() && !aclNode.AsList().empty())) {
-            TRowAfterMap result;
-            result.Group = "root";
-            result.InheritAcl = row.GetInheritAcl();
-            result.Path = row.GetPath();
-
-            auto acls = MapAcl(aclNode);
-            result.ReadAcl = DumpAclToDict(std::move(acls[EAclPermission::Read]));
-            result.WriteAcl = DumpAclToDict(std::move(acls[EAclPermission::Write]));
-            output.Add(result);
-        }
-    })
-    | ParDo([](const TRowAfterMap& row) -> TKV<TString, TRowAfterMap> {
-        TKV<TString, TRowAfterMap> kv;
-        kv.Key() = row.Group;
-        kv.Value() = row;
-        return kv;
-    })
-    | GroupByKey()
-    | ParDo([](const TKV<TString, TInputPtr<TRowAfterMap>>& kv, TOutput<TOutputMessage>& output) {
-        TACLTrie trie = BuildTAclTrie(kv.Value());
-        TString data = NodeToYsonString(trie.Dump());
-        size_t partSize = 1024 * 1024;
-        for (size_t idx = 0; idx < data.size(); idx += partSize) {
-            TOutputMessage result;
-            result.SetIdx(idx);
-            result.SetPart(TString{data.begin() + idx, data.begin() + (idx + Min(partSize, data.size() - idx))});
-            output.Add(result);
-        }
-    })
-    | YtWrite(NYT::TRichYPath{output}.OptimizeFor(EOptimizeForAttr::OF_LOOKUP_ATTR), CreateTableSchema<TOutputMessage>());
+    pipeline | TGenericApplicator("ImportSnapshot", [&] (const TPCollection<void>& root) {
+        root
+        | YtRead<TInputMessage>(input)
+        | "BulkAclCheckerParDo" >> MakeParDo<TAclRowExtractor>()
+        | ParDo([](const TRowAfterMap& row) -> TKV<TString, TRowAfterMap> {
+            TKV<TString, TRowAfterMap> kv;
+            kv.Key() = row.Group;
+            kv.Value() = row;
+            return kv;
+        })
+        | GroupByKey()
+        | ParDo([](const TKV<TString, TInputPtr<TRowAfterMap>>& kv, TOutput<TOutputMessage>& output) {
+            TACLTrie trie = BuildTAclTrie(kv.Value());
+            TString data = NodeToYsonString(trie.Dump());
+            size_t partSize = 1024 * 1024;
+            for (size_t idx = 0; idx < data.size(); idx += partSize) {
+                TOutputMessage result;
+                result.SetIdx(idx);
+                result.SetPart(TString{data.begin() + idx, data.begin() + (idx + Min(partSize, data.size() - idx))});
+                output.Add(result);
+            }
+        })
+        | YtWrite(NYT::TRichYPath{output}.OptimizeFor(EOptimizeForAttr::OF_LOOKUP_ATTR), CreateTableSchema<TOutputMessage>());
+    });
 }
 
 // This function parses a string time to timestamp IN LOCAL timezone.

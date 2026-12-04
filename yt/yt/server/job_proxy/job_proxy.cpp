@@ -24,9 +24,9 @@
 
 #include <yt/yt/server/lib/job_proxy/events_on_fs.h>
 
-#include <yt/yt/server/lib/rpc_proxy/access_checker.h>
-#include <yt/yt/server/lib/rpc_proxy/api_service.h>
-#include <yt/yt/server/lib/rpc_proxy/proxy_coordinator.h>
+#include <yt/yt/server/lib/api_service/access_checker.h>
+#include <yt/yt/server/lib/api_service/api_service.h>
+#include <yt/yt/server/lib/api_service/proxy_coordinator.h>
 
 #include <yt/yt/server/lib/shuffle_server/shuffle_service.h>
 
@@ -111,6 +111,7 @@
 #include <yt/yt/core/bus/server.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
 #include <yt/yt/core/concurrency/thread_pool_poller.h>
 #include <yt/yt/core/concurrency/throughput_throttler.h>
@@ -194,12 +195,11 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void FillStatistics(auto& req, const IJobPtr& job, const TStatistics& enrichedStatistics)
+void FillStatistics(auto& req, IJob::TStatistics jobStatistics)
 {
-    auto extendedStatistics = job->GetStatistics();
-    req->set_statistics(ToProto(ConvertToYsonString(enrichedStatistics)));
-    *req->mutable_total_input_data_statistics() = std::move(extendedStatistics.TotalInputStatistics.DataStatistics);
-    for (auto& statistics : extendedStatistics.OutputStatistics) {
+    req->set_statistics(ToProto(ConvertToYsonString(jobStatistics.Statistics)));
+    *req->mutable_total_input_data_statistics() = std::move(jobStatistics.TotalInputStatistics.DataStatistics);
+    for (auto& statistics : jobStatistics.OutputStatistics) {
         *req->add_output_data_statistics() = std::move(statistics.DataStatistics);
     }
 }
@@ -399,6 +399,7 @@ void TJobProxy::SendHeartbeat()
 
     auto job = FindJob();
     if (!job) {
+        LastHeartbeatFuture_ = OKFuture;
         return;
     }
 
@@ -413,7 +414,7 @@ void TJobProxy::SendHeartbeat()
     auto req = SupervisorProxy_->OnJobProgress();
     ToProto(req->mutable_job_id(), JobId_);
     req->set_progress(job->GetProgress());
-    FillStatistics(req, job, GetEnrichedStatistics());
+    FillStatistics(req, GetEnrichedStatistics(job));
     req->set_stderr_size(job->GetStderrSize());
     req->set_has_job_trace(job->HasJobTrace());
     req->set_epoch(epoch);
@@ -426,23 +427,29 @@ void TJobProxy::SendHeartbeat()
             YT_TLOG_DEBUG("Job proxy peak memory profile is not ready to be reported in the current heartbeat");
         } else {
             YT_TLOG_DEBUG("Reporting job proxy peak memory profile");
-            auto profile = JobProxyPeakMemoryProfile_
+            auto profileOrError = JobProxyPeakMemoryProfile_
                 .AsUnique()
-                .GetOrCrash()
-                .ValueOrThrow();
+                .GetOrCrash();
 
-            ToProto(
-                req->add_profiles(),
-                TJobProfile(
-                    EProfilingBinary::JobProxy,
-                    EProfilerType::PeakMemory,
-                    1.0,
-                    std::move(profile)));
+            if (profileOrError.IsOK()) {
+                ToProto(
+                    req->add_profiles(),
+                    TJobProfile(
+                        EProfilingBinary::JobProxy,
+                        EProfilerType::PeakMemory,
+                        1.0,
+                        std::move(profileOrError.Value())));
+            } else {
+                YT_TLOG_WARNING("Failed to report job proxy peak memory profile")
+                    .With(profileOrError);
+            }
             JobProxyPeakMemoryProfile_.Reset();
         }
     }
 
-    req->Invoke().Subscribe(BIND(&TJobProxy::OnHeartbeatResponse, MakeWeak(this)));
+    LastHeartbeatFuture_ = req->Invoke().AsVoid()
+        .Apply(BIND(&TJobProxy::OnHeartbeatResponse, MakeWeak(this)))
+        .ToImmediatelyCancelable(/*propagateCancelation*/ false);
 }
 
 void TJobProxy::OnHeartbeatResponse(const TError& error)
@@ -648,18 +655,25 @@ void TJobProxy::DoRun()
         YT_TLOG_INFO("CPU monitor stopped");
     }
 
-    if (GetJobSpecHelper()->HasSidecars()) {
-        FindJobProxyEnvironment()->ShutdownSidecars();
+    if (auto abortFuture = AbortFuture_.Load()) {
+        WaitFor(abortFuture)
+            .ThrowOnError();
     }
 
-    {
+    if (GetJobSpecHelper()->HasSidecars()) {
+        auto environment = FindJobProxyEnvironment();
+        YT_VERIFY(environment);
+        environment->ShutdownSidecars();
+    }
+
+    if (RpcServer_) {
         auto error = WaitFor(RpcServer_->Stop()
             .WithTimeout(RpcServerShutdownTimeout));
         YT_TLOG_ERROR_UNLESS(error.IsOK(), "Error stopping RPC server")
             .With(error);
     }
 
-    {
+    if (PrivateRpcServer_) {
         auto error = WaitFor(PrivateRpcServer_->Stop()
             .WithTimeout(RpcServerShutdownTimeout));
         YT_TLOG_ERROR_UNLESS(error.IsOK(), "Error stopping private RPC server")
@@ -678,6 +692,17 @@ void TJobProxy::DoRun()
             .WithTimeout(RpcServerShutdownTimeout));
         YT_TLOG_ERROR_UNLESS(error.IsOK(), "Error stopping HTTP server")
             .With(error);
+    }
+
+    if (PublicRpcServer_) {
+        auto error = WaitFor(PublicRpcServer_->Stop()
+            .WithTimeout(RpcServerShutdownTimeout));
+        YT_TLOG_ERROR_UNLESS(error.IsOK(), "Error stopping public RPC server")
+            .With(error);
+    }
+
+    if (auto delay = Config_->JobTestingOptions->DelayBeforeReportResult) {
+        TDelayedExecutor::WaitForDuration(*delay);
     }
 
     FillJobResult(&result);
@@ -927,11 +952,16 @@ TJobResult TJobProxy::RunJob()
             JobThread_->GetInvoker(),
             GetPreparationPath(),
             GetSlotPath(),
-            /*failedSidecarCallback*/ [this] (TError sidecarError) {
+            /*failedSidecarCallback*/ [this, weakThis = MakeWeak(this)] (TError sidecarError) {
+                auto this_ = weakThis.Lock();
+                if (!this_) {
+                    return;
+                }
+
                 auto job = FindJob();
                 if (!job) {
                     YT_TLOG_FATAL("Job is missing within sidecar failure")
-                        .With("SidecarError", sidecarError);
+                        .With(sidecarError);
                 }
                 job->Fail(std::move(sidecarError));
             });
@@ -943,8 +973,9 @@ TJobResult TJobProxy::RunJob()
         TrafficMeter_->Start();
 
         JobIoMeter_ = New<TJobIoMeter>(
-            Config_->JobIoMeterMaxHistoryDuration,
-            Config_->EnableJobIoStatistics);
+            std::min(Config_->IOConsumedReportWindow, Config_->JobIoMeterMaxHistoryDuration),
+            Config_->EnableJobIoStatistics,
+            JobId_.Underlying());
 
         YT_VERIFY(Config_->BusServer->UnixDomainSocketPath);
         YT_VERIFY(Config_->PrivateBusServer->UnixDomainSocketPath);
@@ -1278,7 +1309,7 @@ void TJobProxy::ReportResult(
     req->set_finish_time(ToProto(finishTime));
     auto job = FindJob();
     if (job) {
-        FillStatistics(req, job, GetEnrichedStatistics());
+        FillStatistics(req, GetEnrichedStatistics(job));
     }
 
     // Check that data statistics do not contradict with the actual
@@ -1429,31 +1460,27 @@ void TJobProxy::InitializeChunkReaderHost()
         clusterContextList);
 }
 
-TStatistics TJobProxy::GetEnrichedStatistics() const
+IJob::TStatistics TJobProxy::GetEnrichedStatistics(const IJobPtr& job) const
 {
-    TStatistics statistics;
+    auto jobStatistics = job ? job->GetStatistics() : IJob::TStatistics{};
+    auto& statistics = jobStatistics.Statistics;
 
     auto statisticsOutputTableCountLimit = Config_->StatisticsOutputTableCountLimit.value_or(std::numeric_limits<int>::max());
 
-    if (auto job = FindJob()) {
-        auto extendedStatistics = job->GetStatistics();
-        statistics = std::move(extendedStatistics.Statistics);
-
+    if (job) {
         if (job->HasInput()) {
-            statistics.AddSample("/data/input"_SP, extendedStatistics.TotalInputStatistics.DataStatistics);
-            DumpCodecStatistics(extendedStatistics.TotalInputStatistics.CodecStatistics, "/codec/cpu/decode"_SP, &statistics);
+            DumpCodecStatistics(jobStatistics.TotalInputStatistics.CodecStatistics, "/codec/cpu/decode"_SP, &statistics);
         }
 
-        for (int index = 0; index < std::min<int>(statisticsOutputTableCountLimit, extendedStatistics.OutputStatistics.size()); ++index) {
+        for (int index = 0; index < std::min<int>(statisticsOutputTableCountLimit, jobStatistics.OutputStatistics.size()); ++index) {
             auto ypathIndex = TStatisticPathLiteral(ToString(index));
-            statistics.AddSample("/data/output"_SP / ypathIndex, extendedStatistics.OutputStatistics[index].DataStatistics);
-            DumpCodecStatistics(extendedStatistics.OutputStatistics[index].CodecStatistics, "/codec/cpu/encode"_SP / ypathIndex, &statistics);
+            DumpCodecStatistics(jobStatistics.OutputStatistics[index].CodecStatistics, "/codec/cpu/encode"_SP / ypathIndex, &statistics);
         }
 
         auto totalChunkReaderStatistics = New<TChunkReaderStatistics>();
         if (GetJobSpecHelper()->GetJobType() == EJobType::RemoteCopy) {
             // Chunk reader statistics for remote copy is collected in a custom way.
-            if (auto chunkReaderStatistics = extendedStatistics.RemoteCopyChunkReaderStatistics) {
+            if (auto chunkReaderStatistics = jobStatistics.RemoteCopyChunkReaderStatistics) {
                 auto remoteCopyJobSpecExt = GetJobSpecHelper()->GetJobSpec()
                     .GetExtension(TRemoteCopyJobSpecExt::remote_copy_job_spec_ext);
 
@@ -1487,14 +1514,14 @@ TStatistics TJobProxy::GetEnrichedStatistics() const
         }
 
         DumpChunkReaderStatistics(&statistics, "/chunk_reader_statistics"_SP, totalChunkReaderStatistics);
-        DumpTimingStatistics(&statistics, "/chunk_reader_statistics"_SP, extendedStatistics.TimingStatistics);
+        DumpTimingStatistics(&statistics, "/chunk_reader_statistics"_SP, jobStatistics.TimingStatistics);
 
-        for (int index = 0; index < std::min<int>(statisticsOutputTableCountLimit, extendedStatistics.ChunkWriterStatistics.size()); ++index) {
+        for (int index = 0; index < std::min<int>(statisticsOutputTableCountLimit, jobStatistics.ChunkWriterStatistics.size()); ++index) {
             auto ypathIndex = TStatisticPathLiteral(ToString(index));
-            DumpChunkWriterStatistics(&statistics, "/chunk_writer_statistics"_SP / ypathIndex, extendedStatistics.ChunkWriterStatistics[index]);
+            DumpChunkWriterStatistics(&statistics, "/chunk_writer_statistics"_SP / ypathIndex, jobStatistics.ChunkWriterStatistics[index]);
         }
 
-        if (const auto& pipeStatistics = extendedStatistics.PipeStatistics) {
+        if (const auto& pipeStatistics = jobStatistics.PipeStatistics) {
             auto dumpPipeStatistics = [&] (const TStatisticPath& path, const IJob::TStatistics::TPipeStatistics& pipeStatistics) {
                 statistics.AddSample(path / "idle_time"_L, pipeStatistics.ConnectionStatistics.IdleDuration);
                 statistics.AddSample(path / "busy_time"_L, pipeStatistics.ConnectionStatistics.BusyDuration);
@@ -1510,15 +1537,15 @@ TStatistics TJobProxy::GetEnrichedStatistics() const
             }
         }
 
-        if (auto time = extendedStatistics.LatencyStatistics.InputTimeToFirstReadBatch) {
+        if (auto time = jobStatistics.LatencyStatistics.InputTimeToFirstReadBatch) {
             statistics.AddSample("/latency/input/time_to_first_read_batch"_SP, *time);
         }
-        if (auto time = extendedStatistics.LatencyStatistics.InputTimeToFirstWrittenBatch) {
+        if (auto time = jobStatistics.LatencyStatistics.InputTimeToFirstWrittenBatch) {
             statistics.AddSample("/latency/input/time_to_first_written_batch"_SP, *time);
         }
 
         TDuration minOutputTimeToFirstBatch = TDuration::Max();
-        for (const auto& [index, time] : Enumerate(extendedStatistics.LatencyStatistics.OutputTimeToFirstReadBatch)) {
+        for (const auto& [index, time] : Enumerate(jobStatistics.LatencyStatistics.OutputTimeToFirstReadBatch)) {
             if (!time) {
                 continue;
             }
@@ -1534,7 +1561,7 @@ TStatistics TJobProxy::GetEnrichedStatistics() const
                 minOutputTimeToFirstBatch);
         }
 
-        for (const auto& [index, timingStatistics] : SEnumerate(extendedStatistics.WriterTimingStatistics)) {
+        for (const auto& [index, timingStatistics] : SEnumerate(jobStatistics.WriterTimingStatistics)) {
             statistics.AddSample(
                 "/chunk_writer_statistics"_SP / TStatisticPathLiteral(ToString(index)) / "write_time"_L,
                 timingStatistics.WriteTime);
@@ -1610,7 +1637,7 @@ TStatistics TJobProxy::GetEnrichedStatistics() const
 
     statistics.SetTimestamp(TInstant::Now());
 
-    return statistics;
+    return jobStatistics;
 }
 
 IUserJobEnvironmentPtr TJobProxy::CreateUserJobEnvironment(const TJobSpecEnvironmentOptions& options) const
@@ -2071,6 +2098,16 @@ void TJobProxy::CheckMemoryUsage()
         YT_TLOG_DEBUG("Requesting node for memory usage increase")
             .With("OldMemoryReserve", RequestedMemoryReserve_.load())
             .With("NewMemoryReserve", memoryReserve);
+        // The node may abort the job for overdraft on this request, reporting the statistics it has.
+        // Deliver fresh max_memory first; otherwise the controller agent cannot tell which process overdrafted.
+        auto executedEvent = HeartbeatExecutor_->GetExecutedEvent();
+        HeartbeatExecutor_->ScheduleOutOfBand();
+        auto error = WaitFor(executedEvent);
+        if (error.IsOK()) {
+            error = WaitFor(LastHeartbeatFuture_);
+        }
+        YT_TLOG_ERROR_UNLESS(error.IsOK(), "Failed to send heartbeat before memory reserve increase")
+            .With(error);
         RequestedMemoryReserve_ = memoryReserve;
         UpdateResourceUsage();
     }
@@ -2106,8 +2143,7 @@ void TJobProxy::FillJobResult(TJobResult* jobResult)
     PatchInterruptDescriptor(ChunkIdToOriginalSpec_, interruptDescriptor);
 
     if (!interruptDescriptor.UnreadDataSliceDescriptors.empty()) {
-        auto inputStatistics = job->GetStatistics().TotalInputStatistics.DataStatistics;
-        if (inputStatistics.row_count() > 0) {
+        if (job->GetReadRowCount() > 0) {
             // NB(psushin): although we definitely have read some of the rows, the job may have made no progress,
             // since all of these row are from foreign tables, and therefor the ReadDataSliceDescriptors is empty.
             // Still we would like to treat such a job as interrupted, otherwise it may lead to an infinite sequence
@@ -2176,6 +2212,22 @@ void TJobProxy::FillStderrResult(TJobResult* jobResult)
 }
 
 void TJobProxy::Abort(EJobProxyExitCode exitCode)
+{
+    auto abortFuture = AbortFuture_.Transform([&] (TFuture<void>& future) {
+        if (!future) {
+            future = BIND(&TJobProxy::DoAbort, MakeStrong(this), exitCode)
+                .AsyncVia(JobThread_->GetInvoker())
+                .Run()
+                .ToUncancelable();
+        }
+        return future;
+    });
+
+    WaitFor(abortFuture)
+        .ThrowOnError();
+}
+
+void TJobProxy::DoAbort(EJobProxyExitCode exitCode)
 {
     if (Config_->SendHeartbeatBeforeAbort) {
         auto error = WaitFor(HeartbeatExecutor_->GetExecutedEvent());

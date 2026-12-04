@@ -9,6 +9,8 @@ import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
+from google.protobuf.message import DecodeError, EncodeError, Message as ProtoMessage
+
 from .computation import TransformResult
 from .row import (
     ExtendedMessage,
@@ -22,6 +24,8 @@ from .row import (
 from .state import (
     ExternalState,
     EXTERNAL_STATE_RESET,
+    ProtoExternalState,
+    StateFormat,
     State,
     StatesHolder,
 )
@@ -53,6 +57,21 @@ def _validate_external_state_name(name: str) -> None:
     pos = name.find("//")
     if pos != -1:
         raise ValueError(f"External state name contains two adjacent '/' at position {pos}: {name!r}")
+
+
+def _is_proto_message_class(value) -> bool:
+    """Whether |value| is a concrete protobuf message class; the base Message has no descriptor."""
+    return isinstance(value, type) and issubclass(value, ProtoMessage) and value.DESCRIPTOR is not None
+
+
+def _validated_proto_declarations(states) -> Dict[str, type]:
+    """Copy the state name to protobuf message class map, validating every entry."""
+    states = dict(states or {})
+    for name, proto_class in states.items():
+        _validate_external_state_name(name)
+        if not _is_proto_message_class(proto_class):
+            raise TypeError(f"External state {name} requires a protobuf message class")
+    return states
 
 
 # ---------- State Accessors ----------
@@ -293,6 +312,8 @@ class ExternalStateAccessor(Payload):
     """
 
     def __init__(self, states_holder: StatesHolder, key: Payload):
+        if states_holder.state_format != StateFormat.SIMPLE_ROW:
+            raise ValueError(f"External state {states_holder.name} is not in the row format")
         self._states_holder = states_holder
         self._row_key = key.row if key else None
         # Resolve current payload.
@@ -335,6 +356,74 @@ class ReadOnlyExternalStateAccessor(ExternalStateAccessor):
         raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
 
 
+class ProtoExternalStateAccessor:
+    """External protobuf state with explicit snapshot writes through set().
+
+    get() returns an independent message or None. Editing it has no effect until set();
+    set() replaces the whole profile, including clearing fields absent from the message.
+    """
+
+    def __init__(self, states_holder: StatesHolder, key: Payload, proto_class, *, read_only: bool = False):
+        if states_holder.state_format != StateFormat.PROTO:
+            raise ValueError(f"External state {states_holder.name} is not in the proto format")
+        if not _is_proto_message_class(proto_class):
+            raise TypeError("proto_class must be a protobuf message class")
+        registered_type = proto_class.DESCRIPTOR.full_name
+        if states_holder.proto_type != registered_type:
+            raise ValueError(
+                f"Proto type mismatch for external state {states_holder.name}: "
+                f"expected {states_holder.proto_type}, got {registered_type}"
+            )
+        if key is None:
+            raise ValueError(f"External state {states_holder.name} requires a key")
+        self._states_holder = states_holder
+        self._row_key = key.row
+        self._proto_class = proto_class
+        self._read_only = read_only
+
+    def get(self):
+        """Return an independent message, or None for missing/reset state."""
+        state = self._states_holder.get(self._row_key)
+        if state is None or state.reset or state.state is None:
+            return None
+        message = self._proto_class()
+        try:
+            message.ParseFromString(state.state)
+        except DecodeError as error:
+            raise ValueError(f"Failed to parse external state {self._states_holder.name}") from error
+        if not message.IsInitialized():
+            raise ValueError(f"Uninitialized protobuf in external state {self._states_holder.name}")
+        return message
+
+    def get_or_default(self):
+        """Return a message snapshot, or a fresh empty message without creating a state."""
+        message = self.get()
+        return message if message is not None else self._proto_class()
+
+    def set(self, value):
+        """Save a snapshot of value; subsequent edits to value are independent."""
+        self._validate_writable()
+        if not isinstance(value, self._proto_class):
+            raise TypeError(
+                f"External state {self._states_holder.name} expects {self._proto_class.DESCRIPTOR.full_name}"
+            )
+        # Serialize before touching the holder so failed writes preserve the previous value.
+        try:
+            payload = value.SerializeToString()
+        except EncodeError as error:
+            raise ValueError(f"Failed to serialize external state {self._states_holder.name}: {error}") from error
+        self._states_holder.set(self._row_key, ProtoExternalState(state=payload))
+
+    def clear(self):
+        """Reset the profile, distinct from storing an empty message."""
+        self._validate_writable()
+        self._states_holder.set(self._row_key, ProtoExternalState(reset=True))
+
+    def _validate_writable(self):
+        if self._read_only:
+            raise ReadOnlyExternalStateError("joined external state is read-only; joiners never write back")
+
+
 # ---------- RuntimeContext ----------
 
 
@@ -357,13 +446,19 @@ class DefaultRuntimeContext:
         resources: Optional[Dict[str, Any]] = None,
         http_client: Optional["HttpClient"] = None,
         https_client: Optional["HttpClient"] = None,
+        system_watermarks: Optional[Dict[str, int]] = None,
+        min_input_watermark: Optional[int] = None,
     ):
         self._internal_state_names = internal_state_names
         self._stream_specs = stream_specs
         self._internal_states = internal_states
         self._external_states = external_states
         self._watermarks = watermarks
-        self._min_watermark = min_watermark
+        self._system_watermarks = system_watermarks or {}
+        self._min_reported_watermark = min_watermark
+        self._min_input_watermark = (
+            min(watermarks.values(), default=0) if min_input_watermark is None else min_input_watermark
+        )
         self._computation_parameters = computation_parameters
         self._computation_dynamic_parameters = computation_dynamic_parameters
         self._key_schema = key_schema or EMPTY_SCHEMA
@@ -409,6 +504,23 @@ class DefaultRuntimeContext:
             raise ValueError(f"Joined external state {name} not found")
         return ReadOnlyExternalStateAccessor(states_holder, key)
 
+    def proto_external_state(self, name: str, message_or_timer, proto_class) -> ProtoExternalStateAccessor:
+        """Access a protobuf profile with explicit set()/clear() writes."""
+        _validate_external_state_name(name)
+        holder = self._external_states.get(name)
+        if holder is None:
+            raise ValueError(f"External state {name} not found")
+        return ProtoExternalStateAccessor(holder, getattr(message_or_timer, "key", None), proto_class)
+
+    def joined_proto_external_state(self, name: str, message_or_timer, proto_class) -> ProtoExternalStateAccessor:
+        """Read a joined protobuf profile; returned messages are independent snapshots."""
+        _validate_external_state_name(name)
+        self._validate_joiner_state_name(name)
+        holder = self._joined_external_states.get(name)
+        if holder is None:
+            raise ValueError(f"Joined external state {name} not found")
+        return ProtoExternalStateAccessor(holder, getattr(message_or_timer, "key", None), proto_class, read_only=True)
+
     @property
     def parameters(self) -> Dict[str, Any]:
         """Computation parameters."""
@@ -421,12 +533,35 @@ class DefaultRuntimeContext:
 
     @property
     def min_watermark(self) -> int:
-        """Minimum input event watermark across all streams."""
-        return self._min_watermark
+        """Alias for min_input_watermark."""
+        return self.min_input_watermark
+
+    @property
+    def min_input_watermark(self) -> int:
+        """Minimum event watermark across input_stream_ids in the job spec.
+
+        A missing input watermark counts as 0, and an empty input stream list gives 2**64 - 1.
+        If job info omits input_stream_ids, take the minimum of the last reported value for each
+        stream, or 0 if none were reported.
+        """
+        return self._min_input_watermark
+
+    @property
+    def min_reported_watermark(self) -> int:
+        """Legacy minimum across all event watermarks reported for the batch.
+
+        The companion caps this value at 2**63 - 1 and uses that value when no watermarks
+        are reported. The test harness uses the minimum supplied value, or 0 if there is none.
+        """
+        return self._min_reported_watermark
 
     def watermark(self, stream_id: str) -> Optional[int]:
         """Event watermark for a specific stream."""
         return self._watermarks.get(stream_id)
+
+    def system_watermark(self, stream_id: str) -> Optional[int]:
+        """System watermark for a specific stream."""
+        return self._system_watermarks.get(stream_id)
 
     def message_builder(self, stream_id: str) -> MessageBuilder:
         """Create a MessageBuilder for the given stream."""
@@ -524,6 +659,8 @@ class RequestContext:
     external_states: Dict[str, StatesHolder] = field(default_factory=dict)
     joined_external_states: Dict[str, StatesHolder] = field(default_factory=dict)
     watermarks: Dict[str, int] = field(default_factory=dict)
+    system_watermarks: Dict[str, int] = field(default_factory=dict)
+    # Aggregate of all reported event watermarks, exposed as min_reported_watermark in callbacks.
     min_watermark: int = 0
     job: Any = None
     stream_specs_override: Optional[StreamSpecs] = None
@@ -558,14 +695,22 @@ class PipelineContext:
         self._computations: Dict[str, Any] = {}
         self._streams_context = FlowStreamsContext()
         self._resource_factories: Dict[str, Any] = {}
+        self._proto_external_states: Dict[str, Dict[str, type]] = {}
+        self._joined_proto_external_states: Dict[str, Dict[str, type]] = {}
         self._frozen = False
 
-    def register_computation(self, computation):
+    def register_computation(self, computation, *, proto_external_states=None, joined_proto_external_states=None):
         if self._frozen:
             raise RuntimeError(self._FROZEN_MSG)
         if computation.computation_id in self._computations:
             raise ValueError(f"Computation {computation.computation_id} already exists")
+        managers = _validated_proto_declarations(proto_external_states)
+        joiners = _validated_proto_declarations(joined_proto_external_states)
         self._computations[computation.computation_id] = computation
+        if managers:
+            self._proto_external_states[computation.computation_id] = managers
+        if joiners:
+            self._joined_proto_external_states[computation.computation_id] = joiners
 
     def register_resource_class(self, resource_class_name: str, factory):
         """Register a companion resource class by the name the pipeline spec
@@ -596,6 +741,14 @@ class PipelineContext:
 
     def get_computation(self, computation_id: str):
         return self._computations.get(computation_id)
+
+    def get_proto_external_states(self) -> Dict[str, Dict[str, type]]:
+        """Return profile manager declarations by computation id and state name."""
+        return {cid: dict(states) for cid, states in self._proto_external_states.items()}
+
+    def get_joined_proto_external_states(self) -> Dict[str, Dict[str, type]]:
+        """Return profile joiner declarations by computation id and state name."""
+        return {cid: dict(states) for cid, states in self._joined_proto_external_states.items()}
 
     def get_stream_context(self) -> FlowStreamsContext:
         return self._streams_context

@@ -140,6 +140,7 @@ struct TQueryTrackerProxyConfig
     i64 MaxQueryFileCount;
     i64 MaxQueryFileNameSizeBytes;
     i64 MaxQueryFileContentSizeBytes;
+    TDuration QueriesByMutationIdTtl;
 
     REGISTER_YSON_STRUCT(TQueryTrackerProxyConfig);
 
@@ -188,6 +189,9 @@ struct TQueryTrackerBootstrapConfig
 
     std::string User;
 
+    // Members have superuser capabilities within Query Tracker only.
+    std::optional<std::string> AdminsGroup;
+
     NYTree::IMapNodePtr CypressAnnotations;
 
     NCypressElection::TCypressElectionManagerConfigPtr ElectionManager;
@@ -224,6 +228,7 @@ struct TQueryTrackerComponentDynamicConfig
 {
     NAlertManager::TAlertManagerDynamicConfigPtr AlertManager;
     TQueryTrackerDynamicConfigPtr QueryTracker;
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TQueryTrackerComponentDynamicConfig);
 

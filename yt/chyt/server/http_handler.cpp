@@ -10,6 +10,8 @@
 #include <Access/AccessControl.h>
 #include <Access/User.h>
 
+#include <Common/Exception.h>
+
 #include <DBPoco/Util/LayeredConfiguration.h>
 
 #include <DBPoco/URI.h>
@@ -20,14 +22,36 @@
 #include <Server/NotFoundHandler.h>
 #include <Server/StaticRequestHandler.h>
 
-#include <Server/HTTP/sendExceptionToHTTPClient.h>
-
 #include <base/getFQDNOrHostName.h>
 
 namespace NYT::NClickHouseServer {
 
 using namespace NTracing;
 using namespace NLogging;
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+void DrainRequestBody(DB::HTTPServerRequest* request, DB::HTTPServerResponse* response)
+{
+    const auto& Logger = ClickHouseYtLogger;
+
+    if (!request->getChunkedTransferEncoding() && !request->hasContentLength()) {
+        return;
+    }
+
+    // Closing with an unread body can make the peer see an RST instead of this response.
+    try {
+        request->getStream().ignoreAll();
+    } catch (const std::exception& ex) {
+        response->setKeepAlive(false);
+        YT_TLOG_WARNING("Failed to drain request body")
+            .With(ex);
+    }
+}
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -45,8 +69,7 @@ public:
         const ProfileEvents::Event& /*write_event*/) override
     {
         try {
-            // Closing with an unread body makes the peer see an RST instead of this response.
-            DB::drainRequestIfNeeded(request, response);
+            DrainRequestBody(&request, &response);
 
             response.set("X-ClickHouse-Server-Display-Name", Server_.config().getString("display_name", getFQDNOrHostName()));
             response.setStatusAndReason(DB::HTTPResponse::HTTP_MOVED_PERMANENTLY);
@@ -125,8 +148,7 @@ public:
         auto replyError = [&] (DBPoco::Net::HTTPResponse::HTTPStatus statusCode, const TError& error) {
             YT_TLOG_INFO("Replying with error")
                 .With(error);
-            // Closing with an unread body makes the peer see an RST instead of this response.
-            DB::drainRequestIfNeeded(request, response);
+            DrainRequestBody(&request, &response);
             // Without this header proxy thinks that the response is not from clickhouse instance.
             response.set("X-ClickHouse-Server-Display-Name", Server_.config().getString("display_name", getFQDNOrHostName()));
             response.setStatusAndReason(statusCode);
@@ -160,11 +182,6 @@ public:
                     Host_->GetConfig()->QuerySampling->QuerySamplingRate));
             return;
         }
-
-        YT_TLOG_DEBUG("Preparing clickhouse user")
-            .With("UserName", userName);
-        Host_->PrepareClickHouseUser(userName);
-        YT_TLOG_DEBUG("User prepared");
 
         DB::HTTPHandler::handleRequest(request, response, writeEvent);
     }

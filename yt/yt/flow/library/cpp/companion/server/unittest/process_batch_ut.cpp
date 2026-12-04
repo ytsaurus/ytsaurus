@@ -4,6 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
+#include <yt/yt/flow/library/cpp/common/process_function_graph.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/runtime_context.h>
 #include <yt/yt/flow/library/cpp/common/runtime_init_context.h>
@@ -11,6 +12,7 @@
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
+#include <yt/yt/flow/library/cpp/companion/client/batch_codec.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_client_detail.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
 
@@ -33,6 +35,7 @@
 #include <library/cpp/testing/common/network.h>
 
 #include <util/generic/map.h>
+#include <util/string/subst.h>
 #include <util/system/datetime.h>
 #include <util/system/getpid.h>
 
@@ -82,6 +85,27 @@ public:
 
 private:
     TMutableStateKeyClient<i64> Counter_;
+};
+
+class TUnittestLargeStateFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& initContext) override
+    {
+        initContext->InitClient(State_, "counter");
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& /*output*/,
+        const IRuntimeContextPtr& /*context*/) override
+    {
+        *State_.GetState(message) = std::string(2048, 'x');
+    }
+
+private:
+    TMutableStateKeyClient<std::string> State_;
 };
 
 //! Burns a few milliseconds of CPU; used to test the cpu_time_ns metric.
@@ -139,7 +163,7 @@ class TUnittestOffsetFunction
 public:
     void Init(const IRuntimeInitContextPtr& initContext) override
     {
-        Offset_ = initContext->GetParameters<TUnittestOffsetParameters>()->Offset;
+        Parameters_ = initContext->GetParameters<TUnittestOffsetParameters>();
     }
 
     void ProcessMessage(
@@ -151,12 +175,13 @@ public:
         builder.SetMessageId(TMessageId(Format("out-%v", message->MessageId)));
         builder.SetSystemTimestamp(message->SystemTimestamp);
         builder.SetAlignmentTimestamp(message->AlignmentTimestamp);
-        builder.Payload().Set(GetColumnValue<ui64>(*message, 0) + Offset_, "key");
+        EXPECT_EQ(context->GetParameters<TUnittestOffsetParameters>(), Parameters_);
+        builder.Payload().Set(GetColumnValue<ui64>(*message, 0) + context->GetParameters<TUnittestOffsetParameters>()->Offset, "key");
         output->AddMessage(builder.Finish());
     }
 
 private:
-    ui64 Offset_ = 0;
+    TIntrusivePtr<TUnittestOffsetParameters> Parameters_;
 };
 
 //! Registered without a parameters type but asks for a typed one; used to test the mismatch path.
@@ -181,6 +206,9 @@ public:
         SawNullClientsCache = !context->ClientsCache;
         SawNullInvoker = !context->Invoker;
         SawNullPrimaryClient = !context->RetryableClient;
+        SawComputationSpec = context->ComputationSpec &&
+            context->ComputationSpec->ProcessingFunction ==
+                "NYT::NFlow::NCompanionServer::TUnittestContextConstructorFunction";
         ConstructorContext = context;
         ++ConstructionCount;
     }
@@ -199,6 +227,7 @@ public:
     static bool SawNullClientsCache;
     static bool SawNullInvoker;
     static bool SawNullPrimaryClient;
+    static bool SawComputationSpec;
     static bool SawSameInitContext;
 
 private:
@@ -213,7 +242,36 @@ bool TUnittestContextConstructorFunction::SawNoPartition = false;
 bool TUnittestContextConstructorFunction::SawNullClientsCache = false;
 bool TUnittestContextConstructorFunction::SawNullInvoker = false;
 bool TUnittestContextConstructorFunction::SawNullPrimaryClient = false;
+bool TUnittestContextConstructorFunction::SawComputationSpec = false;
 bool TUnittestContextConstructorFunction::SawSameInitContext = false;
+
+//! Records the partition and the epoch state the worker sent.
+class TUnittestEpochProbeFunction
+    : public IProcessFunction
+{
+public:
+    void Init(const IRuntimeInitContextPtr& initContext) override
+    {
+        PartitionId = initContext->GetPartitionId();
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& /*message*/,
+        const IOutputCollectorPtr& /*output*/,
+        const IRuntimeContextPtr& context) override
+    {
+        CurrentTimestamp = context->GetCurrentTimestamp();
+        EpochUniqueSeqNo = context->GetEpochUniqueSeqNo();
+    }
+
+    static std::optional<TPartitionId> PartitionId;
+    static std::optional<TSystemTimestamp> CurrentTimestamp;
+    static std::optional<TUniqueSeqNo> EpochUniqueSeqNo;
+};
+
+std::optional<TPartitionId> TUnittestEpochProbeFunction::PartitionId;
+std::optional<TSystemTimestamp> TUnittestEpochProbeFunction::CurrentTimestamp;
+std::optional<TUniqueSeqNo> TUnittestEpochProbeFunction::EpochUniqueSeqNo;
 
 class TUnittestClientConstructorFunction
     : public IProcessFunction
@@ -273,6 +331,7 @@ private:
 // The passthrough function is registered through the typed pipeline API in the
 // fixture; the extra spec-selectable functions keep using the macro.
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestCountingFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestLargeStateFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestOffsetFunction, TUnittestOffsetParameters);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestMismatchedParametersFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestHttpFunction, TUnittestHttpParameters);
@@ -280,6 +339,7 @@ YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestBusyFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestSyncFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestContextConstructorFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestClientConstructorFunction);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestEpochProbeFunction);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -296,6 +356,7 @@ class TProcessBatchTest
     : public ::testing::Test
 {
 protected:
+    const size_t MaxBatchRpcSize_;
     ::NTesting::TPortHolder Port_;
     TCompanionServerPtr Server_;
     std::optional<NCompanion::TCompanionProxy> Proxy_;
@@ -305,6 +366,10 @@ protected:
     NTableClient::TTableSchemaPtr OutputSchema_ = New<NTableClient::TTableSchema>(Schema_->Columns());
     TStreamSpecsPtr StreamSpecs_;
     TJobId JobId_ = TJobId(TGuid::Create());
+
+    explicit TProcessBatchTest(size_t maxBatchRpcSize = NCompanion::MaxCompanionBatchRpcSize)
+        : MaxBatchRpcSize_(maxBatchRpcSize)
+    { }
 
     void SetUp() override
     {
@@ -316,10 +381,11 @@ protected:
         TPipeline pipeline;
         pipeline.AddTransform<TUnittestPassthroughFunction>("my_computation");
 
-        Server_ = New<TCompanionServer>(config, pipeline);
+        Server_ = New<TCompanionServer>(config, pipeline, nullptr, MaxBatchRpcSize_);
         Server_->Start();
         Proxy_.emplace(NCompanion::CreateCompanionProxy(
-            Format("localhost:%v", static_cast<int>(Port_))));
+            Format("localhost:%v", static_cast<int>(Port_)),
+            NCompanion::ECompanionTransport::YTRpc));
 
         THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>> streamSpecMap;
         for (const auto& [streamId, specId, schema] : {
@@ -399,10 +465,48 @@ protected:
                 builder.Payload().Set(keyValue, "key");
             });
         auto* protoMessage = req->add_messages();
-        ToProto(protoMessage->mutable_message(), *message, StreamSpecs_);
+        auto* wireMessage = protoMessage->mutable_message();
+        ToProto(wireMessage, *message, StreamSpecs_);
+        NCompanion::MoveMessagePayloadToAttachment(
+            wireMessage,
+            &req->Attachments(),
+            protoMessage->mutable_payload_attachment());
         ToProto(protoMessage->mutable_key(), message->Key);
     }
 };
+
+TMessage DecodeOutputMessage(const NCompanion::TCompanionProxy::TRspProcessBatchPtr& response, const TStreamSpecsPtr& specs)
+{
+    const auto& group = response->data().output(0);
+    return NCompanion::DecodeBatchMessage(
+        group.messages(0),
+        specs,
+        response->Attachments(),
+        &group.message_payload_attachments(0));
+}
+
+class TProcessBatchSizeLimitTest
+    : public TProcessBatchTest
+{
+public:
+    TProcessBatchSizeLimitTest()
+        : TProcessBatchTest(/*maxBatchRpcSize*/ 4096)
+    { }
+};
+
+TEST_F(TProcessBatchSizeLimitTest, ServiceRejectsOversizedResponse)
+{
+    auto request = BuildRequest("NYT::NFlow::NCompanionServer::TUnittestLargeStateFunction");
+    AddMessage(request, 1, "m1");
+    AddMessage(request, 2, "m2");
+    ASSERT_NO_THROW(NCompanion::ValidateCompanionBatchRpcSize(
+        request->ByteSizeLong(),
+        request->Attachments(),
+        MaxBatchRpcSize_));
+
+    auto result = NConcurrency::WaitFor(request->Invoke());
+    EXPECT_TRUE(result.FindMatching(EErrorCode::CompanionBatchTooLarge)) << Format("%v", result);
+}
 
 TEST_F(TProcessBatchTest, JobNotFoundThenHealed)
 {
@@ -422,7 +526,9 @@ TEST_F(TProcessBatchTest, JobNotFoundThenHealed)
         ASSERT_EQ(group.parent_ids_size(), 1);
         EXPECT_EQ(group.parent_ids(0), "m1");
         ASSERT_EQ(group.messages_size(), 1);
-        auto message = FromProto<TMessage>(group.messages(0), StreamSpecs_);
+        ASSERT_EQ(group.message_payload_attachments_size(), 1);
+        EXPECT_TRUE(group.messages(0).payload().empty());
+        auto message = DecodeOutputMessage(rsp, StreamSpecs_);
         EXPECT_EQ(message.StreamId, TStreamId("output"));
         EXPECT_EQ(GetColumnValue<ui64>(message, 0), ui64{7});
     }
@@ -526,6 +632,7 @@ TEST_F(TProcessBatchTest, ClientRemoveJob)
 
     auto client = New<NCompanion::TCompanionClient>(
         Format("localhost:%v", static_cast<int>(Port_)),
+        NCompanion::ECompanionTransport::YTRpc,
         /*timeout*/ TDuration::Seconds(5),
         TExponentialBackoffOptions{},
         /*statusProfiler*/ nullptr);
@@ -554,10 +661,15 @@ TEST_F(TProcessBatchTest, StatefulCounterRoundTrip)
         EXPECT_EQ(state.name(), "counter");
         ASSERT_EQ(state.stateitems_size(), 1);
         EXPECT_FALSE(state.stateitems(0).reset());
-        stateBytes = state.stateitems(0).state();
+        ASSERT_TRUE(state.stateitems(0).has_state_attachment());
+        EXPECT_FALSE(state.stateitems(0).has_state());
+        const auto attachedState = NCompanion::GetBatchAttachment(
+            rsp->Attachments(),
+            state.stateitems(0).state_attachment());
+        stateBytes.assign(attachedState.Begin(), attachedState.Size());
 
         ASSERT_EQ(rsp->data().output_size(), 1);
-        auto message = FromProto<TMessage>(rsp->data().output(0).messages(0), StreamSpecs_);
+        auto message = DecodeOutputMessage(rsp, StreamSpecs_);
         EXPECT_EQ(GetColumnValue<ui64>(message, 0), ui64{1});
     }
 
@@ -570,11 +682,14 @@ TEST_F(TProcessBatchTest, StatefulCounterRoundTrip)
         auto* item = protoState->add_stateitems();
         ToProto(item->mutable_key(), MakeKey(ui64{1}));
         item->set_reset(false);
-        item->set_state(stateBytes);
+        NCompanion::AddBatchAttachment(
+            &req->Attachments(),
+            item->mutable_state_attachment(),
+            TSharedRef::FromString(stateBytes));
 
         auto rsp = req->Invoke().BlockingGet().ValueOrThrow();
         ASSERT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
-        auto message = FromProto<TMessage>(rsp->data().output(0).messages(0), StreamSpecs_);
+        auto message = DecodeOutputMessage(rsp, StreamSpecs_);
         EXPECT_EQ(GetColumnValue<ui64>(message, 0), ui64{2});
     }
 }
@@ -609,7 +724,7 @@ TEST_F(TProcessBatchTest, StaticParametersParsedIntoRegisteredType)
     auto rsp = req->Invoke().BlockingGet().ValueOrThrow();
     ASSERT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
     ASSERT_EQ(rsp->data().output_size(), 1);
-    auto message = FromProto<TMessage>(rsp->data().output(0).messages(0), StreamSpecs_);
+    auto message = DecodeOutputMessage(rsp, StreamSpecs_);
     EXPECT_EQ(GetColumnValue<ui64>(message, 0), ui64{42});
 }
 
@@ -646,7 +761,7 @@ TEST_F(TProcessBatchTest, HttpClientReachesProcessFunction)
     ASSERT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
     ASSERT_EQ(rsp->data().output_size(), 1);
     ASSERT_EQ(rsp->data().output(0).messages_size(), 1);
-    auto message = FromProto<TMessage>(rsp->data().output(0).messages(0), StreamSpecs_);
+    auto message = DecodeOutputMessage(rsp, StreamSpecs_);
     EXPECT_EQ(GetColumnValue<ui64>(message, 0), ui64{200});
 }
 
@@ -672,6 +787,27 @@ TEST_F(TProcessBatchTest, SyncFunctionRejected)
         testing::HasSubstr("sync process functions are not supported"));
 }
 
+TEST_F(TProcessBatchTest, GraphFunctionRejected)
+{
+    // A class the graph accepts as its host, so only the companion check rejects the spec.
+    auto req = BuildRequest(std::string(ProcessFunctionGraphFunctionName));
+    auto spec = req->job_info().spec();
+    SubstGlobal(spec, "NYT::NFlow::NCompanion::TTransformCompanionComputation", "NYT::NFlow::TProcessFunctionComputation");
+    req->mutable_job_info()->set_spec(spec);
+    AddMessage(req, 1, "m1");
+    auto rspOrError = req->Invoke().BlockingGet();
+    ASSERT_FALSE(rspOrError.IsOK());
+    EXPECT_THAT(
+        ToString(static_cast<const TError&>(rspOrError)),
+        testing::HasSubstr("process function graphs are not supported in companions"));
+
+    // The companion survives the rejected request.
+    auto healthyReq = BuildRequest("NYT::NFlow::NCompanionServer::TUnittestPassthroughFunction");
+    AddMessage(healthyReq, 1, "m1");
+    auto rsp = healthyReq->Invoke().BlockingGet().ValueOrThrow();
+    EXPECT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
+}
+
 TEST_F(TProcessBatchTest, ContextConstructorRunsBeforeInit)
 {
     TUnittestContextConstructorFunction::ConstructionCount = 0;
@@ -682,6 +818,7 @@ TEST_F(TProcessBatchTest, ContextConstructorRunsBeforeInit)
     TUnittestContextConstructorFunction::SawNullClientsCache = false;
     TUnittestContextConstructorFunction::SawNullInvoker = false;
     TUnittestContextConstructorFunction::SawNullPrimaryClient = false;
+    TUnittestContextConstructorFunction::SawComputationSpec = false;
     TUnittestContextConstructorFunction::SawSameInitContext = false;
 
     auto req = BuildRequest("NYT::NFlow::NCompanionServer::TUnittestContextConstructorFunction");
@@ -696,7 +833,41 @@ TEST_F(TProcessBatchTest, ContextConstructorRunsBeforeInit)
     EXPECT_TRUE(TUnittestContextConstructorFunction::SawNullClientsCache);
     EXPECT_TRUE(TUnittestContextConstructorFunction::SawNullInvoker);
     EXPECT_TRUE(TUnittestContextConstructorFunction::SawNullPrimaryClient);
+    EXPECT_TRUE(TUnittestContextConstructorFunction::SawComputationSpec);
     EXPECT_TRUE(TUnittestContextConstructorFunction::SawSameInitContext);
+}
+
+TEST_F(TProcessBatchTest, PartitionAndEpochStateReachProcessFunction)
+{
+    TUnittestEpochProbeFunction::PartitionId.reset();
+    TUnittestEpochProbeFunction::CurrentTimestamp.reset();
+    TUnittestEpochProbeFunction::EpochUniqueSeqNo.reset();
+
+    auto partitionId = TPartitionId(TGuid::Create());
+    {
+        auto req = BuildRequest("NYT::NFlow::NCompanionServer::TUnittestEpochProbeFunction");
+        ToProto(req->mutable_job_info()->mutable_partition_id(), partitionId);
+        req->set_current_timestamp(1'000);
+        req->set_epoch_unique_seq_no(2'000);
+        AddMessage(req, 1, "m1");
+        auto rsp = req->Invoke().BlockingGet().ValueOrThrow();
+        ASSERT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
+    }
+    EXPECT_EQ(TUnittestEpochProbeFunction::PartitionId, partitionId);
+    EXPECT_EQ(TUnittestEpochProbeFunction::CurrentTimestamp, TSystemTimestamp(1'000));
+    EXPECT_EQ(TUnittestEpochProbeFunction::EpochUniqueSeqNo, TUniqueSeqNo(2'000));
+
+    {
+        // The cached job takes the epoch state of every batch.
+        auto req = BuildRequest(std::nullopt);
+        req->set_current_timestamp(3'000);
+        req->set_epoch_unique_seq_no(4'000);
+        AddMessage(req, 2, "m2");
+        auto rsp = req->Invoke().BlockingGet().ValueOrThrow();
+        ASSERT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
+    }
+    EXPECT_EQ(TUnittestEpochProbeFunction::CurrentTimestamp, TSystemTimestamp(3'000));
+    EXPECT_EQ(TUnittestEpochProbeFunction::EpochUniqueSeqNo, TUniqueSeqNo(4'000));
 }
 
 TEST_F(TProcessBatchTest, ClientDependencyIsRejected)
@@ -726,7 +897,7 @@ TEST_F(TProcessBatchTest, SourceStreamOverride)
     }
     auto overrideSpecs = New<TStreamSpecs>(overrideMap);
 
-    auto req = BuildRequest("NYT::NFlow::NCompanionServer::TUnittestPassthroughFunction");
+    auto req = BuildRequest("NYT::NFlow::NCompanionServer::TUnittestOffsetFunction", "{offset = 40}");
     for (const auto& [streamId, specId, schema] : {
             std::tuple{TStreamId("input"), TStreamSpecId(11), overrideSchema},
             std::tuple{TStreamId("output"), TStreamSpecId(12), overrideOutputSchema}})
@@ -753,6 +924,8 @@ TEST_F(TProcessBatchTest, SourceStreamOverride)
     ASSERT_EQ(rsp->data().output_size(), 1);
     // The output message is encoded against the override specs.
     EXPECT_EQ(rsp->data().output(0).messages(0).stream_spec_id(), 12);
+    auto outputMessage = DecodeOutputMessage(rsp, overrideSpecs);
+    EXPECT_EQ(GetColumnValue<ui64>(outputMessage, 0), ui64{45});
 }
 
 ////////////////////////////////////////////////////////////////////////////////

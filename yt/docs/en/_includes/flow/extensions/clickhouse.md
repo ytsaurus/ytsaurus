@@ -6,14 +6,13 @@ The extension is built on the native C++ client [contrib/libs/clickhouse-cpp]({{
 
 ## Sink family {#sink-family}
 
-The sink class selects the guarantee level. `TAtMostOnceClickHouseSink` remains at-most-once in both strategy modes; the strategy selects whether delivery is ordered and persisted or uses a bounded lossy queue:
+The sink class selects the guarantee level:
 
 - `NYT::NFlow::TClickHouseBatchingSink` &mdash; **the recommended option**, exactly-once with deterministic batching (one `INSERT` per batch). Repartition-safe (see [Processing guarantees](../../../flow/concepts/guarantees.md#clickhouse-guarantees)).
 - `NYT::NFlow::TShardedClickHouseBatchingSink` &mdash; exactly-once with the same batching for the multi-shard `shard_hosts` form.
-- `NYT::NFlow::TAtLeastOnceClickHouseSink` &mdash; at-least-once: the epoch batch is written synchronously during processing, without intermediate storage and without a deduplication token. Latency and load on {{product-name}} are lower. A failed write prevents the epoch from committing, so messages are not lost, but duplicates are possible on failure. Known transient errors are retried without a limit; unclassified errors are attempted at most `max_insert_attempts` times in total (10 by default), and permanent errors fail immediately. Suitable for idempotent data marts (`ReplacingMergeTree`, `argMax` rollups).
-- `NYT::NFlow::TAtMostOnceClickHouseSink` &mdash; at-most-once in both modes. With the default static setting `at_most_once_strategy.enabled = false`, pending messages stay in `output_messages` and use ordered delivery; a connection or session failure before `INSERT` starts may therefore be retried. Set the option to `true` to send each message independently through a bounded in-memory queue without waiting for delivery. Its dynamic limit is `at_most_once_strategy.total_queue_bytes_limit`, and the sink logs a warning when it drops messages on overflow. In either mode, once `INSERT` has started, a failed insert is acknowledged instead of retried, so it does not block subsequent messages.
+- `NYT::NFlow::TAtLeastOnceClickHouseSink` &mdash; at-least-once: the epoch batch is written synchronously during processing, without intermediate storage and without a deduplication token. Latency and load on {{product-name}} are lower. A failed write prevents the epoch from committing, so messages are not lost, but duplicates are possible on failure. After the session starts, known transient insert errors and confirmed replica outages are retried without a limit. Unclassified insert errors and inconclusive connection-admission errors use the `max_insert_attempts` budget (10 by default); permanent errors fail immediately. Suitable for idempotent data marts (`ReplacingMergeTree`, `argMax` rollups).
 
-For either exactly-once class, a permanent insert error or exhausted unclassified insert attempts produces the `Giving up insert into ClickHouse` error. Every later write handled by the same sink instance then fails, so the pipeline stops making progress. Correct the target table or configuration, then pause and start the pipeline to create a new sink instance.
+For either exactly-once class, a permanent insert error or exhausted unclassified insert attempts produces the `Giving up insert into ClickHouse` error. Exhausted inconclusive connection-admission attempts also fail the write. In either case, every later write handled by the same sink instance fails, so the pipeline stops making progress. Definitive connection-admission failures are terminal for the sink session at every guarantee level. Correct the target table or configuration, then pause and start the pipeline to create a new sink instance.
 
 A synchronous exactly-once sink (`TSyncClickHouseSink`) does not exist: ClickHouse does not participate in the {{product-name}} table transaction, so exactly-once for ClickHouse necessarily goes through an asynchronous transactional outbox.
 
@@ -26,9 +25,13 @@ Exactly-once relies on ClickHouse block deduplication by the `insert_deduplicati
 - A `Distributed` table as the target is **rejected**: the sink routes rows to shards itself, so the target must be the local table of each shard. Otherwise the server would forward the block itself and break the link between the deduplication token and the shard.
 - Engines outside the `MergeTree` family are rejected.
 
-Each sink instance creates its writer session lazily on the first write and keeps it until the instance stops. When the session starts, the sink connects to all configured endpoints and validates their metadata. Each endpoint must be reachable. Within a shard, all endpoints must have the same engine and the same complete ordered schema `(name, type, default_kind, default_expression)`; the schemas of different shards must also match. For `Replicated*MergeTree`, the sink verifies the logical identity of the table: `zookeeper_name` and `zookeeper_path` must match, while `replica_name` may differ between replicas. The check is performed for every delivery guarantee level.
+Each sink instance creates its writer session lazily on the first write and keeps it until the instance stops. At startup, the sink probes every configured endpoint. A session can start if each shard has at least one reachable compatible replica and the remaining failed probes are confirmed transport outages. The sink logs a warning for each unavailable replica. An inconclusive probe or a definitive connection-admission failure prevents startup, even if another replica is available. If validation fails, the writing status reports `Failed to initialize ClickHouse writer`, with `Failed to validate configured ClickHouse endpoints` nested inside it. If no replica in a shard is available, the error identifies the shard and failed hosts.
 
-Dynamic reconfiguration does not repeat the complete endpoint metadata validation. A `write_timeout` change recreates the clients and checks the deduplication window again. Changes to `replay_horizon` or `async_insert` update the corresponding deduplication-window check. After changing the target table, pause and start the pipeline so that new sink instances read and validate its current engine, schema, and replication identity.
+Confirmed outages include refused, reset or aborted connections, timeouts, unreachable or down hosts or networks, and DNS errors `EAI_AGAIN` and `EAI_NONAME`. An unknown or misspelled host can therefore be treated as unavailable and logged as a warning when the shard has another compatible replica. An explicitly closed connection, a non-certificate TLS error or an unlisted ClickHouse server error is inconclusive. Inspect `failure_kind` in the nested endpoint error to identify the classification. During a session, a failed reconnection to a shard appears in the writing status as `Failed to reconnect to ClickHouse shard`.
+
+Within a shard, reachable replicas must have the same engine and complete ordered schema `(name, type, default_kind, default_expression)`; schemas must also match across shards. For `Replicated*MergeTree`, `zookeeper_name` and `zookeeper_path` must match, while `replica_name` may differ. The sink chooses a reference from the reachable replicas at session startup and validates each new or replacement connection against that session's reference before writing. These checks apply to all delivery guarantees. All configured replicas must expose the same logical table, including those unavailable at startup. A fresh session chooses its reference from the replicas available at that time and cannot compare it with unavailable peers.
+
+Changing `write_timeout` recreates connections: the sink validates each replacement against the current session reference before using it. For `Replicated*MergeTree` and `SharedMergeTree`, it also checks the deduplication window. Changes to `replay_horizon` or the insert mode update the deduplication-window check. When a replica is unavailable during a session, the sink can try it again when it needs a replacement connection; the recovered replica is checked before use. After changing the target table, pause and start the pipeline so that new sink instances read and validate its current engine, schema, and replication identity.
 
 More than one host within a shard is rejected for a plain `MergeTree` or `SharedMergeTree`: the sink cannot prove that the hosts expose the same logical table. A `shard_hosts` mapping with one host per shard is accepted. A single-host `SharedMergeTree` is supported. For a single-host plain `MergeTree`, a warning is issued about the need to configure `non_replicated_deduplication_window`.
 
@@ -36,7 +39,7 @@ More than one host within a shard is rejected for a plain `MergeTree` or `Shared
 
 The deduplication window is finite. ClickHouse bounds it separately by block count in `replicated_deduplication_window` and by time in `replicated_deduplication_window_seconds`; asynchronous inserts use `replicated_deduplication_window_seconds_for_async_inserts` for the time bound. These server settings can vary by ClickHouse version and configuration. A replay that arrives after its token has been evicted is inserted again, so exactly-once holds only if the replay reaches ClickHouse before eviction.
 
-The `replay_horizon` parameter sets an upper bound on the replay lag. When the writer session starts, the sink compares it with the server-side `replicated_deduplication_window_seconds`, or, with `async_insert = true`, with `replicated_deduplication_window_seconds_for_async_inserts`. If the selected window is shorter, the sink writes a structured warning to the worker log with the attributes `Database`, `Table`, `DedupWindowSetting`, `ReplayHorizon`, and `DedupWindow`. The per-table value of the window cannot be read through the native client, so when creating the table, set the corresponding time window with a margin relative to `replay_horizon`.
+The `replay_horizon` parameter sets an upper bound on the replay lag. When the writer session starts, the sink compares it with the server default `replicated_deduplication_window_seconds`, or, when the sink enables asynchronous inserts, with `replicated_deduplication_window_seconds_for_async_inserts`. If the selected window is shorter, the sink writes a structured warning to the worker log with the attributes `Database`, `Table`, `DedupWindowSetting`, `ReplayHorizon`, and `DedupWindow`. When creating the table, set the corresponding time window with a margin relative to `replay_horizon`.
 
 ## Sharding {#sharding}
 
@@ -46,7 +49,7 @@ A single sink can write to several independent shards. A shard is a set of repli
 - **Unsharded form with multiple hosts**: `hosts` — a flat list of hosts of one table, all sharing `port`.
 - **Multi-shard form**: `shard_hosts` — a mapping from a shard name to the list of its hosts. `port`, `database`, and `table` are shared by all shards.
 
-The forms are mutually exclusive: exactly one of `host`, `hosts`, and `shard_hosts` must be set. For exactly-once, the unsharded `TClickHouseBatchingSink` accepts only `host` or `hosts`, while `TShardedClickHouseBatchingSink` requires `shard_hosts`. The at-least-once and at-most-once sinks accept any of the three forms. A single-entry `hosts` list is rejected during spec validation — use `host` in that case.
+The forms are mutually exclusive: exactly one of `host`, `hosts`, and `shard_hosts` must be set. For exactly-once, the unsharded `TClickHouseBatchingSink` accepts only `host` or `hosts`, while `TShardedClickHouseBatchingSink` requires `shard_hosts`. The at-least-once sink accepts any of the three forms. A single-entry `hosts` list is rejected during spec validation — use `host` in that case.
 
 ```yson
 "shard_hosts" = {
@@ -59,9 +62,9 @@ The sink routes rows itself in order to organize deduplication correctly. It doe
 
 ### Host selection within a shard {#host-selection}
 
-The `host_selection_policy` parameter sets the order of endpoints within each shard. The `ordered_round_robin` value is used by default and preserves the order from the spec. With `random_start`, the client picks a uniformly distributed starting position once at construction and rotates the list. After that, clickhouse-cpp iterates over all endpoints in round-robin order; there is no new random permutation before each attempt.
+The `host_selection_policy` parameter controls the first host tried within each shard when starting a new selection for the initial connection or for a connection recreated after a `write_timeout` change when no failover is pending. An ongoing selection continues from its current position. The default `ordered_round_robin` starts in the configured order. With `random_start`, the sink chooses the first host uniformly at random for a new selection. Failover starts at the host after the previously selected host, independently of the policy. The sink tries hosts in cyclic order; after an unavailable host or an inconclusive connection check, it continues to the next host without choosing another random start. The policy does not change row routing, deduplication tokens, or the topology fingerprint.
 
-The policy affects only the starting point of failover. It does not change row routing, deduplication tokens, or the topology fingerprint.
+The sink validates each connection before use. After the session starts, a definitive connection-admission failure stops it immediately without trying the remaining hosts. These failures include incompatible metadata, a missing database or table, authentication or authorization errors, and TLS certificate-verification errors. The error is reported as `ClickHouse replica is incompatible with the target table`; inspect its nested error for the cause. Inconclusive connection-admission failures use the `max_insert_attempts` budget; when it is exhausted, the write fails with `Giving up ClickHouse connection admission`.
 
 ### Routing key {#sharding-key}
 
@@ -75,7 +78,7 @@ The shard deduplication token is the batch token (the maximum message ID in the 
 
 Two consequences follow:
 
-- **A shard name is a permanent identifier.** Renaming a shard is as expensive as re-sharding. The `:<shard name>` suffix is substituted into the token by the sink at insert time, so all batches after the rename go to ClickHouse with a new token. Rows that have already been inserted are not rewritten: their tokens remain forever in the ClickHouse block deduplication log under the previous name and will never match any replay again. In addition, the name takes part in routing, so a rename moves the shard's keys.
+- **A shard name is a permanent identifier.** Renaming a shard is as expensive as re-sharding. The `:<shard name>` suffix is substituted into the token by the sink at insert time, so all batches after the rename go to ClickHouse with a new token. Rows that have already been inserted are not rewritten. A replay using the new shard name has a different token and cannot match a previous token, even if that token is still in the finite ClickHouse deduplication window. In addition, the name takes part in routing, so a rename moves the shard's keys.
 - Adding a replica to a shard or replacing a dead host **does not affect tokens**: the token is bound to the shard name, not to the host list.
 
 ### Payload determinism requirement {#sharding-determinism}
@@ -99,7 +102,7 @@ Refusing to start the ClickHouse sink: the shard topology changed while 3 batch(
 
 Look for it in the partition errors in the flow view (`yt flow get-flow-view` or the pipeline page in the UI) and in the worker job log.
 
-The sink stores two kinds of fingerprints in its own state: a routing fingerprint and a logical target fingerprint for each shard. At startup they are compared with the current spec and the ClickHouse metadata. While undelivered batches remain, a mismatch of any of them blocks startup.
+The sink stores two kinds of fingerprints in its own state: a routing fingerprint and a logical target fingerprint for each shard. At startup they are compared with the current spec and the ClickHouse metadata. While batches are undelivered, a changed recorded fingerprint blocks startup. If batches are undelivered and no target identity was recorded, the sharded sink rejects startup; the unsharded sink accepts and records the current identity.
 
 The routing fingerprint covers the shard names and `sharding_key_columns` (including their order). Shards are canonically sorted by name, so reordering the mapping keys changes nothing. The unsharded forms (`host` and `hosts`) share a constant fingerprint; switching from them to `shard_hosts` changes the fingerprint and the token format and is blocked until a full drain.
 
@@ -109,7 +112,7 @@ The check is performed **per partition**: a partition that still has undelivered
 
 A full drain protects undelivered data, but it does not move rows that have already been written and does not preserve the historical co-location of keys. After changing the set of shards, separately redistribute the stored data between shards if queries need a uniform layout of old and new rows.
 
-The at-least-once and at-most-once sinks carry no deduplication token, so the topology change guard described above does not apply to them.
+The at-least-once sink carries no deduplication token, so the topology change guard described above does not apply to it.
 
 ## Type mapping {#type-mapping}
 
@@ -134,9 +137,13 @@ The list of columns, their types, and their order are **inferred automatically**
 || `Date` | `date` ||
 || `DateTime` | `datetime` ||
 || `Nullable(T)` | the optional (`optional`) yson type corresponding to `T` ||
+|| `Array(String)` | non-optional `list<string>` ||
+|| `SimpleAggregateFunction(F, Array(String))` | non-optional `list<string>` (the sink writes the batch synchronously) ||
 |#
 
-Not supported: `Decimal`, `DateTime64`, `Enum`, `UUID`, `IPv4`/`IPv6`, `Array`/`Tuple`/`Map`, and any composite / yson types. A column of an unsupported type is allowed in the table only if the stream does not write it (its `DEFAULT` is applied then).
+`F` denotes an aggregate function accepted by ClickHouse for this column type. String arrays require a non-optional list with non-optional `string` elements. Other array types, optional lists and optional elements are not supported.
+
+Not supported: `Decimal`, `DateTime64`, `Enum`, `UUID`, `IPv4`/`IPv6`, other `Array` types, `Tuple`/`Map`, and other composite / yson types. A column of an unsupported type is allowed in the table only if the stream does not write it (its `DEFAULT` is applied then).
 
 ## Parameters {#parameters}
 
@@ -168,19 +175,11 @@ Dynamic spec parameters of `TAtLeastOnceClickHouseSink`:
 
 {% include notitle [_](../../../flow/generated_docs/NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TAtLeastOnceClickHouseSink.md) %}
 
-Static spec parameters of `TAtMostOnceClickHouseSink`:
-
-{% include notitle [_](../../../flow/generated_docs/NYT_NFlow_TUnitedParameters_NYT_NFlow_TAtMostOnceClickHouseSink.md) %}
-
-Dynamic spec parameters of `TAtMostOnceClickHouseSink`:
-
-{% include notitle [_](../../../flow/generated_docs/NYT_NFlow_TDynamicUnitedParameters_NYT_NFlow_TAtMostOnceClickHouseSink.md) %}
-
-To enable the bounded at-most-once queue, set `at_most_once_strategy.enabled = true` in the static spec. Configure its byte limit dynamically with the nested parameter `at_most_once_strategy.total_queue_bytes_limit`.
-
 ### The async_insert option {#async-insert}
 
-`async_insert` is a dynamic parameter. When it is enabled, all sink classes emit `async_insert=1` and `wait_for_async_insert=1`. The batching sinks with the exactly-once guarantee additionally pass the deduplication token and emit `async_insert_deduplicate=1`; the at-least-once and at-most-once sinks intentionally do not pass a deduplication token and do not set `async_insert_deduplicate`.
+`async_insert` is a dynamic parameter. When the sink enables asynchronous inserts, all sink classes emit `async_insert=1` and `wait_for_async_insert=1`. The batching sinks with the exactly-once guarantee additionally pass the deduplication token and emit `async_insert_deduplicate=1`; the at-least-once sink does not pass a deduplication token and does not set `async_insert_deduplicate`.
+
+When a written column has type `SimpleAggregateFunction(F, Array(String))`, the sink uses `input()` with explicit `async_insert=0`. Setting `async_insert=true` in this mode blocks writes and reports a configuration error in the writing status. The check runs after target schema introspection and also applies to dynamic parameter updates. Set `async_insert=false` to resume the pending request without restarting the job. Ordinary `Array(String)` columns support asynchronous inserts unless another written column requires `input()`.
 
 - `async_insert_deduplicate=1` is required for exactly-once (with the default `0` there is no deduplication).
 - `wait_for_async_insert=1` lets the sink learn about an insert error before the outbox advances.

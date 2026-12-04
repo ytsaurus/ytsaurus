@@ -2,6 +2,7 @@ import copy
 import math
 import os
 import re
+import time
 
 import pytest
 import yatest.common
@@ -10,6 +11,12 @@ from yt.common import wait
 
 from yt.yt.flow.library.python.integration_test_base.yt_flow_base import FlowTestBase
 from yt.yt.flow.library.python.integration_test_base.helpers import get_yson_config
+from yt.yt.flow.tests.test_telemetry.common.jobtruck import (
+    JOBTRUCK_TABLE_NAMES,
+    assert_jobtruck_tables,
+    check_jobtruck_logs,
+    read_jobtruck_logs,
+)
 
 from yt.yt.flow.library.python.integration_test_base.yt_sync_preset import run_yt_sync
 
@@ -123,6 +130,40 @@ class Test(FlowTestBase):
 
         return self.dump_config_to_log_dir(pipeline_config, "pipeline.yson")
 
+    def get_computation_job_statuses(self, computation_id):
+        view = self.client.get_flow_view(self.pipeline_path, cache=False)
+        for partition_id, partition in view["state"]["execution_spec"]["layout"]["partitions"].items():
+            if partition["computation_id"] == computation_id:
+                job_id = partition.get("current_job_id")
+                status = view["feedback"]["partition_job_statuses"].get(partition_id, {}).get("current_job_status", {})
+                # Feedback may still describe the previous job of the partition.
+                yield job_id, status if status.get("job_id") == job_id else {}
+
+    def get_current_job_ids(self, computation_id):
+        return {job_id for job_id, _ in self.get_computation_job_statuses(computation_id)}
+
+    @staticmethod
+    def read_lines(path):
+        if not os.path.exists(path):
+            return []
+        with open(path) as lines:
+            return lines.read().splitlines()
+
+    def get_event_watermark(self, computation_id, stream_id):
+        streams = self.client.get_flow_view(
+            self.pipeline_path, view_path=f"/state/traverse_data/computations/{computation_id}/streams", cache=False
+        )
+        return int(streams.get(stream_id, {}).get("event_watermark", 0))
+
+    def get_processed_count(self, computation_id, excluded_job_ids=()):
+        """Sums committed processed counts of the current jobs; 0 while any job is in |excluded_job_ids|."""
+        count = 0
+        for job_id, status in self.get_computation_job_statuses(computation_id):
+            if job_id in excluded_job_ids:
+                return 0
+            count += (status.get("processing_observation") or {}).get("processed_count", 0)
+        return count
+
     @pytest.mark.authors(["mikari"])
     def test_fully_filtered_input_lineage(self):
         run_yt_sync("primary", self.work_yt_path)
@@ -152,9 +193,157 @@ class Test(FlowTestBase):
             assert output_bytes == 0
 
     @pytest.mark.authors(["pechatnov"])
+    def test_controller_logs_without_jobtruck_tables(self):
+        run_yt_sync(
+            self.primary_cluster_name,
+            self.work_yt_path,
+            tablet_cell_bundle=self.tablet_cell_bundle,
+            primary_medium=self.primary_medium,
+        )
+        for table in JOBTRUCK_TABLE_NAMES:
+            self.client.unmount_table(f"{self.pipeline_path}/{table}", sync=True)
+        self.client.remove(f"{self.pipeline_path}/logs", recursive=True)
+        assert not list(self.client.select_rows(f"* from [{self.pipeline_path}/controller_logs] limit 1"))
+        pipeline_config_path = self.prepare_pipeline_config()
+
+        with self.start_flow_process_federation(
+            node_config={"enable_porto_resource_tracker": False, "logging": {"flush_period": "100ms"}},
+            pipeline_binary_args={"--config": pipeline_config_path},
+            workers_count=1,
+            controllers_count=1,
+            problems=False,
+        ):
+            self.wait_pipeline_state("working")
+
+            def has_fresh_jobs_status():
+                for row in self.client.select_rows(f"* from [{self.pipeline_path}/controller_logs] limit 100"):
+                    fields = row["data"].split("\t", 3)
+                    if (
+                        len(fields) == 4
+                        and fields[1:3] == ["I", "PublicFlowController"]
+                        and fields[3].startswith("Jobs status")
+                    ):
+                        return True
+                return False
+
+            wait(has_fresh_jobs_status, timeout=180, ignore_exceptions=True)
+
+            def jobtruck_errors():
+                description = self.client.flow_execute(self.pipeline_path, "describe-pipeline")
+                return [
+                    message
+                    for message in description["messages"]
+                    if "/jobtruck_log_writer" in str(message.get("text", ""))
+                ]
+
+            wait(jobtruck_errors, timeout=180, ignore_exceptions=True)
+            assert not self.client.exists(f"{self.pipeline_path}/logs")
+            run_yt_sync(
+                self.primary_cluster_name,
+                self.work_yt_path,
+                tablet_cell_bundle=self.tablet_cell_bundle,
+                primary_medium=self.primary_medium,
+            )
+            assert_jobtruck_tables(self.client, self.pipeline_path, "table")
+            check_jobtruck_logs(self.client, self.pipeline_path)
+            wait(lambda: not jobtruck_errors(), timeout=180, ignore_exceptions=True)
+
+    @pytest.mark.authors(["pechatnov"])
+    def test_controller_logs_on_leader_change(self):
+        run_yt_sync(
+            self.primary_cluster_name,
+            self.work_yt_path,
+            tablet_cell_bundle=self.tablet_cell_bundle,
+            primary_medium=self.primary_medium,
+        )
+        assert_jobtruck_tables(self.client, self.pipeline_path, "table")
+        pipeline_config_path = self.prepare_pipeline_config()
+
+        with self.start_flow_process_federation(
+            node_config={"enable_porto_resource_tracker": False, "logging": {"flush_period": "100ms"}},
+            pipeline_binary_args={"--config": pipeline_config_path},
+            workers_count=1,
+            controllers_count=2,
+            problems=False,
+        ) as federation:
+            self.wait_pipeline_state("working")
+
+            def capture_published_leader(result, expected_controller=None):
+                flow_control_rows = list(
+                    self.client.select_rows(
+                        f'* from [{self.pipeline_path}/flow_control] where key = "leader_controller"'
+                    )
+                )
+                if len(flow_control_rows) != 1:
+                    return False
+                leader_info = flow_control_rows[0]["value"]
+                leader_address = self.client.get(f"{self.pipeline_path}/@leader_controller_address")
+                if leader_info["rpc_address"] != leader_address:
+                    return False
+                leader_port = int(leader_address.rsplit(":", 1)[1])
+                matching_controllers = [
+                    controller for controller in federation.controllers if controller.rpc_port == leader_port
+                ]
+                if len(matching_controllers) != 1:
+                    return False
+                controller = matching_controllers[0]
+                if expected_controller is not None and controller is not expected_controller:
+                    return False
+                result.clear()
+                result.update(
+                    controller=controller,
+                    incarnation_id=str(leader_info["incarnation_id"]),
+                    node_info=leader_info,
+                )
+                return True
+
+            first_leader = {}
+            wait(
+                lambda: all(controller.is_running() for controller in federation.controllers)
+                and capture_published_leader(first_leader),
+                timeout=180,
+                ignore_exceptions=True,
+            )
+            leader_controller = first_leader["controller"]
+            follower_controller = next(
+                controller for controller in federation.controllers if controller is not leader_controller
+            )
+            leader_controller.ensure_running()
+            follower_controller.ensure_running()
+            check_jobtruck_logs(self.client, self.pipeline_path, [first_leader["node_info"]])
+            confirmed_leader = {}
+            wait(
+                lambda: all(controller.is_running() for controller in federation.controllers)
+                and capture_published_leader(confirmed_leader, leader_controller)
+                and confirmed_leader["incarnation_id"] == first_leader["incarnation_id"],
+                timeout=180,
+                ignore_exceptions=True,
+            )
+            leader_controller.stop()
+            follower_controller.ensure_running()
+
+            second_leader = {}
+            wait(
+                lambda: capture_published_leader(second_leader, follower_controller),
+                timeout=180,
+                ignore_exceptions=True,
+            )
+            assert second_leader["incarnation_id"] != first_leader["incarnation_id"]
+            check_jobtruck_logs(
+                self.client,
+                self.pipeline_path,
+                [first_leader["node_info"], second_leader["node_info"]],
+                check_progress=False,
+            )
+
+    @pytest.mark.authors(["pechatnov"])
     @pytest.mark.parametrize("consumer_class", ["TConsumer", "TSwiftConsumer"])
     def test_telemetry(self, consumer_class):
         run_yt_sync("primary", self.work_yt_path)
+        assert self.client.get(f"{self.pipeline_path}/logs/@yt_logs_format_version") == 1
+        logs_meta_schema = self.client.get(f"{self.pipeline_path}/logs/logs_meta/@schema")
+        creation_time_column = next(column for column in logs_meta_schema if column["name"] == "creation_time")
+        assert creation_time_column["type_v3"] == "timestamp64"
         commit_gate_ready_path = os.path.join(self.path_to_flow_logs, "lineage_commit_gate_ready")
         commit_gate_release_path = os.path.join(self.path_to_flow_logs, "lineage_commit_gate_release")
         pipeline_config_path = self.prepare_pipeline_config(
@@ -179,6 +368,62 @@ class Test(FlowTestBase):
             self.wait_pipeline_state("working")
 
             selected_partitions = {}
+            job_status_log_rows = []
+            source_id = "itflow_v0:controller_leader"
+
+            def find_job_status_log():
+                jobtruck_rows = read_jobtruck_logs(self.client, self.pipeline_path, log_limit=100)
+                source_meta_by_instance = {
+                    (row["source_id"], row["instance_id"]): row["meta"] for row in jobtruck_rows["sources_meta"]
+                }
+                log_descriptors = {
+                    (row["source_id"], row["instance_id"], row["log_name"], row["file_path"]): (
+                        row["creation_time"],
+                        row["log_config"],
+                    )
+                    for row in jobtruck_rows["logs_meta"]
+                }
+                rows = jobtruck_rows["logs"]
+                for row in rows:
+                    fields = row["line"].split("\t", 3)
+                    instance = (row["source_id"], row["instance_id"])
+                    source_meta = source_meta_by_instance.get(instance, {})
+                    node_info = source_meta.get("node_info", {})
+                    descriptor = (row["source_id"], row["instance_id"], row["log_name"], row["file_path"])
+                    creation_time, log_config = log_descriptors.get(descriptor, (None, None))
+                    if (
+                        row["source_id"] == source_id
+                        and creation_time is not None
+                        and log_config == {"log_level": "INFO"}
+                        and row["log_name"] == "controller"
+                        and row["file_path"] == "/logs/controller.log"
+                        and source_meta.get("kind") == "yt_flow_controller"
+                        and source_meta.get("display_name") == "Flow controller leader"
+                        and "creation_time" not in source_meta
+                        and str(node_info.get("incarnation_id")) == row["instance_id"]
+                        and node_info.get("name")
+                        and node_info.get("build_version")
+                        and len(fields) == 4
+                        and fields[1] == "I"
+                        and fields[2] == "PublicFlowController"
+                        and fields[3].startswith("Jobs status")
+                    ):
+                        job_status_log_rows.append((row, creation_time, log_config, source_meta))
+                        return True
+                return False
+
+            wait(find_job_status_log, timeout=180, ignore_exceptions=True)
+            assert len(job_status_log_rows) == 1
+            job_status_log_row, creation_time, log_config, source_meta = job_status_log_rows[0]
+            assert 0 < creation_time < 2**63
+            assert log_config == {"log_level": "INFO"}
+            assert job_status_log_row["source_id"] == source_id
+            assert job_status_log_row["instance_id"] == str(source_meta["node_info"]["incarnation_id"])
+            assert job_status_log_row["log_name"] == "controller"
+            assert job_status_log_row["file_path"] == "/logs/controller.log"
+            job_status_log_fields = job_status_log_row["line"].split("\t", 3)
+            assert job_status_log_fields[1:3] == ["I", "PublicFlowController"]
+            assert job_status_log_fields[3].startswith("Jobs status")
 
             def find_job_status(computation_id, filter_func):
                 flow_view = self.client.get_flow_view(self.pipeline_path, cache=False)
@@ -267,8 +512,6 @@ class Test(FlowTestBase):
                 return {
                     "reader": {
                         ("output_buffer_bytes", "data"),
-                        ("output_store_bytes", "data"),
-                        ("output_store_count", "data"),
                     },
                     "processor": {("input_buffer_bytes", "data"), ("output_buffer_bytes", "processed_data")},
                     "consumer": {("input_buffer_bytes", "processed_data")},
@@ -291,8 +534,6 @@ class Test(FlowTestBase):
                 return checker
 
             wait(lambda: find_job_status("reader", get_output_limits_checker("output_buffer_bytes")), timeout=180)
-            wait(lambda: find_job_status("reader", get_output_limits_checker("output_store_bytes")), timeout=180)
-            wait(lambda: find_job_status("reader", get_output_limits_checker("output_store_count")), timeout=180)
 
             def get_cycle(job_status):
                 return job_status["from_partition_traverse_data"]["node"]["iteration_cycle"]
@@ -316,6 +557,7 @@ class Test(FlowTestBase):
                     timeout=180,
                 )
                 status = find_job_status(computation, check_processing_observation)
+                assert set(status.get("output_limits", {})) <= {"output_buffer_bytes", "controller"}
                 observation = status["processing_observation"]
                 assert observation["sequence"] > 0
                 assert observation["processed_count"] > 0
@@ -576,13 +818,276 @@ class Test(FlowTestBase):
 
             wait(check_reconfigured_filter, timeout=120)
 
+    @pytest.mark.authors(["mikari"])
+    @pytest.mark.parametrize("custom_config", [True, False])
+    def test_source_read_delay_offered(self, custom_config):
+        run_yt_sync("primary", self.work_yt_path)
+        config = get_yson_config(PIPELINE_CONFIG_PATH)
+        reader = config["spec"]["computations"]["reader"]
+        clock = copy.deepcopy(reader)
+        clock["computation_class_name"] = "TTransformReader"
+        clock["output_stream_ids"] = ["clock"]
+        config["spec"]["computations"]["clock"] = clock
+        config["spec"]["streams"]["clock"] = copy.deepcopy(config["spec"]["streams"]["data"])
+        config["dynamic_spec"]["computations"]["clock"] = copy.deepcopy(
+            config["dynamic_spec"]["computations"]["reader"]
+        )
+        reader["source_streams"]["random"]["source_class_name"] = "TReadDelayTelemetrySource"
+        reader["watermark_strategy"] = {"watermark_alignment": {"read_delays": {"clock": "1h"}}}
+        if custom_config:
+            config["dynamic_spec"]["computations"]["reader"]["source_read_delay_estimator"] = {"smoothing_period": "5s"}
+        self.patch_config(config)
+        config_path = self.dump_config_to_log_dir(config, "pipeline.yson")
+        with self.start_flow_process_federation(
+            node_config={"enable_porto_resource_tracker": False},
+            pipeline_binary_args={"--config": config_path},
+            workers_count=1,
+            controllers_count=1,
+            problems=False,
+        ) as federation:
+
+            def check_offered(previous_jobs=()):
+                view = self.client.get_flow_view(self.pipeline_path, cache=False)
+                for partition_id, partition in view["state"]["execution_spec"]["layout"]["partitions"].items():
+                    if partition["computation_id"] != "reader":
+                        continue
+                    if partition.get("current_job_id") in previous_jobs:
+                        return False
+                    status = (
+                        view["feedback"]["partition_job_statuses"].get(partition_id, {}).get("current_job_status", {})
+                    )
+                    streams = status.get("from_partition_traverse_data", {}).get("node", {}).get("streams", {})
+                    metrics = streams.get("random", {}).get("inflight_metrics", {})
+                    if not any("read_delay_estimate" in name for name in status.get("retryable_errors", {})):
+                        return False
+                    held = status.get("partition_status", {}).get("computation_status", {}).get("read_delay", {})
+                    if held.get("held_count") != 0 or held.get("held_byte_size") != 0:
+                        return False
+                    ratios = []
+                    for axis in ("count", "bytes"):
+                        offered = metrics.get(f"offered_{axis}_per_sec")
+                        new = metrics.get(f"new_{axis}_per_sec")
+                        if offered is None or new is None or new <= 0:
+                            return False
+                        ratios.append(offered / new)
+                    # A 20-minute timestamp offset translates the 1h delay to a 40-minute delay.
+                    # At a 2h system lag, interpolation gives roughly two thirds of New.
+                    ready_ratios = []
+                    for ready_name, total_name in (("ready_count", "count"), ("ready_byte_size", "byte_size")):
+                        ready = metrics.get(ready_name)
+                        total = metrics.get(total_name)
+                        if ready is None or total is None or total <= 0:
+                            return False
+                        ready_ratios.append(ready / total)
+                    return all(0.4 < ratio < 0.9 for ratio in ratios) and all(
+                        0.60 < ratio < 0.75 for ratio in ready_ratios
+                    )
+                return False
+
+            wait(check_offered, timeout=180)
+
+            def has_persisted_estimator():
+                states = self.client.read_states(self.pipeline_path, computation_id="reader", limit=100)
+                return any(
+                    state.get("read_delay_estimator", {}).get("last_density_observation_time")
+                    for key in states["key_states"]
+                    for state in key["states"].values()
+                    if isinstance(state, dict)
+                )
+
+            wait(has_persisted_estimator, timeout=60)
+
+            if custom_config:
+                dynamic_spec = self.client.get_pipeline_dynamic_spec(self.pipeline_path)
+                dynamic_spec["spec"]["computations"]["reader"]["source_read_delay_estimator"]["smoothing_period"] = "1s"
+                self.client.set_pipeline_dynamic_spec(
+                    self.pipeline_path, dynamic_spec["spec"], expected_version=dynamic_spec["version"]
+                )
+                view = self.client.get_flow_view(self.pipeline_path, cache=False)
+                previous_jobs = {
+                    partition.get("current_job_id")
+                    for partition in view["state"]["execution_spec"]["layout"]["partitions"].values()
+                    if partition["computation_id"] == "reader"
+                }
+                federation.workers[0].restart()
+                wait(lambda: check_offered(previous_jobs), timeout=180)
+                wait(has_persisted_estimator, timeout=60)
+
+    @pytest.mark.authors(["mikari"])
+    def test_source_read_delay_held_status(self):
+        run_yt_sync("primary", self.work_yt_path)
+        config = get_yson_config(PIPELINE_CONFIG_PATH)
+        reader = config["spec"]["computations"]["reader"]
+        clock = copy.deepcopy(reader)
+        clock["computation_class_name"] = "TTransformReader"
+        clock["output_stream_ids"] = ["clock"]
+        config["spec"]["computations"]["clock"] = clock
+        config["spec"]["streams"]["clock"] = copy.deepcopy(config["spec"]["streams"]["data"])
+        config["dynamic_spec"]["computations"]["clock"] = copy.deepcopy(
+            config["dynamic_spec"]["computations"]["reader"]
+        )
+        reader["source_streams"]["random"]["source_class_name"] = "TReadDelayTelemetrySource"
+        reader["watermark_strategy"] = {"watermark_alignment": {"read_delays": {"clock": "3h"}}}
+        self.patch_config(config)
+        config_path = self.dump_config_to_log_dir(config, "pipeline.yson")
+        with self.start_flow_process_federation(
+            node_config={"enable_porto_resource_tracker": False},
+            pipeline_binary_args={"--config": config_path},
+            workers_count=1,
+            controllers_count=1,
+            problems=False,
+        ):
+
+            def has_blocked_batch():
+                view = self.client.get_flow_view(self.pipeline_path, cache=False)
+                for partition_id, partition in view["state"]["execution_spec"]["layout"]["partitions"].items():
+                    if partition["computation_id"] != "reader":
+                        continue
+                    status = (
+                        view["feedback"]["partition_job_statuses"].get(partition_id, {}).get("current_job_status", {})
+                    )
+                    held = status.get("partition_status", {}).get("computation_status", {}).get("read_delay", {})
+                    threshold = held.get("event_threshold", 0)
+                    required = held.get("required_event_threshold", 0)
+                    # This input is 2h20m old; the 3h gate holds its sole raw batch.
+                    return (
+                        held.get("held_count") == 1
+                        and held.get("held_byte_size", 0) > 0
+                        and held.get("held_batch_count") == 1
+                        and held.get("first_blocking_message_id")
+                        and not held.get("draining")
+                        and threshold > 0
+                        and 2200 < required - threshold < 2600
+                    )
+                return False
+
+            wait(has_blocked_batch, timeout=180)
+
     @pytest.mark.authors(["pechatnov"])
-    @pytest.mark.parametrize("reader_class", ["TTransformReader", "TDelayedReader"])
+    @pytest.mark.parametrize("delay", ["130m", "3h"])
+    def test_transform_source_read_delay_uses_event_time(self, delay):
+        run_yt_sync("primary", self.work_yt_path)
+        config = get_yson_config(PIPELINE_CONFIG_PATH)
+        reader = config["spec"]["computations"]["reader"]
+        reader["computation_class_name"] = "TTransformReader"
+        clock = copy.deepcopy(reader)
+        clock["output_stream_ids"] = ["clock"]
+        config["spec"]["computations"]["clock"] = clock
+        config["spec"]["streams"]["clock"] = copy.deepcopy(config["spec"]["streams"]["data"])
+        config["dynamic_spec"]["computations"]["clock"] = copy.deepcopy(
+            config["dynamic_spec"]["computations"]["reader"]
+        )
+        # Event timestamps are 2h20m old and write timestamps are 2h old.
+        reader["source_streams"]["random"]["source_class_name"] = "TReadDelayTelemetrySource"
+        reader["watermark_strategy"] = {"watermark_alignment": {"read_delays": {"clock": delay}}}
+        sync_path = os.path.join(self.path_to_flow_logs, "reader_syncs")
+        reader["parameters"]["sync_observation_path"] = sync_path
+        input_path = os.path.join(self.path_to_flow_logs, "reader_inputs")
+        reader["parameters"]["input_observation_path"] = input_path
+        self.patch_config(config)
+        config_path = self.dump_config_to_log_dir(config, "pipeline.yson")
+        with self.start_flow_process_federation(
+            node_config={"enable_porto_resource_tracker": False},
+            pipeline_binary_args={"--config": config_path},
+            workers_count=1,
+            controllers_count=1,
+            problems=False,
+        ) as federation:
+            processed = self.get_processed_count
+            read_lines = self.read_lines
+
+            if delay == "130m":
+                # Released output reaches the downstream processor, and its input reaches the reader's Sync.
+                wait(lambda: processed("processor") >= 20, timeout=180)
+                assert read_lines(sync_path)
+                return
+
+            # Event time is 40m beyond the 3h gate: the reader processes one read and holds it.
+            wait(lambda: processed("reader") > 0 and processed("clock") > 0, timeout=180)
+            time.sleep(10)
+            assert processed("processor") == 0
+            held_inputs = read_lines(input_path)
+            assert held_inputs
+            # The reader's Sync never sees a held input.
+            assert not set(held_inputs) & set(read_lines(sync_path))
+
+            # A restart drops the held read unpublished; the new job reprocesses the same input.
+            previous_job_ids = self.get_current_job_ids("reader")
+            federation.workers[0].restart()
+            wait(lambda: processed("reader", previous_job_ids) > 0 and processed("clock") > 0, timeout=180)
+            time.sleep(10)
+            assert processed("processor") == 0
+            assert read_lines(input_path)[len(held_inputs)] == held_inputs[0]
+            assert not set(read_lines(input_path)) & set(read_lines(sync_path))
+
+            # Draining neither waits for nor publishes the held read.
+            self.client.stop_pipeline(self.pipeline_path)
+            self.wait_pipeline_state("stopped", timeout=120)
+            with open(os.path.join(self.path_to_flow_logs, "Worker_0_FilteredDebug.log")) as worker_log:
+                assert not re.search(r"Publishing read \([^\n]*ComputationId: reader,", worker_log.read())
+
+    @pytest.mark.authors(["pechatnov"])
+    def test_transform_source_publishes_held_read(self):
+        run_yt_sync("primary", self.work_yt_path)
+        config = get_yson_config(PIPELINE_CONFIG_PATH)
+        reader = config["spec"]["computations"]["reader"]
+        reader["computation_class_name"] = "TTransformReader"
+        clock = copy.deepcopy(reader)
+        clock["computation_class_name"] = "TPublicationClockReader"
+        clock["output_stream_ids"] = ["clock"]
+        release_path = os.path.join(self.path_to_flow_logs, "release_publication")
+        clock["parameters"]["publication_release_path"] = release_path
+        config["spec"]["computations"]["clock"] = clock
+        config["spec"]["streams"]["clock"] = copy.deepcopy(config["spec"]["streams"]["data"])
+        config["dynamic_spec"]["computations"]["clock"] = copy.deepcopy(
+            config["dynamic_spec"]["computations"]["reader"]
+        )
+        # The only batch: a dropped held read cannot be masked by a later one.
+        reader["source_streams"]["random"]["source_class_name"] = "TSingleBatchTelemetrySource"
+        reader["parameters"]["output_event_timestamp"] = 10000
+        reader["watermark_strategy"] = {"watermark_alignment": {"read_delays": {"clock": "1h"}}}
+        sync_path = os.path.join(self.path_to_flow_logs, "reader_syncs")
+        reader["parameters"]["sync_observation_path"] = sync_path
+        input_path = os.path.join(self.path_to_flow_logs, "reader_inputs")
+        reader["parameters"]["input_observation_path"] = input_path
+        self.patch_config(config)
+        config_path = self.dump_config_to_log_dir(config, "pipeline.yson")
+        with self.start_flow_process_federation(
+            node_config={"enable_porto_resource_tracker": False},
+            pipeline_binary_args={"--config": config_path},
+            workers_count=1,
+            controllers_count=1,
+            problems=False,
+        ):
+            processed = self.get_processed_count
+            read_lines = self.read_lines
+
+            # Until the clock jumps, its watermark is far below the 10000 output event timestamp.
+            wait(lambda: processed("reader") > 0 and processed("clock") > 0, timeout=180)
+            time.sleep(10)
+            assert processed("processor") == 0
+            held_inputs = set(read_lines(input_path))
+            assert held_inputs
+            assert not held_inputs & set(read_lines(sync_path))
+            # The held output does not advance the reader's event watermark.
+            assert self.get_event_watermark("reader", "data") < 10000
+
+            # The read held across epochs is published once the clock passes it, and Sync sees its input.
+            open(release_path, "w").close()
+            wait(lambda: processed("processor") > 0, timeout=180)
+            assert held_inputs <= set(read_lines(sync_path))
+
+    @pytest.mark.authors(["pechatnov"])
+    @pytest.mark.parametrize("reader_class", ["TReader", "TTransformReader", "TDelayedReader"])
     def test_source_processing_observations(self, reader_class):
         run_yt_sync("primary", self.work_yt_path)
         config = get_yson_config(PIPELINE_CONFIG_PATH)
         reader = config["spec"]["computations"]["reader"]
         reader["computation_class_name"] = reader_class
+        if reader_class == "TReader":
+            reader["source_streams"]["other"] = copy.deepcopy(reader["source_streams"]["random"])
+            sources = config["dynamic_spec"]["computations"]["reader"]["source_streams"]
+            sources["other"] = copy.deepcopy(sources["random"])
         observation_path = os.path.join(self.path_to_flow_logs, "source_processed_lineage")
         if reader_class == "TDelayedReader":
             clock = copy.deepcopy(reader)
@@ -617,6 +1122,45 @@ class Test(FlowTestBase):
                     if rate:
                         return rate
                 return None
+
+            if reader_class == "TReader":
+
+                def check_source_metrics():
+                    view = self.client.get_flow_view(self.pipeline_path, cache=False)
+                    active_streams = set()
+                    for partition_id, partition in view["state"]["execution_spec"]["layout"]["partitions"].items():
+                        if partition["computation_id"] != "reader":
+                            continue
+                        status = (
+                            view["feedback"]["partition_job_statuses"]
+                            .get(partition_id, {})
+                            .get("current_job_status", {})
+                        )
+                        if not processing_rates(status):
+                            return False
+                        streams = status["from_partition_traverse_data"]["node"]["streams"]
+                        active = [
+                            name
+                            for name in ("random", "other")
+                            if streams[name]["inflight_metrics"].get("offered_count_per_sec", 0) > 0
+                        ]
+                        if len(active) != 1:
+                            return False
+                        active_streams.add(active[0])
+                        inactive = streams["other" if active[0] == "random" else "random"]["inflight_metrics"]
+                        for name in (
+                            "count",
+                            "byte_size",
+                            "ready_count",
+                            "ready_byte_size",
+                            "offered_count_per_sec",
+                            "offered_bytes_per_sec",
+                        ):
+                            assert name in inactive, (partition_id, name, inactive)
+                            assert float(inactive[name]) == 0, (partition_id, name, inactive)
+                    return active_streams == {"random", "other"}
+
+                wait(check_source_metrics, timeout=180)
 
             wait(get_rates, timeout=180)
             rate = get_rates()

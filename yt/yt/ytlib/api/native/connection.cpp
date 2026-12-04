@@ -31,6 +31,8 @@
 
 #include <yt/yt/ytlib/cypress_client/proto/rpc.pb.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+
 #include <yt/yt/ytlib/hive/config.h>
 #include <yt/yt/ytlib/hive/cell_directory.h>
 #include <yt/yt/ytlib/hive/cell_directory_synchronizer.h>
@@ -137,6 +139,7 @@ using namespace NChaosClient;
 using namespace NChunkClient;
 using namespace NConcurrency;
 using namespace NDiscoveryClient;
+using namespace NDynamicTableAccessLog;
 using namespace NHiveClient;
 using namespace NHydra;
 using namespace NJobProberClient;
@@ -256,6 +259,7 @@ public:
         , SignatureGenerator_(Options_.SignatureGenerator
             ? Options_.SignatureGenerator
             : GetDummySignatureGenerator())
+        , AccessLogger_(Options_.AccessLogger)
     { }
 
     void Initialize()
@@ -530,6 +534,11 @@ public:
         return ReplicationCardCache_;
     }
 
+    const IReplicationCardCachePtr& FindReplicationCardCache() override
+    {
+        return ReplicationCardCache_;
+    }
+
     const IChaosLeaseCachePtr& GetChaosLeaseCache() override
     {
         if (!ChaosLeaseCache_) {
@@ -693,19 +702,17 @@ public:
         EMasterChannelKind kind,
         TCellTag cellTag = PrimaryMasterCellTagSentinel) override
     {
-        auto effectiveKind = GetEffectiveMasterChannelKind(kind);
+        return CreateCypressChannelOrThrow(CypressProxyChannel_, kind, cellTag);
+    }
 
-        auto effectiveCellTag = cellTag == PrimaryMasterCellTagSentinel
-            ? GetPrimaryMasterCellTag()
-            : cellTag;
-
-        auto canUseCypressProxy =
-            effectiveKind == EMasterChannelKind::Leader ||
-            effectiveKind == EMasterChannelKind::Follower;
-
-        return canUseCypressProxy && CypressProxyChannel_
-            ? New<TTargetMasterPeerInjectingChannel>(CypressProxyChannel_, effectiveCellTag, effectiveKind)
-            : GetMasterChannelOrThrow(effectiveKind, effectiveCellTag);
+    IChannelPtr WrapAsCypressChannelOrThrow(
+        const IChannelPtr& localChannel,
+        EMasterChannelKind kind,
+        TCellTag cellTag = PrimaryMasterCellTagSentinel) override
+    {
+        YT_VERIFY(localChannel);
+        YT_VERIFY(localChannel->GetEndpointAttributes().Get<bool>("local", false));
+        return CreateCypressChannelOrThrow(localChannel, kind, cellTag);
     }
 
     EMasterChannelKind GetEffectiveMasterChannelKind(EMasterChannelKind kind) const
@@ -1186,9 +1193,30 @@ private:
 
     TAtomicIntrusivePtr<ISignatureGenerator> SignatureGenerator_;
 
+    const IAccessLoggerPtr AccessLogger_;
+
     NSequoiaClient::ISequoiaConnectionPtr SequoiaConnection_;
 
     std::atomic<bool> Terminated_ = false;
+
+    IChannelPtr CreateCypressChannelOrThrow(
+        const IChannelPtr& cypressProxyChannel,
+        EMasterChannelKind kind,
+        TCellTag cellTag)
+    {
+        auto effectiveKind = GetEffectiveMasterChannelKind(kind);
+        auto effectiveCellTag = cellTag == PrimaryMasterCellTagSentinel
+            ? GetPrimaryMasterCellTag()
+            : cellTag;
+
+        auto canUseCypressProxy =
+            effectiveKind == EMasterChannelKind::Leader ||
+            effectiveKind == EMasterChannelKind::Follower;
+
+        return canUseCypressProxy && cypressProxyChannel
+            ? New<TTargetMasterPeerInjectingChannel>(cypressProxyChannel, effectiveCellTag, effectiveKind)
+            : GetMasterChannelOrThrow(effectiveKind, effectiveCellTag);
+    }
 
     void ConfigureMasterCells()
     {
@@ -1560,6 +1588,12 @@ private:
         SignatureGenerator_.Store(signatureGenerator);
     }
 
+    const IAccessLoggerPtr& TryGetAccessLoggerIfEnabled() override
+    {
+        static const IAccessLoggerPtr NullAccessLogger;
+        return AccessLogger_ && AccessLogger_->IsEnabled() ? AccessLogger_ : NullAccessLogger;
+    }
+
     void SetupSequoiaConnectionSynchronization()
     {
         ClusterDirectory_->SubscribeOnClusterUpdated(
@@ -1739,9 +1773,14 @@ TFuture<IConnectionPtr> InsistentGetRemoteConnection(
     }();
 
     return waitDone.Apply(BIND([
-            connection = std::move(connection),
+            weakConnection = MakeWeak(connection),
             clusterName = std::move(clusterName)
         ] {
+            auto connection = weakConnection.Lock();
+            if (!connection) {
+                THROW_ERROR_EXCEPTION("Connection has been destroyed while resolving remote cluster %Qv",
+                    clusterName);
+            }
             return connection->GetClusterDirectory()->GetConnectionOrThrow(clusterName);
         }));
 }

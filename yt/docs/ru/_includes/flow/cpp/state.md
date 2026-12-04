@@ -295,7 +295,7 @@ private:
 
 ### TSimpleExternalStateJoiner {#simple-external-state-joiner}
 
-`TSimpleExternalStateJoiner` — стандартная реализация external state joiner'а. По интерфейсу аналогична `TSimpleExternalStateManager`: читает строки одной динамической таблицы, ключи которой совпадают с `group_by_schema`. `GetState` отдаёт read-only аксессор поверх `TSimpleExternalState`, который содержит `TPayload` и схему value-колонок таблицы; колонки достаются через `GetColumn[Value]<T>` по имени или индексу.
+`TSimpleExternalStateJoiner` — стандартная реализация джойнера внешнего стейта. По интерфейсу он аналогичен `TSimpleExternalStateManager` и читает строки одной динамической таблицы. Схема ключа таблицы должна соответствовать `join_on/key_schema_override`, если задано переопределение, или `group_by_schema` компьютейшена в остальных случаях. `GetState` возвращает аксессор для чтения `TSimpleExternalState`, который содержит `TPayload` и схему неключевых колонок таблицы. Для чтения колонок по имени или индексу используйте `GetColumn[Value]<T>`.
 
 Регистрировать `TSimpleExternalStateJoiner` в `register.cpp` не нужно: он уже зарегистрирован в самой библиотеке Flow.
 
@@ -311,7 +311,7 @@ private:
 
 `TStaticTableKeyVisitorJoiner` — external state joiner поверх **статической** сортированной таблицы. Работает только в паре с [key-visitor-стримом](../../../flow/concepts/key_visitor.md#static-table-joiner): в отличие от `TSimpleExternalStateJoiner`, он не делает случайных чтений — фоновый обход визитора последовательно читает таблицу теми же диапазонами ключей, что и внутренний стейт, и строка таблицы становится доступна в `ProcessVisit` как read-only стейт ключа визита. Ключ, которого в таблице нет, отдаёт пустой стейт (`IsEmpty() == true`).
 
-Джойнер привязывается к visit-стриму перечислением его имени в `external_names` секции `key_visitor_streams` (см. [параметры статической спеки](../../../flow/concepts/key_visitor.md#static-params)); один джойнер можно привязать не более чем к одному visit-стриму (проверяется при submit'е спеки). `join_on/key_schema_override` не поддерживается — ключом всегда служит собственная `group_by_schema`.
+Джойнер привязывается к visit-стриму перечислением его имени в `external_names` (ключи таблицы участвуют в обходе) или `weak_external_names` (не участвуют: left join по собственным ключам стейта) секции `key_visitor_streams` (см. [параметры статической спеки](../../../flow/concepts/key_visitor.md#static-params)); один джойнер можно привязать не более чем к одному visit-стриму (проверяется при submit'е спеки). `join_on/key_schema_override` не поддерживается — ключом всегда служит собственная `group_by_schema`.
 
 Требования к таблице-источнику:
 

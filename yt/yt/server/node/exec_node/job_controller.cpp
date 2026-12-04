@@ -19,6 +19,7 @@
 #include <yt/yt/server/lib/exec_node/helpers.h>
 
 #include <yt/yt/server/lib/controller_agent/helpers.h>
+#include <yt/yt/server/lib/controller_agent/job_statistics_wire.h>
 
 #include <yt/yt/server/lib/job_agent/config.h>
 #include <yt/yt/server/lib/job_agent/structs.h>
@@ -41,10 +42,13 @@
 #include <yt/yt/library/process/subprocess.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
+#include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/misc/backoff_strategy.h>
 #include <yt/yt/core/misc/process_exit_profiler.h>
 #include <yt/yt/core/misc/statistics.h>
+
+#include <yt/yt/core/rpc/dispatcher.h>
 
 #include <yt/yt/core/ytree/composite_map.h>
 #include <yt/yt/core/ytree/service_combiner.h>
@@ -176,26 +180,17 @@ public:
         clusterNodeMasterConnector->SubscribeMasterDisconnected(BIND_NO_PROPAGATE(&TJobController::OnMasterDisconnected, MakeWeak(this)));
     }
 
-    void Start() override
+    TFuture<void> Start() override
     {
         auto dynamicConfig = GetDynamicConfig();
 
         ProfilingExecutor_->Start();
         ResourceAdjustmentExecutor_->Start();
         RecentlyRemovedJobCleaner_->Start();
-        JobProxyBuildInfoUpdater_->Start();
-
-        // Get ready event before actual start.
-        auto buildInfoReadyEvent = JobProxyBuildInfoUpdater_->GetExecutedEvent();
-
-        // Actual start and fetch initial job proxy build info immediately. No need to call ScheduleOutOfBand.
+        auto buildInfoReadyFuture = JobProxyBuildInfoUpdater_->StartAndGetFirstExecutedEvent();
         JobProxyBuildInfoUpdater_->SetPeriod(dynamicConfig->JobProxyBuildInfoUpdatePeriod);
 
-        // Wait synchronously for one update in order to get some reasonable value in CachedJobProxyBuildInfo_.
-        // Note that if somebody manages to request orchid before this field is set, this will result to nullptr
-        // dereference.
-        WaitFor(buildInfoReadyEvent)
-            .ThrowOnError();
+        return buildInfoReadyFuture;
     }
 
     TJobPtr FindJob(TJobId jobId) const override
@@ -370,7 +365,7 @@ public:
 
         StartAllocationsScheduled_ = true;
 
-        auto delay = GetDynamicConfig()->TestResourceAcquisitionDelay;
+        auto delay = GetDynamicConfig()->Testing->ResourceAcquisitionDelay;
         auto readyFuture = delay
             ? TDelayedExecutor::MakeDelayed(*delay)
             : OKFuture;
@@ -472,6 +467,14 @@ public:
             .AsVoid();
     }
 
+    TFuture<void> GetJobCleanupDelayReleasedFuture() const override
+    {
+        YT_ASSERT_THREAD_AFFINITY_ANY();
+
+        auto guard = ReaderGuard(JobsLock_);
+        return JobCleanupDelaysReleased_.ToFuture().ToUncancelable();
+    }
+
     void OnDynamicConfigChanged(
         const TJobControllerDynamicConfigPtr& oldConfig,
         const TJobControllerDynamicConfigPtr& newConfig) override
@@ -483,6 +486,21 @@ public:
         }
 
         DynamicConfig_.Store(newConfig);
+
+        if (newConfig->Testing->ReleaseJobCleanupDelays != oldConfig->Testing->ReleaseJobCleanupDelays) {
+            TPromise<void> promiseToRelease;
+            {
+                auto guard = WriterGuard(JobsLock_);
+                if (newConfig->Testing->ReleaseJobCleanupDelays) {
+                    promiseToRelease = JobCleanupDelaysReleased_;
+                } else {
+                    JobCleanupDelaysReleased_ = NewPromise<void>();
+                }
+            }
+            if (promiseToRelease) {
+                promiseToRelease.TrySet();
+            }
+        }
 
         ProfilingExecutor_->SetPeriod(
             newConfig->ProfilingPeriod);
@@ -577,6 +595,7 @@ private:
     THashMap<TOperationId, THashSet<TJobPtr>> OperationIdToJobs_;
 
     THashSet<TJobPtr> JobsWaitingForCleanup_;
+    TPromise<void> JobCleanupDelaysReleased_ = NewPromise<void>();
 
     // Map of jobs to hold after remove. It is used to prolong lifetime of stderrs and job specs.
     struct TRecentlyRemovedJobRecord
@@ -717,7 +736,7 @@ private:
                         .With("IncarnationId", incarnationId);
 
                     auto error = TError(Message)
-                        .With("abort_reason", EAbortReason::Other);
+                        .With("abort_reason", EAbortReason::ControllerAgentDescriptorNotFound);
                     allocation->Abort(error);
                 }
                 continue;
@@ -998,20 +1017,44 @@ private:
 
         ToProto(request->mutable_controller_agent_incarnation_id(), agentDescriptor.IncarnationId);
 
-        auto getJobStatistics = [] (const TJobPtr& job) {
-            auto statistics = job->GetStatistics();
-            if (!statistics) {
+        auto tryFillJobStatistics = [&] (
+            const TJobPtr& job,
+            TNonNullPtr<NControllerAgent::NProto::TJobStatus> status,
+            bool throttleStatistics)
+        {
+            auto statistics = job->GetStatisticsForHeartbeat(context->JobStatisticsWireFlags);
+            auto hasJobStatistics = static_cast<bool>(statistics);
+            if (!hasJobStatistics) {
                 if (const auto& timeStatistics = job->GetTimeStatistics(); !timeStatistics.IsEmpty()) {
                     TStatistics timeStatisticsToSend;
                     timeStatisticsToSend.SetTimestamp(TInstant::Now());
 
                     timeStatistics.AddSamplesTo(&timeStatisticsToSend);
 
-                    statistics = NYson::ConvertToYsonString(timeStatisticsToSend);
+                    statistics = Any(context->JobStatisticsWireFlags & EJobStatisticsWireFlags::Compact)
+                        ? SerializeCompactStatistics(timeStatisticsToSend)
+                        : NYson::ConvertToYsonString(timeStatisticsToSend);
                 }
             }
 
-            return statistics;
+            if (!statistics) {
+                return false;
+            }
+            if (throttleStatistics && !context->StatisticsThrottler->TryAcquire(statistics.AsStringBuf().size())) {
+                return false;
+            }
+
+            if (hasJobStatistics) {
+                job->FillStatisticsForHeartbeat(status, context->JobStatisticsWireFlags);
+            } else {
+                EncodeJobStatisticsForHeartbeat(
+                    status,
+                    statistics,
+                    context->JobStatisticsWireFlags,
+                    /*inputDataStatisticsOmitted*/ false,
+                    /*outputDataStatisticsOmittedCount*/ 0);
+            }
+            return true;
         };
 
         auto addAllocationInfoToHeartbeatRequest = [&] (const TAllocationPtr& allocation) {
@@ -1039,10 +1082,8 @@ private:
 
             job->ResetStatisticsLastSendTime();
 
-            if (auto statistics = getJobStatistics(job)) {
-                auto statisticsString = statistics.ToString();
-                finishedJobsStatisticsSize += std::ssize(statisticsString);
-                jobStatus->set_statistics(std::move(statisticsString));
+            if (tryFillJobStatistics(job, GetPtr(*jobStatus), /*throttleStatistics*/ false)) {
+                finishedJobsStatisticsSize += jobStatus->statistics().size();
             }
         };
 
@@ -1181,15 +1222,11 @@ private:
 
             ++consideredRunningJobCount;
 
-            if (auto statistics = getJobStatistics(job)) {
-                auto statisticsString = statistics.ToString();
-                if (context->StatisticsThrottler->TryAcquire(statisticsString.size())) {
-                    ++reportedRunningJobCount;
+            if (tryFillJobStatistics(job, GetPtr(*jobStatus), /*throttleStatistics*/ true)) {
+                ++reportedRunningJobCount;
 
-                    runningJobsStatisticsSize += statisticsString.size();
-                    job->ResetStatisticsLastSendTime();
-                    jobStatus->set_statistics(std::move(statisticsString));
-                }
+                job->ResetStatisticsLastSendTime();
+                runningJobsStatisticsSize += jobStatus->statistics().size();
             }
         }
 
@@ -1307,7 +1344,7 @@ private:
                     YT_TLOG_DEBUG("Requested to remove running job; aborting job")
                         .With("JobId", jobId)
                         .With("JobState", job->GetState());
-                    AbortJob(job, EAbortReason::Other, /*graceful*/ false, /*requestNewJob*/ false);
+                    AbortJob(job, EAbortReason::JobRemovedByControllerAgent, /*graceful*/ false, /*requestNewJob*/ false);
                     RemoveJob(job, jobToRemove.ReleaseFlags);
                 }
             } else {
@@ -1967,22 +2004,24 @@ private:
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-        // TODO(max42): not sure if running ytserver-job-proxy --build --yson from JobThread
-        // is a good idea; maybe delegate to another thread?
-
         TErrorOr<TBuildInfoPtr> buildInfo;
 
         try {
-            auto jobProxyPath = ResolveBinaryPath(JobProxyProgramName)
+            buildInfo = WaitFor(BIND([] {
+                auto jobProxyPath = ResolveBinaryPath(JobProxyProgramName)
+                    .ValueOrThrow();
+
+                TSubprocess jobProxy(jobProxyPath);
+                jobProxy.AddArguments({"--build", "--yson"});
+
+                auto result = jobProxy.Execute();
+                result.Status.ThrowOnError();
+
+                return ConvertTo<TBuildInfoPtr>(TYsonString(result.Output));
+            })
+                .AsyncVia(NRpc::TDispatcher::Get()->GetHeavyInvoker())
+                .Run())
                 .ValueOrThrow();
-
-            TSubprocess jobProxy(jobProxyPath);
-            jobProxy.AddArguments({"--build", "--yson"});
-
-            auto result = jobProxy.Execute();
-            result.Status.ThrowOnError();
-
-            buildInfo = ConvertTo<TBuildInfoPtr>(TYsonString(result.Output));
         } catch (const std::exception& ex) {
             buildInfo = TError(NExecNode::EErrorCode::JobProxyUnavailable, "Failed to receive job proxy build info")
                 .With(ex);

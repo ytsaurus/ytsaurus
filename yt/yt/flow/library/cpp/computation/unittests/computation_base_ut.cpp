@@ -1,5 +1,9 @@
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <yt/yt/flow/library/cpp/common/controller/channel_provider.h>
+
+#include <yt/yt/flow/library/cpp/distributed_throttler/factory.h>
+
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
@@ -29,6 +33,13 @@ TKeyVisitorStreamSpecPtr MakeStream(std::optional<THashSet<std::string>> externa
 {
     auto spec = New<TKeyVisitorStreamSpec>();
     spec->ExternalNames = std::move(externalNames);
+    return spec;
+}
+
+TKeyVisitorStreamSpecPtr MakeWeakStream(THashSet<std::string> weakExternalNames)
+{
+    auto spec = New<TKeyVisitorStreamSpec>();
+    spec->WeakExternalNames = std::move(weakExternalNames);
     return spec;
 }
 
@@ -126,6 +137,26 @@ TEST(TKeyVisitorJoinerBindingsTest, IgnoresScanAllStreams)
         },
         {{"joiner", MakeJoiner(VisitorDrivenClass)}});
     EXPECT_NO_THROW(ValidateKeyVisitorJoinerBindings(*spec));
+}
+
+TEST(TKeyVisitorJoinerBindingsTest, AcceptsWeakJoinerInSingleStream)
+{
+    auto spec = MakeSpec(
+        {{TStreamId("s1"), MakeWeakStream({"joiner"})}},
+        {{"joiner", MakeJoiner(VisitorDrivenClass)}});
+    EXPECT_NO_THROW(ValidateKeyVisitorJoinerBindings(*spec));
+}
+
+// A weak binding holds the joiner's single sweep cursor just like a key-contributing one.
+TEST(TKeyVisitorJoinerBindingsTest, RejectsWeakAndStrongBindingsOfOneJoinerInTwoStreams)
+{
+    auto spec = MakeSpec(
+        {
+            {TStreamId("s1"), MakeStream(THashSet<std::string>{"joiner"})},
+            {TStreamId("s2"), MakeWeakStream({"joiner"})},
+        },
+        {{"joiner", MakeJoiner(VisitorDrivenClass)}});
+    EXPECT_THROW(ValidateKeyVisitorJoinerBindings(*spec), std::exception);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -306,21 +337,19 @@ TEST_F(TBlockedTimeShareTest, ChargesAreKeptApartByLimitTypeAndStream)
     const auto window = static_cast<int>(Window.Seconds());
     for (int epoch = 0; epoch < 2 * window; ++epoch) {
         Now_ += Epoch;
-        // The whole time blocked on the output store of the other stream, and
-        // only half of it on the output buffer of ours.
         std::vector<TBlockedTimeAccountant::TBlockedLimit> blocked{
-            {OutputStoreBytesLimitType, otherStreamId}};
+            {ControllerLimitType, otherStreamId},
+        };
         if (epoch % 2 == 0) {
             blocked.push_back({OutputBufferBytesLimitType, StreamId_});
         }
         Accountant_.Account(Now_, Window, blocked);
     }
 
-    EXPECT_NEAR(Share(OutputStoreBytesLimitType, otherStreamId), 1.0, 0.01);
+    EXPECT_NEAR(Share(ControllerLimitType, otherStreamId), 1.0, 0.01);
     EXPECT_NEAR(Share(OutputBufferBytesLimitType, StreamId_), 0.5, 0.05);
     // A charge must not leak into the other limit type or the other stream.
     EXPECT_FALSE(HasShare(OutputBufferBytesLimitType, otherStreamId));
-    EXPECT_FALSE(HasShare(OutputStoreBytesLimitType, StreamId_));
     EXPECT_FALSE(HasShare(ControllerLimitType, StreamId_));
 }
 
@@ -333,8 +362,11 @@ class TTraverseStatusTestComputation
     : public TComputationBase
 {
 public:
-    using TComputationBase::TComputationBase;
     using TComputationController = TUniversalComputationController;
+
+    static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::PersistAfterEpoch;
+
+    using TComputationBase::TComputationBase;
 
     void Run(const IComputationRunContextPtr& /*context*/) override
     {
@@ -375,6 +407,7 @@ TEST(TComputationTraverseTest, ReportTimeAdvancesOutputEventWatermark)
     spec->StreamsDependency[TraverseOutputStreamId].insert(TraverseInputStreamId);
 
     auto context = New<TComputationContext>();
+
     context->ComputationSpec = std::move(spec);
     context->ClientsCache = std::move(clientsCache);
     context->PipelinePath = NYPath::TRichYPath("//pipeline");
@@ -385,13 +418,14 @@ TEST(TComputationTraverseTest, ReportTimeAdvancesOutputEventWatermark)
     context->Job = New<TJob>();
     context->Job->JobId = TJobId(TGuid::Create());
     context->SerializedInvoker = queue->GetInvoker();
+    context->ThrottlerFactory = NDistributedThrottler::CreateWorkerThrottlerFactory(
+        {},
+        NRpc::CreateRoamingChannel(New<TControllerChannelProvider>()))
+        ->CreateFactory("test", CreateSyncStatusProfiler(), {}, {});
     context->PoolInvoker = queue->GetInvoker();
     context->Logger = NLogging::TLogger("TraverseStatusTest");
     context->Profiler = NProfiling::TProfiler();
     context->StatusProfiler = CreateSyncStatusProfiler();
-    context->DistributedThrottlerControllerChannelProvider = [] {
-        return NRpc::IChannelPtr{};
-    };
 
     auto dynamicContext = New<TDynamicComputationContext>();
     dynamicContext->DynamicComputationSpec = New<TDynamicComputationSpec>();

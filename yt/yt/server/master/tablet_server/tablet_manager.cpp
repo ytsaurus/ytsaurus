@@ -817,13 +817,13 @@ public:
         }
 
         auto validateCellBundle = [table] (const TTabletCell* cell) {
-            if (cell->CellBundle() != table->TabletCellBundle()) {
+            if (cell->CellBundle() != table->GetTabletCellBundle()) {
                 THROW_ERROR_EXCEPTION("Cannot mount tablets into cell %v since it belongs to bundle %Qv while the %v "
                     "is configured to use bundle %Qv",
                     cell->GetId(),
                     cell->CellBundle()->GetName(),
                     table->GetLowercaseObjectName(),
-                    table->TabletCellBundle()->GetName());
+                    table->GetTabletCellBundle()->GetName());
             }
         };
 
@@ -857,7 +857,7 @@ public:
                 }
             }
         } else {
-            ValidateHasHealthyCells(table->TabletCellBundle().Get()); // may throw
+            ValidateHasHealthyCells(table->GetTabletCellBundle()); // may throw
         }
 
         const auto& allTablets = table->Tablets();
@@ -916,7 +916,7 @@ public:
                 }
             }
 
-            const auto& bundle = table->TabletCellBundle();
+            auto bundle = table->GetTabletCellBundle();
 
             if (dynamicConfig->EnableClockCellTagValidationOnChaosReplicaMount && bundle->GetOptions()->ClockClusterTag == InvalidCellTag) {
                 THROW_ERROR_EXCEPTION("Chaos replicas should be part of tablet cell bundle configured with relevant clock cell tag;"
@@ -1615,7 +1615,7 @@ public:
 
             YT_VERIFY(!table->IsExternal());
 
-            const auto& bundle = table->TabletCellBundle();
+            auto bundle = table->GetTabletCellBundle();
             bundle->UpdateResourceUsage(-table->GetTabletResourceUsage());
 
             table->MutableTablets().clear();
@@ -1842,7 +1842,7 @@ public:
             .With("TabletIds", tabletIds)
             .With("NewTabletCount", descriptor.TabletCount)
             .With("TotalSize", descriptor.DataSize)
-            .With("Bundle", table->TabletCellBundle()->GetName())
+            .With("Bundle", table->GetTabletCellBundle()->GetName())
             .With("TabletBalancerCorrelationId", correlationId)
             .With("Sync", true);
 
@@ -1882,7 +1882,7 @@ public:
             .With("TabletId", descriptor.Tablet->GetId())
             .With("SrcCellId", descriptor.Tablet->GetCell()->GetId())
             .With("DstCellId", descriptor.TabletCellId)
-            .With("Bundle", table->TabletCellBundle()->GetName())
+            .With("Bundle", table->GetTabletCellBundle()->GetName())
             .With("TabletBalancerCorrelationId", correlationId)
             .With("Sync", true);
 
@@ -2003,7 +2003,7 @@ public:
 
         ValidateNodeCloneMode(trunkSourceNode, mode);
 
-        if (const auto& cellBundle = trunkSourceNode->TabletCellBundle()) {
+        if (auto cellBundle = trunkSourceNode->GetTabletCellBundle()) {
             ValidateObjectActive(cellBundle.Get());
         }
 
@@ -2021,7 +2021,7 @@ public:
         YT_VERIFY(sourceNode->IsNative());
 
         auto* trunkSourceNode = sourceNode->GetTrunkNode();
-        if (const auto& cellBundle = trunkSourceNode->TabletCellBundle()) {
+        if (auto cellBundle = trunkSourceNode->GetTabletCellBundle()) {
             ValidateObjectActive(cellBundle.Get());
         }
 
@@ -2067,7 +2067,7 @@ public:
         auto* trunkClonedTable = clonedTable; // sic!
         bool isBackupAction = mode == ENodeCloneMode::Backup || mode == ENodeCloneMode::Restore;
 
-        SetTabletCellBundle(clonedTable, trunkSourceTable->TabletCellBundle().Get());
+        SetTabletCellBundle(clonedTable, trunkSourceTable->GetTabletCellBundle());
 
         if (!sourceTable->IsDynamic()) {
             return;
@@ -2631,7 +2631,7 @@ public:
     {
         YT_VERIFY(table->IsTrunk());
 
-        auto oldBundle = table->TabletCellBundle().Get();
+        auto* oldBundle = table->GetTabletCellBundle().Get();
         if (oldBundle == newBundle) {
             return;
         }
@@ -2650,7 +2650,7 @@ public:
             YT_ABORT();
         }
 
-        table->TabletCellBundle().Assign(newBundle);
+        table->SetTabletCellBundle(newBundle);
     }
 
     void DoSetTabletCellBundle(
@@ -2747,6 +2747,28 @@ public:
 
         auto* cell = cellBase->As<TTabletCell>();
         cell->RecomputeClusterStatistics();
+    }
+
+    void RecomputeAllTabletCellStatistics()
+    {
+        const auto& cellManager = Bootstrap_->GetTamedCellManager();
+        for (auto* cellBase : cellManager->Cells(ECellarType::Tablet)) {
+            YT_VERIFY(cellBase->GetType() == EObjectType::TabletCell);
+            auto* cell = cellBase->As<TTabletCell>();
+            cell->GossipStatistics().Local() = TTabletCellStatistics();
+            for (auto tablet : cell->Tablets()) {
+                if (tablet->Servant().GetCell() == cell) {
+                    cell->GossipStatistics().Local() += tablet->GetTabletStatistics();
+                } else if (tablet->AuxiliaryServant().GetCell() == cell) {
+                    cell->GossipStatistics().Local() += tablet->GetTabletStatistics(/*fromAuxiliaryCell*/ true);
+                } else {
+                    YT_TLOG_ALERT("Tablet belongs to a cell by neither of its servants")
+                        .With("CellId", cell->GetId())
+                        .With("TabletId", tablet->GetId())
+                        .With("TableId", tablet->GetOwner()->GetId());
+                }
+            }
+        }
     }
 
     void OnHunkJournalChunkSealed(TChunk* chunk) override
@@ -2936,6 +2958,9 @@ private:
 
     // COMPAT(ifsmirnov): LegacyBaseIOConfigs.
     bool MigrateLegacyBaseIOConfigs_ = false;
+
+    // COMPAT(sabdenovch)
+    bool RecomputeAllTabletCellStatistics_ = false;
 
     DECLARE_THREAD_AFFINITY_SLOT(AutomatonThread);
 
@@ -3328,7 +3353,7 @@ private:
         }
 
         auto* owner = tablet->GetOwner();
-        const auto& bundle = owner->TabletCellBundle();
+        auto bundle = owner->GetTabletCellBundle();
         if (auto* yson = bundle->FindAttribute("use_avenues")) {
             try {
                 return ConvertTo<bool>(*yson);
@@ -4376,6 +4401,10 @@ private:
         if (context.GetVersion() < EMasterReign::LegacyBaseIOConfigs) {
             MigrateLegacyBaseIOConfigs_ = true;
         }
+
+        if (context.GetVersion() < EMasterReign::RecomputeAllTabletCellStatistics) {
+            RecomputeAllTabletCellStatistics_ = true;
+        }
     }
 
     void OnAfterSnapshotLoaded() override
@@ -4459,6 +4488,10 @@ private:
             InitializeGossipValue(&bundle->ResourceUsage(), Bootstrap_);
         }
 
+        if (RecomputeAllTabletCellStatistics_) {
+            RecomputeAllTabletCellStatistics();
+        }
+
         TabletActionManager_->OnAfterCellManagerSnapshotLoaded();
     }
 
@@ -4474,6 +4507,7 @@ private:
         DefaultTabletCellBundle_ = nullptr;
         NonAvenueTabletCount_ = 0;
         MigrateLegacyBaseIOConfigs_ = false;
+        RecomputeAllTabletCellStatistics_ = false;
     }
 
     void SetZeroState() override
@@ -5139,6 +5173,24 @@ private:
             typedTablet,
             FromProto<std::vector<TStoreId>>(response->mount_hint().eden_store_ids()));
         DiscardDynamicStores(typedTablet);
+
+        const auto& chunkManager = Bootstrap_->GetChunkManager();
+        for (const auto& protoChunkId : response->prolonged_chunks_to_remove()) {
+            auto chunkId = FromProto<TChunkId>(protoChunkId);
+            chunkManager->ExpireProlongedChunk(chunkId, TChunkProlongationCookie(tabletId));
+            bool erased = typedTablet->ProlongedChunks().erase(chunkId);
+
+            YT_TLOG_DEBUG_UNLESS(erased, "Expired prolonged chunk missing from tablet")
+                .With("ChunkId", chunkId)
+                .With("TabletId", tabletId);
+        }
+        if (!typedTablet->ProlongedChunks().empty()) {
+            YT_TLOG_ALERT("Tablet contains prolonged chunks after unmount, clearing")
+                .With("TabletId", tabletId)
+                .With("ChunkIds", typedTablet->ProlongedChunks());
+
+            typedTablet->ProlongedChunks().clear();
+        }
 
         DoTabletServantUnmounted(tablet, servant, /*force*/ false);
 
@@ -6412,7 +6464,7 @@ private:
 
         // Brand-new bundle validation.
         if (GetDynamicConfig()->EnableTabletResourceValidation) {
-            const auto& bundle = table->TabletCellBundle();
+            auto bundle = table->GetTabletCellBundle();
             if (!bundle) {
                 YT_TLOG_ALERT("Failed to validate tablet resource usage increase since table lacks tablet cell bundle")
                     .With("TableId", table->GetId())
@@ -6435,7 +6487,7 @@ private:
             ConvertToClusterResources(delta));
 
         // Brand-new bundle accounting.
-        const auto& bundle = table->TabletCellBundle();
+        auto bundle = table->GetTabletCellBundle();
         if (!bundle) {
             YT_TLOG_ALERT("Failed to update tablet resource usage since table lacks tablet cell bundle")
                 .With("TableId", table->GetId())
@@ -6604,6 +6656,14 @@ private:
         }
 
         DoUnmountTabletBase(tablet, force);
+
+        if (force) {
+            const auto& chunkManager = Bootstrap_->GetChunkManager();
+            for (const auto& chunkId : tablet->ProlongedChunks()) {
+                chunkManager->ExpireProlongedChunk(chunkId, TChunkProlongationCookie(tablet->GetId()));
+            }
+            tablet->ProlongedChunks().clear();
+        }
 
         YT_VERIFY(tablet->Servant());
 

@@ -16,7 +16,6 @@ Special attribute @clear_tmp_config adjusts clear_tmp behavior on tables and dir
 from yt.common import _pretty_format_for_logging, date_string_to_datetime, update_inplace, utcnow
 from yt.wrapper.common import chunk_iter_list, get_value
 from yt.wrapper.default_config import retries_config
-from yt.cron.library.solomon import push_cluster_data_to_solomon
 
 import yt.wrapper as yt
 import yt.logger as yt_logger
@@ -178,6 +177,8 @@ def report_counters(counters, args, cluster):
     )
 
     try:
+        from yt.cron.library.solomon import push_cluster_data_to_solomon
+
         push_cluster_data_to_solomon(args.solomon_cluster or cluster, args.solomon_service, sensors)
         logger.info("Successfully pushed cleanup counters to Solomon")
     except Exception:
@@ -482,7 +483,7 @@ def main():
         max_chunk_count=args.max_chunk_count,
     )
 
-    logger.info(f"Total limits: disk={total_resources.max_disk_space:_}, chunks={total_resources.max_chunk_count:_}, nodes={total_resources.max_node_count:_}")
+    logger.info(f"Total limits: disk={total_resources.max_disk_space or 0:_}, chunks={total_resources.max_chunk_count or 0:_}, nodes={total_resources.max_node_count or 0:_}")
 
     # collect aux objects
     logger.info("Start collecting links and dirs")
@@ -534,7 +535,7 @@ def main():
         args,
         counters)
     logger.info("Finished collecting objects to remove")
-    logger.info(f"Calculated usage: disk={total_resources.disk_space:_}, chunks={total_resources.chunk_count:_}, nodes={total_resources.node_count:_}")
+    logger.info(f"Calculated usage: disk={total_resources.disk_space or 0:_}, chunks={total_resources.chunk_count or 0:_}, nodes={total_resources.node_count or 0:_}")
 
     max_batch_size = get_value(args.remove_batch_size, yt_client.config["max_batch_size"])
     batch_client = yt_client.create_batch_client()

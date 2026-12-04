@@ -119,6 +119,7 @@ public:
     const IConnectionPtr& GetNativeConnection() override;
     const NTransactionClient::TTransactionManagerPtr& GetTransactionManager() override;
     const TClientCounters& GetCounters() const override;
+    const IMemoryUsageTrackerPtr& GetHeavyRequestMemoryUsageTracker() const override;
     NQueryClient::IFunctionRegistryPtr GetFunctionRegistry() override;
     NQueryClient::TFunctionImplCachePtr GetFunctionImplCache() override;
 
@@ -468,10 +469,6 @@ public: \
         NObjectClient::TCellTag cellTag,
         const TExternalizeNodeOptions& options),
         (path, cellTag, options))
-    IMPLEMENT_METHOD(void, InternalizeNode, (
-        const NYPath::TYPath& path,
-        const TInternalizeNodeOptions& options),
-        (path, options))
     IMPLEMENT_METHOD(bool, NodeExists, (
         const NYPath::TYPath& path,
         const TNodeExistsOptions& options),
@@ -1373,14 +1370,20 @@ private:
         const TPullQueueOptions& options,
         bool checkPermissions);
 
-    IUnversionedRowsetPtr DoPullQueueViaSelectRows(
+    struct TPullQueueRowsetResult
+    {
+        IUnversionedRowsetPtr Rowset;
+        std::optional<bool> ResponseSizeLimitReached;
+    };
+
+    TPullQueueRowsetResult DoPullQueueViaSelectRows(
         const NYPath::TRichYPath& queuePath,
         i64 offset,
         int partitionIndex,
         const NQueueClient::TQueueRowBatchReadOptions& rowBatchReadOptions,
         const TPullQueueOptions& options);
 
-    IUnversionedRowsetPtr DoPullQueueViaTabletNodeApi(
+    TPullQueueRowsetResult DoPullQueueViaTabletNodeApi(
         const NYPath::TRichYPath& queuePath,
         i64 offset,
         int partitionIndex,

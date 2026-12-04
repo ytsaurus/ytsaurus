@@ -4,6 +4,7 @@
 #include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/state.h>
+#include <yt/yt/flow/library/cpp/common/timestamp_filter.h>
 
 #include <yt/yt/flow/library/cpp/computation/simple_external_state_manager.h>
 #include <yt/yt/flow/library/cpp/computation/static_table_key_visitor_joiner.h>
@@ -28,6 +29,7 @@
 #include <yt/yt/core/ytree/convert.h>
 
 #include <deque>
+#include <set>
 
 namespace NYT::NFlow {
 namespace {
@@ -222,6 +224,31 @@ TEST_F(TStaticTableKeyVisitorJoinerTest, ListPopulatesListed)
 
     EXPECT_EQ(std::ssize(result.Keys), 2);
     EXPECT_EQ(joiner->ListedSize(), 2);
+}
+
+// Swept as a weak source, the joiner lists keys that get no visit and would never be consumed.
+TEST_F(TStaticTableKeyVisitorJoinerTest, RetainListedDropsUnvisitedRowsOfTheRange)
+{
+    auto joiner = MakeJoiner();
+
+    auto visited = MakeRowKey(1, "a");
+    auto unvisited = MakeRowKey(1, "b");
+    auto outside = MakeRowKey(5, "c");
+    joiner->ScriptListResult(MakeListedStates({{visited, 10, "x"}, {unvisited, 20, "y"}, {outside, 30, "z"}}));
+    WaitFor(joiner->List({}, 100, std::nullopt))
+        .ValueOrThrow();
+    ASSERT_EQ(joiner->ListedSize(), 3);
+
+    joiner->RetainListed(
+        TKeyRange{.Lower = MakeRowKey(1, ""), .Upper = MakeRowKey(2, "")},
+        std::set<TKey>{visited});
+    EXPECT_EQ(joiner->ListedSize(), 2) << "the unvisited row of the range is dropped, the row past it is kept";
+
+    WaitFor(joiner->PreloadKeyStates({visited, outside}))
+        .ThrowOnError();
+    EXPECT_EQ(AsSimpleState(joiner->GetState(visited)).GetColumnValue<i64>("a"), 10);
+    EXPECT_EQ(AsSimpleState(joiner->GetState(outside)).GetColumnValue<i64>("a"), 30);
+    EXPECT_EQ(joiner->ListedSize(), 0);
 }
 
 TEST_F(TStaticTableKeyVisitorJoinerTest, PreloadPromotesPresentKey)
@@ -508,7 +535,6 @@ private:
     const TNameTablePtr NameTable_;
     const TTableSchemaPtr Schema_;
     const std::vector<TUnversionedOwningRow> Rows_;
-
     int LeadingEmptyBatches_ = 0;
     i64 Position_ = 0;
 };
@@ -564,6 +590,7 @@ protected:
     };
 
     std::vector<TSourceRow> SourceRows_;
+    TExternalStateTimestampSpecPtr Timestamp_;
     int LeadingEmptyBatches_ = 0;
     std::vector<TKey> ReaderOpens_;
 
@@ -580,12 +607,14 @@ protected:
         });
     }
 
-    TIntrusivePtr<TStaticTableKeyVisitorJoiner> MakeCursorJoiner()
+    TIntrusivePtr<TStaticTableKeyVisitorJoiner> MakeCursorJoiner(
+        EUnavailableSourcePolicy policy = EUnavailableSourcePolicy::Retry)
     {
         using ::testing::_;
 
         EXPECT_CALL(*Mock_, GetNode(_, _))
-            .WillRepeatedly([this] (const NYPath::TYPath& path, const NApi::TGetNodeOptions&) {
+            .WillRepeatedly([this] (const NYPath::TYPath& path, const NApi::TGetNodeOptions& options) {
+                EXPECT_EQ(options.ReadFrom, NApi::EMasterChannelKind::Cache);
                 if (path.EndsWith("/@dynamic")) {
                     return MakeFuture(NYson::ConvertToYsonString(false));
                 }
@@ -634,6 +663,8 @@ protected:
             .Value("//table")
             .EndMap()
             ->AsMap();
+        spec->Parameters->AddChild("unavailable_source_policy", ConvertToNode(policy));
+        spec->Timestamp = Timestamp_;
         context->ExternalStateJoinerSpec = std::move(spec);
 
         auto dynamicContext = New<TDynamicExternalStateJoinerContext>();
@@ -648,6 +679,65 @@ protected:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TStaticTableJoinerCursorTest, TimeFilterCountsAcceptedRowsAndRevisitsCappedKey)
+{
+    AddSourceRow(1, "one", 20, "p");
+    AddSourceRow(2, "two", -1, "p");
+    AddSourceRow(3, "three", 10, "p");
+    AddSourceRow(4, "four", 9, "p");
+    AddSourceRow(5, "five", 100, "p");
+    AddSourceRow(6, "six", 5, "p");
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    Timestamp_->Column = "a";
+    auto joiner = MakeCursorJoiner();
+    auto filter = MakeFilter({}, {});
+    filter.TimestampUpperBound = TSystemTimestamp(10);
+    auto first = WaitFor(joiner->List(filter, 2, std::nullopt)).ValueOrThrow();
+    EXPECT_EQ(first.Keys, (std::vector<TKey>{MakeKey(2u, "two"), MakeKey(4u, "four")}));
+    auto key = MakeKey(4u, "four");
+    WaitFor(joiner->PreloadKeyStates({key})).ThrowOnError();
+    EXPECT_EQ(joiner->GetState(key)->GetTimestamp(), TSystemTimestamp(9));
+    filter.LowerKey = MakeKey(4u, "four");
+    auto next = WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow();
+    EXPECT_EQ(next.Keys, (std::vector<TKey>{MakeKey(4u, "four"), MakeKey(6u, "six")}));
+    filter.LowerKey.reset();
+    filter.TimestampUpperBound = TSystemTimestamp(21);
+    auto later = WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow();
+    EXPECT_EQ(later.Keys, (std::vector<TKey>{
+            MakeKey(1u, "one"),
+            MakeKey(2u, "two"),
+            MakeKey(3u, "three"),
+            MakeKey(4u, "four"),
+            MakeKey(6u, "six"),
+                          }));
+}
+
+TEST_F(TStaticTableJoinerCursorTest, TimeFilterValidationErrorsAreNotMarkedUnreadable)
+{
+    auto filter = MakeFilter({}, {});
+    filter.TimestampUpperBound = InfinitySystemTimestamp;
+    auto joiner = MakeCursorJoiner(EUnavailableSourcePolicy::MarkUnreadable);
+    EXPECT_THROW(WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow(), std::exception);
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    for (const auto& column : {"missing", "b"}) {
+        Timestamp_->Column = column;
+        joiner = MakeCursorJoiner(EUnavailableSourcePolicy::MarkUnreadable);
+        EXPECT_THROW(WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow(), std::exception);
+    }
+}
+
+TEST_F(TStaticTableJoinerCursorTest, RetainsListedRowAfterTimestampBindingError)
+{
+    AddSourceRow(1, "one", 0, "data");
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    Timestamp_->Column = "b";
+    auto joiner = MakeCursorJoiner();
+    auto key = MakeKey(1u, "one");
+    ASSERT_EQ(WaitFor(joiner->List(MakeFilter({}, {}), 10, std::nullopt)).ValueOrThrow().Keys, (std::vector<TKey>{key}));
+    EXPECT_THROW_WITH_SUBSTRING(WaitFor(joiner->PreloadKeyStates({key})).ThrowOnError(), "integer");
+    EXPECT_THROW_WITH_SUBSTRING(WaitFor(joiner->PreloadKeyStates({key})).ThrowOnError(), "integer");
+}
 
 TEST_F(TStaticTableJoinerCursorTest, ReusesReaderAcrossForwardLists)
 {

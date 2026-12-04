@@ -6,11 +6,32 @@
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
 #include <yt/yt/flow/library/cpp/companion/manager/companion_manager.h>
 #include <yt/yt/flow/library/cpp/companion/resources/companion_resource.h>
+
+#include <yt/yt/flow/library/cpp/common/registry.h>
+
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
 
 #include <functional>
 
 namespace NYT::NFlow::NCompanion {
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TCompanionFunctionParameters
+    : public virtual NYTree::TYsonStruct
+{
+    //! IDs of the application functions the companion runs in this computation.
+    std::optional<std::vector<std::string>> FunctionIds;
+
+    REGISTER_YSON_STRUCT(TCompanionFunctionParameters);
+
+    static void Register(TRegistrar registrar);
+};
+
+//! Rejects |function_ids| unless the companion advertised that it resolves them.
+void ValidateCompanionFunctionIds(
+    const TCompanionFunctionParameters& parameters,
+    const TCompanionComputationInfo& computationInfo);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -38,6 +59,9 @@ void AddJoinedExternalStates(
     const THashMap<std::string, ICompanionStateAdapterPtr>& joiners,
     const IInputContextPtr& input);
 
+//! The epoch event and system watermarks of |streamId|, as an in-process host exposes them.
+TStreamWatermark MakeStreamWatermark(const TWatermarkStatePtr& watermarkState, const TStreamId& streamId);
+
 //! Rejects an external state manager with ``auto_preload = %false``: companion states are
 //! shipped with the batch, so the companion cannot preload on demand.
 void ValidateExternalStateManagersAutoPreload(const TComputationSpec& spec);
@@ -56,7 +80,11 @@ class TCompanionComputationBaseAdapter
     // Verify that TBase is derived from TUniversalComputationBase.
     static_assert(std::derived_from<TBase, TUniversalComputationBase>);
 
+    using TExtendedParameters = TCombinedYsonStruct<typename TBase::TParameters, TCompanionFunctionParameters>;
+
 public:
+    YT_FLOW_EXTEND_PARAMETERS(TExtendedParameters, TBase);
+
     TCompanionComputationBaseAdapter(
         TComputationContextPtr context,
         TDynamicComputationContextPtr dynamicContext);
@@ -70,9 +98,10 @@ protected:
     //! Fetches and validates companion info.
     /*!
      *  This method should be called from DoInit() of the derived class.
-     *  It fetches the companion info and validates that the computation exists
-     *  and that the companion supports resource commands when the computation
-     *  requires companion resources.
+     *  It fetches the companion info and validates that the computation exists,
+     *  that the companion supports resource commands when the computation
+     *  requires companion resources, and that it resolves |function_ids| when
+     *  the parameter is set.
      */
     void FetchAndValidateCompanionInfo();
 
@@ -118,6 +147,10 @@ protected:
      */
     void InitCompanionJob();
 
+    //! Creates and validates the adapters for the job's joined external states.
+    THashMap<std::string, ICompanionStateAdapterPtr> CreateJoinedStateAdapters(
+        const IJobInitContextPtr& initContext);
+
     //! Processes a request with the companion.
     /*!
      *  Sends a process request to the companion and heals in-band failures:
@@ -133,7 +166,8 @@ protected:
     //! Creates a new companion request of the specified type.
     /*!
      *  Creates a new request of type TRequestType and initializes it with the current job's
-     *  information including job ID, computation ID, computation static and dynamic specs, and stream specs.
+     *  information including job ID, computation ID, partition ID, computation static and dynamic specs,
+     *  stream specs and the current epoch's timestamp and sequence number. Must be called from DoProcess().
      *  This template method is used to create TCompanionProcessRequest.
      *
      *  \tparam TRequestType The type of request to create (e.g., TCompanionProcessRequest).

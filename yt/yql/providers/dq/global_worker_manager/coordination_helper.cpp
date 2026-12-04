@@ -1,29 +1,35 @@
 #include "coordination_helper.h"
+
 #include "global_worker_manager.h"
 #include "service_node_pinger.h"
 
+#include <yt/yql/providers/dq/actors/dummy_lock.h>
+
+#include <yt/yql/providers/dq/actors/yt/lock.h>
 #include <yt/yql/providers/dq/actors/yt/nodeid_assigner.h>
 #include <yt/yql/providers/dq/actors/yt/nodeid_cleaner.h>
 #include <yt/yql/providers/dq/actors/yt/worker_registrator.h>
-#include <yt/yql/providers/dq/actors/yt/lock.h>
 #include <yt/yql/providers/dq/actors/yt/yt_wrapper.h>
-#include <yt/yql/providers/dq/actors/dummy_lock.h>
-#include <yt/yql/providers/dq/service/interconnect_helpers.h>
-#include <contrib/ydb/library/yql/providers/dq/task_runner/file_cache.h>
-#include <contrib/ydb/library/yql/providers/dq/runtime/runtime_data.h>
 
-#include <yql/essentials/utils/log/log.h>
+#include <yt/yql/providers/dq/service/interconnect_helpers.h>
+
+#include <yt/yql/providers/dq/task_runner/file_cache.h>
+
+#include <yt/cpp/mapreduce/interface/fluent.h>
 
 #include <yt/yt/client/api/rpc_proxy/config.h>
 #include <yt/yt/client/api/rpc_proxy/connection.h>
 
+#include <contrib/ydb/library/yql/providers/dq/runtime/runtime_data.h>
+
 #include <library/cpp/svnversion/svnversion.h>
+
 #include <library/cpp/yson/node/node_io.h>
 
-#include <yt/cpp/mapreduce/interface/fluent.h>
+#include <yql/essentials/utils/log/log.h>
 
-#include <util/system/getpid.h>
 #include <util/system/env.h>
+#include <util/system/getpid.h>
 
 namespace NYql {
 
@@ -33,15 +39,17 @@ class TCoordinationHelper: public ICoordinationHelper
 {
 public:
     TCoordinationHelper(
-        const NProto::TDqConfig::TYtCoordinator& config,
+        const TMaybe<NProto::TDqConfig::TYtCoordinator>& config,
         const NProto::TDqConfig::TScheduler& schedulerConfig,
         const TString& role,
         ui16 interconnectPort,
         const TString& hostName,
         const TString& ip,
-        TGlobalWorkerManagerActorIdOptions actorIdOptions)
+        TGlobalWorkerManagerActorIdOptions actorIdOptions,
+        EGwmHostAddress gwmHostAddress)
         : Config(config), SchedulerConfig(schedulerConfig)
         , ActorIdOptions(actorIdOptions)
+        , GwmHostAddress(gwmHostAddress)
         , Role(role)
         , Host(hostName)
         , Ip(ip)
@@ -50,6 +58,7 @@ public:
 
     ui32 GetNodeId() override
     {
+        Y_ABORT_UNLESS(Config);
         Y_ABORT_UNLESS(NodeId != static_cast<ui32>(-1));
         return NodeId;
     }
@@ -61,6 +70,7 @@ public:
         ui32 maxNodeId,
         const THashMap<TString, TString>& attributes) override
     {
+        Y_ABORT_UNLESS(Config);
         if (grpcPort) {
             GrpcPort = *grpcPort;
         }
@@ -73,12 +83,13 @@ public:
             return NodeId;
         }
 
+        const auto& config = GetConfig();
         NYql::TAssignNodeIdOptions options;
 
-        options.ProxyAddress = Config.GetProxyAddress();
-        options.User = Config.GetUser();
-        options.Token = Config.GetToken();
-        options.Prefix = Config.GetPrefix();
+        options.ProxyAddress = config.GetProxyAddress();
+        options.User = config.GetUser();
+        options.Token = config.GetToken();
+        options.Prefix = config.GetPrefix();
         options.Role = Role;
         options.Attributes[NCommonAttrs::ROLE_ATTR] = Role;
         if (grpcPort) {
@@ -105,15 +116,17 @@ public:
     }
 
     NActors::IActor* CreateLockOnCluster(NActors::TActorId ytWrapper, const TString& prefix, const TString& lockName, bool temporary) override {
-        Y_ABORT_UNLESS(NodeId != static_cast<ui32>(-1));
+        Y_ABORT_UNLESS(!Config || NodeId != static_cast<ui32>(-1));
 
         auto attributes = NYT::BuildYsonNodeFluently()
             .BeginMap()
-                .Item(NCommonAttrs::ACTOR_NODEID_ATTR).Value(NodeId)
-                .Item(NCommonAttrs::HOSTNAME_ATTR).Value(GetHostname())
+                .Item(NCommonAttrs::HOSTNAME_ATTR).Value(GetGwmHost())
                 .Item(NCommonAttrs::GRPCPORT_ATTR).Value(GrpcPort) // optional
                 .Item(NCommonAttrs::UPLOAD_EXECUTABLE_ATTR).Value("true") // compat
             .EndMap();
+        if (NodeId != static_cast<ui32>(-1)) {
+            attributes[NCommonAttrs::ACTOR_NODEID_ATTR] = NodeId;
+        }
 
         return CreateYtLock(
                 ytWrapper,
@@ -124,21 +137,23 @@ public:
     }
 
     NActors::IActor* CreateLock(const TString& lockName, bool temporary) override {
+        const auto& config = GetConfig();
         YQL_CLOG(DEBUG, ProviderDq) << "CreateLock"
             << " name=" << lockName
-            << " prefix=" << Config.GetPrefix()
-            << " cluster=" << Config.GetClusterName()
-            << " user=" << Config.GetUser()
-            << " has_token=" << !Config.GetToken().empty()
+            << " prefix=" << config.GetPrefix()
+            << " cluster=" << config.GetClusterName()
+            << " user=" << config.GetUser()
+            << " has_token=" << !config.GetToken().empty()
             << " yt_wrapper=" << GetWrapper()
             << " grpc_port=" << GrpcPort;
-        return CreateLockOnCluster(GetWrapper(), Config.GetPrefix(), lockName, temporary);
+        return CreateLockOnCluster(GetWrapper(), config.GetPrefix(), lockName, temporary);
     }
 
     void StartRegistrator(NActors::TActorSystem* actorSystem) override {
+        const auto& config = GetConfig();
         TWorkerRegistratorOptions wro;
         wro.NodeName = NodeName;
-        wro.Prefix = Config.GetPrefix() + "/" + Role;
+        wro.Prefix = config.GetPrefix() + "/" + Role;
         YQL_CLOG(DEBUG, ProviderDq) << "Start service node registrator"
             << " ytPath=" << wro.Prefix << "/" << wro.NodeName
             << " nodeId=" << NodeId
@@ -147,16 +162,17 @@ public:
     }
 
     void StartCleaner(NActors::TActorSystem* actorSystem, const TMaybe<TString>& role) override {
+        const auto& config = GetConfig();
         TNodeIdCleanerOptions co;
-        co.Prefix = Config.GetPrefix() + "/" + role.GetOrElse(Role);
+        co.Prefix = config.GetPrefix() + "/" + role.GetOrElse(Role);
         Register(actorSystem, CreateNodeIdCleaner(GetWrapper(actorSystem), co));
     }
 
-    TString GetHostname() override {
+    TString GetHostname() const override {
         return Host;
     }
 
-    TString GetIp() override {
+    TString GetIp() const override {
         return Ip;
     }
 
@@ -167,9 +183,10 @@ public:
         if (!hostPortPairs.empty()) {
             return CreateStaticResolver(hostPortPairs);
         } else {
+            const auto& config = GetConfig();
             TDynamicResolverOptions options;
             options.YtWrapper = GetWrapper(actorSystem);
-            options.Prefix = Config.GetPrefix() + "/service_node";
+            options.Prefix = config.GetPrefix() + "/service_node";
             YQL_CLOG(DEBUG, ProviderDq) << "Create dynamic service node resolver"
                 << " prefix=" << options.Prefix;
             return CreateDynamicResolver(actorSystem, options);
@@ -182,7 +199,8 @@ public:
         IMetricsRegistryPtr metricsRegistry) override
     {
         Y_ABORT_UNLESS(ActorIdOptions.RegisterLegacyActorId || ActorIdOptions.UseGlobalActorId);
-        if (Config.GetLockType() != "dummy") {
+        const auto& config = GetConfig();
+        if (config.GetLockType() != "dummy") {
             GetWrapper();
         }
         Y_ABORT_UNLESS(NodeId != static_cast<ui32>(-1));
@@ -206,17 +224,18 @@ public:
     }
 
     const NProto::TDqConfig::TYtCoordinator& GetConfig() override {
-        return Config;
+        Y_ABORT_UNLESS(Config, "Coordinator configuration is required for this operation");
+        return *Config;
     }
 
-    NActors::TActorId GetWrapper(NActors::TActorSystem* actorSystem, const TString& proxyAddress, const TString& user, const TString& token) override {
-        auto key = std::make_tuple(proxyAddress, user, token);
+    NActors::TActorId GetWrapper(NActors::TActorSystem* actorSystem, const TString& proxyAddress, const TString& user, const TString& token, const TString& jobProxySocketPath = {}) override {
+        auto key = std::make_tuple(proxyAddress, user, token, jobProxySocketPath);
         auto guard = Guard(Mutex);
         auto it = Yt.find(key);
         if (it != Yt.end()) {
             return it->second;
         } else {
-            auto client = GetYtClient(proxyAddress, user, token);
+            auto client = GetYtClient(proxyAddress, user, token, jobProxySocketPath);
             auto wrapper = CreateYtWrapper(client, proxyAddress);
             auto actorId = Register(actorSystem, wrapper);
             Yt.emplace(key, actorId);
@@ -229,11 +248,13 @@ public:
     }
 
     NActors::TActorId GetWrapper(NActors::TActorSystem* actorSystem) override {
-        return GetWrapper(actorSystem, Config.GetProxyAddress(), Config.GetUser(), Config.GetToken());
+        const auto& config = GetConfig();
+        return GetWrapper(actorSystem, config.GetProxyAddress(), config.GetUser(), config.GetToken(), /*jobProxySocketPath*/ {});
     }
 
     NActors::TActorId GetWrapper() override {
-        auto key = std::make_tuple(Config.GetProxyAddress(), Config.GetUser(), Config.GetToken());
+        const auto& config = GetConfig();
+        auto key = std::make_tuple(config.GetProxyAddress(), config.GetUser(), config.GetToken(), TString());
         auto guard = Guard(Mutex);
         auto it = Yt.find(key);
         Y_ABORT_UNLESS(it != Yt.end());
@@ -271,26 +292,35 @@ public:
     }
 
     TString GetRevision() override {
-        if (Config.HasRevision()) {
-            return Config.GetRevision();
+        if (Config && Config->HasRevision()) {
+            return Config->GetRevision();
         } else {
-            return GetProgramCommitId();
+            return GetProgramHash();
         }
     }
 
 protected:
+    TString GetGwmHost() const
+    {
+        return GwmHostAddress == EGwmHostAddress::Ip ? GetGrpcHost() : GetHostname();
+    }
+
     TActorId Register(TActorSystem* actorSystem, IActor* actor) {
         auto id = actorSystem->Register(actor);
         Children.push_back(id);
         return id;
     }
 
-    NYT::NApi::IClientPtr GetYtClient(const TString& proxyAddress, const TString& user, const TString& token)
+    NYT::NApi::IClientPtr GetYtClient(const TString& proxyAddress, const TString& user, const TString& token, const TString& jobProxySocketPath = {})
     {
         NYT::NApi::NRpcProxy::TConnectionConfigPtr config = NYT::New<NYT::NApi::NRpcProxy::TConnectionConfig>();
         config->RequestCodec = NYT::NCompression::ECodec::Lz4;
         config->ClusterUrl = proxyAddress;
         config->ConnectionType = NYT::NApi::EConnectionType::Rpc;
+        if (!jobProxySocketPath.empty()) {
+            config->ProxyUnixDomainSocket = jobProxySocketPath;
+            config->EnableProxyDiscovery = false;
+        }
 
         auto connection = NYT::NApi::NRpcProxy::CreateConnection(config);
 
@@ -304,12 +334,14 @@ protected:
 
     NYT::NApi::IClientPtr GetYtClient()
     {
-        return GetYtClient(Config.GetProxyAddress(), Config.GetUser(), Config.GetToken());
+        const auto& config = GetConfig();
+        return GetYtClient(config.GetProxyAddress(), config.GetUser(), config.GetToken());
     }
 
-    const NProto::TDqConfig::TYtCoordinator Config;
+    const TMaybe<NProto::TDqConfig::TYtCoordinator> Config;
     const NProto::TDqConfig::TScheduler SchedulerConfig;
     const TGlobalWorkerManagerActorIdOptions ActorIdOptions;
+    const EGwmHostAddress GwmHostAddress;
 
     TString Role;
 
@@ -319,7 +351,7 @@ protected:
     TString NodeName;
 
     TMutex Mutex;
-    THashMap<std::tuple<TString, TString, TString>, TActorId> Yt;
+    THashMap<std::tuple<TString, TString, TString, TString>, TActorId> Yt;
 
     ui32 NodeId = -1;
     TString GrpcPort = "";
@@ -341,8 +373,9 @@ public:
         ui16 interconnectPort,
         const TString& host,
         const TString& ip,
-        TGlobalWorkerManagerActorIdOptions actorIdOptions)
-        : TCoordinationHelper(config, schedulerConfig, role, interconnectPort, host, ip, actorIdOptions)
+        TGlobalWorkerManagerActorIdOptions actorIdOptions,
+        EGwmHostAddress gwmHostAddress)
+        : TCoordinationHelper(MakeMaybe(config), schedulerConfig, role, interconnectPort, host, ip, actorIdOptions, gwmHostAddress)
     { }
 
     NActors::IActor* CreateLockOnCluster(NActors::TActorId ytWrapper, const TString& prefix, const TString& lockName, bool temporary) override {
@@ -355,7 +388,7 @@ public:
         auto attributes = NYT::BuildYsonNodeFluently()
             .BeginMap()
                 .Item(NCommonAttrs::ACTOR_NODEID_ATTR).Value(NodeId)
-                .Item(NCommonAttrs::HOSTNAME_ATTR).Value(GetHostname())
+                .Item(NCommonAttrs::HOSTNAME_ATTR).Value(GetGwmHost())
                 .Item(NCommonAttrs::GRPCPORT_ATTR).Value(GrpcPort) // optional
                 .Item(NCommonAttrs::UPLOAD_EXECUTABLE_ATTR).Value("true") // compat
             .EndMap();
@@ -366,9 +399,23 @@ public:
     }
 
     NActors::IActor* CreateLock(const TString& lockName, bool temporary) override {
-        return CreateLockOnCluster(NActors::TActorId(), Config.GetPrefix(), lockName, temporary);
+        const auto& config = GetConfig();
+        return CreateLockOnCluster(NActors::TActorId(), config.GetPrefix(), lockName, temporary);
     }
 };
+
+ICoordinationHelper::TPtr CreateUploadCoordinationHelper(const TString& hostName)
+{
+    return new TCoordinationHelper(
+        /*config*/ Nothing(),
+        /*schedulerConfig*/ {},
+        /*role*/ "resource_uploader",
+        /*interconnectPort*/ 0,
+        hostName,
+        /*ip*/ {},
+        /*actorIdOptions*/ {},
+        EGwmHostAddress::Hostname);
+}
 
 ICoordinationHelper::TPtr CreateCoordiantionHelper(
     const NProto::TDqConfig::TYtCoordinator& cfg,
@@ -377,7 +424,8 @@ ICoordinationHelper::TPtr CreateCoordiantionHelper(
     ui16 interconnectPort,
     const TString& host,
     const TString& ip,
-    TGlobalWorkerManagerActorIdOptions actorIdOptions)
+    TGlobalWorkerManagerActorIdOptions actorIdOptions,
+    EGwmHostAddress gwmHostAddress)
 {
     NProto::TDqConfig::TYtCoordinator config = cfg;
     const auto proxyAddress = config.GetProxyAddress();
@@ -411,9 +459,9 @@ ICoordinationHelper::TPtr CreateCoordiantionHelper(
     config.SetToken(token);
 
     if (config.GetLockType() == "dummy") {
-        return new TCoordinationHelperWithDummyLock(config, schedulerConfig, role, interconnectPort, host, ip, actorIdOptions);
+        return new TCoordinationHelperWithDummyLock(config, schedulerConfig, role, interconnectPort, host, ip, actorIdOptions, gwmHostAddress);
     } else {
-        return new TCoordinationHelper(config, schedulerConfig, role, interconnectPort, host, ip, actorIdOptions);
+        return new TCoordinationHelper(MakeMaybe(config), schedulerConfig, role, interconnectPort, host, ip, actorIdOptions, gwmHostAddress);
     }
 }
 

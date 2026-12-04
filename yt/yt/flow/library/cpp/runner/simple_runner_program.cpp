@@ -6,12 +6,15 @@
 #include "root_clients_cache.h"
 
 #include <yt/yt/flow/library/cpp/common/internal_urls.h>
+#include <yt/yt/flow/library/cpp/common/process_function_graph.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/yson_message.h>
 #include <yt/yt/flow/library/cpp/pipeline_helpers/flow_execute/flow_execute.h>
 #include <yt/yt/flow/library/cpp/pipeline_helpers/pipeline.h>
 
+#include <yt/yt/client/api/client.h>
+#include <yt/yt/client/api/connection.h>
 #include <yt/yt/client/api/options.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
@@ -129,6 +132,11 @@ void TSimpleRunnerProgram::DoRun()
         WarnForUnrecognizedOptions(Logger(), config);
     }
 
+    if (PrepareSpecCallback_) {
+        PrepareSpecCallback_(config->Spec, config->DynamicSpec);
+    }
+    ResolveProcessFunctionGraphs(config->Spec);
+
     {
         auto specErrors = TRegistry::Get()->ValidatePipelineSpecParseability(ConvertTo<IMapNodePtr>(config->Spec));
         auto dynamicSpecErrors = TRegistry::Get()->ValidateDynamicPipelineSpecParseability(config->Spec, ConvertTo<IMapNodePtr>(config->DynamicSpec));
@@ -139,20 +147,6 @@ void TSimpleRunnerProgram::DoRun()
         if (config->AbortOnSpecsParseabilityErrors && specErrors.size() + dynamicSpecErrors.size() > 0) {
             YT_ABORT(Format("Found specs parseability errors (ErrorCount: %v)", specErrors.size() + dynamicSpecErrors.size()));
         }
-    }
-
-    if (PrepareSpecCallback_) {
-        PrepareSpecCallback_(config->Spec, config->DynamicSpec);
-    }
-
-    // Validate the full spec before any side effects (vanilla operation submission, prior-op
-    // shutdown, pipeline spec update) so an invalid spec fails fast with nothing changed.
-    ValidatePipelineSpec(config->Spec);
-    ValidateDynamicPipelineSpec(config->DynamicSpec);
-
-    if (ValidateOnly_) {
-        YT_TLOG_INFO("Pipeline spec is valid; exiting without side effects because run with --validate-only");
-        return;
     }
 
     NYPath::TRichYPath pipelinePath(config->Path);
@@ -170,6 +164,18 @@ void TSimpleRunnerProgram::DoRun()
     THROW_ERROR_EXCEPTION_UNLESS(client,
         "Root clients cache returned no client for cluster %Qv",
         config->ClusterUrl);
+
+    // Validate the full spec before any side effects (vanilla operation submission, prior-op
+    // shutdown, pipeline spec update) so an invalid spec fails fast with nothing changed.
+    // The pipeline cluster is the one #RunPipeline() validates with: the client's cluster name.
+    ValidatePipelineSpec(config->Spec, client->GetConnection()->GetClusterName());
+    ValidateDynamicPipelineSpec(config->DynamicSpec);
+    ValidateProcessFunctionGraphDynamicSpec(config->Spec, config->DynamicSpec);
+
+    if (ValidateOnly_) {
+        YT_TLOG_INFO("Pipeline spec is valid; exiting without side effects because run with --validate-only");
+        return;
+    }
 
     TFlowExecuteTarget target(client, config->DirectControllerCommands);
     if (target.IsDirect()) {

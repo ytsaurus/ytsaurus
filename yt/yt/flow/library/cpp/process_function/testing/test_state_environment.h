@@ -53,6 +53,7 @@ public:
         return ConstructProcessFunction<TFunction>(context);
     }
 
+    //! Initializes |function| as a new job does: the names of its async processors must be unique.
     void InitProcessFunction(const IProcessFunctionBasePtr& function);
     void InitProcessFunction(
         const IProcessFunctionBasePtr& function,
@@ -84,6 +85,10 @@ public:
     void SetInvoker(IInvokerPtr invoker);
     void SetPrimaryRetryableClient(IRetryableClientPtr client);
 
+    //! Sets the runtime context that the result handlers of async processors get;
+    //! #TProcessFunctionTestHarness runs their tasks.
+    void SetResultHandlerContext(IRuntimeContextPtr context);
+
     //! Persists pending state into the in-memory tables.
     void Sync();
 
@@ -96,7 +101,8 @@ public:
     void PreloadEpoch(const IInputContextPtr& input);
 
     //! Commits internal state and every registered external store, ending an epoch. |enrollSync|,
-    //! if given, is offered each store's transaction to enroll end-of-epoch writes.
+    //! if given, runs once before state is synchronized and joiners are reset, using the first
+    //! store's transaction or a test transaction when there are no stores.
     void CommitEpoch(const std::function<void(const IRetryableTransactionPtr&)>& enrollSync = {});
 
     //! Registers a commit run by CommitEpoch. The callback receives the epoch's transaction and
@@ -121,9 +127,15 @@ public:
         TStringBuf name,
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema = nullptr);
+    TInMemorySimpleExternalStateManagerPtr RegisterExternalState(
+        TStringBuf name,
+        NTableClient::TTableSchemaPtr stateSchema,
+        NTableClient::TTableSchemaPtr keySchema,
+        TExternalStateTimestampSpecPtr timestampSpec);
 
     //! Registers an arbitrary external state joiner under |name| (the name the function passes
-    //! to InitExternalStateClient for a read-only TJoinedStateKeyClient).
+    //! to InitExternalStateClient for a read-only TJoinedStateKeyClient). Preload is manual;
+    //! Sync and CommitEpoch reset the joiner.
     void RegisterExternalStateJoiner(TStringBuf name, IExternalStateJoinerPtr joiner);
 
     //! Convenience over RegisterExternalStateJoiner: builds an in-memory simple joiner and
@@ -132,6 +144,11 @@ public:
         TStringBuf name,
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema = nullptr);
+    TInMemorySimpleExternalStateJoinerPtr RegisterExternalStateJoiner(
+        TStringBuf name,
+        NTableClient::TTableSchemaPtr stateSchema,
+        NTableClient::TTableSchemaPtr keySchema,
+        TExternalStateTimestampSpecPtr timestampSpec);
 
     //! Registers an internal state joiner under |name| reading this environment's own
     //! computation's internal state |stateName| (so a test can run the producing function and the
@@ -191,6 +208,10 @@ private:
     std::shared_ptr<TExternalManagerMap> ExternalManagers_;
     std::shared_ptr<TExternalJoinerMap> ExternalJoiners_;
     std::shared_ptr<TStaticResourceMap> StaticResources_;
+    //! The async processors registered since the last InitProcessFunction().
+    std::shared_ptr<THashSet<std::string>> AsyncProcessorNames_;
+    //! Shared with the init contexts, so a context set after Init reaches the result handlers.
+    std::shared_ptr<IRuntimeContextPtr> ResultHandlerContext_;
     NProfiling::TProfiler Profiler_;
     NHttp::IClientPtr HttpClient_;
     NHttp::IClientPtr HttpsClient_;

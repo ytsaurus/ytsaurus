@@ -1,10 +1,11 @@
 #include "simple_external_state_manager.h"
 
+#include "external_state_timestamp.h"
+
 #include <yt/yt/flow/library/cpp/common/companion_state_adapter.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/payload.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
-#include <yt/yt/flow/library/cpp/common/select_literals.h>
 #include <yt/yt/flow/library/cpp/common/state_cache.h>
 #include <yt/yt/flow/library/cpp/common/yt_path_option.h>
 
@@ -25,8 +26,6 @@
 
 #include <yt/yt/core/ytree/fluent.h>
 
-#include <util/string/join.h>
-
 namespace NYT::NFlow {
 
 using namespace NTableClient;
@@ -36,6 +35,38 @@ using NYT::FromProto;
 using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+int GetTimestampColumnIndex(const TTableSchemaPtr& schema, const TExternalStateTimestampSpecPtr& timestampSpec)
+{
+    if (!timestampSpec || !schema) {
+        return -1;
+    }
+    ValidateTimestampFilterColumn({.Column = timestampSpec->Column}, *schema);
+    return schema->GetColumnIndexOrThrow(timestampSpec->Column);
+}
+
+} // namespace
+
+TSimpleExternalState::TSimpleExternalState(
+    TPayload payload,
+    TTableSchemaPtr schema,
+    const TExternalStateTimestampSpecPtr& timestampSpec)
+    : Payload(std::move(payload))
+    , Schema(std::move(schema))
+    , TimestampFormat_(timestampSpec ? std::optional(timestampSpec->Format) : std::nullopt)
+    , TimestampColumnIndex_(GetTimestampColumnIndex(Schema, timestampSpec))
+{ }
+
+TSystemTimestamp TSimpleExternalState::GetTimestamp() const
+{
+    THROW_ERROR_EXCEPTION_UNLESS(TimestampFormat_, "State timestamp is not configured");
+    if (Payload.Underlying().GetCount() == 0) {
+        return ZeroSystemTimestamp;
+    }
+    return ParseToSystemTimestamp(GetColumn(TimestampColumnIndex_), *TimestampFormat_);
+}
 
 TUnversionedValue TSimpleExternalState::GetColumn(TStringBuf columnName) const
 {
@@ -338,74 +369,33 @@ void TOperator::Write(
         MakeSharedRange(std::move(rows), std::move(rowBuffer)));
 }
 
+////////////////////////////////////////////////////////////////////////////////
+
+void TOperator::ValidateTimestampFilter(const TExternalStateTimestampSpecPtr& spec) const
+{
+    ValidateTimestampFilterSchema(spec, Client_, Path_, &FutureListingSchema_);
+}
+
 TFuture<TOperator::TListedKeys> TOperator::ListKeys(
     std::optional<TKey> lowerKey,
     std::optional<TKey> upperKey,
     std::optional<TKey> offsetExclusive,
-    i64 limit) const
+    i64 limit,
+    std::optional<TTimestampFilter> timeFilter) const
 {
-    std::vector<std::string> columnNames;
-    columnNames.reserve(KeySchema_->GetColumnCount());
-    for (const auto& column : KeySchema_->Columns()) {
-        columnNames.push_back(std::string(column.Name()));
-    }
-    auto columnTuple = JoinSeq(",", columnNames);
-
-    TSelectPlaceholders placeholders;
-    std::vector<std::string> conditions;
-    // Min/Max sentinels carry no real bound — skip them so the SELECT builder
-    // doesn't try to bind them as values.
-    if (lowerKey && *lowerKey != MinKey()) {
-        conditions.push_back(placeholders.BindKeyBound(*KeySchema_, ">=", "lower", *lowerKey));
-    }
-    if (upperKey && *upperKey != MaxKey()) {
-        conditions.push_back(placeholders.BindKeyBound(*KeySchema_, "<", "upper", *upperKey));
-    }
-    if (offsetExclusive) {
-        conditions.push_back(placeholders.BindKeyBound(*KeySchema_, ">", "offset", *offsetExclusive));
-    }
-
-    std::string where;
-    if (!conditions.empty()) {
-        where = Format(" WHERE %v", JoinSeq(" AND ", conditions));
-    }
-    auto query = Format("%v FROM [%v]%v ORDER BY %v LIMIT %v",
-        columnTuple,
+    auto schema = timeFilter
+        ? GetOrFetchListingSchema(Client_, Path_, &FutureListingSchema_)
+        : MakeFuture<TTableSchemaPtr>(nullptr);
+    return schema.Apply(BIND(
+        &SelectStateKeys,
+        KeySchema_,
+        Client_,
         Path_,
-        where,
-        columnTuple,
-        placeholders.Bind("limit", MakeUnversionedInt64Value(limit)));
-
-    TSelectRowsOptions options;
-    options.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
-    options.PlaceholderValues = placeholders.Build();
-    return Client_->SelectRows(query, options)
-        .AsUnique()
-        .Apply(BIND([keySchema = KeySchema_, limit] (TSelectRowsResult&& result) {
-            TListedKeys listed;
-            const auto& rowset = result.Rowset;
-            const auto& resultSchema = rowset->GetSchema();
-            std::vector<int> resultColumnIds;
-            resultColumnIds.reserve(keySchema->GetColumnCount());
-            for (const auto& column : keySchema->Columns()) {
-                resultColumnIds.push_back(resultSchema->GetColumnIndexOrThrow(column.Name()));
-            }
-            auto rows = rowset->GetRows();
-            listed.Keys.reserve(rows.Size());
-            for (const auto& row : rows) {
-                TUnversionedOwningRowBuilder builder(keySchema->GetColumnCount());
-                for (int i = 0; i < keySchema->GetColumnCount(); ++i) {
-                    auto value = row[resultColumnIds[i]];
-                    value.Id = i;
-                    builder.AddValue(value);
-                }
-                listed.Keys.push_back(TKey(TKey::TUnderlying(builder.FinishRow())));
-            }
-            if (std::ssize(listed.Keys) == limit) {
-                listed.OffsetExclusive = listed.Keys.back();
-            }
-            return listed;
-        }));
+        std::move(lowerKey),
+        std::move(upperKey),
+        std::move(offsetExclusive),
+        limit,
+        std::move(timeFilter)));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -474,10 +464,8 @@ TFuture<void> TSimpleExternalStateManager::PreloadKeyStates(const THashSet<TKey>
         if (auto cached = ExtractCachedState(key)) {
             ++cachedCount;
             NSimpleExternalState::EnsureSchema(EpochState_->StateSchema, cached->Schema, key);
+            auto state = New<TStateHolder>(cached->Payload, EpochState_->StateSchema, GetSpec()->Timestamp);
             EmplaceOrCrash(EpochState_->OldStates, key, cached->Payload);
-            auto state = New<TStateHolder>();
-            state->Get().Payload = cached->Payload;
-            state->Get().Schema = EpochState_->StateSchema;
             EmplaceOrCrash(EpochState_->States, key, std::move(state));
         } else {
             keysToLoad.push_back(key);
@@ -510,10 +498,8 @@ TFuture<void> TSimpleExternalStateManager::PreloadKeyStates(const THashSet<TKey>
                 if (EpochState_->States.contains(keys[i])) {
                     continue;
                 }
-                EmplaceOrCrash(EpochState_->OldStates, keys[i], loaded.Payloads[i]);
-                auto newState = New<TStateHolder>();
-                newState->Get().Payload = std::move(loaded.Payloads[i]);
-                newState->Get().Schema = EpochState_->StateSchema;
+                auto newState = New<TStateHolder>(loaded.Payloads[i], EpochState_->StateSchema, GetSpec()->Timestamp);
+                EmplaceOrCrash(EpochState_->OldStates, keys[i], std::move(loaded.Payloads[i]));
                 EmplaceOrCrash(EpochState_->States, keys[i], std::move(newState));
             }
         })
@@ -580,23 +566,26 @@ IStateHolderPtr TSimpleExternalStateManager::GetState(const TKey& key)
     return GetOrCrash(EpochState_->States, key);
 }
 
+void TSimpleExternalStateManager::ValidateTimestampFilter() const
+{
+    Operator_.ValidateTimestampFilter(GetSpec()->Timestamp);
+}
+
 TFuture<IExternalStateManager::TListResult> TSimpleExternalStateManager::List(
     TFilter filter,
     i64 limit,
     std::optional<TKey> offsetExclusive)
 {
-    return Operator_.ListKeys(
-        std::move(filter.LowerKey),
-        std::move(filter.UpperKey),
-        std::move(offsetExclusive),
-        limit)
-        .AsUnique()
-        .Apply(BIND([] (NSimpleExternalState::TOperator::TListedKeys&& listed) {
-            return TListResult{
-                .Keys = std::move(listed.Keys),
-                .OffsetExclusive = std::move(listed.OffsetExclusive),
-            };
-        }));
+    try {
+        return Operator_.ListKeys(
+            std::move(filter.LowerKey),
+            std::move(filter.UpperKey),
+            std::move(offsetExclusive),
+            limit,
+            BuildTimestampFilter(GetContext()->ExternalStateManagerSpec->Timestamp, filter.TimestampUpperBound));
+    } catch (const std::exception& ex) {
+        return MakeFuture<TListResult>(TError(ex));
+    }
 }
 
 NSimpleExternalState::TCachedValuePtr TSimpleExternalStateManager::ExtractCachedState(const TKey& key)
@@ -669,9 +658,7 @@ TFuture<void> TSimpleExternalStateJoiner::PreloadKeyStates(const THashSet<TKey>&
         }
         if (auto extraction = ExtractCachedState(key)) {
             NSimpleExternalState::EnsureSchema(StateSchema_, extraction->Schema, key);
-            auto state = New<TStateHolder>();
-            state->Get().Payload = std::move(extraction->Payload);
-            state->Get().Schema = StateSchema_;
+            auto state = New<TStateHolder>(std::move(extraction->Payload), StateSchema_, GetSpec()->Timestamp);
             EmplaceOrCrash(States_, key, std::move(state));
             EmplaceOrCrash(Cookies_, key, extraction->Cookie);
         } else {
@@ -698,9 +685,7 @@ TFuture<void> TSimpleExternalStateJoiner::PreloadKeyStates(const THashSet<TKey>&
             YT_VERIFY(std::ssize(keys) == std::ssize(loaded.Payloads));
             NSimpleExternalState::EnsureSchema(StateSchema_, loaded.StateSchema, keys.front());
             for (int i = 0; i < std::ssize(keys); ++i) {
-                auto state = New<TStateHolder>();
-                state->Get().Payload = std::move(loaded.Payloads[i]);
-                state->Get().Schema = StateSchema_;
+                auto state = New<TStateHolder>(std::move(loaded.Payloads[i]), StateSchema_, GetSpec()->Timestamp);
                 EmplaceOrCrash(States_, keys[i], std::move(state));
             }
         })
@@ -737,23 +722,26 @@ IStateHolderPtr TSimpleExternalStateJoiner::GetState(const TKey& key)
     return it->second;
 }
 
+void TSimpleExternalStateJoiner::ValidateTimestampFilter() const
+{
+    Operator_.ValidateTimestampFilter(GetSpec()->Timestamp);
+}
+
 TFuture<IExternalStateJoiner::TListResult> TSimpleExternalStateJoiner::List(
     TFilter filter,
     i64 limit,
     std::optional<TKey> offsetExclusive)
 {
-    return Operator_.ListKeys(
-        std::move(filter.LowerKey),
-        std::move(filter.UpperKey),
-        std::move(offsetExclusive),
-        limit)
-        .AsUnique()
-        .Apply(BIND([] (NSimpleExternalState::TOperator::TListedKeys&& listed) {
-            return TListResult{
-                .Keys = std::move(listed.Keys),
-                .OffsetExclusive = std::move(listed.OffsetExclusive),
-            };
-        }));
+    try {
+        return Operator_.ListKeys(
+            std::move(filter.LowerKey),
+            std::move(filter.UpperKey),
+            std::move(offsetExclusive),
+            limit,
+            BuildTimestampFilter(GetContext()->ExternalStateJoinerSpec->Timestamp, filter.TimestampUpperBound));
+    } catch (const std::exception& ex) {
+        return MakeFuture<TListResult>(TError(ex));
+    }
 }
 
 std::optional<TSimpleExternalStateJoiner::TCachedExtraction> TSimpleExternalStateJoiner::ExtractCachedState(const TKey& key)

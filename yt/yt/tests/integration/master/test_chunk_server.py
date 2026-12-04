@@ -1,4 +1,4 @@
-from yt_env_setup import YTEnvSetup, Restarter, NODES_SERVICE, MASTERS_SERVICE, with_additional_threads
+from yt_env_setup import YTEnvSetup, Restarter, NODES_SERVICE, MASTERS_SERVICE, with_additional_threads, with_portals_dir
 
 from yt_commands import (
     authors, copy, create_user, get_driver, print_debug, set_nodes_banned, wait, create, ls, get, set, remove, exists,
@@ -8,7 +8,7 @@ from yt_commands import (
     switch_leader, set_node_banned, add_maintenance, remove_maintenance, set_node_decommissioned, execute_command,
     is_active_primary_master_leader, is_active_primary_master_follower, get_active_primary_master_leader_address,
     get_active_primary_master_follower_address, create_tablet_cell_bundle, get_nodes, raises_yt_error,
-    create_domestic_medium,
+    create_domestic_medium, make_batch_request, execute_batch, get_batch_error, wait_no_assert
 )
 
 from yt_helpers import profiler_factory
@@ -67,6 +67,24 @@ class TestChunkServer(YTEnvSetup):
                     return None
                 refresh_queue_size += count
         return refresh_queue_size
+
+    @classmethod
+    def on_masters_started(cls):
+        create_domestic_medium("non_default")
+
+    def teardown_method(self, method):
+        requests = [
+            make_batch_request(
+                "remove",
+                path=f"//sys/chunk_locations/{str(location)}/@medium_override",
+            )
+            for location in ls("//sys/chunk_locations", attributes=["medium_override"])
+            if "medium_override" in location.attributes
+        ]
+        for response in execute_batch(requests):
+            assert not get_batch_error(response)
+
+        super().teardown_method(method)
 
     @authors("kvk1920")
     def test_invalid_medium_name(self):
@@ -274,6 +292,92 @@ class TestChunkServer(YTEnvSetup):
         write_table("//tmp/t", {"a": "b"})
         self._test_decommission("//tmp/t", 6)
 
+    @authors("ifsmirnov")
+    def test_decommission_lost_erasure_via_replication(self):
+        set("//sys/@config/chunk_manager/enable_repair_via_replication", True)
+        set("//sys/@config/chunk_manager/enable_repair_via_replication_for_lost_chunks", True)
+        set("//sys/@config/chunk_manager/safe_lost_chunk_fraction", 1.0)
+
+        create("table", "//tmp/t", attributes={"erasure_codec": "reed_solomon_3_3"})
+        write_table("//tmp/t", {"a": "b"})
+        chunk_id = get_singular_chunk_id("//tmp/t")
+        wait(lambda: len(get(f"#{chunk_id}/@stored_replicas")) == 6)
+
+        sync_control_chunk_replicator(False)
+        replicas = get(f"#{chunk_id}/@stored_replicas")
+        set_nodes_banned(replicas[:4], True)
+        wait(lambda: len(get(f"#{chunk_id}/@stored_replicas")) == 2)
+
+        live_replicas = get(f"#{chunk_id}/@stored_replicas")
+        live_node_addresses = {str(replica) for replica in live_replicas}
+        live_part_indexes = {replica.attributes["index"] for replica in live_replicas}
+        for node in live_replicas:
+            set_node_decommissioned(node, True)
+
+        sync_control_chunk_replicator(True)
+        wait(lambda: chunk_id in ls("//sys/lost_chunks"))
+
+        def check_live_parts_relocated():
+            replicas = get(f"#{chunk_id}/@stored_replicas")
+            assert len(replicas) == len(live_replicas)
+            assert {replica.attributes["index"] for replica in replicas} == live_part_indexes
+            assert all(str(replica) not in live_node_addresses for replica in replicas), replicas
+            for node in live_replicas:
+                assert not self._nodes_have_chunk([node], chunk_id)
+
+        wait_no_assert(check_live_parts_relocated)
+        assert chunk_id in ls("//sys/lost_chunks")
+
+    @authors("ifsmirnov")
+    def test_decommission_lost_erasure_via_cross_medium_replication(self):
+        set("//sys/@config/chunk_manager/enable_repair_via_replication", True)
+        set("//sys/@config/chunk_manager/enable_repair_via_replication_for_lost_chunks", False)
+        set("//sys/@config/chunk_manager/safe_lost_chunk_fraction", 1.0)
+
+        create("table", "//tmp/t", attributes={"erasure_codec": "reed_solomon_3_3"})
+        write_table("//tmp/t", {"a": "b"})
+        assert builtins.set(get("//tmp/t/@media")) == {"default"}
+        chunk_id = get_singular_chunk_id("//tmp/t")
+        wait(lambda: len(get(f"#{chunk_id}/@stored_replicas")) == 6)
+
+        sync_control_chunk_replicator(False)
+        replicas = get(f"#{chunk_id}/@stored_replicas")
+        set_nodes_banned(replicas[:4], True)
+        wait(lambda: len(get(f"#{chunk_id}/@stored_replicas")) == 2)
+
+        live_replicas = get(f"#{chunk_id}/@stored_replicas")
+        other_medium_part_index = live_replicas[0].attributes["index"]
+        location_uuid = live_replicas[0].attributes["location_uuid"]
+        set(f"//sys/chunk_locations/{location_uuid}/@medium_override", "non_default")
+        wait(lambda: any(
+            replica.attributes["index"] == other_medium_part_index and
+            replica.attributes["medium"] == "non_default"
+            for replica in get(f"#{chunk_id}/@stored_replicas")
+        ))
+
+        source_node = str(live_replicas[0])
+        set_node_decommissioned(live_replicas[0], True)
+
+        sync_control_chunk_replicator(True)
+
+        def check_part_replicated_to_default():
+            replicas = get(f"#{chunk_id}/@stored_replicas")
+            assert any(
+                replica.attributes["index"] == other_medium_part_index and
+                replica.attributes["medium"] == "default" and
+                str(replica) != source_node
+                for replica in replicas
+            ), replicas
+
+        wait_no_assert(check_part_replicated_to_default)
+
+        def check_source_evacuated():
+            replicas = get(f"#{chunk_id}/@stored_replicas")
+            assert all(str(replica) != source_node for replica in replicas), replicas
+            assert not self._nodes_have_chunk([source_node], chunk_id)
+
+        wait_no_assert(check_source_evacuated)
+
     @authors("babenko")
     def test_decommission_journal(self):
         create("journal", "//tmp/j")
@@ -325,7 +429,11 @@ class TestChunkServer(YTEnvSetup):
         create("table", "//tmp/t")
         write_table("//tmp/t", {"a": "b"})
 
-        master = ls("//sys/primary_masters")[0]
+        # The upload requisition is replaced by the committed one asynchronously.
+        chunk_id = get_singular_chunk_id("//tmp/t")
+        wait(lambda: all(entry["committed"] for entry in get(f"#{chunk_id}/@requisition")))
+
+        master = get_active_primary_master_leader_address(self)
         master_orchid_path = "//sys/primary_masters/{0}/orchid/chunk_manager/requisition_registry".format(master)
 
         known_requisition_indexes = frozenset(ls(master_orchid_path))
@@ -454,6 +562,38 @@ class TestChunkServer(YTEnvSetup):
         assert get("//sys/@lost_vital_chunk_count") == 0
         assert chunk_id not in get("//sys/lost_vital_chunks")
 
+    @authors("kvk1920")
+    def test_historically_non_vitality_recompute(self):
+        create("table", "//tmp/t")
+        write_table("//tmp/t", {"a": "b"})
+        chunk_id = get_singular_chunk_id("//tmp/t")
+
+        nodes = get(f"#{chunk_id}/@stored_replicas")
+
+        set_nodes_banned(nodes, True)
+        wait(lambda: chunk_id in get("//sys/lost_chunks"))
+        assert chunk_id in get("//sys/lost_vital_chunks")
+
+        set("//tmp/t/@replication_factor", 1)
+        wait(lambda: chunk_id not in get("//sys/lost_vital_chunks"))
+        wait(lambda: get(f"#{chunk_id}/@historically_non_vital"))
+
+        set("//tmp/t/@replication_factor", 3)
+        wait(lambda: get(f"#{chunk_id}/@requisition")[0]["replication_policy"]["replication_factor"] == 3)
+        assert get(f"#{chunk_id}/@historically_non_vital")
+        assert chunk_id not in get("//sys/lost_vital_chunks")
+
+        set("//sys/@config/chunk_manager/recompute_historically_non_vital_on_requisition_update", True)
+
+        # Just to cause requisition update.
+        set("//tmp/t/@vital", False)
+        wait(lambda: not get(f"#{chunk_id}/@vital"))
+        set("//tmp/t/@vital", True)
+        wait(lambda: get(f"#{chunk_id}/@vital"))
+
+        assert not get(f"#{chunk_id}/@historically_non_vital")
+        wait(lambda: chunk_id in get("//sys/lost_vital_chunks"))
+
     @authors("achulkov2")
     def test_historically_non_vital_with_erasure(self):
         create("table", "//tmp/t", attributes={"erasure_codec": "isa_reed_solomon_3_3"})
@@ -510,6 +650,47 @@ class TestChunkServer(YTEnvSetup):
 
         wait(lambda: get("//sys/@lost_vital_chunk_count") == 0)
         wait(lambda: chunk_id not in get("//sys/lost_vital_chunks"))
+
+    @authors("kvk1920")
+    def test_cross_medium_historically_non_vital(self):
+        non_default_location = ls("//sys/chunk_locations")[0]
+        set(f"//sys/chunk_locations/{non_default_location}/@medium_override", "non_default")
+        wait(lambda: get(f"//sys/chunk_locations/{non_default_location}/@statistics/medium_name") == "non_default")
+
+        create("table", "//tmp/t", attributes={"replication_factor": 3})
+        write_table("//tmp/t", [{"key": "abc", "value": 42}])
+        chunk_id = get_singular_chunk_id("//tmp/t")
+
+        def get_replication_factors():
+            rf = {}
+            for r in get(f"#{chunk_id}/@stored_replicas"):
+                medium = r.attributes["medium"]
+                rf[medium] = rf.get(medium, 0) + 1
+            return rf
+
+        wait(lambda: get_replication_factors() == {"default": 3})
+
+        set("//tmp/t/@media", {
+            "default": {
+                "replication_factor": 2,
+                "data_parts_only": False,
+            },
+            "non_default": {
+                "replication_factor": 1,
+                "data_parts_only": False,
+            },
+        })
+
+        wait(lambda: get_replication_factors() == {
+            "default": 2,
+            "non_default": 1,
+        })
+
+        assert not get(f"#{chunk_id}/@historically_non_vital")
+        assert get(f"#{chunk_id}/@vital")
+
+        set_nodes_banned(ls("//sys/data_nodes"), True)
+        wait(lambda: chunk_id in ls("//sys/lost_vital_chunks"))
 
     @authors("danilalexeev")
     def test_unexpected_overreplicated_chunks(self):
@@ -1414,9 +1595,10 @@ class TestNoDisposalForRestartingNodes(TestNodePendingRestart):
         with open(os.path.join(self.Env.configs["node"][node2_index]["data_node"]["store_locations"][0]["path"], "uuid"), "w") as fout:
             fout.write(uuid2)
 
-        self.Env.start_nodes(sync=False)
-
+        self.Env.start_nodes(indexes=[node1_index], sync=False)
         wait(lambda: get(f"//sys/cluster_nodes/{node1}/@state") == "restarted")
+
+        self.Env.start_nodes(indexes=[node2_index], sync=False)
         wait(lambda: get(f"//sys/cluster_nodes/{node2}/@state") == "restarted")
         assert self._get_locations_being_disposed_count() == 0
 
@@ -1843,38 +2025,48 @@ class TestChunkServerMulticell(TestChunkServer):
         create("table", "//tmp/t", attributes={"external": True, "external_cell_tag": 12})
 
     @authors("aleksandra-zh")
+    @with_portals_dir
     def test_multicell_with_primary_chunk_host(self):
         set("//sys/@config/multicell_manager/cell_descriptors", {"10": {"roles": ["cypress_node_host", "chunk_host"]}})
 
-        create("table", "//t")
-        remove("//t")
+        create("table", "//portals/t")
 
     @authors("babenko")
     def test_owning_nodes3(self):
-        create("table", "//tmp/t0", attributes={"external": False})
         create("table", "//tmp/t1", attributes={"external_cell_tag": 11})
         create("table", "//tmp/t2", attributes={"external_cell_tag": 12})
 
         write_table("//tmp/t1", {"a": "b"})
-
-        merge(mode="ordered", in_="//tmp/t1", out="//tmp/t0")
         merge(mode="ordered", in_="//tmp/t1", out="//tmp/t2")
 
-        chunk_ids0 = get("//tmp/t0/@chunk_ids")
-        chunk_ids1 = get("//tmp/t1/@chunk_ids")
-        chunk_ids2 = get("//tmp/t2/@chunk_ids")
-
-        assert chunk_ids0 == chunk_ids1
-        assert chunk_ids1 == chunk_ids2
-        chunk_ids = chunk_ids0
+        chunk_ids = get("//tmp/t1/@chunk_ids")
+        assert chunk_ids == get("//tmp/t2/@chunk_ids")
         assert len(chunk_ids) == 1
         chunk_id = chunk_ids[0]
 
-        expected = ["//tmp/t0", "//tmp/t1", "//tmp/t2"]
+        expected = ["//tmp/t1", "//tmp/t2"]
         wait(lambda: are_items_equal(get("#" + chunk_id + "/@owning_nodes"), expected))
+
+    @authors("babenko")
+    @cannot_be_implemented_in_sequoia("non-external chunk owners")
+    def test_owning_nodes_non_external(self):
+        create("table", "//tmp/t0", attributes={"external": False})
+        create("table", "//tmp/t1", attributes={"external_cell_tag": 11})
+        create("table", "//tmp/t2", attributes={"external_cell_tag": 12})
+        write_table("//tmp/t1", {"a": "b"})
+        merge(mode="ordered", in_="//tmp/t1", out="//tmp/t0")
+        merge(mode="ordered", in_="//tmp/t1", out="//tmp/t2")
+
+        chunk_ids = get("//tmp/t0/@chunk_ids")
+        assert chunk_ids == get("//tmp/t1/@chunk_ids")
+        assert chunk_ids == get("//tmp/t2/@chunk_ids")
+        assert len(chunk_ids) == 1
+        expected = ["//tmp/t0", "//tmp/t1", "//tmp/t2"]
+        wait(lambda: are_items_equal(get(f"#{chunk_ids[0]}/@owning_nodes"), expected))
 
     @authors("cherepashka")
     @pytest.mark.parametrize("to_concatenate", [True, False])
+    @with_portals_dir
     def test_owning_nodes4(self, to_concatenate):
         def check_owning_nodes(object_id, owning_nodes):
             cell_indices = {0}  # primary cell
@@ -1885,28 +2077,25 @@ class TestChunkServerMulticell(TestChunkServer):
                 print_debug(f"Check #{object_id} for master cell {cell_index}, expect {owning_nodes} owning nodes")
                 wait(lambda: are_items_equal(get(f"#{object_id}/@owning_nodes", driver=get_driver(cell_index)), owning_nodes))
 
-        create("table", "//tmp/t", attributes={"external_cell_tag": 12})
+        create("table", "//tmp/t", attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[1]})
         write_table("//tmp/t", [{"key": 42, "value": "hello!"}])
         chunk_id = get("//tmp/t/@chunk_ids")[0]
         chunk_list_id = get("//tmp/t/@chunk_list_id")
         chunk_list_owning_nodes = ["//tmp/t"]
         if to_concatenate:
-            create("table", "//home/t", recursive=True, force=True, attributes={"external_cell_tag": 11})
-            # Export from 12 cell to 11.
-            concatenate(["//tmp/t", "//tmp/t"], "//home/t")
+            create("table", "//portals/t", attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[0]})
+            concatenate(["//tmp/t", "//tmp/t"], "//portals/t")
 
-            create("table", "//tmp/t1", attributes={"external_cell_tag": 13})
-            # Export from 11 cell to 13.
-            concatenate(["//home/t", "//home/t"], "//tmp/t1")
+            create("table", "//tmp/t1", attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[2]})
+            concatenate(["//portals/t", "//portals/t"], "//tmp/t1")
         else:
-            copy("//tmp/t", "//home/t", recursive=True, force=True)
-            copy("//home/t", "//tmp/t1")
-            chunk_list_owning_nodes.append("//home/t")
+            copy("//tmp/t", "//portals/t")
+            copy("//portals/t", "//tmp/t1")
+            chunk_list_owning_nodes.append("//portals/t")
             chunk_list_owning_nodes.append("//tmp/t1")
 
-        check_owning_nodes(chunk_id, ["//tmp/t", "//home/t", "//tmp/t1"])
+        check_owning_nodes(chunk_id, ["//tmp/t", "//portals/t", "//tmp/t1"])
         check_owning_nodes(chunk_list_id, chunk_list_owning_nodes)
-        remove("//home/t")
 
     @authors("babenko")
     def test_chunk_requisition_registry_orchid(self):
@@ -2061,6 +2250,65 @@ class TestChunkServerMulticell(TestChunkServer):
         assert get("//sys/@lost_vital_chunk_count") == 0
         assert chunk_id not in get("//sys/lost_vital_chunks")
 
+    @authors("grphil")
+    def test_detailed_replication_statistics(self):
+        create("table", "//tmp/t1", attributes={"external_cell_tag": 11})
+        write_table("//tmp/t1", {"a": "b"})
+
+        def check_replication_statistics(chunks, local_chunks, available):
+            def check_response(statistics, lost_chunks, local):
+                if local:
+                    chunk_count = len(local_chunks)
+                    chunks_list = local_chunks
+                else:
+                    chunk_count = len(chunks)
+                    chunks_list = chunks
+                if statistics["dead"] != 0:
+                    return False
+                if statistics["available"] + statistics["lost"] != chunk_count:
+                    return False
+                if available:
+                    return statistics["lost"] == 0 and len(lost_chunks) == 0
+                else:
+                    if statistics["available"] != 0:
+                        return False
+                    if len(lost_chunks) != chunk_count:
+                        return False
+                    for chunk in lost_chunks:
+                        if chunk not in chunks_list:
+                            return False
+                    return True
+
+            return \
+                check_response(
+                    get("//tmp/t1/@local_detailed_chunk_replication_statistics"),
+                    get("//tmp/t1/@local_lost_chunk_ids"),
+                    True) and \
+                check_response(
+                    get("//tmp/t1/@detailed_chunk_replication_statistics"),
+                    get("//tmp/t1/@lost_chunk_ids"),
+                    False)
+
+        local_chunks = get("//tmp/t1/@chunk_ids")
+        wait(lambda: check_replication_statistics(local_chunks, local_chunks, True))
+
+        create("table", "//tmp/t2", attributes={"external_cell_tag": 12})
+        write_table("//tmp/t2", {"a": "b"})
+        concatenate(["//tmp/t2"], "<append=true>//tmp/t1")
+
+        chunks = get("//tmp/t1/@chunk_ids")
+        assert len(chunks) == 2
+        wait(lambda: check_replication_statistics(chunks, local_chunks, True))
+
+        with Restarter(self.Env, NODES_SERVICE):
+            wait(lambda: check_replication_statistics(chunks, local_chunks, False))
+            set("//sys/@config/chunk_manager/max_lost_chunks_to_report_in_detailed_replication_statistics", 1)
+            lost_chunks = get("//tmp/t1/@lost_chunk_ids")
+            assert len(lost_chunks) == 1
+            assert lost_chunks.attributes["incomplete"]
+
+        wait(lambda: check_replication_statistics(chunks, local_chunks, True))
+
 
 class TestChunkServerPortal(TestChunkServerMulticell):
     ENABLE_TMP_PORTAL = True
@@ -2127,7 +2375,7 @@ class TestChunkServerSequoia(TestChunkServerMulticell):
         "10": {"roles": ["cypress_node_host", "sequoia_node_host"]},
         "11": {"roles": ["chunk_host"]},
         "12": {"roles": ["chunk_host"]},
-        "13": {"roles": ["chunk_host", "sequoia_node_host"]},
+        "13": {"roles": ["chunk_host"]},
     }
 
 
@@ -2774,6 +3022,170 @@ class TestConsistentChunkReplicaPlacement(TestConsistentChunkReplicaPlacementBas
         set("//sys/@config/chunk_manager/consistent_replica_placement/replicas_per_chunk", 50)
         wait(lambda: self._are_chunks_collocated(chunk_ids_1))
         wait(lambda: self._are_chunks_collocated(chunk_ids_2))
+
+
+##################################################################
+
+
+class TestChunkLocationDecommission(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 3
+    NUM_NODES = 8
+
+    MEDIUM_CONFIG = {
+        "default": {"locations_per_node": 2},
+    }
+
+    @authors("evanevannnn")
+    @pytest.mark.parametrize("erasure_codec, replica_count", [("none", 3), ("reed_solomon_3_3", 6)])
+    def test_evacuation(self, erasure_codec, replica_count):
+        """Validate that a decommissioned location drains completely without losing data or replicas."""
+        create("table", "//tmp/t", attributes={"erasure_codec": erasure_codec})
+        rows = [{"value": i} for i in range(10)]
+        for row in rows:
+            write_table("<append=%true>//tmp/t", [row])
+
+        chunk_ids = get("//tmp/t/@chunk_ids")
+        assert len(chunk_ids) == len(rows)
+        location_replica_counts = defaultdict(int)
+        for chunk_id in chunk_ids:
+            wait(lambda: len(get(f"#{chunk_id}/@stored_replicas")) == replica_count)
+            for replica in get(f"#{chunk_id}/@stored_replicas"):
+                location_replica_counts[replica.attributes["location_uuid"]] += 1
+
+        location = max(location_replica_counts, key=location_replica_counts.get)
+        assert location_replica_counts[location] > 1
+        chunk_count_path = f"//sys/chunk_locations/{location}/@statistics/chunk_count"
+        wait(lambda: get(chunk_count_path) > 1)
+
+        maintenance_id = add_maintenance("chunk_location", location, "decommission", "evacuate replicas")[location]
+        try:
+            def evacuated():
+                for chunk_id in chunk_ids:
+                    replicas = get(f"#{chunk_id}/@stored_replicas")
+                    if len(replicas) != replica_count:
+                        return False
+                    if any(replica.attributes["location_uuid"] == location for replica in replicas):
+                        return False
+                return True
+
+            wait(evacuated)
+            wait(lambda: get(chunk_count_path) == 0)
+            assert read_table("//tmp/t") == rows
+            assert get(f"//sys/chunk_locations/{location}/@decommissioned")
+        finally:
+            remove_maintenance("chunk_location", location, id_=maintenance_id)
+
+
+##################################################################
+
+
+class TestChunkLocationDecommissionWithConsistentPlacement(TestConsistentChunkReplicaPlacementBase):
+    NUM_NODES = 5
+    NUM_SECONDARY_MASTER_CELLS = 1
+
+    MEDIUM_CONFIG = {
+        "default": {"locations_per_node": 2},
+    }
+
+    DELTA_DYNAMIC_MASTER_CONFIG = {
+        "chunk_manager": {
+            "consistent_replica_placement": {
+                "token_distribution_bucket_count": 1,
+            },
+        },
+    }
+
+    MASTER_CELL_DESCRIPTORS = {
+        "11": {"roles": ["chunk_host"]},
+    }
+
+    @authors("evanevannnn")
+    @pytest.mark.parametrize("enable_pull_replication", [False, True])
+    def test_evacuation_and_return_to_healthy_location(self, enable_pull_replication):
+        """Validate evacuation, removal order, and return to a healthy location under consistent placement."""
+        set("//sys/@config/chunk_manager/consistent_replica_placement/enable_pull_replication", enable_pull_replication)
+
+        nodes = ls("//sys/cluster_nodes")
+        for cell_index in range(self.NUM_SECONDARY_MASTER_CELLS + 1):
+            driver = get_driver(cell_index)
+            wait(lambda driver=driver: all(
+                get(
+                    f"//sys/cluster_nodes/{node}/@consistent_replica_placement_token_count/default",
+                    driver=driver,
+                ) == 1
+                for node in nodes
+            ))
+
+        self._create_table_with_two_consistently_placed_chunks("//tmp/t")
+        chunk_id = get("//tmp/t/@chunk_ids")[0]
+
+        def replicas():
+            return get(f"#{chunk_id}/@stored_replicas")
+
+        preferred = get(f"#{chunk_id}/@consistent_replica_placement")
+        wait(lambda: len(replicas()) == 3 and self._are_chunk_replicas_collocated(replicas(), preferred))
+
+        draining_replica = replicas()[0]
+        draining_node = str(draining_replica)
+        location = draining_replica.attributes["location_uuid"]
+
+        original_limits = {
+            node: get(f"//sys/cluster_nodes/{node}/@resource_limits_overrides") for node in nodes
+        }
+
+        def freeze_jobs(kind):
+            for node in nodes:
+                set(f"//sys/cluster_nodes/{node}/@resource_limits_overrides/{kind}_slots", 0)
+
+            for node in nodes:
+                wait(lambda: get(f"//sys/cluster_nodes/{node}/@resource_limits/{kind}_slots") == 0)
+                wait(lambda: get(f"//sys/cluster_nodes/{node}/@resource_usage/{kind}_slots") == 0)
+
+        def unfreeze_jobs(kind):
+            for node in nodes:
+                remove(f"//sys/cluster_nodes/{node}/@resource_limits_overrides/{kind}_slots", force=True)
+
+        maintenance_id = None
+        try:
+            freeze_jobs("removal")
+            maintenance_id = add_maintenance(
+                "chunk_location", location, "decommission", "evacuate one location")[location]
+
+            # All preferred nodes still have a replica, so there are no missing pull targets.
+            # Push must create a fourth replica before the draining copy may be removed.
+            wait(lambda: len(replicas()) == 4)
+            freeze_jobs("replication")
+
+            evacuated_replicas = replicas()
+            assert len(evacuated_replicas) == 4
+            assert self._are_chunk_replicas_collocated(
+                get(f"#{chunk_id}/@consistent_replica_placement"), preferred,
+            )
+
+            draining_copies = [r for r in evacuated_replicas if r.attributes["location_uuid"] == location]
+            assert len(draining_copies) == 1
+            assert draining_copies[0].attributes["decommissioned"]
+
+            replacement_nodes = {str(r) for r in evacuated_replicas} - {str(r) for r in preferred}
+            assert len(replacement_nodes) == 1
+
+            # With replication stopped, dropping the temporary replacement first would stall evacuation.
+            unfreeze_jobs("removal")
+            wait(lambda: len(replicas()) == 3 and all(str(r) != draining_node for r in replicas()))
+            assert replacement_nodes <= {str(r) for r in replicas()}
+
+            # Keep maintenance active: normal placement must return to the healthy sibling location.
+            unfreeze_jobs("replication")
+            wait(lambda: len(replicas()) == 3 and self._are_chunk_replicas_collocated(replicas(), preferred))
+            assert all(r.attributes["location_uuid"] != location for r in replicas())
+            assert all(not r.attributes.get("decommissioned", False) for r in replicas())
+            assert read_table("//tmp/t") == [{"key": "k1", "value": "v1"}, {"key": "k2", "value": "v2"}]
+        finally:
+            for node, limits in original_limits.items():
+                set(f"//sys/cluster_nodes/{node}/@resource_limits_overrides", limits)
+            if maintenance_id is not None:
+                remove_maintenance("chunk_location", location, id_=maintenance_id)
 
 
 ##################################################################

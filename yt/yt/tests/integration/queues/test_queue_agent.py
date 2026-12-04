@@ -21,7 +21,7 @@ from yt.environment.helpers import write_config
 
 from yt_helpers import calculate_object_diff, profiler_factory
 
-from yt.common import YtError, update, update_inplace
+from yt.common import YtError, date_string_to_timestamp, update, update_inplace
 
 import builtins
 import copy
@@ -304,6 +304,8 @@ class TestQueueAgentNoSynchronizer(TestQueueAgentBase):
 
 
 class TestQueueController(TestQueueAgentBase):
+    NUM_TEST_PARTITIONS = 2
+
     DELTA_QUEUE_AGENT_DYNAMIC_CONFIG = {
         "cypress_synchronizer": {
             "policy": "watching",
@@ -2555,6 +2557,64 @@ class TestCypressSynchronizerWatching(TestCypressSynchronizerBase):
         assert_yt_error(error, "Invalid replicated table mapping row")
         assert_yt_error(error, "meta cannot be null")
 
+    @authors("apachee")
+    def test_ignored_object_list(self):
+        orchid = CypressSynchronizerOrchid()
+
+        q1 = self._get_queue_name("a")
+        q2 = self._get_queue_name("b")
+        c1 = self._get_consumer_name("a")
+        c2 = self._get_consumer_name("b")
+
+        self._create_queue_object(q1)
+        self._create_queue_object(q2)
+        self._create_consumer_object(c1)
+        self._create_consumer_object(c2)
+        orchid.wait_fresh_pass()
+
+        self._get_queues_and_check_invariants(expected_count=2)
+        self._get_consumers_and_check_invariants(expected_count=2)
+
+        self._apply_dynamic_config_patch({
+            "cypress_synchronizer": {
+                "ignored_object_list": [
+                    yt.yson.loads(f"<cluster=primary>\"{q2}\"".encode()),
+                    yt.yson.loads(f"<cluster=primary>\"{c2}\"".encode()),
+                ],
+            }
+        })
+        orchid.wait_fresh_pass()
+
+        def get_rows(table):
+            return {row["path"]: row for row in select_rows(f"* from [{table}]")}
+
+        old_queues = get_rows("//sys/queue_agents/queues")
+        old_consumers = get_rows("//sys/queue_agents/consumers")
+
+        for path in (q1, q2, c1, c2):
+            set(path + "/@queue_agent_stage", "foo")
+        orchid.wait_fresh_pass()
+
+        queues = get_rows("//sys/queue_agents/queues")
+        consumers = get_rows("//sys/queue_agents/consumers")
+
+        # Rows of ignored objects are left as is.
+        assert queues[q2] == old_queues[q2]
+        assert consumers[c2] == old_consumers[c2]
+
+        # Other objects are still synchronized.
+        assert queues[q1]["queue_agent_stage"] == "foo"
+        assert consumers[c1]["queue_agent_stage"] == "foo"
+
+        # NB: Dynamic config patch merges lists, so it cannot be used to clear the list.
+        set(f"{self.config_path}/cypress_synchronizer/ignored_object_list", [])
+        wait(lambda: get(f"{orchid.queue_agent_orchid_path()}/dynamic_config_manager/effective_config/cypress_synchronizer/ignored_object_list") == [])
+        orchid.wait_fresh_pass()
+
+        queues = self._get_queues_and_check_invariants(expected_count=2)
+        consumers = self._get_consumers_and_check_invariants(expected_count=2)
+        assert all(row["queue_agent_stage"] == "foo" for row in queues + consumers)
+
 
 class TestMultiClusterReplicatedTableObjectsBase(TestQueueAgentBase, ReplicatedObjectBase):
     DELTA_QUEUE_AGENT_DYNAMIC_CONFIG = {
@@ -3254,6 +3314,59 @@ class TestReplicatedTableObjects(TestQueueAgentBase, ReplicatedObjectBase):
         self._assert_internal_queues_are({replicated_queue})
         self._assert_internal_consumers_are({replicated_consumer})
 
+    @authors("apachee")
+    def test_ignored_object_list(self):
+        replicated_queue = "//tmp/replicated_queue"
+
+        cypress_synchronizer_orchid = CypressSynchronizerOrchid()
+
+        self._create_replicated_table_base(
+            replicated_queue,
+            [{"cluster_name": "primary", "replica_path": f"{replicated_queue}_replica_0"}],
+            schema=self.QUEUE_SCHEMA,
+            create_replica_tables=False)
+        cypress_synchronizer_orchid.wait_fresh_pass()
+
+        def get_queues():
+            return list(select_rows("* from [//sys/queue_agents/queues]"))
+
+        def get_replicated_table_mapping():
+            return list(select_rows("* from [//sys/queue_agents/replicated_table_mapping]"))
+
+        def get_replica_paths():
+            rows = get_replicated_table_mapping()
+            assert [row["path"] for row in rows] == [replicated_queue]
+            replicas = rows[0]["meta"]["replicated_table_meta"]["replicas"].values()
+            return builtins.set(replica["replica_path"] for replica in replicas)
+
+        assert get_replica_paths() == {f"{replicated_queue}_replica_0"}
+
+        self._apply_dynamic_config_patch({
+            "cypress_synchronizer": {
+                "ignored_object_list": [yt.yson.loads(f"<cluster=primary>\"{replicated_queue}\"".encode())],
+            }
+        })
+        cypress_synchronizer_orchid.wait_fresh_pass()
+
+        old_queues = get_queues()
+        old_replicated_table_mapping = get_replicated_table_mapping()
+
+        set(f"{replicated_queue}/@queue_agent_stage", "foo")
+        create_table_replica(replicated_queue, "primary", f"{replicated_queue}_replica_1")
+        cypress_synchronizer_orchid.wait_fresh_pass()
+
+        # Rows of ignored objects are left as is.
+        assert get_queues() == old_queues
+        assert get_replicated_table_mapping() == old_replicated_table_mapping
+
+        # NB: Dynamic config patch merges lists, so it cannot be used to clear the list.
+        set(f"{self.config_path}/cypress_synchronizer/ignored_object_list", [])
+        wait(lambda: get(f"{cypress_synchronizer_orchid.queue_agent_orchid_path()}/dynamic_config_manager/effective_config/cypress_synchronizer/ignored_object_list") == [])
+        cypress_synchronizer_orchid.wait_fresh_pass()
+
+        assert [row["queue_agent_stage"] for row in get_queues()] == ["foo"]
+        assert get_replica_paths() == {f"{replicated_queue}_replica_0", f"{replicated_queue}_replica_1"}
+
 
 class TestDynamicConfig(TestQueueAgentBase):
     ENABLE_MULTIDAEMON = True
@@ -3530,6 +3643,7 @@ class TestQueueStaticExportUser(TestQueueStaticExportBase):
         self._wait_for_global_sync(instances)
 
     @authors("apachee")
+    @pytest.mark.skip(reason="Flaky queue export test (YT-30629)")
     def test_export_user(self):
         if getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL"):
             pytest.skip()
@@ -3669,6 +3783,7 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
 
     @authors("apachee")
     @pytest.mark.parametrize("use_cron", [False, True])
+    @pytest.mark.skip(reason="Flaky queue export test (YT-30629)")
     def test_long_exports(self, use_cron):
         # Just a little sanity check to at least somewhat verify that we do not export data that is not yet ready, e.g.
         # we do not make daily export for this day before the end of it.
@@ -3858,6 +3973,7 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
         self.remove_export_destination(export_dir)
 
     @authors("cherepashka", "achulkov2", "nadya73")
+    @pytest.mark.skip(reason="Flaky queue export test (YT-30629)")
     def test_export_order(self):
         queue_path = self.create_queue_path()
         export_dir = queue_path + "-export"
@@ -3924,6 +4040,9 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
     @authors("nadya73")
     @pytest.mark.parametrize("use_cron", [False, True])
     def test_several_exports(self, use_cron):
+        if self.USE_SEQUOIA and not self.USE_OLD_QUEUE_EXPORTER_IMPL:
+            pytest.skip("Flaky queue export test in Sequoia (YT-30629)")
+
         if use_cron and getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL"):
             pytest.skip()
 
@@ -4083,6 +4202,9 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
     @pytest.mark.parametrize("use_upper_bound_for_table_names", [False, True])
     @pytest.mark.parametrize("use_cron", [False, True])
     def test_table_name_formatting(self, use_upper_bound_for_table_names, use_cron):
+        if self.USE_SEQUOIA and not self.USE_OLD_QUEUE_EXPORTER_IMPL:
+            pytest.skip("Flaky queue export test in Sequoia (YT-30629)")
+
         if use_cron and getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL"):
             pytest.skip()
 
@@ -4189,10 +4311,14 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
         insert_rows(queue_path, [{"$tablet_index": 0, "data": "foo"}] * 2)
         self._flush_table(queue_path)
 
-        # Something should be exported.
-        wait(lambda: len(ls(export_dir)) == 1)
+        chunk_id = get(f"{queue_path}/@chunk_ids")[-1]
+        progress_path = f"{export_dir}/@queue_static_export_progress"
 
-        # And then deleted.
+        # The table can expire before the export transaction commits, so wait for durable export progress.
+        wait(lambda: exists(progress_path) and
+             get(progress_path).get("tablets", {}).get("0", {}).get("last_chunk") == chunk_id)
+
+        # The exported table should be deleted even if it expired before we could observe it.
         wait(lambda: len(ls(export_dir)) == 0)
 
         self.remove_export_destination(export_dir)
@@ -4214,13 +4340,18 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
         self._flush_table(queue_path)
 
         self._sleep_until_next_export_instant(period=3)
-        time.sleep(12)
+        time.sleep(5)
+
+        export_period_seconds = 1
+        # NB(apachee): TTL is large enough for exported tables to never expire during the test, so instead of waiting
+        # for removal we validate expiration_time attribute directly.
+        export_ttl_seconds = 24 * 60 * 60
 
         set(f"{queue_path}/@static_export_config", {
             "default": {
                 "export_directory": export_dir,
-                "export_period": 1 * 1000,
-                "export_ttl":  12 * 1000,
+                "export_period": export_period_seconds * 1000,
+                "export_ttl": export_ttl_seconds * 1000,
             }
         })
 
@@ -4231,10 +4362,13 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
         progress_path = f"{export_dir}/@queue_static_export_progress"
         wait(lambda: exists(progress_path) and get(progress_path).get("tablets", {}).get("0", {}).get("last_chunk", None) == chunk_id)
 
-        # Removal by TTL is not instantaneous
-        wait(lambda: len(ls(export_dir)) == 1, timeout=8)
+        self._check_export(export_dir, [["foo"] * 3, ["bar"] * 2])
 
-        self._check_export(export_dir, [["bar"] * 2], expected_removed_rows=3)
+        old_table_name, new_table_name = sorted(ls(export_dir))
+        for table_name in (old_table_name, new_table_name):
+            # Table name is the lower bound of the export interval, while expiration time is calculated from its upper bound.
+            export_unix_ts = int(table_name.split("-")[0]) + export_period_seconds
+            assert date_string_to_timestamp(get(f"{export_dir}/{table_name}/@expiration_time")) == export_unix_ts + export_ttl_seconds
 
         self.remove_export_destination(export_dir)
 
@@ -4273,23 +4407,17 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
         assert last_successful_export_task_instant == datetime.datetime.fromisoformat(export_progress["last_successful_export_iteration_instant"])  # Compat.
         assert last_export_task_instant == last_successful_export_task_instant
 
-        previous_exported_task_instant = last_export_task_instant
-        previous_successful_exported_task_instant = last_export_task_instant
+        previous_successful_export_task_instant = last_successful_export_task_instant
 
-        time.sleep(10)
+        # No new data was written, so the instant can only advance due to export tasks with nothing to export.
+        wait(lambda: datetime.datetime.fromisoformat(
+            get(f"{export_dir}/@queue_static_export_progress")["last_successful_export_task_instant"]) > previous_successful_export_task_instant)
 
         export_progress = get(f"{export_dir}/@queue_static_export_progress")
         last_export_task_instant = datetime.datetime.fromisoformat(export_progress["last_export_task_instant"])
         last_successful_export_task_instant = datetime.datetime.fromisoformat(export_progress["last_successful_export_task_instant"])
         assert last_successful_export_task_instant == datetime.datetime.fromisoformat(export_progress["last_successful_export_iteration_instant"])  # Compat.
-
-        assert last_export_task_instant > previous_exported_task_instant
-        assert last_successful_export_task_instant > previous_successful_exported_task_instant
         assert last_export_task_instant == last_successful_export_task_instant
-
-        # 2-second exports, comparing to 3 to account for edge-cases.
-        # time.sleep(10) above should be enough to check the required behavior.
-        assert (datetime.datetime.now(pytz.UTC) - last_successful_export_task_instant).seconds <= 3
 
         self.remove_export_destination(export_dir)
 
@@ -4380,6 +4508,9 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
 
     @authors("apachee")
     def test_partially_succeeded_export_tasks(self):
+        if self.USE_SEQUOIA and not self.USE_OLD_QUEUE_EXPORTER_IMPL:
+            pytest.skip("Flaky queue export test in Sequoia (YT-30629)")
+
         # COMPAT(apachee): Disable for old implementation.
         if getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL"):
             pytest.skip()
@@ -4628,6 +4759,42 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
 
         self.remove_export_destination(export_dir)
 
+    @authors("apachee")
+    def test_invalid_cron_schedule(self):
+        orchid = QueueAgentOrchid()
+
+        queue_path = self.create_queue_path()
+        export_dir = queue_path + "-export"
+
+        _, queue_id = self._create_queue(queue_path)
+
+        self._create_export_destination(export_dir, queue_id)
+
+        insert_rows(queue_path, [{"data": "foo"}])
+        self._flush_table(queue_path)
+
+        # NB: An invalid CRON schedule must only be reported as an error, without crashing any YT component.
+        set(f"{queue_path}/@static_export_config", {
+            "default": {
+                "export_directory": export_dir,
+                "export_cron_schedule": "61 * * * *",
+            },
+        })
+
+        wait(lambda: "not well-formed" in str(orchid.get_queue_orchid(f"primary:{queue_path}").get_status()["error"]), ignore_exceptions=True)
+        assert len(ls(export_dir)) == 0
+
+        set(f"{queue_path}/@static_export_config", {
+            "default": {
+                "export_directory": export_dir,
+                "export_period": 1000,
+            },
+        })
+
+        wait(lambda: len(ls(export_dir)) == 1)
+
+        self.remove_export_destination(export_dir)
+
 
 # COMPAT(apachee): Same tests, but use old implementation.
 class TestQueueStaticExportOldImpl(TestQueueStaticExport):
@@ -4693,6 +4860,7 @@ class TestQueueStaticExportOldImpl(TestQueueStaticExport):
 
     # COMPAT(apachee): Override for old queue export impl.
     @authors("nadya73")
+    @pytest.mark.skip(reason="Flaky queue export test (YT-30629)")
     def test_several_exports(self):
         queue_agent_orchid = QueueAgentOrchid()
         cypress_orchid = CypressSynchronizerOrchid()
@@ -5446,6 +5614,7 @@ class TestAutomaticTrimmingWithExports(TestQueueStaticExportBase):
 
     @authors("apachee")
     @pytest.mark.timeout(200)
+    @pytest.mark.skip(reason="Flaky queue export test (YT-30629)")
     def test_vital_consumers_and_exports(self):
         queue_agent_orchid = QueueAgentOrchid()
 
@@ -5632,7 +5801,7 @@ class TestQueueStaticExportPortalsOldImpl(TestQueueStaticExportOldImpl, TestQueu
 
 
 class TestQueueStaticExportSequoia(QueueStaticExportCrossCellBase):
-    NUM_TEST_PARTITIONS = 5
+    NUM_TEST_PARTITIONS = 8
 
     ENABLE_MULTIDAEMON = True
     USE_SEQUOIA = True

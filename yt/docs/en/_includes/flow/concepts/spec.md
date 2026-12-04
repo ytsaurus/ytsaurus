@@ -4,7 +4,7 @@ Use a spec to describe the pipeline you want. Any high-level API to Flow generat
 
 A pipeline has two specs: `Spec` and `DynamicSpec`:
 
-- `Spec` is a static object that contains the topology of the entire pipeline. You can change this object only if the pipeline is stopped. The system guarantees that at runtime, every part of the system has the same view of the `Spec`.
+- `Spec` is a static object that contains the topology of the entire pipeline. You can change this object only if the pipeline is stopped, or with a forced update that restarts the running jobs with the new spec without a drain (see [set-pipeline-spec](../../../flow/tools/cli.md)). The system guarantees that at runtime, every part of the system has the same view of the `Spec`.
 - `DynamicSpec` is the dynamic part of the spec. You can change it at any time, and the changes apply asynchronously to all parts of the system. `DynamicSpec` usually stores buffer sizes, timeouts, the number of partitions, and so on.
 
 The node’s `Config` is also an important part. Unlike the spec, you set the config exactly once per release, and you can’t change it dynamically. In the future, some config parameters might move to the specs.
@@ -95,7 +95,7 @@ This module runs **after** `IdlePartitions`. Idle partitions are already exclude
 
 {% include notitle [_](../../../flow/generated_docs/NYT_NFlow_TTimerSpec.md) %}
 
-If you don’t specify `streams` and `streams_with_delays`, the timer monitors the streams according to `streams_dependency` with zero extra delay.
+If you don’t specify `streams` and `streams_with_delays`, the timer monitors the streams according to `streams_dependency` with zero extra delay. For `current_time` timers, `streams` and `streams_with_delays` are ignored: such a timer triggers when the current time reaches `TriggerTimestamp`.
 
 #### Source {#source_spec}
 
@@ -117,7 +117,7 @@ This module detects high-frequency keys.
 
 #### InputOrdering
 
-These settings control the order in which the system processes events from input streams. Events with the earliest timestamps are processed first.
+These settings control the order in which the system processes events from input streams. Messages older than `stale_input_boost_age` go first, then [stream priorities](../../../flow/concepts/ordering.md#stream-priorities) are compared, and for equal priorities, events with the earliest timestamps are processed first.
 
 {% include notitle [_](../../../flow/generated_docs/NYT_NFlow_TInputOrderingSpec.md) %}
 
@@ -242,6 +242,7 @@ Flow provides a simple version of this config, `NYT::NFlow::TSimpleRunnerConfig`
 
 ## See also
 
+- [Autoscaler](../../../flow/concepts/autoscaler.md)
 - [Computation](../../../flow/concepts/computation.md)
 - [Watermarks and Timers](../../../flow/concepts/watermarks.md)
 - [Connectors](../../../flow/connectors/about.md)

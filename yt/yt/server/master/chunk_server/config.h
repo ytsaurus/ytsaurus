@@ -82,6 +82,14 @@ struct TDomesticMediumConfig
     //! Same as #MaxReplicasPerRack but only applies to erasure journal chunks.
     int MaxErasureJournalReplicasPerRack;
 
+    //! Storage data centers for this medium. An empty set uses the common chunk manager config.
+    //! New media copy the common set at creation time.
+    THashSet<std::string> StorageDataCenters;
+
+    //! Additional storage data centers on which replica placement is forbidden for this medium.
+    //! New media copy the common set at creation time. Global bans still apply.
+    THashSet<std::string> BannedStorageDataCenters;
+
     //! Default behavior for dynamic tables, living on this medium.
     bool PreferLocalHostForDynamicTables;
 
@@ -350,6 +358,8 @@ struct TDynamicDataNodeTrackerConfig
 
     bool EnableLocationIndexesInDataNodeHeartbeats;
 
+    bool SendFullMediumDirectoryToNodes;
+
     // COMPAT(cherepashka)
     bool UseLocationIndexesInSequoiaChunkConfirmation;
 
@@ -540,6 +550,9 @@ struct TDynamicChunkManagerTestingConfig
     //! If true, Sequoia refresh queues are not drained.
     bool DisableSequoiaChunkRefresh;
 
+    //! If set, Sequoia modifications will sleep for provided duration after acquiring semaphore.
+    std::optional<TDuration> SleepDurationBeforeSequoiaReplicaModifications;
+
     REGISTER_YSON_STRUCT(TDynamicChunkManagerTestingConfig);
 
     static void Register(TRegistrar registrar);
@@ -626,7 +639,7 @@ struct TDynamicSequoiaChunkReplicasConfig
     int MaxConcurrentSequoiaReplicaModifications;
     int MaxConcurrentReplicasInSequoiaReplicaModifications;
 
-    std::optional<TDuration> SleepDurationBeforeSequoiaReplicaModifications;
+    bool AlwaysShowMasterLastSeenReplicas;
 
     REGISTER_YSON_STRUCT(TDynamicSequoiaChunkReplicasConfig);
 
@@ -698,6 +711,23 @@ DEFINE_REFCOUNTED_TYPE(TDynamicConsistentReplicaPlacementConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TDynamicChunkProlongatorConfig
+    : public NYTree::TYsonStruct
+{
+    bool Enable;
+    i64 MaxQueueSize;
+    TDuration QueueTtl;
+    TDuration QueueTrimPeriod;
+
+    REGISTER_YSON_STRUCT(TDynamicChunkProlongatorConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TDynamicChunkProlongatorConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TDynamicChunkManagerConfig
     : public NYTree::TYsonStruct
 {
@@ -730,7 +760,7 @@ struct TDynamicChunkManagerConfig
     //! (where the chunk will be put).
     int MaxRunningReplicationJobsPerTargetNode;
 
-    // Alerts if number of unsuccessful schedule seal job per chunk replica exceeds this value.
+    //! Alerts if the number of unsuccessful attempts to schedule a seal job for a chunk replica exceeds this value.
     int MaxUnsuccessfulScheduleSealJobAttemptsPerChunkReplica;
 
     //! If set to false, fully disables background chunk refresh.
@@ -801,7 +831,7 @@ struct TDynamicChunkManagerConfig
     int MaxChunksPerSeal;
     //! Maximum number of chunks that can be sealed concurrently.
     int MaxConcurrentChunkSeals;
-    // Alert if the number of chunk seal attempts reaches that number.
+    //! Alert if the number of unsuccessful chunk seal attempts reaches that number.
     int MaxUnsuccessfulSealAttempts;
 
     //! Maximum number of chunks to report per single fetch request.
@@ -926,8 +956,11 @@ struct TDynamicChunkManagerConfig
     bool UseHunkSpecificMediaForRequisitionUpdates;
 
     bool EnableRepairViaReplication;
+    bool EnableRepairViaReplicationForLostChunks;
 
     int MaxLostVitalChunksToLog;
+
+    int MaxLostChunksToReportInDetailedReplicationStatistics;
 
     bool AlwaysFetchNonOnlineReplicas;
 
@@ -946,9 +979,10 @@ struct TDynamicChunkManagerConfig
     int MaxVerboselyLoggedChunks;
     TDuration MaxVerboseLoggingEnabledDuration;
 
-    // COMPAT(theevilbird): Get rid of it. Remove requisitions for chunk_wise_accounting_migration
-    // account and set |AggregatedRequisitionIndex_| to |EmptyChunkRequisitionIndex| in TChunk constructor.
-    bool SetEmptyRequisitionIndexOnImport;
+    // Reset HNV on requisition update once the chunk requires durability again.
+    bool RecomputeHistoricallyNonVitalOnRequisitionUpdate;
+
+    TDynamicChunkProlongatorConfigPtr ChunkProlongator;
 
     REGISTER_YSON_STRUCT(TDynamicChunkManagerConfig);
 
@@ -969,6 +1003,12 @@ struct TDynamicChunkServiceConfig
 
     NConcurrency::TThroughputThrottlerConfigPtr DefaultPerUserRequestWeightThrottler;
     NConcurrency::TThroughputThrottlerConfigPtr DefaultPerUserRequestBytesThrottler;
+
+    // COMPAT(kvk1920)
+    bool UseLazyTransactionExternalization;
+
+    // COMPAT(aleksandra-zh)
+    bool AlertOnChunkServiceExecuteBatch;
 
     REGISTER_YSON_STRUCT(TDynamicChunkServiceConfig);
 

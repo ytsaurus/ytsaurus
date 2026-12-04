@@ -7,11 +7,14 @@
 #include "stores/compact_output_store.h"
 #include "stores/input_store.h"
 #include "stores/output_store.h"
+#include "stores/timer_page_catalogue.h"
 #include "stores/timer_store.h"
 
 #include "job_state/state_manager.h"
 
 #include <yt/yt/flow/library/cpp/common/lag.h>
+
+#include <yt/yt/flow/library/cpp/common/controller/channel_provider.h>
 
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_source.h>
 
@@ -26,6 +29,7 @@
 #include <yt/yt/flow/library/cpp/tables/compact_partition_output_messages.h>
 #include <yt/yt/flow/library/cpp/tables/context.h>
 #include <yt/yt/flow/library/cpp/tables/input_messages.h>
+#include <yt/yt/flow/library/cpp/tables/timer_pages.h>
 #include <yt/yt/flow/library/cpp/tables/timers.h>
 #include <yt/yt/flow/library/cpp/tables/transaction_manager.h>
 
@@ -40,6 +44,8 @@
 #include <yt/yt/flow/library/cpp/common/source.h>
 #include <yt/yt/flow/library/cpp/common/state_cache.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
+#include <yt/yt/flow/library/cpp/common/timestamp_statistics.h>
+#include <yt/yt/flow/library/cpp/common/traverse.h>
 
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
@@ -54,10 +60,11 @@
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
-#include <yt/yt/core/misc/topological_ordering.h>
 
 #include <util/generic/scope.h>
 #include <util/string/join.h>
+
+#include <algorithm>
 
 namespace NYT::NFlow {
 
@@ -75,36 +82,6 @@ TDynamicSourceSpecPtr GetPatchedDynamicSourceSpec(const TDynamicComputationSpecP
     return patchedDynamicSourceSpec;
 }
 
-// Convert the flow-side strong-typedef throttler map into the factory's
-// module-local std::string-keyed map.
-THashMap<NDistributedThrottler::TThrottlerId, TDynamicThrottlerSpecPtr> ToFactoryThrottlers(
-    const THashMap<TThrottlerId, TDynamicThrottlerSpecPtr>& throttlers)
-{
-    THashMap<NDistributedThrottler::TThrottlerId, TDynamicThrottlerSpecPtr> result;
-    result.reserve(throttlers.size());
-    for (const auto& [id, spec] : throttlers) {
-        result.emplace(id.Underlying(), spec);
-    }
-    return result;
-}
-
-THashMap<NDistributedThrottler::TThrottlerId, NDistributedThrottler::TQuotaClassId> ToFactoryQuotaClasses(
-    const TDynamicComputationSpecPtr& dynamicSpec)
-{
-    THashMap<NDistributedThrottler::TThrottlerId, NDistributedThrottler::TQuotaClassId> result;
-    auto add = [&] (
-        const std::optional<TThrottlerId>& throttlerId,
-        const std::optional<TQuotaClassId>& quotaClassId) {
-        if (throttlerId && quotaClassId) {
-            result[NDistributedThrottler::TThrottlerId(throttlerId->Underlying())] =
-                std::string(quotaClassId->Underlying());
-        }
-    };
-    add(dynamicSpec->InputRowsThrottlerId, dynamicSpec->InputRowsThrottlerClassId);
-    add(dynamicSpec->InputBytesThrottlerId, dynamicSpec->InputBytesThrottlerClassId);
-    return result;
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 
 TComputationBase::TComputationBase(
@@ -112,9 +89,10 @@ TComputationBase::TComputationBase(
     TDynamicComputationContextPtr dynamicContext)
     : Logger(context->Logger)
     , Context_(std::move(context))
+    , JobThrottlerFactory_(Context_->ThrottlerFactory)
     , Parameters_(DynamicPointerCast<IComputation::TParameters>(
         TRegistry::Get()->ParseComputationParameters(Context_->ComputationSpec)))
-    , TopologicalStreamOrder_(BuildTopologicalStreamOrder(Context_->ComputationSpec))
+    , TopologicalStreamOrder_(BuildTopologicalStreamOrder(*Context_->ComputationSpec))
     , RetryableClient_(CreateRetryableClient(Context_->GetClient(), Context_->SerializedInvoker, Context_->StatusProfiler->WithPrefix("/retryable_client"), Logger))
     , TimeProvider_(CreateTimeProvider(RetryableClient_->GetTimestampProvider(), Context_->ClockClusterTag))
     , TransactionManager_(CreateTransactionManager())
@@ -123,23 +101,27 @@ TComputationBase::TComputationBase(
         TRegistry::Get()->ParseDynamicComputationParameters(Context_->ComputationSpec, DynamicContext_->DynamicComputationSpec)))
     , DynamicPartitionSpec_(DynamicPointerCast<IComputation::TDynamicPartitionSpec>(
         TRegistry::Get()->ParseDynamicComputationPartitionSpec(Context_->ComputationSpec, DynamicContext_->DynamicPartitionSpec->ComputationPartitionSpec)))
-    , ThrottlerFactory_(NDistributedThrottler::CreateDistributedThrottlerFactory(
-        Context_->DistributedThrottlerControllerChannelProvider,
-        ToString(Context_->Job->JobId),
-        ToFactoryThrottlers(DynamicContext_->Throttlers),
-        Context_->StatusProfiler->WithPrefix("/throttlers"),
-        Logger.WithTag("Factory", "Throttler"),
-        Context_->Profiler.WithPrefix("/throttlers")))
 {
     YT_VERIFY(Parameters_);
     YT_VERIFY(DynamicParameters_);
     YT_VERIFY(DynamicPartitionSpec_);
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
 
+    if (!JobThrottlerFactory_) {
+        StandaloneThrottlerFactory_ = NDistributedThrottler::CreateWorkerThrottlerFactory(
+            DynamicContext_->Throttlers,
+            NRpc::CreateRoamingChannel(New<TControllerChannelProvider>(Context_->DistributedThrottlerControllerChannelProvider)));
+        JobThrottlerFactory_ = StandaloneThrottlerFactory_->CreateFactory(
+            ToString(Context_->Job->JobId),
+            Context_->StatusProfiler->WithPrefix("/throttlers"),
+            Logger.WithTag("Factory", "Throttler"),
+            Context_->Profiler.WithPrefix("/throttlers"));
+        JobThrottlerFactory_->SetQuotaClasses(GetDynamicSpec()->GetThrottlerQuotaClasses());
+    }
+
     // TODO(mikari): move dynamic spec to ctor.
     RetryableClient_->Reconfigure(GetDynamicSpec()->RetryableRequest);
     TransactionManager_->Reconfigure(GetDynamicSpec()->RetryableRequest);
-    ThrottlerFactory_->SetQuotaClasses(ToFactoryQuotaClasses(GetDynamicSpec()));
 
     // Subscribe to reconfigure to update CurrentDynamic* fields and call ReconfigureCallbacks_.
     SubscribeOnReconfigure(BIND(
@@ -147,12 +129,11 @@ TComputationBase::TComputationBase(
             // RetryableClient and TransactionManager reconfiguration.
             RetryableClient_->Reconfigure(GetDynamicSpec()->RetryableRequest);
             TransactionManager_->Reconfigure(GetDynamicSpec()->RetryableRequest);
-            ThrottlerFactory_->SetQuotaClasses(ToFactoryQuotaClasses(GetDynamicSpec()));
-            // Cheap when specs haven't changed — the factory diffs them.
-            ThrottlerFactory_->Reconfigure(ToFactoryThrottlers(GetDynamicContext()->Throttlers));
         }),
         EWatchReconfigure::DynamicComputationSpec);
 }
+
+TComputationBase::~TComputationBase() = default;
 
 void TComputationBase::Reconfigure(TDynamicComputationContextPtr dynamicContext)
 {
@@ -246,14 +227,12 @@ TWatermarkStatePtr TComputationBase::GetWatermarkState() const
 
 NConcurrency::IThroughputThrottlerPtr TComputationBase::GetThrottlerOrThrow(const TThrottlerId& throttlerId)
 {
-    YT_VERIFY(ThrottlerFactory_);
-    return ThrottlerFactory_->GetClientOrThrow(throttlerId.Underlying());
+    return JobThrottlerFactory_->GetClientOrThrow(throttlerId.Underlying());
 }
 
 NConcurrency::IThroughputThrottlerPtr TComputationBase::TryGetThrottler(const TThrottlerId& throttlerId)
 {
-    YT_VERIFY(ThrottlerFactory_);
-    return ThrottlerFactory_->TryGetClient(throttlerId.Underlying());
+    return JobThrottlerFactory_->TryGetClient(throttlerId.Underlying());
 }
 
 const THashMap<TStreamId, TStreamTraverseDataPtr>& TComputationBase::GetInputTraverse() const
@@ -384,6 +363,10 @@ void TComputationBase::ApplyPendingStates()
             YT_VERIFY(DynamicPartitionSpec_);
         }
 
+        if (StandaloneThrottlerFactory_) {
+            StandaloneThrottlerFactory_->Reconfigure(pending->Throttlers);
+            JobThrottlerFactory_->SetQuotaClasses(pending->DynamicComputationSpec->GetThrottlerQuotaClasses());
+        }
         DynamicContext_ = std::move(pending);
 
         if (mask != EWatchReconfigure::Never) {
@@ -492,38 +475,17 @@ NTables::TTransactionManagerPtr TComputationBase::CreateTransactionManager() con
     return New<NTables::TTransactionManager>(transactionContext, New<TDynamicRetryableRequestSpec>());
 }
 
-std::vector<TStreamId> TComputationBase::BuildTopologicalStreamOrder(TComputationSpecPtr spec)
-{
-    TIncrementalTopologicalOrdering<TStreamId> graph;
-    for (auto& streamId : spec->InputStreamIds) {
-        graph.AddVertex(streamId);
-    }
-    for (auto& streamId : GetKeys(spec->SourceStreams)) {
-        graph.AddVertex(streamId);
-    }
-    for (auto& streamId : GetKeys(spec->KeyVisitorStreams)) {
-        graph.AddVertex(streamId);
-    }
-    for (const auto& [streamId, parentStreams] : spec->StreamsDependency) {
-        for (const auto& parentStreamId : parentStreams) {
-            if (streamId == parentStreamId && spec->TimerStreams.contains(streamId) && spec->AllowTimerSelfDependency) {
-                continue;
-            }
-            graph.AddEdge(parentStreamId, streamId);
-        }
-    }
-    return graph.GetOrdering();
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 
 TRootOutputCollector::TRootOutputCollector(
     TComputationSpecPtr spec,
     IMetaSetterPtr metaSetter,
-    bool supportsDistribute)
+    bool supportsDistribute,
+    EFailureHandlerMode failureHandlerMode)
     : Spec_(std::move(spec))
     , MetaSetter_(std::move(metaSetter))
     , SupportsDistribute_(supportsDistribute)
+    , FailureHandlerMode_(failureHandlerMode)
 { }
 
 IOutputCollectorPtr TRootOutputCollector::SetParents(
@@ -565,6 +527,41 @@ void TRootOutputCollector::AddTimer(TTimer&& timer, const TMessageParentsConstPt
     Result_.OutputTimersParentMessageIds.push_back(std::move(setterResult.ActualParentMessageIds));
 }
 
+void TRootOutputCollector::AddFailedMessage(const TInputMessageConstPtr& message, const TError& reason)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(FailureHandlerMode_ != EFailureHandlerMode::Unsupported, "Failed message capture is supported only by transform computations");
+    THROW_ERROR_EXCEPTION_UNLESS(FailureHandlerMode_ == EFailureHandlerMode::Enabled, "Failure handler is disabled in the pipeline spec");
+
+    Result_.FailedMessages.push_back({message, reason});
+}
+
+void TRootOutputCollector::AddTask(TAsyncProcessorDescriptorPtr processor, TYsonMessagePtr task, const TMessageParentsConstPtr& parents)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(task, "Task of async processor %Qv is null", processor->Name);
+    THROW_ERROR_EXCEPTION_UNLESS(
+        parents->ParentTimers.size() == 1 && parents->ParentMessages.empty() && parents->ParentVisits.empty(),
+        "A task of async processor %Qv must have a single parent, a swift timer; "
+        "got %v parent messages, %v parent timers and %v parent visits",
+        processor->Name,
+        parents->ParentMessages.size(),
+        parents->ParentTimers.size(),
+        parents->ParentVisits.size());
+    const auto& rootTimer = parents->ParentTimers[0];
+    THROW_ERROR_EXCEPTION_UNLESS(GetOrCrash(Spec_->TimerStreams, rootTimer->StreamId)->Swift,
+        "Timer %v of stream %Qv is not swift, so it cannot start a task of async processor %Qv",
+        rootTimer->MessageId,
+        rootTimer->StreamId,
+        processor->Name);
+    THROW_ERROR_EXCEPTION_UNLESS(Result_.TaskRootTimerIds.insert(rootTimer->MessageId).second,
+        "Timer %v gets two tasks in one epoch, but a chain of tasks is linear",
+        rootTimer->MessageId);
+    Result_.Tasks.push_back({
+        .Processor = std::move(processor),
+        .Task = std::move(task),
+        .RootTimer = rootTimer,
+    });
+}
+
 TRootOutputCollector::TTransformResult TRootOutputCollector::CollectResult()
 {
     YT_VERIFY(Result_.OutputMessages.size() == Result_.OutputMessagesParentMessageIds.size());
@@ -594,6 +591,11 @@ void TOutputCollector::DoAddMessage(TMessage&& message, TAddMessageOptions optio
     RootCollector_->AddMessage(std::move(message), Parents_, options.MessageIdSuffix, options.Distribute);
 }
 
+void TOutputCollector::DoAddFailedMessage(const TInputMessageConstPtr& message, const TError& reason)
+{
+    RootCollector_->AddFailedMessage(message, reason);
+}
+
 void TOutputCollector::AddTimer(TSystemTimestamp triggerTimestamp, std::optional<TSystemTimestamp> eventTimestamp)
 {
     TTimer timer;
@@ -620,7 +622,15 @@ void TOutputCollector::AddTimer(TTimer&& timer)
     RootCollector_->AddTimer(std::move(timer), Parents_);
 }
 
+void TOutputCollector::DoAddTask(const TAsyncProcessorDescriptorPtr& processor, TYsonMessagePtr task)
+{
+    RootCollector_->AddTask(processor, std::move(task), Parents_);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
+
+void TUniversalComputationBase::TExtendedParameters::Register(TRegistrar /*registrar*/)
+{ }
 
 void TUniversalComputationBase::TExtendedDynamicParameters::Register(TRegistrar /*registrar*/)
 { }
@@ -668,6 +678,10 @@ TUniversalComputationBase::TUniversalComputationBase(
     , TimerStore_(CreateTimerStore())
     , OutputStore_(CreateOutputStore())
     , KeyVisitors_(CreateKeyVisitors())
+    , AsyncProcessorManager_(New<TAsyncProcessorManager>(
+        GetContext()->SerializedInvoker,
+        GetContext()->Profiler.WithPrefix("/async_processors"),
+        Logger))
     , Tracer_(CreateComputationTracer(GetContext(), GetSpec(), GetDynamicSpec()->Tracer))
     , EventTimestampAssigner_(CreateEventTimestampAssigner(GetSpec()->WatermarkStrategy->EventTimestampAssigner))
     , Filter_(CreateMessageFilter(GetDynamicSpec()->SkipIfExpression))
@@ -690,12 +704,14 @@ TUniversalComputationBase::TUniversalComputationBase(
             for (const auto& [sinkId, sink] : Sinks_) {
                 auto dynamicSinkContext = New<TDynamicSinkContext>();
                 dynamicSinkContext->DynamicSinkSpec = GetOrDefault(GetDynamicSpec()->Sinks, sinkId, New<TDynamicSinkSpec>());
+                dynamicSinkContext->DynamicComputationSpec = GetDynamicSpec();
                 sink->Reconfigure(dynamicSinkContext);
             }
             if (TimerStore_) {
                 auto dynamicTimerStoreContext = New<TDynamicTimerStoreContext>();
                 dynamicTimerStoreContext->DynamicTimerStoreSpec = GetDynamicSpec()->TimerStore;
                 dynamicTimerStoreContext->Draining = GetDynamicSpec()->Draining;
+                dynamicTimerStoreContext->MaxRowsPerBatch = GetDynamicSpec()->MaxRowsPerBatch;
                 TimerStore_->Reconfigure(std::move(dynamicTimerStoreContext));
             }
             if (InputStore_) {
@@ -728,8 +744,8 @@ TUniversalComputationBase::TUniversalComputationBase(
                 YT_VERIFY(ActiveSourceStreamId_);
                 auto dynamicSourceContext = New<TDynamicSourceContext>();
                 dynamicSourceContext->DynamicSourceSpec = GetPatchedDynamicSourceSpec(GetDynamicSpec(), *ActiveSourceStreamId_);
-                dynamicSourceContext->DynamicPartitionSpec = GetDynamicPartitionSpec()->ActiveSource;
-                dynamicSourceContext->AvailabilityGroupUnavailable = GetDynamicPartitionSpec()->AvailabilityGroupUnavailable;
+                dynamicSourceContext->DynamicPartitionSpec = GetDynamicContext()->DynamicPartitionSpec->ActiveSource;
+                dynamicSourceContext->AvailabilityGroupUnavailable = GetDynamicContext()->DynamicPartitionSpec->AvailabilityGroupUnavailable;
                 ActiveSource_->Reconfigure(dynamicSourceContext);
             }
         }),
@@ -752,6 +768,9 @@ TComputationStatusPtr TUniversalComputationBase::GetStatus()
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
     auto status = New<TComputationStatus>();
+    if (GetParameters()->KeyCountPartitioning->Enable) {
+        status->ObservedKeys = KeyCountObserver_.GetKeys();
+    }
     status->NodeTraverse = GetNodeTraverse();
     status->ProcessingObservation = ProcessingObservation_.Acquire();
     status->NonEmptyIterationCount = NonEmptyRunIterations_.load();
@@ -765,9 +784,18 @@ TComputationStatusPtr TUniversalComputationBase::GetStatus()
     {
         auto partitionStatus = New<TComputationPartitionStatus>();
         if (ActiveSource_) {
-            partitionStatus->ActiveSourceStatus = ActiveSource_->GetPartitionStatus();
+            if (auto sourceStatus = ActiveSource_->GetPartitionStatus()) {
+                partitionStatus->ActiveSourceStatus = std::move(sourceStatus);
+            }
         }
-        status->PartitionStatus = ConvertTo<IMapNodePtr>(partitionStatus);
+        if (const auto sinks = SinkSnapshot_.Acquire()) {
+            for (const auto& [sinkId, sink] : sinks->Sinks) {
+                if (auto sinkStatus = sink->GetPartitionStatus()) {
+                    partitionStatus->SinkStatuses.emplace(sinkId, std::move(sinkStatus));
+                }
+            }
+        }
+        status->PartitionStatus = std::move(partitionStatus);
     }
 
     for (const auto& [partName, partState] : Tracer_->GetPartStates()) {
@@ -860,22 +888,9 @@ bool TUniversalComputationBase::UpdateStatus(
         RunIteration_);
 
     auto inputLimits = GetExtraInputLimits();
+    InputBlockedTimeAccountant_.FillShares(&inputLimits);
 
-    const auto outputStoreCountAndByteSize = OutputStore_->GetCountAndByteSizes();
     THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> outputLimits;
-    for (const auto& streamId : GetSpec()->OutputStreamIds) {
-        auto [count, byteSize] = GetOrCrash(outputStoreCountAndByteSize, streamId);
-        {
-            auto& entityLimitStatus = outputLimits[OutputStoreBytesLimitType][streamId];
-            entityLimitStatus.Limit = GetDynamicSpec()->OutputStoreByteSizeLimit;
-            entityLimitStatus.Used = byteSize;
-        }
-        {
-            auto& entityLimitStatus = outputLimits[OutputStoreCountLimitType][streamId];
-            entityLimitStatus.Limit = GetDynamicSpec()->OutputStoreCountLimit;
-            entityLimitStatus.Used = count;
-        }
-    }
     BlockedTimeAccountant_.FillShares(&outputLimits);
     {
         auto guard = Guard(LimitsLock_);
@@ -884,6 +899,33 @@ bool TUniversalComputationBase::UpdateStatus(
     }
 
     return isFinished;
+}
+
+void TUniversalComputationBase::ObserveKeyCountInput(
+    const std::vector<TInputMessageConstPtr>& messages,
+    const std::vector<TInputTimerConstPtr>& timers,
+    const std::vector<TInputVisitConstPtr>& visits)
+{
+    const auto& config = GetParameters()->KeyCountPartitioning;
+    if (!config->Enable) {
+        return;
+    }
+    const auto now = TInstant::Now();
+    for (const auto& message : messages) {
+        KeyCountObserver_.ObserveKey(message->Key, now);
+    }
+    for (const auto& timer : timers) {
+        KeyCountObserver_.ObserveKey(timer->Key, now);
+    }
+    for (const auto& visit : visits) {
+        KeyCountObserver_.ObserveKey(visit->Key, now);
+    }
+    if (KeyCountObserver_.GetKeyCount() > config->MaxKeysPerPartition) {
+        THROW_ERROR_EXCEPTION(EErrorCode::PartitionKeyLimitExceeded,
+            "Partition encountered more keys than its configured limit")
+            .With("key_count", KeyCountObserver_.GetKeyCount())
+            .With("max_keys_per_partition", config->MaxKeysPerPartition);
+    }
 }
 
 THashMap<TStreamId, TKeyVisitorPtr> TUniversalComputationBase::CreateKeyVisitors() const
@@ -905,7 +947,6 @@ THashMap<TStreamId, TKeyVisitorPtr> TUniversalComputationBase::CreateKeyVisitors
     tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
 
     auto keyStatesDynamicSpec = New<TDynamicTableRequestSpec>();
-    auto keyStates = New<NTables::TKeyStates>(tableContext, keyStatesDynamicSpec);
     auto stateTable = New<NTables::TKeyVisitorStates>(tableContext, keyStatesDynamicSpec);
 
     const auto partitionRange = TKeyRange{
@@ -920,8 +961,14 @@ THashMap<TStreamId, TKeyVisitorPtr> TUniversalComputationBase::CreateKeyVisitors
         context->StreamId = streamId;
         context->Spec = streamSpec;
         context->PartitionRange = partitionRange;
-        context->KeyStates = keyStates;
         context->StateManager = StateManager_;
+        if (streamSpec->TimeFilter) {
+            auto watchedStreams = GetSpec()->InputStreamIds;
+            for (const auto& [sourceStreamId, sourceSpec] : GetSpec()->SourceStreams) {
+                watchedStreams.insert(sourceStreamId);
+            }
+            context->TimeFilterCondition = BuildTimerTriggerCondition(*streamSpec->TimeFilter, watchedStreams);
+        }
         context->KeyVisitorStates = stateTable;
         context->TimeProvider = GetTimeProvider();
         context->SerializedInvoker = GetContext()->SerializedInvoker;
@@ -956,6 +1003,13 @@ TJobStateManagerPtr TUniversalComputationBase::CreateStateManager() const
     managerContext->ComputationId = GetContext()->Partition->ComputationId;
     managerContext->PartitionId = GetContext()->Partition->PartitionId;
     managerContext->StateCache = GetContext()->JobStateCache;
+    managerContext->EpochUniqueSeqNoProvider = [weakThis = MakeWeak(this)] {
+        auto computation = weakThis.Lock();
+
+        THROW_ERROR_EXCEPTION_UNLESS(computation, "Cannot sync state after computation destruction");
+
+        return computation->GetEpochUniqueSeqNo();
+    };
     managerContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
     managerContext->Logger = Logger;
     managerContext->Profiler = GetContext()->Profiler;
@@ -1011,8 +1065,8 @@ ISourcePtr TUniversalComputationBase::CreateActiveSource()
         context->TimeProvider = GetTimeProvider();
         auto dynamicSourceContext = New<TDynamicSourceContext>();
         dynamicSourceContext->DynamicSourceSpec = GetPatchedDynamicSourceSpec(GetDynamicSpec(), *ActiveSourceStreamId_);
-        dynamicSourceContext->DynamicPartitionSpec = GetDynamicPartitionSpec()->ActiveSource;
-        dynamicSourceContext->AvailabilityGroupUnavailable = GetDynamicPartitionSpec()->AvailabilityGroupUnavailable;
+        dynamicSourceContext->DynamicPartitionSpec = GetDynamicContext()->DynamicPartitionSpec->ActiveSource;
+        dynamicSourceContext->AvailabilityGroupUnavailable = GetDynamicContext()->DynamicPartitionSpec->AvailabilityGroupUnavailable;
         return TRegistry::Get()->CreateSource(context, dynamicSourceContext);
     }
     return nullptr;
@@ -1067,7 +1121,7 @@ ITimerStorePtr TUniversalComputationBase::CreateTimerStore()
     context->WatermarkPercentileSpec = GetSpec()->WatermarkStrategy->WatermarkPercentile;
     {
         auto tableContext = New<NTables::TContext>();
-        tableContext->Client = GetRetryableClient()->WithErrorComponent("timers");
+        tableContext->Client = GetRetryableClient()->WithErrorComponent("/timers");
         tableContext->PipelinePath = GetContext()->PipelinePath;
         tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
         tableContext->Logger = Logger;
@@ -1075,9 +1129,39 @@ ITimerStorePtr TUniversalComputationBase::CreateTimerStore()
         tableContext->Tag = Format("%s:timers", GetContext()->Partition->ComputationId);
         context->TimersTable = New<NTables::TTimers>(tableContext, New<TDynamicTableRequestSpec>());
     }
+    context->Backend = GetSpec()->TimerStoreBackend;
+    context->TransactionManager = GetTransactionManager();
+    // The in-memory backend needs the page tables only to take back the pages of a former
+    // paged backend, and only a worker knows whether the pipeline has them.
+    if (context->Backend == ETimerStoreBackend::Paged || (GetContext()->TimerPageCatalogue && !context->TimerSpecs.empty())) {
+        auto tableContext = New<NTables::TContext>();
+        tableContext->Client = GetRetryableClient()->WithErrorComponent("/timer_pages");
+        tableContext->PipelinePath = GetContext()->PipelinePath;
+        tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
+        tableContext->Logger = Logger;
+        tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
+        tableContext->Tag = Format("%s:timer_pages", GetContext()->Partition->ComputationId);
+        context->TimerPageSize = static_cast<i64>(GetSpec()->TimerPageSize);
+        context->TimerPagesTable = New<NTables::TTimerPages>(tableContext, New<TDynamicTableRequestSpec>());
+        context->PageCatalogue = StaticPointerCast<TTimerPageCatalogue>(GetContext()->TimerPageCatalogue);
+        context->TimeProvider = GetTimeProvider();
+        if (!context->PageCatalogue) {
+            // Outside a worker job there is no shared catalogue; a private one serves this store.
+            auto client = tableContext->Client;
+            context->PageCatalogue = New<TTimerPageCatalogue>(
+                context->TimerPagesTable,
+                [client] {
+                    return client->StartTransaction(NTransactionClient::ETransactionType::Tablet);
+                },
+                GetContext()->PoolInvoker,
+                Logger,
+                GetContext()->Profiler);
+        }
+    }
     auto dynamicTimerStoreContext = New<TDynamicTimerStoreContext>();
     dynamicTimerStoreContext->DynamicTimerStoreSpec = GetDynamicSpec()->TimerStore;
     dynamicTimerStoreContext->Draining = GetDynamicSpec()->Draining;
+    dynamicTimerStoreContext->MaxRowsPerBatch = GetDynamicSpec()->MaxRowsPerBatch;
     return NFlow::CreateTimerStore(context, std::move(dynamicTimerStoreContext));
 }
 
@@ -1088,7 +1172,7 @@ IOutputStorePtr TUniversalComputationBase::CreateOutputStore()
 
     auto createTableContext = [&] (TStringBuf tableName) {
         auto tableContext = New<NTables::TContext>();
-        tableContext->Client = GetRetryableClient()->WithErrorComponent("output_messages");
+        tableContext->Client = GetRetryableClient()->WithErrorComponent("/output_messages");
         tableContext->PipelinePath = GetContext()->PipelinePath;
         tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
         tableContext->Logger = Logger;
@@ -1174,13 +1258,18 @@ TSystemTimestamp TUniversalComputationBase::GetEpochWatermark(const TStreamId& s
 }
 
 THashMap<TStreamId, TInflightStreamTraverseDataPtr> TUniversalComputationBase::BuildInflights(
-    const IComputationRunContextPtr& context) const
+    const IComputationRunContextPtr& context,
+    TSystemTimestamp now) const
 {
     const auto emptyStream = New<TInflightStreamTraverseData>();
     emptyStream->Empty = true;
     emptyStream->Suspended = true;
     emptyStream->InflightMetrics->Count = 0;
     emptyStream->InflightMetrics->ByteSize = 0;
+    emptyStream->InflightMetrics->ReadyCount = 0;
+    emptyStream->InflightMetrics->ReadyByteSize = 0;
+    emptyStream->InflightMetrics->OfferedCountPerSec = 0;
+    emptyStream->InflightMetrics->OfferedBytesPerSec = 0;
 
     THashMap<TStreamId, TInflightStreamTraverseDataPtr> inflights;
     if (TimerStore_) {
@@ -1191,6 +1280,14 @@ THashMap<TStreamId, TInflightStreamTraverseDataPtr> TUniversalComputationBase::B
         for (const auto& streamId : GetKeys(GetSpec()->TimerStreams)) {
             inflights[streamId] = CloneYsonStruct(emptyStream);
         }
+    }
+    // A result of an async processor is ready work of the stream of its root timer; the held root timer
+    // is already counted.
+    for (const auto& [streamId, ready] : AsyncProcessorManager_->GetReadyByRootStream()) {
+        auto& metrics = *GetOrCrash(inflights, streamId)->InflightMetrics;
+        metrics.ReadyCount = metrics.ReadyCount.value_or(0) + ready.Count;
+        metrics.ReadyByteSize = metrics.ReadyByteSize.value_or(0) + ready.ByteSize;
+        metrics.ByteSize = metrics.ByteSize.value_or(0) + ready.ByteSize;
     }
 
     // Materialize source / source-substitute inflights first so we can hand the
@@ -1219,7 +1316,7 @@ THashMap<TStreamId, TInflightStreamTraverseDataPtr> TUniversalComputationBase::B
         }
     }
     for (const auto& [streamId, visitor] : KeyVisitors_) {
-        for (const auto& [innerStreamId, inflight] : visitor->BuildInflight()) {
+        for (const auto& [innerStreamId, inflight] : visitor->BuildInflight(now)) {
             inflights[innerStreamId] = inflight;
         }
     }
@@ -1238,6 +1335,18 @@ THashMap<TStreamId, TInflightStreamTraverseDataPtr> TUniversalComputationBase::B
     } else {
         for (const auto& streamId : GetSpec()->OutputStreamIds) {
             inflights[streamId] = CloneYsonStruct(emptyStream);
+        }
+    }
+
+    for (const auto& [_, sink] : Sinks_) {
+        for (const auto& [streamId, sinkInflight] : sink->BuildInflight()) {
+            auto it = inflights.find(streamId);
+            if (it == inflights.end()) {
+                inflights[streamId] = sinkInflight;
+            } else {
+                // Sink snapshots may omit historical rates reported by the output store.
+                it->second = MergeInflightTraverseData({it->second, sinkInflight}, /*allowPartial*/ true);
+            }
         }
     }
 
@@ -1411,12 +1520,7 @@ TUniversalComputationBase::TRunIterationGuard TUniversalComputationBase::StartRu
     if (auto orderedSource = DynamicPointerCast<IOrderedSource>(ActiveSource_)) {
         sourceTimestamp = orderedSource->GetReadAlignmentTimestamp();
     }
-    auto priority = std::min(context->GetInputStabilizedEventTimestamp(), sourceTimestamp);
-    // InfinitySystemTimestamp means we don't have any information yet.
-    // So it's better to have top priority to get at least some data to process.
-    if (priority == InfinitySystemTimestamp) {
-        priority = ZeroSystemTimestamp;
-    }
+    auto priority = ComputeThrottlerPriority(context->GetInputOrderingKey(), sourceTimestamp);
     GetThrottlerFactory()->SetPriority(priority.Underlying());
 
     auto epochTraceContext = Tracer_->StartEpochTraceContext(++RunIteration_);
@@ -1439,11 +1543,16 @@ TUniversalComputationBase::TRunIterationGuard TUniversalComputationBase::StartRu
     }));
     // Apply pending state before any computation in this iteration.
     ApplyPendingStates();
+    for (const auto& [_, visitor] : KeyVisitors_) {
+        visitor->UpdateWatermarkState(GetWatermarkState());
+    }
     // Drop the previous epoch's number: a loop that mints none must not leak a stale one
     // into user code through IRuntimeContext.
     EpochUniqueSeqNo_.reset();
 
     if (TimerStore_) {
+        // The pages due next are read before the watermark fires them.
+        WaitFor(TimerStore_->Preload()).ThrowOnError();
         TimerStore_->UpdateWatermarkState(GetWatermarkState());
     }
     for (const auto& [_, sink] : Sinks_) {
@@ -1463,11 +1572,12 @@ TUniversalComputationBase::TRunIterationGuard TUniversalComputationBase::StartRu
 void TUniversalComputationBase::ThrottleInputBatch(
     const std::vector<TInputMessageConstPtr>& messages,
     const std::vector<TInputTimerConstPtr>& timers,
-    const std::vector<TInputVisitConstPtr>& visits)
+    const std::vector<TInputVisitConstPtr>& visits,
+    const TBatchStatistics& otherInputs)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
 
-    if (messages.empty() && timers.empty() && visits.empty()) {
+    if (messages.empty() && timers.empty() && visits.empty() && otherInputs.Count == 0) {
         return;
     }
 
@@ -1482,11 +1592,11 @@ void TUniversalComputationBase::ThrottleInputBatch(
 
     std::vector<TFuture<void>> futures;
     if (rowsThrottlerId) {
-        i64 size = std::ssize(messages) + std::ssize(timers) + std::ssize(visits);
+        i64 size = std::ssize(messages) + std::ssize(timers) + std::ssize(visits) + otherInputs.Count;
         futures.push_back(GetThrottlerOrThrow(*rowsThrottlerId)->Throttle(size));
     }
     if (bytesThrottlerId) {
-        i64 totalBytes = 0;
+        i64 totalBytes = otherInputs.ByteSize;
         for (const auto& input : messages) {
             totalBytes += input->ByteSize;
         }
@@ -1533,6 +1643,13 @@ void TUniversalComputationBase::Commit(
     });
     std::vector<IRetryableTransactionPtr> asyncEraseTransactions;
     {
+        TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("PreSyncFlush"));
+        for (const auto& [_, sink] : Sinks_) {
+            sink->PreSyncFlush();
+        }
+        DrainDistributedOutputs(context);
+    }
+    {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("FinalizeTransaction"));
         if (ActiveSource_) {
             ActiveSource_->Sync();
@@ -1552,10 +1669,17 @@ void TUniversalComputationBase::Commit(
         }
         RefreshBufferWarmupState();
         StateManager_->Sync(transaction);
+        // Drop this compatibility erase only after old workers and rollback releases
+        // can no longer recreate the legacy key and all persisted legacy rows are gone.
+        // Discarding the old sizing estimates intentionally allows a cold start.
+        if (LegacyBufferWarmupCleanupPending_) {
+            StateManager_->ErasePartitionState(transaction, LegacyBufferWarmupStateName);
+        }
     }
     {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Commit"));
         WaitFor(GetTransactionManager()->CommitTransaction(transaction)).ThrowOnError();
+        LegacyBufferWarmupCleanupPending_ = false;
         committed = true;
     }
     {
@@ -1600,6 +1724,13 @@ void TUniversalComputationBase::NoteNonEmptyRunIteration()
 void TUniversalComputationBase::FinishRunIteration()
 {
     TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Finish"));
+    const bool gracefulShutdown = GetDynamicContext()->DynamicPartitionSpec->FinishAfterCurrentEpoch;
+    if (gracefulShutdown) {
+        // Cleanup clears the sinks first, so a late shutdown signal reaches none.
+        for (const auto& [_, sink] : Sinks_) {
+            sink->BeforeGracefulShutdown();
+        }
+    }
     CurrentRunIterationPromise_.Set();
     CurrentRunIterationPromise_ = {};
     YT_TLOG_INFO("Run iteration finished");
@@ -1608,22 +1739,21 @@ void TUniversalComputationBase::FinishRunIteration()
     // the current iteration's commit is already done, exit the run loop via
     // a typed exception so the controller can distinguish this from a real
     // partition completion in job feedback.
-    if (GetDynamicContext()->DynamicPartitionSpec->FinishAfterCurrentEpoch) {
+    if (gracefulShutdown) {
         THROW_ERROR_EXCEPTION(
             EErrorCode::GracefulShutdown,
             "Job finished by graceful shutdown signal");
     }
 }
 
-TUniversalComputationBase::TCheckOutputLimitsResult TUniversalComputationBase::CheckOutputLimits(
-    const TDynamicComputationSpecPtr& dynamicSpec,
-    const IComputation::TDynamicPartitionSpecPtr& dynamicPartitionSpec)
+TUniversalComputationBase::TCheckOutputLimitsResult TUniversalComputationBase::CheckOutputLimits(const TDynamicComputationSpecPtr& dynamicSpec)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
 
     NTracing::TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Accounting"));
     YT_VERIFY(GetContext()->PartitionBufferState);
 
+    const auto partitionSpec = GetDynamicContext()->DynamicPartitionSpec;
     std::vector<TBlockedTimeAccountant::TBlockedLimit> blockedLimits;
 
     if (ActiveSource_) {
@@ -1648,10 +1778,9 @@ TUniversalComputationBase::TCheckOutputLimitsResult TUniversalComputationBase::C
 
     TCheckOutputLimitsResult result;
     THashSet<TStreamId> allowedOutputStreams(GetSpec()->OutputStreamIds.size());
-    const auto outputStoreCountAndByteSize = OutputStore_->GetCountAndByteSizes();
     const auto streamsAllowedByLimits = GetStreamsWithinLimits(GetContext()->PartitionBufferState->GetOutputStreamLimitUsageStates());
     for (const auto& streamId : GetSpec()->OutputStreamIds) {
-        if (dynamicPartitionSpec && dynamicPartitionSpec->BlockedOutputStreams.contains(streamId)) {
+        if (partitionSpec->BlockedOutputStreams.contains(streamId)) {
             result.BlockedByController = true;
             blockedLimits.push_back({ControllerLimitType, streamId});
             YT_TLOG_INFO(
@@ -1667,37 +1796,53 @@ TUniversalComputationBase::TCheckOutputLimitsResult TUniversalComputationBase::C
                 .With("StreamId", streamId);
             continue;
         }
-        auto [count, byteSize] = outputStoreCountAndByteSize.at(streamId);
-        if (count >= dynamicSpec->OutputStoreCountLimit ||
-            byteSize >= dynamicSpec->OutputStoreByteSizeLimit)
-        {
-            result.OutputStoreOverflow = true;
-            auto limitType = byteSize >= dynamicSpec->OutputStoreByteSizeLimit
-                ? OutputStoreBytesLimitType
-                : OutputStoreCountLimitType;
-            blockedLimits.push_back({limitType, streamId});
-            YT_TLOG_INFO("Output store is full for stream")
-                .With("StreamId", streamId)
-                .With("Count", count)
-                .With("CountLimit", dynamicSpec->OutputStoreCountLimit)
-                .With("ByteSize", byteSize)
-                .With("ByteSizeLimit", dynamicSpec->OutputStoreByteSizeLimit);
-            continue;
-        }
         allowedOutputStreams.insert(streamId);
     }
-    BlockedTimeAccountant_.Account(TInstant::Now(), dynamicSpec->BlockedTimeWindow, blockedLimits);
 
     result.AllowedInputStreams = ComputeAllowedInputStreams(allowedOutputStreams, GetSpec());
+
+    AsyncProcessorManager_->Reconfigure(dynamicSpec->AsyncProcessors);
+    const auto saturatedProcessors = AsyncProcessorManager_->GetSaturatedProcessors();
+    std::vector<std::string> saturatedLimitTypes;
+    saturatedLimitTypes.reserve(saturatedProcessors.size());
+    for (const auto& processor : saturatedProcessors) {
+        saturatedLimitTypes.push_back(MakeAsyncProcessorLimitType(processor));
+    }
+    // A swift stream that an output holds back is not charged to the async processors.
+    std::vector<TBlockedTimeAccountant::TBlockedLimit> blockedInputLimits;
+    for (const auto& [streamId, timerSpec] : GetSpec()->TimerStreams) {
+        if (!timerSpec->Swift || !result.AllowedInputStreams.contains(streamId)) {
+            continue;
+        }
+        result.AllowedRootTimerStreams.insert(streamId);
+        if (saturatedProcessors.empty()) {
+            continue;
+        }
+        // New swift timers wait while the async processors are saturated; the spec validation keeps a swift
+        // stream alone in its timer group.
+        result.AllowedInputStreams.erase(streamId);
+        for (const auto& limitType : saturatedLimitTypes) {
+            blockedInputLimits.push_back({limitType, streamId});
+        }
+        YT_TLOG_INFO("Swift timer stream waits for saturated async processors")
+            .With("StreamId", streamId)
+            .With("Processors", saturatedProcessors);
+    }
+
+    const auto now = TInstant::Now();
+    BlockedTimeAccountant_.Account(now, dynamicSpec->BlockedTimeWindow, blockedLimits);
+    InputBlockedTimeAccountant_.Account(now, dynamicSpec->BlockedTimeWindow, blockedInputLimits);
     return result;
 }
 
 void TUniversalComputationBase::RegisterResults(
     const IInputContextPtr& inputs,
     TLineageDelta lineageDelta,
-    THashMap<TStreamId, TBatchStatistics> skipped)
+    THashMap<TStreamId, TBatchStatistics> skipped,
+    const TBatchStatistics& otherInputs)
 {
     auto statistics = AddLineageInputs(&lineageDelta, GetSpec(), *inputs, std::move(skipped));
+    statistics += otherInputs;
     ProcessingObservationAccumulator_.AddInputs(statistics.Count, statistics.ByteSize);
     if (const auto& tracker = GetContext()->JobLineageTracker) {
         tracker->Add(std::move(lineageDelta));
@@ -1709,11 +1854,7 @@ void TUniversalComputationBase::WaitForBackoff(
     const TCheckOutputLimitsResult& outputLimitsCheckResult,
     bool emptyInput) const
 {
-    if (outputLimitsCheckResult.OutputStoreOverflow) {
-        TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.OutputStoreOverflow", EEpochPartKind::WaitingForOutput));
-        YT_TLOG_INFO("Output store overflow epoch");
-        TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
-    } else if (outputLimitsCheckResult.OutputBufferOverflow) {
+    if (outputLimitsCheckResult.OutputBufferOverflow) {
         TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.OutputBufferOverflow", EEpochPartKind::WaitingForOutput));
         YT_TLOG_INFO("Output buffer overflow epoch");
         TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
@@ -1732,11 +1873,11 @@ void TUniversalComputationBase::ValidateTimerStoreLimits(const TDynamicComputati
 {
     NTracing::TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Accounting"));
 
-    if (TimerStore_->GetCount() > dynamicSpec->TimerStoreCountLimit) {
-        THROW_ERROR_EXCEPTION(EErrorCode::TimerStoreLimitExceeded, "Too much timers in memory: count %v, limit %v", TimerStore_->GetCount(), dynamicSpec->TimerStoreCountLimit);
+    if (TimerStore_->GetInMemoryCount() > dynamicSpec->TimerStoreCountLimit) {
+        THROW_ERROR_EXCEPTION(EErrorCode::TimerStoreLimitExceeded, "Too much timers in memory: count %v, limit %v", TimerStore_->GetInMemoryCount(), dynamicSpec->TimerStoreCountLimit);
     }
-    if (TimerStore_->GetByteSize() > dynamicSpec->TimerStoreByteSizeLimit) {
-        THROW_ERROR_EXCEPTION(EErrorCode::TimerStoreLimitExceeded, "Too much timers in memory: byte size %v, limit %v", TimerStore_->GetByteSize(), dynamicSpec->TimerStoreByteSizeLimit);
+    if (TimerStore_->GetInMemoryByteSize() > dynamicSpec->TimerStoreByteSizeLimit) {
+        THROW_ERROR_EXCEPTION(EErrorCode::TimerStoreLimitExceeded, "Too much timers in memory: byte size %v, limit %v", TimerStore_->GetInMemoryByteSize(), dynamicSpec->TimerStoreByteSizeLimit);
     }
 }
 
@@ -1801,10 +1942,13 @@ void TUniversalComputationBase::InitSinks()
         context->StatusProfiler = context->StatusProfiler->WithPrefix(Format("/sinks/%v", sinkId));
         context->Logger = context->Logger.WithTag("SinkId", sinkId);
         context->SinkSpec = sinkSpec;
+        context->JobGeneration = GetContext()->Job->Generation;
 
         auto dynamicSinkContext = New<TDynamicSinkContext>();
         dynamicSinkContext->DynamicSinkSpec = GetOrDefault(dynamicSpec->Sinks, sinkId, New<TDynamicSinkSpec>());
+        dynamicSinkContext->DynamicComputationSpec = dynamicSpec;
         auto sink = TRegistry::Get()->CreateSink(context, dynamicSinkContext);
+        EmplaceOrCrash(Sinks_, sinkId, sink);
         sink->UpdateWatermarkState(GetWatermarkState());
 
         const auto stateName = Format("sinks/%v", sinkId);
@@ -1814,8 +1958,24 @@ void TUniversalComputationBase::InitSinks()
         } else {
             sink->Init(initContext->AsPartition()->WithPrefix(stateName));
         }
-        EmplaceOrCrash(Sinks_, sinkId, std::move(sink));
     }
+    SinkSnapshot_.Store(New<TSinkSnapshot>(Sinks_));
+}
+
+TUniversalComputationBase::TSinkSnapshot::TSinkSnapshot(THashMap<TSinkId, ISinkPtr> sinks)
+    : Sinks(std::move(sinks))
+{ }
+
+bool TUniversalComputationBase::HasSinkInflight() const
+{
+    for (const auto& [_, sink] : Sinks_) {
+        for (const auto& [_, inflight] : sink->BuildInflight()) {
+            if (!inflight->Empty) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void TUniversalComputationBase::InitBufferWarmupState()
@@ -1835,7 +1995,7 @@ void TUniversalComputationBase::InitBufferWarmupState()
     // block the partition, it just means a cold start.
     try {
         BufferWarmupState_ = WaitFor(StateManager_->CreatePartitionMutableStateProvider(
-            "__buffer_warmup",
+            BufferWarmupStateName,
             [] () -> IStateHolderPtr {
                 return New<TYsonSerializableStateHolder<TPartitionBufferWarmup>>();
             }))
@@ -1884,10 +2044,21 @@ void TUniversalComputationBase::Run(const IComputationRunContextPtr& context)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(GetContext()->SerializedInvoker);
 
+    auto clearStateOwnersGuard = Finally([this] {
+        ClearStateOwners();
+    });
+    // The tasks end with the job: a replacement job fires their root timers again.
+    auto stopAsyncProcessorsGuard = Finally([this] {
+        AsyncProcessorManager_->Stop();
+    });
+
     YT_TLOG_INFO("Starting execution");
     auto initTraceContextGuard = TTraceContextGuard(Tracer_->CreateInitTraceContext());
 
     ApplyPendingStates();
+    for (const auto& [_, visitor] : KeyVisitors_) {
+        visitor->UpdateWatermarkState(GetWatermarkState());
+    }
     InitSinks();
     DoPrepare(context);
     InitBufferWarmupState();
@@ -1906,15 +2077,13 @@ void TUniversalComputationBase::Run(const IComputationRunContextPtr& context)
         .With("FinishedPartitionState", ConvertToYsonString(GetPartitionState(), NYson::EYsonFormat::Text));
 }
 
-void TUniversalComputationBase::DoInterrupt(const IComputationRunContextPtr& context, NTracing::TTraceContextGuard&& initTraceContextGuard)
+void TUniversalComputationBase::DrainOutputMessages(const IComputationRunContextPtr& context, NTracing::TTraceContextGuard&& initTraceContextGuard)
 {
-    YT_TLOG_INFO("Started DoInterrupt");
-
     bool isFinished = true;
     {
         auto iterGuard = StartRunIteration(context);
         const auto [now, uniqueSeqNo] = GenerateGlobalUniqueSeqNo();
-        isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, BuildInflights(context));
+        isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, BuildInflights(context, now));
         FinishRunIteration();
     }
 
@@ -1930,14 +2099,18 @@ void TUniversalComputationBase::DoInterrupt(const IComputationRunContextPtr& con
         auto tx = PrepareTransaction(context);
         Commit(context, tx);
 
-        isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, BuildInflights(context));
+        isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, BuildInflights(context, now));
         FinishRunIteration();
-        TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.InterruptedPartitionOutputMessages", EEpochPartKind::Waiting));
+        TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.DrainingPartitionOutputMessages", EEpochPartKind::Waiting));
         TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
     }
+}
 
+void TUniversalComputationBase::DoInterrupt(const IComputationRunContextPtr& context, NTracing::TTraceContextGuard&& initTraceContextGuard)
+{
+    YT_TLOG_INFO("Started DoInterrupt");
+    DrainOutputMessages(context, std::move(initTraceContextGuard));
     DoCleanup(context, /*eraseOwnedState*/ false);
-
     YT_TLOG_INFO("Completed DoInterrupt");
 }
 
@@ -1949,36 +2122,11 @@ bool TUniversalComputationBase::HasPersistedKeyedOutput() const
 void TUniversalComputationBase::DoComplete(const IComputationRunContextPtr& context, NTracing::TTraceContextGuard&& initTraceContextGuard)
 {
     YT_TLOG_INFO("Started DoComplete");
-
-    if (HasPersistedKeyedOutput()) {
-        bool isFinished = true;
-        {
-            auto iterGuard = StartRunIteration(context);
-            const auto [now, uniqueSeqNo] = GenerateGlobalUniqueSeqNo();
-            isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, BuildInflights(context));
-            FinishRunIteration();
-        }
-
-        initTraceContextGuard.Release();
-
-        while (!isFinished) {
-            auto iterGuard = StartRunIteration(context);
-            auto dynamicSpec = GetDynamicSpec();
-
-            const auto [now, uniqueSeqNo] = GenerateGlobalUniqueSeqNo();
-
-            auto tx = PrepareTransaction(context);
-            Commit(context, tx);
-
-            isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, BuildInflights(context));
-            FinishRunIteration();
-            TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Distribute.CompletingPartitionOutputMessages", EEpochPartKind::Waiting));
-            TDelayedExecutor::WaitForDuration(dynamicSpec->EmptyBatchBackoff);
-        }
+    if (HasPersistedKeyedOutput() || HasSinkInflight()) {
+        DrainOutputMessages(context, std::move(initTraceContextGuard));
     } else {
         initTraceContextGuard.Release();
     }
-
     DoCleanup(context, /*eraseOwnedState*/ true);
     YT_TLOG_INFO("Completed DoComplete");
 }
@@ -1991,7 +2139,7 @@ void TUniversalComputationBase::DoCleanup(const IComputationRunContextPtr& conte
     auto iterGuard = StartRunIteration(context);
     TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Cleanup"));
     auto tableContext = New<NTables::TContext>();
-    tableContext->Client = GetRetryableClient()->WithErrorComponent("cleanup");
+    tableContext->Client = GetRetryableClient()->WithErrorComponent("/cleanup");
     tableContext->PipelinePath = GetContext()->PipelinePath;
     tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
     tableContext->Logger = GetContext()->Logger;
@@ -2054,6 +2202,10 @@ void TUniversalComputationBase::DoCleanup(const IComputationRunContextPtr& conte
 
 void TUniversalComputationBase::ClearStateOwners()
 {
+    SinkSnapshot_.Store(nullptr);
+    for (const auto& [_, sink] : Sinks_) {
+        sink->Terminate();
+    }
     Sinks_.clear();
     BufferWarmupState_.Reset();
     StateManager_->Clear();
@@ -2077,6 +2229,29 @@ ISinkPtr TUniversalComputationBase::GetSink(const TSinkId& sinkId) const
     return GetOrCrash(Sinks_, sinkId);
 }
 
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::vector<std::string> GetSweptJoinerNames(const TKeyVisitorStreamSpec& streamSpec)
+{
+    std::vector<std::string> names;
+    for (const auto* list : {&streamSpec.ExternalNames, &streamSpec.WeakExternalNames}) {
+        if (*list) {
+            names.insert(names.end(), (*list)->begin(), (*list)->end());
+        }
+    }
+    return names;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 THashMap<std::string, THashSet<TKey>> TUniversalComputationBase::CollectVisitorDrivenJoinerKeys(
     const IInputContextPtr& inputContext) const
 {
@@ -2086,10 +2261,7 @@ THashMap<std::string, THashSet<TKey>> TUniversalComputationBase::CollectVisitorD
     const auto& joiners = StateManager_->GetExternalStateJoiners();
     THashMap<TStreamId, std::vector<std::string>> boundJoinersByStream;
     for (const auto& [streamId, streamSpec] : GetSpec()->KeyVisitorStreams) {
-        if (!streamSpec->ExternalNames) {
-            continue;
-        }
-        for (const auto& name : *streamSpec->ExternalNames) {
+        for (const auto& name : GetSweptJoinerNames(*streamSpec)) {
             auto it = joiners.find(name);
             if (it != joiners.end() && it->second->IsVisitorDriven()) {
                 boundJoinersByStream[streamId].push_back(name);
@@ -2116,10 +2288,7 @@ bool TUniversalComputationBase::ComputeHasVisitorDrivenJoiners() const
 {
     const auto& joiners = StateManager_->GetExternalStateJoiners();
     for (const auto& [streamId, streamSpec] : GetSpec()->KeyVisitorStreams) {
-        if (!streamSpec->ExternalNames) {
-            continue;
-        }
-        for (const auto& name : *streamSpec->ExternalNames) {
+        for (const auto& name : GetSweptJoinerNames(*streamSpec)) {
             auto it = joiners.find(name);
             if (it != joiners.end() && it->second->IsVisitorDriven()) {
                 return true;
@@ -2133,10 +2302,7 @@ void ValidateKeyVisitorJoinerBindings(const TComputationSpec& spec)
 {
     THashMap<std::string, TStreamId> bindingStream;
     for (const auto& [streamId, streamSpec] : spec.KeyVisitorStreams) {
-        if (!streamSpec->ExternalNames) {
-            continue;
-        }
-        for (const auto& name : *streamSpec->ExternalNames) {
+        for (const auto& name : GetSweptJoinerNames(*streamSpec)) {
             auto it = spec.ExternalStateJoiners.find(name);
             if (it == spec.ExternalStateJoiners.end()) {
                 continue;
@@ -2209,8 +2375,8 @@ auto TUniversalComputationBase::CreateStreamMessageCounters(const NProfiling::TP
     {
         auto streamProfiler = profiler.WithTag("stream_id", streamId.Underlying());
         counters[streamId] = TStreamMessageCounters{
-            .TotalMessages = streamProfiler.Counter("/total"),
-            .LateMessages = streamProfiler.Counter("/late"),
+            .TotalMessages = streamProfiler.WithMemOnly().Counter("/total"),
+            .LateMessages = streamProfiler.WithMemOnly().Counter("/late"),
         };
     }
     return counters;

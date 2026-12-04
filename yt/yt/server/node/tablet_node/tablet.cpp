@@ -1177,6 +1177,7 @@ void TTablet::Save(TSaveContext& context) const
     Save(context, CompressionDictionaryInfos_);
     Save(context, SmoothMovementData_);
     Save(context, CustomRuntimeData_);
+    ChunkProlongator_->Save(context);
 
     HunkLockManager_->Save(context);
 
@@ -1189,31 +1190,11 @@ void TTablet::Load(TLoadContext& context)
 
     Load(context, TableId_);
     Load(context, MountRevision_);
-
-    // COMPAT(alexelexa)
-    if (context.GetVersion() >= ETabletReign::AddTabletMountTime) {
-        Load(context, MountTime_);
-    }
-
+    Load(context, MountTime_);
     Load(context, TablePath_);
     Load(context, MasterAvenueEndpointId_);
     Load(context, State_);
-
-    // COMPAT(ifsmirnov)
-    if (context.GetVersion() >= ETabletReign::CancelTabletTransition ||
-        (context.GetVersion() < ETabletReign::Start_25_2 &&
-            context.GetVersion() >= ETabletReign::CancelTabletTransition_25_1))
-    {
-        Load(context, LastStableState_);
-    } else {
-        // If current state is stable, we're good. Otherwise we guess that
-        // the tablet was more likely mounted than frozen.
-        if (State_ == ETabletState::Frozen) {
-            LastStableState_ = ETabletState::Frozen;
-        } else {
-            LastStableState_ = ETabletState::Mounted;
-        }
-    }
+    Load(context, LastStableState_);
 
     TNonNullableIntrusivePtrSerializer<>::Load(context, TableSchema_);
     Load(context, Atomicity_);
@@ -1336,19 +1317,11 @@ void TTablet::Load(TLoadContext& context)
     Load(context, DynamicStoreIdPool_);
     Load(context, DynamicStoreIdRequested_);
 
-    // COMPAT(ifsmirnov)
-    if (context.GetVersion() >= ETabletReign::SmoothMovementDynamicStoreRead) {
-        Load(context, ReservedDynamicStoreIdCount_);
-    }
+    Load(context, ReservedDynamicStoreIdCount_);
 
     Load(context, SchemaId_);
 
-    // COMPAT(osidorkin)
-    if ((context.GetVersion() >= ETabletReign::ChaosReplicationEraIsPersistent) ||
-        (context.GetVersion() < ETabletReign::Start_25_2 &&
-            context.GetVersion() >= ETabletReign::ChaosReplicationEraIsPersistent_25_1)) {
-        RuntimeData_->ReplicationEra.store(Load<TReplicationEra>(context));
-    }
+    RuntimeData_->ReplicationEra.store(Load<TReplicationEra>(context));
 
     TRefCountedReplicationProgressPtr replicationProgress;
     TNullableIntrusivePtrSerializer<>::Load(context, replicationProgress);
@@ -1382,10 +1355,11 @@ void TTablet::Load(TLoadContext& context)
     }
 
     Load(context, SmoothMovementData_);
+    Load(context, CustomRuntimeData_);
 
-    // COMPAT(gryzlov-ad)
-    if (context.GetVersion() >= ETabletReign::AddTabletCustomRuntimeData) {
-        Load(context, CustomRuntimeData_);
+    // COMPAT(sabdenovch)
+    if (context.GetVersion() >= ETabletReign::DynamicTableChunkProlongation) {
+        ChunkProlongator_->Load(context);
     }
 
     HunkLockManager_->Load(context);
@@ -2110,8 +2084,10 @@ void TTablet::UpdateTotalRowCount()
 {
     if (StoreRowIndexMap_.empty()) {
         // COMPAT(ifsmirnov)
+        auto reign = GetCurrentMutationEffectiveReign();
         RuntimeData_->TotalRowCount =
-            GetCurrentMutationEffectiveReign() >= ETabletReign::FixTotalRowCountAfterFullTrim
+            reign >= ETabletReign::FixTotalRowCountAfterFullTrim ||
+            (reign >= ETabletReign::FixTotalRowCountAfterFullTrim_26_1 && reign < ETabletReign::Start_26_2)
                 ? GetTrimmedRowCount()
                 : 0;
     } else {
@@ -2371,6 +2347,23 @@ TTabletSnapshotPtr TTablet::BuildSnapshot(
     snapshot->TabletSizeMetrics = TabletSizeMetrics_;
 
     snapshot->OriginatorTablets = OriginatorTablets_;
+
+    if (slot && Settings_.MountConfig->EnableChunkProlongation) {
+        if (!StoreIdMap_.empty()) {
+            std::vector<TChunkId> snapshotChunkIds;
+            snapshotChunkIds.reserve(StoreIdMap_.size());
+            for (const auto& [_, store] : StoreIdMap_) {
+                if (store->IsChunk()) {
+                    snapshotChunkIds.push_back(store->AsChunk()->GetChunkId());
+                }
+            }
+
+            snapshot->ChunkProlongationGuard = std::make_unique<TChunkProlongationGuard>(
+                ChunkProlongator_,
+                slot->GetEpochAutomatonInvoker(),
+                std::move(snapshotChunkIds));
+        }
+    }
 
     return snapshot;
 }
@@ -3017,6 +3010,8 @@ void TTablet::PopulateReplicateTabletContentRequest(NProto::TReqReplicateTabletC
         entry->set_row_index(rowIndex);
     }
 
+    ChunkProlongator_->ToProto(request->mutable_prolonged_chunk_ids());
+
     if (auto transactionId = ChaosData()->PreparedAdvanceReplicationProgressTransactionId.Load()) {
         TError error("Tablet %v cannot be smoothy moved becase it has "
             "replication progress advance prepared by transaction %v",
@@ -3105,7 +3100,7 @@ void TTablet::LoadReplicatedContent(const NProto::TReqReplicateTabletContent* re
         if (TEnumTraits<EDynamicStoreIdReservationReason>::IsKnownValue(reason)) {
             ReservedDynamicStoreIdCount_[reason] = count;
         } else {
-            YT_TLOG_ALERT("Replicated content concains nonzero reserved dynamic store count with unknown reason")
+            YT_TLOG_ALERT("Replicated content contains nonzero reserved dynamic store count with unknown reason")
                 .With(GetLoggingTags())
                 .With("Reason", reason)
                 .With("Count", count);
@@ -3138,6 +3133,8 @@ void TTablet::LoadReplicatedContent(const NProto::TReqReplicateTabletContent* re
             entry.row_index());
     }
     ChaosData()->CurrentReplicationRowIndexes.Store(std::move(currentReplicationRowIndexes));
+
+    ChunkProlongator_->FromProto(request->prolonged_chunk_ids());
 }
 
 i64 TTablet::Lock(ETabletLockType lockType)
@@ -3605,6 +3602,13 @@ void TTablet::BuildOrchidYson(TFluentMap fluent) const
         .Item("retained_timestamp").Value(GetRetainedTimestamp())
         .Item("persistent_conflict_horizon_timestamp").Value(GetPersistentConflictHorizonTimestamp())
         .Item("transient_conflict_horizon_timestamp").Value(GetTransientConflictHorizonTimestamp())
+        .DoIf(
+            IsPhysicallySorted() && SerializationType_ == ETabletTransactionSerializationType::PerRow,
+            [&] (auto fluent) {
+                fluent
+                    .Item("serialization_state_keys_sample")
+                        .Value(storeManager->AsSorted()->GetSerializationStateKeysSample());
+            })
         .Item("last_periodic_rotation_time").Value(storeManager->GetLastPeriodicRotationTime())
         .Item("in_flight_user_mutation_count").Value(GetInFlightUserMutationCount())
         .Item("in_flight_replicator_mutation_count").Value(GetInFlightReplicatorMutationCount())
@@ -3765,7 +3769,12 @@ void TTablet::BuildOrchidYson(TFluentMap fluent) const
 
             fluent
                 .Item("min_eden_timestamp").Value(minEdenTimestamp);
-        });
+        })
+        .Item("prolonged_chunk_ids").DoListFor(
+            ChunkProlongator_->ProlongedChunks(),
+            [&] (TFluentList fluent, const TChunkId& chunkId) {
+                fluent.Item().Value(chunkId);
+            });
 }
 
 void TTablet::ResetRowCache(const ITabletSlotPtr& slot)
@@ -3788,6 +3797,8 @@ void TTablet::OnDynamicConfigChanged(
     for (const auto& [_, store] : StoreIdMap_) {
         store->OnDynamicConfigChanged(oldConfig, newConfig);
     }
+
+    HunkLockManager_->OnDynamicConfigChanged(oldConfig, newConfig);
 
     if (Settings_.MountConfig->ProfilingMode == EDynamicTableProfilingMode::Tag &&
         oldConfig->ProfilingTagExportMode != newConfig->ProfilingTagExportMode)

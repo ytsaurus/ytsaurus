@@ -10,19 +10,21 @@ COMMIT_SHA = $(COMMIT_SHA_FETCH)
 TODAY = $(shell date -u +%Y-%m-%d)
 IMAGE_TAG = $(TODAY)-$(COMMIT_SHA)
 
+BUILD_FLAGS = -r
+
 prepare-bin:
 	mkdir -p bin/
 
 .PHONY: build-hydra
 build-hydra: prepare-bin
 	rm -f hydra_persistence_uploader/bin/hydra_persistence_uploader
-	../../../ya make hydra_persistence_uploader/bin/ -r
+	../../../ya make $(BUILD_FLAGS) hydra_persistence_uploader/bin/
 	cp hydra_persistence_uploader/bin/hydra_persistence_uploader bin/hydra_persistence_uploader
 
 .PHONY: build-timbertruck
 build-timbertruck:
 	rm -f ../../admin/timbertruck/cmd/timbertruck_os/timbertruck_os
-	../../../ya make ../../admin/timbertruck/cmd/timbertruck_os/ -r
+	../../../ya make $(BUILD_FLAGS) ../../admin/timbertruck/cmd/timbertruck_os/
 	cp ../../admin/timbertruck/cmd/timbertruck_os/timbertruck_os bin/timbertruck_os
 
 .PHONY: docker-push

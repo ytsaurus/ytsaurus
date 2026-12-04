@@ -7,7 +7,7 @@ Source: [yt/yt/flow/library/cpp/common/registry-inl.h]({{source-root}}/yt/yt/flo
 || **Parameter** | **Description** ||
 || `finite` | **Type**: `bool`
 **Default value**: `false`
-Treat the source as finite: remember the number of messages in it on startup and transition the stream to the completed state after all those messages are read. ||
+Treat the source as finite: transition the stream to the completed state after reading all available messages. How the end of the data is determined depends on the connector. ||
 |#
 
 
@@ -21,6 +21,8 @@ Period for refreshing the source's auxiliary partition information. A connector 
 || `byte_size_alpha` | **Type**: `double`
 **Default value**: `0.05`
 Exponential smoothing coefficient for the average byte total and message count per offset: larger values make the estimate react to new data faster. ||
+|| `write_time_column` | **Type**: `std::optional<std::string>`
+Column to materialize the source write time of the message into, as `uint64` milliseconds. Required by the static table export. The column is not created unless the parameter is set. ||
 |#
 
 

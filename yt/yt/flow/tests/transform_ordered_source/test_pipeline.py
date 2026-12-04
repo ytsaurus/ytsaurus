@@ -223,6 +223,56 @@ class Test(FlowTestBase):
         for reduce_id in expected:
             assert actual[reduce_id] == expected[reduce_id], f"Ordered proto output mismatch in profile {reduce_id}"
 
+    @pytest.mark.authors(["pechatnov"])
+    @pytest.mark.parametrize("read_delays", [False, True], ids=["immediate", "read_delays"])
+    def test_output_system_timestamp(self, read_delays):
+        run_yt_sync("primary", self.work_yt_path, QUEUE_TABLET_COUNT)
+        self.write_input_data(event_end=2)
+
+        config = get_yson_config(PIPELINE_CONFIG_PATH)
+        source = config["spec"]["computations"]["EventTransform"]
+        source["computation_class_name"] = "NYT::NFlow::TProcessFunctionTransformOrderedSourceComputation"
+        source["processing_function"] = "NTest::TOutputTimestampProcessFunction"
+        config["spec"]["computations"]["Writer"]["computation_class_name"] = "NTest::TOutputTimestampVerifier"
+        output_schema = [{"name": "reduce_id", "type": "uint64"}, {"name": "event_id", "type": "int64"}]
+        config["spec"]["streams"]["sink_event"]["schema"] = output_schema
+        config["spec"]["streams"]["events"]["schema"] = output_schema + [
+            {"name": "output_system_timestamp", "type": "uint64"}
+        ]
+        if read_delays:
+            config["spec"]["computations"]["Clock"] = {
+                "computation_class_name": "NYT::NFlow::TSwiftPassthroughOrderedSourceComputation",
+                "output_stream_ids": ["clock"],
+                "source_streams": {"random": {"source_class_name": "NYT::NFlow::TRandomSource"}},
+            }
+            config["spec"]["streams"]["clock"] = {
+                "schema": [
+                    {"name": "key", "type": "string", "required": True},
+                    {"name": "data", "type": "string", "required": True},
+                ],
+            }
+            source["watermark_strategy"] = {"watermark_alignment": {"read_delays": {"clock": "1h"}}}
+
+        config_path = self.dump_config_to_log_dir(config, "output_system_timestamp_pipeline.yson")
+        pipeline_config_path = self.prepare_config(config_path, "EventTransform", self.proto_events_queue)
+        with self.start_flow_process_federation(
+            pipeline_binary_args={"--config": pipeline_config_path},
+            workers_count=1,
+            controllers_count=1,
+        ):
+            if read_delays:
+                self.wait_for_pipeline_error("output system timestamp is unavailable", timeout=120)
+            else:
+                self.wait_pipeline_state("completed", timeout=120)
+
+        rows = self.read_queue_in_order(self.proto_events_queue, "reduce_id, event_id")
+        if read_delays:
+            assert not rows
+        else:
+            assert sorted((int(row[b"reduce_id"]), int(row[b"event_id"])) for row in rows) == [
+                (reduce_id, event_id) for reduce_id in range(PROFILE_COUNT) for event_id in range(2)
+            ]
+
     @pytest.mark.authors(["blinkov"])
     def test_exactly_once_under_problems(self):
         run_yt_sync("primary", self.work_yt_path, QUEUE_TABLET_COUNT)
@@ -325,23 +375,16 @@ class Test(FlowTestBase):
             ), f"State double-apply/loss for profile {reduce_id}. Look into {diff_path}"
 
     def check_durable_state_matches_committed_offsets(self, computation_name, phase1_events):
-        rows = self.client.select_rows(
-            f"* from [{self.pipeline_path}/states]",
-            format=yt.wrapper.format.YsonFormat(encoding=None),
-        )
+        rows = self.read_internal_key_states(computation_name)
         offsets, states = {}, {}
         for row in rows:
-            if row[b"computation_id"].decode() != computation_name:
-                continue
-            name = row[b"name"].decode()
+            name = row["name"]
             if name == "/$active_source/v0":
-                tablet = int(row[b"key"][-1])
-                offsets[tablet] = offset_from_key_yson(row[b"state"].get(b"persisted_offset_exclusive_v2"))
+                tablet = int(row["key"][-1])
+                offsets[tablet] = offset_from_key_yson(row["state"].get("persisted_offset_exclusive_v2"))
             elif name == "/$state":
-                tablet = int(row[b"key"][-1])
-                states[tablet] = {
-                    int(profile.decode()): int(count) for profile, count in row[b"state"][b"counts"].items()
-                }
+                tablet = int(row["key"][-1])
+                states[tablet] = {int(profile): int(count) for profile, count in row["state"]["counts"].items()}
 
         assert sum(offsets.values()) > 0, "Sentinel fired but no partition has a committed offset"
         phase1_tablet_rows = tablet_rows(0, phase1_events)
@@ -391,6 +434,35 @@ class Test(FlowTestBase):
         self.run_state_pipeline_through_frontier_crash(
             pipeline_config_path, crash_sentinel_path, "CountingTransform", self.write_input_data
         )
+
+    @pytest.mark.authors(["pechatnov"])
+    def test_read_delays_reject_mutable_state(self):
+        run_yt_sync("primary", self.work_yt_path, QUEUE_TABLET_COUNT)
+
+        config = get_yson_config(STATE_PIPELINE_CONFIG_PATH)
+        config["spec"]["computations"]["Clock"] = {
+            "computation_class_name": "NYT::NFlow::TSwiftPassthroughOrderedSourceComputation",
+            "output_stream_ids": ["clock"],
+            "source_streams": {"random": {"source_class_name": "NYT::NFlow::TRandomSource"}},
+        }
+        config["spec"]["streams"]["clock"] = {
+            "schema": [
+                {"name": "key", "type": "string", "required": True},
+                {"name": "data", "type": "string", "required": True},
+            ],
+        }
+        config["spec"]["computations"]["CountingTransform"]["watermark_strategy"] = {
+            "watermark_alignment": {"read_delays": {"clock": "1h"}},
+        }
+        config_path = self.dump_config_to_log_dir(config, "read_delays_state_pipeline.yson")
+        pipeline_config_path = self.prepare_config(config_path, "CountingTransform", self.counts_queue)
+
+        with self.start_flow_process_federation(
+            pipeline_binary_args={"--config": pipeline_config_path},
+            workers_count=1,
+            controllers_count=1,
+        ):
+            self.wait_for_pipeline_error("does not support mutable state", timeout=120)
 
     @pytest.mark.authors(["blinkov"])
     def test_proto_state_exactly_once_under_worker_restarts(self):

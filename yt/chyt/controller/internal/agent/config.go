@@ -6,6 +6,7 @@ import (
 	"go.ytsaurus.tech/library/go/core/metrics"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
+	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yterrors"
 )
 
@@ -43,6 +44,8 @@ type Config struct {
 	// RobotUsername is the name of the robot from which all the operations are started.
 	// It is used to check permission to the pool during setting "pool" option.
 	RobotUsername string `yson:"robot_username"`
+
+	BaseACL []yt.ACE
 
 	// PassWorkerNumber is the number of workers used to process oplets.
 	PassWorkerNumber *int `yson:"pass_worker_number"`
@@ -309,6 +312,7 @@ func (c *Config) ApplyOverrides(o ConfigOverrides) Config {
 	applyOverride(&overridedCfg.MinOpletPassTimeout, o.MinOpletPassTimeout)
 	applyOverride(&overridedCfg.OpletPassTimeoutFactor, o.OpletPassTimeoutFactor)
 	applyOverride(&overridedCfg.HealthCheckerToleranceFactor, o.HealthCheckerToleranceFactor)
+	applyOverride(&overridedCfg.DefaultNetworkProject, o.DefaultNetworkProject)
 	applyOverride(&overridedCfg.JobCheckerConfig, o.JobCheckerConfig)
 
 	return overridedCfg
@@ -328,6 +332,8 @@ type ConfigOverrides struct {
 	OpletPassTimeoutFactor *float64 `yson:"oplet_pass_timeout_factor"`
 
 	HealthCheckerToleranceFactor *float64 `yson:"health_checker_tolerance_factor"`
+
+	DefaultNetworkProject *string `yson:"default_network_project"`
 
 	JobCheckerConfig *JobCheckerConfig `yson:"job_checker_config"`
 }

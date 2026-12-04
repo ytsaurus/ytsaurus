@@ -19,8 +19,9 @@ subdirectories; an archive is consulted only when a time window is given, and
 only the day subdirectories overlapping that window are searched.
 
 All times are interpreted exactly as `logslice` interprets them (server local
-time); the precise filtering is always delegated to `logslice` itself, so the
-in-script time handling only needs to be good enough to pick the right files.
+time). Ordinary service logs delegate precise filtering to `logslice`.
+For Cron job components, bounds select scheduled-hour files under /opt/cron/logs;
+complete job output is read without record-time filtering.
 """
 
 import argparse
@@ -65,7 +66,8 @@ COVERAGE_INCOMPLETE_EXIT = 4
 LOG_ROTATION_GAP_TOLERANCE = timedelta(minutes=1)
 STANDARD_LOG_TYPES = ("debug", "info", "error")
 YSON_LOG_TYPES = ("event_log", "gpu_event_log")
-LOG_TYPES = STANDARD_LOG_TYPES + ("access",) + YSON_LOG_TYPES
+IOTRACKER_LOG_TYPES = ("io_aggr", "io_raw")
+LOG_TYPES = STANDARD_LOG_TYPES + ("access",) + YSON_LOG_TYPES + IOTRACKER_LOG_TYPES
 LOG_TYPE_ALIASES = {"access.json": "access"}
 
 # Path of this script inside Arcadia, used both to locate the binary and to
@@ -136,12 +138,17 @@ def parse_log_types(value):
         if item not in LOG_TYPES:
             raise ValueError(
                 "unknown log type {!r}; expected debug, info, error, access, "
-                "access.json, event_log, gpu_event_log, a "
+                "access.json, event_log, gpu_event_log, io_aggr, io_raw, a "
                 "comma-separated combination, or all".format(item))
         if item not in result:
             result.append(item)
     if not result:
         raise ValueError("at least one log type is required")
+    if any(log_type in IOTRACKER_LOG_TYPES for log_type in result) and any(
+            log_type not in IOTRACKER_LOG_TYPES for log_type in result):
+        raise ValueError(
+            "io_aggr and io_raw cannot be combined with other types; "
+            "request them separately")
     # YSON merge keys are UTC; the other families use server-local wall time.
     if any(log_type in YSON_LOG_TYPES for log_type in result) and any(
             log_type not in YSON_LOG_TYPES for log_type in result):
@@ -160,9 +167,29 @@ LOG_RECORD_JSON_TIME_RE = re.compile(
 LOG_RECORD_YSON_TIME_RE = re.compile(
     r'(?<!\\)"timestamp"\s*=\s*"(?P<stamp>\d{4}-\d{2}-\d{2}T'
     r'\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)"')
+LOG_RECORD_YSON_INSTANT_RE = re.compile(
+    r'(?<!\\)"instant"\s*=\s*"(?P<stamp>\d{4}-\d{2}-\d{2} '
+    r'\d{2}:\d{2}:\d{2}[,.]\d{1,6})"')
+YSON_RECORD_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|[{}]')
 
 
-def _timestamped_record_iter(lines, source_index, line_records=False, parse_yson=False):
+def _yson_instant_match(line):
+    depth = 0
+    match = None
+    for token in YSON_RECORD_TOKEN_RE.finditer(line):
+        text = token.group()
+        if text == "{":
+            depth += 1
+        elif text == "}":
+            depth -= 1
+        elif depth == 1 and text == '"instant"':
+            if line[token.end():].lstrip().startswith("="):
+                match = LOG_RECORD_YSON_INSTANT_RE.match(line, token.start())
+    return match
+
+
+def _timestamped_record_iter(
+        lines, source_index, line_records=False, parse_yson=False, server_utc_offset=None):
     current = None
     ordinal = 0
     for line in lines:
@@ -171,9 +198,11 @@ def _timestamped_record_iter(lines, source_index, line_records=False, parse_yson
             if parse_yson and match is None else None
         if yson_match is not None:
             match = yson_match
+        elif match is None and parse_yson:
+            match = _yson_instant_match(line)
         elif match is None:
-            json_matches = list(LOG_RECORD_JSON_TIME_RE.finditer(line))
-            match = json_matches[-1] if json_matches else None
+            instant_matches = list(LOG_RECORD_JSON_TIME_RE.finditer(line))
+            match = instant_matches[-1] if instant_matches else None
         if match or line_records:
             if current is not None:
                 yield current
@@ -182,9 +211,11 @@ def _timestamped_record_iter(lines, source_index, line_records=False, parse_yson
             else:
                 stamp = match.group("stamp").replace(",", ".").replace(
                     " ", "T")
-                if yson_match is not None:
-                    stamp = parse_user_time(stamp, utc_offset=timedelta(0)).isoformat(
-                        timespec="microseconds")
+                if parse_yson:
+                    instant = parse_user_time(stamp, utc_offset=timedelta(0))
+                    if yson_match is None and server_utc_offset is not None:
+                        instant -= server_utc_offset
+                    stamp = instant.isoformat(timespec="microseconds")
             current = [stamp, source_index, ordinal, line]
             ordinal += 1
         elif current is None:
@@ -210,14 +241,16 @@ def merge_timestamped_outputs(outputs, parse_yson=False):
     return "".join(record[3] for record in records)
 
 
-def write_merged_pipeline_outputs(outputs, destination, parse_yson=False):
+def write_merged_pipeline_outputs(
+        outputs, destination, parse_yson=False, server_utc_offset=None):
     """Merge ordered pipeline streams without loading them into memory."""
     record_streams = [
         _timestamped_record_iter(
             completed.iter_stdout_lines(),
             source_index,
             line_records=completed.line_records,
-            parse_yson=parse_yson)
+            parse_yson=parse_yson,
+            server_utc_offset=server_utc_offset)
         for source_index, completed in enumerate(outputs)
     ]
     for record in heapq.merge(
@@ -231,13 +264,25 @@ def structured_output_timestamp_error(completed, log_type):
     if log_type == "access":
         pattern, field, log_format = LOG_RECORD_JSON_TIME_RE, "instant", "JSON"
     elif log_type in YSON_LOG_TYPES:
-        pattern, field, log_format = LOG_RECORD_YSON_TIME_RE, "timestamp", "YSON"
+        pattern, field, log_format = LOG_RECORD_YSON_TIME_RE, "timestamp or instant", "YSON"
+    elif log_type in IOTRACKER_LOG_TYPES:
+        pattern, field, log_format = LOG_RECORD_YSON_INSTANT_RE, "instant", "YSON"
     else:
         return None
     if completed.operational_returncode != 0 or not completed.has_output:
         return None
     for line_number, line in enumerate(completed.iter_stdout_lines(), 1):
-        if pattern.search(line) is None:
+        match = _yson_instant_match(line) if log_type in IOTRACKER_LOG_TYPES \
+            else pattern.search(line)
+        if match is None and log_type in YSON_LOG_TYPES:
+            match = _yson_instant_match(line)
+        valid = match is not None
+        if valid and log_type in IOTRACKER_LOG_TYPES + YSON_LOG_TYPES:
+            try:
+                valid = parse_user_time(match.group("stamp"), utc_offset=timedelta(0)) is not None
+            except (ValueError, OverflowError):
+                valid = False
+        if not valid:
             return (
                 "{} pipeline output line {} has no valid {}; "
                 "retain the {} {} field for timestamp merging"
@@ -857,6 +902,8 @@ CHANNEL_BY_TYPE = {
     "access": "access.json",
     "event_log": "event_log",
     "gpu_event_log": "gpu_event_log",
+    "io_aggr": "io_aggr.yson",
+    "io_raw": "io_raw.yson",
 }
 
 
@@ -988,9 +1035,28 @@ def list_remote_dir(ssh, directory):
     return [line for line in out.splitlines() if line]
 
 
-def discover_live(ssh, log_type, component=None):
+def discover_cron_files(ssh, job, start_time, end_time):
+    """Cron appends each job's output to a scheduled-hour file, without
+    requiring timestamps in its contents. Select intersecting hour buckets;
+    never include latest.log (a duplicate symlink) or perform_*.log."""
+    directory = "/opt/cron/logs/" + job
+    names = ssh.run(["ls", "-1", directory]).splitlines()
+    files = []
+    for name in names:
+        if not re.fullmatch(r"\d{2}-\d{2}-\d{2}\.\d{2}:00\.log", name):
+            continue
+        try:
+            hour = datetime.strptime(name, "%y-%m-%d.%H:00.log")
+        except ValueError:
+            continue
+        if hour <= end_time and hour + timedelta(hours=1) > start_time:
+            files.append(LogFile(name, job, "", "", directory))
+    return sorted(files, key=lambda file: file.name)
+
+
+def discover_live(ssh, log_type, component=None, directory=None):
     """The family's live directory: returns (base, ordered_files)."""
-    directory = live_log_dir(log_type)
+    directory = directory or live_log_dir(log_type)
     parsed = [parse_log_name(name, directory)
               for name in list_remote_dir(ssh, directory)]
     return order_series(parsed, log_type, component)
@@ -1388,13 +1454,13 @@ def _candidate_bases(names, log_type, directory=REMOTE_LOGS_DIR):
 
 
 def discover_component_candidates(ssh, log_type, start_time, end_time,
-                                  archive_dir):
+                                  archive_dir, directory=None):
     """Return discovered component bases and every directory inspected.
 
     Only directory entries are read here. Log contents are untouched until the
     caller resolves an exact component and starts ``FileSelector``.
     """
-    directory = live_log_dir(log_type)
+    directory = directory or live_log_dir(log_type)
     roots = [directory]
     candidates = _candidate_bases(
         list_remote_dir(ssh, directory), log_type, directory
@@ -1415,7 +1481,9 @@ def discover_component_candidates(ssh, log_type, start_time, end_time,
 
 def infer_host_component(host):
     """Infer ``(role, component)`` from known YP pod hostname markers."""
-    short = host.split(".", 1)[0].lower()
+    short = host.rsplit("@", 1)[-1].split(".", 1)[0].lower()
+    if short == "cron":
+        return "cron", "runner"
     node = re.search(
         r"(?:^|-)(?P<role>tab|dat|exec)-(?:node|sen)(?:-|$)",
         short,
@@ -1427,6 +1495,11 @@ def infer_host_component(host):
             "exec": "exec-node",
         }[node.group("role")]
         return role, "node"
+    if re.search(r"(?:^|-)tab-balancer(?:-|$)", short):
+        location = re.match(r"^(?P<location>[a-z]{3}\d+-\d+)(?:-|$)", short)
+        return "tablet-balancer", (
+            "tablet-balancer-" + location.group("location") if location else None
+        )
     if re.search(r"(?:^|-)tab(?:-|$)", short):
         return "tablet-node", "node"
     if re.search(r"(?:^|-)master-cache(?:-|$)", short):
@@ -1453,12 +1526,18 @@ def infer_host_component(host):
     if re.search(r"(?:^|-)master(?:-|$)", short) or \
             re.match(r"^m(?:c)?\d+(?:-|$)", short):
         return "master", "master"
+    location = re.match(r"^(?P<location>[a-z]{3}\d+-\d+)-node-", short)
+    if location:
+        return "node", "node-" + location.group("location")
     return None, None
 
 
 def _resolve_base(role, component, available):
     if component in available:
         return component
+    # Location-qualified hosts require their exact base, not a prefix match.
+    if role in ("node", "tablet-balancer"):
+        return None
     if role == "master":
         matches = [
             candidate for candidate in available
@@ -1575,7 +1654,7 @@ def normalize_selection_result(result):
 
 
 def discover_series(ssh, log_type, start_time, end_time, archive_dir,
-                    component=None):
+                    component=None, directory=None):
     """The log series to search, ordered oldest -> newest: the archive (when a
     window is given and day subdirectories are in range) followed by the live
     ``logs`` directory. Each entry is an ``(origin, base, ordered_files)`` tuple;
@@ -1585,7 +1664,7 @@ def discover_series(ssh, log_type, start_time, end_time, archive_dir,
         ssh, log_type, start_time, end_time, archive_dir, component)
     if archive_files:
         series.append(("archive", archive_base, archive_files))
-    live_base, live_files = discover_live(ssh, log_type, component)
+    live_base, live_files = discover_live(ssh, log_type, component, directory)
     if live_files:
         series.append(("live", live_base, live_files))
     return series
@@ -1739,15 +1818,16 @@ def _run_main(context):
               "[-t start_time] [-e end_time] [-x pipeline] "
               "[--access-log-pipeline pipeline] -- grep_args...")
     parser.add_argument("host", help="remote machine name")
-    parser.add_argument("--type", default="debug",
+    parser.add_argument("--type", default=None,
                         help="log type: debug, error, info, access/access.json, "
-                             "event_log, gpu_event_log, comma-separated "
-                             "types, or all (default: debug); event_log and "
-                             "gpu_event_log cannot be combined with other types")
+                             "event_log, gpu_event_log, io_aggr, io_raw, comma-separated "
+                             "types, or all (default: info on Cron, debug otherwise); event_log and "
+                             "gpu_event_log cannot be combined with other types; "
+                             "IOTracker types require a finite Data Node window")
     parser.add_argument(
         "--component",
         default=None,
-        help="exact log base to select; overrides hostname-derived routing",
+        help="exact log base or Cron job name; Cron defaults to runner",
     )
     parser.add_argument("-l", dest="logslice", default=None,
                         help="path to a logslice binary")
@@ -1810,10 +1890,17 @@ def _run_main(context):
     # Legacy "-- grep_args" is just a leading grep stage; -x appends arbitrary
     # whitelisted stages after it. All filtering is done by real remote tools, not
     # by logslice's own -g option.
+    is_cron = infer_host_component(args.host)[0] == "cron"
+    cron_job = args.component if is_cron and args.component != "runner" else None
     try:
-        log_types = parse_log_types(args.type)
+        log_types = parse_log_types(args.type or ("info" if is_cron else "debug"))
     except ValueError as ex:
         parser.error(str(ex))
+    if cron_job:
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", cron_job):
+            parser.error("Cron --component must be a single job directory name")
+        if log_types != ["info"] or args.archive_dir is not None:
+            parser.error("Cron job output uses --type info and has no separate archive")
     if "access" in log_types and not _is_master_route(
             args.host, args.component):
         parser.error("access logs are available only for actual master routes")
@@ -1822,6 +1909,14 @@ def _run_main(context):
             else infer_host_component(args.host)[0]
         if role != "scheduler":
             parser.error("event_log and gpu_event_log are available only for scheduler routes")
+    io_tracker = any(log_type in IOTRACKER_LOG_TYPES for log_type in log_types)
+    if io_tracker:
+        if infer_host_component(args.host)[0] != "data-node":
+            parser.error("io_aggr and io_raw are available only on Data Node hosts")
+        if args.component and not re.fullmatch(r"node(?:-[a-z0-9]+)*", args.component):
+            parser.error("IOTracker --component must be an exact Data Node base")
+        if args.archive_dir:
+            parser.error("IOTracker logs use the component's existing logs directory")
 
     stages = []
     if grep_args:
@@ -1846,21 +1941,44 @@ def _run_main(context):
         if end_from_start is not None and not args.end:
             args.end = end_from_start
 
-    start_time = parse_user_time(args.start) if args.start else None
-    end_time = parse_user_time(args.end) if args.end else None
+    try:
+        initial_offset = timedelta(0) if io_tracker else None
+        start_time = parse_user_time(args.start, utc_offset=initial_offset) if args.start else None
+        end_time = parse_user_time(args.end, utc_offset=initial_offset) if args.end else None
+    except (ValueError, OverflowError):
+        if io_tracker:
+            parser.error("IOTracker logs require a valid finite -t/-e window in ascending order")
+        raise
+    if io_tracker:
+        if start_time is None or end_time is None:
+            parser.error("IOTracker logs require a valid finite -t/-e window in ascending order")
+        bounds = [args.start.strip(), args.end.strip()]
+        if any(
+                (len(bound) > 10 and bound[10] == "T" and not ISO_UTC_RE.fullmatch(bound))
+                or re.search(r"[,.]\d{7,}$", bound) for bound in bounds):
+            parser.error("IOTracker logs require timestamps supported by the native slicer")
+        both_utc = all(ISO_UTC_RE.fullmatch(bound) for bound in bounds)
+        both_local = all(
+            not ISO_UTC_RE.fullmatch(bound) and not TIME_OF_DAY_RE.fullmatch(bound)
+            and bound.lower() != "now" for bound in bounds)
+        if (both_utc or both_local) and start_time > end_time:
+            parser.error("IOTracker logs require a valid finite -t/-e window in ascending order")
     if args.start and start_time is None:
         eprint("Warning: could not parse start time {!r}; "
                "scanning all files.".format(args.start))
     if args.end and end_time is None:
         eprint("Warning: could not parse end time {!r}; "
                "scanning all files.".format(args.end))
+    if cron_job and (
+            start_time is None or end_time is None or start_time > end_time):
+        parser.error("Cron jobs require a valid finite -t/-e window in ascending order")
     try:
         validate_debug_window(
             log_types, start_time, end_time, args.allow_broad_debug)
     except ValueError as ex:
         parser.error(str(ex))
 
-    execution_result = make_execution_result(args.component)
+    execution_result = make_execution_result(cron_job or args.component)
     context["result"] = execution_result
     ssh = Ssh(
         args.host,
@@ -1874,14 +1992,18 @@ def _run_main(context):
             execution_result, access_failure))
         return OPERATIONAL_FAILURE_EXIT
 
-    local_bin = resolve_logslice(args.logslice)
-    ssh.copy_binary(local_bin, REMOTE_BIN)
+    if not cron_job:
+        local_bin = resolve_logslice(args.logslice)
+        ssh.copy_binary(local_bin, REMOTE_BIN)
     server_timezone = ssh.run(
         ["date", "+%z"], check=False, warn_on_error=True).strip() or "unknown"
     start_time = parse_server_time(args.start, server_timezone) \
         if args.start else None
     end_time = parse_server_time(args.end, server_timezone) \
         if args.end else None
+    if io_tracker and (
+            start_time is None or end_time is None or start_time > end_time):
+        parser.error("could not normalize IOTracker window to the server timezone")
     if args.start and start_time is None:
         eprint("Warning: could not normalize start time {!r} to remote "
                "timezone {}; log coverage remains unresolved."
@@ -1901,52 +2023,69 @@ def _run_main(context):
         archive_dir = archive_dir_for_route(args.host, args.component)
     else:
         archive_dir = args.archive_dir or None
-    candidates = set()
-    roots = []
-    for log_type in log_types:
-        type_candidates, type_roots = discover_component_candidates(
-            ssh, log_type, start_time, end_time, archive_dir)
-        candidates.update(type_candidates)
-        for root in type_roots:
-            if root not in roots:
-                roots.append(root)
-    try:
-        route = resolve_component_route(args.host, args.component, candidates)
-    except ValueError as error:
-        sys.exit(str(error))
-    execution_result["selected_component"] = route["component"]
-    execution_result["selected_base"] = route["base"]
-    for line in routing_metadata(route, roots):
-        eprint(line)
+    if cron_job:
+        if start_time is None or end_time is None:
+            parser.error("could not normalize cron window to the server timezone")
+        cron_files = discover_cron_files(ssh, cron_job, start_time, end_time)
+        selected = [("info", file) for file in cron_files]
+        selected_paths = [file.path for file in cron_files]
+        type_coverages = {"info": None}
+        retained_boundaries = []
+        execution_result["selected_component"] = cron_job
+        execution_result["selected_base"] = cron_job
+        execution_result["selection_basis"] = "scheduled_hour"
+        eprint("Cron routing: job={} root=/opt/cron/logs/{} files={}; "
+               "window selects scheduled-hour buckets, complete job output follows; "
+               "record-time coverage is unknown".format(
+                   cron_job, cron_job, len(cron_files)))
+    else:
+        discovery_options = {"directory": "/opt/cron/logs"} if is_cron else {}
+        candidates = set()
+        roots = []
+        for log_type in log_types:
+            type_candidates, type_roots = discover_component_candidates(
+                ssh, log_type, start_time, end_time, archive_dir, **discovery_options)
+            candidates.update(type_candidates)
+            for root in type_roots:
+                if root not in roots:
+                    roots.append(root)
+        try:
+            route = resolve_component_route(args.host, args.component, candidates)
+        except ValueError as error:
+            sys.exit(str(error))
+        execution_result["selected_component"] = route["component"]
+        execution_result["selected_base"] = route["base"]
+        for line in routing_metadata(route, roots):
+            eprint(line)
 
-    selected = []
-    selected_paths = []
-    type_coverages = {}
-    retained_boundaries = []
-    for log_type in log_types:
-        series = discover_series(
-            ssh, log_type, start_time, end_time, archive_dir,
-            component=route["base"])
-        if not series:
-            eprint("Found 0 {} log files on {}.".format(log_type, args.host))
-            type_coverages[log_type] = None
-            continue
-        type_selected, summary, coverage, boundaries = \
-            normalize_selection_result(select_log_files(
-                ssh, REMOTE_BIN, series, start_time, end_time))
-        for boundary in boundaries:
-            boundary["log_type"] = log_type
-        retained_boundaries.extend(boundaries)
-        type_coverages[log_type] = coverage
-        for origin, base, total, sel in summary:
-            eprint("Found {} {} log file(s) for component '{}' ({})."
-                   .format(total, log_type, base, origin))
-            if sel:
-                eprint("Selected {} {} file(s): {} .. {}".format(
-                    len(sel), origin, sel[0].name, sel[-1].name))
-        for log_file in type_selected:
-            selected.append((log_type, log_file))
-            selected_paths.append(log_file.path)
+        selected = []
+        selected_paths = []
+        type_coverages = {}
+        retained_boundaries = []
+        for log_type in log_types:
+            series = discover_series(
+                ssh, log_type, start_time, end_time, archive_dir,
+                component=route["base"], **discovery_options)
+            if not series:
+                eprint("Found 0 {} log files on {}.".format(log_type, args.host))
+                type_coverages[log_type] = None
+                continue
+            type_selected, summary, coverage, boundaries = \
+                normalize_selection_result(select_log_files(
+                    ssh, REMOTE_BIN, series, start_time, end_time))
+            for boundary in boundaries:
+                boundary["log_type"] = log_type
+            retained_boundaries.extend(boundaries)
+            type_coverages[log_type] = coverage
+            for origin, base, total, sel in summary:
+                eprint("Found {} {} log file(s) for component '{}' ({})."
+                       .format(total, log_type, base, origin))
+                if sel:
+                    eprint("Selected {} {} file(s): {} .. {}".format(
+                        len(sel), origin, sel[0].name, sel[-1].name))
+            for log_file in type_selected:
+                selected.append((log_type, log_file))
+                selected_paths.append(log_file.path)
 
     execution_result["selected_files"] = selected_paths
     gaps = find_coverage_gaps(start_time, end_time, type_coverages)
@@ -1961,11 +2100,13 @@ def _run_main(context):
         # them and for the interior files they are a harmless no-op. This keeps
         # the output correct even when the conservative selection includes a file
         # that is not fully inside the window.
-        if args.start:
+        if args.start and not cron_job:
             head += ["-t", args.start]
-        if args.end:
+        if args.end and not cron_job:
             head += ["-e", args.end]
         head.append(path)
+        if cron_job:
+            head = ["cat", "--", path]
         file_stages = access_stages if log_type == "access" else stages
         completed = ssh.run_pipeline_result(
             head,
@@ -2010,10 +2151,18 @@ def _run_main(context):
 
     if outputs:
         try:
-            write_merged_pipeline_outputs(
-                outputs,
-                sys.stdout,
-                parse_yson=any(log_type in YSON_LOG_TYPES for log_type in log_types))
+            if cron_job:
+                # Keep each job's multiline output intact and in run order.
+                for completed in outputs:
+                    for chunk in completed.iter_stdout_lines():
+                        sys.stdout.write(chunk)
+            else:
+                write_merged_pipeline_outputs(
+                    outputs,
+                    sys.stdout,
+                    parse_yson=any(log_type in YSON_LOG_TYPES + IOTRACKER_LOG_TYPES
+                                   for log_type in log_types),
+                    server_utc_offset=parse_utc_offset(server_timezone))
         finally:
             for completed in outputs:
                 completed.close()
@@ -2023,6 +2172,8 @@ def _run_main(context):
         and execution_result["log_read"] \
         and gaps == []
     if exit_code == GLOBAL_NO_MATCH_EXIT and not definitive_no_match:
+        exit_code = COVERAGE_INCOMPLETE_EXIT
+    if io_tracker and exit_code == 0 and gaps != []:
         exit_code = COVERAGE_INCOMPLETE_EXIT
     matched = sum(item["match_count"] for item in results
                   if item["status"] == "matched")

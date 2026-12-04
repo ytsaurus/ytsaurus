@@ -6,6 +6,8 @@
     #include "companion_computation_base.h"
 #endif
 
+#include <yt/yt/flow/library/cpp/computation/job_state/job_init_context.h>
+
 #include <algorithm>
 
 namespace NYT::NFlow::NCompanion {
@@ -21,7 +23,9 @@ TCompanionComputationBaseAdapter<TBase>::TCompanionComputationBaseAdapter(
     CompanionManager_ = this->GetContext()
         ->GetStaticResource(CompanionManagerAlias)
         ->template As<TCompanionManager>();
-    CompanionClient_ = CompanionManager_->CreateCompanionClient(this->GetContext()->StatusProfiler);
+    CompanionClient_ = CompanionManager_->CreateCompanionClient(
+        this->GetContext()->StatusProfiler,
+        this->GetContext()->Profiler);
     // Strictly the last constructor action, before any registration can reach
     // the companion: the reconcile pass removes companion jobs absent from
     // the live set, and a throw after this line must run the destructor.
@@ -48,6 +52,7 @@ void TCompanionComputationBaseAdapter<TBase>::FetchAndValidateCompanionInfo()
         THROW_ERROR_EXCEPTION("There is no corresponding computation in companion")
             .With("computation_id", this->GetComputationId());
     }
+    ValidateCompanionFunctionIds(*GetParameters(), *computationIt->second);
 }
 
 template <class TBase>
@@ -63,7 +68,6 @@ TCompanionComputationBaseAdapter<TBase>::GetRequiredCompanionResources()
         const auto& alias = description->Alias ? *description->Alias : resourceId;
         auto resource = this->GetContext()->GetStaticResource(alias)->template TryAs<TCompanionResource>();
         if (resource) {
-            resource = resource->GetCurrentResource();
             result.push_back({
                 .ResourceId = resourceId,
                 .Alias = alias,
@@ -244,6 +248,7 @@ void TCompanionComputationBaseAdapter<TBase>::PutJobInfoToCompanion()
     putJobRequest->DynamicComputationSpec = this->GetDynamicSpec();
     putJobRequest->JobStreamSpecs = this->GetContext()->StreamSpecStorage->GetStreamSpecs();
     putJobRequest->CompanionResources = GetRequiredCompanionResourceReferences();
+    putJobRequest->PartitionId = this->GetPartitionId();
 
     auto putJobResponse = CompanionClient_->PutJob(
         putJobRequest,
@@ -278,6 +283,22 @@ void TCompanionComputationBaseAdapter<TBase>::InitCompanionJob()
     PutRequiredCompanionResourcesToCompanionWithReconfigure();
 
     PutJobInfoToCompanionWithReconfigure();
+}
+
+template <class TBase>
+THashMap<std::string, ICompanionStateAdapterPtr> TCompanionComputationBaseAdapter<TBase>::CreateJoinedStateAdapters(
+    const IJobInitContextPtr& initContext)
+{
+    THashMap<std::string, ICompanionStateAdapterPtr> adapters;
+    for (const auto& [stateName, _] : this->GetSpec()->ExternalStateJoiners) {
+        YT_TLOG_EVENT(this->Logger, NLogging::ELogLevel::Debug, "Initializing JoinedStateAdapter")
+            .With("StateName", stateName);
+
+        auto adapter = initContext->CreateJoinedCompanionStateAdapter(stateName);
+        ValidateCompanionStateFormat(adapter->Describe());
+        adapters.emplace(stateName, std::move(adapter));
+    }
+    return adapters;
 }
 
 template <class TBase>
@@ -316,6 +337,10 @@ TIntrusivePtr<TRequestType> TCompanionComputationBaseAdapter<TBase>::CreateCompa
     request->ComputationSpec = this->GetSpec();
     request->DynamicComputationSpec = this->GetDynamicSpec();
     request->JobStreamSpecs = this->GetContext()->StreamSpecStorage->GetStreamSpecs();
+    request->PartitionId = this->GetPartitionId();
+    // The same epoch state the in-process host exposes through its runtime context.
+    request->CurrentTimestamp = this->GetWatermarkState()->GetCurrentTimestamp();
+    request->EpochUniqueSeqNo = this->GetEpochUniqueSeqNo();
     if (companionResources != PublishedCompanionResourceReferences_)
     {
         // A resource-manager recreation has replaced at least one object.

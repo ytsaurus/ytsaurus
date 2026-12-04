@@ -733,6 +733,24 @@ DEFINE_REFCOUNTED_TYPE(TJobSplitterConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TSlowStartConfig
+    : public NYTree::TYsonStruct
+{
+    bool Enable;
+
+    int StartingJobCount;
+    double SampleRatio;
+    int GrowthFactor;
+
+    REGISTER_YSON_STRUCT(TSlowStartConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TSlowStartConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
 DEFINE_ENUM(ESingleChunkTeleportStrategy,
     ((Disabled) (0))
     ((Enabled)  (1))
@@ -768,6 +786,9 @@ struct TAutoMergeConfig
     i64 ShallowMergeMinDataWeightPerChunk;
 
     ESingleChunkTeleportStrategy SingleChunkTeleportStrategy;
+
+    //! On forced completion, teleport unmerged chunks to output tables.
+    bool EnableTeleportRemainingChunks;
 
     REGISTER_YSON_STRUCT(TAutoMergeConfig);
 
@@ -1158,6 +1179,9 @@ struct TOperationSpecBase
     //! If set to true, any aborted/failed job will result in operation fail.
     bool FailOnJobRestart;
 
+    //! Whether jobs of this operation can be interrupted gracefully.
+    bool EnableJobInterrupts;
+
     // TODO(gritukan): Deprecate.
     bool EnableJobSplitting;
 
@@ -1251,6 +1275,8 @@ struct TOperationSpecBase
     std::vector<TJobShellPtr> JobShells;
 
     TJobSplitterConfigPtr JobSplitter;
+
+    TSlowStartConfigPtr SlowStart;
 
     //! Explicitly specified names of experiments.
     std::optional<std::vector<std::string>> ExperimentOverrides;
@@ -1551,6 +1577,9 @@ struct TVolume
 
     std::vector<TLayerPtr> Layers;
 
+    //! Add node-selected layers to a non-root volume.
+    bool EnableNodeLayers;
+
     //! If true, the volume can be reused between sequential jobs within the same allocation.
     //! This avoids re-creating the volume for each job.
     bool AllowReusing;
@@ -1585,6 +1614,13 @@ struct TUserJobSpec
     std::optional<bool> EnableInputTableIndex;
 
     THashMap<std::string, std::string> Environment;
+
+    //! Environment variables inherited from the docker image config. Unlike
+    //! |Environment|, they are passed to jobs verbatim, without |$(...)|-pattern
+    //! substitution. Filled in by the controller agent during spec enrichment.
+    //! User variables from |Environment| and the cluster-wide controller agent
+    //! environment always win over these.
+    THashMap<std::string, std::string> DockerImageEnvironment;
 
     double CpuLimit;
     int GpuLimit;
@@ -1972,7 +2008,6 @@ private:
     PHOENIX_DECLARE_OPAQUE_TYPE(TMapOperationSpec, 0x4aa00f9d);
 };
 
-
 DEFINE_REFCOUNTED_TYPE(TMapOperationSpec)
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2090,7 +2125,6 @@ private:
     PHOENIX_DECLARE_OPAQUE_TYPE(TEraseOperationSpec, 0xbaec2ff5);
 };
 
-
 DEFINE_REFCOUNTED_TYPE(TEraseOperationSpec)
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2128,7 +2162,6 @@ struct TReduceOperationSpec
 private:
     PHOENIX_DECLARE_OPAQUE_TYPE(TReduceOperationSpec, 0x7353c0af);
 };
-
 
 DEFINE_REFCOUNTED_TYPE(TReduceOperationSpec)
 
@@ -2227,6 +2260,8 @@ struct TSortOperationSpecBase
     // This option is used for partition/partition_map and sorted_reduce/sorted_merge jobs.
     bool ForceJobSizeAdjuster;
 
+    bool EnableSharedJobSizeAdjuster;
+
     std::optional<bool> EnableFinalPartitionsMerging;
 
     bool UsePushBasedShuffle;
@@ -2238,7 +2273,6 @@ struct TSortOperationSpecBase
 private:
     PHOENIX_DECLARE_OPAQUE_TYPE(TSortOperationSpecBase, 0xdd19ecde);
 };
-
 
 DEFINE_REFCOUNTED_TYPE(TSortOperationSpecBase)
 
@@ -2261,7 +2295,6 @@ struct TSortOperationSpec
 private:
     PHOENIX_DECLARE_OPAQUE_TYPE(TSortOperationSpec, 0xa6709f80);
 };
-
 
 DEFINE_REFCOUNTED_TYPE(TSortOperationSpec)
 
@@ -2491,7 +2524,6 @@ struct TOperationRuntimeParametersUpdate
     TJobShellOptionsUpdateMap OptionsPerJobShell;
     std::optional<NYTree::IMapNodePtr> Annotations;
     std::optional<std::string> ControllerAgentTag;
-
 
     bool ContainsPool() const;
 

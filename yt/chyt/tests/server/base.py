@@ -2,6 +2,8 @@ from yt_commands import (create, create_access_control_object, create_access_con
                          write_file, ls, start_op, get, exists, create_user, sync_create_cells, print_debug,
                          get_driver, remove, make_ace, set as yt_set, select_rows, patch_op_spec)
 
+from helpers import get_disabled_cache_config
+
 from yt.clickhouse import get_clique_spec_builder
 from yt.clickhouse.test_helpers import get_host_paths, get_clickhouse_server_config
 
@@ -20,12 +22,17 @@ import yt.packages.requests as requests
 
 import yt.yson as yson
 
+import pytest
+
 if is_tsan_build():
     import yatest.common
 
 from gdb_helpers import attach_gdb
 
+from collections import defaultdict
+from contextlib import contextmanager
 from threading import Thread
+from uuid import uuid4
 import os
 import errno
 import time
@@ -35,6 +42,7 @@ import copy
 import re
 import string
 import pathlib
+from typing import List
 
 HOST_PATHS = get_host_paths(arcadia_interop, ["ytserver-clickhouse", "clickhouse-trampoline", "ytserver-log-tailer"])
 
@@ -106,6 +114,7 @@ class Clique(object):
                  remove_storage_artifacts_on_exit=True,
                  disable_chunk_spec_cache=False,
                  chunk_spec_cache_capacity=None,
+                 disable_logging=False,
                  **kwargs):
         """
         alias: str
@@ -113,6 +122,11 @@ class Clique(object):
             It will be stored in self.alias with all asterisks discarded.
 
             Is generated randomly if not provided.
+
+        disable_logging: bool
+            Disable instance log files, only errors are written to stderr.
+            Useful for tests with lots of queries, which may otherwise run out of disk space.
+            System log tables (e.g. query log) are not affected.
         """
 
         self.yt_client = YtClient(config={
@@ -134,7 +148,7 @@ class Clique(object):
                     "version": 2,
                     "heartbeat_period": 400,
                     "attribute_update_period": 2000,
-                    "lease_timeout": 1000,
+                    "lease_timeout": 5000,
                 },
                 "user_defined_sql_objects_storage": {
                     "update_period": 300,
@@ -169,6 +183,8 @@ class Clique(object):
                     "election_manager": {
                         "lock_path": self.election_lock_path,
                         "lock_acquisition_period": 300,
+                        "transaction_timeout": 5000,
+                        "transaction_ping_period": 1000,
                     },
                 },
             }
@@ -177,8 +193,14 @@ class Clique(object):
         if config_patch is not None:
             config = update(config, config_patch)
 
+        if disable_logging:
+            # Replaced as a whole, since update() cannot remove rules and writers.
+            config["logging"] = {
+                "rules": [{"min_level": "error", "writers": ["stderr"]}],
+                "writers": {"stderr": {"type": "stderr"}},
+            }
+
         self.orchid_root = config["yt"]["orchid_root"]
-        self.discovery_version = config["yt"]["discovery"]["version"]
         self.discovery_servers = ls("//sys/discovery_servers")
 
         # alias processing
@@ -186,7 +208,8 @@ class Clique(object):
 
         self.sql_udf_path = "//sys/strawberry/chyt/{}/user_defined_sql_functions".format(self.alias)
         ace = make_ace("allow", "chyt-sql-objects", ["read", "write", "remove"])
-        create("map_node", self.sql_udf_path, recursive=True, attributes={
+        # A prior test may have died before __exit__ and left this node behind.
+        create("map_node", self.sql_udf_path, recursive=True, force=True, attributes={
             "acl": [ace],
         })
         config["yt"]["user_defined_sql_objects_storage"]["path"] = self.sql_udf_path
@@ -209,7 +232,17 @@ class Clique(object):
                 "acl": [ace],
             })
             create("map_node", self.materialized_views_path, recursive=True, ignore_existing=True, attributes={
-                "acl": [ace, materialized_views_ace],
+                "acl": [
+                    ace,
+                    materialized_views_ace,
+                    # Creating nodes with explicit ACLs requires administer on their parent maps.
+                    make_ace(
+                        "allow",
+                        "chyt-sql-objects",
+                        "administer",
+                        inheritance_mode="immediate_descendants_only",
+                    ),
+                ],
             })
 
         spec = {"pool": None}
@@ -276,7 +309,7 @@ class Clique(object):
             core_dump_destination=core_dump_destination,
             trampoline_log_file=os.path.join(self.log_root, "trampoline-$YT_JOB_INDEX.debug.log"),
             stderr_file=os.path.join(self.stderr_root, "stderr.clickhouse-$YT_JOB_INDEX"),
-            ytserver_readiness_timeout=15,
+            ytserver_readiness_timeout=40,
             tvm_secret=Clique.tvm_secret,
             client=self.yt_client,
             **kwargs
@@ -329,30 +362,10 @@ class Clique(object):
             self.yt_client.create("file", llvm_symbolizer_path, attributes={"executable": True})
             self.yt_client.write_file(llvm_symbolizer_path, f)
 
-    def get_active_instances_for_discovery_v1(self):
-        if exists("//sys/clickhouse/cliques/{0}".format(self.op.id), verbose=False):
-            instances = ls(
-                "//sys/clickhouse/cliques/{0}".format(self.op.id),
-                attributes=["locks", "host", "http_port", "monitoring_port", "job_cookie", "pid"],
-                verbose=False,
-            )
-
-            def is_active(instance):
-                if not instance.attributes["locks"]:
-                    return False
-                for lock in instance.attributes["locks"]:
-                    if lock["child_key"] and lock["child_key"] == "lock":
-                        return True
-                return False
-
-            return list(filter(is_active, instances))
-        else:
-            return []
-
     def get_group_id(self):
         return self.alias or self.get_clique_id()
 
-    def get_active_instances_for_discovery_v2(self):
+    def get_active_instances(self):
         assert len(self.discovery_servers) > 0
         discovery_server = self.discovery_servers[0]
         group_id = self.get_group_id()
@@ -366,13 +379,6 @@ class Clique(object):
             return [instance for instance in instances if instance.attributes]
         except YtResponseError:
             return []
-
-    def get_active_instances(self):
-        if self.discovery_version == 1:
-            return self.get_active_instances_for_discovery_v1()
-        else:
-            assert self.discovery_version == 2
-            return self.get_active_instances_for_discovery_v2()
 
     def get_active_instance_count(self):
         return len(self.get_active_instances())
@@ -427,6 +433,34 @@ class Clique(object):
 
         return result.json()["data"]
 
+    @contextmanager
+    def batch_prewhered_row_count_checks(self):
+        """Return query results immediately and validate exact row counts on exit."""
+        assert self.query_log_table_path is not None
+        query_checks = {}
+
+        def query_with_row_count_check(query, exact, **kwargs):
+            result = self.make_query(query, full_response=True, **kwargs)
+            query_checks[result.headers["X-ClickHouse-Query-Id"]] = (query, exact)
+            return result.json()["data"]
+
+        yield query_with_row_count_check
+
+        block_rows_by_query = defaultdict(int)
+        for row in self.wait_and_get_query_log_rows_batch(list(query_checks)):
+            block_rows_by_query[row["initial_query_id"]] += (
+                row.get("chyt_query_statistics", {})
+                .get("secondary_query_source", {})
+                .get("block_rows", {})
+                .get("sum", 0)
+            )
+
+        for query_id, (query, expected_rows) in query_checks.items():
+            block_rows = block_rows_by_query[query_id]
+            assert block_rows == expected_rows, (
+                f"{query}: expected {expected_rows} rows, got {block_rows}"
+            )
+
     def _print_progress(self):
         print_debug(self.op.build_progress(), "(active instance count: {})".format(self.get_active_instance_count()))
 
@@ -458,16 +492,7 @@ class Clique(object):
             if counter % 30 == 0:
                 self._print_progress()
             elif counter >= max_counter_value:
-                clique_directory_path = "//sys/clickhouse/cliques/{}".format(self.op.id)
-                clique_directory = None
-                if exists(clique_directory_path):
-                    clique_directory = get(clique_directory_path, verbose=False)
-
-                raise YtError(
-                    "Clique did not start in time, clique directory: {}".format(
-                        clique_directory if clique_directory is not None else "does not exist"
-                    )
-                )
+                raise YtError("Clique did not start in time")
 
             time.sleep(self.op._poll_frequency)
             counter += 1
@@ -477,24 +502,8 @@ class Clique(object):
         print_debug("Waiting for all instances to know about each other")
 
         def check_all_instance_pairs():
-            clique_size_per_instance = []
-            for instance in self.get_active_instances():
-                try:
-                    clique_size = self.make_direct_query(instance, "select count(*) from system.clique", verbose=False)[0][
-                        "count()"
-                    ]
-                except YtError as err:
-                    if not err.contains_code(InstanceUnavailableCode):
-                        raise
-                    # The discovery group is shared between incarnations of a clique with
-                    # the same alias, so it may contain a stale member of a dead instance
-                    # until its lease expires.
-                    return False
-                clique_size_per_instance.append(clique_size)
-            # print_debug("Clique sizes over all instances: {}".format(clique_size_per_instance))
-            if not clique_size_per_instance:
-                return False
-            return min(clique_size_per_instance) == self.instance_count
+            instances = self.get_active_instances()
+            return len(instances) == self.instance_count and self._check_discovery_sync(instances)
 
         wait(check_all_instance_pairs)
 
@@ -502,7 +511,6 @@ class Clique(object):
 
     def __exit__(self, exc_type, exc_value, traceback):
         print_debug("Exiting clique", self.op.id)
-        time.sleep(2)
         try:
             self.op.complete()
 
@@ -552,7 +560,7 @@ class Clique(object):
         return YtError("ClickHouse request failed:\n" + "\n".join(result))
 
     def make_request(self, url, query, headers, format="JSON", params=None, verbose=False,
-                     only_rows=True, full_response=False, timeout=None, method="POST", auth=None):
+                     only_rows=True, full_response=False, timeout=None, method="POST", auth=None, proxies=None):
         if params is None:
             params = {}
         # Make some improvements to query: strip trailing semicolon, add format if needed.
@@ -580,7 +588,9 @@ class Clique(object):
         params["output_format_json_quote_64bit_integers"] = 0
         params["output_format_json_quote_denormals"] = 1
 
-        result = requests.request(method=method, url=url, data=query, headers=headers, params=params, timeout=timeout, verify=False, auth=auth)
+        result = requests.request(
+            method=method, url=url, data=query, headers=headers, params=params,
+            timeout=timeout, verify=False, auth=auth, proxies=proxies)
 
         inner_errors = []
 
@@ -642,6 +652,10 @@ class Clique(object):
     ):
         host = instance.attributes["host"]
         port = instance.attributes["http_port"]
+        proxies = None
+        if host == "localhost":
+            host = "[::1]"
+            proxies = {"no_proxy": "::1"}
 
         query_id = parts_to_uuid(random.randint(0, 2 ** 64 - 1), (Clique.clique_index << 32) | Clique.query_index)
         Clique.query_index += 1
@@ -670,6 +684,7 @@ class Clique(object):
                 full_response=full_response,
                 headers=headers,
                 timeout=timeout,
+                proxies=proxies,
             )
         except requests.ConnectionError as err:
             print_debug("Caught network level error: ", err)
@@ -828,26 +843,46 @@ class Clique(object):
     def get_clique_id(self):
         return self.op.id
 
+    def _check_discovery_sync(self, instances):
+        if not instances:
+            return False
+        job_ids = {str(instance) for instance in instances}
+        for instance in instances:
+            try:
+                response = requests.get(
+                    "http://{}:{}/orchid/clique_discovery".format(
+                        instance.attributes["host"], instance.attributes["monitoring_port"]
+                    ),
+                    timeout=5,
+                )
+                response.raise_for_status()
+                members = response.json()
+            except (requests.ConnectionError, requests.Timeout):
+                return False
+            if set(members) != job_ids:
+                return False
+        return True
+
     def wait_instance_count(self, instance_count, unwanted_jobs=[], wait_discovery_sync=False):
         unwanted_jobs = [str(job) for job in unwanted_jobs]
 
         def check():
             instances = sorted(self.get_active_instances())
-            job_ids = [str(instance) for instance in instances]
             if len(instances) != instance_count:
                 return False
             for instance in instances:
                 if str(instance) in unwanted_jobs:
                     return False
             if wait_discovery_sync:
-                for instance in instances:
-                    result = self.make_direct_query(instance, "select job_id from system.clique order by job_id")
-                    result = [instance["job_id"] for instance in result]
-                    if result != job_ids:
-                        return False
+                return self._check_discovery_sync(instances)
             return True
 
         wait(check)
+
+    def wait_for_query_log_table(self):
+        assert self.query_log_table_path is not None
+        wait(lambda: exists(self.query_log_table_path))
+        wait(lambda: get(self.query_log_table_path + "/@tablet_state") == "mounted")
 
     def get_query_log_rows(self, query_id, include_secondary_queries=True):
         query = f'* from [{self.query_log_table_path}] where [initial_query_id] = "{query_id}" and [type] = "QueryFinish"'
@@ -857,36 +892,52 @@ class Clique(object):
         return select_rows(query, verbose=True)
 
     def wait_and_get_query_log_rows(self, query_id, include_secondary_queries=True):
-        def validate_query_log_rows(rows):
-            initial_queries = [row for row in rows if row["is_initial_query"] == 1]
-            if len(initial_queries) == 0:
-                return False
+        return self.wait_and_get_query_log_rows_batch(
+            [query_id], include_secondary_queries=include_secondary_queries,
+        )
 
-            assert len(initial_queries) == 1
+    def wait_and_get_query_log_rows_batch(
+        self,
+        query_ids: List[str],
+        include_secondary_queries: bool = True,
+    ) -> List[dict]:
+        """Wait for initial query finish entries and their declared secondary queries."""
+        if not query_ids:
+            return []
 
-            if not include_secondary_queries:
-                assert len(rows) == 1
-                return True
+        self.wait_for_query_log_table()
 
-            secondary_query_count = len(initial_queries[0]["chyt_secondary_query_ids"])
-            assert len(rows) <= secondary_query_count + 1
+        def wait_for_entries(ids, is_initial):
+            ids = set(ids)
+            if not ids:
+                return []
+            id_list = ", ".join(f'"{query_id}"' for query_id in sorted(ids))
+            rows = []
 
-            return len(rows) == secondary_query_count + 1
+            def check():
+                nonlocal rows
+                rows = select_rows(
+                    f"* from [{self.query_log_table_path}] "
+                    f"where [query_id] in ({id_list}) "
+                    f'and [is_initial_query] = {int(is_initial)} and [type] = "QueryFinish"',
+                    verbose=False,
+                )
+                actual_ids = {row["query_id"] for row in rows}
+                assert len(rows) == len(actual_ids)
+                return actual_ids == ids
 
-        result = []
+            wait(check)
+            return rows
 
-        def get_and_validate_query_log_rows():
-            nonlocal result
-            result = self.get_query_log_rows(query_id, include_secondary_queries)
-            return validate_query_log_rows(result)
-
-        # Query log table is created on the first flush.
-        wait(lambda: exists(self.query_log_table_path))
-        wait(lambda: get(self.query_log_table_path + "/@tablet_state") == "mounted")
-
-        wait(get_and_validate_query_log_rows)
-
-        return result
+        initial_rows = wait_for_entries(query_ids, is_initial=True)
+        if not include_secondary_queries:
+            return initial_rows
+        secondary_ids = {
+            query_id
+            for row in initial_rows
+            for query_id in row["chyt_secondary_query_ids"]
+        }
+        return initial_rows + wait_for_entries(secondary_ids, is_initial=False)
 
     def attach_gdb(self, ex, instance_cookie=0, autoresume=True):
         instances = self.get_active_instances()
@@ -894,6 +945,11 @@ class Clique(object):
         for inst in instances:
             if inst.attributes['job_cookie'] == instance_cookie:
                 attach_gdb(inst.attributes['pid'], ex, autoresume=autoresume)
+
+
+def with_tablet_cell(test):
+    test.requires_tablet_cell = True
+    return test
 
 
 class ClickHouseTestBase(YTEnvSetup):
@@ -922,6 +978,14 @@ class ClickHouseTestBase(YTEnvSetup):
         }
     }
 
+    DELTA_CONTROLLER_AGENT_CONFIG = {
+        "controller_agent": {
+            "job_tracker": {
+                "node_disconnection_timeout": 10_000,
+            },
+        },
+    }
+
     DELTA_HTTP_PROXY_CONFIG = {
         "clickhouse": {
             "discovery_cache": {
@@ -937,6 +1001,7 @@ class ClickHouseTestBase(YTEnvSetup):
     }
 
     DELTA_CHYT_CONFIG = {
+        "solomon_exporter": {"grid_step": 100},
         "yt" : {
             "enable_schema_id_fetching": "1",
         }
@@ -968,7 +1033,7 @@ class ClickHouseTestBase(YTEnvSetup):
         result = {}
         for base in cls.__mro__[::-1]:
             patch = base.__dict__.get("DELTA_CHYT_CONFIG", {})
-            update_inplace(result, patch)
+            update_inplace(result, copy.deepcopy(patch))
         return result
 
     @classmethod
@@ -1039,8 +1104,14 @@ class ClickHouseTestBase(YTEnvSetup):
         Clique.proxy_address = cls._get_proxy_address()
         Clique.chyt_http_address = cls._get_chyt_http_address()
 
+    def _create_tmp_path(self):
+        self.tmp_path = f"//tmp/{uuid4().hex}"
+        create("map_node", self.tmp_path)
+
     def setup_method(self, method):
         super().setup_method(method)
+
+        self._create_tmp_path()
 
         create_user("yt-clickhouse-cache")
         create_user("yt-clickhouse")
@@ -1053,8 +1124,33 @@ class ClickHouseTestBase(YTEnvSetup):
         create_user("chyt-sql-objects")
         yt_set("//sys/accounts/sys/@acl/end", make_ace("allow", "chyt-sql-objects", "use"))
 
-        sync_create_cells(1)
+        if getattr(method, "requires_tablet_cell", False) or getattr(type(self), "requires_tablet_cell", False):
+            sync_create_cells(1)
         create_access_control_object_namespace(name="chyt")
+
+
+class ClickHouseTestBaseWithSharedClique(ClickHouseTestBase):
+    @pytest.fixture(scope="class", autouse=True)
+    def _shared_clique_environment(self):
+        super().setup_method(None)
+        try:
+            yield
+        finally:
+            super().teardown_method(None)
+
+    @pytest.fixture(scope="class")
+    def clique(self, _shared_clique_environment):
+        """Keep the default Clique alive until class-scoped environment cleanup."""
+        # Per-test Cypress writes bypass CHYT cache invalidation.
+        config_patch = update(get_disabled_cache_config(), self._collect_delta_chyt_config())
+        with Clique(1, config_patch=config_patch) as clique:
+            yield clique
+
+    def setup_method(self, method):
+        self._create_tmp_path()
+
+    def teardown_method(self, method):
+        pass
 
 
 def enable_sequoia(test_class):

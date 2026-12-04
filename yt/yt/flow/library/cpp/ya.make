@@ -1,4 +1,7 @@
 RECURSE(
+    agent
+    agent_server
+    source_read_delay
     pipeline_helpers
     buffers
     client
@@ -15,11 +18,25 @@ RECURSE(
     file_providers
     file_storage
     misc
+    jobtruck
     multiplexer
     parsers
     partitioning
+    pipeline_tables
     process_function
     tables
+    throughput_autoscaler
     vanilla
     worker
 )
+
+IF (OPENSOURCE_PROJECT == "yt-cpp-sdk")
+    RECURSE_ROOT_RELATIVE(
+        yt/yt/flow/extensions/framing
+        yt/yt/flow/extensions/ydb/cpp
+        yt/yt/flow/extensions/ydb/test/auth_probe
+        yt/yt/flow/extensions/ydb/test/pipeline
+        yt/yt/flow/extensions/ydb/test/probe
+        yt/yt/flow/tests/extension_registry
+    )
+ENDIF()

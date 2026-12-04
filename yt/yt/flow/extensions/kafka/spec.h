@@ -125,10 +125,10 @@ DEFINE_REFCOUNTED_TYPE(TCommonKafkaSinkParameters);
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TKafkaSinkParameters
-    : public TOrderedAsyncSinkBase::TParameters
+    : public TSinkBase::TParameters
     , public virtual TCommonKafkaSinkParameters
 {
-    EKafkaDeliveryGuarantee DeliveryGuarantee = EKafkaDeliveryGuarantee::AtLeastOnce;
+    EKafkaDeliveryGuarantee DeliveryGuarantee = EKafkaDeliveryGuarantee::ExactlyOnce;
 
     //! With #EKafkaDeliveryGuarantee::ExactlyOnce, the sink's transactional id is this prefix followed
     //! by its producer id. A consumer group of the same name keeps the sink's progress as its offset on
@@ -150,7 +150,7 @@ struct TKafkaSinkParameters
 DEFINE_REFCOUNTED_TYPE(TKafkaSinkParameters);
 
 struct TDynamicKafkaSinkParameters
-    : public TOrderedAsyncSinkBase::TDynamicParameters
+    : public TSinkBase::TDynamicParameters
 {
     //! With #EKafkaDeliveryGuarantee::ExactlyOnce, lets the sink start when its progress marker is
     //! missing although earlier sessions may have committed messages the persisted state does not

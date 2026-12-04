@@ -133,6 +133,35 @@ void AddAllocationToAbort(NProto::NNode::TRspHeartbeat* response, const TAllocat
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void MergeAllocationUpdates(
+    NStrategy::TAllocationUpdate* update,
+    const NStrategy::TAllocationUpdate& otherUpdate)
+{
+    YT_VERIFY(update->AllocationId == otherUpdate.AllocationId);
+    YT_VERIFY(update->OperationId == otherUpdate.OperationId);
+    YT_VERIFY(update->ControllerEpoch == otherUpdate.ControllerEpoch);
+    YT_VERIFY(!update->AllocationResources || update->ResourcesUpdateTime > 0);
+    YT_VERIFY(!otherUpdate.AllocationResources || otherUpdate.ResourcesUpdateTime > 0);
+
+    update->Finished |= otherUpdate.Finished;
+
+    if (otherUpdate.PreemptibleProgressStartTime &&
+        (!update->PreemptibleProgressStartTime ||
+            *update->PreemptibleProgressStartTime < *otherUpdate.PreemptibleProgressStartTime))
+    {
+        update->PreemptibleProgressStartTime = otherUpdate.PreemptibleProgressStartTime;
+    }
+
+    if (otherUpdate.AllocationResources &&
+        (!update->AllocationResources || update->ResourcesUpdateTime < otherUpdate.ResourcesUpdateTime))
+    {
+        update->AllocationResources = otherUpdate.AllocationResources;
+        update->ResourcesUpdateTime = otherUpdate.ResourcesUpdateTime;
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TNodeShardGlobalSensors::TNodeShardGlobalSensors(TNodeShard* nodeShard)
     : NodeShard_(nodeShard)
 {
@@ -588,19 +617,21 @@ void TNodeShard::DoProcessHeartbeat(const TScheduler::TCtxNodeHeartbeatPtr& cont
 
     auto node = GetOrRegisterNode(nodeId, descriptor, ENodeState::Online);
 
-    if (request->has_job_reporter_queue_is_too_large()) {
-        auto oldValue = node->GetJobReporterQueueIsTooLarge();
-        auto newValue = request->job_reporter_queue_is_too_large();
-        if (oldValue && !newValue) {
-            --JobReporterQueueIsTooLargeNodeCount_;
+    auto maybePauseHeartbeat = [&] (bool beforeStateCheck) {
+        auto isPaused = [&] {
+            return beforeStateCheck
+                ? Config_->TestingOptions->PauseNodeHeartbeatsBeforeStateCheck
+                : Config_->TestingOptions->PauseNodeHeartbeatsAfterStateCheck;
+        };
+        if (isPaused()) {
+            node->SetHeartbeatPaused(true);
+            auto guard = Finally([&] { node->SetHeartbeatPaused(false); });
+            while (isPaused()) {
+                TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(10));
+            }
         }
-        if (!oldValue && newValue) {
-            ++JobReporterQueueIsTooLargeNodeCount_;
-        }
-        YT_TLOG_DEBUG_IF(newValue, "Job reporter queue is too large")
-            .With("NodeAddress", descriptor.GetDefaultAddress());
-        node->SetJobReporterQueueIsTooLarge(newValue);
-    }
+    };
+    maybePauseHeartbeat(/*beforeStateCheck*/ true);
 
     if (node->GetSchedulerState() == ENodeState::Online) {
         // NB: Resource limits and usage of node should be updated even if
@@ -644,6 +675,20 @@ void TNodeShard::DoProcessHeartbeat(const TScheduler::TCtxNodeHeartbeatPtr& cont
             return;
         }
 
+        if (request->has_job_reporter_queue_is_too_large()) {
+            auto oldValue = node->GetJobReporterQueueIsTooLarge();
+            auto newValue = request->job_reporter_queue_is_too_large();
+            if (oldValue && !newValue) {
+                --JobReporterQueueIsTooLargeNodeCount_;
+            }
+            if (!oldValue && newValue) {
+                ++JobReporterQueueIsTooLargeNodeCount_;
+            }
+            YT_TLOG_DEBUG_IF(newValue, "Job reporter queue is too large")
+                .With("NodeAddress", descriptor.GetDefaultAddress());
+            node->SetJobReporterQueueIsTooLarge(newValue);
+        }
+
         int schedulingHeartbeatComplexity = strategyProxy->GetSchedulingHeartbeatComplexity();
         node->SetSchedulingHeartbeatComplexity(schedulingHeartbeatComplexity);
 
@@ -666,6 +711,8 @@ void TNodeShard::DoProcessHeartbeat(const TScheduler::TCtxNodeHeartbeatPtr& cont
             GlobalSensors_->HeartbeatResponseProtoMessageBytes().Increment(response->ByteSizeLong());
         }
     });
+
+    maybePauseHeartbeat(/*beforeStateCheck*/ false);
 
     if (resourceLimits.GetUserSlots() > 0) {
         MaybeDelay(Config_->TestingOptions->NodeHeartbeatProcessingDelay);
@@ -957,6 +1004,12 @@ std::vector<TError> TNodeShard::HandleNodesAttributes(const std::vector<std::pai
         }
 
         auto execNode = IdToNode_[nodeId];
+        execNode->SetLastReportedMasterState(newState);
+
+        if (newState == NNodeTrackerClient::ENodeState::Online && execNode->GetHasPendingUnregistration()) {
+            // Finish unregistering the node before registering it in the strategy again.
+            continue;
+        }
 
         if (execNode->GetSchedulerState() == ENodeState::Offline &&
             newState == NNodeTrackerClient::ENodeState::Online &&
@@ -1002,11 +1055,20 @@ std::vector<TError> TNodeShard::HandleNodesAttributes(const std::vector<std::pai
             // State change must happen before aborting allocations.
             UpdateNodeState(execNode, newState, execNode->GetSchedulerState());
 
-            AbortAllAllocationsAtNode(execNode, EAbortReason::NodeOffline);
+            UnregisterNode(execNode);
             ++nodeChangesCount;
             continue;
         } else if (oldState != newState) {
             UpdateNodeState(execNode, newState, execNode->GetSchedulerState());
+        }
+
+        if (newState != NNodeTrackerClient::ENodeState::Online) {
+            // Offline nodes must not be registered in the strategy when their tags change.
+            if (execNode->Tags() != tags) {
+                execNode->SetTags(std::move(tags));
+                ++nodeChangesCount;
+            }
+            continue;
         }
 
         if ((oldState != NNodeTrackerClient::ENodeState::Online && newState == NNodeTrackerClient::ENodeState::Online) || execNode->Tags() != tags || !execNode->GetRegistrationError().IsOK()) {
@@ -1096,6 +1158,8 @@ void TNodeShard::SuspendOperationScheduling(TOperationId operationId)
     if (auto* operationState = FindOperationState(operationId)) {
         operationState->ForbidNewAllocations = true;
     }
+
+    MaybeDelay(Config_->TestingOptions->OperationSchedulingSuspensionDelay);
 }
 
 void TNodeShard::ResumeOperationScheduling(TOperationId operationId)
@@ -1581,6 +1645,8 @@ NStrategy::TAllocationUpdate& TNodeShard::AddAllocationUpdateToSubmitToStrategy(
         operationState->AllocationsToSubmitToStrategy.insert(allocation->GetId());
     }
 
+    allocationToSubmitToStrategy.ControllerEpoch = operationState->ControllerEpoch;
+
     return allocationToSubmitToStrategy;
 }
 
@@ -1693,6 +1759,8 @@ void TNodeShard::UnregisterNode(const TExecNodePtr& node)
 
 void TNodeShard::DoUnregisterNode(const TExecNodePtr& node)
 {
+    node->SetHasPendingUnregistration(false);
+
     if (node->GetMasterState() == NNodeTrackerClient::ENodeState::Online && node->GetSchedulerState() == ENodeState::Online) {
         SubtractNodeResources(node);
     }
@@ -1701,6 +1769,7 @@ void TNodeShard::DoUnregisterNode(const TExecNodePtr& node)
 
     if (node->GetJobReporterQueueIsTooLarge()) {
         --JobReporterQueueIsTooLargeNodeCount_;
+        node->SetJobReporterQueueIsTooLarge(false);
     }
 
     node->SetSchedulerState(ENodeState::Offline);
@@ -2313,6 +2382,7 @@ void TNodeShard::OnAllocationRunning(const TAllocationPtr& allocation, NProto::T
             operationState);
 
         allocationToSubmitToStrategy.AllocationResources = allocation->ResourceUsage();
+        allocationToSubmitToStrategy.ResourcesUpdateTime = now;
     }
 }
 
@@ -2385,20 +2455,39 @@ void TNodeShard::SubmitAllocationsToStrategy()
             for (const auto& allocationId : allocationsToPostpone) {
                 auto& allocationUpdate = GetOrCrash(allocationsToSubmit, allocationId);
 
-                // An allocation present in the global submit map but no longer tracked by its
-                // operation's per-op index is an orphan left by a revival that interleaved while the
-                // map was swapped out; re-adding it would resurrect a stale update that can never be
-                // purged. Only re-add updates the operation still tracks; drop the rest.
+                // An update produced before a revival must not be replayed after it: revival recreates
+                // an allocation state for every allocation of the controller agent's snapshot, so a
+                // stale finish would retire a live allocation.
                 auto* operationState = FindOperationState(allocationUpdate.OperationId);
-                if (!operationState || !operationState->AllocationsToSubmitToStrategy.contains(allocationId)) {
+                if (!operationState || operationState->ControllerEpoch != allocationUpdate.ControllerEpoch) {
                     continue;
                 }
 
-                AllocationsToSubmitToStrategy_.try_emplace(allocationId, std::move(allocationUpdate));
+                // The submit map was swapped out while the batch was in flight, so it may already hold
+                // another update for this allocation, produced by a heartbeat or re-added by another
+                // parked batch. Folding the two together is what keeps a finish from being dropped.
+                // NB: try_emplace does not touch |allocationUpdate| when the key is already present.
+                auto [it, inserted] = AllocationsToSubmitToStrategy_.try_emplace(allocationId, std::move(allocationUpdate));
+                if (!inserted) {
+                    auto& submittedUpdate = it->second;
+                    MergeAllocationUpdates(&submittedUpdate, allocationUpdate);
+                }
+
+                // NB: A concurrent batch's erase loop below may have dropped this allocation from the
+                // per-operation index while this batch was in flight, and an entry missing from the
+                // index survives every purge.
+                operationState->AllocationsToSubmitToStrategy.insert(allocationId);
             }
 
             for (const auto& allocation : allocationUpdates) {
                 if (allocationsToPostpone.contains(allocation.AllocationId)) {
+                    continue;
+                }
+
+                // A newer update for this allocation may have been produced while the batch was in
+                // flight. The per-operation index must keep mirroring the global submit map, otherwise
+                // that update is dropped by the guard above and its entry outlives every purge.
+                if (AllocationsToSubmitToStrategy_.contains(allocation.AllocationId)) {
                     continue;
                 }
 

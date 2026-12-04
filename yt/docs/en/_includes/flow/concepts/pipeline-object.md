@@ -16,12 +16,17 @@ In {{product-name}}, a *pipeline* is a special Cypress object of type `pipeline`
 | --- | --- |
 | `input_messages` | Index of input messages for [transform computations](../../../flow/concepts/computation.md#ttransformcomputation), used for deduplication. |
 | `compact_input_messages` | Compact index of input messages. It’s used by default for all computations, except when `experimental_enable_non_uint_key` is enabled; the behavior is overridden by the `use_compact_input_messages` parameter in [TComputationSpec](../../../flow/generated_docs/all_yson_structs.md#NYT_NFlow_TComputationSpec). |
+| `failed_messages` | Failed messages explicitly saved with [`AddFailedMessage`](../../../flow/concepts/failed-messages.md) so that processing can continue for other messages. |
 | `compact_output_messages` | Not used. |
 | `compact_partition_output_messages` | Output messages of transform computations, physically grouped by partitions and chunked by `stream_id` / `chunk_id` for optimal reading. |
 | `states` | User and service [states](../../../flow/concepts/stateful.md) stored by [key](../../../flow/concepts/glossary.md#key). |
 | `partition_states` | States stored by partition. |
 | `timers` | [Timers](../../../flow/concepts/glossary.md#timer) of the user code. |
 | `controller_logs` | Event logs of the [Controller](../../../flow/concepts/glossary.md#controller) in the PublicFlowController category. |
+| `logs/` | Controller log directory. |
+| `logs/sources_meta` | Log source metadata. |
+| `logs/logs_meta` | Log file metadata. |
+| `logs/logs` | Log lines. |
 | `flow_state` | Current Flow state. |
 | `flow_state_obsolete` | Flow KV storage for named objects (spec, dynamic_spec, etc.). |
 | `flow_control` | Published controller address; also the leader lease with the Dyntable election backend. |
@@ -30,7 +35,7 @@ In {{product-name}}, a *pipeline* is a special Cypress object of type `pipeline`
 | `leases` | Dyntable election backend: partition lease owners and the pipeline-wide lease deadline that fences stale workers. |
 | `leader_election_lock` | Controller election lock for the Chaos backend. |
 
-After you create a pipeline, these tables appear under the path `<pipeline_path>/<table_name>` and are automatically mounted.
+After you create a pipeline, the internal tables appear under the path `<pipeline_path>/<table_name>` and are automatically mounted.
 
 The table set, schemas, and base attributes for `create pipeline` are defined in [`definitions.yson`]({{source-root}}/yt/yt/flow/library/pipeline_tables/definitions.yson).
 

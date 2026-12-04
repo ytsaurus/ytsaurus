@@ -31,13 +31,15 @@ On the Go side, the choice of constructor doesn’t select `Swift` versus `Trans
 | `flow.NewRowSourceComputation(id, fn)` | `Source` | `TSwiftOrderedSourceCompanionComputation` or `TTransformOrderedSourceCompanionComputation` |
 | `flow.NewBatchSourceComputation(id, fn)` | `Source` | `TSwiftOrderedSourceCompanionComputation` or `TTransformOrderedSourceCompanionComputation` |
 
+To receive timers or key visits, use `TTransformCompanionComputation`. A spec for `TSwiftMapCompanionComputation` fails validation if it declares timer streams (`timer_streams`) or key-visitor streams (`key_visitor_streams`). See [companion computation types](../../flow/concepts/companion.md#computation-types).
+
 For a source, `TSwiftOrderedSourceCompanionComputation` is suitable only for deterministic processing without user state. If a SourceComputation uses [internal state](state.md) or non-deterministic logic, specify `TTransformOrderedSourceCompanionComputation` in the spec: the worker materializes the output and commits it together with the state and the source offset. The internal state key in such a computation is the source partition key.
 
 ## Creating a Computation {#computation}
 
 A computation is created by a constructor and registered in `flow.Pipeline` through `pipeline.Add`. Here is an example from [Shuffle](examples/shuffle.md), where the companion serves both ends of the pipeline — the source and the transform:
 
-[Source code: `main.go`]({{source-root}}/yt/yt/flow/examples/go/shuffle/main.go)
+{% code '/yt/yt/flow/examples/go/shuffle/main.go' lang='go' lines='[BEGIN main]-[END main]' %}
 
 The constructors take two required parameters:
 
@@ -188,36 +190,7 @@ The low-level `flow.Payload`, `flow.PayloadBuilder`, and `rt.MessageBuilder` rem
 
 The function from [WordCount](examples/wordcount.md) counts the occurrences of every word in the key’s [state](../../flow/concepts/glossary.md#state):
 
-```go
-type wordCountMapper struct{}
-
-var _ flow.RowFunction = (*wordCountMapper)(nil)
-
-func (*wordCountMapper) OnMessage(
-	ctx context.Context,
-	rt flow.Runtime,
-	msg flow.ExtendedMessage,
-	out flow.OutputCollector,
-) error {
-	var input wordMessage
-	if err := msg.ConvertTo(&input); err != nil {
-		return err
-	}
-
-	state, err := flow.OpenYSONState[wordCountState](rt, wordStateName, msg)
-	if err != nil {
-		return err
-	}
-
-	fresh := state.Empty()
-	counter := state.Value()
-	if fresh {
-		counter.Word = input.Word
-	}
-	counter.Count++
-	return nil
-}
-```
+{% code '/yt/yt/flow/examples/go/word_count/word_count_mapper.go' lang='go' lines='[BEGIN word_count_mapper]-[END word_count_mapper]' %}
 
 ### Optional handlers {#optional-handlers}
 
@@ -228,7 +201,7 @@ func (*wordCountMapper) OnMessage(
 | `flow.RowTimerFunction` | `OnTimer(ctx, rt, timer, out)` | `flow.Timer` |
 | `flow.RowVisitFunction` | `OnVisit(ctx, rt, visit, out)` | `flow.Visit` |
 
-This is how handler optionality is expressed in Go: a computation declares only the methods it needs. The worker delivers timers and visits according to the computation’s spec, and the Go SDK skips those whose handler isn’t implemented. User structures implement these interfaces on a pointer, so that the value isn’t copied when the methods are called; the `var _ flow.RowFunction = (*myFunction)(nil)` check fixes the contract at compile time.
+This is how handler optionality is expressed in Go: a computation declares only the methods it needs. For `TTransformCompanionComputation`, the worker delivers timers and visits according to the computation’s spec, and the Go SDK skips those whose handler isn’t implemented. User structures implement these interfaces on a pointer, so that the value isn’t copied when the methods are called; the `var _ flow.RowFunction = (*myFunction)(nil)` check fixes the contract at compile time.
 
 ```go
 type urlDownloadFunction struct{}
@@ -266,7 +239,7 @@ For complete examples, see [URL Downloader](examples/url_downloader.md) and [Wai
 
 ### BatchFunction {#batch-function}
 
-`flow.BatchFunction` receives the whole batch of messages that arrived from the [worker](../../flow/concepts/glossary.md#worker) in a single call of the `OnMessages` method. Timers and visits are handled by the `flow.BatchTimerFunction` (`OnTimers`) and `flow.BatchVisitFunction` (`OnVisits`) interfaces.
+`flow.BatchFunction` receives the whole batch of messages that arrived from the [worker](../../flow/concepts/glossary.md#worker) in a single call of the `OnMessages` method. For `TTransformCompanionComputation`, use the `flow.BatchTimerFunction` (`OnTimers`) and `flow.BatchVisitFunction` (`OnVisits`) interfaces to handle timers and visits.
 
 A batch corresponds to one worker request and may contain messages with different [keys](../../flow/concepts/glossary.md#key); per-key grouping, if needed, is done in user code (see [Companion](../../flow/concepts/companion.md#schema)).
 
@@ -391,6 +364,7 @@ close(results)
 | `rt.StreamSpecs()` | The computation streams and their schemas |
 | `rt.MinWatermark()` | The minimum [watermark](../../flow/concepts/glossary.md#timestamps-and-watermarks) across all input streams |
 | `rt.Watermark(streamID)` | The [watermark](../../flow/concepts/glossary.md#timestamps-and-watermarks) of a specific stream |
+| `rt.SystemWatermark(streamID)` | The [system watermark](../../flow/concepts/watermarks.md#systemwatermark) of a specific stream |
 | `rt.InternalState(name)` | The holder of an internal [state](../../flow/concepts/glossary.md#state) |
 | `rt.ExternalState(name)` | The holder of an external state owned by the computation |
 | `rt.JoinedExternalState(name)` | The holder of a joined external state (read-only) |
@@ -444,9 +418,12 @@ minWatermark := rt.MinWatermark()
 
 // The watermark of a specific stream
 watermark, ok := rt.Watermark("stream_id")
+
+// The system watermark of a specific stream
+systemWatermark, ok := rt.SystemWatermark("stream_id")
 ```
 
-The second value returned by `rt.Watermark` tells whether the request reported the watermark of that stream. `rt.MinWatermark()` is zero if the request reported no watermarks at all: event time hasn’t moved yet.
+The second value returned by `rt.Watermark` and `rt.SystemWatermark` tells whether the request reported the watermarks of that stream. `rt.MinWatermark()` is the minimum across the input streams of the computation spec, as in C++: timer stream watermarks don’t count, an input stream the request reported no watermark for counts as zero, and a computation without input streams gets `math.MaxUint64`.
 
 ## OutputCollector {#output-collector}
 

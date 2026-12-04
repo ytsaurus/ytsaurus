@@ -2,6 +2,7 @@
 
 #include "artifact.h"
 #include "bootstrap.h"
+#include "pending_downloads_tracker.h"
 #include "private.h"
 
 #include <yt/yt/server/node/data_node/blob_chunk.h>
@@ -74,6 +75,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
+#include <library/cpp/yt/memory/non_null_ptr.h>
 #include <library/cpp/yt/memory/ref.h>
 
 #include <util/generic/algorithm.h>
@@ -563,8 +565,8 @@ public:
 
     TFuture<TArtifactPtr> DownloadArtifact(
         const TArtifactKey& key,
-        const TArtifactDownloadOptions& artifactDownloadOptions,
-        bool* fetchedFromCache = nullptr)
+        const TArtifactDownloadContext& artifactDownloadContext,
+        TNonNullPtr<TCacheEventState> cacheEventState)
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
@@ -576,7 +578,7 @@ public:
         traceContext->PackBaggage(std::move(baggage));
 
         auto chunkReadOptions = MakeClientChunkReadOptions(
-            artifactDownloadOptions,
+            artifactDownloadContext,
             /*bypassArtifactCache*/ false);
 
         auto Logger = ExecNodeLogger()
@@ -593,42 +595,43 @@ public:
 
         if (cookie.IsActive()) {
             auto future = ExtractRegisteredChunk(key);
-            if (fetchedFromCache) {
-                // NB: fetchedFromCache is set optimistically before validation completes.
-                // If DoValidateChunk finds corruption and falls back to DoDownloadArtifact,
-                // the artifact will be fetched over the network despite fetchedFromCache=true.
-                *fetchedFromCache = !future.IsSet() || future.GetOrCrash().ValueOrDefault(std::nullopt).has_value();
-            }
-            return future.Apply(BIND([=, this, this_ = MakeStrong(this), cookie = std::move(cookie)] (const TErrorOr<std::optional<TRegisteredChunkDescriptor>>& optionalDescriptor) mutable {
+            // This is a preliminary value: it is downgraded to Miss in DoValidateChunk
+            // and below if validation falls back to a network download.
+            cacheEventState->CacheEventType = future.IsSet() && !future.GetOrCrash().ValueOrDefault(std::nullopt).has_value()
+                ? ECacheEventType::Miss
+                : ECacheEventType::Hit;
+            return future.Apply(BIND([=, this, this_ = MakeStrong(this), cookie = std::move(cookie), cacheEventState = std::move(cacheEventState)] (const TErrorOr<std::optional<TRegisteredChunkDescriptor>>& optionalDescriptor) mutable {
                 if (optionalDescriptor.IsOK() && optionalDescriptor.ValueOrCrash().has_value()) {
                     // Artifact is on disk but not in the in-memory SLRU index (e.g. after node restart).
-                    DoValidateArtifact(std::move(cookie), key, artifactDownloadOptions, chunkReadOptions, *optionalDescriptor.ValueOrCrash(), Logger);
+                    DoValidateArtifact(std::move(cookie), key, artifactDownloadContext, chunkReadOptions, *optionalDescriptor.ValueOrCrash(), Logger, cacheEventState);
                 } else {
                     if (!optionalDescriptor.IsOK()) {
                         YT_TLOG_WARNING("Error extracting registered chunk")
                             .With(optionalDescriptor);
                     }
-                    DoDownloadArtifact(std::move(cookie), key, artifactDownloadOptions, chunkReadOptions, Logger);
+
+                    cacheEventState->CacheEventType = ECacheEventType::Miss;
+                    DoDownloadArtifact(std::move(cookie), key, artifactDownloadContext, chunkReadOptions, Logger);
                 }
                 return cookieValue.As<TArtifactPtr>();
             }));
         } else {
             YT_TLOG_INFO("Artifact is either found in cache or is being downloaded");
-            if (fetchedFromCache) {
-                *fetchedFromCache = true;
-            }
+            cacheEventState->CacheEventType = cookieValue.IsSet() && cookieValue.GetOrCrash().IsOK()
+                ? ECacheEventType::Hit
+                : ECacheEventType::AsyncHit;
         }
         return cookieValue.As<TArtifactPtr>();
     }
 
     std::function<void(IOutputStream*)> MakeArtifactDownloadProducer(
         const TArtifactKey& key,
-        const TArtifactDownloadOptions& artifactDownloadOptions)
+        const TArtifactDownloadContext& artifactDownloadContext)
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
         auto chunkReadOptions = MakeClientChunkReadOptions(
-            artifactDownloadOptions,
+            artifactDownloadContext,
             /*bypassArtifactCache*/ true);
 
         decltype(&TImpl::MakeTableProducer) producerBuilder;
@@ -646,7 +649,7 @@ public:
 
         return (this->*producerBuilder)(
             key,
-            artifactDownloadOptions.TrafficMeter,
+            artifactDownloadContext.TrafficMeter,
             chunkReadOptions,
             // TODO(babenko): throttle preparation
             GetUnlimitedThrottler());
@@ -655,8 +658,7 @@ public:
     TFuture<void> RemoveChunksByLocation(const TCacheLocationPtr& location, bool forbidSlruResurrection)
     {
         return BIND([=, this, this_ = MakeStrong(this)] {
-            auto chunks = GetAll();
-            for (const auto& chunk : chunks) {
+            for (const auto& chunk : GetAll()) {
                 if (chunk->GetLocation() == location) {
                     TryRemove(chunk->GetKey(), forbidSlruResurrection);
                 }
@@ -697,6 +699,9 @@ public:
 
                 RegisteredChunkMap_ = std::move(newRegisteredChunkMap);
             }
+
+            WaitFor(location->GetTrackedChunkRemovalBarrierFuture())
+                .ThrowOnError();
         })
             .AsyncVia(Bootstrap_->GetControlInvoker())
             .Run();
@@ -758,6 +763,7 @@ private:
         auto descriptors = location->Scan();
 
         location->InitializeIds();
+        location->InitializePendingDownloadsTracker();
 
         if (location->GetState() == ELocationState::Crashed) {
             return;
@@ -842,7 +848,8 @@ private:
 
                     guard.Release();
 
-                    auto errorOrChunk = WaitFor(DownloadArtifact(artifactKey, /*artifactDownloadOptions*/ {}));
+                    auto cacheEventState = New<TCacheEventState>();
+                    auto errorOrChunk = WaitFor(DownloadArtifact(artifactKey, /*artifactDownloadContext*/ {}, cacheEventState));
                     if (!errorOrChunk.IsOK()) {
                         YT_TLOG_WARNING("Background artifact validation failed")
                             .With("ArtifactKey", artifactKey)
@@ -884,18 +891,19 @@ private:
             YT_VERIFY(registration);
             return registration.Apply(BIND([=, this, this_ = MakeStrong(this)] () -> std::optional<TRegisteredChunkDescriptor> {
                 auto guard = Guard(UnvalidatedChunkMapsLock_);
-                if (!RegisteredChunkMap_.contains(key)) {
+                auto it = RegisteredChunkMap_.find(key);
+                if (it == RegisteredChunkMap_.end()) {
                     return std::nullopt;
                 }
-                auto descriptor = std::move(GetOrCrash(RegisteredChunkMap_, key));
-                EraseOrCrash(RegisteredChunkMap_, key);
+                auto descriptor = std::move(it->second);
+                RegisteredChunkMap_.erase(it);
                 return std::move(descriptor);
             }));
         }
         if (auto it = RegisteredChunkMap_.find(key); it != RegisteredChunkMap_.end()) {
             auto descriptor = std::move(it->second);
             RegisteredChunkMap_.erase(it);
-            return MakeFuture(std::optional(descriptor));
+            return MakeFuture(std::optional(std::move(descriptor)));
         }
         return MakeFuture<std::optional<TRegisteredChunkDescriptor>>(std::nullopt);
     }
@@ -903,7 +911,7 @@ private:
     void DoDownloadArtifact(
         TInsertCookie cookie,
         const TArtifactKey& key,
-        const TArtifactDownloadOptions& artifactDownloadOptions,
+        const TArtifactDownloadContext& artifactDownloadContext,
         const TClientChunkReadOptions& chunkReadOptions,
         NLogging::TLogger Logger)
     {
@@ -914,58 +922,76 @@ private:
         auto chunkId = GetOrCreateArtifactId(key, canPrepareSingleChunk);
         Logger.AddTag("ChunkId", chunkId);
 
-        auto [location, lockedChunkGuard] = AcquireNewChunkLocation(chunkId);
-        if (!location) {
-            static constexpr auto Message = "Cannot find a suitable location for artifact chunk"_sb;
-            cookie.Cancel(TError(Message));
-            YT_TLOG_ERROR(Message);
-            return;
-        }
+        // COMPAT(dann239): Can be replaced with GetFileSizeEstimateOrCrash after 26.2.
+        auto dataSize = key.TryGetFileSizeEstimate().value_or(0) + GetChunkMetaFileSizeEstimate(key);
 
-        Logger.AddTag("LocationId", location->GetId());
+        AcquireNewChunkLocation(chunkId, dataSize)
+            .AsUnique()
+            .Subscribe(BIND([=, this_ = MakeStrong(this), cookie = std::move(cookie)] (TErrorOr<TCacheLocationWithGuards>&& resultOrError) mutable {
+                if (!resultOrError.IsOK()) {
+                    constexpr std::string_view message = "Failed to acquire location for artifact chunk";
+                    cookie.Cancel(TError(message)
+                        .With(resultOrError));
+                    YT_TLOG_ERROR(message)
+                        .With(resultOrError);
+                    return;
+                }
+                auto result = std::move(resultOrError).ValueOrCrash();
 
-        YT_TLOG_INFO("Loading artifact into cache");
+                if (!result.Location) {
+                    constexpr std::string_view message = "Cannot find a suitable location for artifact chunk";
+                    cookie.Cancel(TError(message));
+                    YT_TLOG_ERROR(message);
+                    return;
+                }
 
-        decltype(&TImpl::DownloadChunk) downloader;
-        if (canPrepareSingleChunk) {
-            downloader = &TImpl::DownloadChunk;
-        } else {
-            switch (FromProto<EDataSourceType>(key.data_source().type())) {
-                case EDataSourceType::File:
-                    downloader = &TImpl::DownloadFile;
-                    break;
-                case EDataSourceType::UnversionedTable:
-                case EDataSourceType::VersionedTable:
-                    downloader = &TImpl::DownloadTable;
-                    break;
-                default:
-                    YT_ABORT();
-            }
-        }
+                Logger.AddTag("LocationId", result.Location->GetId());
 
-        TSessionCounterGuard sessionCounterGuard(location);
+                YT_TLOG_INFO("Loading artifact into cache");
 
-        location->GetAuxPoolInvoker()->Invoke(BIND(
-            downloader,
-            MakeStrong(this),
-            key,
-            location,
-            chunkId,
-            Passed(std::move(sessionCounterGuard)),
-            Passed(std::move(lockedChunkGuard)),
-            artifactDownloadOptions,
-            chunkReadOptions,
-            Passed(std::move(cookie)),
-            Logger));
+                decltype(&TImpl::DownloadChunk) downloader;
+                if (canPrepareSingleChunk) {
+                    downloader = &TImpl::DownloadChunk;
+                } else {
+                    switch (FromProto<EDataSourceType>(key.data_source().type())) {
+                        case EDataSourceType::File:
+                            downloader = &TImpl::DownloadFile;
+                            break;
+                        case EDataSourceType::UnversionedTable:
+                        case EDataSourceType::VersionedTable:
+                            downloader = &TImpl::DownloadTable;
+                            break;
+                        default:
+                            YT_ABORT();
+                    }
+                }
+
+                TSessionCounterGuard sessionCounterGuard(result.Location);
+
+                result.Location->GetAuxPoolInvoker()->Invoke(BIND(
+                    downloader,
+                    this_,
+                    key,
+                    result.Location,
+                    chunkId,
+                    Passed(std::move(sessionCounterGuard)),
+                    Passed(std::move(result.LockedChunkGuard)),
+                    Passed(std::move(result.PendingModification)),
+                    artifactDownloadContext,
+                    chunkReadOptions,
+                    Passed(std::move(cookie)),
+                    Logger));
+            }));
     }
 
     void DoValidateArtifact(
         TInsertCookie cookie,
         const TArtifactKey& key,
-        const TArtifactDownloadOptions& artifactDownloadOptions,
+        const TArtifactDownloadContext& artifactDownloadContext,
         const TClientChunkReadOptions& chunkReadOptions,
         const TRegisteredChunkDescriptor& descriptor,
-        NLogging::TLogger Logger)
+        NLogging::TLogger Logger,
+        TNonNullPtr<TCacheEventState> cacheEventState)
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
@@ -989,19 +1015,21 @@ private:
             MakeStrong(this),
             Passed(std::move(cookie)),
             key,
-            artifactDownloadOptions,
+            artifactDownloadContext,
             chunkReadOptions,
             descriptor,
-            Logger));
+            Logger,
+            cacheEventState));
     }
 
     void DoValidateChunk(
         TInsertCookie cookie,
         const TArtifactKey& key,
-        const TArtifactDownloadOptions& artifactDownloadOptions,
+        const TArtifactDownloadContext& artifactDownloadContext,
         const TClientChunkReadOptions& chunkReadOptions,
         const TRegisteredChunkDescriptor& descriptor,
-        const NLogging::TLogger& Logger)
+        const NLogging::TLogger& Logger,
+        TNonNullPtr<TCacheEventState> cacheEventState)
     {
         // NB(psushin): cached chunks (non-artifacts) are not fsynced when written. This may result in truncated or even empty
         // files on power loss. To detect corrupted chunks we validate their size against value in misc extension.
@@ -1041,10 +1069,12 @@ private:
 
             location->RemoveChunkFiles(chunkId, true);
 
+            cacheEventState->CacheEventType = ECacheEventType::Miss;
+
             DoDownloadArtifact(
                 std::move(cookie),
                 key,
-                artifactDownloadOptions,
+                artifactDownloadContext,
                 chunkReadOptions,
                 Logger);
         }
@@ -1074,23 +1104,44 @@ private:
             .With("ChunkId", descriptor.Id)
             .With("LocationId", location->GetId());
 
+        auto cookie = location->PrepareTrackedChunkRemoval();
+
+        if (auto tracker = location->GetPendingDownloadsTracker()) {
+            location->GetAuxPoolInvoker()->Invoke(BIND([tracker, location, descriptor, cookie = std::move(cookie)] () mutable {
+                auto modification = WaitFor(
+                    tracker->BeginFree(descriptor.DiskSpace)
+                        .AsUnique());
+
+                location->UpdateChunkCount(-1);
+                location->UpdateUsedSpace(-descriptor.DiskSpace);
+                location->RemoveChunkFilesTracked(cookie, descriptor.Id, /*force*/ true);
+
+                if (!modification.IsOK()) {
+                    location->ScheduleDisable(modification);
+                    return;
+                }
+                std::move(modification).ValueOrCrash().Finish();
+            }));
+            return;
+        }
+
         location->UpdateChunkCount(-1);
         location->UpdateUsedSpace(-descriptor.DiskSpace);
-
         location->GetAuxPoolInvoker()->Invoke(BIND(
-            &TCacheLocation::RemoveChunkFiles,
+            &TCacheLocation::RemoveChunkFilesTracked,
             location,
+            Passed(std::move(cookie)),
             descriptor.Id,
             true));
     }
-
 
     TArtifactPtr CreateArtifact(
         const TCacheLocationPtr& location,
         const TArtifactKey& key,
         const TChunkDescriptor& descriptor,
         NChunkClient::TRefCountedChunkMetaPtr meta = nullptr,
-        TLockedChunkGuard&& lockedChunkGuard = {})
+        TLockedChunkGuard&& lockedChunkGuard = {},
+        std::optional<TPendingDownloadsTracker::TPendingModification> pendingModification = {})
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
@@ -1102,6 +1153,9 @@ private:
             /*destroyedHandler*/ BIND_NO_PROPAGATE(&TImpl::OnArtifactDestroyed, MakeStrong(this), location, descriptor));
         OnArtifactCreated(location, descriptor);
         std::move(lockedChunkGuard).Release();
+        if (pendingModification.has_value()) {
+            std::move(*pendingModification).Finish(descriptor.DiskSpace);
+        }
         return artifact;
     }
 
@@ -1247,7 +1301,14 @@ private:
         TAsyncSlruCacheBase::OnRemoved(artifact);
     }
 
-    std::tuple<TCacheLocationPtr, TLockedChunkGuard> AcquireNewChunkLocation(TChunkId chunkId) const
+    struct TCacheLocationWithGuards
+    {
+        TCacheLocationPtr Location;
+        TLockedChunkGuard LockedChunkGuard;
+        std::optional<TPendingDownloadsTracker::TPendingModification> PendingModification;
+    };
+
+    TFuture<TCacheLocationWithGuards> AcquireNewChunkLocation(TChunkId chunkId, i64 dataSize)
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
@@ -1256,16 +1317,18 @@ private:
             TCacheLocationPtr Location;
             int SessionCount;
             i64 AvailableSpace;
+            TPendingDownloadsTrackerPtr Tracker;
         };
         std::vector<TCandidate> candidates;
         for (const auto& location : Locations_) {
             if (location->IsEnabled()) {
-                TCandidate candidate{
+                auto tracker = location->GetPendingDownloadsTracker();
+                candidates.push_back(TCandidate{
                     .Location = location,
                     .SessionCount = location->GetSessionCount(),
-                    .AvailableSpace = location->GetAvailableSpace()
-                };
-                candidates.push_back(candidate);
+                    .AvailableSpace = tracker ? tracker->GetStats().RemainingSpaceEstimateLow : location->GetAvailableSpace(),
+                    .Tracker = tracker,
+                });
             }
         }
 
@@ -1273,14 +1336,100 @@ private:
             return std::pair(candidate.SessionCount, -candidate.AvailableSpace);
         });
 
+        bool trackerPresent = std::ranges::any_of(candidates, [] (auto&& candidate) { return candidate.Tracker != nullptr; });
+        if (trackerPresent) {
+            return BIND([this, this_ = MakeStrong(this), candidates = std::move(candidates), chunkId, dataSize] () -> TCacheLocationWithGuards {
+                auto attempt = [&] (bool reclaim) -> TCacheLocationWithGuards {
+                    for (const auto& candidate : candidates) {
+                        const auto& location = candidate.Location;
+                        if (!location->IsEnabled()) {
+                            continue;
+                        }
+
+                        std::optional<TPendingDownloadsTracker::TPendingModification> modification;
+                        if (auto tracker = candidate.Tracker) {
+                            if (reclaim) {
+                                auto usedSpace = location->GetUsedSpace();
+                                auto remainingSpace = tracker->GetStats().RemainingSpaceEstimateHigh;
+                                if (usedSpace + remainingSpace < dataSize) {
+                                    // NB: It is possible for us to underestimate reclaimable space if we raced with
+                                    // an artifact creation/deletion.
+                                    YT_TLOG_INFO("Skipping reclamation; estimated reclaimable space is insufficient")
+                                        .With("ChunkId", chunkId)
+                                        .With("LocationId", location->GetId())
+                                        .With("UsedSpace", usedSpace)
+                                        .With("RemainingSpace", remainingSpace)
+                                        .With("DataSize", dataSize);
+                                    continue;
+                                }
+
+                                YT_TLOG_INFO("Reclaiming location disk space")
+                                    .With("ChunkId", chunkId)
+                                    .With("LocationId", location->GetId())
+                                    .With("UsedSpace", usedSpace)
+                                    .With("RemainingSpace", remainingSpace)
+                                    .With("DataSize", dataSize);
+
+                                // TODO(dann239): Cancel all pending downloads as well.
+                                for (const auto& chunk : GetAll()) {
+                                    if (chunk->GetLocation() == location) {
+                                        TryRemove(chunk->GetKey(), /*forbidResurrection*/ false);
+                                    }
+                                }
+
+                                WaitFor(location->GetTrackedChunkRemovalBarrierFuture())
+                                    .ThrowOnError();
+                            }
+
+                            auto result = WaitFor(
+                                tracker->TryBeginDownload(dataSize)
+                                    .AsUnique());
+                            if (!result.IsOK()) {
+                                location->ScheduleDisable(result);
+                                continue;
+                            }
+                            if (result.ValueOrCrash()) {
+                                modification.emplace(std::move(*result.ValueOrCrash()));
+                            } else {
+                                continue;
+                            }
+                        }
+                        // NB: The chunk may fail to lock if its older twin is currently being deleted from the location.
+                        if (auto guard = location->TryLockChunk(chunkId)) {
+                            return {
+                                .Location = location,
+                                .LockedChunkGuard = std::move(guard),
+                                .PendingModification = std::move(modification),
+                            };
+                        }
+                    }
+                    return {};
+                };
+
+                if (auto result = attempt(/*reclaim*/ false); result.Location) {
+                    return result;
+                }
+
+                YT_TLOG_INFO("Failed to acquire chunk location; will try again after reclaiming space")
+                    .With("ChunkId", chunkId);
+
+                return attempt(/*reclaim*/ true);
+            })
+                .AsyncVia(Bootstrap_->GetJobInvoker())
+                .Run();
+        }
+
         for (const auto& candidate : candidates) {
             const auto& location = candidate.Location;
             if (auto guard = location->TryLockChunk(chunkId)) {
-                return {location, std::move(guard)};
+                return MakeFuture(TCacheLocationWithGuards{
+                    .Location = location,
+                    .LockedChunkGuard = std::move(guard),
+                });
             }
         }
 
-        return {nullptr, TLockedChunkGuard()};
+        return MakeFuture(TCacheLocationWithGuards{});
     }
 
     static TChunkId GetOrCreateArtifactId(const TArtifactKey& key, bool canPrepareSingleChunk)
@@ -1374,14 +1523,14 @@ private:
     }
 
     TClientChunkReadOptions MakeClientChunkReadOptions(
-        TArtifactDownloadOptions artifactDownloadOptions,
+        TArtifactDownloadContext artifactDownloadContext,
         bool bypassArtifactCache)
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
         auto workloadDescriptor = GetArtifactCacheReaderConfig()->WorkloadDescriptor;
         auto& annotations = workloadDescriptor.Annotations;
-        annotations = artifactDownloadOptions.WorkloadDescriptorAnnotations;
+        annotations = artifactDownloadContext.WorkloadDescriptorAnnotations;
         annotations.push_back("Type: ArtifactCache");
         annotations.push_back(Format("BypassArtifactCache: %v", bypassArtifactCache));
 
@@ -1397,7 +1546,8 @@ private:
         TChunkId chunkId,
         TSessionCounterGuard /*sessionCounterGuard*/,
         TLockedChunkGuard lockedChunkGuard,
-        const TArtifactDownloadOptions& artifactDownloadOptions,
+        std::optional<TPendingDownloadsTracker::TPendingModification> pendingModification,
+        const TArtifactDownloadContext& artifactDownloadContext,
         const TClientChunkReadOptions& chunkReadOptions,
         TInsertCookie cookie,
         const NLogging::TLogger& Logger)
@@ -1426,7 +1576,7 @@ private:
                 CreateBandwithThrottlerProvider(),
                 Bootstrap_->GetReadRpsOutThrottler(),
                 /*mediumThrottler*/ nullptr,
-                artifactDownloadOptions.TrafficMeter);
+                artifactDownloadContext.TrafficMeter);
 
             auto chunkReader = CreateReplicationReader(
                 artifactCacheReaderConfig,
@@ -1543,7 +1693,14 @@ private:
             YT_TLOG_INFO("Chunk is downloaded into cache");
 
             TChunkDescriptor descriptor(chunkId, checkedChunkWriter->GetChunkInfo().disk_space());
-            auto chunk = CreateArtifact(location,  key, descriptor, std::move(chunkMeta), std::move(lockedChunkGuard));
+            auto chunk = CreateArtifact(
+                location,
+                key,
+                descriptor,
+                std::move(chunkMeta),
+                std::move(lockedChunkGuard),
+                std::move(pendingModification));
+
             EndInsertIfEnabled(cookie, std::move(chunk), location);
         } catch (const std::exception& ex) {
             auto error = TError(
@@ -1563,7 +1720,8 @@ private:
         TChunkId chunkId,
         TSessionCounterGuard /*sessionCounterGuard*/,
         TLockedChunkGuard lockedChunkGuard,
-        const TArtifactDownloadOptions& artifactDownloadOptions,
+        std::optional<TPendingDownloadsTracker::TPendingModification> pendingModification,
+        const TArtifactDownloadContext& artifactDownloadContext,
         const TClientChunkReadOptions& chunkReadOptions,
         TInsertCookie cookie,
         const NLogging::TLogger& Logger)
@@ -1589,14 +1747,15 @@ private:
                     location,
                     chunkId,
                     std::move(lockedChunkGuard),
-                    artifactDownloadOptions,
+                    std::move(pendingModification),
+                    artifactDownloadContext,
                     chunkReadOptions,
                     *chunkLayout,
                     Logger);
             } else {
                 auto producer = MakeFileProducer(
                     key,
-                    artifactDownloadOptions.TrafficMeter,
+                    artifactDownloadContext.TrafficMeter,
                     chunkReadOptions,
                     location->GetInThrottler());
 
@@ -1605,6 +1764,7 @@ private:
                     location,
                     chunkId,
                     std::move(lockedChunkGuard),
+                    std::move(pendingModification),
                     producer,
                     Logger);
             }
@@ -1626,7 +1786,7 @@ private:
         i64 offset,
         TFile dataFile,
         i64 expectedSize,
-        const TArtifactDownloadOptions& artifactDownloadOptions,
+        const TArtifactDownloadContext& artifactDownloadContext,
         const TClientChunkReadOptions& chunkReadOptions,
         const IMultiReaderMemoryManagerPtr& multiReaderMemoryManager,
         const std::function<void()>& cleanupTempFiles,
@@ -1655,7 +1815,7 @@ private:
 
         auto producer = MakeFileProducer(
             key,
-            artifactDownloadOptions.TrafficMeter,
+            artifactDownloadContext.TrafficMeter,
             chunkReadOptions,
             location->GetInThrottler(),
             std::vector<TChunkSpec>{chunkSpec},
@@ -1679,7 +1839,8 @@ private:
         const TCacheLocationPtr& location,
         TChunkId chunkId,
         TLockedChunkGuard lockedChunkGuard,
-        const TArtifactDownloadOptions& artifactDownloadOptions,
+        std::optional<TPendingDownloadsTracker::TPendingModification> pendingModification,
+        const TArtifactDownloadContext& artifactDownloadContext,
         const TClientChunkReadOptions& chunkReadOptions,
         const TFileChunkLayout& chunkLayout,
         const NLogging::TLogger& Logger)
@@ -1713,7 +1874,7 @@ private:
                         chunkLayout.Offsets[index],
                         context.DataFile,
                         chunkLayout.Sizes[index],
-                        artifactDownloadOptions,
+                        artifactDownloadContext,
                         chunkReadOptions,
                         multiReaderMemoryManager,
                         context.CleanupTempFiles,
@@ -1732,6 +1893,7 @@ private:
             location,
             chunkId,
             std::move(lockedChunkGuard),
+            std::move(pendingModification),
             dataFileFiller,
             std::ssize(chunkLayout.Offsets),
             Logger);
@@ -1819,7 +1981,8 @@ private:
         TChunkId chunkId,
         TSessionCounterGuard /*sessionCounterGuard*/,
         TLockedChunkGuard lockedChunkGuard,
-        const TArtifactDownloadOptions& artifactDownloadOptions,
+        std::optional<TPendingDownloadsTracker::TPendingModification> pendingModification,
+        const TArtifactDownloadContext& artifactDownloadContext,
         const TClientChunkReadOptions& chunkReadOptions,
         TInsertCookie cookie,
         const NLogging::TLogger& Logger)
@@ -1829,7 +1992,7 @@ private:
         try {
             auto producer = MakeTableProducer(
                 key,
-                artifactDownloadOptions.TrafficMeter,
+                artifactDownloadContext.TrafficMeter,
                 chunkReadOptions,
                 location->GetInThrottler());
 
@@ -1838,6 +2001,7 @@ private:
                 location,
                 chunkId,
                 std::move(lockedChunkGuard),
+                std::move(pendingModification),
                 producer,
                 Logger);
             EndInsertIfEnabled(cookie, std::move(chunk), location);
@@ -1997,6 +2161,7 @@ private:
         const TCacheLocationPtr& location,
         TChunkId chunkId,
         TLockedChunkGuard lockedChunkGuard,
+        std::optional<TPendingDownloadsTracker::TPendingModification> pendingModification,
         const std::function<void(IOutputStream*)>& producer,
         const NLogging::TLogger& Logger)
     {
@@ -2021,6 +2186,7 @@ private:
             location,
             chunkId,
             std::move(lockedChunkGuard),
+            std::move(pendingModification),
             dataFileFiller,
             /*ioRequestCount*/ 1,
             Logger);
@@ -2031,6 +2197,7 @@ private:
         const TCacheLocationPtr& location,
         TChunkId chunkId,
         TLockedChunkGuard lockedChunkGuard,
+        std::optional<TPendingDownloadsTracker::TPendingModification> pendingModification,
         const std::function<void(const TArtifactDataContext&)>& dataFileFiller,
         int ioRequestCount,
         const NLogging::TLogger& Logger)
@@ -2127,8 +2294,14 @@ private:
         })).Run();
 
         TChunkDescriptor descriptor(chunkId);
-        descriptor.DiskSpace = chunkSize + metaBlob.Size();
-        return CreateArtifact(location, key, descriptor, /*meta*/ nullptr, std::move(lockedChunkGuard));
+        descriptor.DiskSpace = chunkSize + GetChunkMetaFileSizeEstimate(key);
+        return CreateArtifact(
+            location,
+            key,
+            descriptor,
+            /*meta*/ nullptr,
+            std::move(lockedChunkGuard),
+            std::move(pendingModification));
     }
 
     std::optional<TArtifactKey> TryParseArtifactMeta(
@@ -2146,10 +2319,10 @@ private:
                 dataFileName);
 
             auto options = MakeClientChunkReadOptions(
-                /*artifactDownloadOptions*/ {},
+                /*artifactDownloadContext*/ {},
                 /*bypassArtifactCache*/ false);
 
-            auto metaOrError = WaitFor(chunkReader->GetMeta(options, {}));
+            auto metaOrError = WaitFor(chunkReader->GetMeta(options));
             if (!metaOrError.IsOK()) {
                 YT_TLOG_WARNING("Failed to read cached chunk meta")
                     .With(metaOrError);
@@ -2228,6 +2401,16 @@ private:
         location->RemoveChunkFiles(chunkId, /*force*/ true);
     }
 
+    static i64 GetChunkMetaFileSizeEstimate(const TArtifactKey& key)
+    {
+        if (CanPrepareSingleChunk(key)) {
+            auto miscExt = GetProtoExtension<TMiscExt>(key.chunk_specs(0).chunk_meta().extensions());
+            return miscExt.meta_size() + miscExt.ByteSizeLong();
+        } else {
+            return sizeof(TArtifactMetaHeader) + key.ByteSizeLong();
+        }
+    }
+
     NDataNode::TArtifactCacheReaderConfigPtr GetArtifactCacheReaderConfig() const
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
@@ -2290,21 +2473,21 @@ TFuture<void> TArtifactCache::RemoveArtifactsByLocation(const TCacheLocationPtr&
 
 TFuture<TArtifactPtr> TArtifactCache::DownloadArtifact(
     const TArtifactKey& key,
-    const TArtifactDownloadOptions& artifactDownloadOptions,
-    bool* fetchedFromCache)
+    const TArtifactDownloadContext& artifactDownloadContext,
+    TNonNullPtr<TCacheEventState> cacheEventState)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
-    return Impl_->DownloadArtifact(key, artifactDownloadOptions, fetchedFromCache);
+    return Impl_->DownloadArtifact(key, artifactDownloadContext, cacheEventState);
 }
 
 std::function<void(IOutputStream*)> TArtifactCache::MakeArtifactDownloadProducer(
     const TArtifactKey& key,
-    const TArtifactDownloadOptions& artifactDownloadOptions)
+    const TArtifactDownloadContext& artifactDownloadContext)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
-    return Impl_->MakeArtifactDownloadProducer(key, artifactDownloadOptions);
+    return Impl_->MakeArtifactDownloadProducer(key, artifactDownloadContext);
 }
 
 DELEGATE_BYREF_RO_PROPERTY(TArtifactCache, std::vector<TCacheLocationPtr>, Locations, *Impl_);

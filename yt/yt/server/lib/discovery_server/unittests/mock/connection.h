@@ -175,6 +175,13 @@ public:
     {
         YT_UNIMPLEMENTED();
     }
+    NRpc::IChannelPtr WrapAsCypressChannelOrThrow(
+        const NRpc::IChannelPtr& /*localChannel*/,
+        NApi::EMasterChannelKind /*kind*/,
+        NObjectClient::TCellTag /*cellTag*/) override
+    {
+        YT_UNIMPLEMENTED();
+    }
     const NRpc::IChannelPtr& GetCypressProxyChannel() override
     {
         YT_UNIMPLEMENTED();
@@ -241,6 +248,10 @@ public:
         YT_UNIMPLEMENTED();
     }
     const NChaosClient::IChaosLeaseCachePtr& GetChaosLeaseCache() override
+    {
+        YT_UNIMPLEMENTED();
+    }
+    const NChaosClient::IReplicationCardCachePtr& FindReplicationCardCache() override
     {
         YT_UNIMPLEMENTED();
     }
@@ -464,6 +475,11 @@ public:
     }
 
     void SetSignatureGenerator(NSignature::ISignatureGeneratorPtr /*generator*/) override
+    {
+        YT_UNIMPLEMENTED();
+    }
+
+    const NDynamicTableAccessLog::IAccessLoggerPtr& TryGetAccessLoggerIfEnabled() override
     {
         YT_UNIMPLEMENTED();
     }

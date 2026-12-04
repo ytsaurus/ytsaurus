@@ -3,6 +3,8 @@
 #include "message.h"
 #include "spec.h"
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <library/cpp/iterator/concatenate.h>
 
 #include <array>
@@ -187,7 +189,31 @@ void TStreamTraverseData::Register(TRegistrar registrar)
         .Default(ZeroSystemTimestamp);
     registrar.Parameter("inflight_metrics", &TThis::InflightMetrics)
         .DefaultNew();
+    registrar.Parameter("min_trigger_timestamp", &TThis::MinTriggerTimestamp)
+        .Default();
+    registrar.Parameter("ready_watermark", &TThis::ReadyWatermark)
+        .Default();
+    registrar.Parameter("ready_watermark_unknown", &TThis::ReadyWatermarkUnknown)
+        .Default(false);
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class T>
+void MergeMin(std::optional<T>* current, const std::optional<T>& other)
+{
+    if (other) {
+        *current = *current ? std::min(**current, *other) : *other;
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -229,9 +255,25 @@ TStreamTraverseDataPtr MergeStreamTraverseData(
         mergedStream->SystemWatermark = std::min(mergedStream->SystemWatermark, stream->SystemWatermark);
         mergedStream->EventWatermark = std::min(mergedStream->EventWatermark, stream->EventWatermark);
         mergedStream->State = std::min(mergedStream->State, stream->State);
+        MergeMin(&mergedStream->MinTriggerTimestamp, stream->MinTriggerTimestamp);
 
         InPlaceMergeInflightMetrics(mergedStream->InflightMetrics, stream->InflightMetrics, inflightMerge, allowPartial);
     }
+
+    // The minimum is undetermined if any input is unknown; inputs without a resolved value contribute their system watermark.
+    bool readyWatermarkUnknown = false;
+    bool hasReadyWatermark = false;
+    auto readyWatermark = InfinitySystemTimestamp;
+    for (const auto& stream : streams) {
+        readyWatermarkUnknown |= stream->ReadyWatermarkUnknown;
+        hasReadyWatermark |= stream->ReadyWatermark.has_value();
+        readyWatermark = std::min(readyWatermark, stream->ReadyWatermark.value_or(stream->SystemWatermark));
+    }
+
+    mergedStream->ReadyWatermarkUnknown = readyWatermarkUnknown;
+    mergedStream->ReadyWatermark = hasReadyWatermark && !readyWatermarkUnknown
+        ? std::optional(readyWatermark)
+        : std::nullopt;
 
     return mergedStream;
 }
@@ -287,6 +329,8 @@ void TInflightStreamTraverseData::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("min_event_timestamp", &TThis::MinEventTimestamp)
         .Default();
+    registrar.Parameter("min_trigger_timestamp", &TThis::MinTriggerTimestamp)
+        .Default();
     registrar.Parameter("inflight_metrics", &TThis::InflightMetrics)
         .DefaultNew();
 }
@@ -314,12 +358,17 @@ TStreamTraverseDataPtr ApplyInflightTraverseData(
         consumingStream->EventWatermark = std::min(consumingStream->EventWatermark, *inflight->MinEventTimestamp);
     }
 
+    consumingStream->MinTriggerTimestamp = inflight->MinTriggerTimestamp;
+    consumingStream->ReadyWatermark.reset();
+    consumingStream->ReadyWatermarkUnknown = false;
+
     InPlaceMergeInflightMetrics(consumingStream->InflightMetrics, inflight->InflightMetrics, EInflightMerge::Sum, /*allowPartial*/ true);
     return consumingStream;
 }
 
 TInflightStreamTraverseDataPtr MergeInflightTraverseData(
-    const std::vector<TInflightStreamTraverseDataPtr>& inflights)
+    const std::vector<TInflightStreamTraverseDataPtr>& inflights,
+    bool allowPartial)
 {
     if (inflights.empty()) {
         return New<TInflightStreamTraverseData>();
@@ -347,7 +396,7 @@ TInflightStreamTraverseDataPtr MergeInflightTraverseData(
             }
         }
 
-        InPlaceMergeInflightMetrics(merged->InflightMetrics, part->InflightMetrics, EInflightMerge::Sum);
+        InPlaceMergeInflightMetrics(merged->InflightMetrics, part->InflightMetrics, EInflightMerge::Sum, allowPartial);
     }
 
     return merged;
@@ -576,6 +625,49 @@ void TPipelineTraverseData::Register(TRegistrar registrar)
 
     registrar.Parameter("input_system_watermark", &TThis::InputSystemWatermark)
         .Default(ZeroSystemTimestamp);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::optional<TSystemTimestamp> GetPartitionLastIdleTimestamp(
+    const TNodeTraverseDataPtr& traverseData,
+    const TComputationSpecPtr& spec,
+    const TStreamId& sourceStreamId,
+    bool relaxed)
+{
+    const auto& watermarkSpec = spec->WatermarkStrategy->WatermarkGenerator;
+
+    // 1) all streams should have zero inflight.
+    // 2) Input streams should be completed.
+    // 3) Source streams should have zero inflight for some time.
+    for (const auto& [streamId, stream] : traverseData->Streams) {
+        if (spec->SourceStreams.contains(streamId) && streamId != sourceStreamId) {
+            continue;
+        }
+        if (stream->InflightMetrics->Count != 0) {
+            return std::nullopt;
+        }
+    }
+
+    for (const auto& streamId : spec->InputStreamIds) {
+        auto stream = GetOrCrash(traverseData->Streams, streamId);
+        if (stream->State != EStreamState::Completed) {
+            return std::nullopt;
+        }
+    }
+
+    TSystemTimestamp idleTimestamp = traverseData->ReportTime;
+
+    const auto& inflightMetrics = GetOrCrash(traverseData->Streams, sourceStreamId)->InflightMetrics;
+    if (inflightMetrics->IdleDuration && watermarkSpec->IdlePartitions) {
+        THROW_ERROR_EXCEPTION_UNLESS(inflightMetrics->LastIdleTimestamp, "LastIdleTimestamp must not be nullopt if IdleDuration is set");
+        idleTimestamp = std::min(idleTimestamp, *inflightMetrics->LastIdleTimestamp);
+        if (!relaxed && *inflightMetrics->IdleDuration < watermarkSpec->IdlePartitions->Duration) {
+            return std::nullopt;
+        }
+    }
+
+    return idleTimestamp;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

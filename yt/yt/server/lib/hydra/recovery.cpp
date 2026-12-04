@@ -1,6 +1,8 @@
 #include "recovery.h"
+
 #include "changelog_discovery.h"
 #include "changelog_download.h"
+#include "changelog_store_helpers.h"
 #include "config.h"
 #include "decorated_automaton.h"
 #include "hydra_service_proxy.h"
@@ -44,6 +46,7 @@ TRecovery::TRecovery(
     IResponseKeeperPtr responseKeeper,
     TEpochContext* epochContext,
     TReachableState targetState,
+    i64 loggedSequenceNumber,
     bool isLeader,
     NLogging::TLogger logger)
     : Config_(std::move(config))
@@ -52,10 +55,11 @@ TRecovery::TRecovery(
     , DecoratedAutomaton_(std::move(decoratedAutomaton))
     , ChangelogStore_(std::move(changelogStore))
     , SnapshotStore_(std::move(snapshotStore))
-    , StateHashChecker_(stateHashChecker)
+    , StateHashChecker_(std::move(stateHashChecker))
     , ResponseKeeper_(std::move(responseKeeper))
     , EpochContext_(epochContext)
     , TargetState_(targetState)
+    , TargetLoggedSequenceNumber_(loggedSequenceNumber)
     , IsLeader_(isLeader)
     , Logger(std::move(logger))
 {
@@ -64,6 +68,7 @@ TRecovery::TRecovery(
     YT_VERIFY(ChangelogStore_);
     YT_VERIFY(SnapshotStore_);
     YT_VERIFY(EpochContext_);
+    YT_VERIFY(TargetLoggedSequenceNumber_ >= TargetState_.SequenceNumber);
     YT_ASSERT_INVOKER_THREAD_AFFINITY(EpochContext_->EpochSystemAutomatonInvoker, AutomatonThread);
 }
 
@@ -228,6 +233,7 @@ void TRecovery::DoRun()
                     snapshotStateHash,
                     snapshotTimestamp,
                     logicalTime,
+                    TCausalTime(snapshotMeta.has_causal_time() ? snapshotMeta.causal_time() : snapshotSequenceNumber),
                     snapshotReader,
                     /*prepareState*/ true);
             WaitFor(future)
@@ -323,10 +329,27 @@ void TRecovery::FinishRecovery()
             }
 
             if (changelogToTruncate->GetRecordCount() > 0) {
-                YT_TLOG_INFO("Removing all records from changelog")
+                int retainedRecordCount = 0;
+                // Changelog rotation does not wait for the leader to apply mutations,
+                // so acknowledged records may belong to later changelogs.
+                if (TargetLoggedSequenceNumber_ > TargetState_.SequenceNumber) {
+                    auto header = WaitFor(ReadFirstMutationFromChangelog(changelogToTruncate))
+                        .ValueOrThrow()
+                        .first;
+                    YT_VERIFY(header.term() <= EpochContext_->Term);
+                    if (header.term() == EpochContext_->Term) {
+                        retainedRecordCount = std::clamp<i64>(
+                            TargetLoggedSequenceNumber_ - header.sequence_number() + 1,
+                            0,
+                            changelogToTruncate->GetRecordCount());
+                    }
+                }
+
+                YT_TLOG_INFO("Truncating changelog")
                     .With("ChangelogId", changelogIdToTruncate)
-                    .With("RecordCount", changelogToTruncate->GetRecordCount());
-                auto result = WaitFor(changelogToTruncate->Truncate(0));
+                    .With("RecordCount", changelogToTruncate->GetRecordCount())
+                    .With("NewRecordCount", retainedRecordCount);
+                auto result = WaitFor(changelogToTruncate->Truncate(retainedRecordCount));
                 THROW_ERROR_EXCEPTION_IF_FAILED(result, "Error truncating changelog");
             } else {
                 YT_TLOG_INFO("Changelog is empty, will not truncate")
@@ -371,7 +394,7 @@ void TRecovery::SyncChangelog(const IChangelogPtr& changelog)
     i64 adjustedRemoteRecordCount = remoteRecordCount;
 
     if (firstRemoteSequenceNumber) {
-        i64 recordCountLimit = TargetState_.SequenceNumber - *firstRemoteSequenceNumber + 1;
+        i64 recordCountLimit = TargetLoggedSequenceNumber_ - *firstRemoteSequenceNumber + 1;
         adjustedRemoteRecordCount = std::min<i64>(remoteRecordCount, recordCountLimit);
     }
 
@@ -428,14 +451,13 @@ void TRecovery::ReplayChangelog(const IChangelogPtr& changelog, i64 targetSequen
 
     int currentRecordId = 0;
     auto automatonVersion = DecoratedAutomaton_->GetAutomatonVersion();
-    auto initialSequenceNumber = DecoratedAutomaton_->GetSequenceNumber();
     if (automatonVersion.GetSegmentId() == changelog->GetId()) {
         currentRecordId = automatonVersion.GetPhysicalVersion().Advance().RecordId;
     }
 
     while (currentRecordId < changelogRecordCount && DecoratedAutomaton_->GetSequenceNumber() < targetSequenceNumber) {
-        auto automatonNumber = DecoratedAutomaton_->GetSequenceNumber();
-        auto recordsNeeded = targetSequenceNumber - automatonNumber;
+        auto automatonSequenceNumber = DecoratedAutomaton_->GetSequenceNumber();
+        auto recordsNeeded = targetSequenceNumber - automatonSequenceNumber;
         YT_VERIFY(recordsNeeded > 0);
 
         YT_TLOG_INFO("Started reading changelog records")
@@ -471,7 +493,9 @@ void TRecovery::ReplayChangelog(const IChangelogPtr& changelog, i64 targetSequen
             Config_->EnableStateHashChecker &&
             Config_->EnableStateHashCheckerDuringRecovery)
         {
-            ReportMutationStateHashesToLeader(initialSequenceNumber, targetSequenceNumber);
+            ReportMutationStateHashesToLeader(
+                automatonSequenceNumber + 1,
+                DecoratedAutomaton_->GetSequenceNumber());
         }
 
         currentRecordId += recordsRead;

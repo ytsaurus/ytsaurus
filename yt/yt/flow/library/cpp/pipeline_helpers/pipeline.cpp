@@ -2,6 +2,7 @@
 
 #include <yt/yt/flow/library/cpp/common/checksum.h>
 #include <yt/yt/flow/library/cpp/common/flow_core_version.h>
+#include <yt/yt/flow/library/cpp/common/supported_features.h>
 
 #include <library/cpp/yt/logging/logger.h>
 
@@ -17,7 +18,13 @@
 
 #include <yt/yt/client/table_client/name_table.h>
 
+#include <yt/yt/client/transaction_client/timestamp_provider.h>
+
 #include <yt/yt/client/ypath/rich.h>
+
+#include <yt/yt/core/concurrency/delayed_executor.h>
+
+#include <yt/yt/core/misc/backoff_strategy.h>
 
 #include <yt/yt/core/ypath/helpers.h>
 
@@ -42,6 +49,27 @@ void SetTargetPipelineState(const TFlowExecuteTarget& target, const TYPath& root
     argument.TargetPipelineState = state;
     FlowExecute(target, root, argument);
 }
+
+namespace {
+
+//! Whether the controller accepts `allow_spec_update_without_stop`; older ones reject it as an
+//! unknown option, and the oldest have no get-supported-features at all.
+bool SupportsSpecUpdateWithoutStop(const TFlowExecuteTarget& target, const TYPath& root)
+{
+    try {
+        // Strings, not the enum: a newer controller may advertise features this runner does not know.
+        auto features = NYTree::ConvertTo<std::vector<std::string>>(
+            FlowExecute(target, root, "get-supported-features", NYson::TYsonString(TStringBuf("{}"))));
+
+        return std::ranges::find(features, FormatEnum(EControllerFeature::SpecUpdateWithoutStop)) != features.end();
+    } catch (const std::exception& ex) {
+        YT_TLOG_INFO("Controller does not report supported features")
+            .With(ex);
+        return false;
+    }
+}
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -98,7 +126,7 @@ public:
     {
         YT_VERIFY(IsOpen());
 
-        const i64 targetOffset = GetTotalRowCount();
+        const i64 targetOffset = GetCommittedRowCount();
         while (*CurrentOffset_ < targetOffset && Read(dataColumnName) > 0) {
             // No-op.
         }
@@ -110,12 +138,42 @@ private:
 
     std::optional<i64> CurrentOffset_;
 
-    i64 GetTotalRowCount() const
+    NApi::TTabletInfo GetTabletInfo() const
     {
         auto info = WaitFor(Client_->GetTabletInfos(LogTablePath_, {0}))
             .ValueOrThrow();
         YT_VERIFY(info.size() == 1);
-        return info[0].TotalRowCount;
+        return info[0];
+    }
+
+    i64 GetTotalRowCount() const
+    {
+        return GetTabletInfo().TotalRowCount;
+    }
+
+    // Committed rows may not be appended to the tablet yet; the count covers them once the barrier passes a fresh
+    // timestamp. Falls back to the current count after a short wait, since this only serves diagnostics.
+    i64 GetCommittedRowCount() const
+    {
+        const NTransactionClient::TTimestamp timestamp = WaitFor(Client_->GetTimestampProvider()->GenerateTimestamps())
+            .ValueOrThrow();
+        const auto deadline = TInstant::Now() + TDuration::Seconds(5);
+        TBackoffStrategy backoff(TExponentialBackoffOptions{
+            .InvocationCount = std::numeric_limits<int>::max(),
+            .MinBackoff = TDuration::MilliSeconds(10),
+            .MaxBackoff = TDuration::Seconds(1),
+            .BackoffMultiplier = 2.0,
+        });
+        while (true) {
+            auto info = GetTabletInfo();
+            const auto now = TInstant::Now();
+            if (info.BarrierTimestamp >= timestamp || now >= deadline) {
+                return info.TotalRowCount;
+            }
+
+            backoff.Next();
+            TDelayedExecutor::WaitForDuration(std::min(backoff.GetBackoff(), deadline - now));
+        }
     }
 };
 
@@ -323,7 +381,7 @@ void RunPipeline(
     if (!graceful) {
         graceful = IsGracefulUpdateFromEnv();
     }
-    ValidatePipelineSpec(spec);
+    ValidatePipelineSpec(spec, client->GetConnection()->GetClusterName());
     ValidateDynamicPipelineSpec(dynamicSpec);
 
     TLogReader controllerLogReader(client, NYPath::YPathJoin(root, ControllerLogsTableName));
@@ -370,10 +428,16 @@ void RunPipeline(
                     currentState);
             }
 
+            // Force would also restart the jobs of a pipeline found running again, so ask for it
+            // only where a pause is the state the specs are meant for.
+            bool updateOnPause = currentState == EPipelineState::Paused;
             if (enablePipelineStopOrPause) {
                 const auto desiredState = *graceful
                     ? EPipelineState::Stopped
                     : EPipelineState::Paused;
+                if (currentState != EPipelineState::Unknown) {
+                    updateOnPause = desiredState == EPipelineState::Paused;
+                }
 
                 if (currentState != desiredState && currentState != EPipelineState::Unknown) {
                     if (*graceful) {
@@ -415,7 +479,11 @@ void RunPipeline(
                 TSetPipelineSpecsArg arg;
                 arg.Spec = NYTree::ConvertToNode(spec);
                 arg.DynamicSpec = NYTree::ConvertToNode(dynamicSpec);
-                arg.AllowSpecUpdateOnPause = true;
+                if (SupportsSpecUpdateWithoutStop(target, root)) {
+                    arg.AllowSpecUpdateWithoutStop = updateOnPause;
+                } else {
+                    arg.AllowSpecUpdateOnPause = updateOnPause;
+                }
 
                 // TODO: Enable strict validation later.
                 // arg.ValidateStrict = true;

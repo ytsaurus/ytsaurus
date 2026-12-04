@@ -23,7 +23,9 @@ public:
         TComputationStreamSpecStoragePtr streamSpecs,
         NTableClient::TTableSchemaPtr keySchema,
         IPayloadConverterCachePtr converterCache,
-        NDistributedThrottler::IDistributedThrottlerFactoryPtr throttlerFactory);
+        NDistributedThrottler::IJobThrottlerFactoryPtr throttlerFactory,
+        NYTree::TYsonStructPtr parameters = nullptr,
+        IComputationTracerPtr tracer = nullptr);
 
     //! Installs the per-batch state: the watermark snapshot, the latest dynamic
     //! `function_parameters` node (empty if absent) and the epoch's sequence number
@@ -33,10 +35,15 @@ public:
         NYTree::IMapNodePtr dynamicParametersNode,
         std::optional<TUniqueSeqNo> epochUniqueSeqNo = std::nullopt);
 
+    void SetOutputSystemTimestampProvider(TOutputSystemTimestampProvider provider);
+
+    IComputationTracerPtr GetComputationTracer() const override;
+
     TSystemTimestamp GetWatermark(const TStreamId& streamId) const override;
     TSystemTimestamp GetInputEventWatermark() const override;
     TWatermarkStatePtr GetEpochWatermarkState() const override;
     TSystemTimestamp GetCurrentTimestamp() const override;
+    TSystemTimestamp GetOutputSystemTimestamp() const override;
     TUniqueSeqNo GetEpochUniqueSeqNo() const override;
 
     const TComputationSpecPtr& GetSpec() const override;
@@ -55,6 +62,9 @@ public:
     NConcurrency::IThroughputThrottlerPtr GetThrottlerOrThrow(const TThrottlerId& throttlerId) override;
     NConcurrency::IThroughputThrottlerPtr TryGetThrottler(const TThrottlerId& throttlerId) override;
 
+    NYTree::IMapNodePtr GetParametersNode() const override;
+    NYTree::TYsonStructPtr GetParametersObject() const override;
+
     NYTree::IMapNodePtr GetDynamicParametersNode() const override;
     NYTree::TYsonStructPtr GetDynamicParametersObject() const override;
 
@@ -63,15 +73,19 @@ private:
     const TComputationStreamSpecStoragePtr StreamSpecs_;
     const NTableClient::TTableSchemaPtr KeySchema_;
     const IPayloadConverterCachePtr ConverterCache_;
-    const NDistributedThrottler::IDistributedThrottlerFactoryPtr ThrottlerFactory_;
+    const NDistributedThrottler::IJobThrottlerFactoryPtr ThrottlerFactory_;
+    const IComputationTracerPtr Tracer_;
+    const NYTree::IMapNodePtr ParametersNode_;
     //! Stable empty map returned when a dispatch carries no dynamic parameters; the fixed pointer
     //! keeps the parameters node memoizable.
     const NYTree::IMapNodePtr EmptyDynamicParametersNode_;
+    mutable NYTree::TYsonStructPtr Parameters_;
     TWatermarkStatePtr WatermarkState_;
     NYTree::IMapNodePtr DynamicParametersNode_;
     //! The parsed dynamic parameters, reparsed only when DynamicParametersNode_ changes.
     NYTree::TYsonStructPtr DynamicParameters_;
     std::optional<TUniqueSeqNo> EpochUniqueSeqNo_;
+    TOutputSystemTimestampProvider OutputSystemTimestampProvider_;
 
     TStreamId GuessStreamId(std::optional<TStreamId> streamId) const;
 };

@@ -13,20 +13,20 @@ Must be registered using the `YT_FLOW_DEFINE_RESOURCE` macro. ||
 || `parameters` | **Type**: `NYT::TIntrusivePtr<NYT::NYTree::IMapNode>`
 **Default value**: `{}`
 Arbitrary parameters for the corresponding class. ||
-|| `file_providers` | **Type**: `THashMap<NYT::TStrongTypedef<std::string, NYT::NFlow::TFileProviderIdTag, NYT::TStrongTypedefOptions{true}>, NYT::TIntrusivePtr<`[NYT::NFlow::TFileProviderSpec](./all_yson_structs#NYT_NFlow_TFileProviderSpec)`>>`
+|| `file_providers` | **Type**: `THashMap<`[NYT::NFlow::TFileProviderId](./all_yson_structs#NYT_NFlow_TFileProviderId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TFileProviderSpec](./all_yson_structs#NYT_NFlow_TFileProviderSpec)`>>`
 **Default value**: `{}`
 Named file providers of the resource. The controller attaches a file snapshot to a target revision only after discovering every name; a controller-specific target spec may be published independently. Workers materialize the exact revisions from that target. Such resources are worker-only and must have `controller = %false` on every `required_resource_ids` path that can reach them. Keys must match `[0-9A-Za-z_-]+`. ||
-|| `dependencies` | **Type**: `THashMap<NYT::NFlow::TStrongIdentifierTypedef<NYT::NFlow::TResourceIdTag>, NYT::TIntrusivePtr<`[NYT::NFlow::TResourceDescription](./all_yson_structs#NYT_NFlow_TResourceDescription)`>>`
+|| `dependencies` | **Type**: `THashMap<`[NYT::NFlow::TResourceId](./all_yson_structs#NYT_NFlow_TResourceId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TResourceDescription](./all_yson_structs#NYT_NFlow_TResourceDescription)`>>`
 **Default value**: `{}`
 Resources that this resource depends on. Mirrors the structure of `required_resource_ids` from `Computation`. ||
 || `required_capabilities` | **Type**: `THashMap<std::string, long>`
 **Default value**: `{}`
- ||
+Amount of each worker capability required by one instance of this resource. The worker rejects a load if a required capability is missing or the resources a job needs together, including their dependencies, exceed the worker's total capacity. Shared dependencies count once. If capacity is temporarily in use, loading waits until the instances holding enough of it have been destroyed. ||
 || `preload_required` | **Type**: `bool`
 **Default value**: `false`
  ||
 || `always_on` | **Type**: `bool`
 **Default value**: `false`
-If `true`, the resource is loaded in advance when the unit starts and stays in memory for its entire lifetime (never unloaded) instead of being loaded lazily on first access. It is loaded only on units where at least one computation requires it (see `worker` / `controller` in `required_resource_ids`): a resource needed only on a worker is not loaded on a controller, and a resource not required by any computation is not loaded at all. Mutually exclusive with `preload_required`. ||
+If `true`, the resource loads eagerly when assigned to a unit where a computation requires it (see `worker` / `controller` in `required_resource_ids`). Worker instances remain in memory while assigned, including between jobs. Pausing or stopping the pipeline releases them after all jobs finish. Resources that no computation requires on the unit are not loaded. Mutually exclusive with `preload_required`. With `cpu_aware` balancing, a worker without jobs in its current incarnation waits for all assigned `always_on` resources. Jobs are assigned once all these resources report `Loaded`, including resources required by other computations. Workers with jobs in their current incarnation continue to participate in balancing. ||
 |#
 

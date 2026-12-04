@@ -10,6 +10,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import javax.annotation.Nullable;
 
@@ -22,11 +23,13 @@ import tech.ytsaurus.client.request.AbstractLookupRowsRequest;
 import tech.ytsaurus.client.request.AbstractModifyRowsRequest;
 import tech.ytsaurus.client.request.AdvanceConsumer;
 import tech.ytsaurus.client.request.CheckPermission;
+import tech.ytsaurus.client.request.ColumnarStatistics;
 import tech.ytsaurus.client.request.CommitTransaction;
 import tech.ytsaurus.client.request.ConcatenateNodes;
 import tech.ytsaurus.client.request.CopyNode;
 import tech.ytsaurus.client.request.CreateNode;
 import tech.ytsaurus.client.request.ExistsNode;
+import tech.ytsaurus.client.request.GetColumnarStatistics;
 import tech.ytsaurus.client.request.GetFileFromCache;
 import tech.ytsaurus.client.request.GetFileFromCacheResult;
 import tech.ytsaurus.client.request.GetNode;
@@ -233,6 +236,13 @@ public class ApiServiceTransaction extends Pingable implements TransactionalClie
      * Transaction id in the request is managed by this class and cannot be customized.
      */
     public CompletableFuture<Void> commit(Consumer<CommitTransaction.Builder> commitRequestCustomizer) {
+        return commit(commitRequestCustomizer, client::commitTransaction);
+    }
+
+    CompletableFuture<Void> commit(
+            Consumer<CommitTransaction.Builder> commitRequestCustomizer,
+            Function<CommitTransaction, CompletableFuture<Void>> commitSender
+    ) {
         CommitTransaction.Builder requestBuilder = CommitTransaction.builder();
         commitRequestCustomizer.accept(requestBuilder);
         requestBuilder.setTransactionId(id);
@@ -255,7 +265,7 @@ public class ApiServiceTransaction extends Pingable implements TransactionalClie
                 logger.warn("Cannot commit transaction since modify rows failed:", error);
                 abortImpl(false);
             }
-        }).thenCompose(unused -> client.commitTransaction(request)
+        }).thenCompose(unused -> commitSender.apply(request)
                 .whenComplete((result, error) -> {
                     if (error == null) {
                         updateState(State.COMMITTING, State.COMMITTED);
@@ -427,6 +437,11 @@ public class ApiServiceTransaction extends Pingable implements TransactionalClie
     @Override
     public CompletableFuture<List<MultiTablePartition>> partitionTables(PartitionTables req) {
         return client.partitionTables(req.toBuilder().setTransactionalOptions(transactionalOptions).build());
+    }
+
+    @Override
+    public CompletableFuture<List<ColumnarStatistics>> getColumnarStatistics(GetColumnarStatistics req) {
+        return client.getColumnarStatistics(req.toBuilder().setTransactionalOptions(transactionalOptions).build());
     }
 
     @Override

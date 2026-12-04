@@ -18,7 +18,7 @@ A key-visitor stream solves this problem. A background task in the worker period
 
 1. **Background fill**. Each partition runs a background loop. It reads the state page by page using `KeyStates::List` and passes the keys to an internal visit buffer. The speed is regulated by a throttler configured so that one full pass takes the specified `Period`.
 2. **Emit**. Ready `TVisit` messages are delivered by the engine via `GetNextBatch` and reach the process function in `ProcessVisit`.
-3. **Coverage**. After visits for a key range are delivered to the consumer, the range is marked as *Committed* in `TKeyVisitorStore`. The coverage is persisted to the system table `key_visitor_states`. That’s why a worker restart or partition rebalance doesn’t cause a re-scan.
+3. **Coverage**. After visits for a key range are delivered to the consumer, the range is marked as *Committed* in `TKeyVisitorStore`. The coverage is persisted to the system table `key_visitor_states`. After a restart, the worker resumes from the coverage committed for its partition. After a rebalance, restoration can miss some committed coverage and repeat visits (see [Partitioning](#partitioning)).
 4. **End of pass**. When the coverage is complete, the background loop immediately calls `StartNewPass`. The pace is set by the throttler, so the next pass still takes `Period`. Rotation is atomic: a single Sync-transaction deletes the previous pass’s rows and seeds the first interval of the new one. If a crash happens midway, it rolls back, and the coverage is preserved.
 5. **Final pass**. With the default `finite=%true`, when every followed stream is Completed (by default, all input and source streams—see `upstream_streams`), the visitor finishes after a final pass and its partitions become `Completed`. With the default `full_final_pass=%true`, that pass starts after the inputs finish and guarantees at least one complete scan. Setting `full_final_pass=%false` marks the current pass final and can finish sooner without that guarantee. With `finite=%false`, there is no final pass and the visitor keeps scanning.
 
@@ -26,15 +26,19 @@ A key-visitor stream solves this problem. A background task in the worker period
 
 The state is partitioned by the uint64 hash of the first column in `group_by_schema` (usually `farm_hash(key)`). Each partition uses its own `TKeyVisitor` to scan its hash range.
 
-Inside a partition, the range is split into a statically defined number of *buckets* (`bucket_count`). Buckets are scanned in round-robin order. This smooths the load and keeps the “unfinished coverage” evenly distributed across the partition. That way, if a worker crashes, it doesn’t discard progress in one narrow area.
+Each new pass splits the partition into uniform *buckets* and scans them in round-robin order. The static `bucket_count` sets the target number of active scan fronts. After a restart or partition rebalance, the visitor continues inherited chunks and opens fresh ones only when fewer than `bucket_count` started chunks remain. When at least `bucket_count` unfinished internal chunks remain, they take priority over work touching the partition edges. Buffered work counts as unfinished until it is consumed; fully committed chunks do not. Inherited chunks may exceed the target after a merge. Persisted coverage uses the current partition's uniform bucket boundaries, allowing obsolete interior cuts to coalesce after a merge. The next pass returns to uniform scan buckets.
+
+Restoration reads interval rows whose endpoints lie in the new partition. It can miss a committed interval that fully encloses the new partition when neither endpoint lies inside it. For example, a saved interval `[20, 51)` is not discovered by a child partition `[30, 40)`. That child may scan the range again and repeat `ProcessVisit` calls in the same pass.
+
+If merged partitions restore a mix of final and ordinary pass coverage, the visitor keeps the committed coverage and timestamps but resumes an ordinary pass. With the default `full_final_pass=%true`, it finishes that pass and starts a new complete final scan after all followed streams complete. This can repeat visits from a previously final pass.
 
 ## Guarantees {#guarantees}
 
 | Property | Guarantee |
 |---|---|
-| Each key per period | You get exactly one visit per key (no duplicates or omissions). |
-| Worker restart | Coverage is preserved; rotation is atomic, and a crash keeps the old pass. |
-| Partition rebalance | The new worker sees the committed coverage via `key_visitor_states`. |
+| Each key per pass | During an uninterrupted pass with unchanged partition bounds and a stable set of keys, each key is visited once. Rebalancing may repeat visits; `Period` is a best-effort target. |
+| Worker restart | With unchanged partition bounds, the worker resumes from committed coverage. Rotation is atomic, and a crash keeps the old pass. |
+| Partition rebalance | The new worker restores coverage discoverable by interval endpoints in `key_visitor_states`. Enclosing intervals may be missed, causing repeated visits. See [Partitioning](#partitioning). |
 | Completion of followed streams | With default `finite=%true`, the visitor completes after the inputs and sources selected by `upstream_streams` finish. Default `full_final_pass=%true` guarantees a full pass started after completion; `%false` may finish during the current pass. |
 | `finite=%false` | No final pass: the visitor scans while the pipeline runs. |
 | `Period` | Best-effort. Under throttler load or slow `KeyStates` reads, the achieved period grows. See observability below. |
@@ -71,8 +75,10 @@ To make a computation accept a visit stream, you must fill the `key_visitor_stre
 
 ### Static spec parameters {#static-params}
 
+- `time_filter` selects external rows whose integer timestamp is below the cutoff. Negative values in signed columns pass this comparison. Reading such a value with the C++ state accessor’s `GetTimestamp()` throws because `TSystemTimestamp` is unsigned. Null timestamps pass the filter and the getter returns zero.
 - `names`: a list of internal-state names to count keys from. If unspecified or empty, all keys from all internal states of the computation are used.
-- `external_names`: a list of [external-state managers](../../../flow/concepts/glossary.md#state) and visitor-driven external-state joiners (see [Static table joiner](#static-table-joiner)) for the computation, whose tables are used to count keys. This lets the visitor scan the external state (including that of companion computations) and evict outdated records via `clear()` in the visit handler. If only `external_names` is specified (without `names`), only the listed external state is scanned; internal states aren’t scanned. If neither `names` nor `external_names` is specified, all internal states are scanned, but external state and joiners aren’t; a joiner is scanned only if explicitly listed in `external_names`, and in no more than one visit stream of the computation (checked at spec submit time).
+- `weak_external_names`: a list of visitor-driven external-state joiners scanned in step with the visit stream without contributing keys. Such a joiner is read over the same key ranges as the other sources, so its row is available in `ProcessVisit` for the visit key, but a key present only in the joiner produces no visit (a left join against the keys of `names`/`external_names`). Must not overlap with `external_names`; the "at most one visit stream per joiner" rule covers both lists. See [Static table joiner](#static-table-joiner).
+- `external_names`: a list of [external-state managers](../../../flow/concepts/glossary.md#state) and visitor-driven external-state joiners (see [Static table joiner](#static-table-joiner)) for the computation, whose tables are used to count keys. This lets the visitor scan the external state (including that of companion computations) and evict outdated records via `clear()` in the visit handler. If only `external_names` is specified (without `names`), only the listed external state is scanned; internal states aren’t scanned. If neither `names` nor `external_names` is specified, all internal states and all external-state managers of the computation are scanned, but joiners aren’t; a joiner is scanned only if explicitly listed in `external_names`, and in no more than one visit stream of the computation (checked at spec submit time).
 - `upstream_streams`: which of the computation’s input and source streams the visitor follows, that is, whose completion it waits for before the final pass (see [Pass lifecycle](#pass-lifecycle)). When unspecified, all input and source streams of the computation. Only meaningful with `finite=%true` (see [Dynamic spec parameters](#dynamic-params)). For when the list needs narrowing, see [`streams_dependency`](#deps).
 
 ### Dynamic spec parameters {#dynamic-params}
@@ -105,6 +111,8 @@ Set `finite=%false` in the [dynamic parameters](#dynamic-params) for this input-
 The scan can read not only the computation’s state but also an external **static** table—via the external-state joiner `TStaticTableKeyVisitorJoiner`, listed in `external_names`. The table must be strictly sorted by the computation’s `group_by_schema`: the prefix of its key columns must match that schema in names and types. The joiner reads the table sequentially, in the same key order as the state scan, and passes the table row to `ProcessVisit` as a read-only state for the visit key. Table keys take part in the scan on an equal footing with state keys: a visit arrives even for a key that isn’t yet in the computation’s own state.
 
 This is the basis of the reconciliation pattern: a periodic scan aligns the computation’s own state with the external table—keys present in the table are updated, and keys missing from it are deleted. Requirements for the table, behavior when the source is unavailable, and a code example are in the [TStaticTableKeyVisitorJoiner](../../../flow/cpp/state.md#static-table-key-visitor-joiner) section.
+
+For the enrichment pattern, where the computation’s own state drives the keys and the table is read only for its row data, list the joiner in `weak_external_names` instead of `external_names`. It is still read in step with the scan over the same key ranges, but a key absent from the state produces no visit—the scan becomes a left join against the computation’s own keys. The joiner’s row for a visit key is available as usual; a key missing from the table yields an empty state.
 
 ### `streams_dependency` {#deps}
 
@@ -156,11 +164,11 @@ If the scan runs on schedule, `scheduleLag = 0`, and `EventTimestamp ≈ SystemT
 
 ### Scheduled visit rate {#scheduled-visit-rate}
 
-In the visit stream's inflight metrics, `new_count_per_sec` and `offered_count_per_sec` both estimate the rate required to visit all matching keys within `period`: estimated distinct key count divided by the period in seconds. This is not the actual buffer fill rate. `ready_count` reports buffered visits, and `processed_count_per_sec` reports committed processing.
+In the visit stream's inflight metrics, `new_count_per_sec` and `offered_count_per_sec` both estimate the rate required to visit all matching keys within `period`: estimated distinct key count divided by the period in seconds. This is not the actual buffer fill rate. `ready_count` reports buffered visits plus an estimate of overdue visits in the unscanned part of the current pass, and `processed_count_per_sec` reports committed processing.
 
 The estimate uses the density of distinct matching keys in recently scanned hash ranges: smoothed key count divided by smoothed hash coverage, multiplied by the partition's hash span. Both counters use the same observation timestamps and a 30-second EMA window. Before the window matures, the ratio of cumulative counts and coverage provides an initial estimate. Empty reads contribute coverage with zero keys and can lower the estimated density; an estimated zero does not mean that the visitor is `Empty`.
 
-The counters are not reset between passes. With no new reads, including while the buffer is full, the estimate stays unchanged. No population or EMA state is persisted: after restart or repartitioning, the job estimates density from new local observations, independently of the restored scan cursor. Without positive hash coverage, the rate is absent; this includes ranges with identical hash values at both boundaries, even after a complete pass. Small samples, uneven hash distribution, and capped reads within one hash can cause transient bias. Changes in unscanned regions are not immediately visible. Once the finite visitor becomes `Empty`, its New and Offered rates are zero.
+The counters are not reset between passes. With no new reads, including while the buffer is full, the estimated rate stays unchanged. No population or EMA state is persisted: after restart or repartitioning, the job estimates density from new local observations, independently of the restored scan cursor. Without positive hash coverage, the rate is absent; this includes ranges with identical hash values at both boundaries, even after a complete pass. Small samples, uneven hash distribution, and capped reads within one hash can cause transient bias. Changes in unscanned regions are not immediately visible. Once the finite visitor becomes `Empty`, its New and Offered rates are zero.
 
 ### Diagnostics {#diagnostics}
 

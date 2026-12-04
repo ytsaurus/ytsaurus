@@ -911,7 +911,11 @@ public:
                     if (pool->IsEmpty()) {
                         UnregisterPool(pool);
                     } else {
+                        bool lightweightOperationsEnabledBefore = pool->GetEffectiveLightweightOperationsEnabled();
                         pool->SetDefaultConfig();
+                        if (lightweightOperationsEnabledBefore != pool->GetEffectiveLightweightOperationsEnabled()) {
+                            ReaccountLightweightRunningOperationsInPool(pool);
+                        }
 
                         auto defaultParent = GetDefaultParentPoolForUser(updatePoolAction.Name);
                         if (pool->GetId() == defaultParent->GetId()) {  // Someone is deleting default pool.
@@ -2040,6 +2044,8 @@ private:
                                 config->EnableImprovedFairShareByFitFactorComputationDistributionGap,
                             .EnableFastFifoFairShareByFitFactorComputation =
                                 config->EnableFastFifoFairShareByFitFactorComputation,
+                            .EnablePromisedGuaranteeFairShareForLeafPoolsComputation =
+                                config->EnablePromisedGuaranteeFairShareForLeafPoolsComputation,
                         },
                         fairShareUpdateResult.ResourceLimits,
                         now,
@@ -3173,14 +3179,65 @@ private:
 
         YT_VERIFY(treeSnapshot);
 
-        StrategyHost_->LogAccumulatedUsageEventFluently(TInstant::Now())
-            .Item(EventLogPoolTreeKey).Value(TreeId_)
-            .Item("pools").BeginMap()
-                .Do(BIND(&TPoolTree::DoBuildPoolsStructureInfo, Unretained(this), ConstRef(treeSnapshot)))
-            .EndMap()
-            .Item("operations").BeginMap()
-                .Do(BIND(&TPoolTree::DoBuildOperationsAccumulatedResourceDistribution, Unretained(this), ConstRef(treeSnapshot)))
-            .EndMap();
+        auto accumulatedUsageInfoEventId = TGuid::Create();
+        auto now = TInstant::Now();
+
+        std::vector<TYsonString> splitPoolsInfo;
+        TYsonMapFragmentBatcher poolsConsumer(&splitPoolsInfo, treeSnapshot->TreeConfig()->MaxAccumulatedUsageLogPoolBatchSize);
+        BuildYsonMapFragmentFluently(&poolsConsumer)
+            .Do(BIND(&TPoolTree::DoBuildPoolsStructureInfo, Unretained(this), ConstRef(treeSnapshot)));
+        poolsConsumer.Flush();
+
+        std::vector<TYsonString> splitOperationsInfo;
+        TYsonMapFragmentBatcher operationsConsumer(&splitOperationsInfo, treeSnapshot->TreeConfig()->MaxAccumulatedUsageLogOperationBatchSize);
+        BuildYsonMapFragmentFluently(&operationsConsumer)
+            .Do(BIND(&TPoolTree::DoBuildOperationsAccumulatedResourceDistribution, Unretained(this), ConstRef(treeSnapshot)));
+        operationsConsumer.Flush();
+
+        bool splitEvent = splitPoolsInfo.size() > 1 || splitOperationsInfo.size() > 1;
+        auto logAccumulatedUsageEventFluently = [&] {
+            return StrategyHost_->LogAccumulatedUsageEventFluently(now)
+                .Item(EventLogPoolTreeKey).Value(TreeId_)
+                .Item("accumulated_usage_info_event_id").Value(accumulatedUsageInfoEventId)
+                .Item("tree_snapshot_id").Value(treeSnapshot->GetId())
+                .DoIf(splitEvent, [&] (TFluentMap fluent) {
+                    fluent
+                        .Item("pools_batch_count").Value(std::ssize(splitPoolsInfo))
+                        .Item("operations_batch_count").Value(std::ssize(splitOperationsInfo));
+                });
+        };
+
+        // Preserve the combined event for existing clients until batching is needed.
+        if (!splitEvent) {
+            logAccumulatedUsageEventFluently()
+                .Item("pools").BeginMap()
+                    .DoFor(splitPoolsInfo, [] (TFluentMap fluent, const TYsonString& batch) {
+                        fluent.Items(batch);
+                    })
+                .EndMap()
+                .Item("operations").BeginMap()
+                    .DoFor(splitOperationsInfo, [] (TFluentMap fluent, const TYsonString& batch) {
+                        fluent.Items(batch);
+                    })
+                .EndMap();
+            return;
+        }
+
+        for (int batchIndex = 0; batchIndex < std::ssize(splitPoolsInfo); ++batchIndex) {
+            logAccumulatedUsageEventFluently()
+                .Item("pools_batch_index").Value(batchIndex)
+                .Item("pools").BeginMap()
+                    .Items(splitPoolsInfo[batchIndex])
+                .EndMap();
+        }
+
+        for (int batchIndex = 0; batchIndex < std::ssize(splitOperationsInfo); ++batchIndex) {
+            logAccumulatedUsageEventFluently()
+                .Item("operations_batch_index").Value(batchIndex)
+                .Item("operations").BeginMap()
+                    .Items(splitOperationsInfo[batchIndex])
+                .EndMap();
+        }
     }
 
     void EssentialLogFairShareAt(TInstant now) const override
@@ -3586,6 +3643,10 @@ private:
             .Item("probing").Value(element->GetRuntimeParameters()->Probing)
             .Item("offloading").Value(element->GetRuntimeParameters()->Offloading)
             .Item("starving_since").Value(element->GetStarvingSince())
+            .Item("below_fair_share_since").Value(element->GetBelowFairShareSince())
+            .Item("below_promised_guarantee_share_since").Value(element->GetBelowPromisedGuaranteeShareSince())
+            .Item("below_fair_share_without_tolerance_since").Value(element->GetBelowFairShareWithoutToleranceSince())
+            .Item("below_promised_guarantee_share_without_tolerance_since").Value(element->GetBelowPromisedGuaranteeShareWithoutToleranceSince())
             .Item("lightweight").Value(element->IsLightweight())
             .Item("is_gang").Value(element->IsGang())
             .Item("disk_request_media").DoListFor(element->DiskRequestMedia(), [&] (TFluentList fluent, int mediumIndex) {
@@ -3614,6 +3675,7 @@ private:
         // Also rethink which scalar fields should be exported to Orchid.
         fluent
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "scheduling_status", element->GetStatus())
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "scheduling_status_without_tolerance", element->GetStatusWithoutTolerance())
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "starvation_status", element->GetStarvationStatus())
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(
                 filter,
@@ -3708,6 +3770,11 @@ private:
                 filter,
                 "detailed_dominant_promised_guarantee_fair_share",
                 std::bind(&SerializeDominant, std::cref(attributes.PromisedGuaranteeFairShare), std::placeholders::_1))
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "promised_guarantee_deficit_share", element->PostUpdateAttributes().PromisedGuaranteeDeficitShare)
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(
+                filter,
+                "promised_guarantee_deficit_resources",
+                element->GetTotalResourceLimits() * element->PostUpdateAttributes().PromisedGuaranteeDeficitShare)
 
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "estimated_guarantee_share", attributes.EstimatedGuaranteeShare)
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "dominant_estimated_guarantee_share", MaxComponent(attributes.EstimatedGuaranteeShare))

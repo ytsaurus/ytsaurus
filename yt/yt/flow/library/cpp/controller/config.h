@@ -4,6 +4,8 @@
 
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
 
+#include <yt/yt/core/misc/config.h>
+
 #include <yt/yt/core/ytree/polymorphic_yson_struct.h>
 #include <yt/yt/core/ytree/yson_struct.h>
 
@@ -54,6 +56,8 @@ struct TLeaseManagerConfig
     //! terminates them. Prolongation is not capped by it: the chaos pings are dispatched in one
     //! fire-and-forget round, and the Cypress ones belong to the lease transactions themselves.
     i64 MaxConcurrentRequests{};
+    //! Retries of a stray lease termination within one scheduling iteration.
+    TExponentialBackoffOptions TerminationBackoff;
 
     REGISTER_YSON_STRUCT(TLeaseManagerConfig);
 
@@ -63,11 +67,6 @@ struct TLeaseManagerConfig
 DEFINE_REFCOUNTED_TYPE(TLeaseManagerConfig);
 
 ////////////////////////////////////////////////////////////////////////////////
-
-//! The scheduling cadence while the pipeline has no spec: such iterations are no-ops that only
-//! refresh the leader lease row, and at the full cadence their commits starve the longer set-spec
-//! commit of conflict-free windows on that row.
-inline constexpr TDuration NoSpecIterationBackoff = TDuration::Seconds(1);
 
 //! How many scheduling cadences a dyntable leader lease must outlast, checked at config load.
 //! Nothing refreshes the leader row between two fenced commits, so a ttl that barely covers one
@@ -228,6 +227,8 @@ struct TControllerConfig
 
     TDuration WarmUpTime;
     TDuration SchedulerPeriod;
+    // Minimum scheduling cadence while the pipeline has no spec.
+    TDuration NoSpecIterationBackoff;
     TDuration CachePeriod;
     TDuration FeedbackPeriod;
     TDuration MetricsPeriod;

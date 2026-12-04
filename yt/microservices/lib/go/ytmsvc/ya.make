@@ -2,7 +2,7 @@ GO_LIBRARY()
 
 SRCS(
     auth.go
-    batchedsort.go
+    batched.go
     common.go
     crypto.go
     http.go
@@ -11,6 +11,7 @@ SRCS(
 GO_TEST_SRCS(
     auth_test.go
     crypto_test.go
+    http_test.go
 )
 
 IF (OPENSOURCE)
@@ -31,6 +32,7 @@ ENDIF()
 END()
 
 RECURSE(
+    cypresspath
     gotest
     ytmock
 )

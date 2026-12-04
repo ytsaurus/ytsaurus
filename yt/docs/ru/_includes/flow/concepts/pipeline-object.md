@@ -16,12 +16,17 @@
 |-------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `input_messages`                    | Индекс входных сообщений [transform computation'ов](../../../flow/concepts/computation.md#ttransformcomputation), использующийся для дедупликации                                                                                                                                                                                        |
 | `compact_input_messages`            | Компактный индекс входных сообщений. Используется по умолчанию для всех computation'ов, кроме случая, когда включён `experimental_enable_non_uint_key`; поведение переопределяется параметром `use_compact_input_messages` в [TComputationSpec](../../../flow/generated_docs/all_yson_structs.md#NYT_NFlow_TComputationSpec) |
+| `failed_messages` | Проблемные сообщения, явно сохранённые через [`AddFailedMessage`](../../../flow/concepts/failed-messages.md), чтобы продолжить обработку остальных сообщений. |
 | `compact_output_messages`           | Не используется                                                                                                                                                                                                                                                                                                   |
 | `compact_partition_output_messages` | Выходные сообщения transform computation'ов, физически сгруппированные по партициям и чанкованные по `stream_id` / `chunk_id` для оптимального чтения |
 | `states`                            | Пользовательские и служебные [стейты](../../../flow/concepts/stateful.md), сохраняемые по [ключу](../../../flow/concepts/glossary.md#key)                                                                                                                                                                                                                       |
 | `partition_states`                  | Стейты сохраняемые по партиции                                                                                                                                                                                                                                                                                    |
 | `timers`                            | [Таймеры](../../../flow/concepts/glossary.md#timer) пользовательского кода                                                                                                                                                                                                                                                               |
 | `controller_logs`                   | Логи событий [Controller](../../../flow/concepts/glossary.md#controller) в категории PublicFlowController                                                                                                                                                                                                                                |
+| `logs/` | Каталог логов Controller. |
+| `logs/sources_meta` | Сведения об источниках логов. |
+| `logs/logs_meta` | Сведения о файлах логов. |
+| `logs/logs` | Строки логов. |
 | `flow_state`                        | Текущее состояние Flow                                                                                                                                                                                                                                                                                            |
 | `flow_state_obsolete`               | KV-хранилище Flow для именнованных объектов (spec, dynamic_spec...)                                                                                                                                                                                                                                               |
 | `flow_control` | Опубликованный адрес ведущего Controller; для Dyntable-бэкенда выборов также аренда лидерства |
@@ -30,7 +35,7 @@
 | `leases` | Для Dyntable-бэкенда выборов: владельцы аренд партиций и общий для пайплайна срок действия аренд, защищающий от записи устаревшими воркерами |
 | `leader_election_lock` | Блокировка выборов Controller при использовании Chaos-бэкенда |
 
-После создания пайплайна они появляются под путём `<pipeline_path>/<table_name>` и автоматически монтируются.
+После создания пайплайна внутренние таблицы появляются под путём `<pipeline_path>/<table_name>` и автоматически монтируются.
 
 Состав таблиц, их схемы и базовые атрибуты для `create pipeline` заданы в [`definitions.yson`]({{source-root}}/yt/yt/flow/library/pipeline_tables/definitions.yson).
 

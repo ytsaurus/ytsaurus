@@ -19,7 +19,7 @@ namespace NYT::NFlow::NCompanion {
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TCompanionParameters
-    : public TTransformComputation::TParameters
+    : public TCompanionComputationBaseAdapter<TTransformComputation>::TParameters
 {
     std::optional<THashSet<std::string>> InternalStates;
 
@@ -50,6 +50,12 @@ public:
     YT_FLOW_EXTEND_SPEC_VALIDATION(ValidateSpec);
 
     static void ValidateSpec(const TComputationSpec& spec);
+
+    //! Adds the epoch watermarks of the input and timer streams to |request|.
+    static void AddWatermarks(
+        const TCompanionProcessRequestPtr& request,
+        const TComputationSpec& spec,
+        const TWatermarkStatePtr& watermarkState);
 
     void DoInit(IJobInitContextPtr initContext) final;
 

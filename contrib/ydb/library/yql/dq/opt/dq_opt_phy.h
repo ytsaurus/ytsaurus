@@ -76,6 +76,9 @@ NNodes::TExprBase DqBuildPartitionsStage(
     bool useSortForPartitionsByKeys = false
 );
 
+NNodes::TExprBase DqNarrowPartitionsByKeysInput(NNodes::TExprBase node, TExprContext& ctx, const TParentsMap& parentsMap,
+    bool allowStageMultiUsage = true);
+
 NNodes::TExprBase DqBuildPartitionStage(
     NNodes::TExprBase node,
     TExprContext& ctx,
@@ -146,7 +149,7 @@ NNodes::TExprBase DqBuildOrderedLMapOverMuxStage(NNodes::TExprBase node, TExprCo
 
 NNodes::TExprBase DqBuildLMapOverMuxStage(NNodes::TExprBase node, TExprContext& ctx, IOptimizationContext& optCtx, const TParentsMap& parentsMap);
 
-NNodes::TExprBase DqBuildExtendStage(NNodes::TExprBase node, TExprContext& ctx, bool enableParallelUnionAllConnections = false);
+NNodes::TExprBase DqBuildExtendStage(NNodes::TExprBase node, TExprContext& ctx, bool enableParallelUnionAllConnections = false, bool keepMerge = false);
 
 NNodes::TExprBase DqBuildPrecompute(NNodes::TExprBase node, TExprContext& ctx);
 
@@ -186,7 +189,8 @@ NNodes::TExprBase DqPushWatermarkGeneratorToStage(
     NNodes::TExprBase node,
     TExprContext& ctx,
     IOptimizationContext& optCtx,
-    const TParentsMap& parentsMap
+    const TParentsMap& parentsMap,
+    bool allowStageMultiUsage = true
 );
 
 } // namespace NYql::NDq

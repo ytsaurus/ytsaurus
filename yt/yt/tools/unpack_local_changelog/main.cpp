@@ -61,12 +61,9 @@ private:
             EIOEngineType::ThreadPool,
             ioEngineConfigNode);
 
-        auto changelogDispatcherConfig = New<TFileChangelogDispatcherConfig>();
-
         auto changelogDispatcher = CreateFileChangelogDispatcher(
             ioEngine,
             /*indexMemoryUsageTracker*/ nullptr,
-            changelogDispatcherConfig,
             "Dispatcher");
 
         auto changelogConfig = New<TFileChangelogConfig>();
@@ -75,7 +72,7 @@ private:
             .ValueOrThrow();
 
         TFileOutput fileOutput(OutputFile_);
-        TYsonWriter ysonWriter(&fileOutput, EYsonFormat::Binary, EYsonType::ListFragment);
+        TBufferedYsonWriter ysonWriter(&fileOutput, EYsonFormat::Binary, EYsonType::ListFragment);
 
         int recordIndex = FirstRecordIndex_.value_or(0);
         while (recordIndex < changelog->GetRecordCount()) {

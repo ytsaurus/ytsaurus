@@ -110,8 +110,16 @@ struct TChunkLocationConfig
 
     TEnumIndexedArray<EWorkloadCategory, std::optional<double>> FairShareWorkloadCategoryWeights;
 
+    //! When absent, categories of the corresponding group remain directly under the root.
+    std::optional<double> FairShareSystemWeight;
+    std::optional<double> FairShareUserWeight;
+
     double WeightedRequestWeight;
     double UnweightedRequestWeight;
+
+    //! When enabled, disk bytes of this location are reported to clients as io_consumed
+    //! and thus count towards per-job I/O fair share.
+    bool EnableIOFairShare;
 
     //! If the tracked memory is close to the limit, new sessions will not be started.
     double MemoryLimitFractionForStartingNewSessions;
@@ -138,8 +146,13 @@ struct TChunkLocationDynamicConfig
 
     TEnumIndexedArray<EWorkloadCategory, std::optional<double>> FairShareWorkloadCategoryWeights;
 
+    std::optional<double> FairShareSystemWeight;
+    std::optional<double> FairShareUserWeight;
+
     std::optional<double> WeightedRequestWeight;
     std::optional<double> UnweightedRequestWeight;
+
+    std::optional<bool> EnableIOFairShare;
 
     //! If the tracked memory is close to the limit, new sessions will not be started.
     std::optional<double> MemoryLimitFractionForStartingNewSessions;
@@ -260,7 +273,6 @@ DEFINE_REFCOUNTED_TYPE(TCacheLocationDynamicConfig);
 
 struct TMultiplexedChangelogConfig
     : public NHydra::TFileChangelogConfig
-    , public NHydra::TFileChangelogDispatcherConfig
 {
     static constexpr bool EnableHazard = true;
 
@@ -332,6 +344,13 @@ struct TLayerLocationConfig
     bool LocationIsAbsolute;
 
     bool ResidesOnTmpfs;
+
+    //! Number of concurrent layer imports served by this location's dedicated Porto
+    //! executor; 1 means sequential imports.
+    //! The total across locations is additionally bounded by the node-wide dynamic
+    //! option "layer_import_concurrency"
+    //! (see #NExecNode::TLayerCacheDynamicConfig::LayerImportConcurrency).
+    int LayerImportLocationConcurrency;
 
     NServer::TDiskHealthCheckerConfigPtr DiskHealthChecker;
 
@@ -621,6 +640,8 @@ struct TIOThroughputMeterConfig
 
     // Max allowed overall testing duration.
     TDuration TestingTimeHardLimit;
+
+    bool UseDeviceIOStats;
 
     REGISTER_YSON_STRUCT(TIOThroughputMeterConfig);
 
@@ -1041,7 +1062,7 @@ struct TDataNodeConfig
     //! Maximum amount of data simultaneously read by IO requests in one read session.
     i64 MaxInFlightReadDataSize;
 
-    //! If |true| then if error occuried during chunk's blocks reading, already read blocks are returned.
+    //! If |true| then blocks read so far are returned when the read session fails.
     bool ReturnBlocksIfSessionFails;
 
     //! If |true| then read session will be failed if it is not completed before deadline.
@@ -1198,6 +1219,7 @@ struct TDataNodeDynamicConfig
     //! Desired number of bytes per disk write in a blob chunks.
     std::optional<i64> BytesPerWrite;
 
+    //! Frequent updates can produce noisy read/write rates.
     TDuration IOStatisticsUpdateTimeout;
 
     std::optional<double> ReadMetaTimeoutFraction;

@@ -83,7 +83,7 @@ class TestReanimateVanillaJava(FlowTestJavaBase):
         # The states table also holds the reader's internal source bookkeeping (offsets, watermarks)
         # under "/$..." names; only the mapper's own state carries a user payload.
         rows = []
-        for state in self.client.select_rows(f"* from [{self.pipeline_path}/states]"):
+        for state in self.read_internal_key_states("mapper"):
             s = state.get("state")
             if not isinstance(s, dict) or "payload" not in s:
                 continue
@@ -152,6 +152,8 @@ class TestReanimateVanillaJava(FlowTestJavaBase):
             with self.start_flow_process_federation(
                 pipeline_binary_args={"--config": config_path},
                 use_vanilla_jobs=True,
+                controllers_count=0,
+                wait_pipeline=False,
                 vanilla_secret_env=[SECRET_ENV],
                 additional_env={SECRET_ENV: SECRET_VALUE},
             ) as federation:

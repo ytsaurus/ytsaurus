@@ -26,7 +26,9 @@ public:
         THashMap<TResourceId, IResourcePtr> staticResources = {},
         NProfiling::TProfiler profiler = {},
         NHttp::IClientPtr httpClient = {},
-        NHttp::IClientPtr httpsClient = {});
+        NHttp::IClientPtr httpsClient = {},
+        TCallback<IRuntimeContextPtr()> resultHandlerContextProvider = {},
+        IComputationTracerPtr tracer = nullptr);
 
     TFuture<IMutableStateKeyProviderPtr> CreateMutableStateKeyProvider(std::function<IStateHolderPtr()> ctor) const override;
     TFuture<IJoinedStateKeyProviderPtr> CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> ctor) const override;
@@ -43,6 +45,7 @@ public:
     IResourcePtr GetStaticResource(const TResourceId& resourceId) const override;
 
     NProfiling::TProfiler GetProfiler() const override;
+    IComputationTracerPtr GetComputationTracer() const override;
 
     //! Throw when the hosting computation context carried no such client.
     NHttp::IClientPtr GetHttpClient() const override;
@@ -52,6 +55,10 @@ public:
     TPartitionId GetPartitionId() const override;
 
 protected:
+    //! Throws when the hosting computation gave no |resultHandlerContextProvider|.
+    void RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const override;
+    IRuntimeContextPtr GetResultHandlerContext() const override;
+
     IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& name) const override;
     IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const override;
 
@@ -68,6 +75,9 @@ private:
     const NProfiling::TProfiler Profiler_;
     const NHttp::IClientPtr HttpClient_;
     const NHttp::IClientPtr HttpsClient_;
+    const IComputationTracerPtr Tracer_;
+    //! Returns the runtime context of the function brought up to the current epoch.
+    const TCallback<IRuntimeContextPtr()> ResultHandlerContextProvider_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
