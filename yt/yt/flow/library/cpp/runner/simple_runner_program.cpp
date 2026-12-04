@@ -107,6 +107,11 @@ TSimpleRunnerProgram::TSimpleRunnerProgram(TSimpleRunnerProgram::TPrepareSpecCal
         "Validate the pipeline spec and exit.")
         .NoArgument()
         .StoreValue(&ValidateOnly_, true);
+    Opts_.AddLongOption("dump-config",
+        "Print the prepared static pipeline spec to stdout as YSON and exit before connecting to YT.")
+        .NoArgument()
+        .StoreValue(&DumpConfig_, true);
+    Opts_.MutuallyExclusive("validate-only", "dump-config");
 }
 
 void TSimpleRunnerProgram::DoRun()
@@ -136,6 +141,11 @@ void TSimpleRunnerProgram::DoRun()
         PrepareSpecCallback_(config->Spec, config->DynamicSpec);
     }
     ResolveProcessFunctionGraphs(config->Spec);
+
+    if (DumpConfig_) {
+        Cout << ConvertToYsonString(config->Spec, NYson::EYsonFormat::Pretty).ToString() << Endl;
+        return;
+    }
 
     {
         auto specErrors = TRegistry::Get()->ValidatePipelineSpecParseability(ConvertTo<IMapNodePtr>(config->Spec));
