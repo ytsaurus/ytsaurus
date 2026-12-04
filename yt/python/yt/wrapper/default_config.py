@@ -846,7 +846,7 @@ default_config = {
     "max_replication_factor": RemotePatchableInteger(None, "max_replication_factor"),
 
     "file_cache": {
-        "replication_factor": 10,
+        "replication_factor": RemotePatchableInteger(10, "file_cache_replication_factor"),
     },
     "use_legacy_file_cache": None,
 
