@@ -163,6 +163,7 @@ void TTransformOrderedSourceComputation::DoExecute(const IComputationRunContextP
         }
 
         DoInit(std::move(initContext));
+        CommitInitialSourceProgress();
         isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, WatermarkGenerator_->Apply(BuildInflights(context, now), {*ActiveSourceStreamId_}));
         FinishRunIteration();
     }

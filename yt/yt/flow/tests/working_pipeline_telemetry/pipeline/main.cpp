@@ -6,10 +6,13 @@
 #include <yt/yt/flow/library/cpp/computation/transform_ordered_source_computation.h>
 
 #include <yt/yt/flow/library/cpp/common/job_lineage_tracker.h>
+#include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/connectors/random/source.h>
+
+#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/runner/init.h>
 #include <yt/yt/flow/library/cpp/runner/simple_runner_program.h>
@@ -74,6 +77,42 @@ protected:
 };
 
 YT_FLOW_DEFINE_SOURCE(TSlowTelemetrySource);
+
+class TUnavailableFirstReadSource
+    : public TSlowTelemetrySource
+{
+public:
+    // This partition never returns records, including on replay.
+    static constexpr bool ReplayStable = true;
+
+    using TSlowTelemetrySource::TSlowTelemetrySource;
+
+private:
+    IStatusErrorStatePtr ReadError_;
+    const TPromise<std::vector<TRecord>> PendingRead_ = NewPromise<std::vector<TRecord>>();
+
+    void DoInit() override
+    {
+        ReadError_ = CreateAvailabilityErrorState("first_read");
+    }
+
+    TFuture<std::vector<TRecord>> DoReadNextBatch(
+        const TMessageBatcherSettingsPtr& /*settings*/,
+        TOffset /*nextOffset*/,
+        std::optional<TOffset> /*offsetLimit*/) override
+    {
+        ReadError_->SetError(TError("Test read is unavailable"));
+        return PendingRead_.ToFuture();
+    }
+};
+
+YT_FLOW_DEFINE_SOURCE(TUnavailableFirstReadSource);
+
+class TDiscardTelemetryInput
+    : public IProcessFunction
+{ };
+
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TDiscardTelemetryInput);
 
 class TReadDelayTelemetrySource
     : public TSlowTelemetrySource

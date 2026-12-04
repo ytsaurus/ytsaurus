@@ -166,6 +166,11 @@ DEFINE_ENUM(EBufferManagementStrategy,
     ((FairShare)      (1))
 );
 
+DEFINE_ENUM(EProgressMode,
+    (Traverse)
+    (InflightWindows)
+);
+
 DEFINE_ENUM(EStreamState,
     ((Active)         (0))
     ((Drained)        (1))
@@ -226,6 +231,11 @@ DECLARE_REFCOUNTED_TYPE(TVersionedPipelineState);
 
 DECLARE_REFCOUNTED_STRUCT(TInflightMetrics);
 DECLARE_REFCOUNTED_STRUCT(TStreamTraverseData);
+DECLARE_REFCOUNTED_STRUCT(TInflightPoint);
+DECLARE_REFCOUNTED_STRUCT(TStreamProgress);
+DECLARE_REFCOUNTED_STRUCT(TStreamProgressReport);
+DECLARE_REFCOUNTED_STRUCT(TStreamStatus);
+DECLARE_REFCOUNTED_STRUCT(TPipelineStatus);
 DECLARE_REFCOUNTED_STRUCT(TInflightStreamTraverseData);
 DECLARE_REFCOUNTED_STRUCT(TNodeTraverseData);
 DECLARE_REFCOUNTED_STRUCT(TFromPartitionTraverseData);
@@ -363,6 +373,10 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicSpecPatch);
 using TStreamsTraverse = THashMap<TStreamId, TStreamTraverseDataPtr>;
 using TVersionedStreamsTraverse = TVersionedValue<TStreamsTraverse>;
 DECLARE_REFCOUNTED_TYPE(TVersionedStreamsTraverse);
+
+using TInputProgress = THashMap<TStreamId, TStreamProgressPtr>;
+using TVersionedInputProgress = TVersionedValue<TInputProgress>;
+DECLARE_REFCOUNTED_TYPE(TVersionedInputProgress);
 
 DECLARE_REFCOUNTED_STRUCT(TExecutionSpec);
 DECLARE_REFCOUNTED_STRUCT(TExecutionSpecVersions);

@@ -50,6 +50,7 @@ struct TComputationContextBase
 {
     TComputationSpecPtr ComputationSpec;
     bool FailureHandlerEnabled = false;
+    EProgressMode ProgressMode = EProgressMode::Traverse;
     TFlowCoreTarget FlowCoreTarget;
     NClient::NCache::IClientsCachePtr ClientsCache;
     NYPath::TRichYPath PipelinePath;
@@ -163,6 +164,9 @@ struct TComputationStatus
 {
     std::optional<THashMap<TKey, TInstant>> ObservedKeys;
     TNodeTraverseDataPtr NodeTraverse;
+    THashMap<TStreamId, TStreamProgressReportPtr> StreamReports;
+    //! Commit points in timestamp order, including the latest one on every heartbeat.
+    std::vector<TInflightPointPtr> InflightHistory;
     TProcessingObservationPtr ProcessingObservation;
     TComputationPartitionStatusPtr PartitionStatus;
     //! Run iterations that had input to process; idle ones (no messages, timers or visits) do not count.
@@ -282,8 +286,12 @@ public:
 
     virtual void SetInputTraverse(
         THashMap<TStreamId, TStreamTraverseDataPtr> inputStreams) = 0;
+    //! Computations using InflightWindows implement this method to receive their input progress.
+    virtual void SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> inputStreams);
 
     virtual TComputationStatusPtr GetStatus() = 0;
+    //! Keeps the point at |timestamp| and any newer commits for the next status.
+    virtual void TrimInflightHistory(NTransactionClient::TTimestamp timestamp);
 };
 
 DEFINE_REFCOUNTED_TYPE(IComputation);

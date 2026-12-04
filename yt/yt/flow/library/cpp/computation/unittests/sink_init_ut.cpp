@@ -11,17 +11,23 @@
 
 #include <yt/yt/flow/library/cpp/computation/computation_base.h>
 #include <yt/yt/flow/library/cpp/computation/stores/output_store.h>
+#include <yt/yt/flow/library/cpp/computation/universal_controller.h>
 
 #include <yt/yt/flow/library/cpp/connectors/common/sink_controller_base.h>
+#include <yt/yt/flow/library/cpp/connectors/common/source_base.h>
+#include <yt/yt/flow/library/cpp/connectors/common/source_controller_base.h>
 
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
+#include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/serializer/state.h>
 
 #include <yt/yt/flow/library/cpp/tables/partition_states.h>
 #include <yt/yt/flow/library/cpp/tables/state.h>
+
+#include <yt/yt/core/misc/collection_helpers.h>
 
 #include <yt/yt/client/api/rowset.h>
 
@@ -48,6 +54,7 @@
 #include <yt/yt/core/ytree/convert.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -66,6 +73,7 @@ using namespace testing;
 namespace {
 
 const TStreamId OutputStreamId("output");
+const TStreamId SourceStreamId("source");
 const TUniqueSeqNo JobGeneration(42);
 
 using TWarmupStateKey = NTables::IPartitionStates::TTableKey;
@@ -94,8 +102,11 @@ struct TBufferWarmupTransactionProbe
     std::vector<TWarmupStateKey> StateLookups;
     std::vector<TWarmupStateKey> AttemptedDeletes;
     std::vector<TWarmupStateKey> CommittedDeletes;
-    std::optional<TTimestamp> LastCommittedTimestamp;
+    std::optional<TTimestamp> LastStartTimestamp;
+    TTimestamp LastCommitTimestamp = NTransactionClient::NullTimestamp;
+    std::optional<TTimestamp> LostReplyCommitTimestamp;
     TError NextCleanupError;
+    std::function<bool()> ShouldLoseCommitReply;
     bool CommitBeforeError = false;
     int FailedCleanupCommits = 0;
     int TimestampLookups = 0;
@@ -239,15 +250,17 @@ struct TBufferWarmupTransactionProbe
             schema = New<TTableSchema>(std::vector<TColumnSchema>{
                 TColumnSchema("partition_id", EValueType::String, ESortOrder::Ascending),
                 TColumnSchema("last_transaction_start_timestamp", EValueType::Uint64),
+                TColumnSchema("$timestamp:last_transaction_start_timestamp", EValueType::Uint64),
             });
             for (const auto& key : keys) {
                 EXPECT_EQ(
                     FromUnversionedValue<TPartitionId>(GetCell(nameTable, key, "partition_id")),
                     PartitionId);
-                if (LastCommittedTimestamp) {
+                if (LastStartTimestamp) {
                     TUnversionedOwningRowBuilder builder;
                     builder.AddValue(MakeUnversionedStringValue(ToString(PartitionId), 0));
-                    builder.AddValue(MakeUnversionedUint64Value(LastCommittedTimestamp->Underlying(), 1));
+                    builder.AddValue(MakeUnversionedUint64Value(LastStartTimestamp->Underlying(), 1));
+                    builder.AddValue(MakeUnversionedUint64Value(LastCommitTimestamp.Underlying(), 2));
                     owningRows->push_back(builder.FinishRow());
                     rows.push_back(owningRows->back());
                 } else {
@@ -270,7 +283,7 @@ struct TBufferWarmupTransactionProbe
                 CommittedDeletes.push_back(change.Key);
             }
         }
-        LastCommittedTimestamp = attempt.StartTimestamp;
+        LastStartTimestamp = attempt.StartTimestamp;
     }
 
     void Install(TMockClient* client)
@@ -280,7 +293,10 @@ struct TBufferWarmupTransactionProbe
                 const NYPath::TYPath& path,
                 TNameTablePtr nameTable,
                 const TSharedRange<TLegacyKey>& keys,
-                const TLookupRowsOptions&) {
+                const TLookupRowsOptions& options) {
+                if (path == "//pipeline/partition_transactions") {
+                    EXPECT_EQ(options.VersionedReadOptions.ReadMode, EVersionedIOMode::LatestTimestamp);
+                }
                 return MakeFuture(Lookup(path, nameTable, keys));
             });
         ON_CALL(*client, StartTransaction(_, _))
@@ -332,11 +348,17 @@ struct TBufferWarmupTransactionProbe
                         }
                         if (error.IsOK() || CommitBeforeError) {
                             ApplyCommitted(*attempt);
+                            LastCommitTimestamp = TTimestamp(NextTimestamp++);
                         }
                         if (!error.IsOK()) {
                             return MakeFuture<TTransactionCommitResult>(error);
                         }
-                        return MakeFuture(TTransactionCommitResult{});
+                        if (ShouldLoseCommitReply && ShouldLoseCommitReply()) {
+                            LostReplyCommitTimestamp = LastCommitTimestamp;
+                            ShouldLoseCommitReply = {};
+                            return MakeFuture<TTransactionCommitResult>(TError(NYT::EErrorCode::Timeout, "Lost commit reply"));
+                        }
+                        return MakeFuture(TTransactionCommitResult{.PrimaryCommitTimestamp = LastCommitTimestamp});
                     });
                 return MakeFuture<ITransactionPtr>(transaction);
             });
@@ -412,8 +434,14 @@ struct TSinkInitProbe
     bool MismatchedParentKey = false;
     bool DistributeOnPrepare = false;
     bool RunOneEpoch = false;
-    bool CaptureProcessingStatus = false;
+    std::optional<EProgressMode> StatusProgressMode;
+    bool SkipLastTransaction = false;
+    std::optional<TSystemTimestamp> SourceUnavailableTimestamp;
+    TPromise<void> SourceHealthRefreshed;
+    std::vector<TComputationStatusPtr> SourceHealthStatuses;
+    std::vector<TTimestamp> CommitTimestamps;
     std::vector<TComputationStatusPtr> ProcessingStatuses;
+    TComputationStatusPtr StatusAfterTrim;
     bool PersistOutputMessages = false;
     bool AckOnDistribute = true;
     bool AckInPreSyncFlush = false;
@@ -433,6 +461,48 @@ std::atomic<TSinkInitProbe*>& GetActiveSinkInitProbe()
     static std::atomic<TSinkInitProbe*> Probe = nullptr;
     return Probe;
 }
+
+class THealthReportingSourceController
+    : public TSourceControllerBase
+{
+public:
+    using TSourceControllerBase::TSourceControllerBase;
+
+    std::optional<THashMap<TKey, IMapNodePtr>> ListKeys() override
+    {
+        return {};
+    }
+};
+
+class THealthReportingSource
+    : public TSourceBase
+{
+public:
+    using TSourceBase::TSourceBase;
+    using TSourceController = THealthReportingSourceController;
+
+    MOCK_METHOD(void, Init, (IInitContextPtr), (override));
+    MOCK_METHOD(void, Sync, (), (override));
+    MOCK_METHOD(void, Commit, (), (override));
+    MOCK_METHOD(void, Terminate, (), (override));
+    MOCK_METHOD(TFuture<std::vector<TMessageBatch>>, GetNextBatch, (const TMessageBatcherSettingsPtr&), (override));
+    MOCK_METHOD(void, MarkPublished, (const TSourceMessageBatchCookie&), (override));
+    MOCK_METHOD(void, MarkPersisted, (const TSourceMessageBatchCookie&), (override));
+    MOCK_METHOD(TInflightStreamTraverseDataPtr, BuildInflight, (), (override));
+    MOCK_METHOD(std::optional<TSystemTimestamp>, GetPersistedEventWatermark, (), (override));
+    MOCK_METHOD(std::optional<TSystemTimestamp>, GetReadEventWatermark, (), (override));
+
+    void RefreshUnavailableTimestamp(std::optional<TSystemTimestamp>* timestamp) override
+    {
+        auto* probe = GetActiveSinkInitProbe().load();
+        *timestamp = probe->SourceUnavailableTimestamp;
+        if (probe->SourceHealthRefreshed) {
+            probe->SourceHealthRefreshed.TrySet();
+        }
+    }
+};
+
+YT_FLOW_DEFINE_SOURCE(THealthReportingSource);
 
 class TRecordingSinkController
     : public TSinkControllerBase
@@ -653,26 +723,56 @@ private:
         NTracing::TTraceContextGuard&& /*initTraceContextGuard*/) override
     {
         YT_VERIFY(Probe_->RunOneEpoch);
-        if (Probe_->CaptureProcessingStatus) {
+        if (Probe_->StatusProgressMode) {
             THashMap<TStreamId, TInflightStreamTraverseDataPtr> inflights{
                 {OutputStreamId, New<TInflightStreamTraverseData>()},
             };
-            for (int epoch = 0; epoch < 2; ++epoch) {
+            if (ActiveSource_) {
+                inflights[SourceStreamId] = New<TInflightStreamTraverseData>();
+                inflights[SourceStreamId]->MinEventTimestamp = TSystemTimestamp(1);
+            }
+            for (int epoch = 0; epoch < Probe_->EpochCount; ++epoch) {
                 auto iterGuard = StartRunIteration(context);
                 if (epoch == 0) {
                     UpdateStatus(TSystemTimestamp(1), TSystemTimestamp(1), inflights);
                 }
                 auto transaction = PrepareTransaction(context);
                 Probe_->ProcessingStatuses.push_back(GetStatus());
+                if (!Probe_->SkipLastTransaction || epoch + 1 < Probe_->EpochCount) {
+                    transaction->Apply(BIND([] (const ITransactionPtr&) {
+                    }));
+                }
                 Commit(context, transaction);
                 Probe_->ProcessingStatuses.push_back(GetStatus());
                 auto reportTime = TSystemTimestamp(epoch + 2);
                 UpdateStatus(reportTime, reportTime, inflights);
                 Probe_->ProcessingStatuses.push_back(GetStatus());
                 auto detachedStatus = GetStatus();
+                if (epoch + 1 == Probe_->EpochCount) {
+                    // A heartbeat prepared before the last commit may finish trimming after it.
+                    TrimInflightHistory(Probe_->ProcessingStatuses[2]->InflightHistory.back()->CommitTimestamp);
+                }
                 detachedStatus->NodeTraverse.Reset();
+                detachedStatus->StreamReports.clear();
                 detachedStatus->ProcessingObservation.Reset();
                 Probe_->ProcessingStatuses.push_back(GetStatus());
+                if (epoch + 1 == Probe_->EpochCount && !detachedStatus->InflightHistory.empty()) {
+                    TrimInflightHistory(detachedStatus->InflightHistory.back()->CommitTimestamp);
+                    Probe_->StatusAfterTrim = GetStatus();
+                }
+                if (ActiveSource_) {
+                    for (auto verdict : {std::optional(TSystemTimestamp(15)), std::optional<TSystemTimestamp>()}) {
+                        Probe_->SourceUnavailableTimestamp = verdict;
+                        Probe_->SourceHealthRefreshed = NewPromise<void>();
+                        Probe_->SourceHealthStatuses.push_back(GetStatus());
+                        WaitFor(Probe_->SourceHealthRefreshed.ToFuture().WithTimeout(TDuration::Seconds(5)))
+                            .ThrowOnError();
+                    }
+                    Probe_->SourceHealthRefreshed = NewPromise<void>();
+                    Probe_->SourceHealthStatuses.push_back(GetStatus());
+                    WaitFor(Probe_->SourceHealthRefreshed.ToFuture().WithTimeout(TDuration::Seconds(5)))
+                        .ThrowOnError();
+                }
                 FinishRunIteration();
             }
             THROW_ERROR_EXCEPTION("Processing status test completed");
@@ -793,7 +893,14 @@ TError RunProductionWiredComputation(
                 }
             });
         ON_CALL(*transaction, Commit(_))
-            .WillByDefault(Return(MakeFuture(TTransactionCommitResult{})));
+            .WillByDefault([nextTimestamp, probe] (const auto&) {
+                TTransactionCommitResult result;
+                result.PrimaryCommitTimestamp = TTimestamp((*nextTimestamp)++);
+                if (probe->StatusProgressMode) {
+                    probe->CommitTimestamps.push_back(result.PrimaryCommitTimestamp);
+                }
+                return MakeFuture(result);
+            });
         ON_CALL(*client, StartTransaction(_, _))
             .WillByDefault(Return(MakeFuture<ITransactionPtr>(transaction)));
     }
@@ -818,6 +925,7 @@ TError RunProductionWiredComputation(
     auto context = New<TComputationContext>();
 
     context->ComputationSpec = spec;
+    context->ProgressMode = probe->StatusProgressMode.value_or(EProgressMode::Traverse);
     context->ClientsCache = New<TFixedClientsCache>(client);
     context->PipelinePath = NYPath::TRichYPath("//pipeline");
     context->PipelinePath.SetCluster("test");
@@ -836,6 +944,9 @@ TError RunProductionWiredComputation(
     context->StreamSpecStorage = streamSpecStorage;
 
     auto dynamicContext = MakeDynamicContext();
+    if (!spec->SourceStreams.empty()) {
+        dynamicContext->DynamicPartitionSpec->ActiveSource = GetEphemeralNodeFactory()->CreateMap();
+    }
     if (const auto& transactions = probe->WarmupTransactions) {
         partition->PartitionId = transactions->PartitionId;
         job->PartitionId = transactions->PartitionId;
@@ -869,7 +980,11 @@ TError RunProductionWiredComputation(
             context,
             dynamicContext);
         computation->UpdateWatermarkState(New<TWatermarkState>());
-        computation->SetInputTraverse({});
+        if (context->ProgressMode == EProgressMode::InflightWindows) {
+            computation->SetInputProgress({});
+        } else {
+            computation->SetInputTraverse({});
+        }
         if (reconfigureBeforeRun) {
             computation->Reconfigure(reconfigureBeforeRun);
         }
@@ -1144,10 +1259,11 @@ TEST(TBufferWarmupCleanupTest, CanceledCommitPreservesRowsAndRestartRetries)
     EXPECT_EQ(GetEvents(restartedProbe, TSinkInitProbe::EEventType::ContextCommit).size(), 1u);
 }
 
-TEST(TComputationStatusPublicationTest, PublishesCommittedObservationWithTraverse)
+void CheckCommittedStatusPublication(EProgressMode mode)
 {
     TSinkInitProbe probe;
-    probe.CaptureProcessingStatus = true;
+    probe.StatusProgressMode = mode;
+    probe.EpochCount = 2;
     auto error = RunProductionWiredComputation(
         MakeSpec({{TSinkId("ordinary"), true}}),
         std::nullopt,
@@ -1161,6 +1277,7 @@ TEST(TComputationStatusPublicationTest, PublishesCommittedObservationWithTravers
     ASSERT_TRUE(initial->NodeTraverse);
     EXPECT_EQ(initial->NodeTraverse->ReportTime, TSystemTimestamp(1));
     EXPECT_FALSE(initial->ProcessingObservation);
+    EXPECT_TRUE(initial->InflightHistory.empty());
 
     for (int epoch = 0; epoch < 2; ++epoch) {
         for (int index = 2; index <= 3; ++index) {
@@ -1170,6 +1287,16 @@ TEST(TComputationStatusPublicationTest, PublishesCommittedObservationWithTravers
             EXPECT_EQ(published->NodeTraverse->ReportTime, TSystemTimestamp(epoch + 2));
             EXPECT_EQ(published->NodeTraverse->IterationCycle, epoch);
             EXPECT_EQ(published->ProcessingObservation->Sequence, epoch + 1);
+            if (mode == EProgressMode::InflightWindows) {
+                const auto& report = GetOrCrash(published->StreamReports, OutputStreamId);
+                EXPECT_EQ(report->SystemWatermark, TSystemTimestamp(epoch + 2));
+                EXPECT_EQ(report->EventWatermark, TSystemTimestamp(epoch + 2));
+                EXPECT_EQ(report->State, EStreamState::Active);
+                EXPECT_EQ(report->InflightMetrics, GetOrCrash(published->NodeTraverse->Streams, OutputStreamId)->InflightMetrics);
+                EXPECT_EQ(report, GetOrCrash(probe.ProcessingStatuses[4 * epoch + 2]->StreamReports, OutputStreamId));
+            } else {
+                EXPECT_TRUE(published->StreamReports.empty());
+            }
         }
     }
     for (int epoch = 0; epoch < 2; ++epoch) {
@@ -1177,10 +1304,132 @@ TEST(TComputationStatusPublicationTest, PublishesCommittedObservationWithTravers
         ASSERT_TRUE(committed->ProcessingObservation);
         EXPECT_EQ(committed->ProcessingObservation->Sequence, epoch + 1);
         EXPECT_EQ(committed->NodeTraverse, probe.ProcessingStatuses[4 * epoch]->NodeTraverse);
+        EXPECT_EQ(committed->StreamReports, probe.ProcessingStatuses[4 * epoch]->StreamReports);
     }
+    const auto& first = probe.ProcessingStatuses[2]->InflightHistory;
+    const auto& second = probe.ProcessingStatuses[6]->InflightHistory;
+    ASSERT_EQ(first.size(), 1u);
+    ASSERT_EQ(second.size(), 2u);
+    ASSERT_GE(probe.CommitTimestamps.size(), 2u);
+    EXPECT_EQ(first.front(), second.front());
+    EXPECT_EQ(first.front()->CommitTimestamp, probe.CommitTimestamps[probe.CommitTimestamps.size() - 2]);
+    EXPECT_EQ(second.back()->CommitTimestamp, probe.CommitTimestamps.back());
+    EXPECT_TRUE(first.front()->Bounds.contains(OutputStreamId));
+    EXPECT_THAT(probe.ProcessingStatuses[7]->InflightHistory, ElementsAre(first.back(), second.back()));
+
+    ASSERT_TRUE(probe.StatusAfterTrim);
+    EXPECT_THAT(probe.StatusAfterTrim->InflightHistory, ElementsAre(second.back()));
+
     const auto& pending = probe.ProcessingStatuses[4];
     EXPECT_EQ(pending->NodeTraverse, probe.ProcessingStatuses[2]->NodeTraverse);
     EXPECT_EQ(pending->ProcessingObservation, probe.ProcessingStatuses[2]->ProcessingObservation);
+}
+
+TEST(TComputationStatusPublicationTest, PublishesCommittedObservationWithTraverse)
+{
+    for (auto mode : {EProgressMode::Traverse, EProgressMode::InflightWindows}) {
+        SCOPED_TRACE(ToString(mode));
+        CheckCommittedStatusPublication(mode);
+    }
+}
+
+TEST(TComputationStatusPublicationTest, SkippedTraverseTransactionKeepsPreviousPoint)
+{
+    TSinkInitProbe probe;
+    probe.StatusProgressMode = EProgressMode::Traverse;
+    probe.SkipLastTransaction = true;
+    probe.EpochCount = 2;
+    auto error = RunProductionWiredComputation(MakeSpec({}), std::nullopt, &probe, false, true);
+
+    ASSERT_EQ(error.GetMessage(), "Processing status test completed");
+    ASSERT_EQ(probe.ProcessingStatuses.size(), 8u);
+    const auto& first = probe.ProcessingStatuses[2]->InflightHistory;
+    ASSERT_EQ(first.size(), 1u);
+    EXPECT_THAT(probe.ProcessingStatuses[6]->InflightHistory, ElementsAre(first.front()));
+}
+
+TEST(TComputationStatusPublicationTest, SkippedWindowTransactionPublishesFreshPoint)
+{
+    TSinkInitProbe probe;
+    probe.StatusProgressMode = EProgressMode::InflightWindows;
+    probe.SkipLastTransaction = true;
+    probe.EpochCount = 2;
+    auto error = RunProductionWiredComputation(MakeSpec({}), std::nullopt, &probe, false, true);
+
+    ASSERT_EQ(error.GetMessage(), "Processing status test completed");
+    ASSERT_EQ(probe.ProcessingStatuses.size(), 8u);
+    const auto& first = probe.ProcessingStatuses[2]->InflightHistory;
+    const auto& second = probe.ProcessingStatuses[6]->InflightHistory;
+    ASSERT_EQ(first.size(), 1u);
+    ASSERT_EQ(second.size(), 2u);
+    ASSERT_FALSE(probe.CommitTimestamps.empty());
+    EXPECT_EQ(probe.CommitTimestamps.back(), first.back()->CommitTimestamp);
+    EXPECT_GT(second.back()->CommitTimestamp, first.back()->CommitTimestamp);
+    EXPECT_THAT(probe.StatusAfterTrim->InflightHistory, ElementsAre(second.back()));
+}
+
+TEST(TComputationStatusPublicationTest, RefreshesSourceHealthWithoutNewCommit)
+{
+    TSinkInitProbe probe;
+    probe.StatusProgressMode = EProgressMode::InflightWindows;
+    auto spec = MakeSpec({});
+    auto source = New<TSourceSpec>();
+    source->SourceClassName = TypeName<THealthReportingSource>();
+    spec->SourceStreams[SourceStreamId] = source;
+    spec->StreamsDependency[OutputStreamId] = {SourceStreamId};
+    spec->WatermarkStrategy->WatermarkGenerator = New<TWatermarkGeneratorSpec>();
+    spec->WatermarkStrategy->WatermarkGenerator->UnavailablePartitionGroups = New<TUnavailablePartitionGroupsSpec>();
+    auto error = RunProductionWiredComputation(
+        spec,
+        MakeUniversalPartitionKey(SourceStreamId, MakeKey(0)),
+        &probe,
+        /*distributeOnPrepare*/ false,
+        /*runOneEpoch*/ true);
+
+    ASSERT_EQ(error.GetMessage(), "Processing status test completed");
+    ASSERT_EQ(probe.SourceHealthStatuses.size(), 3u);
+    const auto& initial = probe.SourceHealthStatuses.front();
+    ASSERT_EQ(initial->InflightHistory.size(), 1u);
+    const auto& point = initial->InflightHistory.front();
+    const auto& output = GetOrCrash(initial->StreamReports, OutputStreamId);
+    EXPECT_EQ(output->EventWatermark, TSystemTimestamp(1));
+    EXPECT_EQ(output->SystemWatermark, TSystemTimestamp(2));
+    for (int index = 0; index < 3; ++index) {
+        const auto& status = probe.SourceHealthStatuses[index];
+        EXPECT_THAT(status->InflightHistory, ElementsAre(point));
+        EXPECT_FALSE(point->UnavailableTimestamp);
+        EXPECT_EQ(GetOrCrash(status->StreamReports, OutputStreamId), output);
+        const auto& sourceReport = GetOrCrash(status->StreamReports, SourceStreamId);
+        EXPECT_EQ(sourceReport->InflightMetrics->UnavailableTimestamp, index == 1 ? std::optional(TSystemTimestamp(15)) : std::nullopt);
+        EXPECT_EQ(GetOrCrash(status->NodeTraverse->Streams, SourceStreamId)->InflightMetrics, sourceReport->InflightMetrics);
+    }
+}
+
+TEST(TComputationStatusPublicationTest, LostCommitReplyPublishesTheActualCommitTimestamp)
+{
+    TSinkInitProbe probe;
+    probe.StatusProgressMode = EProgressMode::InflightWindows;
+    probe.EpochCount = 3;
+    auto transactions = std::make_shared<TBufferWarmupTransactionProbe>();
+    transactions->ShouldLoseCommitReply = [&] {
+        return GetEvents(probe, TSinkInitProbe::EEventType::ContextCommit).size() == 1;
+    };
+    auto error = RunWarmupComputation(&probe, transactions, New<TRecordingBufferWarmupState>());
+
+    ASSERT_EQ(error.GetMessage(), "Processing status test completed");
+    EXPECT_EQ(transactions->TimestampLookups, 1);
+    EXPECT_EQ(GetEvents(probe, TSinkInitProbe::EEventType::ContextCommit).size(), 3u);
+    ASSERT_EQ(probe.ProcessingStatuses.size(), 12u);
+    const auto& first = probe.ProcessingStatuses[2];
+    const auto& recovered = probe.ProcessingStatuses[6];
+    const auto& last = probe.ProcessingStatuses[10];
+    ASSERT_EQ(first->InflightHistory.size(), 1u);
+    ASSERT_EQ(recovered->InflightHistory.size(), 2u);
+    ASSERT_EQ(last->InflightHistory.size(), 3u);
+    ASSERT_TRUE(transactions->LostReplyCommitTimestamp);
+    EXPECT_EQ(recovered->InflightHistory.back()->CommitTimestamp, *transactions->LostReplyCommitTimestamp);
+    EXPECT_LT(first->InflightHistory.back()->CommitTimestamp, *transactions->LostReplyCommitTimestamp);
+    EXPECT_GT(last->InflightHistory.back()->CommitTimestamp, *transactions->LostReplyCommitTimestamp);
 }
 
 TEST(TSinkInitTest, RunsPartitionSinkThroughFirstEpoch)

@@ -1304,6 +1304,8 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
     }
 
     if (!context.PartitionRanges.empty()) {
+        const auto& pipelineSpec = context.FlowView->State->ExecutionSpec->PipelineSpec->GetValue();
+        const bool windowMode = pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows;
         const auto& partitionStatuses = context.FlowView->Feedback->PartitionJobStatuses;
         TAverage<double> averageCpuUsage(desiredAveragePartitionCpuLoad, EPartitioningCriterion::Cpu);
         TAverage<double> averageMemoryUsage(desiredAveragePartitionMemoryUsed, EPartitioningCriterion::Memory);
@@ -1336,16 +1338,22 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
                 averageMessagesPerSecond.Add(partitionId, status->InputMetrics->Global.MessagesPerSecond);
                 averageBytesPerSecond.Add(partitionId, status->InputMetrics->Global.BytesPerSecond);
             }
-            if (status->FromPartitionTraverseData && status->FromPartitionTraverseData->Node) {
+            auto addTimerCount = [&] (const auto& streams) {
                 ssize_t timerCount = 0;
-                const auto& nodeStreams = status->FromPartitionTraverseData->Node->Streams;
                 for (const auto& streamId : parameters.TimerStreamIds) {
-                    auto streamIt = nodeStreams.find(streamId);
-                    if (streamIt != nodeStreams.end() && streamIt->second->InflightMetrics) {
-                        timerCount += streamIt->second->InflightMetrics->Count;
+                    const auto* stream = streams.FindPtr(streamId);
+                    if (stream && *stream && (*stream)->InflightMetrics) {
+                        timerCount += (*stream)->InflightMetrics->Count;
                     }
                 }
                 averageTimerCount.Add(partitionId, timerCount);
+            };
+            if (windowMode) {
+                if (!status->StreamReports.empty()) {
+                    addTimerCount(status->StreamReports);
+                }
+            } else if (status->FromPartitionTraverseData && status->FromPartitionTraverseData->Node) {
+                addTimerCount(status->FromPartitionTraverseData->Node->Streams);
             }
         }
 

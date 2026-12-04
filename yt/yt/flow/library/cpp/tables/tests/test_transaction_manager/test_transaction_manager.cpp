@@ -19,6 +19,8 @@
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/client/api/client.h>
+#include <yt/yt/client/api/delegating_client.h>
+#include <yt/yt/client/api/delegating_transaction.h>
 #include <yt/yt/client/api/transaction.h>
 
 #include <yt/yt/client/cache/rpc.h>
@@ -124,6 +126,82 @@ TEST_W(TTransactionManagerTest, CreateAndCommitTransaction)
 
     // Commit an empty transaction — should succeed.
     WaitFor(manager->CommitTransaction(tx)).ThrowOnError();
+}
+
+class TLostCommitReplyTransaction
+    : public TDelegatingTransaction
+{
+public:
+    TLostCommitReplyTransaction(ITransactionPtr transaction, TPromise<NTransactionClient::TTimestamp> committedAt)
+        : TDelegatingTransaction(std::move(transaction))
+        , CommittedAt_(std::move(committedAt))
+    { }
+
+    TFuture<TTransactionCommitResult> Commit(const TTransactionCommitOptions& options) override
+    {
+        return Underlying_->Commit(options).Apply(BIND([committedAt = CommittedAt_] (const TTransactionCommitResult& result) -> TTransactionCommitResult {
+            committedAt.Set(result.PrimaryCommitTimestamp);
+            THROW_ERROR_EXCEPTION(NYT::EErrorCode::Timeout, "Injected lost commit reply");
+        }));
+    }
+
+private:
+    const TPromise<NTransactionClient::TTimestamp> CommittedAt_;
+};
+
+class TLostCommitReplyClient
+    : public TDelegatingClient
+{
+public:
+    using TDelegatingClient::TDelegatingClient;
+
+    TPromise<NTransactionClient::TTimestamp> DropNextCommitReply;
+
+    TFuture<ITransactionPtr> StartTransaction(
+        NTransactionClient::ETransactionType type,
+        const TTransactionStartOptions& options) override
+    {
+        auto futureTransaction = Underlying_->StartTransaction(type, options);
+        if (!DropNextCommitReply) {
+            return futureTransaction;
+        }
+        return futureTransaction.Apply(BIND([committedAt = std::exchange(DropNextCommitReply, {})] (const ITransactionPtr& tx) -> ITransactionPtr {
+            return New<TLostCommitReplyTransaction>(tx, committedAt);
+        }));
+    }
+};
+
+TEST_W(TTransactionManagerTest, RecoversCommitTimestampFromPartitionMarker)
+{
+    auto context = PrepareTransactionManagerContext();
+    auto client = New<TLostCommitReplyClient>(context->Client);
+    context->Client = client;
+    auto manager = New<NTables::TTransactionManager>(context, New<TDynamicRetryableRequestSpec>());
+    WaitFor(manager->CommitTransaction(manager->CreateTransaction()))
+        .ThrowOnError();
+
+    auto checkRecovery = [&] (const IRetryableTransactionPtr& tx) {
+        const auto committedAt = NewPromise<NTransactionClient::TTimestamp>();
+        client->DropNextCommitReply = committedAt;
+        auto recovered = WaitFor(manager->CommitTransactionWithTimestamp(tx, NTables::EEmptyTransactionPolicy::ForceCommit))
+            .ValueOrThrow();
+
+        ASSERT_TRUE(committedAt.IsSet());
+        const auto actual = WaitFor(committedAt.ToFuture())
+            .ValueOrThrow();
+        EXPECT_NE(actual, NTransactionClient::NullTimestamp);
+        EXPECT_EQ(recovered, actual);
+    };
+
+    checkRecovery(manager->CreateTransaction());
+
+    int attempts = 0;
+    auto tx = manager->CreateTransaction();
+    tx->Apply(BIND([&] (const ITransactionPtr&) {
+        ++attempts;
+    }));
+    checkRecovery(tx);
+    EXPECT_EQ(attempts, 1);
 }
 
 // Verifies that Cleanup() completes without error.

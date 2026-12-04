@@ -162,6 +162,30 @@ std::vector<TSystemTimestamp> ComputePartitionEventWatermarks(
     return watermarks;
 }
 
+TSourceWatermarkPolicyResult ComputeSourceWatermarkPolicy(
+    std::vector<TSourceWatermarkPartition> partitions,
+    const TWatermarkGeneratorSpecPtr& spec)
+{
+    THashMap<TStreamId, std::vector<TSourceWatermarkPartition>> bySource;
+    for (auto& partition : partitions) {
+        bySource[partition.Origin.StreamId].push_back(std::move(partition));
+    }
+
+    TSourceWatermarkPolicyResult result;
+    for (auto& [source, rows] : bySource) {
+        if (spec->IdlePartitions) {
+            std::ranges::sort(rows, {}, &TSourceWatermarkPartition::PartitionId);
+        }
+        const auto watermarks = ComputePartitionEventWatermarks(source, rows, spec, &result);
+        for (int index = 0; index < std::ssize(rows); ++index) {
+            if (watermarks[index] > rows[index].EventWatermark) {
+                result.AdvancedEventWatermarks.emplace(rows[index].PartitionId, watermarks[index]);
+            }
+        }
+    }
+    return result;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 std::optional<TSystemTimestamp> ResolvePartitionReadyWatermark(

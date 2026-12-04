@@ -486,6 +486,44 @@ TEST(TFlowCoreTargetTest, FollowsExecutionSpecUpdates)
     }
 }
 
+TEST(TExecutionSpecEpochTest, InputProgressFollowsHeartbeatsWithoutChangingEpoch)
+{
+    const TStreamId streamId("input");
+    auto controller = New<TExecutionSpec>();
+    auto worker = New<TExecutionSpec>();
+    const auto epoch = controller->GetEpoch();
+    auto heartbeat = [&] {
+        auto versions = ConvertTo<TExecutionSpecVersionsPtr>(ConvertToYsonString(BuildExecutionSpecVersions(worker)));
+        auto [update, rows] = PrepareExecutionSpecUpdate(controller, versions);
+        update = ConvertTo<TExecutionSpecPtr>(ConvertToYsonString(update));
+        worker = ApplyExecutionSpecUpdate(worker, update, rows);
+        EXPECT_EQ(controller->GetEpoch(), epoch);
+        EXPECT_EQ(worker->GetEpoch(), epoch);
+        EXPECT_EQ(BuildExecutionSpecVersions(worker)->GetEpoch(), epoch);
+        return update->InputStreamsProgress->GetVersion();
+    };
+
+    auto progress = New<TStreamProgress>();
+    progress->Epoch = epoch;
+    progress->State = EStreamState::Drained;
+    progress->SystemWatermark = TSystemTimestamp(10);
+    progress->EventWatermark = TSystemTimestamp(7);
+    ASSERT_TRUE(controller->InputStreamsProgress->TrySetValue({{streamId, progress}}, TestVersionProvider()));
+    EXPECT_EQ(heartbeat(), controller->InputStreamsProgress->GetVersion());
+    const auto& received = GetOrCrash(worker->InputStreamsProgress->GetValue(), streamId);
+    EXPECT_EQ(received->Epoch, epoch);
+    EXPECT_EQ(received->State, EStreamState::Drained);
+    EXPECT_EQ(received->SystemWatermark, TSystemTimestamp(10));
+    EXPECT_EQ(received->EventWatermark, TSystemTimestamp(7));
+
+    EXPECT_EQ(heartbeat(), TVersion(0));
+    EXPECT_TRUE(worker->InputStreamsProgress->GetValue().contains(streamId));
+
+    ASSERT_TRUE(controller->InputStreamsProgress->TrySetValue({}, TestVersionProvider()));
+    EXPECT_EQ(heartbeat(), controller->InputStreamsProgress->GetVersion());
+    EXPECT_TRUE(worker->InputStreamsProgress->GetValue().empty());
+}
+
 TEST(TFlowCoreTargetTest, EmptyTargetPasses)
 {
     auto flowView = CreateSyncedFlowView();

@@ -137,7 +137,7 @@ public:
     // Next call after Sync always would be Commit (or Terminate and destructor).
     virtual void Commit() = 0;
 
-    // No other methods can be called until returned future is set.
+    // #RefreshUnavailableTimestamp is the only method allowed while the returned future is pending.
     virtual TFuture<std::vector<TMessageBatch>> GetNextBatch(const TMessageBatcherSettingsPtr& batcherSettings) = 0;
     // Call after message became public, affects draining mode.
     virtual void MarkPublished(const TSourceMessageBatchCookie& cookie) = 0;
@@ -146,6 +146,10 @@ public:
 
     // TODO: Unite them?
     virtual TInflightStreamTraverseDataPtr BuildInflight() = 0;
+    //! Updates the last committed availability verdict from live connector health, including during a pending read.
+    //! Runs synchronously on the source's serialized invoker and must not yield.
+    virtual void RefreshUnavailableTimestamp(std::optional<TSystemTimestamp>* timestamp);
+
     virtual NYTree::IMapNodePtr GetPartitionStatus() = 0;
 
     virtual std::optional<TSystemTimestamp> GetPersistedEventWatermark() = 0;

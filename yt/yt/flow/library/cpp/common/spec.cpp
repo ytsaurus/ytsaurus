@@ -897,6 +897,9 @@ void TPipelineSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("failure_handler", &TThis::FailureHandler)
         .DefaultNew();
+    registrar.Parameter("experimental_progress_mode", &TThis::ExperimentalProgressMode)
+        .Default(EProgressMode::Traverse)
+        .DontSerializeDefault();
 
     registrar.Postprocessor([] (TThis* spec) {
         ValidatePipelineDeclarationIds(spec);
