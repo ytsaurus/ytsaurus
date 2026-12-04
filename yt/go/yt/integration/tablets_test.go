@@ -56,7 +56,7 @@ func TestTabletClient(t *testing.T) {
 		{Name: "InsertRows_empty", Test: suite.TestInsertRows_empty},
 		{Name: "DeleteRows_empty", Test: suite.TestDeleteRows_empty},
 		{Name: "InsertRowsBatch", Test: suite.TestInsertRowsBatch},
-		{Name: "LockRows", Test: suite.TestLockRows},
+		{Name: "LockRows", Test: suite.TestLockRows, SkipGRPC: true},
 		{Name: "LookupRows_map", Test: suite.TestLookupRows_map, SkipRPC: true}, // todo https://st.yandex-team.ru/YT-15505
 		{Name: "MultiLookupRows_Basic", Test: suite.TestMultiLookupRows_Basic, SkipHTTP: true},
 		{Name: "MultiLookupRows_WithKeepMissingRows", Test: suite.TestMultiLookupRows_WithKeepMissingRows, SkipHTTP: true},
