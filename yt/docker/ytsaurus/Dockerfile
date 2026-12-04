@@ -565,7 +565,8 @@ RUN . ${ODIN_VIRTUAL_ENV}/bin/activate \
 RUN . ${ODIN_VIRTUAL_ENV}/bin/activate \
     && pip install -r ${ODIN_SOURCE_ROOT}/requirements.txt \
     && pip install ytsaurus-client ytsaurus-yson ytsaurus-rpc-driver \
-    && pip install $PYTHON_ROOT/dist/*
+    && pip install $PYTHON_ROOT/dist/* \
+    && pip uninstall -y pip
 
 RUN mkdir -p ${ODIN_CHECKS_DIR} \
     && mkdir -p ${ODIN_CHECKS_DATA_DIR} \
