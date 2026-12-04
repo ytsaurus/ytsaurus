@@ -41,6 +41,7 @@ ENDIF()
 
 GO_TEST_SRCS(
     client_test.go
+    cross_cluster_prepare_test.go
     io_test.go
     main_test.go
     prepare_test.go
