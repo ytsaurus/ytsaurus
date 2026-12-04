@@ -1573,7 +1573,11 @@ class TestSchedulerRemoteCopyCommandsShardedTx(TestSchedulerRemoteCopyCommandsRe
 ##################################################################
 
 
-class TestSchedulerRemoteCopyCommandsSequoiaRemote(TestSchedulerRemoteCopyCommands):
+class BaseSequoiaRemoteCopyTest(TestSchedulerRemoteCopyCommands):
+    NUM_TEST_PARTITIONS = TestSchedulerRemoteCopyCommands.NUM_TEST_PARTITIONS * 2
+
+
+class TestSchedulerRemoteCopyCommandsSequoiaRemote():
     USE_SEQUOIA = True
     USE_SEQUOIA_PRIMARY = False
     ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA_REMOTE_0 = True
@@ -1589,7 +1593,7 @@ class TestSchedulerRemoteCopyCommandsSequoiaRemote(TestSchedulerRemoteCopyComman
     REMOTE_TRANSACTION_COORDINATOR = hex(21)[2:]
 
 
-class TestSchedulerRemoteCopyCommandsSequoiaPrimary(TestSchedulerRemoteCopyCommands):
+class TestSchedulerRemoteCopyCommandsSequoiaPrimary(BaseSequoiaRemoteCopyTest):
     USE_SEQUOIA = True
     USE_SEQUOIA_REMOTE_0 = False
     ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA_PRIMARY = True
@@ -1604,7 +1608,7 @@ class TestSchedulerRemoteCopyCommandsSequoiaPrimary(TestSchedulerRemoteCopyComma
     }
 
 
-class TestSchedulerRemoteCopyCommandsSequoia(TestSchedulerRemoteCopyCommands):
+class TestSchedulerRemoteCopyCommandsSequoia(BaseSequoiaRemoteCopyTest):
     USE_SEQUOIA = True
     ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
     ENABLE_TMP_ROOTSTOCK = True
