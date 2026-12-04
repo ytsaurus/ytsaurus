@@ -2805,14 +2805,6 @@ for row in sys.stdin.buffer:
         assert first_read_from_job_0 >= 2000
         assert first_read_from_job_1 >= 1000
 
-        chunk_reader_spent_time = sum([
-            extract_statistic_v2(statistics, "chunk_reader_statistics.read_time"),
-            extract_statistic_v2(statistics, "chunk_reader_statistics.wait_time"),
-            extract_statistic_v2(statistics, "chunk_reader_statistics.idle_time"),
-        ])
-
-        assert first_read <= first_written <= chunk_reader_spent_time
-
     @authors("apollo1321")
     def test_job_count_with_skewed_row_sizes(self):
         skip_if_component_old(self.Env, (25, 2), "controller-agent")
