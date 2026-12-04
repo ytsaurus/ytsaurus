@@ -684,8 +684,8 @@ TEST_F(TStaticTableJoinerCursorTest, TimeFilterCountsAcceptedRowsAndRevisitsCapp
 {
     AddSourceRow(1, "one", 20, "p");
     AddSourceRow(2, "two", -1, "p");
-    AddSourceRow(3, "three", 10, "p");
-    AddSourceRow(4, "four", 9, "p");
+    AddSourceRow(3, "three", 11, "p");
+    AddSourceRow(4, "four", 10, "p");
     AddSourceRow(5, "five", 100, "p");
     AddSourceRow(6, "six", 5, "p");
     Timestamp_ = New<TExternalStateTimestampSpec>();
@@ -697,7 +697,7 @@ TEST_F(TStaticTableJoinerCursorTest, TimeFilterCountsAcceptedRowsAndRevisitsCapp
     EXPECT_EQ(first.Keys, (std::vector<TKey>{MakeKey(2u, "two"), MakeKey(4u, "four")}));
     auto key = MakeKey(4u, "four");
     WaitFor(joiner->PreloadKeyStates({key})).ThrowOnError();
-    EXPECT_EQ(joiner->GetState(key)->GetTimestamp(), TSystemTimestamp(9));
+    EXPECT_EQ(joiner->GetState(key)->GetTimestamp(), TSystemTimestamp(10));
     filter.LowerKey = MakeKey(4u, "four");
     auto next = WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow();
     EXPECT_EQ(next.Keys, (std::vector<TKey>{MakeKey(4u, "four"), MakeKey(6u, "six")}));

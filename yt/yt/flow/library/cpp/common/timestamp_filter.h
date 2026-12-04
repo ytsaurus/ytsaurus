@@ -20,7 +20,7 @@ class TSelectPlaceholders;
 struct TTimestampFilter
 {
     std::string Column;
-    // An absent bound is greater than every representable integer timestamp.
+    // Inclusive bound in column units. An absent bound matches every integer timestamp.
     std::optional<ui64> UpperBound;
 };
 
