@@ -185,6 +185,7 @@ def _get_upload_replication_factor(desired_replication_factor: int, client):
     if is_local_mode(client):
         replication_factor = 1
     else:
+        desired_replication_factor = int(desired_replication_factor)
         max_replication_factor = get_config(client)["max_replication_factor"]
         if not max_replication_factor and desired_replication_factor < 3:
             raise YtError("File cache replication factor cannot be set less than 3")
