@@ -121,6 +121,7 @@ TQueryResult TClient::DoGetQueryResult(TQueryId queryId, i64 resultIndex, const 
     req->SetUser(*Options_.User);
 
     auto* rpcRequest = req->mutable_rpc_proxy_request();
+    rpcRequest->set_raw_result(options.RawResult);
     rpcRequest->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(rpcRequest->mutable_query_id(), queryId);
     rpcRequest->set_result_index(resultIndex);
@@ -151,6 +152,7 @@ IUnversionedRowsetPtr TClient::DoReadQueryResult(TQueryId queryId, i64 resultInd
     req->SetUser(*Options_.User);
 
     auto* rpcRequest = req->mutable_rpc_proxy_request();
+    rpcRequest->set_raw_result(options.RawResult);
     rpcRequest->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(rpcRequest->mutable_query_id(), queryId);
     rpcRequest->set_result_index(resultIndex);

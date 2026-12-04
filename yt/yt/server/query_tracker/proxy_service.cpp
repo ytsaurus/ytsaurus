@@ -155,7 +155,7 @@ private:
 
     DECLARE_RPC_SERVICE_METHOD(NQueryTrackerClient::NProto, GetQueryResult)
     {
-        YT_VERIFY(NRpcProxy::NProto::TReqGetQueryResult::GetDescriptor()->field_count() == 3);
+        YT_VERIFY(NRpcProxy::NProto::TReqGetQueryResult::GetDescriptor()->field_count() == 4);
         YT_VERIFY(NRpcProxy::NProto::TRspGetQueryResult::GetDescriptor()->field_count() == 7);
 
         auto rpcRequest = request->rpc_proxy_request();
@@ -163,14 +163,18 @@ private:
 
         auto queryId = FromProto<TQueryId>(rpcRequest.query_id());
 
+        TGetQueryResultOptions options;
+        options.RawResult = rpcRequest.raw_result();
+
         auto resultIndex = rpcRequest.result_index();
         auto user = context->GetAuthenticationIdentity().User;
 
         context->AnnotateRequest()
             .With("QueryId", queryId)
-            .With("ResultIndex", resultIndex);
+            .With("ResultIndex", resultIndex)
+            .With("RawResult", options.RawResult);
 
-        auto queryResult = QueryTracker_->GetQueryResult(queryId, resultIndex, user);
+        auto queryResult = QueryTracker_->GetQueryResult(queryId, resultIndex, options, user);
 
         ToProto(rpcResponse->mutable_query_id(), queryResult.Id);
         rpcResponse->set_result_index(queryResult.ResultIndex);
@@ -189,7 +193,7 @@ private:
 
     DECLARE_RPC_SERVICE_METHOD(NQueryTrackerClient::NProto, ReadQueryResult)
     {
-        YT_VERIFY(NRpcProxy::NProto::TReqReadQueryResult::GetDescriptor()->field_count() == 6);
+        YT_VERIFY(NRpcProxy::NProto::TReqReadQueryResult::GetDescriptor()->field_count() == 7);
         YT_VERIFY(NRpcProxy::NProto::TRspReadQueryResult::GetDescriptor()->field_count() == 1);
 
         auto rpcRequest = request->rpc_proxy_request();
@@ -198,6 +202,7 @@ private:
         auto queryId = FromProto<TQueryId>(rpcRequest.query_id());
 
         TReadQueryResultOptions options;
+        options.RawResult = rpcRequest.raw_result();
         if (rpcRequest.has_query_tracker_stage()) {
             options.QueryTrackerStage = rpcRequest.query_tracker_stage();
         }
@@ -216,7 +221,8 @@ private:
 
         context->AnnotateRequest()
             .With("QueryId", queryId)
-            .With("ResultIndex", resultIndex);
+            .With("ResultIndex", resultIndex)
+            .With("RawResult", options.RawResult);
 
         auto rowset = QueryTracker_->ReadQueryResult(queryId, resultIndex, options, user);
 

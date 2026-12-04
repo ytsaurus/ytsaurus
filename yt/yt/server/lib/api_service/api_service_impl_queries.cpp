@@ -117,7 +117,8 @@ DEFINE_RPC_SERVICE_METHOD(TApiService, GetQueryResult)
     context->AnnotateRequest()
         .With("Stage", request->query_tracker_stage())
         .With("QueryId", FromProto<NQueryTrackerClient::TQueryId>(request->query_id()))
-        .With("ResultIndex", request->result_index());
+        .With("ResultIndex", request->result_index())
+        .With("RawResult", request->raw_result());
 
     ExecuteCall(
         context,
@@ -143,7 +144,8 @@ DEFINE_RPC_SERVICE_METHOD(TApiService, ReadQueryResult)
     context->AnnotateRequest()
         .With("Stage", request->query_tracker_stage())
         .With("QueryId", FromProto<NQueryTrackerClient::TQueryId>(request->query_id()))
-        .With("ResultIndex", request->result_index());
+        .With("ResultIndex", request->result_index())
+        .With("RawResult", request->raw_result());
 
     ExecuteCall(
         context,
