@@ -470,6 +470,8 @@ struct TProxyDynamicConfig
     //! Has no effect unless the pool is enabled in the static config.
     std::optional<int> HeavyCommandThreadPoolSize;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     REGISTER_YSON_STRUCT(TProxyDynamicConfig);
 
     static void Register(TRegistrar registrar);

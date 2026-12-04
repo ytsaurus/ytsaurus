@@ -70,6 +70,8 @@ struct TMasterCacheDynamicConfig
 
     NCellMasterClient::TCellDirectorySynchronizerOverrideDynamicConfigPtr MasterCellDirectorySynchronizer;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     REGISTER_YSON_STRUCT(TMasterCacheDynamicConfig);
 
     static void Register(TRegistrar registrar);

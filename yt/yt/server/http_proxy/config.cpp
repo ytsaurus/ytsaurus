@@ -492,6 +492,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("heavy_command_thread_pool_size", &TThis::HeavyCommandThreadPoolSize)
         .GreaterThan(0)
         .Optional();
+
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

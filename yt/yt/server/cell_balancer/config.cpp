@@ -188,6 +188,9 @@ void TBundleControllerDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("use_zone_documents", &TThis::UseZoneDocuments)
         .Default(false);
+
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

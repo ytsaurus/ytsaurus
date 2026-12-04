@@ -128,11 +128,13 @@ void TBootstrap::DoRun()
     InitializeConnection();
 
     HttpServer_ = NHttp::CreateServer(Config_->CreateMonitoringHttpServerConfig());
+    SolomonExporter_ = New<NProfiling::TSolomonExporter>(Config_->SolomonExporter);
+    SolomonExporter_->Start();
 
     NYTree::IMapNodePtr orchidRoot;
     NMonitoring::Initialize(
         HttpServer_,
-        Config_->SolomonExporter,
+        SolomonExporter_,
         &MonitoringManager_,
         &orchidRoot);
 
@@ -306,6 +308,7 @@ void TBootstrap::OnDynamicConfigChanged(
     }
 
     Host_->Reconfigure(newConfig->Yt);
+    SolomonExporter_->Reconfigure(newConfig->SolomonExporter);
 }
 
 void TBootstrap::HandleCrashSignal()
@@ -364,6 +367,8 @@ void TBootstrap::HandleSigint()
         if (HttpServer_) {
             HttpServer_->Stop();
         }
+
+        SolomonExporter_->Stop();
 
         auto electionStopError = WaitFor(electionStopFuture);
         if (!electionStopError.IsOK()) {

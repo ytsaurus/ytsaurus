@@ -229,6 +229,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("auth", &TThis::Auth)
         .DefaultNew();
+
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

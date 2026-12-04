@@ -216,6 +216,8 @@ struct TProxyDynamicConfig
 
     NAuth::TAuthenticationManagerDynamicConfigPtr Auth;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     REGISTER_YSON_STRUCT(TProxyDynamicConfig);
 
     static void Register(TRegistrar registrar);

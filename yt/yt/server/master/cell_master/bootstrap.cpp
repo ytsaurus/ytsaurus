@@ -1392,6 +1392,7 @@ void TBootstrap::OnDynamicConfigChanged(const TDynamicClusterConfigPtr& /*oldCon
     TSingletonManager::Reconfigure(config->CellMaster);
 
     HydraFacade_->Reconfigure(config->CellMaster);
+    ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(config->SolomonExporter);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

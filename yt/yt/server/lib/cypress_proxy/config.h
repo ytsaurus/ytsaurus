@@ -180,6 +180,8 @@ struct TCypressProxyDynamicConfig
 
     bool EnableAccessLog;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     constexpr static int DefaultThreadPoolSize = 2;
 
     REGISTER_YSON_STRUCT(TCypressProxyDynamicConfig);

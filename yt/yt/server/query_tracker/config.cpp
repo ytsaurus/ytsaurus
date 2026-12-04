@@ -217,6 +217,8 @@ void TQueryTrackerComponentDynamicConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("query_tracker", &TThis::QueryTracker)
         .DefaultNew();
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
