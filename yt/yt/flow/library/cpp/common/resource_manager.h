@@ -4,6 +4,8 @@
 
 #include <yt/yt/flow/library/cpp/file_storage/public.h>
 
+#include <yt/yt/core/actions/signal.h>
+
 #include <yt/yt/core/logging/log.h>
 
 #include <yt/yt/client/cache/public.h>
@@ -28,6 +30,8 @@ struct TResourceManagerContext
     NProfiling::TProfiler Profiler;
     IStatusProfilerPtr StatusProfiler;
     IInvokerPtr Invoker;
+    //! If set, limits simultaneous resource loads and residency by declared capabilities.
+    std::optional<THashMap<std::string, ssize_t>> Capabilities;
     //! Whether this manager runs on the controller (as opposed to a worker). Together with
     //! #Computations it scopes which always_on resources are eagerly loaded on this unit.
     bool IsController = false;
@@ -52,6 +56,16 @@ struct TResourceInstanceState
 struct IResourceManager
     : public TRefCounted
 {
+    virtual IResourcePtr Get(TResourceInstanceId instanceId) = 0;
+    virtual TFuture<void> Load(const THashSet<TResourceInstanceId>& instanceIds) = 0;
+    virtual void FeedStatus(TResourceInstanceId instanceId, i64 morePushedToQueue, i64 moreFetchedFromQueue) = 0;
+    virtual THashMap<TResourceInstanceId, TWorkerResourceStatusPtr> CollectResourceInstanceStatuses() = 0;
+
+    virtual void ReconfigureInstances(
+        const THashMap<TResourceId, TResourceSpecPtr>& resourceSpecs,
+        const THashMap<TResourceInstanceId, TResourceInstancePtr>& instances,
+        const THashMap<TResourceInstanceId, TResourceInstanceDynamicSpecPtr>& dynamicSpecs) = 0;
+
     //! Returns the resource object. For resources with PreloadRequired=true, throws if the
     //! resource is not yet in the Preloaded state. Non-preloadable resources are returned
     //! unconditionally regardless of whether Load has been called.
@@ -109,6 +123,8 @@ struct IResourceManager
 DEFINE_REFCOUNTED_TYPE(IResourceManager);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+IResourceManagerPtr CreateResourceManager(TResourceManagerContextPtr managerContext);
 
 IResourceManagerPtr CreateResourceManager(
     TResourceManagerContextPtr managerContext,

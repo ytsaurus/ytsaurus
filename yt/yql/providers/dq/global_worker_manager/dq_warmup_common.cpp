@@ -22,7 +22,7 @@ void UploadWarmupArtifactsToYt(
     const TFileStoragePtr& fileStorage)
 {
     const TString suffix = enableStrip ? DqStrippedSuffied() : TString{};
-    const TString objectId = GetProgramCommitId() + suffix;
+    const TString objectId = GetProgramHash() + suffix;
     TVector<NThreading::TFuture<void>> uploadFutures;
 
     TVector<TResourceFile> udfFiles;

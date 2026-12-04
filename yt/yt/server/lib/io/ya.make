@@ -21,6 +21,7 @@ SRCS(
     dynamic_io_engine.cpp
     io_engine_base.cpp
     io_engine_uring.cpp
+    job_fair_share_state.cpp
 )
 
 PEERDIR(
@@ -32,6 +33,11 @@ PEERDIR(
 IF(OS_LINUX)
     PEERDIR(
         contrib/libs/liburing
+    )
+ELSE()
+    # The include scanner also resolves headers in inactive preprocessor branches.
+    ADDINCL(
+        contrib/libs/liburing/src/include
     )
 ENDIF()
 

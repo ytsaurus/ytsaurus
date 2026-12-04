@@ -25,7 +25,7 @@ set_property(TARGET yt-flow-examples-cpp-word_count PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-examples-cpp-word_count PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-word_count-lib
   cpp-process_function-host

@@ -35,6 +35,9 @@
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/type_def.h>
+
 namespace NYT::NChunkServer {
 
 using namespace NCellMaster;
@@ -155,7 +158,7 @@ public:
 
         const auto& chunkReplicaFetcher = chunkManager->GetChunkReplicaFetcher();
 
-        // This is context switch, so we should check that chunk is still alive
+        // Replica fetching is a context switch, so we should check that chunk is still alive.
         TEphemeralObjectPtr<TChunk> bodyChunkPtr(bodyChunk);
 
         auto replicasOrError = chunkReplicaFetcher->GetChunkReplicas(bodyChunkPtr, /*includeUnapproved*/ true);
@@ -219,13 +222,16 @@ struct TChunkAutotomyState
     //! Last time we scheduled some job.
     TInstant LastJobScheduleTime = TInstant::Zero();
 
-    void Persist(const NCellMaster::TPersistenceContext& context)
-    {
-        using NYT::Persist;
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
 
-        Persist(context, ChunkSealInfo);
+    PHOENIX_DECLARE_TYPE(TChunkAutotomyState, 0xd6163d92)
+    {
+        PHOENIX_REGISTER_FIELD(1, ChunkSealInfo);
     }
 };
+
+PHOENIX_DEFINE_TYPE(TChunkAutotomyState);
 
 ////////////////////////////////////////////////////////////////////////////////
 

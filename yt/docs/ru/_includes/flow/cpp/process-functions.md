@@ -1,5 +1,7 @@
 # Process function в {{product-name}} Flow (C++)
 
+Process-функции также могут работать в отдельном процессе под управлением воркера. Регистрация, сборочные зависимости, доступ к ресурсам и подключение к воркеру описаны в статье [Запуск C++ process-функций в companion](../../../flow/cpp/companion.md).
+
 ## Зачем это нужно
 
 Новую пользовательскую логику на C++ реализуйте только как process function. Прямое наследование от `TTransformComputation`, `TSwiftMapComputation`, `TSwiftOrderedSourceComputation` или `TTransformOrderedSourceComputation` — low-level API для фреймворка и сопровождения legacy-кода, а не способ создания новых пользовательских компьютейшенов. Такая логика «вплетена» в объект `Computation`, наследует десятки protected-методов и конструируется только из полностью собранного `TComputationContext`, поэтому её практически невозможно покрыть юнит-тестами в изоляции.
@@ -10,7 +12,7 @@ Process function выносит пользовательскую логику в
 
 Сама process function напрямую не запускается — её исполняет встроенный `Computation`-адаптер, который указывается в спеке в поле `computation_class_name` (см. [Регистрация](#registration)). Адаптер даёт функции ровно ту же среду, что и обычный `Computation`: ту же спеку, те же сторы и стейты, ту же логику обработки эпохи. Поэтому пайплайн с process function даёт [те же гарантии обработки](../../../flow/concepts/guarantees.md) (в том числе exactly-once), что и написанный вручную `Computation`.
 
-Адаптер же задаёт режим исполнения функции. Встроенных адаптеров четыре:
+Адаптер же задаёт режим исполнения функции. Встроенных адаптеров пять:
 
 | `computation_class_name` | Режим |
 | --- | --- |
@@ -18,6 +20,7 @@ Process function выносит пользовательскую логику в
 | `NYT::NFlow::TProcessFunctionSwiftMapComputation` | swift-map |
 | `NYT::NFlow::TProcessFunctionSourceComputation` | source |
 | `NYT::NFlow::TProcessFunctionTransformOrderedSourceComputation` | [ordered source с материализацией выхода и стейтом](../../../flow/cpp/computation.md#ttransformorderedsourcecomputation) |
+| `NYT::NFlow::TSwiftStableBatchSourceComputation` | [ordered source со стабильными батчами](#stable-batch-aggregation) |
 
 Одну и ту же функцию можно запускать под разными адаптерами, не пересобирая бинарь.
 
@@ -76,11 +79,15 @@ classDiagram
 - `IKeyedBatchProcessFunction` — обработка по ключу group-by, для keyed-режимов (swift map и transform). Воркер группирует вход эпохи по ключу и вызывает `ProcessKey` для каждого ключа:
     - `ProcessKey(input, output, context)` — весь вход одного ключа (сообщения, таймеры и визиты вместе), по умолчанию no-op. Переопределяйте, когда логика опирается на весь батч ключа сразу (например, согласует сообщения и таймеры через общий стейт ключа).
 - `ISyncProcessFunction` — необязательный mix-in для функций, которые в конце эпохи фиксируют побочные эффекты в отдельной sync-фазе; от него наследуются дополнительно к интерфейсу гранулярности:
-    - `Sync(transaction, context)` — фиксация побочных эффектов в транзакции `transaction`; `context` даёт доступ к рантайм-аксессорам. Метод обязателен к реализации. Вызывается только `Computation`-адаптером, у которого есть sync-фаза — из встроенных адаптеров это `TProcessFunctionComputation` (transform) и `TProcessFunctionTransformOrderedSourceComputation` (ordered source). Соответствие проверяется при валидации спеки: функцию с `Sync` нельзя повесить на `Computation` без sync-фазы.
+    - `Sync(transaction, context)` — фиксация побочных эффектов в транзакции `transaction`; `context` даёт доступ к рантайм-аксессорам. Метод обязателен к реализации. Вызывается только `Computation`-адаптером, у которого есть sync-фаза — из встроенных адаптеров это `TProcessFunctionComputation` (transform), `TProcessFunctionTransformOrderedSourceComputation` (ordered source) и `TSwiftStableBatchSourceComputation`. Соответствие проверяется при валидации спеки: функцию с `Sync` нельзя повесить на `Computation` без sync-фазы.
 
 В `Process` (`IBatchProcessFunction`) и `ProcessKey` у `output` не проставлены родительские сообщения — проставляйте их сами через `output->SetParents(...)`; в поэлементных методах `IProcessFunction` (`ProcessMessage` / `ProcessTimer` / `ProcessVisit`) они уже проставлены на соответствующую сущность.
 
 Поле `Distribute` в `TAddMessageOptions` повторяет семантику `OutputCollector` у `Computation`: для source сообщение с `Distribute = false` не публикуется, но всё равно учитывается при оценке [вотермарка](../../../flow/concepts/glossary.md#timestamps-and-watermarks); для остальных `Computation` такое сообщение просто отбрасывается.
+
+### Сохранение проблемных сообщений {#failed-messages}
+
+См. раздел [Сохранение проблемных сообщений](../../../flow/concepts/failed-messages.md).
 
 ### Суффикс message id в Swift {#message-id-suffixes}
 
@@ -113,6 +120,37 @@ Process function — `TRefCounted`, поэтому создавать её вс�
 
 {% endnote %}
 
+### Агрегация чтения источника {#stable-batch-aggregation}
+
+Адаптер `NYT::NFlow::TSwiftStableBatchSourceComputation` передаёт функции каждое чтение источника целиком, одним вызовом, и при повторе после рестарта читает ровно те же группы (см. [Swift](../../../flow/concepts/swift.md#swift-stable-batch-source)). Поэтому функция может агрегировать сообщения чтения по ключу и выпускать одно сообщение на ключ: так нагрузка горячего ключа на потребителя падает без потери exactly-once. Удобнее всего `IBatchProcessFunction`. Задавайте родителей каждого агрегата через `SetParents` — тогда message id ключа сохраняет порядок от группы к группе и переживает удаление данных из начала источника. Итерируйте ключи в детерминированном порядке:
+
+```cpp
+class TAggregateByKey
+    : public IBatchProcessFunction
+{
+public:
+    void Process(
+        const IInputContextPtr& input,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        // Упорядоченный контейнер делает порядок выхода детерминированным.
+        std::map<ui64, std::vector<TInputMessageConstPtr>> messagesByKey;
+        for (const auto& message : input->GetMessages()) {
+            messagesByKey[GetColumnValue<ui64>(message, "key")].push_back(message);
+        }
+        for (const auto& [key, messages] : messagesByKey) {
+            auto builder = context->MakeOutputMessageBuilder();
+            builder.Payload().SetValue(MakeUnversionedUint64Value(key), "key");
+            builder.Payload().SetValue(MakeUnversionedInt64Value(std::ssize(messages)), "count");
+            output->SetParents(messages, {}, {})->AddMessage(builder.Finish());
+        }
+    }
+};
+```
+
+Поддерживаются также `IProcessFunction` (один выход на сообщение) и `IKeyedBatchProcessFunction`: у сообщений источника один ключ — ключ партиции, поэтому `ProcessKey` получает всё чтение. Функция с `ISyncProcessFunction` может сохранять побочные эффекты в одной транзакции эпохи с метаданными группы чтения. При повторном чтении закоммиченной группы `Process` и `Sync` могут вызываться повторно. Если `Process` вызывается, он получает сохранённый системный таймстемп выходных сообщений. `Sync` может вызываться без предшествующего вызова `Process` в этой эпохе: например, если `skip_if_expression` отфильтровал все входные сообщения. Пользовательские записи должны учитывать повторное выполнение: например, обновлять строки по стабильному ключу или дедуплицировать повторные добавления. Полный пример — [tests/swift_stable_batch_source]({{source-root}}/yt/yt/flow/tests/swift_stable_batch_source).
+
 ## IRuntimeContext
 
 `context` (типа `IRuntimeContext`, `common/runtime_context.h`) — это интерфейс, который собирает всё, что `Computation` обычно читает из `this`:
@@ -120,6 +158,7 @@ Process function — `TRefCounted`, поэтому создавать её вс�
 | Метод | Описание |
 | --- | --- |
 | `GetWatermark(streamId)` / `GetInputEventWatermark()` | Event-time [вотермарки](../../../flow/concepts/glossary.md#timestamps-and-watermarks) |
+| `GetOutputSystemTimestamp()` | Общий `SystemTimestamp` выходных сообщений текущего вызова; см. ниже |
 | `GetSpec()` / `GetStreamSpecs()` / `GetKeySchema()` | Спека и схемы потоков |
 | `MakeOutputMessageBuilder(streamId)` | Построитель выходного сообщения |
 | `ConvertToOutputMessage(message, streamId)` | Привести сообщение к схеме выходного потока |
@@ -128,6 +167,22 @@ Process function — `TRefCounted`, поэтому создавать её вс�
 | `MakeTimer(key, streamId, trigger, event)` | Создать [таймер](../../../flow/concepts/glossary.md#timer) |
 | `GetThrottlerOrThrow(throttlerId)` | Получить distributed throttler |
 | `TryGetThrottler(throttlerId)` | То же, но `nullptr`, если троттлер не объявлен |
+
+`GetOutputSystemTimestamp()` доступен во время `Process` в режимах transform, Swift stable batch source и transform ordered source без `read_delays`. Он возвращает таймстемп, который фреймворк назначит всем выходам этого вызова, в том числе при replay. В режиме Swift stable batch source геттер ожидает генерацию таймстемпа только если она ещё не завершилась. Пользовательская обработка выполняется параллельно с генерацией до вызова геттера или назначения таймстемпа выходам фреймворком. В других режимах, при выполнении в companion, в `Sync` и после возврата из `Process` метод бросает исключение. Смысл `GetCurrentTimestamp()` сохраняется: это текущий таймстемп контроллера, который может отличаться от таймстемпа выходов.
+
+В графе функций метод возвращает таймстемп выходов компьютейшена, который исполняет граф; метаданные внутренних потоков формируются по правилам графа. 
+
+Функция может запомнить этот таймстемп в `Process` и сохранить свои записи в `Sync`. Для очистки по системному GC watermark удаляйте только записи с таймстемпом строго меньше watermark; доставку этой границы в пользовательскую таблицу нужно организовать отдельно.
+
+### Измерение времени части эпохи {#epoch-part-tracing}
+
+Когда C++ process function работает внутри вычисления в воркере, метод `GetComputationTracer()` возвращает трассировщик этого вычисления. Он доступен при инициализации и обработке сообщений, в том числе в контекстах инициализации с префиксом и в узлах графа. Если вы пишете обёртку над контекстом, передайте вызов `GetComputationTracer()` исходному контексту, чтобы функция получила его трассировщик. В C++-компаньоне, синке экспорта статических таблиц и тестовых контекстах без вычисления метод по умолчанию возвращает `nullptr`.
+
+Чтобы измерить время операции в синхронном обработчике, подключите `yt/yt/flow/library/cpp/common/computation_tracer.h` и `yt/yt/core/tracing/trace_context.h` и вызовите у трассировщика `CreateEpochPartTraceContext`. Передайте полученный контекст в `NTracing::TTraceContextGuard` и сохраняйте этот объект до конца операции. Начинайте и завершайте измерение в последовательном обработчике вычисления в пределах одной активной эпохи. Если трассировщик отсутствует, продолжайте обработку входных данных как обычно.
+
+Выберите постоянное имя части эпохи. В поле `epoch_part_times` статуса вычисления по этому имени доступно накопленное время активности в секундах. Вклад более ранних измерений экспоненциально убывает, поэтому во время простоя этой части значение уменьшается.
+
+В [тесте `NodeSharesHostComputationTracer`]({{source-root}}/yt/yt/flow/library/cpp/process_function/unittests/graph_ut.cpp) узел графа регистрирует часть эпохи, а вычисление находит её в своей статистике.
 
 ## Стейты
 
@@ -251,11 +306,28 @@ YT_FLOW_DEFINE_PROCESS_FUNCTION(TMyFunction, TMyParameters);
 - Узел видит вотермарки всех стримов пайплайна. Для внутреннего стрима или локального идентификатора таймера event-вотермарка равна минимуму по входам и таймерам компьютейшена, от которых он зависит, а `GetInputEventWatermark()` учитывает входы узла. Таймер пишет сообщения с текущим system timestamp, поэтому system-вотермарка внутреннего стрима учитывает только входы компьютейшена, от которых он зависит. В результате таймер `event_time`, который следит за внутренним стримом, ждёт отложенных таймеров вышестоящих узлов, а таймер `system_time` — нет.
 - У узлов общие идентификаторы компьютейшена и партиции. У Transform-узлов также общие коммит и порядковый номер эпохи. Swift не публикует порядковый номер эпохи, поэтому `GetEpochUniqueSeqNo()` в его узлах недоступен. Если функция строит внешние идентификаторы из общих значений контекста, добавьте к ним часть, уникальную для узла, например `IRuntimeInitContext::GetPrefix()`.
 
+Узел может читать внешнее состояние через `TJoinedStateKeyClient`, если joiner объявлен в `external_state_joiners` компьютейшена с `auto_preload = %false`. Для узла `enrich`, который вызывает `InitExternalStateClient(client, "/reference")`, имя объявления — `/functions/enrich/reference`: начальный `/` в имени клиента тоже добавляется к префиксу узла.
+
+```yson
+external_state_joiners = {
+    "/functions/enrich/reference" = {
+        external_state_joiner_class_name = "NYT::NFlow::TSimpleExternalStateJoiner";
+        auto_preload = %false;
+        join_on = {
+            key_schema_override = [{name = "offer_id"; type = "string"; required = %true;}];
+        };
+        parameters = {path = "//home/project/reference";};
+    };
+};
+```
+
+Если ключи становятся известны после разбора, batch-функция собирает их в `THashSet<TKey>`, дожидается `client.PreloadKeyStates(keys)` и затем читает `client.GetState(key)`. Передавайте ключи в схеме, заданной для joiner; они могут отличаться от ключей сообщений графа. Один вызов preload позволяет загрузить все уникальные ключи узла за эпоху. Компьютейшен сбрасывает загруженные состояния на границе эпохи; межэпоховый кеш работает по настройкам joiner. Внешняя таблица может измениться при повторной обработке, поэтому для source и Swift сохраняются требования к воспроизводимости ключей, идентификаторов и родителей выходных сообщений.
+
 ### Выполнение {#function-graph-execution}
 
 Узлы выполняются один раз за эпоху в топологическом порядке; независимые узлы — в порядке их идентификаторов. Узел, который читает несколько стримов, получает сначала входные сообщения компьютейшена, а затем выходы других узлов в этом порядке. Как и между компьютейшенами, не полагайтесь на взаимный порядок сообщений разных стримов. Сообщения между узлами хранятся в памяти до конца эпохи, и отдельного лимита на них нет: если узлы размножают сообщения, уменьшите входной батч компьютейшена через `max_rows_per_batch` и `max_bytes_per_batch`.
 
-Коннекторы источников, key visitors, компаньоны, менеджеры внешнего стейта, joined-клиенты стейта, вложенные графы и функции с `ISyncProcessFunction` внутри графа не поддерживаются; оставьте их в отдельных компьютейшенах. Стейт и таймеры узлов сохраняет компьютейшен без пользовательского хука `Sync`.
+Коннекторы источников, key visitors, компаньоны, менеджеры внешнего стейта, joined-клиенты внутреннего стейта, вложенные графы и функции с `ISyncProcessFunction` внутри графа не поддерживаются; оставьте их в отдельных компьютейшенах. Стейт и таймеры узлов сохраняет компьютейшен без пользовательского хука `Sync`.
 
 ### Идентификаторы сообщений и повторы обработки {#function-graph-message-ids}
 
@@ -309,6 +381,8 @@ YT_FLOW_DEFINE_PROCESS_FUNCTION(TTextReadFunction, TTextReaderParameters);  // �
 - `entity_builders.h` — `MakeTestMessage` / `MakeTestRawMessage` / `MakeTestTimer` / `MakeTestVisit`.
 - `TProcessFunctionGraphTestHarness` — прогоняет [граф process function](#function-graph-testing) по эпохам.
 - `TProcessFunctionTestHarness` — прогоняет функцию по эпохам так же, как воркер: оборачивает функцию как batch (через `WrapAsBatch`, поэтому одинаково работают per-element, whole-batch и per-key формы, а таймеры и визиты диспатчатся рядом с сообщениями), один раз вызывает `Init`, а на каждый `RunEpoch(...)` прелоадит стейт, обрабатывает вход, выполняет end-of-epoch `Sync` для `ISyncProcessFunction` и коммитит стейт. Сообщения и таймеры последней эпохи доступны через `GetMessages()` / `GetTimers()`.
+
+Метод `GetFailedMessages()` у `TRecordingOutputCollector` и `TProcessFunctionTestHarness` возвращает входные сообщения, сохранённые через `AddFailedMessage()`, вместе с ошибками. Харнесс возвращает только ошибки последней эпохи.
 
 Зонтичный заголовок `process_function/testing/unittest.h` подключает весь перечисленный набор утилит; в тесте достаточно включить его вместо отдельных заголовков харнесса.
 

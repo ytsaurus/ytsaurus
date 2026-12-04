@@ -16,6 +16,7 @@
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
+#include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/resource_manager.h>
 #include <yt/yt/flow/library/cpp/common/schema.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
@@ -23,9 +24,9 @@
 #include <yt/yt/flow/library/cpp/common/message_migration.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
-#include <yt/yt/flow/library/cpp/distributed_throttler/client.h>
-#include <yt/yt/flow/library/cpp/distributed_throttler/config.h>
+#include <yt/yt/flow/library/cpp/distributed_throttler/factory.h>
 
+#include <yt/yt/flow/library/cpp/misc/counter.h>
 #include <yt/yt/flow/library/cpp/misc/remedian_splitter.h>
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
@@ -37,6 +38,7 @@
 #include <yt/yt/core/ypath/helpers.h>
 
 #include <yt/yt/core/actions/bind.h>
+#include <yt/yt/core/actions/cancelable_context.h>
 #include <yt/yt/core/actions/future.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
@@ -46,6 +48,7 @@
 #include <yt/yt/core/concurrency/thread_affinity.h>
 
 #include <yt/yt/core/misc/error.h>
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/utilex/random.h>
 
@@ -110,7 +113,7 @@ public:
         std::span<const TOutputMessageConstPtr> messages,
         std::span<TDistributingTracker> trackers) override;
     void Commit() override;
-    TSystemTimestamp GetInputStabilizedEventTimestamp() const override;
+    TSystemTimestamp GetInputOrderingKey() const override;
 
 private:
     const TWeakPtr<TJob> Job_;
@@ -147,6 +150,11 @@ public:
                 .WithTag("computation_id", JobSpec_->Partition->ComputationId.Underlying())
                 .WithPrefix("/computation"))
         , JobRootStatusProfiler_(CreateStatusProfiler(JobContext_->ControlSerializedInvoker, Logger, {}, WorkerProfiler()))
+        , ThrottlerFactory_(JobContext_->ThrottlerFactory->CreateFactory(
+            ToString(JobSpec_->Job->JobId),
+            JobRootStatusProfiler_->WithPrefix("/throttlers"),
+            Logger.WithTag("Factory", "Throttler"),
+            Profiler.WithPrefix("/throttlers")))
         , Distributor_(JobContext_->MessageDistributor)
         , InputBuffer_(
             CreateInputBuffer(
@@ -157,7 +165,7 @@ public:
                 JobSpec_->ComputationSpec,
                 JobSpec_->Partition->ComputationId,
                 DynamicJobSpec_->DynamicComputationSpec,
-                JobContext_->PoolInvoker,
+                JobContext_->InputBufferPoolInvoker,
                 Profiler))
         , ControlSerializedInvoker_(JobContext_->ControlSerializedInvoker)
         , JobSerializedInvoker_(JobContext_->SerializedInvoker)
@@ -173,6 +181,11 @@ public:
             JobSpec_->Partition->State == EPartitionState::Executing ||
             JobSpec_->Partition->State == EPartitionState::Completing ||
             JobSpec_->Partition->State == EPartitionState::Interrupting);
+
+        CancelableContext_->SubscribeCanceled(BIND_NO_PROPAGATE(&TJob::StopSync, MakeWeak(this))
+                .Via(ControlSerializedInvoker_));
+
+        ThrottlerFactory_->SetQuotaClasses(DynamicJobSpec_->DynamicComputationSpec->GetThrottlerQuotaClasses());
 
         const auto& pivotFinder = JobSpec_->ComputationSpec->PivotFinder;
         if (pivotFinder.PartCount >= 2) {
@@ -195,10 +208,8 @@ public:
         YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(ControlSerializedInvoker_);
 
         YT_VERIFY(!ExecutorFiberFuture_, "Job cannot be started twice");
-        YT_VERIFY(!IsStoppingRequested_, "Job cannot be started after stopping");
 
         StartTime_ = TInstant::Now();
-        IsRunning_.store(true);
         YT_TLOG_INFO("Job execution started");
         ExecutorFiberFuture_ = BIND(&TJob::ExecutorFiber, MakeStrong(this))
             .AsyncVia(JobSerializedInvoker_)
@@ -218,9 +229,13 @@ public:
                 YT_TLOG_ERROR("Job execution failed")
                     .With(result);
             }
+            InitializePromise_.TrySet(result);
             IsFinished_ = true;
             FinishTime_ = TInstant::Now();
             ResultError_ = result;
+            CancelableContext_->Cancel(result.IsOK()
+                    ? TError(NYT::EErrorCode::Canceled, "Job execution finished")
+                    : result);
         }).Via(ControlSerializedInvoker_));
     }
 
@@ -256,6 +271,7 @@ public:
         dynamicComputationContext->DynamicComputationSpec = DynamicJobSpec_->DynamicComputationSpec;
         dynamicComputationContext->DynamicPartitionSpec = DynamicJobSpec_->DynamicComputationPartitionSpec;
         dynamicComputationContext->Throttlers = DynamicJobSpec_->Throttlers;
+        ThrottlerFactory_->SetQuotaClasses(DynamicJobSpec_->DynamicComputationSpec->GetThrottlerQuotaClasses());
         YT_VERIFY(Computation_);
         Computation_->Reconfigure(dynamicComputationContext);
 
@@ -315,39 +331,27 @@ public:
         InputBuffer_->UpdateMessageTransferingInfo(messageTransferingInfo);
     }
 
-    TFuture<void> Stop() override
+    const TCancelableContextPtr& GetCancelableContext() const override
     {
-        YT_ASSERT_THREAD_AFFINITY_ANY();
-
-        return Stop(MakeExecutionInterruptedError());
+        return CancelableContext_;
     }
 
-    TFuture<void> Stop(TError error) override
+    void Stop() override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
-        IsRunning_.store(false);
-        return BIND_NO_PROPAGATE(&TJob::StopSync, MakeWeak(this), std::move(error))
-            .AsyncVia(ControlSerializedInvoker_)
-            .Run()
-            .ToUncancelable();
+        CancelableContext_->Cancel(MakeExecutionInterruptedError());
     }
 
     void StopSync(const TError& error)
     {
         YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(ControlSerializedInvoker_);
 
-        if (IsStoppingRequested_) {
-            return;
-        }
-
-        IsStoppingRequested_ = true;
-
         if (!ExecutorFiberFuture_ || IsFinished_) {
             return;
         }
         YT_TLOG_INFO("Job stopping")
-            .With("Error", error);
+            .With(error);
         ExecutorFiberFuture_.Cancel(error);
     }
 
@@ -379,11 +383,11 @@ public:
         return RuntimeCounters_;
     }
 
-    TSystemTimestamp GetInputStabilizedEventTimestamp()
+    TSystemTimestamp GetInputOrderingKey()
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
-        return InputBuffer_->GetMinStabilizedEventTimestamp();
+        return InputBuffer_->GetMinOrderingKey();
     }
 
     TFuture<TJobStatusPtr> GetStatus() override
@@ -410,7 +414,9 @@ public:
 
         status->Epoch = SpecGeneration_;
 
-        if (InitializePromise_.IsSet()) {
+        if (auto initializationResult = InitializePromise_.TryGet();
+            initializationResult && initializationResult->IsOK())
+        {
             try {
                 auto computationStatus = Computation_->GetStatus();
                 status->ObservedKeys = std::move(computationStatus->ObservedKeys);
@@ -465,7 +471,7 @@ public:
             } catch (const std::exception& ex) {
                 status->Error = TError(ex);
                 status->FromPartitionTraverseData = nullptr;
-                StopSync(status->Error);
+                CancelableContext_->Cancel(status->Error);
             }
         }
         return status;
@@ -635,13 +641,15 @@ private:
     TWatermarkStatePtr WatermarkState_;
 
     TPromise<void> InitializePromise_ = NewPromise<void>();
-    IComputationPtr Computation_ = nullptr; // Can be used after InitializePromise_ is set.
+    // Can be used after InitializePromise_ is set successfully.
+    IComputationPtr Computation_ = nullptr;
     TFuture<void> ReconfigureFuture_ = InitializePromise_.ToFuture();
     std::atomic<i64> CommittedEpochCount_ = 0;
 
     const NLogging::TLogger Logger;
     const NProfiling::TProfiler Profiler;
     const IStatusProfilerPtr JobRootStatusProfiler_;
+    const NDistributedThrottler::IJobThrottlerFactoryPtr ThrottlerFactory_;
 
     const IMessageDistributorPtr Distributor_;
 
@@ -650,12 +658,11 @@ private:
     const IInvokerPtr JobSerializedInvoker_;
     const NQueryClient::IColumnEvaluatorCachePtr EvaluatorCache_;
 
-    std::atomic<bool> IsRunning_ = false;
+    const TCancelableContextPtr CancelableContext_ = New<TCancelableContext>();
 
     TInstant StartTime_;
     std::optional<TInstant> GotFirstTraverseDataTime_;
 
-    bool IsStoppingRequested_ = false;
     bool IsFinished_ = false;
     std::optional<TInstant> FinishTime_;
     TError ResultError_;
@@ -667,8 +674,8 @@ private:
     const IInvokerPtr MetricsInvoker_;
     TKeyHeavyHittersCounterPtr GlobalHeavyHittersCounter_;
     THashMap<TStreamId, TKeyHeavyHittersCounterPtr> StreamHeavyHittersCounters_;
-    TEmaCounter<double, 1> GlobalInputBytesCounter_;
-    THashMap<TStreamId, TEmaCounter<double, 1>> StreamInputBytesCounters_;
+    TSimpleEmaCounter GlobalInputBytesCounter_;
+    THashMap<TStreamId, TSimpleEmaCounter> StreamInputBytesCounters_;
     std::optional<TRemedianSplitter<TKey>> RemedianSplitter_;
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     TNodeInputMetricsPtr JobInputMetrics_;
@@ -695,9 +702,12 @@ private:
     {
         YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(JobSerializedInvoker_);
 
+        if (CancelableContext_->IsCanceled()) {
+            CancelableContext_->GetCancelationError()
+                .ThrowOnError();
+        }
+
         YT_TLOG_INFO("Computation construction started");
-        YT_VERIFY(IsRunning_.load() == true);
-        YT_VERIFY(InitializePromise_.IsSet() == false);
         Computation_ = CreateComputation(
             SpecGeneration_,
             JobSpec_,
@@ -710,7 +720,8 @@ private:
             Logger,
             Profiler,
             JobRootStatusProfiler_);
-        InitializePromise_.Set();
+        // Cancellation may finish the executor future before initialization returns.
+        InitializePromise_.TrySet();
         YT_TLOG_INFO("Computation::Run started");
         auto context = New<TComputationRunContext>(MakeWeak(this));
         Computation_->Run(context);
@@ -742,9 +753,9 @@ private:
         i64 totalBytes = 0;
         for (const auto& [streamId, streamState] : streamStates) {
             totalBytes += streamState.Bytes;
-            GetOrCrash(StreamInputBytesCounters_, streamId).Update(streamState.Bytes, now);
+            GetOrCrash(StreamInputBytesCounters_, streamId).Inc(streamState.Bytes, now);
         }
-        GlobalInputBytesCounter_.Update(totalBytes, now);
+        GlobalInputBytesCounter_.Inc(totalBytes, now);
 
         std::vector<TKey> allKeys;
         for (const auto& [streamId, streamState] : streamStates) {
@@ -758,7 +769,7 @@ private:
         auto inputMetrics = New<TNodeInputMetrics>();
         auto globalStats = GlobalHeavyHittersCounter_->GetStatistics(now);
         inputMetrics->Global.MessagesPerSecond = globalStats.Total;
-        inputMetrics->Global.BytesPerSecond = GlobalInputBytesCounter_.GetRate(0).value_or(0);
+        inputMetrics->Global.BytesPerSecond = GlobalInputBytesCounter_.GetDecayedRate().value_or(0);
         for (const auto& [key, fraction] : globalStats.Fractions) {
             inputMetrics->Global.HeavyHitters.emplace_back(fraction, key);
         }
@@ -781,7 +792,7 @@ private:
             }
         }
         for (const auto& [streamId, counter] : StreamInputBytesCounters_) {
-            inputMetrics->Streams[streamId].BytesPerSecond = counter.GetRate(0).value_or(0);
+            inputMetrics->Streams[streamId].BytesPerSecond = counter.GetDecayedRate().value_or(0);
         }
 
         {
@@ -790,7 +801,7 @@ private:
         }
     }
 
-    static IComputationPtr CreateComputation(
+    IComputationPtr CreateComputation(
         i64 specGeneration,
         const TJobSpecPtr& jobSpec,
         const TDynamicJobSpecPtr& dynamicJobSpec,
@@ -805,6 +816,8 @@ private:
     {
         auto computationContext = New<TComputationContext>();
         computationContext->ComputationSpec = jobSpec->ComputationSpec;
+        computationContext->FailureHandlerEnabled = jobSpec->FailureHandlerEnabled;
+        computationContext->FlowCoreTarget = jobContext->FlowCoreTarget;
         computationContext->ClientsCache = jobContext->ClientsCache;
         computationContext->PipelinePath = jobContext->PipelinePath;
         computationContext->Partition = jobSpec->Partition;
@@ -836,31 +849,32 @@ private:
         dynamicComputationContext->DynamicPartitionSpec = dynamicJobSpec->DynamicComputationPartitionSpec;
         dynamicComputationContext->Throttlers = dynamicJobSpec->Throttlers;
 
-        THashSet<TResourceId> requiredResourceIds;
-        for (const auto& [resourceId, resourceDescription] : jobSpec->ComputationSpec->RequiredResourceIds) {
-            if (resourceDescription->Worker) {
-                requiredResourceIds.insert(resourceId);
-            }
-        }
-
-        // LoadRequiredResources also awaits the always-on resources (loaded eagerly, outside
-        // RequiredResourceIds), so it is called even when requiredResourceIds is empty. This is a
-        // context-switch-allowed point, unlike the resource-manager construction in the heartbeat path.
-        WaitFor(jobContext->ResourceManager->LoadRequiredResources(requiredResourceIds))
-            .ThrowOnError();
-
-        // Resources are taken only once loaded: a failed load recreates the resource object.
+        THashSet<TResourceInstanceId> requiredResourceIds;
         for (const auto& [resourceId, resourceDescription] : jobSpec->ComputationSpec->RequiredResourceIds) {
             if (!resourceDescription->Worker) {
                 continue;
             }
 
+            const auto binding = jobContext->ResourceInstanceIds.find(resourceId);
+            THROW_ERROR_EXCEPTION_UNLESS(binding != jobContext->ResourceInstanceIds.end(),
+                "Job %v has no instance binding for resource %v",
+                jobSpec->Job->JobId,
+                resourceId);
+            const auto instanceId = binding->second;
+            requiredResourceIds.insert(instanceId);
             auto aliasResourceId = resourceDescription->Alias ? *resourceDescription->Alias : resourceId;
-            EmplaceOrCrash(computationContext->StaticResources, aliasResourceId, jobContext->ResourceManager->Get(resourceId));
+            auto resource = jobContext->ResourceManager->Get(instanceId);
+            resource->GetCancelableContext()->PropagateTo(CancelableContext_);
+            EmplaceOrCrash(computationContext->StaticResources, aliasResourceId, std::move(resource));
         }
 
-        computationContext->DistributedThrottlerControllerChannelProvider =
-            jobContext->DistributedThrottlerControllerChannelProvider;
+        WaitFor(jobContext->ResourceManager->Load(requiredResourceIds))
+            .ThrowOnError();
+
+        computationContext->DistributedThrottlerControllerChannelProvider = [channel = jobContext->ControllerChannel] {
+            return channel;
+        };
+        computationContext->ThrottlerFactory = ThrottlerFactory_;
 
         auto computation = TRegistry::Get()->CreateComputation(
             computationContext,
@@ -887,18 +901,18 @@ private:
         return counters;
     }
 
-    static TEmaCounter<double, 1> CreateGlobalInputBytesCounter(const TComputationSpecPtr& spec)
+    static TSimpleEmaCounter CreateGlobalInputBytesCounter(const TComputationSpecPtr& spec)
     {
         // Use the same window as for messages counter (embedded in heavy hitters counter).
-        return TEmaCounter<double, 1>({spec->HeavyHitters.Window});
+        return TSimpleEmaCounter(spec->HeavyHitters.Window);
     }
 
-    static THashMap<TStreamId, TEmaCounter<double, 1>> CreateStreamInputBytesCounters(const TComputationSpecPtr& spec)
+    static THashMap<TStreamId, TSimpleEmaCounter> CreateStreamInputBytesCounters(const TComputationSpecPtr& spec)
     {
-        THashMap<TStreamId, TEmaCounter<double, 1>> counters;
+        THashMap<TStreamId, TSimpleEmaCounter> counters;
         for (const auto& streamId : spec->InputStreamIds) {
             // Use the same window as for messages counter (embedded in heavy hitters counter).
-            counters.emplace(streamId, TEmaCounter<double, 1>({spec->HeavyHitters.Window}));
+            counters.emplace(streamId, TSimpleEmaCounter(spec->HeavyHitters.Window));
         }
         return counters;
     }
@@ -965,10 +979,10 @@ void TComputationRunContext::Commit()
     }
 }
 
-TSystemTimestamp TComputationRunContext::GetInputStabilizedEventTimestamp() const
+TSystemTimestamp TComputationRunContext::GetInputOrderingKey() const
 {
     if (auto job = Job_.Lock()) {
-        return job->GetInputStabilizedEventTimestamp();
+        return job->GetInputOrderingKey();
     }
     return InfinitySystemTimestamp;
 }

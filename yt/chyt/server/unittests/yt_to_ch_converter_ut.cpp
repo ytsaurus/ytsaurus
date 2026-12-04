@@ -22,6 +22,8 @@
 #include <yt/yt/core/yson/string.h>
 #include <yt/yt/core/ytree/convert.h>
 
+#include <library/cpp/yt/string/stream.h>
+
 #include <library/cpp/iterator/functools.h>
 
 #include <Core/Types.h>
@@ -57,6 +59,43 @@ using namespace NYson;
 using namespace NYTree;
 
 TLogger Logger("Test");
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TExtendedYsonWriterTest, UnescapedStrings)
+{
+    const std::string value = "a\t\x01\"\\\n\r";
+    const std::string expected = "\"a\t\x01\\\"\\\\\\n\\r\"";
+    for (auto format : {EExtendedYsonFormat::UnescapedText, EExtendedYsonFormat::UnescapedPretty}) {
+        EXPECT_EQ(expected, std::string(ConvertToYsonStringExtendedFormat(ConvertToYsonString(value), format).AsStringBuf()));
+    }
+}
+
+TEST(TExtendedYsonWriterTest, RawParsingAndPassThrough)
+{
+    for (bool enableRaw : {false, true}) {
+        std::string result;
+        TStdStringOutput output(result);
+        TExtendedYsonWriter writer(&output, EExtendedYsonFormat::UnescapedText, EYsonType::Node, enableRaw);
+        writer.OnRaw(TStringBuf("<a=1>[\"\\x01\";]"));
+        writer.Flush();
+        EXPECT_EQ(enableRaw ? "<a=1>[\"\\x01\";]" : "<\"a\"=1;>[\"\x01\";]", result);
+    }
+}
+
+TEST(TExtendedYsonWriterTest, ReuseAfterFlush)
+{
+    std::string result;
+    TStdStringOutput output(result);
+    TExtendedYsonWriter writer(&output, EExtendedYsonFormat::UnescapedText, EYsonType::ListFragment);
+    for (const auto& value : {std::string("x"), std::string(300, 'y'), std::string("z")}) {
+        result.clear();
+        writer.OnListItem();
+        writer.OnStringScalar(value);
+        writer.Flush();
+        EXPECT_EQ("\"" + value + "\";\n", result);
+    }
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -1383,7 +1422,7 @@ TEST_F(TYTToCHConversionTest, FilterHintTuple)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TBenchmarkYTToCHConversion
+class TBenchmarkYTToCHConversionTest
     : public ::testing::Test
 {
 public:
@@ -1398,7 +1437,7 @@ protected:
     TConversionSettingsPtr Settings_;
 };
 
-TEST_F(TBenchmarkYTToCHConversion, TestStringConversionSpeedSmall)
+TEST_F(TBenchmarkYTToCHConversionTest, StringConversionSpeedSmall)
 {
     std::vector<TString> ysons;
     for (int i = 0; i < 10000; i++) {
@@ -1420,7 +1459,7 @@ TEST_F(TBenchmarkYTToCHConversion, TestStringConversionSpeedSmall)
     }
 }
 
-TEST_F(TBenchmarkYTToCHConversion, TestStringConversionSpeedMedium)
+TEST_F(TBenchmarkYTToCHConversionTest, StringConversionSpeedMedium)
 {
     std::vector<TString> ysons;
     for (int i = 0; i < 10000; i++) {
@@ -1442,7 +1481,7 @@ TEST_F(TBenchmarkYTToCHConversion, TestStringConversionSpeedMedium)
     }
 }
 
-TEST_F(TBenchmarkYTToCHConversion, TestStringConversionSpeedBig)
+TEST_F(TBenchmarkYTToCHConversionTest, StringConversionSpeedBig)
 {
     std::vector<TString> ysons;
     for (int i = 0; i < 10000; i++) {
@@ -1521,7 +1560,7 @@ TTableSchema MakeDummySchema(const DB::DataTypes& types)
     return TTableSchema(std::move(columnSchemas));
 }
 
-TEST(TTestKeyConversion, TestBasic)
+TEST(TKeyConversionTest, Basic)
 {
     DB::DataTypes dataTypes = {
         std::make_shared<DB::DataTypeInt64>(),
@@ -1568,7 +1607,7 @@ TEST(TTestKeyConversion, TestBasic)
     EXPECT_EQ(chKeys.MaxKey, std::vector<DB::FieldRef>({10, "test2", 1u, std::numeric_limits<DB::Int64>::min()}));
 }
 
-TEST(TTestKeyConversion, TestNulls)
+TEST(TKeyConversionTest, Nulls)
 {
     DB::DataTypes dataTypes = {
         DB::makeNullable(std::make_shared<DB::DataTypeInt64>()),
@@ -1644,7 +1683,7 @@ TEST(TTestKeyConversion, TestNulls)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TTestKeyConversion, TestLowCardinality)
+TEST(TKeyConversionTest, LowCardinality)
 {
     TTableSchema schema;
 
@@ -1672,14 +1711,13 @@ TEST(TTestKeyConversion, TestLowCardinality)
         /*isUpper=*/false);
     auto upperBound = MakeUpperBound({MakeUnversionedInt64Value(10)});
 
-
     auto chKeys = ToClickHouseKeys(
         lowerBound,
         upperBound,
         schema,
         dataTypes,
         /*usedKeyColumnCount*/ 2,
-        /*tryMakeBoundsInclusive*/false);
+        /*tryMakeBoundsInclusive*/ false);
     YT_TLOG_DEBUG("Computed CH key bounds")
         .WithFormat("MinKey", "%v %v", chKeys.MinKey[0], chKeys.MinKey[1])
         .WithFormat("MaxKey", "%v %v", chKeys.MaxKey[0], chKeys.MaxKey[1]);

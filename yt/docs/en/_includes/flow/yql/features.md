@@ -126,7 +126,7 @@ Use `GROUP BY ... HOP` to calculate aggregates over fixed-length time intervals 
 `HOP` arguments specify event time, grid of window start times, window duration, and window-closing delay for late events.
 Besides `HOP`, you must specify at least one additional grouping key.
 
-For general syntax, see [YQL reference](../../../yql/syntax/group_by.md#group-by-hop).
+For general syntax, see [YQL reference](../../../yql/syntax/group_by.md).
 
 A window closes when event-time [watermark](../../../flow/concepts/watermarks.md#event-watermark) passes window end plus window-closing delay.<br>
 Events whose timestamps fall within a window but arrive after it has closed (late events) are discarded for that window.
@@ -186,3 +186,8 @@ SELECT
     value
 FROM source_cluster.`//home/my-project/source_queue`;
 ```
+
+## See also
+
+- [Computation (concept)](../../../flow/concepts/computation.md)
+- [Quick start (YQL)](../../../flow/yql/getting-started.md)

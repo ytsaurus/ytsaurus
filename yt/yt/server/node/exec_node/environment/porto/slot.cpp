@@ -35,14 +35,19 @@ void TPortoUserSlot::CleanJobWorkspaceResources(const TJobFSSecretary& fsSecreta
     YT_VERIFY(VolumeManager_);
 
     THashSet<std::string> preservedVolumePaths;
+    auto preserveVolume = [&] (const IVolumePtr& volume) {
+        for (const auto& path : volume->GetMountPaths()) {
+            preservedVolumePaths.insert(path);
+        }
+    };
     if (const auto& volume = fsSecretary.GetRootVolume()) {
-        preservedVolumePaths.insert(volume->GetPath());
+        preserveVolume(volume);
     }
     if (const auto& volume = fsSecretary.GetGpuCheckVolume()) {
-        preservedVolumePaths.insert(volume->GetPath());
+        preserveVolume(volume);
     }
     for (const auto& [_, result] : fsSecretary.GetNonRootVolumes()) {
-        preservedVolumePaths.insert(result->Volume->GetPath());
+        preserveVolume(result->Volume);
     }
 
     CleanPortoSlotResources(
@@ -99,6 +104,7 @@ TFuture<IVolumePtr> TPortoUserSlot::PrepareRootVolume(
             return GetVolumeManager()->PrepareVolume(
                 std::move(overlayDataArray),
                 volumeParams,
+                MakeVolumePreparationContext(),
                 options);
         });
 }
@@ -142,6 +148,7 @@ TFuture<IVolumePtr> TPortoUserSlot::PrepareGpuCheckVolume(
             return GetVolumeManager()->PrepareVolume(
                 std::move(overlayDataArray),
                 volumeParams,
+                MakeVolumePreparationContext(),
                 options);
         });
 }
@@ -163,7 +170,8 @@ TFuture<std::vector<TVolumeResultPtr>> TPortoUserSlot::PrepareNonRootVolumes(
                 jobId,
                 volumeParams,
                 std::move(perVolumeOverlayData),
-                volumeMounts);
+                volumeMounts,
+                MakeVolumePreparationContext());
         }));
 }
 

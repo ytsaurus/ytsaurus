@@ -2,6 +2,8 @@
 
 #include "chunk_replica.h"
 
+#include <yt/yt/server/master/maintenance_tracker_server/maintenance_target.h>
+
 #include <yt/yt/server/master/object_server/object.h>
 
 #include <yt/yt/client/chunk_client/chunk_replica.h>
@@ -14,6 +16,10 @@ namespace NYT::NChunkServer {
 
 class TChunkLocation
     : public NObjectServer::TObject
+    , public NMaintenanceTrackerServer::TMaintenanceTarget<
+        TChunkLocation,
+        NMaintenanceTrackerServer::EMaintenanceType::Decommission,
+        NMaintenanceTrackerServer::EMaintenanceType::DisableWriteSessions>
     , public TRefTracked<TChunkLocation>
 {
 private:
@@ -122,9 +128,6 @@ public:
     TLoadScratchData* GetLoadScratchData() const;
     void ResetLoadScratchData();
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
-
 private:
     // TODO(kvk1920): TStrongObjectPtr<TDomesticMedium> EffectiveMedium.
     TReplicaSet::iterator RandomReplicaIter_;
@@ -135,6 +138,10 @@ private:
     bool DoRemoveReplica(TChunkPtrWithReplicaIndex replica);
     bool DoAddReplica(TChunkPtrWithReplicaInfo replica);
     bool DoHasReplica(TChunkPtrWithReplicaInfo replica) const;
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+    PHOENIX_DECLARE_TYPE(TChunkLocation, 0xc0838bf2);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TChunkLocation)

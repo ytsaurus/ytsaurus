@@ -2,6 +2,7 @@ package NYql.NProto;
 option java_package = "ru.yandex.yql.proto";
 
 import "yql/essentials/public/issue/protos/issue_message.proto";
+import "yql/essentials/core/project_settings/proto/project_settings.proto";
 
 enum ESyntax {
     UNKNOWN_SYNTAX = 0;
@@ -120,6 +121,7 @@ message TUserAuthData {
 
 message TProjectData {
     optional string AbcServiceSlug = 1;
+    optional TProjectSettings Settings = 2;
 }
 
 message TGrant {

@@ -3,7 +3,9 @@
 #include "automaton.h"
 #include "config.h"
 #include "serialize.h"
+#include "tablet.h"
 #include "tablet_slot.h"
+#include "tablet_write_manager.h"
 #include "transaction.h"
 
 #include <yt/yt/server/node/tablet_node/transaction_manager.pb.h>
@@ -503,6 +505,11 @@ public:
         return OKFuture;
     }
 
+    THashSet<std::string> GenerateStrongOrderingTags(TTransactionId /*transactionId*/) override
+    {
+        return {};
+    }
+
     void PrepareTransactionCommit(
         TTransactionId transactionId,
         const TTransactionPrepareOptions& options) override
@@ -861,12 +868,7 @@ public:
                 .With("TransactionId", transaction->GetId())
                 .With("ActionCount", transaction->Actions().size());
         } else {
-            // COMPAT(kvk1920)
-            RunAbortTransactionActions(
-                transaction,
-                options,
-                /*requireLegacyBehavior*/ NHydra::HasMutationContext() &&
-                    NHydra::GetCurrentMutationContext()->Request().Reign < static_cast<int>(ETabletReign::FixTransactionActionAbort));
+            RunAbortTransactionActions(transaction, options);
         }
 
         YT_TLOG_DEBUG("Transaction aborted")
@@ -1074,8 +1076,19 @@ private:
                                         .EndMap();
                                 });
                     })
+                    .Item("tablets").DoMapFor(
+                        transaction->GetAffectedTabletIds(),
+                        [&] (auto fluent, TTabletId tabletId) {
+                            if (auto* tablet = Host_->FindTablet(tabletId)) {
+                                fluent
+                                    .Item(ToString(tabletId)).Do([&] (auto fluent) {
+                                        tablet->GetTabletWriteManager()->BuildOrchidYson(
+                                            transaction,
+                                            fluent.GetConsumer());
+                                    });
+                            }
+                        })
                     // Omit CommitTimestamp, it's typically null.
-                    // TODO: Tablets.
                 .EndMap();
         };
         BuildYsonFluently(consumer)
@@ -1303,10 +1316,7 @@ private:
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
 
         PersistentTransactionMap_.LoadKeys(context);
-        // COMPAT(ifsmirnov)
-        if (context.GetVersion() >= ETabletReign::SmoothMovementForwardWrites) {
-            PersistentExternalizedTransactionMap_.LoadKeys(context);
-        }
+        PersistentExternalizedTransactionMap_.LoadKeys(context);
     }
 
     void LoadValues(TLoadContext& context)
@@ -1315,10 +1325,7 @@ private:
 
         using NYT::Load;
         PersistentTransactionMap_.LoadValues(context);
-        // COMPAT(ifsmirnov)
-        if (context.GetVersion() >= ETabletReign::SmoothMovementForwardWrites) {
-            PersistentExternalizedTransactionMap_.LoadValues(context);
-        }
+        PersistentExternalizedTransactionMap_.LoadValues(context);
         Load(context, LastSerializedCommitTimestamps_);
         Load(context, Decommission_);
         Load(context, Removing_);
@@ -1529,10 +1536,8 @@ private:
         if (!transaction->IsExternalizedFromThisCell()) {
             // COMPAT(ifsmirnov)
             auto reign = static_cast<ETabletReign>(GetCurrentMutationContext()->Request().Reign);
-            if ((reign >= ETabletReign::NonForwardedTransactionActions &&
-                reign < ETabletReign::PerTabletTxActionForwarding_25_3) ||
-                (reign >= ETabletReign::Start_25_4 &&
-                reign < ETabletReign::PerTabletTxActionForwarding))
+            if (reign >= ETabletReign::Start_25_4 &&
+                reign < ETabletReign::PerTabletTxActionForwarding)
             {
                 transaction->SetHasNonForwardedActions(true);
             }

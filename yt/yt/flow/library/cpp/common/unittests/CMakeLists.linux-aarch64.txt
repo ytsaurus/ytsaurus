@@ -16,6 +16,7 @@ find_package(linux-headers-generic REQUIRED)
 
 add_subdirectory(mock)
 add_subdirectory(binary_checksum_override)
+add_subdirectory(output_collector)
 
 add_executable(yt-flow-library-cpp-common-unittests)
 
@@ -38,7 +39,7 @@ target_link_libraries(yt-flow-library-cpp-common-unittests PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   library-cpp-common
@@ -68,6 +69,7 @@ target_sources(yt-flow-library-cpp-common-unittests PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/buffer_warmup_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/client_credentials_authenticator_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/distributing_tracker_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/dynamic_spec_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/dyntable_lease_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/flow_core_build_info_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/flow_core_version_ut.cpp
@@ -86,19 +88,24 @@ target_sources(yt-flow-library-cpp-common-unittests PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/payload_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/persisted_state_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/registry_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/resource_instance_manager_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/resource_manager_ut.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/resource_status_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/resource_queue_statistics_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/schema_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/select_literals_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/spec_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/state_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/state_cache_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/stream_buffer_duration_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/stream_inflight_limits_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/stream_spec_storage_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/timestamp_filter_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/time_provider_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/timestamp_statistics_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/timer_page_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/traverse_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/visit_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/watermark_history_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/yson_message_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/unittests/yt_connector_ut.cpp
 )

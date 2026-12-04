@@ -22,13 +22,18 @@
 #include <yt/yt/client/security_client/acl.h>
 #include <yt/yt/client/security_client/helpers.h>
 
-#include <yt/yt/client/chunk_client/public.h>
+#include <yt/yt/client/api/config.h>
+
+#include <yt/yt/client/chunk_client/config.h>
 
 #include <yt/yt/library/containers/porto_helpers.h>
+
+#include <yt/yt/library/nbd/chunk/public.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/core/misc/adjusted_exponential_moving_average.h>
+#include <yt/yt/core/misc/cache_config.h>
 #include <yt/yt/core/misc/config.h>
 #include <yt/yt/core/misc/error.h>
 #include <yt/yt/core/misc/fs.h>
@@ -125,7 +130,8 @@ void ValidateOutputTablePaths(std::vector<NYPath::TRichYPath> paths)
 template <class TConfig>
 void RegisterDiskSpace(TYsonStructRegistrar<TConfig>& registrar)
 {
-    registrar.Parameter("disk_space", &TConfig::DiskSpace);
+    registrar.Parameter("disk_space", &TConfig::DiskSpace)
+        .GreaterThanOrEqual(0);
 }
 
 template <class TConfig>
@@ -155,7 +161,6 @@ void RegisterNbdDisk(TYsonStructRegistrar<TConfig>& registrar)
         .Default();
 
     registrar.Postprocessor([&] (TConfig* config) {
-        // NBD disk size shall not exceed NExecNode::MaxNbdDiskSize.
         if (config->NbdDisk && config->DiskSpace > NExecNode::MaxNbdDiskSize) {
             THROW_ERROR_EXCEPTION("\"disk_space\" exceeds maximum limit for NBD disk")
                 .With("max_disk_space", NExecNode::MaxNbdDiskSize)
@@ -458,6 +463,25 @@ void TJobSplitterConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TSlowStartConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("enable", &TThis::Enable)
+        .Default(false);
+
+    registrar.Parameter("starting_job_count", &TThis::StartingJobCount)
+        .Default(10)
+        .GreaterThan(0);
+    registrar.Parameter("sample_ratio", &TThis::SampleRatio)
+        .Default(0.5)
+        .GreaterThan(0.0)
+        .LessThanOrEqual(1.0);
+    registrar.Parameter("growth_factor", &TThis::GrowthFactor)
+        .Default(20)
+        .GreaterThan(1);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TAutoMergeConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("job_io", &TThis::JobIO)
@@ -486,6 +510,8 @@ void TAutoMergeConfig::Register(TRegistrar registrar)
         .Default(64_KB);
     registrar.Parameter("single_chunk_teleport_strategy", &TThis::SingleChunkTeleportStrategy)
         .Default(ESingleChunkTeleportStrategy::Enabled);
+    registrar.Parameter("enable_teleport_remaining_chunks", &TThis::EnableTeleportRemainingChunks)
+        .Default(true);
 
     registrar.Preprocessor([] (TAutoMergeConfig* config) {
         config->JobIO->TableWriter->DesiredChunkWeight = 8_GB;
@@ -590,7 +616,7 @@ void TNbdDiskConfig::Register(TRegistrar registrar)
         .Default(3);
     registrar.Parameter("multiplexing_parallelism", &TThis::MultiplexingParallelism)
         .GreaterThanOrEqual(1)
-        .Default(NExecNode::DefaultNbdMultiplexingParallelism);
+        .Default(NNbd::NChunk::DefaultNbdMultiplexingParallelism);
 
     registrar.Postprocessor([&] (TNbdDiskConfig* config) {
         if (config->MinDataNodeCount > config->MaxDataNodeCount) {
@@ -1008,6 +1034,9 @@ void TOperationSpecBase::Register(TRegistrar registrar)
     registrar.Parameter("job_splitter", &TThis::JobSplitter)
         .DefaultNew();
 
+    registrar.Parameter("slow_start", &TThis::SlowStart)
+        .DefaultNew();
+
     registrar.Parameter("experiment_overrides", &TThis::ExperimentOverrides)
         .Default();
 
@@ -1087,7 +1116,7 @@ void TOperationSpecBase::Register(TRegistrar registrar)
         .Default();
 
     registrar.Parameter("use_cluster_throttlers", &TThis::UseClusterThrottlers)
-        .Default(false);
+        .Default(true);
 
     registrar.Parameter("enable_multiple_jobs_in_allocation", &TThis::EnableMultipleJobsInAllocation)
         .Default(true);
@@ -1286,6 +1315,8 @@ void TVolume::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("layers", &TThis::Layers)
         .Default();
+    registrar.Parameter("enable_node_layers", &TThis::EnableNodeLayers)
+        .Default(false);
     registrar.Parameter("allow_reusing", &TThis::AllowReusing)
         .Default(false);
 }
@@ -1981,6 +2012,9 @@ void TSortOperationSpecBase::Register(TRegistrar registrar)
     registrar.Parameter("force_job_size_adjuster", &TThis::ForceJobSizeAdjuster)
         .Default(false);
 
+    registrar.Parameter("enable_shared_job_size_adjuster", &TThis::EnableSharedJobSizeAdjuster)
+        .Default(false);
+
     registrar.Parameter("use_push_based_shuffle", &TThis::UsePushBasedShuffle)
         .Default(false);
 
@@ -2535,6 +2569,10 @@ void TVanillaOperationSpec::Register(TRegistrar registrar)
         for (const auto& [taskName, taskSpec] : spec->Tasks) {
             if (taskName.empty()) {
                 THROW_ERROR_EXCEPTION("Empty task names are not allowed");
+            }
+
+            if (taskName == "source" || taskName == "sink") {
+                THROW_ERROR_EXCEPTION("Task name %Qv is reserved", taskName);
             }
 
             taskSpec->TaskTitle = taskName;

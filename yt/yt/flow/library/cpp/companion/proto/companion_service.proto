@@ -50,6 +50,14 @@ enum EResourceExecuteStatus
     RES_STALE_RESOURCE_INCARNATION = 5;
 }
 
+// A byte range in the RPC's attachment array. Index and offset are zero-based.
+message TAttachmentSlice
+{
+    required uint32 attachment_index = 1;
+    required uint32 offset = 2;
+    required uint32 length = 3;
+}
+
 message TStateItem
 {
     // Unversioned row with Key, binary equal to message.key().
@@ -57,7 +65,9 @@ message TStateItem
     // Flag indicating state reset/erase.
     required bool reset = 2 [default = false];
     // Serialized binary state. Might be empty for reset=true
-   	optional bytes state = 3;
+    optional bytes state = 3;
+    // Set for non-reset values carried outside the protobuf body.
+    optional TAttachmentSlice state_attachment = 4;
 }
 
 message TState
@@ -99,12 +109,17 @@ message TJobInfo {
     repeated TStream streams = 3;
     // Exact direct and transitive resource instances required by the job.
     repeated TCompanionResourceInstanceReference companion_resources = 4;
+    // Partition the job serves; fixed for the job's lifetime. Always set by the worker.
+    optional NYT.NProto.TGuid partition_id = 5;
 }
 
 message TWatermark
 {
     required string stream_id = 1;
+    // Event watermark.
     required uint64 watermark = 2;
+    // Always set by the worker.
+    optional uint64 system_watermark = 3;
 }
 
 message TNewTimer
@@ -134,6 +149,8 @@ message TReqProcessBatch
         required NYT.NFlow.NProto.TMessage message = 1;
         // Unversioned row with Key.
         required bytes key = 2; // UnversionedRow
+        // When set, message.payload is empty.
+        optional TAttachmentSlice payload_attachment = 3;
     };
     required NYT.NProto.TGuid request_id = 1;
     required NYT.NProto.TGuid job_id = 2;
@@ -151,6 +168,11 @@ message TReqProcessBatch
     // Read-only external state joined from another computation's state table.
     // Never written back, so no counterpart field exists in TResponseData.
     repeated TState joined_external_states = 12;
+    // YT timestamp the controller acquired for the current epoch. Always set by the worker.
+    optional uint64 current_timestamp = 13;
+    // Globally unique, strictly increasing number of the current epoch. Absent for
+    // computations that publish none (Swift).
+    optional uint64 epoch_unique_seq_no = 14;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -174,6 +196,8 @@ message TResponseData
         // Per-message message ID suffix selector. Empty list means sequence numbers.
         // Aligned with messages when present.
         repeated TMessageIdSuffix message_id_suffixes = 5;
+        // When present, one entry per message, in message order. The inline payloads are empty.
+        repeated TAttachmentSlice message_payload_attachments = 6;
 	};
     repeated TGroup output = 1;
     // Modified states.

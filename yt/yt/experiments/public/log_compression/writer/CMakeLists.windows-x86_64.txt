@@ -18,7 +18,7 @@ add_executable(writer)
 target_link_libraries(writer PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
   library-cpp-getopt

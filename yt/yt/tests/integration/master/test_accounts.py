@@ -10,7 +10,7 @@ from yt_commands import (
     create_dynamic_table, get_chunk_owner_disk_space, cluster_resources_equal, master_memory_sleep,
     assert_true_for_all_cells, wait_true_for_all_cells, gc_collect, get_driver, raises_yt_error,
     get_active_primary_master_leader_address, start_transaction, abort_transaction, commit_transaction,
-    get_currently_active_pirmary_master_follower_addresses, get_recursive_disk_space)
+    get_currently_active_primary_master_follower_addresses, get_recursive_disk_space)
 
 from yt.yson import to_yson_type, YsonEntity
 from yt.common import YtError
@@ -77,7 +77,6 @@ class AccountsTestSuiteBase(YTEnvSetup):
         "sys",
         "tmp",
         "intermediate",
-        "chunk_wise_accounting_migration",
         "sequoia",
     ]
     _builtin_accounts = [_root_account_name] + _non_root_builtin_accounts
@@ -2167,8 +2166,6 @@ class TestAccounts(AccountsTestSuiteBase):
     @authors("shakurov")
     @flaky(max_runs=3)
     def test_totals(self):
-        self._set_account_zero_limits("chunk_wise_accounting_migration")
-
         def add_resource_limits(*resources):
             result = {
                 "disk_space_per_medium": {"default": 0},
@@ -2438,7 +2435,6 @@ class TestAccounts(AccountsTestSuiteBase):
             assert get("//sys/users/root/@request_limits") == root_request_limits
         finally:
             set("//sys/users/root/@request_limits", root_request_limits_before)
-            set("//sys/@config/security_manager/allow_change_request_limits_for_root", False)
 
 
 class TestAccountTree(AccountsTestSuiteBase):
@@ -2974,7 +2970,7 @@ class TestAccountTree(AccountsTestSuiteBase):
     def test_nested_limits2(self):
         create_account("yt", empty=True)
         self._set_account_node_count_limit("yt", 4)
-        with raises_yt_error("Failed to change resource limits for account"):
+        with raises_yt_error("cannot be above that of its parent"):
             create_account("max", "yt", attributes={"resource_limits": {"node_count": 5}})
 
         create("map_node", "//tmp/yt", attributes={"account": "yt"})
@@ -3856,7 +3852,7 @@ class TestAccountTree(AccountsTestSuiteBase):
                 "allow_children_limit_overcommit": allow_overcommit,
             },
         )
-        with raises_yt_error("Failed to change resource limits for account"):
+        with raises_yt_error("cannot be above that of its parent"):
             create_account("yt-dev", "yt", attributes={"resource_limits": {"node_count": 2}})
         create_account("yt-dev", "yt", attributes={"resource_limits": {"node_count": 1}})
         with raises_yt_error("Failed to change resource limits"):
@@ -4028,7 +4024,7 @@ class TestAccountTree(AccountsTestSuiteBase):
         limits = {"disk_space_per_medium": {"hdd8": 1024}}
         create_account("yt", attributes={"resource_limits": {"disk_space": 1000}})
 
-        with raises_yt_error("Failed to change resource limits for account"):
+        with raises_yt_error("cannot be above that of its parent"):
             create_account("yt-dev", "yt", attributes={"resource_limits": limits})
 
         create_account("yt-dev", attributes={"resource_limits": limits})
@@ -4951,7 +4947,7 @@ class TestAccountsProfiling(YTEnvSetup):
         leader_address = get_active_primary_master_leader_address(self)
         leader_profiler = profiler_factory().at_primary_master(leader_address)
 
-        follower_addresses = get_currently_active_pirmary_master_follower_addresses(self)
+        follower_addresses = get_currently_active_primary_master_follower_addresses(self)
         follower_profilers = [profiler_factory().at_primary_master(address) for address in follower_addresses]
 
         secondary_cell_tags = get("//sys/secondary_masters")
@@ -5055,7 +5051,7 @@ class TestAccountsProfiling(YTEnvSetup):
         leader_address = get_active_primary_master_leader_address(self)
         leader_profiler = profiler_factory().at_primary_master(leader_address)
 
-        follower_addresses = get_currently_active_pirmary_master_follower_addresses(self)
+        follower_addresses = get_currently_active_primary_master_follower_addresses(self)
         follower_profilers = [profiler_factory().at_primary_master(address) for address in follower_addresses]
 
         profilers = [leader_profiler] + follower_profilers
@@ -5106,38 +5102,37 @@ class TestAccountsProfiling(YTEnvSetup):
         account_name = "Frank"
         create_account(account_name)
 
-        sleep(2)
+        follower_profilers = {}
+        reporting_followers = []
 
-        follower_addresses = get_currently_active_pirmary_master_follower_addresses(self)
-        follower_profilers = [profiler_factory().at_primary_master(address) for address in follower_addresses]
+        def find_reporting_follower():
+            nonlocal follower_profilers, reporting_followers
+            follower_addresses = get_currently_active_primary_master_follower_addresses(self)
+            follower_profilers = {address: profiler_factory().at_primary_master(address) for address in follower_addresses}
+            reporting_followers = [
+                address for address, profiler in follower_profilers.items()
+                if self._check_account_is_profiled([profiler], gauge_name, account_name)
+            ]
+            return len(follower_profilers) > 1 and len(reporting_followers) == 1
 
-        # Find which follower is currently reporting metrics for account.
-        follower_to_restart = ""
-        follower_profilers_with_reported_account_metrics = []
-        follower_profilers_without_reported_account_metrics = []
-        for address, profiler in zip(follower_addresses, follower_profilers):
-            values = profiler.gauge(gauge_name, fixed_tags={"account": account_name}).get_all()
-            if len(values) != 0:
-                follower_to_restart = address
-                follower_profilers_with_reported_account_metrics.append(profiler)
-            else:
-                follower_profilers_without_reported_account_metrics.append(profiler)
-
-        assert len(follower_profilers_with_reported_account_metrics) == 1
+        wait(find_reporting_follower)
+        follower_to_restart, = reporting_followers
+        restarted_follower_profiler = follower_profilers.pop(follower_to_restart)
+        other_follower_profilers = list(follower_profilers.values())
 
         index_to_restart = self.Env.configs["master"][0]["primary_master"]["addresses"].index(follower_to_restart)
 
         self.Env.kill_service("master", indexes=[index_to_restart])
 
-        wait(lambda: self._check_account_is_profiled(follower_profilers_without_reported_account_metrics, gauge_name, account_name))
+        wait(lambda: self._check_account_is_profiled(other_follower_profilers, gauge_name, account_name))
 
         self.Env.start_master_cell(set_config=False)
 
         # Wait for master to be actually up.
         wait(lambda: get(f"//sys/primary_masters/{follower_to_restart}/orchid/monitoring/hydra/active", default=False), ignore_exceptions=True)
 
-        wait(lambda: self._check_account_is_profiled(follower_profilers_with_reported_account_metrics, gauge_name, account_name))
-        wait(lambda: self._check_account_is_profiled(follower_profilers_without_reported_account_metrics, gauge_name, account_name) is False)
+        wait(lambda: self._check_account_is_profiled([restarted_follower_profiler], gauge_name, account_name))
+        wait(lambda: self._check_account_is_profiled(other_follower_profilers, gauge_name, account_name) is False)
 
 
 class TestAccountsStatisticsUpdatesGossipProfiling(YTEnvSetup):

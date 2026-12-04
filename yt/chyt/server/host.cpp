@@ -59,6 +59,8 @@
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/ypath_client.h>
 
+#include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
+
 #include <Access/AccessControl.h>
 #include <Access/User.h>
 
@@ -74,6 +76,7 @@
 
 #include <util/system/env.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -150,6 +153,7 @@ public:
         , TaskPullerThreadPool_(CreateThreadPool(Config_->TaskPullerThreadCount, "TaskPuller"))
         , ClickHouseTaskPullerInvoker_(CreateClickHouseInvoker(TaskPullerThreadPool_->GetInvoker()))
         , SystemLogTableExporterActionQueue_(New<TActionQueue>("SystemLogTableExporter"))
+        , EffectiveConfig_(Config_)
         , InstanceCookie_(std::stoi(GetEnv("YT_JOB_COOKIE", /*default =*/ "0")))
     {
         TableAttributesToFetch_ = TableAttributesToFetch;
@@ -179,7 +183,7 @@ public:
 
         if (Config_->CypressObjectRepository) {
             CypressObjectRepository_ = New<TCypressObjectRepository>(
-                DictionariesClient_,
+                SqlObjectsClient_,
                 Config_->CypressObjectRepository,
                 FetcherInvoker_);
         }
@@ -291,6 +295,15 @@ public:
         return getContext();
     }
 
+    void Reconfigure(const TYtDynamicConfigPtr& dynamicConfig)
+    {
+        YT_ASSERT_INVOKER_AFFINITY(GetControlInvoker());
+
+        auto config = CloneYsonStruct(Config_);
+        config->QuerySettings = dynamicConfig->QuerySettings;
+        EffectiveConfig_.Store(std::move(config));
+    }
+
     void Start()
     {
         YT_ASSERT_INVOKER_AFFINITY(GetControlInvoker());
@@ -344,6 +357,17 @@ public:
     {
         GossipExecutor_->ScheduleOutOfBand();
         return Discovery_->Leave();
+    }
+
+    TFuture<void> StopElectionManager(TDuration timeout)
+    {
+        if (!ElectionManager_) {
+            return OKFuture;
+        }
+
+        return ElectionManager_->Stop()
+            .ToUncancelable()
+            .WithTimeout(std::min(Config_->ElectionManager->TransactionPingPeriod, timeout));
     }
 
     void ValidateCliquePermission(const std::string& user, EPermission permission) const
@@ -700,7 +724,7 @@ public:
         if (DB::CurrentThread::isInitialized()) {
             auto& status = DB::CurrentThread::get();
             const auto& context = status.getQueryContext();
-            if (context) {
+            if (context && context->getHostContext()) {
                 const auto* queryContext = GetQueryContext(context);
                 WriteToStderr("*** Current user: ");
                 WriteToStderr(queryContext->User);
@@ -772,9 +796,14 @@ public:
         return QueryRegistry_;
     }
 
-    TYtConfigPtr GetConfig() const
+    const TYtConfigPtr& GetConfig() const
     {
         return Config_;
+    }
+
+    TYtConfigPtr GetEffectiveConfig() const
+    {
+        return EffectiveConfig_.Acquire();
     }
 
     EInstanceState GetInstanceState() const
@@ -1035,6 +1064,8 @@ private:
     NApi::NNative::IClientPtr DictionariesClient_;
     NApi::NNative::IClientPtr SqlObjectsClient_;
     NApi::NNative::TClientCachePtr ClientCache_;
+
+    TAtomicIntrusivePtr<TYtConfig> EffectiveConfig_;
 
     TPermissionCachePtr PermissionCache_;
     TObjectAttributeCachePtr TableAttributeCache_;
@@ -1338,6 +1369,11 @@ THost::THost(
         std::move(config)))
 { }
 
+void THost::Reconfigure(const TYtDynamicConfigPtr& dynamicConfig)
+{
+    Impl_->Reconfigure(dynamicConfig);
+}
+
 void THost::Start()
 {
     Impl_->Start();
@@ -1351,6 +1387,11 @@ void THost::HandleIncomingGossip(const TString& instanceId, EInstanceState state
 TFuture<void> THost::StopDiscovery()
 {
     return Impl_->StopDiscovery();
+}
+
+TFuture<void> THost::StopElectionManager(TDuration timeout)
+{
+    return Impl_->StopElectionManager(timeout);
 }
 
 void THost::ValidateCliquePermission(const std::string& user, EPermission permission) const
@@ -1522,9 +1563,14 @@ TQueryRegistryPtr THost::GetQueryRegistry() const
     return Impl_->GetQueryRegistry();
 }
 
-TYtConfigPtr THost::GetConfig() const
+const TYtConfigPtr& THost::GetConfig() const
 {
     return Impl_->GetConfig();
+}
+
+TYtConfigPtr THost::GetEffectiveConfig() const
+{
+    return Impl_->GetEffectiveConfig();
 }
 
 EInstanceState THost::GetInstanceState() const

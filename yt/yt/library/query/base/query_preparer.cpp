@@ -241,17 +241,20 @@ void DropLimitClauseWhenGroupByOne(const TQueryPtr& query)
         query->GroupClause &&
         std::ssize(query->GroupClause->GroupItems) == 1 &&
         query->GroupClause->GroupItems[0].Expression->As<TLiteralExpression>() &&
-        query->Limit != UnorderedReadHint &&
-        query->Limit != 0)
+        query->Limit &&
+        query->Offset == 0 &&
+        *query->Limit != 0)
     {
-        query->Limit = UnorderedReadHint;
+        query->Limit = std::nullopt;
+        query->ScanOrder = EScanOrder::Unordered;
     }
 }
 
 void PrepareQuery(
     const TQueryPtr& query,
     const NAst::TQuery& ast,
-    TExpressionBuilder* builder)
+    TExpressionBuilder* builder,
+    bool mergeVersionedRows = true)
 {
     if (ast.WherePredicate) {
         auto wherePredicate = BuildPredicate(*ast.WherePredicate, builder, "WHERE-clause");
@@ -305,6 +308,10 @@ void PrepareQuery(
             }
         }
 
+        if (!mergeVersionedRows) {
+            keyPrefix = 0;
+        }
+
         touchedKeyColumns.resize(keyPrefix);
         for (int index : touchedKeyColumns) {
             if (index >= 0) {
@@ -354,6 +361,7 @@ void PrepareQuery(
         bool canOmitOrderBy = CanOmitOrderBy(0, orderClause->OrderItems, query->GetKeyColumns());
         if (!canOmitOrderBy) {
             query->OrderClause = std::move(orderClause);
+            query->ScanOrder = EScanOrder::Unordered;
         }
 
         bool canReverseScanForOrderBy = false;
@@ -368,8 +376,13 @@ void PrepareQuery(
         }
 
         if (canReverseScanForOrderBy) {
-            query->IsReverseScan = true;
+            query->ScanOrder = EScanOrder::Reversed;
         }
+    } else if (!ast.Limit) {
+        // COMPAT(sabdenovch): For queries with LIMIT the scan order is resolved
+        // in PreparePlanFragmentImpl, after the group clause (including aggregate
+        // items), the limit clause and the group-by push-down are final.
+        query->ScanOrder = EScanOrder::Unordered;
     }
 
     if (ast.SelectExprs) {
@@ -385,8 +398,6 @@ void PrepareQuery(
         // Select all columns.
         builder->PopulateAllColumns();
     }
-
-    DropLimitClauseWhenGroupByOne(query);
 
     builder->Finish();
 }
@@ -420,7 +431,7 @@ public:
 
     void OnDoubleScalar(double value) override
     {
-        Builder_->AppendFormat("%lf", value);
+        Builder_->AppendString(NAst::FormatLiteralValue(value));
     }
 
     void OnBooleanScalar(bool value) override
@@ -1538,22 +1549,21 @@ void ValidateOrderByOffsetAndLimit(const NAst::TQuery& queryAst)
     }
 
     i64 offset = queryAst.Offset.value_or(0);
-    i64 limit = queryAst.Limit.value_or(UnorderedReadHint);
     if (offset < 0) {
         THROW_ERROR_EXCEPTION("Negative OFFSET is forbidden")
             .With("offset", offset);
     }
 
-    if (limit < 0) {
+    if (queryAst.Limit && *queryAst.Limit < 0) {
         THROW_ERROR_EXCEPTION("Negative LIMIT is forbidden")
-            .With("limit", limit);
+            .With("limit", *queryAst.Limit);
     }
 
     THROW_ERROR_EXCEPTION_IF(
-        offset > std::numeric_limits<i64>::max() - limit,
+        queryAst.Limit && offset > std::numeric_limits<i64>::max() - *queryAst.Limit,
         "Sum of offset %v and limit %v overflows i64",
         offset,
-        limit);
+        *queryAst.Limit);
 }
 
 void ValidateHaving(const NAst::TQuery& queryAst, bool hasOrderBy)
@@ -1714,7 +1724,9 @@ TPlanFragmentPtr PreparePlanFragmentImpl(
     });
 
     std::vector<TJoinClausePtr> joinClauses;
-    size_t commonKeyPrefix = std::numeric_limits<size_t>::max();
+    size_t commonKeyPrefix = options.MergeVersionedRows
+        ? std::numeric_limits<size_t>::max()
+        : 0;
     for (const auto& join : queryAst.Joins) {
         Visit(join,
             [&] (const NAst::TJoin& tableJoin) {
@@ -1741,7 +1753,7 @@ TPlanFragmentPtr PreparePlanFragmentImpl(
             });
     }
 
-    PrepareQuery(query, queryAst, builder.get());
+    PrepareQuery(query, queryAst, builder.get(), options.MergeVersionedRows);
 
     // Why after PrepareQuery? GetTableSchema is called inside PrepareQuery?
     query->JoinClauses.assign(joinClauses.begin(), joinClauses.end());
@@ -1763,19 +1775,38 @@ TPlanFragmentPtr PreparePlanFragmentImpl(
     ValidateHaving(queryAst, /*hasOrderBy*/ query->OrderClause != nullptr);
 
     if (queryAst.Limit) {
-        query->Limit = *queryAst.Limit;
+        query->Limit = queryAst.Limit;
     }
 
     if (queryAst.Offset) {
         query->Offset = *queryAst.Offset;
     }
 
+    DropLimitClauseWhenGroupByOne(query);
+
     TryPushDownGroupBy(query, queryAst, Logger);
+
+    // COMPAT(sabdenovch): Group by with limit may be processed in unordered fashion
+    // only if the group clause cannot be processed in order. Resolve it here, where
+    // the group clause (including aggregate items), the limit clause and the
+    // group-by push-down are final.
+    if (!query->OrderClause && query->Limit &&
+        options.AllowUnorderedGroupByWithLimit &&
+        query->GroupClause &&
+        !query->GroupClause->AllAggregatesAreFirst() &&
+        query->GroupClause->CommonPrefixWithPrimaryKey == 0)
+    {
+        query->ScanOrder = EScanOrder::Unordered;
+    }
 
     auto readSchema = query->GetReadSchema();
 
     if (fragment->SubqueryFragment) {
         EliminateRedundantProjections(fragment->SubqueryFragment->Query, *readSchema);
+    } else if (fragment->UnionAllQuery) {
+        for (const auto& subqueryFragment : fragment->UnionAllQuery->SubqueryFragments) {
+            EliminateRedundantProjections(subqueryFragment->Query, *readSchema);
+        }
     }
 
     auto queryFingerprint = InferName(query, {.OmitValues = true});

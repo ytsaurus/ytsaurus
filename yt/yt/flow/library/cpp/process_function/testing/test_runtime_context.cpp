@@ -26,9 +26,38 @@ using namespace NYTree;
 
 namespace {
 
+class TTestRuntimeContext
+    : public TComputationRuntimeContext
+{
+public:
+    TTestRuntimeContext(
+        TComputationSpecPtr spec,
+        TComputationStreamSpecStoragePtr streamSpecs,
+        TTableSchemaPtr keySchema,
+        IPayloadConverterCachePtr converterCache,
+        NDistributedThrottler::IJobThrottlerFactoryPtr throttlerFactory,
+        std::optional<TSystemTimestamp> outputSystemTimestamp)
+        : TComputationRuntimeContext(
+            std::move(spec),
+            std::move(streamSpecs),
+            std::move(keySchema),
+            std::move(converterCache),
+            std::move(throttlerFactory))
+        , OutputSystemTimestamp_(outputSystemTimestamp)
+    { }
+
+    std::optional<TSystemTimestamp> GetConfiguredOutputSystemTimestamp() const
+    {
+        return OutputSystemTimestamp_;
+    }
+
+private:
+    const std::optional<TSystemTimestamp> OutputSystemTimestamp_;
+};
+
 //! Hands out unlimited throttlers so tests never block on quota.
 class TUnlimitedThrottlerFactory
-    : public NDistributedThrottler::IDistributedThrottlerFactory
+    : public NDistributedThrottler::IJobThrottlerFactory
 {
 public:
     IThroughputThrottlerPtr GetClientOrThrow(std::string_view /*throttlerName*/) override
@@ -45,9 +74,6 @@ public:
     { }
 
     void SetQuotaClasses(THashMap<NDistributedThrottler::TThrottlerId, NDistributedThrottler::TQuotaClassId> /*quotaClassIds*/) override
-    { }
-
-    void Reconfigure(THashMap<NDistributedThrottler::TThrottlerId, TDynamicThrottlerSpecPtr> /*throttlers*/) override
     { }
 };
 
@@ -69,6 +95,12 @@ TWatermarkStatePtr MakeWatermarkState(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::optional<TSystemTimestamp> GetConfiguredTestOutputSystemTimestamp(const IRuntimeContextPtr& context)
+{
+    const auto* testContext = dynamic_cast<TTestRuntimeContext*>(context.Get());
+    return testContext ? testContext->GetConfiguredOutputSystemTimestamp() : std::nullopt;
+}
+
 TTestRuntimeContextBuilder& TTestRuntimeContextBuilder::RegisterStream(
     const TStreamId& streamId,
     TTableSchemaPtr schema)
@@ -88,6 +120,12 @@ TTestRuntimeContextBuilder& TTestRuntimeContextBuilder::SetWatermark(const TStre
 TTestRuntimeContextBuilder& TTestRuntimeContextBuilder::SetCurrentTimestamp(TSystemTimestamp value)
 {
     CurrentTimestamp_ = value;
+    return *this;
+}
+
+TTestRuntimeContextBuilder& TTestRuntimeContextBuilder::SetOutputSystemTimestamp(TSystemTimestamp value)
+{
+    OutputSystemTimestamp_ = value;
     return *this;
 }
 
@@ -154,13 +192,18 @@ IRuntimeContextPtr TTestRuntimeContextBuilder::Build() const
         "name one via SetProcessingFunction");
 
     // Reuse the production runtime context so tests track production behavior exactly.
-    auto context = New<TComputationRuntimeContext>(
+    auto context = New<TTestRuntimeContext>(
         std::move(spec),
         std::move(streamSpecs),
         std::move(keySchema),
         std::move(converterCache),
-        New<TUnlimitedThrottlerFactory>());
+        New<TUnlimitedThrottlerFactory>(),
+        OutputSystemTimestamp_);
     context->RefreshEpochState(MakeWatermarkState(Watermarks_, CurrentTimestamp_), DynamicParametersNode_, EpochUniqueSeqNo_);
+    if (OutputSystemTimestamp_) {
+        context->SetOutputSystemTimestampProvider(*OutputSystemTimestamp_);
+    }
+
     return context;
 }
 

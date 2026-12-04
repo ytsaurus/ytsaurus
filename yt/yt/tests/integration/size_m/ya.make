@@ -1,5 +1,7 @@
 PY3TEST()
 
+SET(YT_SIZE_TESTS_BUNDLE yes)
+
 ENV(YT_TEST_FILTER=MEDIUM)
 
 SET(YT_SPLIT_FACTOR 125)
@@ -29,7 +31,7 @@ ELSEIF (SANITIZER_TYPE)
 ELSE()
     REQUIREMENTS(
         cpu:16
-        ram:14
+        ram:20
     )
 ENDIF()
 

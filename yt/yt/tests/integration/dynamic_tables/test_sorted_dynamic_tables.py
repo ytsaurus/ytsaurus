@@ -1,4 +1,4 @@
-from yt_dynamic_tables_base import DynamicTablesBase, SmoothMovementHelper
+from yt_dynamic_tables_base import DynamicTablesBase, SmoothMovementHelper, map_in_parallel
 
 from yt_env_setup import parametrize_external, with_portals_dir
 
@@ -576,6 +576,27 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
         sync_mount_table("//tmp/t")
 
     @authors("ponasenko-rs")
+    def test_serialization_state_leak_with_exclusive_locks_on_per_row_enabled(self):
+        sync_create_cells(1)
+
+        create_dynamic_table(
+            "//tmp/t",
+            schema=[
+                {"name": "key", "type": "int64", "sort_order": "ascending"},
+                {"name": "a", "type": "int64", "lock": "la"},
+            ],
+            serialization_type="per_row")
+        sync_mount_table("//tmp/t")
+
+        tx = start_transaction(type="tablet")
+        insert_rows("//tmp/t", [{"key": 0, "a": 0}], update=True, tx=tx)
+        commit_transaction(tx)
+
+        tablet_id = get("//tmp/t/@tablets/0/tablet_id")
+        orchid = self._find_tablet_orchid(get_tablet_leader_address(tablet_id), tablet_id)
+        assert len(orchid["serialization_state_keys_sample"]) == 0
+
+    @authors("ponasenko-rs")
     @pytest.mark.parametrize("key_count", [1, 10, 5000])
     def test_per_row_sequencer_with_shared_write_locks(self, key_count):
         sync_create_cells(1)
@@ -957,6 +978,7 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
 
     @authors("savrus")
     @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
+    @pytest.mark.timeout(120)
     def test_stress_tablet_readers(self, optimize_for):
         sync_create_cells(1)
         self._create_simple_table(
@@ -969,29 +991,41 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
         items = 100
 
         def verify():
-            expected = [{"key": key, "value": values[key]} for key in list(values.keys())]
-            actual = select_rows("* from [//tmp/t]")
-            assert_items_equal(actual, expected)
-
+            expected_rows = [{"key": key, "value": value} for key, value in values.items()]
             keys = list(values.keys())[::2]
             for i in range(len(keys)):
                 if i % 3 == 0:
                     j = (i * 34567) % len(keys)
                     keys[i], keys[j] = keys[j], keys[i]
 
-            expected = [{"key": key, "value": values[key]} for key in keys]
+            expected_key_rows = [{"key": key, "value": values[key]} for key in keys]
+            sampled_keys = sample(range(1, items), 30)
+            expected_sampled_rows = [{"key": key, "value": values[key]} if key in values else None for key in sampled_keys]
 
-            if len(keys) > 0:
-                actual = select_rows("* from [//tmp/t] where key in (%s)" % ",".join([str(key) for key in keys]))
-                assert_items_equal(actual, expected)
+            def verify_scan():
+                actual = select_rows("* from [//tmp/t]")
+                assert_items_equal(actual, expected_rows)
 
-            actual = lookup_rows("//tmp/t", [{"key": key} for key in keys])
-            assert actual == expected
+            def verify_key_filter():
+                if len(keys) > 0:
+                    actual = select_rows("* from [//tmp/t] where key in (%s)" % ",".join([str(key) for key in keys]))
+                    assert_items_equal(actual, expected_key_rows)
 
-            keys = sample(range(1, items), 30)
-            expected = [{"key": key, "value": values[key]} if key in values else None for key in keys]
-            actual = lookup_rows("//tmp/t", [{"key": key} for key in keys], keep_missing_rows=True)
-            assert actual == expected
+            def verify_lookup():
+                actual = lookup_rows("//tmp/t", [{"key": key} for key in keys])
+                assert actual == expected_key_rows
+
+            def verify_keep_missing_rows():
+                actual = lookup_rows("//tmp/t", [{"key": key} for key in sampled_keys], keep_missing_rows=True)
+                assert actual == expected_sampled_rows
+
+            # Concurrent checks share pending metadata requests.
+            map_in_parallel(lambda check: check(), [
+                verify_scan,
+                verify_key_filter,
+                verify_lookup,
+                verify_keep_missing_rows,
+            ])
 
         verify()
 
@@ -1789,8 +1823,9 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
         with pytest.raises(YtError, match="Cell {} has no assigned peers".format(cell_id)):
             lookup_rows("//tmp/t", [{"key": 1}])
 
-    @authors("gryzlov-ad")
-    def test_watermark_basic(self):
+    @authors("gryzlov-ad", "sabdenovch")
+    @pytest.mark.parametrize("merger", ["watermark", "new"])
+    def test_watermark_basic(self, merger):
         sync_create_cells(1)
         schema = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
@@ -1804,7 +1839,7 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
                 "max_data_ttl": 0,
                 "min_data_versions": 0,
                 "max_data_versions": 0,
-                "row_merger_type": "watermark",
+                "row_merger_type": merger,
                 "auto_compaction_period": 1,
             },
         )
@@ -1839,8 +1874,9 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
 
         wait(lambda: select_rows(query) == [empty_watermark_row])
 
-    @authors("gryzlov-ad")
-    def test_watermark_wrong_schema(self):
+    @authors("gryzlov-ad", "sabdenovch")
+    @pytest.mark.parametrize("merger", ["watermark", "new"])
+    def test_watermark_wrong_schema(self, merger):
         sync_create_cells(1)
         schema = [
             {"name": "key", "type": "int64", "sort_order": "ascending"},
@@ -1855,7 +1891,7 @@ class TestSortedDynamicTables(TestSortedDynamicTablesBase):
                 "max_data_ttl": 5000,
                 "min_data_versions": 0,
                 "max_data_versions": 1,
-                "row_merger_type": "watermark",
+                "row_merger_type": merger,
                 "auto_compaction_period": 1,
                 "merge_rows_on_flush": True,
             },

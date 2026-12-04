@@ -41,6 +41,7 @@ ELSE()
 ENDIF()
 
 PEERDIR(
+    yt/python/yt/cli
     yt/python/yt/wrapper
     yt/python/yt/wrapper/testlib
     yt/python/yt/testlib
@@ -77,9 +78,10 @@ ELSE()
     )
 ENDIF()
 
-# To use fresh `ytserver-all` in tests user `YT_RECIPE_BUILD_FROM_SOURCE` flag.
+# To use fresh `ytserver-all` in tests use `YT_RECIPE_BUILD_FROM_SOURCE` flag.
 # F.e.: `ya make -r -ttt -j 16 $A/yt/python/yt/wrapper/tests/ -F '*test_add_remove_member*' -DYT_RECIPE_BUILD_FROM_SOURCE=yes  -P -s`
-SET(YT_RECIPE_BUILD_FROM_SOURCE NO)
+# or uncomment this
+# SET(YT_RECIPE_BUILD_FROM_SOURCE yes)
 
 DEPENDS(
     yt/packages/latest
@@ -109,6 +111,9 @@ EXPLICIT_DATA()
 
 IF (NOT OPENSOURCE)
     DATA(
+        # Root filesystem and system layers for the Porto fixtures.
+        sbr://14047309096
+
         # Used for tests with gdb.
         # Directory with cpp_bin_core_crash binary, create it locally and upload with:
         # ya upload ... --ttl=inf
@@ -176,6 +181,7 @@ TEST_SRCS(
     test_dynamic_table_commands.py
     test_errors.py
     test_file_commands.py
+    test_flow_commands.py
     test_fuse.py
     test_ipython.py
     test_job_commands.py

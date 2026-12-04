@@ -37,7 +37,8 @@ public:
         const TDuration metricsCollectionInterval,
         const NLogging::TLogger logger,
         const NProfiling::TProfiler profiler,
-        const IStatusProfilerPtr& statusProfiler);
+        const IStatusProfilerPtr& statusProfiler,
+        TCompanionExecutionConfigPtr companionConfig);
 
     //! Starts auto-restartable companion process.
     void Start();
@@ -65,6 +66,12 @@ protected:
     //! Implementation would be specific for each language and runtime: Java, Python, etc.
     //! This method should not call process::Spawn() method inside.
     virtual TIntrusivePtr<TProcessBase> CreateProcessIncarnation(const TCompanionExecutionConfigPtr& config) = 0;
+
+    //! Creates a process with inherited and extra environment variables and the current execution config.
+    static TIntrusivePtr<TProcessBase> CreateProcessWithEnvironment(
+        const std::string& executable,
+        const THashMap<std::string, std::string>& extraEnvironment,
+        const TCompanionExecutionConfigPtr& config);
 
     //! Checks if the companion process is available.
     //! Default implementation uses CompanionInfo endpoint.

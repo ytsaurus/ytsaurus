@@ -176,11 +176,12 @@ public:
 
     const NJobAgent::TArtifactStatistics& GetArtifactStatistics() const;
 
+    bool HasJobProxyStatistics() const;
     NYson::TYsonString GetStatistics() const;
-    NYson::TYsonString GetStatisticsForHeartbeat(bool omitDataStatisticsFromYson) const;
+    NYson::TYsonString GetStatisticsForHeartbeat(NControllerAgent::EJobStatisticsWireFlags wireFlags) const;
     void FillStatisticsForHeartbeat(
         TNonNullPtr<NControllerAgent::NProto::TJobStatus> status,
-        bool omitDataStatisticsFromYson) const;
+        NControllerAgent::EJobStatisticsWireFlags wireFlags) const;
     NChunkClient::NProto::TDataStatistics GetTotalInputDataStatistics() const;
     std::vector<NChunkClient::NProto::TDataStatistics> GetOutputDataStatistics() const;
 
@@ -288,6 +289,9 @@ public:
 
     bool HasUserJobSpec() const noexcept;
 
+    //! Requires the filesystem description to be configured from the job spec.
+    bool HasRootVolumeLayers() const;
+
 private:
     DECLARE_THREAD_AFFINITY_SLOT(JobThread);
 
@@ -346,6 +350,8 @@ private:
     std::optional<NJobAgent::TJobProfile> JobProxyPeakMemoryProfile_;
     NControllerAgent::TCoreInfos CoreInfos_;
 
+    bool FailRequested_ = false;
+
     bool InterruptionRequested_ = false;
     NConcurrency::TDelayedExecutorCookie InterruptionTimeoutCookie_;
     TInstant InterruptionDeadline_;
@@ -354,6 +360,8 @@ private:
 
     NYson::TYsonString StatisticsYson_ = NYson::TYsonString(TStringBuf("{}"));
     NYson::TYsonString StatisticsWithoutDataYson_ = NYson::TYsonString(TStringBuf("{}"));
+    mutable NYson::TYsonString CompactStatisticsYson_;
+    mutable NYson::TYsonString CompactStatisticsWithoutDataYson_;
     bool HasJobProxyStatistics_ = false;
     //! Data statistics included in the full StatisticsYson_.
     //! Output statistics cover the first FullYsonOutputTableCount_ tables.

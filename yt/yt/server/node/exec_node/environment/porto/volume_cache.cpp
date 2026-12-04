@@ -48,6 +48,8 @@
 
 #include <library/cpp/yt/cpu_clock/clock.h>
 
+#include <library/cpp/yt/misc/variant.h>
+
 namespace NYT::NExecNode {
 
 using namespace NChunkClient;
@@ -73,8 +75,6 @@ static constexpr auto ProfilingPeriod = TDuration::Seconds(1);
 
 namespace {
 
-//! Checks whether the insertion cookie has already resolved to a value inserted by
-//! another insertion, i.e. the artifact is already in the cache.
 template <class TValue>
 bool IsAlreadyInCache(const TFuture<TValue>& value)
 {
@@ -225,12 +225,12 @@ TFuture<TSquashFSVolumePtr> TSquashFSVolumeCache::DownloadAndPrepareVolume(
         .With("CypressPath", artifactKey.data_source().path());
 
     auto downloadCpuStart = GetCpuInstant();
-    auto cacheEventType = ECacheEventType::Miss;
-    return ArtifactCache_->DownloadArtifact(artifactKey, downloadContext, &cacheEventType)
+    auto cacheEventState = New<TCacheEventState>();
+    return ArtifactCache_->DownloadArtifact(artifactKey, downloadContext, cacheEventState)
         .Apply(BIND([=, this, this_ = MakeStrong(this)] (const IVolumeArtifactPtr& artifact) {
             auto downloadCpuDuration = GetCpuInstant() - downloadCpuStart;
 
-            ReportLayerFetch(downloadContext, cacheEventType, downloadCpuDuration, artifactKey);
+            ReportLayerFetch(downloadContext, cacheEventState->CacheEventType, downloadCpuDuration, artifactKey);
 
             auto tagSet = TVolumeProfilerCounters::MakeTagSet(
                 /*volume type*/ "squashfs",
@@ -385,6 +385,7 @@ TFuture<IVolumePtr> TNbdVolumeFactory::GetOrCreateVolume(
 
 TFuture<IVolumePtr> TNbdVolumeFactory::CreateVolume(
     TGuid tag,
+    const TVolumePreparationContext& context,
     TPrepareRWNbdVolumeOptions options)
 {
     ValidatePrepareRWNbdVolumeOptions(options);
@@ -397,39 +398,13 @@ TFuture<IVolumePtr> TNbdVolumeFactory::CreateVolume(
     // NB. RW NBD volumes are not cached.
     YT_TLOG_DEBUG("Creating RW NBD volume");
 
-    auto volumeFuture = PrepareRWChunkNbdSession(options)
-        .Apply(BIND(
-            [
-                tag,
-                Logger,
-                options,
-                this,
-                this_ = MakeStrong(this)
-            ] (const TErrorOr<std::optional<std::tuple<NRpc::IChannelPtr, TSessionId>>>& rspOrError) mutable {
-                THROW_ERROR_EXCEPTION_IF_FAILED(rspOrError);
-
-                auto& chunkOptions = GetOrCrash<TChunkNbdVolumeOptions>(options.BackendOptions);
-
-                const auto& response = rspOrError.Value();
-                if (!response) {
-                    THROW_ERROR_EXCEPTION("Could not find suitable data node to host NBD disk")
-                        .With("medium_index", chunkOptions.Spec.MediumIndex)
-                        .With("size", options.DeviceSize)
-                        .With("filesystem_type", options.FilesystemType);
-                }
-
-                const auto& [channel, sessionId] = *response;
-                chunkOptions.DataNodeChannel = channel;
-                chunkOptions.SessionId = sessionId;
-
-                YT_TLOG_DEBUG("Prepared NBD session")
-                    .With("SessionId", sessionId)
-                    .With("MediumIndex", chunkOptions.Spec.MediumIndex)
-                    .With("Size", options.DeviceSize)
-                    .With("FilesystemType", options.FilesystemType);
-
-                return PrepareRWChunkNbdVolume(tag, options);
-            })).As<IVolumePtr>();
+    auto volumeFuture = Visit(options.BackendOptions,
+        [&] (const TChunkNbdVolumeOptions& /*chunkOptions*/) {
+            return OpenSessionAndPrepareRWChunkNbdVolume(tag, options);
+        },
+        [&] (const TJournalNbdVolumeOptions& /*journalOptions*/) {
+            return PrepareRWJournalNbdVolume(tag, context, options);
+        });
 
     return volumeFuture
         .Apply(BIND(
@@ -464,7 +439,7 @@ static TNbdVolumeFactory::TVolumeFactory MakeVolumeFactory()
 {
     return BIND(
         [] (
-            NProfiling::TTagSet tagSet,
+            TTagSet tagSet,
             TVolumeMeta volumeMeta,
             TLayerLocationPtr layerLocation,
             std::string nbdDeviceId,
@@ -808,6 +783,48 @@ TFuture<IBlockDevicePtr> TNbdVolumeFactory::CreateRWChunkNbdDevice(
     return InitializeNbdDevice(device, Logger);
 }
 
+TFuture<IVolumePtr> TNbdVolumeFactory::OpenSessionAndPrepareRWChunkNbdVolume(
+    TGuid tag,
+    TPrepareRWNbdVolumeOptions options)
+{
+    auto Logger = ExecNodeLogger()
+        .WithTag("Tag", tag)
+        .WithTag("JobId", options.JobId)
+        .WithTag("DeviceId", options.DeviceId)
+        .WithTag("Type", "RW");
+
+    return PrepareRWChunkNbdSession(options)
+        .Apply(BIND(
+            [
+                tag,
+                Logger,
+                options,
+                this,
+                this_ = MakeStrong(this)
+            ] (const std::optional<std::tuple<NRpc::IChannelPtr, TSessionId>>& response) mutable {
+                auto& chunkOptions = GetOrCrash<TChunkNbdVolumeOptions>(options.BackendOptions);
+
+                if (!response) {
+                    THROW_ERROR_EXCEPTION("Could not find suitable data node to host NBD disk")
+                        .With("medium_index", chunkOptions.Spec.MediumIndex)
+                        .With("size", options.DeviceSize)
+                        .With("filesystem_type", options.FilesystemType);
+                }
+
+                const auto& [channel, sessionId] = *response;
+                chunkOptions.DataNodeChannel = channel;
+                chunkOptions.SessionId = sessionId;
+
+                YT_TLOG_DEBUG("Prepared NBD session")
+                    .With("SessionId", sessionId)
+                    .With("MediumIndex", chunkOptions.Spec.MediumIndex)
+                    .With("Size", options.DeviceSize)
+                    .With("FilesystemType", options.FilesystemType);
+
+                return PrepareRWChunkNbdVolume(tag, options);
+            })).As<IVolumePtr>();
+}
+
 TFuture<IVolumePtr> TNbdVolumeFactory::PrepareRWChunkNbdVolume(
     TGuid tag,
     TPrepareRWNbdVolumeOptions options)
@@ -829,6 +846,43 @@ TFuture<IVolumePtr> TNbdVolumeFactory::PrepareRWChunkNbdVolume(
     auto tagSet = TTagSet({{"type", "nbd"}});
 
     auto deviceFuture = CreateRWChunkNbdDevice(tag, std::move(options));
+
+    return PrepareNbdVolume(
+        Logger,
+        tag,
+        tagSet,
+        std::move(deviceFuture),
+        TCreateNbdVolumeOptions{
+            .JobId = jobId,
+            .DeviceId = deviceId,
+            .FilesystemType = ToString(filesystemType),
+            .IsReadOnly = false,
+        },
+        MakeVolumeFactory<TRWNbdVolume>());
+}
+
+TFuture<IVolumePtr> TNbdVolumeFactory::PrepareRWJournalNbdVolume(
+    TGuid tag,
+    const TVolumePreparationContext& context,
+    TPrepareRWNbdVolumeOptions options)
+{
+    const auto jobId = options.JobId;
+    const auto deviceId = options.DeviceId;
+    const auto filesystemType = options.FilesystemType;
+    const auto& journalOptions = GetOrCrash<TJournalNbdVolumeOptions>(options.BackendOptions);
+
+    auto Logger = ExecNodeLogger()
+        .WithTag("Tag", tag)
+        .WithTag("JobId", options.JobId)
+        .WithTag("DeviceId", options.DeviceId)
+        .WithTag("Type", "RW")
+        .WithTag("VolumeSize", journalOptions.Spec.DeviceSize)
+        .WithTag("VolumeMediumName", journalOptions.Spec.MediumName)
+        .WithTag("VolumeFilesystemType", options.FilesystemType);
+
+    auto tagSet = TTagSet({{"type", "nbd"}});
+
+    auto deviceFuture = CreateRWJournalNbdDevice(tag, context, std::move(options));
 
     return PrepareNbdVolume(
         Logger,
@@ -1389,13 +1443,13 @@ TFuture<TLayerPtr> TLayerCache::DownloadAndImportLayer(
         .With("HasTargetLocation", static_cast<bool>(location));
 
     auto downloadCpuStart = GetCpuInstant();
-    auto cacheEventType = ECacheEventType::Miss;
-    return ArtifactCache_->DownloadArtifact(artifactKey, downloadContext, &cacheEventType)
+    auto cacheEventState = New<TCacheEventState>();
+    return ArtifactCache_->DownloadArtifact(artifactKey, downloadContext, cacheEventState)
         .Apply(BIND([=, this, this_ = MakeStrong(this)] (const IVolumeArtifactPtr& artifactChunk) mutable {
             auto downloadCpuDuration = GetCpuInstant() - downloadCpuStart;
             YT_TLOG_DEBUG("Layer artifact loaded, starting import");
 
-            ReportLayerFetch(downloadContext, cacheEventType, downloadCpuDuration, artifactKey);
+            ReportLayerFetch(downloadContext, cacheEventState->CacheEventType, downloadCpuDuration, artifactKey);
 
             // NB(psushin): we limit number of concurrently imported layers, since this is heavy operation
             // which may delay light operations performed in the same IO thread pool inside Porto daemon.

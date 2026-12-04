@@ -1,3 +1,4 @@
+#include <yt/yt/flow/library/cpp/worker/config.h>
 #include <yt/yt/flow/library/cpp/worker/job_tracker.h>
 
 #include <yt/yt/flow/library/cpp/common/spec.h>
@@ -6,8 +7,42 @@
 
 #include <yt/yt/core/test_framework/framework.h>
 
+#include <yt/yt/core/yson/string.h>
+
+#include <yt/yt/core/ytree/convert.h>
+
 namespace NYT::NFlow::NWorker {
 namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TWorkerStateCacheConfigTest, PreservesDefaultShardCounts)
+{
+    auto config = New<TWorkerConfig>();
+
+    EXPECT_EQ(config->StateCache->UncompressedCacheShardCount, 16);
+    EXPECT_EQ(config->StateCache->CompressedCacheShardCount, 16);
+}
+
+TEST(TWorkerStateCacheConfigTest, AcceptsShardCountsForEachLayer)
+{
+    auto config = NYTree::ConvertTo<TWorkerConfigPtr>(NYson::TYsonStringBuf(
+        "{state_cache={uncompressed_cache_shard_count=64;compressed_cache_shard_count=128;};}"));
+
+    EXPECT_EQ(config->StateCache->UncompressedCacheShardCount, 64);
+    EXPECT_EQ(config->StateCache->CompressedCacheShardCount, 128);
+}
+
+TEST(TWorkerStateCacheConfigTest, RejectsInvalidShardCounts)
+{
+    for (auto yson : {
+            "{state_cache={uncompressed_cache_shard_count=0;};}",
+            "{state_cache={compressed_cache_shard_count=3;};}",
+            "{state_cache={uncompressed_cache_shard_count=-1;};}",
+         }) {
+        EXPECT_THROW_WITH_SUBSTRING(NYTree::ConvertTo<TWorkerConfigPtr>(NYson::TYsonStringBuf(yson)), "shard_count");
+    }
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -31,7 +31,7 @@ target_link_libraries(rng PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
 )

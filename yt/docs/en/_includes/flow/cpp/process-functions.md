@@ -1,5 +1,7 @@
 # Process function in {{product-name}} Flow (C++)
 
+Process functions can also run in a separate worker-managed process. See [Running C++ process functions in a companion](../../../flow/cpp/companion.md) for registration, build dependencies, resource access and worker wiring.
+
 ## Why you need it
 
 Implement new C++ user logic only as a process function. Direct inheritance from `TTransformComputation`, `TSwiftMapComputation`, `TSwiftOrderedSourceComputation`, or `TTransformOrderedSourceComputation` is a low-level API for framework and legacy maintenance, not an authoring model for new user computations. Such logic is tightly coupled with the `Computation` object, inherits dozens of protected methods, and can only be constructed from a fully built `TComputationContext`, so it’s nearly impossible to test in isolation with unit tests.
@@ -10,7 +12,7 @@ A process function moves your custom logic into a separate, lightweight object. 
 
 The process function isn’t run directly. Instead, a built-in `Computation` adapter executes it. You specify this adapter in the spec via the `computation_class_name` field (see [Registration](#registration)). The adapter gives the function the same environment as a regular `Computation`: the same spec, the same stores and states, and the same epoch-processing logic. That’s why a pipeline with a process function provides the same [processing guarantees](../../../flow/concepts/guarantees.md) (including exactly-once) as a manually written `Computation`.
 
-The adapter also defines the function’s execution mode. There are four built-in adapters:
+The adapter also defines the function’s execution mode. There are five built-in adapters:
 
 | `computation_class_name` | Mode |
 | --- | --- |
@@ -18,6 +20,7 @@ The adapter also defines the function’s execution mode. There are four built-i
 | `NYT::NFlow::TProcessFunctionSwiftMapComputation` | swift-map |
 | `NYT::NFlow::TProcessFunctionSourceComputation` | source |
 | `NYT::NFlow::TProcessFunctionTransformOrderedSourceComputation` | [ordered source with output materialization and state](../../../flow/cpp/computation.md#ttransformorderedsourcecomputation) |
+| `NYT::NFlow::TSwiftStableBatchSourceComputation` | [ordered source with stable batches](#stable-batch-aggregation) |
 
 You can run the same function under different adapters without rebuilding the binary.
 
@@ -78,11 +81,15 @@ classDiagram
 - `IKeyedBatchProcessFunction` — processes by key using group-by, for keyed modes (swift map and transform). The worker groups the epoch’s input by key and calls `ProcessKey` for each key:
     - `ProcessKey(input, output, context)` — handles all input for a single key (messages, timers, and visits together). It’s no-op by default. Override it when your logic relies on the entire key batch at once (for example, to reconcile messages and timers via the key’s shared state).
 - `ISyncProcessFunction` — an optional mix-in for functions that commit side effects in a separate sync phase at the end of the epoch. You inherit it in addition to the granularity interface:
-    - `Sync(transaction, context)` — commits side effects in the `transaction`. The `context` gives access to runtime accessors. You must implement this method. It’s called only by a `Computation` adapter that has a sync phase — among the built-in adapters, that’s `TProcessFunctionComputation` (transform) and `TProcessFunctionTransformOrderedSourceComputation` (ordered source). The spec validation checks this match: you can’t attach a function with `Sync` to a `Computation` without a sync phase.
+    - `Sync(transaction, context)` — commits side effects in the `transaction`. The `context` gives access to runtime accessors. You must implement this method. It’s called only by a `Computation` adapter that has a sync phase — among the built-in adapters, that’s `TProcessFunctionComputation` (transform) and `TProcessFunctionTransformOrderedSourceComputation` (ordered source), and `TSwiftStableBatchSourceComputation`. The spec validation checks this match: you can’t attach a function with `Sync` to a `Computation` without a sync phase.
 
 In `Process` (`IBatchProcessFunction`) and `ProcessKey`, the `output` doesn’t have parent messages set — you must set them yourself via `output->SetParents(...)`. In the element-wise methods of `IProcessFunction` (`ProcessMessage`, `ProcessTimer`, `ProcessVisit`), they’re already set for the corresponding entity.
 
 The `Distribute` field in `TAddMessageOptions` mirrors the `OutputCollector` semantics in `Computation`: for source, a message with `Distribute = false` isn’t published but is still considered when evaluating the [watermark](../../../flow/concepts/glossary.md#timestamps-and-watermarks); for other `Computation` types, such a message is simply discarded.
+
+### Saving failed messages {#failed-messages}
+
+See [Saving failed messages](../../../flow/concepts/failed-messages.md).
 
 ### Message ID suffixes in Swift {#message-id-suffixes}
 
@@ -115,6 +122,37 @@ A process function is `TRefCounted`, so you must always create it via `New<...>(
 
 {% endnote %}
 
+### Aggregating a source read {#stable-batch-aggregation}
+
+The `NYT::NFlow::TSwiftStableBatchSourceComputation` adapter passes the function each read from the source whole, in one call, and a replay after a restart reads exactly the same groups (see [Swift](../../../flow/concepts/swift.md#swift-stable-batch-source)). So the function can aggregate the messages of a read by key and emit one message per key: the load of a hot key on its consumer drops, and exactly-once is kept. `IBatchProcessFunction` fits best. Set the parents of each aggregate through `SetParents`: the message IDs of a key then keep their order from group to group and survive a removal of data from the head of the source. Iterate over the keys in a deterministic order:
+
+```cpp
+class TAggregateByKey
+    : public IBatchProcessFunction
+{
+public:
+    void Process(
+        const IInputContextPtr& input,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        // An ordered container keeps the output order deterministic.
+        std::map<ui64, std::vector<TInputMessageConstPtr>> messagesByKey;
+        for (const auto& message : input->GetMessages()) {
+            messagesByKey[GetColumnValue<ui64>(message, "key")].push_back(message);
+        }
+        for (const auto& [key, messages] : messagesByKey) {
+            auto builder = context->MakeOutputMessageBuilder();
+            builder.Payload().SetValue(MakeUnversionedUint64Value(key), "key");
+            builder.Payload().SetValue(MakeUnversionedInt64Value(std::ssize(messages)), "count");
+            output->SetParents(messages, {}, {})->AddMessage(builder.Finish());
+        }
+    }
+};
+```
+
+`IProcessFunction` (one output per message) and `IKeyedBatchProcessFunction` are supported too: source messages have one key, the partition key, so `ProcessKey` gets the whole read. A function with `ISyncProcessFunction` can persist side effects in the same epoch transaction as the read group metadata. Replaying a committed group can repeat `Process` and `Sync`. When `Process` runs, it receives the saved output system timestamp. `Sync` can run without a preceding `Process` call in that epoch, for example when `skip_if_expression` filters out every input. User writes must handle replay, for example by upserting with a stable key or deduplicating repeated appends. For a full example, see [tests/swift_stable_batch_source]({{source-root}}/yt/yt/flow/tests/swift_stable_batch_source).
+
 ## IRuntimeContext
 
 `context` (of type `IRuntimeContext`, `common/runtime_context.h`) is an interface that collects everything a `Computation` usually reads from `this`:
@@ -122,6 +160,7 @@ A process function is `TRefCounted`, so you must always create it via `New<...>(
 | Method | Description |
 | --- | --- |
 | `GetWatermark(streamId)` / `GetInputEventWatermark()` | Event-time [watermarks](../../../flow/concepts/glossary.md#timestamps-and-watermarks) |
+| `GetOutputSystemTimestamp()` | Common `SystemTimestamp` of the current call's output messages; see below |
 | `GetSpec()` / `GetStreamSpecs()` / `GetKeySchema()` | Spec and stream schemas |
 | `MakeOutputMessageBuilder(streamId)` | Output message builder |
 | `ConvertToOutputMessage(message, streamId)` | Converts a message to the output stream’s schema |
@@ -130,6 +169,22 @@ A process function is `TRefCounted`, so you must always create it via `New<...>(
 | `MakeTimer(key, streamId, trigger, event)` | Creates a [timer](../../../flow/concepts/glossary.md#timer) |
 | `GetThrottlerOrThrow(throttlerId)` | Gets a distributed throttler |
 | `TryGetThrottler(throttlerId)` | Same, but returns `nullptr` if the throttler is not declared |
+
+`GetOutputSystemTimestamp()` is available during `Process` in transform mode, Swift stable batch source mode, and transform ordered source mode without `read_delays`. It returns the timestamp that the framework assigns to all outputs of that call, including on replay. In Swift stable batch source mode, the getter waits only if timestamp generation has not completed. User processing overlaps generation until the getter is called or the framework assigns timestamps to outputs. Other modes, companion execution, `Sync`, and access after `Process` returns throw an exception. `GetCurrentTimestamp()` retains its meaning: the controller's current timestamp, which can differ from the output timestamp.
+
+In a function graph, the getter exposes the host computation's output timestamp; metadata on internal graph streams follows the graph's existing rules. 
+
+A function can remember this timestamp during `Process` and persist its records in `Sync`. To collect those records using a system GC watermark, remove only records with a timestamp strictly below the watermark; delivering that watermark to a custom table must be arranged separately.
+
+### Measuring part of an epoch {#epoch-part-tracing}
+
+When a C++ process function runs inside a worker computation, `GetComputationTracer()` returns that computation’s tracer. You can access it during initialization and message processing, including in prefixed initialization contexts and graph nodes. If you wrap a context, forward `GetComputationTracer()` to the underlying context so the function can use its tracer. The C++ companion, the static table export sink, and standalone test contexts return `nullptr` by default.
+
+To measure an operation in a synchronous handler, include `yt/yt/flow/library/cpp/common/computation_tracer.h` and `yt/yt/core/tracing/trace_context.h` and call `CreateEpochPartTraceContext` on the tracer. Pass the returned context to an `NTracing::TTraceContextGuard` and keep the guard alive for the duration of the operation. Start and finish the measurement on the computation’s serialized invoker within the same active epoch. When the tracer is absent, process the input as usual.
+
+Choose a stable part name. The `epoch_part_times` field in the computation status reports the wall time accumulated under that name, in seconds. Older contributions decay exponentially, so the value decreases while the part is idle.
+
+The [`NodeSharesHostComputationTracer` test]({{source-root}}/yt/yt/flow/library/cpp/process_function/unittests/graph_ut.cpp) shows how a graph node records an epoch part that the hosting computation can see.
 
 ## States
 
@@ -253,11 +308,28 @@ Each node has its own parameters, typed as described in [Parameters](#parameters
 - A node sees the watermarks of all pipeline streams. For an internal stream or a local timer ID, the event watermark is the minimum over the computation inputs and timers it derives from, and `GetInputEventWatermark()` covers the inputs of the node. A timer emits messages with the current system timestamp, so the system watermark of an internal stream covers only the computation inputs it derives from. As a result, an `event_time` timer that watches an internal stream waits for the pending timers of the upstream nodes, while a `system_time` timer does not.
 - Nodes share the computation and partition IDs. Transform nodes also share the epoch commit and sequence number. Swift does not publish an epoch sequence number, so `GetEpochUniqueSeqNo()` is unavailable in its nodes. A function that derives external identifiers from shared context values must add a node-specific part, such as `IRuntimeInitContext::GetPrefix()`.
 
+A node can read external state through `TJoinedStateKeyClient` when the joiner is declared in the computation's `external_state_joiners` with `auto_preload = %false`. For a node named `enrich` calling `InitExternalStateClient(client, "/reference")`, declare the joiner as `/functions/enrich/reference`: a leading `/` in the client name is also appended to the node prefix.
+
+```yson
+external_state_joiners = {
+    "/functions/enrich/reference" = {
+        external_state_joiner_class_name = "NYT::NFlow::TSimpleExternalStateJoiner";
+        auto_preload = %false;
+        join_on = {
+            key_schema_override = [{name = "offer_id"; type = "string"; required = %true;}];
+        };
+        parameters = {path = "//home/project/reference";};
+    };
+};
+```
+
+When keys become known after parsing, the batch function collects them in a `THashSet<TKey>`, waits for `client.PreloadKeyStates(keys)`, and then reads `client.GetState(key)`. Supply keys in the joiner's schema; they may differ from the graph message keys. One preload call can load all unique keys of the node for the epoch. The computation resets loaded states at the epoch boundary; caching across epochs follows the joiner's settings. The external table can change on replay, so source and Swift nodes must still preserve the required output keys, identities, and parent lineage.
+
 ### Execution {#function-graph-execution}
 
 Nodes run once per epoch in topological order; independent nodes run in the order of their IDs. A node that reads several streams receives the input messages of the computation first and then the outputs of other nodes in that order. As between computations, do not rely on the relative order of messages from different streams. Messages between nodes stay in memory until the end of the epoch and have no separate limit: if nodes multiply messages, reduce the input batch of the computation with `max_rows_per_batch` and `max_bytes_per_batch`.
 
-Source connectors, key visitors, companions, external state managers, joined state clients, nested graphs, and functions implementing `ISyncProcessFunction` are not supported inside a graph; keep them in separate computations. Node state and timers are persisted by the hosting computation without a user `Sync` hook.
+Source connectors, key visitors, companions, external state managers, internal-state joined clients, nested graphs, and functions implementing `ISyncProcessFunction` are not supported inside a graph; keep them in separate computations. Node state and timers are persisted by the hosting computation without a user `Sync` hook.
 
 ### Message IDs and retries {#function-graph-message-ids}
 
@@ -311,6 +383,8 @@ The `library/cpp/process_function/testing` library provides a ready-made set of 
 - `entity_builders.h` — `MakeTestMessage`, `MakeTestRawMessage`, `MakeTestTimer`, `MakeTestVisit`.
 - `TProcessFunctionGraphTestHarness` — runs a [process function graph](#function-graph-testing) across epochs.
 - `TProcessFunctionTestHarness` — runs the function across epochs like a worker does: it wraps the function as batch (via `WrapAsBatch`, so per-element, whole-batch, and per-key forms all work the same way, and timers and visits are dispatched alongside messages), calls `Init` once, and for each `RunEpoch(...)` it preloads the state, processes the input, executes the end-of-epoch `Sync` for `ISyncProcessFunction`, and commits the state. You can access the last epoch’s messages and timers via `GetMessages()` / `GetTimers()`.
+
+`GetFailedMessages()` on `TRecordingOutputCollector` and `TProcessFunctionTestHarness` returns the inputs captured by `AddFailedMessage()`, together with their errors. The harness returns only the failures from the most recent epoch.
 
 The umbrella header `process_function/testing/unittest.h` includes all the listed utilities; in a test, you only need to include it instead of the individual harness headers.
 

@@ -32,7 +32,7 @@ target_compile_options(yt-flow-tests-test_compact_output_store PRIVATE
 target_link_libraries(yt-flow-tests-test_compact_output_store PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

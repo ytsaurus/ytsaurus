@@ -1,6 +1,7 @@
 from yt_commands import (create, authors, print_debug, write_table)
 
 from base import ClickHouseTestBase, Clique, enable_sequoia
+from helpers import get_breakpoint_node, release_breakpoint, wait_breakpoint
 
 from yt.common import YtError, wait
 
@@ -11,11 +12,12 @@ import pprint
 
 
 class TestQueryRegistry(ClickHouseTestBase):
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     def test_query_registry(self):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        write_table("//tmp/t", [{"a": 0}])
-        with Clique(1, config_patch={"yt": {"process_list_snapshot_update_period": 100}}) as clique:
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t", [{"a": 0}])
+        config_patch = {"yt": {"query_registry": {"process_list_snapshot_update_period": 100}}}
+        with Clique(1, config_patch=config_patch) as clique:
             monitoring_port = clique.get_active_instances()[0].attributes["monitoring_port"]
 
             def check_query_registry():
@@ -39,14 +41,21 @@ class TestQueryRegistry(ClickHouseTestBase):
                     return False
                 return True
 
-            t = clique.make_async_query('select sleep(3) from "//tmp/t"')
-            wait(lambda: check_query_registry())
-            t.join()
+            settings = {
+                "chyt.testing.source_generate_call_breakpoint": get_breakpoint_node("query_registry"),
+            }
+            t = clique.make_async_query(f'select * from "{self.tmp_path}/t"', settings=settings)
+            wait_breakpoint("query_registry")
+            try:
+                wait(check_query_registry)
+            finally:
+                release_breakpoint("query_registry")
+                t.join()
 
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     def test_codicils(self):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "string"}]})
-        write_table("//tmp/t", [{"a": "foo"}])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "string"}]})
+        write_table(f"{self.tmp_path}/t", [{"a": "foo"}])
 
         # Normal footprint at start of clique should around 0.5 GiB - 1.5 GiB.
         oom_allocation_size = 2 * 1024 ** 3
@@ -57,7 +66,7 @@ class TestQueryRegistry(ClickHouseTestBase):
             with pytest.raises(YtError):
                 clique.__enter__()
                 clique.make_query(
-                    "select sleep(3) from `//tmp/t` settings chyt.testing.subquery_allocation_size = {}".format(
+                    f"select sleep(3) from `{self.tmp_path}/t` settings chyt.testing.subquery_allocation_size = {{}}".format(
                         allocation_size
                     ),
                     verbose=False,
@@ -71,7 +80,7 @@ class TestQueryRegistry(ClickHouseTestBase):
             print_debug("Checking config_patch={} for no error".format(config_patch))
             with Clique(1, config_patch=config_patch) as clique:
                 assert clique.make_query(
-                    "select sleep(3) from `//tmp/t` settings chyt.testing.subquery_allocation_size = {}".format(
+                    f"select sleep(3) from `{self.tmp_path}/t` settings chyt.testing.subquery_allocation_size = {{}}".format(
                         allocation_size
                     ),
                     verbose=False,
@@ -108,7 +117,7 @@ class TestQueryRegistry(ClickHouseTestBase):
             completed_job_count=1,
         )
 
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     @pytest.mark.skipif(True, reason="temporarily broken")
     def test_datalens_header(self):
         with Clique(1) as clique:

@@ -13,6 +13,10 @@
 
 #include <yt/yt/server/lib/tablet_server/public.h>
 
+#include <yt/yt/client/tablet_client/index_info.h>
+
+#include <yt/yt/core/phoenix/type_decl.h>
+
 #include <library/cpp/yt/memory/ref_counted.h>
 
 namespace NYT::NTableServer {
@@ -27,9 +31,12 @@ struct TStatisticsUpdateRequest
     bool UpdateAccessTime = false;
     bool UseNativeContentRevisionCas = false;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
-
     TStatisticsUpdateRequest& operator|=(const TStatisticsUpdateRequest& rhs);
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TStatisticsUpdateRequest, 0x91953ffa);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -163,6 +170,21 @@ struct ITableManager
         std::optional<NTableClient::TColumnNameToConstraintMap> constraints) = 0;
 
     // Secondary index management.
+    struct TSecondaryIndexParameters
+    {
+        ESecondaryIndexKind Kind;
+        TTableId TableId;
+        TTableId IndexTableId;
+        std::optional<std::string> Predicate;
+        std::optional<NTabletClient::TUnfoldedColumns> UnfoldedColumns;
+        NTableClient::TTableSchemaPtr EvaluatedColumnsSchema;
+    };
+
+    virtual TSecondaryIndex* ValidateAndCreateSecondaryIndex(
+        NObjectClient::TObjectId hintId,
+        NYTree::IAttributeDictionary* attributes) = 0;
+    virtual TSecondaryIndexParameters GetAndRemoveSecondaryIndexParameters(
+        NYTree::IAttributeDictionary* attributes) = 0;
     virtual std::pair<TTableNode*, TTableNode*> ValidateSecondaryIndexCreationAndGetTables(
         ESecondaryIndexKind kind,
         TTableId tableId,
@@ -171,15 +193,16 @@ struct ITableManager
         const std::optional<NTabletClient::TUnfoldedColumns>& unfoldedColumns,
         const NTableClient::TTableSchemaPtr& evaluatedColumnsSchema,
         bool skipIsAlreadyIndexCheck = false) = 0;
+    virtual TSecondaryIndex* CreateRawSecondaryIndexObject(TSecondaryIndexId hintId) = 0;
     virtual TSecondaryIndex* CreateSecondaryIndex(
         NObjectClient::TObjectId hintId,
-        ESecondaryIndexKind type,
+        ESecondaryIndexKind kind,
         TTableNode* table,
         TTableNode* indexTable,
         TTableId indexTableId,
         std::optional<std::string> predicate,
         std::optional<NTabletClient::TUnfoldedColumns> unfoldedColumns,
-        NTableClient::TTableSchemaPtr evaluatedColumns) noexcept = 0;
+        NTableClient::TTableSchemaPtr evaluatedColumnsSchema) noexcept = 0;
 
     // Table collocation management.
     virtual TTableCollocation* CreateTableCollocation(

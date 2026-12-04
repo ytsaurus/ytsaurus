@@ -127,11 +127,15 @@ class TestJobStatisticsWireArchive(_TestGetJobBase):
 
     @authors("pogorelov")
     @pytest.mark.parametrize("omit_data_statistics_from_yson", [False, True])
-    def test_data_statistics_in_archive(self, omit_data_statistics_from_yson):
+    @pytest.mark.parametrize("compact_job_statistics", [False, True])
+    def test_data_statistics_in_archive(
+        self, omit_data_statistics_from_yson, compact_job_statistics,
+    ):
         update_nodes_dynamic_config({
             "exec_node": {
                 "controller_agent_connector": {
                     "omit_data_statistics_from_yson": omit_data_statistics_from_yson,
+                    "compact_job_statistics": compact_job_statistics,
                 },
                 "job_controller": {
                     "job_common": {"statistics_output_table_count_limit": 1},
@@ -190,9 +194,15 @@ class TestJobStatisticsWireArchive(_TestGetJobBase):
         wait_no_assert(check_controller_statistics)
 
     @authors("pogorelov")
-    def test_vanilla_statistics_have_no_input(self):
+    @pytest.mark.parametrize("compact_job_statistics", [False, True])
+    def test_vanilla_statistics_have_no_input(self, compact_job_statistics):
         update_nodes_dynamic_config({
-            "exec_node": {"controller_agent_connector": {"omit_data_statistics_from_yson": True}},
+            "exec_node": {
+                "controller_agent_connector": {
+                    "omit_data_statistics_from_yson": True,
+                    "compact_job_statistics": compact_job_statistics,
+                },
+            },
         })
         op = run_test_vanilla(with_breakpoint("BREAKPOINT"))
         job_id = wait_breakpoint(op, job_count=1)[0]
@@ -471,23 +481,6 @@ class TestGetJob(_TestGetJobCommon):
         assert slave["collective_id"] == master["id"]
         assert slave["collective_member_rank"] == 1
 
-    @authors("omgronny")
-    def test_abort_vanished_jobs_in_archive(self):
-        op = run_test_vanilla(with_breakpoint("BREAKPOINT"))
-
-        (job_id,) = wait_breakpoint(op)
-
-        wait(lambda: get_job(op.id, job_id).get("controller_state") == "running")
-
-        with Restarter(self.Env, NODES_SERVICE):
-            pass
-
-        release_breakpoint()
-        op.track()
-
-        update_job_in_archive(op.id, job_id, {"transient_state": "running"})
-        wait(lambda: get_controller_state_from_archive(op.id, job_id) == "aborted")
-
     @authors("arkady-e1ppa")
     @pytest.mark.parametrize("use_get_job", [True, False])
     def test_job_preemption_info_in_archive(self, use_get_job):
@@ -722,6 +715,29 @@ class TestGetJob(_TestGetJobCommon):
             error = job.get("error")
             assert error is not None
             assert error["message"] == "Job aborted by controller agent"
+
+
+class TestGetJobVanishedJobs(_TestGetJobBase):
+    ENABLE_MULTIDAEMON = False
+    NUM_NODES = 4
+    DELTA_NODE_FLAVORS = [["data", "tablet"]] * 3 + [["exec"]]
+
+    @authors("omgronny")
+    def test_abort_vanished_jobs_in_archive(self):
+        op = run_test_vanilla(with_breakpoint("BREAKPOINT"))
+
+        (job_id,) = wait_breakpoint(op)
+
+        wait(lambda: get_job(op.id, job_id).get("controller_state") == "running")
+
+        with Restarter(self.Env, NODES_SERVICE, indexes=[3]):
+            pass
+
+        release_breakpoint()
+        op.track()
+
+        update_job_in_archive(op.id, job_id, {"transient_state": "running"})
+        wait(lambda: get_controller_state_from_archive(op.id, job_id) == "aborted")
 
 
 class TestGetJobStatisticsLz4(_TestGetJobCommon):

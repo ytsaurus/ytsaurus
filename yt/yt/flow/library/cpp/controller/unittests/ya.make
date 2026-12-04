@@ -11,10 +11,16 @@ SRCS(
     controller_ut.cpp
     dyntable_election_manager_ut.cpp
     flow_executor_ut.cpp
+    input_messages_watermark_ut.cpp
     job_manager_ut.cpp
+    lease_manager_ut.cpp
     lineage_aggregator_ut.cpp
+    idle_partition_ut.cpp
+    availability_groups_ut.cpp
+    late_data_partitions_ut.cpp
     partitioning_ut.cpp
     resource_balancer_ut.cpp
+    resource_instances_ut.cpp
     state_manager_ut.cpp
     stream_metrics_ut.cpp
     worker_coef_estimator_ut.cpp

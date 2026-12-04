@@ -30,6 +30,7 @@ target_link_libraries(cpp-companion-client PUBLIC
 )
 
 target_sources(cpp-companion-client PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/client/batch_codec.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/client/companion_client_detail.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/client/companion_model.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/companion/client/companion_proxy.cpp

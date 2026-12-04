@@ -96,5 +96,78 @@ TEST(TStateCodecTest, ParseKeepsNonEmptyPayload)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TCompanionBatchCodecTest, ChecksTotalSizeAndSlice)
+{
+    std::vector<TSharedRef> attachments;
+    NProto::NCompanion::TAttachmentSlice slice;
+    AddBatchAttachment(&attachments, &slice, TSharedRef::FromString(std::string("bytes")));
+
+    EXPECT_NO_THROW(ValidateCompanionBatchRpcSize(3, attachments, 8));
+    EXPECT_THROW_WITH_SUBSTRING(
+        ValidateCompanionBatchRpcSize(4, attachments, 8),
+        "exceeds its size limit (9 > 8 bytes)");
+
+    auto incompleteSlice = slice;
+    incompleteSlice.clear_attachment_index();
+    EXPECT_THROW_WITH_ERROR_CODE(GetBatchAttachment(attachments, incompleteSlice), NRpc::EErrorCode::ProtocolError);
+    incompleteSlice = slice;
+    incompleteSlice.clear_offset();
+    EXPECT_THROW_WITH_ERROR_CODE(GetBatchAttachment(attachments, incompleteSlice), NRpc::EErrorCode::ProtocolError);
+    incompleteSlice = slice;
+    incompleteSlice.clear_length();
+    EXPECT_THROW_WITH_ERROR_CODE(GetBatchAttachment(attachments, incompleteSlice), NRpc::EErrorCode::ProtocolError);
+
+    auto emptySlice = slice;
+    emptySlice.set_length(0);
+    EXPECT_TRUE(GetBatchAttachment(attachments, emptySlice).Empty());
+
+    slice.set_offset(1);
+    slice.set_length(2);
+    auto payload = GetBatchAttachment(attachments, slice);
+    EXPECT_EQ(std::string_view(payload.Begin(), payload.Size()), "yt");
+
+    slice.set_length(5);
+    EXPECT_THROW_WITH_SUBSTRING(
+        GetBatchAttachment(attachments, slice),
+        "attachment slice is out of range");
+
+    slice.set_attachment_index(1);
+    EXPECT_THROW_WITH_SUBSTRING(
+        GetBatchAttachment(attachments, slice),
+        "attachment index 1 is out of range");
+}
+
+TEST(TCompanionBatchCodecTest, SharesPreEncodedStateAndPreservesEmptyValue)
+{
+    auto payload = TSharedRef::FromString(std::string("value"));
+    auto state = TStateHolder<TSharedRef>{
+        .StateName = "external",
+        .StateItems = {
+            {.Key = MakeKey(ui64{1}), .State = payload},
+            {.Key = MakeKey(ui64{2}), .State = TSharedRef::MakeEmpty()},
+            {.Key = MakeKey(ui64{3}), .Reset = true},
+        },
+        .Format = EStateFormat::Proto,
+    };
+    NProto::NCompanion::TState protoState;
+    std::vector<TSharedRef> attachments;
+    SerializeStateHolder(&protoState, state, EStateDirection::Response, &attachments);
+
+    ASSERT_EQ(attachments.size(), 2u);
+    EXPECT_EQ(attachments[0].Begin(), payload.Begin());
+    ASSERT_TRUE(protoState.stateitems(0).has_state_attachment());
+    EXPECT_FALSE(protoState.stateitems(0).has_state());
+    EXPECT_FALSE(protoState.stateitems(2).has_state_attachment());
+
+    auto decoded = ParseStateHolder<TSharedRef>(protoState, EStateDirection::Response, &attachments);
+    ASSERT_EQ(decoded.StateItems.size(), 3u);
+    EXPECT_EQ(decoded.StateItems[0].State.Begin(), payload.Begin());
+    EXPECT_FALSE(decoded.StateItems[1].Reset);
+    EXPECT_TRUE(decoded.StateItems[1].State.Empty());
+    EXPECT_TRUE(decoded.StateItems[2].Reset);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace
 } // namespace NYT::NFlow::NCompanion

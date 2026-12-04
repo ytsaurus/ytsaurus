@@ -4,6 +4,11 @@
 
 #include <yt/yt/flow/library/cpp/common/resource_controller.h>
 
+#include <yt/yt/core/actions/cancelable_context.h>
+#include <yt/yt/core/actions/future.h>
+
+#include <library/cpp/yt/memory/new.h>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -19,7 +24,10 @@ public:
     TResourceControllerBase(TResourceControllerContextPtr context, TDynamicResourceControllerContextPtr dynamicContext);
     ~TResourceControllerBase() override;
 
+    const TCancelableContextPtr& GetCancelableContext() const override;
+
     void Init(IInitContextPtr initContext) final;
+    TFuture<void> GetPreparingFuture() final;
     TResourceRevisionPtr BuildTargetRevision() final;
     void CollectStatuses(
         const THashMap<std::string, TWorkerStatusPtr>& workerStatuses,
@@ -34,6 +42,8 @@ public:
     TDynamicResourceSpecPtr GetDynamicSpec() const;
 
 protected:
+    void OnReconfigureFail(const TError& error) override;
+
     virtual void DoInit(IInitContextPtr initContext);
     virtual NYTree::INodePtr DoBuildTargetRevisionSpec();
     virtual void DoCollectStatuses(
@@ -59,11 +69,13 @@ protected:
 private:
     class TFileProviderDiscovery;
 
+    const TCancelableContextPtr CancelableContext_ = New<TCancelableContext>();
     const TResourceControllerContextPtr Context_;
     TAtomicIntrusivePtr<TDynamicResourceControllerContext> DynamicContext_;
     const NYTree::TYsonStructPtr Parameters_;
     TAtomicIntrusivePtr<NYTree::TYsonStruct> DynamicParameters_;
     const TIntrusivePtr<TFileProviderDiscovery> FileProviderDiscovery_;
+    TResourceRevisionPtr TargetRevision_;
 
 protected:
     NLogging::TLogger Logger;

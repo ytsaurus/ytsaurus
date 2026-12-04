@@ -15,13 +15,21 @@
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/transaction.h>
 
+#include <yt/yt/client/object_client/public.h>
+
 #include <yt/yt/client/table_client/name_table.h>
 
+#include <yt/yt/client/transaction_client/public.h>
+
+#include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
 #include <yt/yt/core/misc/backoff_strategy.h>
+#include <yt/yt/core/misc/collection_helpers.h>
 
+#include <yt/yt/core/ytree/attributes.h>
 #include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/node.h>
 
 #include <algorithm>
 #include <limits>
@@ -205,8 +213,11 @@ TAsyncQueueWriter::TRequestLimiter::TRequestLimiter(i64 maxCount, i64 maxSize)
 
 void TAsyncQueueWriter::TRequestLimiter::Add(const TRequest& request)
 {
-    ++Count_;
-    Size_ += request.Row.GetSpaceUsed();
+    Count_ += std::ssize(request.Rows);
+
+    for (const auto& row : request.Rows) {
+        Size_ += row.GetSpaceUsed();
+    }
 }
 
 bool TAsyncQueueWriter::TRequestLimiter::IsFull() const
@@ -290,13 +301,25 @@ void TAsyncQueueWriter::Terminate()
 
 void TAsyncQueueWriter::Write(
     NTableClient::TUnversionedOwningRow row,
-    TMessageId messageId,
+    TMessageId lastMessageId,
     TClosure onWritten)
 {
+    TRows rows;
+    rows.push_back(std::move(row));
+    WriteRows(std::move(rows), std::move(lastMessageId), std::move(onWritten));
+}
+
+void TAsyncQueueWriter::WriteRows(
+    TRows rows,
+    TMessageId lastMessageId,
+    TClosure onWritten)
+{
+    YT_VERIFY(!rows.empty());
+
     Requests_->Enqueue(TRequest{
-        .Row = std::move(row),
+        .Rows = std::move(rows),
         .OnWritten = std::move(onWritten),
-        .MessageId = std::move(messageId),
+        .LastMessageId = std::move(lastMessageId),
     });
 }
 
@@ -364,6 +387,11 @@ TFuture<TMessageId> TAsyncQueueWriter::GetInitialMessageId() const
     }));
 }
 
+bool TAsyncQueueWriter::HasSingleCluster() const
+{
+    return std::ssize(Clusters_) == 1;
+}
+
 bool TAsyncQueueWriter::TryExecuteIteration(const std::string& producerId, std::vector<TRequest>* requests)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
@@ -379,17 +407,19 @@ bool TAsyncQueueWriter::TryExecuteIteration(const std::string& producerId, std::
         bool commitStarted = false;
         try {
             const auto& session = GetSession(&cluster, producerId);
-            ssize_t firstRowIndex = 0;
-            while (firstRowIndex < std::ssize(*requests) && (*requests)[firstRowIndex].MessageId <= cluster.LastMessageId) {
-                ++firstRowIndex;
+            ssize_t firstRequestIndex = 0;
+            while (firstRequestIndex < std::ssize(*requests) && (*requests)[firstRequestIndex].LastMessageId <= cluster.LastMessageId) {
+                ++firstRequestIndex;
             }
 
-            if (firstRowIndex < std::ssize(*requests)) {
+            if (firstRequestIndex < std::ssize(*requests)) {
                 auto buffer = New<NTableClient::TRowBuffer>();
                 std::vector<NTableClient::TUnversionedRow> rows;
-                rows.reserve(std::ssize(*requests) - firstRowIndex);
-                for (ssize_t index = firstRowIndex; index < std::ssize(*requests); ++index) {
-                    rows.push_back(buffer->CaptureRow((*requests)[index].Row));
+                rows.reserve(std::ssize(*requests) - firstRequestIndex);
+                for (ssize_t requestIndex = firstRequestIndex; requestIndex < std::ssize(*requests); ++requestIndex) {
+                    for (const auto& row : (*requests)[requestIndex].Rows) {
+                        rows.push_back(buffer->CaptureRow(row));
+                    }
                 }
                 auto transaction = NConcurrency::WaitFor(cluster.Client->StartTransaction(NTransactionClient::ETransactionType::Tablet))
                     .ValueOrThrow();
@@ -397,7 +427,7 @@ bool TAsyncQueueWriter::TryExecuteIteration(const std::string& producerId, std::
                 options.RequireSyncReplica = Parameters_->RequireSyncReplica;
                 options.SequenceNumber = NQueueClient::TQueueProducerSequenceNumber(cluster.PhysicalSequenceNumber.Underlying() + 1);
                 auto userMeta = New<TQueueProducerUserMeta>();
-                userMeta->LastMessageId = std::string(requests->back().MessageId.Underlying());
+                userMeta->LastMessageId = std::string(requests->back().LastMessageId.Underlying());
                 options.UserMeta = NYTree::ConvertToNode(userMeta);
                 auto pushResult = NConcurrency::WaitFor(transaction->PushQueueProducer(
                     Parameters_->ProducerPath,
@@ -412,13 +442,13 @@ bool TAsyncQueueWriter::TryExecuteIteration(const std::string& producerId, std::
                 NConcurrency::WaitFor(transaction->Commit())
                     .ThrowOnError();
                 cluster.PhysicalSequenceNumber = pushResult.LastSequenceNumber;
-                cluster.LastMessageId = requests->back().MessageId;
+                cluster.LastMessageId = requests->back().LastMessageId;
             }
 
             YT_TLOG_INFO("Asynchronously wrote messages to the queue")
                 .With("Cluster", cluster.Name)
                 .With("RequestCount", std::ssize(*requests))
-                .With("SkippedPrefixCount", firstRowIndex);
+                .With("SkippedPrefixCount", firstRequestIndex);
             ErrorState_->ClearError();
             written = true;
             break;
@@ -585,6 +615,7 @@ void TAsyncQueueSink::DoTerminate()
     CurrentEpoch_.clear();
     TerminateWriter();
     NameTable_.Reset();
+    TabletRouter_.Reset();
 }
 
 void TAsyncQueueSink::Init(IInitContextPtr initContext)
@@ -595,6 +626,20 @@ void TAsyncQueueSink::Init(IInitContextPtr initContext)
     }
     NameTable_ = GenerateNameTable();
     auto parameters = GetWriterParameters();
+    TabletIndexColumn_ = IsTabletRoutingEnabled(*GetRoutingParameters())
+        ? NameTable_->FindId(NTableClient::TabletIndexColumnName)
+        : std::nullopt;
+    TabletRouter_ = CreateTabletRouter(
+        *GetRoutingParameters(),
+        parameters->QueuePath,
+        parameters->UpdatePartitionCountPeriod,
+        GetContext()->StreamSpecStorage->GetSchema(*GetSpec()->InputStreamIds.begin()),
+        GetContext(),
+        Logger);
+    if (TabletRouter_) {
+        TabletRoutingErrorState_ = GetContext()->StatusProfiler->ErrorState("/tablet_routing");
+    }
+
     FlowMetaColumn_ = parameters->WriteFlowQueueMeta
         ? NameTable_->FindId(parameters->FlowQueueMetaColumn)
         : std::nullopt;
@@ -649,9 +694,15 @@ void TAsyncQueueSink::Commit()
 
 void TAsyncQueueSink::WriteMessages(std::vector<TPendingMessage> pending)
 {
+    std::optional<TMessageId> initialMessageId;
+    // A committed replay may route to a tablet removed by a queue shrink, so skip it before routing.
+    if (TabletRouter_ && !AtMostOnce_ && Writer_->HasSingleCluster()) {
+        initialMessageId = EnsureInitialMessageId();
+    }
+
     ssize_t sentCount = 0;
     for (auto& item : pending) {
-        if (!TryAdmitMessage(item)) {
+        if (!TryAdmitMessage(item, initialMessageId)) {
             continue;
         }
         auto row = BuildRow(item.Message);
@@ -685,6 +736,49 @@ void TAsyncQueueSink::WriteMessages(std::vector<TPendingMessage> pending)
             .With("UsedBytes", QueueSizeSemaphore_->GetUsed())
             .With("TotalBytes", QueueSizeSemaphore_->GetTotal());
     }
+}
+
+i64 TAsyncQueueSink::GetTabletIndex(const TOutputMessageConstPtr& message) const
+{
+    // Keep the router alive if termination resets it while startup or retry backoff yields.
+    auto router = TabletRouter_;
+    std::optional<TBackoffStrategy> backoffStrategy;
+    bool hadError = false;
+    while (true) {
+        try {
+            router->Start();
+            auto tabletIndex = router->GetTabletIndex(message->Payload);
+
+            if (hadError) {
+                TabletRoutingErrorState_->ClearError();
+            }
+
+            return tabletIndex;
+        } catch (const std::exception& ex) {
+            auto error = TError("Failed to evaluate queue tablet routing").With(TError(ex));
+            if (error.FindMatching(NYT::EErrorCode::Canceled)) {
+                throw;
+            }
+
+            TabletRoutingErrorState_->SetError(error);
+            hadError = true;
+
+            YT_TLOG_WARNING("Failed to evaluate queue tablet routing")
+                .With(error);
+        }
+
+        WaitBackoff(&backoffStrategy, GetDynamicWriterParameters()->BackoffDuration);
+    }
+}
+
+TMessageId TAsyncQueueSink::EnsureInitialMessageId()
+{
+    if (!InitialMessageId_) {
+        InitialMessageId_ = NConcurrency::WaitFor(Writer_->GetInitialMessageId())
+            .ValueOrThrow();
+        LastSeenMessageId_ = *InitialMessageId_;
+    }
+    return *InitialMessageId_;
 }
 
 bool TAsyncQueueSink::TryAdmitMessage(
@@ -725,6 +819,10 @@ NTableClient::TNameTablePtr TAsyncQueueSink::GenerateNameTable() const
     if (GetParameters()->WriteFlowQueueMeta) {
         nameTable->RegisterNameOrThrow(GetParameters()->FlowQueueMetaColumn);
     }
+
+    if (IsTabletRoutingEnabled(*GetRoutingParameters())) {
+        nameTable->RegisterNameOrThrow(NTableClient::TabletIndexColumnName);
+    }
     return nameTable;
 }
 
@@ -744,12 +842,24 @@ NTableClient::TUnversionedOwningRow TAsyncQueueSink::BuildRow(const TOutputMessa
         const auto serializedMeta = NYson::ConvertToYsonString(meta, NYson::EYsonFormat::Binary);
         builder.AddValue(NTableClient::MakeUnversionedAnyValue(serializedMeta.AsStringBuf(), *FlowMetaColumn_));
     }
+
+    if (TabletRouter_) {
+        builder.AddValue(NTableClient::MakeUnversionedInt64Value(
+            GetTabletIndex(message),
+            *TabletIndexColumn_));
+    }
+
     return builder.FinishRow();
 }
 
 TAsyncQueueWriterParametersBasePtr TAsyncQueueSink::GetWriterParameters() const
 {
     return DynamicPointerCast<TAsyncQueueWriterParametersBase>(GetParametersBase());
+}
+
+TQueueSinkTabletRoutingParametersPtr TAsyncQueueSink::GetRoutingParameters() const
+{
+    return DynamicPointerCast<TQueueSinkTabletRoutingParameters>(GetParametersBase());
 }
 
 TDynamicAsyncQueueWriterParametersPtr TAsyncQueueSink::GetDynamicWriterParameters() const
@@ -849,6 +959,44 @@ void TAsyncQueueSink::TerminateWriter()
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+TError CheckHeartbeatCommitOrdering(const NApi::IClientPtr& client, const NYPath::TYPath& path)
+{
+    try {
+        NApi::TGetNodeOptions options;
+        options.Attributes = {"type", "commit_ordering"};
+        auto node = NYTree::ConvertToNode(NConcurrency::WaitFor(client->GetNode(path, options))
+                .ValueOrThrow());
+        const auto& attributes = node->Attributes();
+        // Ordered replicas of a chaos replicated table are always strong; the table itself has no commit ordering.
+        if (attributes.Get<NObjectClient::EObjectType>("type") == NObjectClient::EObjectType::ChaosReplicatedTable) {
+            return {};
+        }
+
+        auto commitOrdering = attributes.Get<NTransactionClient::ECommitOrdering>("commit_ordering");
+        if (commitOrdering == NTransactionClient::ECommitOrdering::Weak) {
+            return TError(
+                "Queue heartbeats to %v with weak commit ordering are unreliable: heartbeats may overtake data rows",
+                path)
+                .With("commit_ordering", commitOrdering);
+        }
+
+        return {};
+    } catch (const std::exception& ex) {
+        return TError("Failed to check heartbeat commit ordering of queue %v", path)
+            .With(ex);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 TQueueSinkController::TQueueSinkController(
     TSinkControllerContextPtr context,
     TDynamicSinkControllerContextPtr dynamicContext)
@@ -867,6 +1015,7 @@ TQueueSinkController::TQueueSinkController(
         BIND(&TQueueSinkController::WriteFlowQueueMeta, MakeWeak(this)),
         NConcurrency::TPeriodicExecutorOptions::WithJitter(GetDynamicParameters()->FlowQueueMetaHeartbeatPeriod)))
     , WriteMetaErrorState_(GetContext()->StatusProfiler->ErrorState("write_meta"))
+    , HeartbeatOrderingErrorState_(GetContext()->StatusProfiler->ErrorState("/heartbeat_ordering"))
 {
     SubscribeReconfigured(BIND([this] (const TDynamicSinkControllerContextPtr& /*dynamicContext*/) {
         HeartbeatExecutor_->SetPeriod(this->GetDynamicParameters()->FlowQueueMetaHeartbeatPeriod);
@@ -898,6 +1047,7 @@ std::optional<i64> TQueueSinkController::GetReceiverChannelCount()
 
 void TQueueSinkController::WriteFlowQueueMeta()
 {
+    HeartbeatOrderingErrorState_->SetError(CheckHeartbeatCommitOrdering(Client_, GetParameters()->QueuePath.GetPath()));
     try {
         auto watermarkState = GetWatermarkState();
         if (!watermarkState) {
@@ -959,6 +1109,7 @@ TMultiClusterQueueSinkController::TMultiClusterQueueSinkController(
         BIND(&TMultiClusterQueueSinkController::WriteFlowQueueMeta, MakeWeak(this)),
         NConcurrency::TPeriodicExecutorOptions::WithJitter(GetDynamicParameters()->FlowQueueMetaHeartbeatPeriod)))
     , WriteMetaErrorState_(GetContext()->StatusProfiler->ErrorState("/write_meta"))
+    , HeartbeatOrderingErrorState_(GetContext()->StatusProfiler->ErrorState("/heartbeat_ordering"))
 {
     if (auto cluster = GetParameters()->QueuePath.GetCluster()) {
         ConstructByCluster(
@@ -995,6 +1146,10 @@ void TMultiClusterQueueSinkController::Init(IInitContextPtr initContext)
     for (const auto& [cluster, info] : InfoByCluster_) {
         info->Init(initContext->WithPrefix("queue_info_" + cluster));
     }
+
+    if (GetParameters()->WriteFlowQueueMeta) {
+        HeartbeatExecutor_->Start();
+    }
 }
 
 void TMultiClusterQueueSinkController::Sync()
@@ -1028,6 +1183,22 @@ std::optional<i64> TMultiClusterQueueSinkController::GetReceiverChannelCount()
 
 void TMultiClusterQueueSinkController::WriteFlowQueueMeta()
 {
+    TError orderingError;
+    for (const auto& [cluster, client] : ClientByCluster_) {
+        auto error = CheckHeartbeatCommitOrdering(client, GetParameters()->QueuePath.GetPath());
+        if (!error.IsOK()) {
+            if (orderingError.IsOK()) {
+                orderingError = TError("Queue heartbeat commit ordering is unsafe or could not be checked");
+            }
+
+            auto clusterError = std::move(error)
+                .With("cluster", cluster);
+            orderingError = std::move(orderingError)
+                .With(std::move(clusterError));
+        }
+    }
+
+    HeartbeatOrderingErrorState_->SetError(orderingError);
     try {
         auto watermarkState = GetWatermarkState();
         if (!watermarkState) {
@@ -1050,6 +1221,7 @@ void TMultiClusterQueueSinkController::WriteFlowQueueMeta()
         auto metaField = nameTable->RegisterNameOrThrow(GetParameters()->FlowQueueMetaColumn);
         auto tabletField = nameTable->RegisterNameOrThrow("$tablet_index");
 
+        std::vector<TError> clusterErrors;
         for (const auto& [cluster, info] : InfoByCluster_) {
             auto partitions = info->GetPartitionCount();
             if (!partitions) {
@@ -1058,22 +1230,35 @@ void TMultiClusterQueueSinkController::WriteFlowQueueMeta()
                 continue;
             }
 
-            auto iter = ClientByCluster_.find(cluster);
-            YT_VERIFY(iter != ClientByCluster_.end());
-            auto transaction = NConcurrency::WaitFor(iter->second->StartTransaction(NTransactionClient::ETransactionType::Tablet, NApi::TTransactionStartOptions())).ValueOrThrow();
+            // Clusters are independent: a failure on one must not block heartbeats on the others.
+            try {
+                const auto& client = GetOrCrash(ClientByCluster_, cluster);
 
-            auto buffer = New<NTableClient::TRowBuffer>();
-            std::vector<NTableClient::TUnversionedRow> rows;
-            for (int i = 0; i < *partitions; ++i) {
-                NTableClient::TUnversionedRowBuilder builder(2);
-                builder.AddValue(NTableClient::MakeUnversionedAnyValue(serializedMeta.AsStringBuf(), metaField));
-                builder.AddValue(NTableClient::MakeUnversionedInt64Value(i, tabletField));
-                rows.push_back(buffer->CaptureRow(builder.GetRow()));
+                auto transaction = NConcurrency::WaitFor(client->StartTransaction(NTransactionClient::ETransactionType::Tablet, NApi::TTransactionStartOptions()))
+                    .ValueOrThrow();
+
+                auto buffer = New<NTableClient::TRowBuffer>();
+                std::vector<NTableClient::TUnversionedRow> rows;
+                for (int i = 0; i < *partitions; ++i) {
+                    NTableClient::TUnversionedRowBuilder builder(2);
+                    builder.AddValue(NTableClient::MakeUnversionedAnyValue(serializedMeta.AsStringBuf(), metaField));
+                    builder.AddValue(NTableClient::MakeUnversionedInt64Value(i, tabletField));
+                    rows.push_back(buffer->CaptureRow(builder.GetRow()));
+                }
+                auto range = MakeSharedRange(std::move(rows), std::move(buffer));
+                transaction->WriteRows(GetParameters()->QueuePath.GetPath(), nameTable, std::move(range));
+                NConcurrency::WaitFor(transaction->Commit()).ValueOrThrow();
+            } catch (const std::exception& ex) {
+                clusterErrors.push_back(TError("Failed to write flow queue meta heartbeat to cluster %Qv", cluster)
+                        .With(ex));
             }
-            auto range = MakeSharedRange(std::move(rows), std::move(buffer));
-            transaction->WriteRows(GetParameters()->QueuePath.GetPath(), nameTable, std::move(range));
-            NConcurrency::WaitFor(transaction->Commit()).ValueOrThrow();
         }
+
+        if (!clusterErrors.empty()) {
+            THROW_ERROR TError("Failed to write flow queue meta heartbeat to some clusters")
+                .With(std::move(clusterErrors));
+        }
+
         WriteMetaErrorState_->ClearError();
     } catch (const std::exception& ex) {
         auto error = TError("Failed to write flow queue meta heartbeat").With(ex);

@@ -1,3 +1,6 @@
+#include <yt/yt/flow/library/cpp/common/unittests/mock/controller.h>
+#include <yt/yt/flow/library/cpp/common/unittests/mock/resource.h>
+
 #include <yt/yt/flow/library/cpp/common/computation.h>
 #include <yt/yt/flow/library/cpp/common/computation_controller.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
@@ -14,6 +17,9 @@
 
 #include <yt/yt/core/misc/collection_helpers.h>
 
+#include <yt/yt/core/ytree/ypath_client.h>
+
+#include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
 
 namespace NYT::NFlow {
@@ -31,6 +37,8 @@ struct TNullComputation
     : public IComputation
 {
     using TComputationController = TNullComputationController;
+
+    static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::PersistAfterEpoch;
 
     TNullComputation(
         TComputationContextPtr /*context*/,
@@ -57,7 +65,7 @@ struct TNullComputation
     TComputationStatusPtr GetStatus() override
     {
         auto status = New<TComputationStatus>();
-        status->PartitionStatus = GetEphemeralNodeFactory()->CreateMap();
+        status->PartitionStatus = New<TComputationPartitionStatus>();
         return status;
     }
 
@@ -80,48 +88,16 @@ struct TNullComputation
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TNullComputationController
-    : public IComputationController
+    : public TControllerMockBase<IComputationController>
 {
+    THashMap<TPartitionId, NYTree::IMapNodePtr> BuildDynamicPartitionSpec(const std::vector<TPartitionPtr>&) const override
+    {
+        return {};
+    }
+
     TNullComputationController(
         TComputationControllerContextPtr /*context*/,
         TDynamicComputationControllerContextPtr /*dynamicContext*/)
-    { }
-
-    double ComputePartitionWeight(const TPartitionId& /*partitionId*/, const TFlowViewPtr& /*flowView*/) override
-    {
-        return 1.0;
-    }
-
-    TProcessPartitionTraverseDataResultPtr ProcessPartitionTraverseData(
-        const THashMap<TPartitionId, TNodeTraverseDataPtr>& /*traverseData*/,
-        const TNodeTraverseDataPtr& /*currentTraverseData*/,
-        const TFlowViewPtr& /*flowView*/) override
-    {
-        return New<TProcessPartitionTraverseDataResult>();
-    }
-
-    TPartitioningTopology DescribePartitioningTopology() override
-    {
-        return {.Value = TPartitioningTopology::TRange{}};
-    }
-
-    TPartitioningDescription DescribePartitioning(
-        const TPartitioningStatus& /*status*/) override
-    {
-        return {
-            .Value = TPartitioningDescription::TRange{
-                .SinkTopologyVersion = TVersion(0),
-            },
-        };
-    }
-
-    void Init(IInitContextPtr /*initContext*/) override
-    { }
-
-    void Sync() override
-    { }
-
-    void Commit() override
     { }
 
     void UpdateWatermarkState(TWatermarkStatePtr /*watermarkState*/) override
@@ -143,36 +119,14 @@ YT_FLOW_DEFINE_COMPUTATION(TNullComputation);
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TNullSourceController
-    : public ISourceController
+    : public TControllerMockBase<ISourceController>
 {
     TNullSourceController(TSourceControllerContextPtr /*context*/, TDynamicSourceControllerContextPtr /*dynamicContext*/)
     { }
 
-    std::optional<THashMap<TKey, NYTree::IMapNodePtr>> ListKeys() override
+    std::optional<TSourceObservation> ObservePartitions(const THashSet<TKey>& /*ownedKeys*/) override
     {
-        return {};
-    }
-
-    std::string GetGroup(const TKey& /*key*/) override
-    {
-        return "default";
-    }
-
-    void Init(IInitContextPtr /*initContext*/) override
-    { }
-
-    void Sync() override
-    { }
-
-    void Commit() override
-    { }
-
-    void ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& /*statuses*/) override
-    { }
-
-    std::optional<TStreamTraverseDataPtr> GetFutureKeysStreamTraverseData() override
-    {
-        return {};
+        return std::nullopt;
     }
 
     TParametersPtr GetParametersBase() const override
@@ -258,18 +212,9 @@ YT_FLOW_DEFINE_SOURCE(TNullSource);
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TNullSinkController
-    : public ISinkController
+    : public TControllerMockBase<ISinkController>
 {
     TNullSinkController(TSinkControllerContextPtr /*context*/, TDynamicSinkControllerContextPtr /*dynamicContext*/)
-    { }
-
-    void Init(IInitContextPtr /*initContext*/) override
-    { }
-
-    void Sync() override
-    { }
-
-    void Commit() override
     { }
 
     void UpdateWatermarkState(TWatermarkStatePtr /*watermarkState*/) override
@@ -327,8 +272,87 @@ struct TNullSink
 
 YT_FLOW_DEFINE_SINK(TNullSink);
 
+TEST(TSpecTest, LargeLocalMessagesStayInTheProducerJob)
+{
+    auto spec = ConvertTo<TPipelineSpecPtr>(TYsonStringBuf(R"({
+        computations = {
+            producer = {
+                computation_class_name = "NYT::NFlow::TNullComputation";
+                max_local_message_byte_size = 67108864;
+                output_stream_ids = [out];
+                sinks = {local = {sink_class_name = "NYT::NFlow::TNullSink"; input_stream_ids = [out];};};
+            };
+        };
+        streams = {out = {schema = [];};};
+    })"));
+    EXPECT_NO_THROW(ValidatePipelineSpec(spec));
+    auto consumer = New<TComputationSpec>();
+    consumer->ComputationClassName = "NYT::NFlow::TNullComputation";
+    consumer->InputStreamIds.insert(TStreamId("out"));
+    spec->Computations.emplace(TComputationId("consumer"), consumer);
+    EXPECT_THROW_WITH_SUBSTRING(ValidatePipelineSpec(spec), "cannot be consumed");
+}
+
+TEST(TSpecTest, RangePartitioningPreconditions)
+{
+    auto spec = New<TComputationSpec>();
+    spec->GroupBySchema = New<NTableClient::TTableSchema>();
+    EXPECT_NO_THROW(spec->ValidateRangePartitioning());
+    spec->InputStreamIds.insert("input");
+    EXPECT_THROW_WITH_SUBSTRING(spec->ValidateRangePartitioning(), "non-empty group-by schema");
+
+    auto key = NTableClient::TColumnSchema("key", NTableClient::EValueType::String).SetRequired(true);
+    spec->GroupBySchema = New<NTableClient::TTableSchema>(std::vector{key});
+    EXPECT_THROW_WITH_SUBSTRING(spec->ValidateRangePartitioning(), "First column in GroupBySchema");
+    spec->ExperimentalEnableNonUintKey = true;
+    EXPECT_NO_THROW(spec->ValidateRangePartitioning());
+
+    for (const auto* expression : {"bigb_hash(x)", "x % 4"}) {
+        key.SetExpression(expression);
+        spec->GroupBySchema = New<NTableClient::TTableSchema>(std::vector{key});
+        EXPECT_THROW_WITH_SUBSTRING(spec->ValidateRangePartitioning(), "not allowed for usage in expression");
+    }
+}
+
+TEST(TSpecTest, ValidateInputOrdering)
+{
+    auto makeSpec = [] (TStringBuf inputOrdering) {
+        return ConvertTo<TPipelineSpecPtr>(TYsonString(Format(R"({
+            computations = {
+                producer = {
+                    computation_class_name = "NYT::NFlow::TNullComputation";
+                    output_stream_ids = [urgent; backfill];
+                };
+                consumer = {
+                    computation_class_name = "NYT::NFlow::TNullComputation";
+                    input_stream_ids = [urgent; backfill];
+                    input_ordering = %v;
+                };
+            };
+            streams = {urgent = {schema = [];}; backfill = {schema = [];};};
+        })",
+            inputOrdering)));
+    };
+
+    EXPECT_NO_THROW(ValidatePipelineSpec(makeSpec("{stream_priorities = {urgent = 15; backfill = -15;};}")));
+    EXPECT_NO_THROW(ValidatePipelineSpec(makeSpec("{stream_delays = {backfill = 3155760000000;};}")));
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        ValidatePipelineSpec(makeSpec("{stream_priorities = {unknown = 1;};}")),
+        "not an input stream");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ValidatePipelineSpec(makeSpec("{stream_priorities = {urgent = 16;};}")),
+        "out of range");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ValidatePipelineSpec(makeSpec("{stream_priorities = {backfill = -16;};}")),
+        "out of range");
+    EXPECT_THROW_WITH_SUBSTRING(
+        ValidatePipelineSpec(makeSpec("{stream_delays = {backfill = 3155760000001;};}")),
+        "exceeds the maximum");
+}
+
 struct TNullResource
-    : public IResource
+    : public TResourceMockBase
 {
     TNullResource(TResourceContextPtr /*context*/, TDynamicResourceContextPtr /*dynamicContext*/)
     { }
@@ -337,9 +361,6 @@ struct TNullResource
     {
         return OKFuture;
     }
-
-    void Reconfigure(const TDynamicResourceContextPtr& /*dynamicContext*/) override
-    { }
 
     TResourceRevisionState GetRevisionState() const override
     {
@@ -363,6 +384,34 @@ struct TNullResource
 };
 
 YT_FLOW_DEFINE_RESOURCE(TNullResource);
+
+struct TTypedResourceParameters
+    : public virtual TYsonStruct
+{
+    std::vector<std::string> Values;
+    int Count = 0;
+
+    REGISTER_YSON_STRUCT(TTypedResourceParameters);
+
+    static void Register(TRegistrar registrar)
+    {
+        registrar.Parameter("values", &TThis::Values)
+            .Default();
+        registrar.Parameter("count", &TThis::Count)
+            .Default(1)
+            .GreaterThan(0);
+    }
+};
+
+struct TTypedResource
+    : public TNullResource
+{
+    using TNullResource::TNullResource;
+
+    YT_FLOW_EXTEND_PARAMETERS(TTypedResourceParameters);
+};
+
+YT_FLOW_DEFINE_RESOURCE(TTypedResource);
 
 ////////////////////////////////////////////////////////////////////////////////
 // Fixtures for YT-path ownership validation.
@@ -1371,6 +1420,10 @@ TEST(TSpecValidateParseabilityTest, Simple)
 {
     auto pipelineSpecConfigString = TYsonString(TStringBuf(R""""(
         {
+            binary_version = old;
+            validate_binary_version = %true;
+            binary_checksum = old;
+            validate_binary_checksum = %true;
             computations = {
                 injector = {
                     computation_class_name = "NYT::NFlow::TNullComputation";
@@ -1539,7 +1592,7 @@ TEST(TSpecValidateParseabilityTest, Simple)
         "unrecognized_field_4");
 }
 
-TEST(TSpecValidateParseabilityTest, StaticResourceParametersStayOpaque)
+TEST(TSpecValidateParseabilityTest, StaticResourceParametersUnrecognized)
 {
     auto spec = ConvertTo<IMapNodePtr>(TYsonString(TStringBuf(R""""(
         {
@@ -1554,22 +1607,59 @@ TEST(TSpecValidateParseabilityTest, StaticResourceParametersStayOpaque)
         }
     )"""")));
 
-    EXPECT_TRUE(TRegistry::Get()->ValidatePipelineSpecParseability(spec).empty());
+    auto errors = TRegistry::Get()->ValidatePipelineSpecParseability(spec);
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("implementation_specific"));
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("resources"));
 }
 
-TEST(TSpecValidateParseabilityTest, StaticResourceClassesStayOpaque)
+TEST(TSpecValidateParseabilityTest, UnknownResourceAndFileProviderClasses)
 {
     auto spec = ConvertTo<IMapNodePtr>(TYsonString(TStringBuf(R""""(
         {
             resources = {
                 resource = {
                     resource_class_name = "application-specific-resource";
+                    file_providers = {model = {file_provider_class_name = "unknown-provider";};};
                 };
             };
         }
     )"""")));
 
+    auto errors = TRegistry::Get()->ValidatePipelineSpecParseability(spec);
+    ASSERT_EQ(errors.size(), 2u);
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("application-specific-resource"));
+    EXPECT_THAT(ToString(errors[1]), ::testing::HasSubstr("unknown-provider"));
+}
+
+TEST(TSpecValidateParseabilityTest, StaticResourceParameters)
+{
+    auto spec = ConvertTo<IMapNodePtr>(TYsonStringBuf(R"({
+        resources = {
+            resource = {
+                resource_class_name = "NYT::NFlow::TTypedResource";
+                parameters = {values = [a; b]; count = 2;};
+            };
+        };
+    })"));
+
     EXPECT_TRUE(TRegistry::Get()->ValidatePipelineSpecParseability(spec).empty());
+    EXPECT_NO_THROW(ValidatePipelineSpec(ConvertTo<TPipelineSpecPtr>(spec)));
+
+    SetNodeByYPath(spec, "/resources/resource/parameters/values", ConvertToNode(42));
+    auto errors = TRegistry::Get()->ValidatePipelineSpecParseability(spec);
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("static_pipeline_spec"));
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("/resources/resource/parameters/values"));
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("values"));
+    EXPECT_THROW_WITH_SUBSTRING(ValidatePipelineSpec(ConvertTo<TPipelineSpecPtr>(spec)), "values");
+
+    SetNodeByYPath(spec, "/resources/resource/parameters/values", ConvertToNode(std::vector<std::string>{}));
+    SetNodeByYPath(spec, "/resources/resource/parameters/count", ConvertToNode(0));
+    errors = TRegistry::Get()->ValidatePipelineSpecParseability(spec);
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_THAT(ToString(errors[0]), ::testing::HasSubstr("count"));
+    EXPECT_THROW_WITH_SUBSTRING(ValidatePipelineSpec(ConvertTo<TPipelineSpecPtr>(spec)), "count");
 }
 
 TEST(TSpecValidateParseabilityTest, DynamicSpecWithUnknownComputation)
@@ -1953,6 +2043,87 @@ TEST(TDynamicSpecTest, PreservesUnrecognizedFieldsOnRoundTrip)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TDynamicSpecTest, FailedMessagesThrottlerDefaultSurvivesCustomThrottlers)
+{
+    auto expectedThrottler = New<TDynamicThrottlerSpec>();
+    expectedThrottler->Limit = 100.0 / 60.0;
+    EXPECT_TRUE(New<TDynamicPipelineSpec>()->Throttlers.contains(FailedMessagesThrottlerId));
+    for (const auto yson : {"{}", "{throttlers={custom={limit=42;};};}"}) {
+        auto dynamicSpec = ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf(yson));
+        const auto& throttler = GetOrCrash(dynamicSpec->Throttlers, FailedMessagesThrottlerId);
+        EXPECT_TRUE(AreNodesEqual(ConvertToNode(throttler), ConvertToNode(expectedThrottler)));
+        auto roundTripped = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(dynamicSpec));
+        const auto& roundTrippedThrottler = GetOrCrash(roundTripped->Throttlers, FailedMessagesThrottlerId);
+        EXPECT_TRUE(AreNodesEqual(ConvertToNode(roundTrippedThrottler), ConvertToNode(expectedThrottler)));
+    }
+}
+
+TEST(TDynamicSpecTest, FailedMessagesThrottlerCanBeOverridden)
+{
+    auto dynamicSpec = ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf(
+        "{throttlers={failed_messages={limit=5;period=17000;request_period=7000;max_grant_amount=3;};};}"));
+    const auto& throttler = GetOrCrash(dynamicSpec->Throttlers, FailedMessagesThrottlerId);
+    EXPECT_DOUBLE_EQ(*throttler->Limit, 5.0);
+    EXPECT_EQ(throttler->Period, TDuration::Seconds(17));
+    EXPECT_EQ(throttler->RequestPeriod, TDuration::Seconds(7));
+    EXPECT_EQ(throttler->MaxGrantAmount, 3);
+}
+
+TEST(TDynamicSpecTest, FailedMessagesThrottlerPreservesDefaultsOnLimitOverride)
+{
+    auto dynamicSpec = ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf(
+        "{throttlers={failed_messages={limit=5;};};}"));
+    const auto& throttler = GetOrCrash(dynamicSpec->Throttlers, FailedMessagesThrottlerId);
+    auto expectedThrottler = New<TDynamicThrottlerSpec>();
+    expectedThrottler->Limit = 5.0;
+    EXPECT_TRUE(AreNodesEqual(ConvertToNode(throttler), ConvertToNode(expectedThrottler)));
+}
+
+TEST(TDynamicSpecTest, FailedMessagesThrottlerUsesRegularDefaultsForExplicitConfig)
+{
+    auto dynamicSpec = ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf(
+        "{throttlers={failed_messages={rpc_timeout=300000;retrying_channel={retry_attempts=7;};};};}"));
+    const auto& throttler = GetOrCrash(dynamicSpec->Throttlers, FailedMessagesThrottlerId);
+    auto expectedThrottler = New<TDynamicThrottlerSpec>();
+    expectedThrottler->RpcTimeout = TDuration::Minutes(5);
+    expectedThrottler->RetryingChannel->RetryAttempts = 7;
+    EXPECT_TRUE(AreNodesEqual(ConvertToNode(throttler), ConvertToNode(expectedThrottler)));
+}
+
+TEST(TDynamicSpecTest, FailedMessagesThrottlerKeepsLimitOnFieldUpdate)
+{
+    auto node = ConvertToNode(New<TDynamicPipelineSpec>());
+    SetNodeByYPath(node, "/throttlers/failed_messages/rpc_timeout", ConvertToNode(300000));
+    auto dynamicSpec = ConvertTo<TDynamicPipelineSpecPtr>(node);
+    const auto& throttler = GetOrCrash(dynamicSpec->Throttlers, FailedMessagesThrottlerId);
+    EXPECT_DOUBLE_EQ(*throttler->Limit, 100.0 / 60.0);
+    EXPECT_EQ(throttler->RpcTimeout, TDuration::Minutes(5));
+}
+
+TEST(TDynamicSpecTest, FailedMessagesThrottlerCanBeExplicitlyUnlimited)
+{
+    auto dynamicSpec = ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf(
+        "{throttlers={failed_messages={limit=#;};};}"));
+    const auto& throttler = GetOrCrash(dynamicSpec->Throttlers, FailedMessagesThrottlerId);
+    EXPECT_FALSE(throttler->Limit);
+    auto roundTripped = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(dynamicSpec));
+    const auto& roundTrippedThrottler = GetOrCrash(roundTripped->Throttlers, FailedMessagesThrottlerId);
+    EXPECT_FALSE(roundTrippedThrottler->Limit);
+}
+
+TEST(TDynamicSpecTest, FailedMessagesThrottlerSupportsClassWeightsAsLimit)
+{
+    auto dynamicSpec = ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf(
+        "{throttlers={failed_messages={use_class_weights_as_limit=%true;classes={a={weight=3;};};};};}"));
+    const auto& throttler = GetOrCrash(dynamicSpec->Throttlers, FailedMessagesThrottlerId);
+    EXPECT_FALSE(throttler->Limit);
+    EXPECT_EQ(throttler->GetEffectiveLimit(), 3.0);
+    auto roundTripped = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(dynamicSpec));
+    const auto& roundTrippedThrottler = GetOrCrash(roundTripped->Throttlers, FailedMessagesThrottlerId);
+    EXPECT_FALSE(roundTrippedThrottler->Limit);
+    EXPECT_EQ(roundTrippedThrottler->GetEffectiveLimit(), 3.0);
+}
+
 TEST(TDynamicSpecTest, ThrottlerIdsResolved)
 {
     TStringBuf dynamicSpecYson(R""""(
@@ -2292,6 +2463,12 @@ TEST(TDynamicSpecTest, ClientConfigEqualityIgnoresServerOnlyFields)
     });
 }
 
+TEST(TDynamicSpecTest, ThrottlerModeDefaultsToPrefetching)
+{
+    EXPECT_EQ(New<TDynamicThrottlerSpec>()->Mode, EThrottlerMode::Prefetching);
+    EXPECT_ANY_THROW(ConvertTo<TDynamicThrottlerSpecPtr>(TYsonStringBuf("{mode=unknown;}")));
+}
+
 TEST(TDynamicSpecTest, ClassWeightsAsLimitSumsDeclaredWeights)
 {
     auto spec = ConvertTo<TDynamicThrottlerSpecPtr>(TYsonStringBuf(R""""(
@@ -2560,6 +2737,15 @@ TEST(TSpecTest, KeyVisitorStreamsRequireUintFirstColumn)
         "Uint64 as the first column");
 }
 
+TEST(TSpecTest, TopologicalOrderIncludesIsolatedOutput)
+{
+    auto spec = New<TComputationSpec>();
+    spec->OutputStreamIds.insert("output");
+    spec->StreamsDependency["output"] = {};
+
+    EXPECT_EQ(BuildTopologicalStreamOrder(*spec), std::vector<TStreamId>{TStreamId("output")});
+}
+
 TEST(TSpecTest, KeyVisitorStreamsAreNotInAutoDependencyGraph)
 {
     TStringBuf specYson(R""""(
@@ -2660,6 +2846,13 @@ THashSet<TStreamId> UpstreamStreamsOf(const TPipelineSpecPtr& spec)
 TKeyVisitorStreamSpecPtr VisitStreamSpecOf(const TPipelineSpecPtr& spec)
 {
     return spec->Computations.at(TComputationId("c"))->KeyVisitorStreams.at(TStreamId("visit_iter"));
+}
+
+TEST(TSpecTest, KeyVisitorTimeFilterRejectsUnknownStreams)
+{
+    auto spec = MakeKeyVisitorUpstreamSpec(
+        "time_filter = {streams = [unknown];};");
+    EXPECT_THROW_WITH_SUBSTRING(ValidatePipelineSpec(spec), "not an input or source stream");
 }
 
 TEST(TSpecTest, KeyVisitorUpstreamStreamsDefaultToEveryInputAndSource)
@@ -3231,6 +3424,101 @@ TEST(TSpecYTPathOwnershipTest, UnsetEmbeddedExclusiveWritePathsOk)
     ValidatePipelineSpec(spec);
 }
 
+TPipelineSpecPtr MakeTwoManagersSpec(
+    TStringBuf firstManagerClassName,
+    TStringBuf firstPath,
+    TStringBuf secondManagerClassName,
+    TStringBuf secondPath)
+{
+    auto specYson = Format(R""""(
+        {
+            computations = {
+                c = {
+                    computation_class_name = "NYT::NFlow::TNullComputation";
+                    group_by_schema = [];
+                    external_state_managers = {
+                        "/m1" = {
+                            external_state_manager_class_name = "NYT::NFlow::%v";
+                            parameters = { path = %Qv; };
+                        };
+                        "/m2" = {
+                            external_state_manager_class_name = "NYT::NFlow::%v";
+                            parameters = { path = %Qv; };
+                        };
+                    };
+                };
+            };
+        }
+    )"""",
+        firstManagerClassName,
+        firstPath,
+        secondManagerClassName,
+        secondPath);
+    return ConvertTo<TPipelineSpecPtr>(TYsonStringBuf(specYson));
+}
+
+TEST(TSpecYTPathOwnershipTest, EmptyClusterNormalizedToPipelineCluster)
+{
+    auto spec = MakeTwoManagersSpec(
+        "TWritingExternalStateManager",
+        "//tmp/state",
+        "TWritingExternalStateManager",
+        "<cluster=primary>//tmp/state");
+    EXPECT_THROW_WITH_SUBSTRING(
+        { ValidatePipelineSpec(spec, "primary"); },
+        "claimed for writing");
+    ValidatePipelineSpec(spec);
+    ValidatePipelineSpec(spec, "secondary");
+}
+
+TEST(TSpecYTPathOwnershipTest, ClaimsUnionOfClusterAttributes)
+{
+    auto parameters = New<TSharedWriterManagerParameters>();
+    parameters->Load(ConvertToNode(TYsonStringBuf("{path=\"<cluster=a;clusters=[a;b]>//p\"}")));
+    std::vector<std::string> clusters;
+    for (const auto& claim : TRegistry::Get()->CollectYTPathClaims(parameters, "c")) {
+        clusters.push_back(claim.Cluster);
+    }
+    EXPECT_EQ(clusters, (std::vector<std::string>{"a", "b"}));
+
+    // A cluster listed in both attributes does not make an exclusive owner conflict with itself.
+    ValidatePipelineSpec(MakeTwoManagersSpec(
+        "TWritingExternalStateManager",
+        "<cluster=a;clusters=[a]>//tmp/state",
+        "TWritingExternalStateManager",
+        "//tmp/other"));
+}
+
+TEST(TSpecYTPathOwnershipTest, ClustersClaimedPerCluster)
+{
+    auto clustersSpec = MakeTwoManagersSpec(
+        "TSharedWriterExternalStateManager",
+        "<clusters=[a;b]>//tmp/state",
+        "TWritingExternalStateManager",
+        "//tmp/state");
+    ValidatePipelineSpec(clustersSpec);
+    ValidatePipelineSpec(clustersSpec, "c");
+    EXPECT_THROW_WITH_SUBSTRING(
+        { ValidatePipelineSpec(clustersSpec, "b"); },
+        "claimed for writing");
+
+    auto overlappingSpec = MakeTwoManagersSpec(
+        "TSharedWriterExternalStateManager",
+        "<clusters=[a;b]>//tmp/state",
+        "TWritingExternalStateManager",
+        "<cluster=b>//tmp/state");
+    EXPECT_THROW_WITH_SUBSTRING(
+        { ValidatePipelineSpec(overlappingSpec); },
+        "claimed for writing");
+
+    auto clusterSpec = MakeTwoManagersSpec(
+        "TSharedWriterExternalStateManager",
+        "<cluster=a>//tmp/state",
+        "TWritingExternalStateManager",
+        "//tmp/state");
+    ValidatePipelineSpec(clusterSpec);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TDeclarationSpecCase
@@ -3480,6 +3768,47 @@ TEST(TPipelineSpecTest, DynamicSourceStreamIdIsNotValidated)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST(TExternalStateTimestampSpecTest, OptionalWithSecondsDefault)
+{
+    EXPECT_FALSE(ConvertTo<TExternalStateManagerSpecPtr>(TYsonStringBuf("{}"))->Timestamp);
+    EXPECT_FALSE(ConvertTo<TExternalStateJoinerSpecPtr>(TYsonStringBuf("{}"))->Timestamp);
+    auto yson = TYsonStringBuf("{timestamp = {column = event_time;};}");
+    auto manager = ConvertTo<TExternalStateManagerSpecPtr>(yson);
+    auto joiner = ConvertTo<TExternalStateJoinerSpecPtr>(yson);
+    ASSERT_TRUE(manager->Timestamp);
+    ASSERT_TRUE(joiner->Timestamp);
+    EXPECT_EQ(manager->Timestamp->Column, "event_time");
+    EXPECT_EQ(joiner->Timestamp->Column, "event_time");
+    EXPECT_EQ(manager->Timestamp->Format, ETimestampFormat::Seconds);
+    EXPECT_EQ(joiner->Timestamp->Format, ETimestampFormat::Seconds);
+}
+
+TEST(TExternalStateTimestampSpecTest, MillisecondsRoundTrip)
+{
+    auto yson = TYsonStringBuf("{timestamp = {column = event_time; format = milli_seconds;};}");
+    auto manager = ConvertTo<TExternalStateManagerSpecPtr>(yson);
+    auto joiner = ConvertTo<TExternalStateJoinerSpecPtr>(yson);
+    auto managerCopy = ConvertTo<TExternalStateManagerSpecPtr>(NYson::ConvertToYsonString(manager));
+    auto joinerCopy = ConvertTo<TExternalStateJoinerSpecPtr>(NYson::ConvertToYsonString(joiner));
+    EXPECT_EQ(managerCopy->Timestamp->Column, "event_time");
+    EXPECT_EQ(joinerCopy->Timestamp->Column, "event_time");
+    EXPECT_EQ(managerCopy->Timestamp->Format, ETimestampFormat::MilliSeconds);
+    EXPECT_EQ(joinerCopy->Timestamp->Format, ETimestampFormat::MilliSeconds);
+}
+
+TEST(TExternalStateTimestampSpecTest, RejectsInvalidTimestampConfiguration)
+{
+    for (const auto* timestamp : {
+            "{}",
+            "{column = \"\";}",
+            "{column = timestamp; format = iso8601;}",
+         }) {
+        auto yson = Format("{timestamp = %v;}", timestamp);
+        EXPECT_THROW(ConvertTo<TExternalStateManagerSpecPtr>(TYsonStringBuf(yson)), std::exception);
+        EXPECT_THROW(ConvertTo<TExternalStateJoinerSpecPtr>(TYsonStringBuf(yson)), std::exception);
+    }
+}
 
 TEST(TExternalStateManagerSpecTest, AutoPreloadDefaultsToTrue)
 {

@@ -52,6 +52,12 @@ namespace {
 
 constexpr TDuration LayerArchiveLockRetryInterval = TDuration::MilliSeconds(100);
 
+std::string MakePortoPlacePath(const std::string& path)
+{
+    // See PORTO-460 for "//" prefix.
+    return path.starts_with("//") ? path : "//" + path;
+}
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -179,7 +185,8 @@ TFuture<TVolumeMeta> TLayerLocation::CreateLoopVolume(
     TGuid tag,
     TTagSet tagSet,
     TEventTimerGuard volumeCreateTimeGuard,
-    TLocalDiskVolumeParamsPtr tmpfsVolume)
+    TLocalDiskVolumeParamsPtr localVolume,
+    const std::string& placePath)
 {
     return BIND(
         &TLayerLocation::DoCreateLoopVolume,
@@ -187,7 +194,8 @@ TFuture<TVolumeMeta> TLayerLocation::CreateLoopVolume(
         tag,
         Passed(std::move(tagSet)),
         Passed(std::move(volumeCreateTimeGuard)),
-        Passed(std::move(tmpfsVolume)))
+        Passed(std::move(localVolume)),
+        placePath)
         .AsyncVia(LocationQueue_->GetInvoker())
         .Run();
 }
@@ -196,7 +204,8 @@ TFuture<TVolumeMeta> TLayerLocation::CreateTmpfsVolume(
     TGuid tag,
     TTagSet tagSet,
     TEventTimerGuard volumeCreateTimeGuard,
-    TTmpfsVolumeParamsPtr tmpfsVolume)
+    TTmpfsVolumeParamsPtr tmpfsVolume,
+    const std::string& placePath)
 {
     return BIND(
         &TLayerLocation::DoCreateTmpfsVolume,
@@ -204,7 +213,8 @@ TFuture<TVolumeMeta> TLayerLocation::CreateTmpfsVolume(
         tag,
         Passed(std::move(tagSet)),
         Passed(std::move(volumeCreateTimeGuard)),
-        Passed(std::move(tmpfsVolume)))
+        Passed(std::move(tmpfsVolume)),
+        placePath)
         .AsyncVia(LocationQueue_->GetInvoker())
         .Run();
 }
@@ -252,11 +262,11 @@ TFuture<TVolumeMeta> TLayerLocation::CreateOverlayVolume(
     TTagSet tagSet,
     TEventTimerGuard volumeCreateTimeGuard,
     int userId,
-    const std::optional<std::string>& placePath,
+    const std::optional<std::string>& storagePlacePath,
+    const std::optional<std::string>& slotPlacePath,
     std::optional<i64> diskSpaceLimit,
     std::optional<i64> inodeLimit,
-    const std::vector<TOverlayData>& overlayDataArray,
-    bool placeInUserSlot)
+    const std::vector<TOverlayData>& overlayDataArray)
 {
     return BIND(
         &TLayerLocation::DoCreateOverlayVolume,
@@ -265,11 +275,11 @@ TFuture<TVolumeMeta> TLayerLocation::CreateOverlayVolume(
         Passed(std::move(tagSet)),
         Passed(std::move(volumeCreateTimeGuard)),
         userId,
-        placePath,
+        storagePlacePath,
+        slotPlacePath,
         diskSpaceLimit,
         inodeLimit,
-        overlayDataArray,
-        placeInUserSlot)
+        overlayDataArray)
         .AsyncVia(LocationQueue_->GetInvoker())
         .Run();
 }
@@ -1121,6 +1131,7 @@ TVolumeMeta TLayerLocation::DoCreateVolume(
             .With(ex);
 
         auto error = TError(
+            GetDisableErrorCode(ex, NYT::EErrorCode::Generic),
             "Failed to create %Qlv volume %v",
             volumeType,
             volumeId)
@@ -1207,23 +1218,22 @@ TVolumeMeta TLayerLocation::DoCreateOverlayVolume(
     TTagSet tagSet,
     TEventTimerGuard volumeCreateTimeGuard,
     int userId,
-    const std::optional<std::string>& placePath,
+    const std::optional<std::string>& storagePlacePath,
+    const std::optional<std::string>& slotPlacePath,
     std::optional<i64> diskSpaceLimit,
     std::optional<i64> inodeLimit,
-    const std::vector<TOverlayData>& overlayDataArray,
-    bool placeInUserSlot)
+    const std::vector<TOverlayData>& overlayDataArray)
 {
     ValidateEnabled();
 
     std::string portoPlacePath;
 
-    if (!placePath) {
+    if (!storagePlacePath) {
         portoPlacePath = PlacePath_;
         YT_TLOG_DEBUG("Place overlay volume in layer location")
             .With("PortoPlace", portoPlacePath);
     } else {
-        // See PORTO-460 for "//" prefix.
-        portoPlacePath = (!Config_->LocationIsAbsolute && !placePath->starts_with("//") ? "//" : "") + placePath.value();
+        portoPlacePath = MakePortoPlacePath(*storagePlacePath);
         YT_TLOG_DEBUG("Place overlay volume in custom location")
             .With("PortoPlace", portoPlacePath);
     }
@@ -1269,8 +1279,7 @@ TVolumeMeta TLayerLocation::DoCreateOverlayVolume(
         std::move(volumeCreateTimeGuard),
         std::move(volumeMeta),
         std::move(volumeProperties),
-        // TODO(krasovav): refactor it
-        placeInUserSlot ? std::move(placePath) : std::nullopt);
+        slotPlacePath);
 }
 
 TVolumeMeta TLayerLocation::DoCreateSquashFSVolume(
@@ -1305,7 +1314,8 @@ TVolumeMeta TLayerLocation::DoCreateLoopVolume(
     TGuid tag,
     TTagSet tagSet,
     TEventTimerGuard volumeCreateTimeGuard,
-    TLocalDiskVolumeParamsPtr volumeParams)
+    TLocalDiskVolumeParamsPtr volumeParams,
+    const std::string& placePath)
 {
     ValidateEnabled();
 
@@ -1316,6 +1326,7 @@ TVolumeMeta TLayerLocation::DoCreateLoopVolume(
         {"fs_type", "ext4"},
         {"user", ToString(volumeParams->UserId)},
         {"permissions", "0777"},
+        {"place", MakePortoPlacePath(placePath)},
         {"space_limit", ToString(volumeParams->Size)},
     };
 
@@ -1331,14 +1342,16 @@ TVolumeMeta TLayerLocation::DoCreateLoopVolume(
         std::move(tagSet),
         std::move(volumeCreateTimeGuard),
         std::move(volumeMeta),
-        std::move(volumeProperties));
+        std::move(volumeProperties),
+        placePath);
 }
 
 TVolumeMeta TLayerLocation::DoCreateTmpfsVolume(
     TGuid tag,
     TTagSet tagSet,
     TEventTimerGuard volumeCreateTimeGuard,
-    TTmpfsVolumeParamsPtr volumeParams)
+    TTmpfsVolumeParamsPtr volumeParams,
+    const std::string& placePath)
 {
     ValidateEnabled();
 
@@ -1346,6 +1359,7 @@ TVolumeMeta TLayerLocation::DoCreateTmpfsVolume(
         {"backend", "tmpfs"},
         {"user", ToString(volumeParams->UserId)},
         {"permissions", "0777"},
+        {"place", MakePortoPlacePath(placePath)},
         {"space_limit", ToString(volumeParams->Size)},
     };
 
@@ -1357,7 +1371,8 @@ TVolumeMeta TLayerLocation::DoCreateTmpfsVolume(
         std::move(tagSet),
         std::move(volumeCreateTimeGuard),
         std::move(volumeMeta),
-        std::move(volumeProperties));
+        std::move(volumeProperties),
+        placePath);
 }
 
 void TLayerLocation::DoRemoveVolume(
@@ -1543,8 +1558,7 @@ void TLayerLocation::RemoveLayers(
 {
     auto startTime = TInstant::Now();
 
-    // See PORTO-460 for "//" prefix.
-    auto portoPlace = (!Config_->LocationIsAbsolute && !place.starts_with("//") ? "//" : "") + place;
+    auto portoPlace = MakePortoPlacePath(place);
 
     auto Logger = ExecNodeLogger()
         .WithTag("Place", portoPlace);

@@ -9,6 +9,9 @@
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/yt_connector.h>
 
+#include <yt/yt/flow/library/cpp/misc/deploy_info.h>
+#include <yt/yt/flow/library/cpp/misc/node_info.h>
+
 namespace NYT::NFlow::NDescribe {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -80,6 +83,29 @@ struct TReadDelayEdge
 
 ////////////////////////////////////////////////////////////////////////////////
 
+DEFINE_ENUM(EGraphEdgeKind,
+    //! |From| produces the data that |To| reads: a sink or a computation's state manager writes and a source or
+    //! a key-visitor stream reads the same data channel, or a computation's state is visited by a key-visitor stream.
+    (DataChannel)
+);
+
+//! An edge between two graph entities that is not implied by the pipeline topology.
+struct TGraphEdge
+    : public NYTree::TYsonStructLite
+{
+    TGraphEntityId From;
+    TGraphEntityId To;
+    EGraphEdgeKind Kind = EGraphEdgeKind::DataChannel;
+    //! Text to display on the edge, e.g. the data channel.
+    std::string Label;
+
+    REGISTER_YSON_STRUCT_LITE(TGraphEdge);
+
+    static void Register(TRegistrar registrar);
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 // Extended info about an edge between a computation and one of its streams.
 // Carries the per-edge messages that the pipeline graph renders on this edge.
 struct TStreamEdge
@@ -109,11 +135,13 @@ struct TPipelineComputationDescription
     THashSet<TGraphEntityId> OutputStreams;
     THashSet<TGraphEntityId> TimerStreams;
     THashSet<TGraphEntityId> SourceStreams;
+    THashSet<TGraphEntityId> KeyVisitorStreams;
 
     std::vector<TStreamEdge> ExtendedInputStreams;
     std::vector<TStreamEdge> ExtendedOutputStreams;
     std::vector<TStreamEdge> ExtendedTimerStreams;
     std::vector<TStreamEdge> ExtendedSourceStreams;
+    std::vector<TStreamEdge> ExtendedKeyVisitorStreams;
 
     // graphEntityId(output) -> set of graphEntityId(input) it depends on.
     // Used for building the acyclic unrolled (streams) graph.
@@ -166,7 +194,8 @@ struct TSink
     std::string Description;
     NLogging::ELogLevel Status{};
     std::vector<TMessage> Messages;
-    TGraphEntityId StreamGraphEntityId; // The stream this sink reads.
+    TGraphEntityId StreamGraphEntityId;               // One of the streams this sink reads, kept for compatibility.
+    std::vector<TGraphEntityId> StreamGraphEntityIds; // All streams this sink reads, sorted.
 
     REGISTER_YSON_STRUCT_LITE(TSink);
 
@@ -182,6 +211,14 @@ struct TPipelineDescription
     TPipelineAuthenticationDescriptionPtr Authentication;
     i64 WorkerCount{};
     TCurrentResourceUsagePtr CurrentResourceUsage;
+    //! Empty when not set.
+    TFlowCoreTarget FlowCoreTarget;
+    TFlowCoreBuildInfoPtr ControllerBuildInfo;
+    TNodeInfoPtr ControllerNodeInfo;
+    //! Null when the deployment environment is not recognized.
+    TDeployInfoPtr DeployInfo;
+    //! True when the controller has no flow view yet and the description holds only messages.
+    bool Partial = false;
 
     THashMap<TStreamId, TStream> Streams;
     THashMap<TStreamId, TSource> Sources;
@@ -190,6 +227,9 @@ struct TPipelineDescription
 
     // Read-delay edges from WatermarkAlignment.ReadDelays of all computations.
     std::vector<TReadDelayEdge> ReadDelayEdges;
+
+    // Edges of other kinds than the pipeline topology, sorted by (from, to) within a kind.
+    std::vector<TGraphEdge> Edges;
 
     REGISTER_YSON_STRUCT_LITE(TPipelineDescription);
 
@@ -215,6 +255,8 @@ struct TDescribePipelineArguments
     // Link to the deploy UI page of the stage the pipeline nodes run in. Empty when they
     // are not managed by the deployment system; describe omits the line in that case.
     std::string DeployStageUrl;
+    TNodeInfoPtr ControllerNodeInfo;
+    TDeployInfoPtr DeployInfo;
 };
 
 void RegisterStreams(const TPipelineSpecPtr& pipelineSpec, const TComputationId& computationId,

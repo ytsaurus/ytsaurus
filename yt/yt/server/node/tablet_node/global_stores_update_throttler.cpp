@@ -26,11 +26,11 @@ constinit const auto Logger = TabletNodeLogger;
 TGlobalStoresUpdateThrottler::TGlobalStoresUpdateThrottler(
     TGlobalStoresUpdateThrottlerConfigPtr config,
     NNative::IConnectionPtr connection,
-    const TProfiler& profiler)
+    TProfiler profiler)
     : Config_(std::move(config))
     , Connection_(std::move(connection))
-    , Profiler_(profiler)
-    , FailedThrottleRequestCounter_(profiler.Counter("/failed_throttle_requests"))
+    , Profiler_(std::move(profiler))
+    , FailedThrottleRequestCounter_(Profiler_.Counter("/failed_throttle_requests"))
 { }
 
 void TGlobalStoresUpdateThrottler::Reconfigure(TGlobalStoresUpdateThrottlerConfigPtr newConfig)
@@ -133,7 +133,7 @@ std::vector<bool> TGlobalStoresUpdateThrottler::Throttle(
         if (acceptedRequestCountOrError.IsOK()) {
             acceptedRequestCount = acceptedRequestCountOrError.Value();
         } else if (acceptedRequestCountOrError.FindMatching(NRpc::EErrorCode::NoSuchMethod)) {
-            YT_TLOG_WARNING("Failed to throttle tablet stores update, remembering \"No such method\" error")
+            YT_TLOG_WARNING("Failed to throttle tablet stores update; remembering \"No such method\" error")
                 .With("CellTag", cellTag)
                 .With(acceptedRequestCountOrError);
 
@@ -153,7 +153,7 @@ std::vector<bool> TGlobalStoresUpdateThrottler::Throttle(
         acceptedRequestCount = std::clamp<i64>(acceptedRequestCount, 0, requestCount);
 
         if (acceptedRequestCount < requestCount) {
-            GetOrCreateThrottledCounter(cellTag).Increment();
+            GetOrCreateThrottledCounter(cellTag, updateReason).Increment();
         }
 
         for (i64 subrequestIndex = 0; subrequestIndex < acceptedRequestCount; ++subrequestIndex) {
@@ -164,20 +164,24 @@ std::vector<bool> TGlobalStoresUpdateThrottler::Throttle(
     return responses;
 }
 
-TCounter& TGlobalStoresUpdateThrottler::GetOrCreateThrottledCounter(TCellTag cellTag)
+TCounter& TGlobalStoresUpdateThrottler::GetOrCreateThrottledCounter(
+    TCellTag cellTag,
+    ETabletStoresUpdateReason updateReason)
 {
     auto guard = Guard(CounterLock_);
 
-    if (auto it = ThrottledRequestCounters_.find(cellTag); it != ThrottledRequestCounters_.end()) {
+    auto key = std::pair(cellTag, updateReason);
+    if (auto it = ThrottledRequestCounters_.find(key); it != ThrottledRequestCounters_.end()) {
         return it->second;
     }
 
     return EmplaceOrCrash(
         ThrottledRequestCounters_,
-        cellTag,
+        key,
         Profiler_
             .WithSparse()
             .WithTag("cell_tag", ToString(cellTag))
+            .WithTag("reason", FormatEnum(updateReason))
             .Counter("/throttled_update_tablet_stores"))->second;
 }
 

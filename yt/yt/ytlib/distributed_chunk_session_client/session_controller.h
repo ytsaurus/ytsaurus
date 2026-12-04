@@ -13,6 +13,8 @@
 
 #include <yt/yt/core/actions/signal.h>
 
+#include <library/cpp/yt/containers/non_empty.h>
+
 namespace NYT::NDistributedChunkSessionClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -65,6 +67,7 @@ IDistributedChunkSessionControllerPtr CreateDistributedChunkSessionController(
     NApi::NNative::IClientPtr client,
     TDistributedChunkSessionControllerConfigPtr config,
     NObjectClient::TTransactionId transactionId,
+    TNonEmpty<NObjectClient::TCellTagList> cellTags,
     NApi::TJournalChunkWriterOptionsPtr writerOptions,
     NApi::TJournalChunkWriterConfigPtr writerConfig,
     IInvokerPtr invoker);

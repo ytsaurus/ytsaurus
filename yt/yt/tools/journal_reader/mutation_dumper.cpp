@@ -54,7 +54,7 @@ public:
             TNameTable::FromSchema(*Schema_),
             Schema_,
             {})
-        , Consumer_(std::make_unique<TYsonWriter>(
+        , Consumer_(std::make_unique<TBufferedYsonWriter>(
             &Cout,
             EYsonFormat::Pretty,
             EYsonType::ListFragment))
@@ -67,6 +67,8 @@ public:
         } else if (header.mutation_type() == "NYT.NHiveServer.NProto.TReqParticipantCommitTransaction") {
             OnCommitTransaction(header, requestData);
         }
+
+        Consumer_->Flush();
     }
 
     void OnCommitTransaction(const TMutationHeader& /*header*/, TSharedRef requestData)

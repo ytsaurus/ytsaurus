@@ -74,9 +74,6 @@ void TObjectServiceDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_fast_path_prerequisite_transaction_check", &TThis::EnableFastPathPrerequisiteTransactionCheck)
         .Default(true);
 
-    registrar.Parameter("sync_ground_update_queue_on_every_request", &TThis::SyncGroundUpdateQueueOnEveryRequest)
-        .Default(false);
-
     registrar.Postprocessor([] (TThis* config) {
         THROW_ERROR_EXCEPTION_IF(
             config->DistributedThrottler->Mode == NDistributedThrottler::EDistributedThrottlerMode::Precise,
@@ -150,6 +147,8 @@ void TCypressProxyDynamicConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("enable_access_log", &TThis::EnableAccessLog)
         .Default(false);
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

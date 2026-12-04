@@ -2,7 +2,7 @@
 
 #include "public.h"
 
-#include <yt/yt/server/lib/rpc_proxy/config.h>
+#include <yt/yt/server/lib/api_service/config.h>
 
 #include <yt/yt/server/lib/misc/config.h>
 
@@ -11,6 +11,8 @@
 #include <yt/yt/library/auth_server/config.h>
 
 #include <yt/yt/ytlib/api/native/config.h>
+
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
 
 #include <yt/yt/ytlib/node_tracker_client/public.h>
 
@@ -190,6 +192,8 @@ struct TProxyDynamicConfig
 
     TAccessCheckerDynamicConfigPtr AccessChecker;
 
+    NDynamicTableAccessLog::TAccessLoggerConfigPtr AccessLogger;
+
     NApi::NNative::TConnectionDynamicConfigPtr ClusterConnection;
 
     NBus::NTcp::TBusServerDynamicConfigPtr BusServer;
@@ -211,6 +215,8 @@ struct TProxyDynamicConfig
     TNodeMemoryTrackerConfigPtr MemoryTracker;
 
     NAuth::TAuthenticationManagerDynamicConfigPtr Auth;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TProxyDynamicConfig);
 

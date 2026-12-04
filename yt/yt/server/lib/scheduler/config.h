@@ -552,6 +552,10 @@ struct TStrategyTreeConfig
 
     bool EnableGuaranteePriorityScheduling;
 
+    bool EnablePromisedGuaranteeFairShareForLeafPoolsComputation;
+
+    bool UseBelowPromisedGuaranteeShareStatus;
+
     bool EnableStepFunctionForGangOperations;
     //! Hard gate: turns FIFO children reordering off tree-wide no matter what the pools ask for.
     bool EnableFifoChildrenReorderingForGuaranteeUtilization;
@@ -742,6 +746,9 @@ struct TTestingOptions
     // Testing option that enables sleeping after node state checking.
     TDelayConfigPtr NodeHeartbeatProcessingDelay;
 
+    bool PauseNodeHeartbeatsBeforeStateCheck;
+    bool PauseNodeHeartbeatsAfterStateCheck;
+
     // Testing option that delays completion of operation scheduling suspension on a node shard.
     TDelayConfigPtr OperationSchedulingSuspensionDelay;
 
@@ -754,7 +761,6 @@ struct TTestingOptions
     // Testing option that enables sleeping after creation of operation node, but before creation of secure vault node.
     TDelayConfigPtr SecureVaultCreationDelay;
 
-    // Testing option that delays fetching finished operation attributes by the operations cleaner.
     TDelayConfigPtr OperationsCleanerFetchDelay;
 
     REGISTER_YSON_STRUCT(TTestingOptions);
@@ -787,6 +793,10 @@ struct TOperationsCleanerConfig
 
     //! Number of operations to remove in one subbatch request.
     int RemoveSubbatchSize;
+
+    //! Maximum number of operations in one parallel batch of lock count reads.
+    //! If unset, lock counts are fetched in a single batch.
+    std::optional<int> LockCountFetchSubbatchSize;
 
     //! Timeout for removal batch to be collected. If timeout expires then
     //! removal of smaller batch will be performed.
@@ -1160,6 +1170,8 @@ struct TSchedulerConfig
     int MinRequiredArchiveVersion;
 
     NRpc::TServerDynamicConfigPtr RpcServer;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     NCellMasterClient::TCellDirectorySynchronizerOverrideDynamicConfigPtr MasterCellDirectorySynchronizer;
 

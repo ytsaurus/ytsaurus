@@ -7,6 +7,7 @@ import (
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/strawberry"
 	"go.ytsaurus.tech/yt/go/ypath"
+	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/ythttp"
 	"go.ytsaurus.tech/yt/go/yterrors"
@@ -19,6 +20,9 @@ type ClusterInitializerConfig struct {
 	RobotUsername string `yson:"robot_username"`
 
 	Families []string `yson:"families"`
+
+	// Controllers contains per-family configuration used during cluster initialization.
+	Controllers map[string]yson.RawValue `yson:"controllers"`
 
 	// DefaultNetworkProject is the default network project used for oplets.
 	DefaultNetworkProject string `yson:"default_network_project"`
@@ -102,33 +106,9 @@ func (initializer *ClusterInitializer) setUpRobotPermissions(ctx context.Context
 	}
 
 	for path, permissions := range pathToPermissions {
-		var missingPermissions []yt.Permission
-		for _, permission := range permissions {
-			response, err := initializer.ytc.CheckPermission(
-				ctx,
-				initializer.config.RobotUsername,
-				permission,
-				path,
-				nil)
-			if err != nil {
-				return err
-			}
-			if response.Action != yt.ActionAllow {
-				missingPermissions = append(missingPermissions, permission)
-			}
-		}
-		if len(missingPermissions) == 0 {
-			continue
-		}
-		initializer.l.Info("granting permissions to robot",
-			log.String("path", path.String()),
-			log.String("user", initializer.config.RobotUsername),
-			log.Any("permissions", missingPermissions))
-		if err := initializer.ytc.SetNode(ctx, path.Attr("acl").Child("end"), yt.ACE{
-			Action:      yt.ActionAllow,
-			Subjects:    []string{initializer.config.RobotUsername},
-			Permissions: missingPermissions,
-		}, nil); err != nil {
+		if err := strawberry.GrantMissingPermissions(
+			ctx, initializer.l, initializer.ytc, initializer.config.RobotUsername, path, permissions...,
+		); err != nil {
 			return err
 		}
 	}
@@ -187,7 +167,7 @@ func (initializer *ClusterInitializer) InitCluster() error {
 		return err
 	}
 	for _, strawberryInitializer := range initializer.familyToInitializer {
-		if err := strawberryInitializer.InitializeCluster(); err != nil {
+		if err := strawberryInitializer.InitializeCluster(initializer.config.RobotUsername); err != nil {
 			return err
 		}
 	}

@@ -9,9 +9,9 @@ SRCS(
     decayed_sum.cpp
     debug_build_warning.cpp
     destruction_context.cpp
+    deploy_info.cpp
     deploy_url_provider.cpp
     identifier.cpp
-    cow_tree.cpp
     crash_recorder.cpp
     cpu_accounting.cpp
     GLOBAL error_backtrace_enricher.cpp
@@ -35,6 +35,7 @@ SRCS(
 PEERDIR(
     contrib/libs/eigen
     contrib/libs/openssl
+    contrib/libs/pdqsort
     library/cpp/build_info
     library/cpp/yt/error
     library/cpp/yt/memory

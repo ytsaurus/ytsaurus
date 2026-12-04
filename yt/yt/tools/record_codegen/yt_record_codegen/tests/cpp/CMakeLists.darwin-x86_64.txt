@@ -20,7 +20,7 @@ add_executable(unittester-tools-record-codegen)
 target_link_libraries(unittester-tools-record-codegen PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

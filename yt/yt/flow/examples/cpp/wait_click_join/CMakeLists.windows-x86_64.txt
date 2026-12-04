@@ -25,7 +25,7 @@ set_property(TARGET yt-flow-examples-cpp-wait_click_join PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-examples-cpp-wait_click_join PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-wait_click_join-lib
   cpp-process_function-host

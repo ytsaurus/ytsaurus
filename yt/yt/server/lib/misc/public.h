@@ -10,6 +10,7 @@ class TJobReport;
 
 DECLARE_REFCOUNTED_STRUCT(TServerBootstrapConfig)
 DECLARE_REFCOUNTED_STRUCT(TNativeServerBootstrapConfig)
+DECLARE_REFCOUNTED_STRUCT(TVersionedBlobStorageConfig)
 
 DECLARE_REFCOUNTED_STRUCT(TServerProgramConfig)
 

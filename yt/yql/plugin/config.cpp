@@ -77,7 +77,7 @@ constexpr auto DefaultGatewaySettings = std::to_array<std::pair<TStringBuf, TStr
     {"UseAggPhases", "true"},
     {"EnforceJobUtc", "true"},
     {"_EnforceRegexpProbabilityFail", "0"},
-    {"_ForceJobSizeAdjuster", "true"},
+    {"ForceJobSizeAdjuster", "true"},
     {"_EnableWriteReorder", "true"},
     {"_EnableYtPartitioning", "true"},
     {"HybridDqExecution", "true"},
@@ -252,6 +252,13 @@ void TDQYTBackend::Register(TRegistrar registrar)
         .Default(false);
     registrar.Parameter("scheduling_tag_filter", &TThis::SchedulingTagFilter)
         .Default({});
+    registrar.Parameter("dq_literal_reserve_percent", &TThis::DqLiteralReservePercent)
+        .Default(0)
+        .InRange(0, 100)
+        .DontSerializeDefault();
+    registrar.Parameter("dq_literal_reserve_min_slots", &TThis::DqLiteralReserveMinSlots)
+        .Default(0)
+        .DontSerializeDefault();
 
     registrar.Postprocessor([] (TThis* config) {
         if (config->ClusterName.empty()) {

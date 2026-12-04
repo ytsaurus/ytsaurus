@@ -136,6 +136,13 @@ DEFINE_ENUM(ESnapshotVersion,
     ((PushBasedShuffle)                      (302405))
     ((PersistSkippedInputChunks)             (302406))
     ((RemoteCopyRangeSeparation)             (302407))
+    ((JournalNbd)                            (302408))
+    // 27.1 starts here
+    ((BumpTo_27_1)                           (302500))
+    ((SharedJobSizeAdjuster)                 (302501))
+    ((SlowStart)                             (302502))
+    ((UseReadLimitInInputChunk)              (302503))
+    ((AutoMergeRemainingInput)               (302504))
 );
 
 ////////////////////////////////////////////////////////////////////////////////

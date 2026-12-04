@@ -30,6 +30,8 @@
 
 #include <yt/yt/library/monitoring/http_integration.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/config.h>
 
@@ -66,6 +68,7 @@ using namespace NFusion;
 using namespace NMonitoring;
 using namespace NNodeTrackerClient;
 using namespace NOrchid;
+using namespace NProfiling;
 using namespace NTransactionClient;
 using namespace NYPath;
 using namespace NYTree;
@@ -235,6 +238,8 @@ private:
             options);
 
         DynamicConfigManager_ = New<TDynamicConfigManager>(Config_, this);
+        DynamicConfigManager_->SubscribeBeforeConfigChanged(BIND_NO_PROPAGATE(&TBootstrap::OnDynamicConfigChanged, MakeStrong(this)));
+
         CellTracker_ = CreateCellTracker(this, Config_->CellBalancer);
         NodeTracker_ = CreateNodeTracker();
         ElectionManager_->SubscribeLeadingEnded(BIND_NO_PROPAGATE(
@@ -333,6 +338,13 @@ private:
                     .With(error);
             }
         }
+    }
+
+    void OnDynamicConfigChanged(
+        const TBundleControllerDynamicConfigPtr& /*oldConfig*/,
+        const TBundleControllerDynamicConfigPtr& newConfig)
+    {
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 };
 

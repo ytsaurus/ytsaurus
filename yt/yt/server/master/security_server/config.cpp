@@ -9,6 +9,9 @@ void TSecurityManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("user_throttler", &TThis::UserThrottler)
         .DefaultNew();
 
+    registrar.Parameter("enable_access_log_in_recovery", &TThis::EnableAccessLogInRecovery)
+        .Default(true);
+
     registrar.Parameter("alert_on_ref_counter_mismatch", &TThis::AlertOnAccountRefCounterMismatch)
         .Default(true);
 }
@@ -90,6 +93,10 @@ void TDynamicSecurityManagerConfig::Register(TRegistrar registrar)
         .DontSerializeDefault();
 
     registrar.Parameter("forward_authenticated_user", &TThis::ForwardAuthenticatedUser)
+        .Default(false)
+        .DontSerializeDefault();
+
+    registrar.Parameter("sync_clusterwide_and_default_limits", &TThis::SyncClusterwideAndDefaultLimits)
         .Default(false)
         .DontSerializeDefault();
 }

@@ -9,6 +9,8 @@ PROTO_NAMESPACE(yt)
 
 SRCS(
     api/connection.cpp
+    api/internal_proxy/config.cpp
+    api/internal_proxy/export_queue.cpp
     api/native/backup_session.cpp
     api/native/bundle_controller_client_impl.cpp
     api/native/cell_commit_session.cpp
@@ -276,6 +278,9 @@ SRCS(
     distributed_chunk_session_client/proto/session_service.proto
 
     driver/config.cpp
+
+    dynamic_table_access_log/access_logger.cpp
+    dynamic_table_access_log/config.cpp
 
     election/cell_manager.cpp
     election/config.cpp
@@ -845,6 +850,7 @@ PEERDIR(
     library/cpp/yt/backtrace/symbolizers/dwarf
     library/cpp/containers/absl
     yt/yt/library/erasure/impl
+    yt/yt/library/nbd
     yt/yt/library/containers
     yt/yt/library/discovery_client
     yt/yt/library/disk_manager

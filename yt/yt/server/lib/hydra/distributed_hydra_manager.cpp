@@ -591,6 +591,7 @@ public:
         auto req = proxy.CommitMutation();
         req->set_type(request.Type);
         req->set_reign(request.Reign);
+        req->set_causal_dependency(request.CausalDependency.Underlying());
         if (request.MutationId) {
             ToProto(req->mutable_mutation_id(), request.MutationId);
             req->set_retry(request.Retry);
@@ -669,6 +670,11 @@ public:
             return epochContext->ReadOnly;
         }
         return false;
+    }
+
+    TCausalState GetCausalStateOrThrow(std::optional<TCausalTime> causalTime) const override
+    {
+        return DecoratedAutomaton_->GetCausalStateOrThrow(causalTime);
     }
 
     TLogicalTime GetLogicalTime() const override
@@ -1217,6 +1223,7 @@ private:
         {
             TMutationRequest mutationRequest;
             mutationRequest.Reign = request->reign();
+            mutationRequest.CausalDependency = TCausalTime(request->causal_dependency());
             mutationRequest.Type = request->type();
             if (request->has_mutation_id()) {
                 mutationRequest.MutationId = FromProto<TMutationId>(request->mutation_id());
@@ -1366,6 +1373,9 @@ private:
         auto startSequenceNumber = request->start_sequence_number();
         auto committedSequenceNumber = request->committed_sequence_number();
         auto committedSegmentId = request->committed_segment_id();
+        auto acknowledgedSequenceNumber = request->has_acknowledged_sequence_number()
+            ? request->acknowledged_sequence_number()
+            : -1;
         auto term = request->term();
 
         auto mutationCount = request->Attachments().size();
@@ -1373,6 +1383,7 @@ private:
             .With("StartSequenceNumber", startSequenceNumber)
             .With("CommittedSequenceNumber", committedSequenceNumber)
             .With("CommittedSegmentId", committedSegmentId)
+            .With("AcknowledgedSequenceNumber", acknowledgedSequenceNumber)
             .With("EpochId", epochId)
             .With("MutationCount", mutationCount);
 
@@ -1405,7 +1416,7 @@ private:
                 "Cannot accept mutations while acquiring changelog");
         }
 
-        if (!CheckForInitialPing({committedSegmentId, committedSequenceNumber}, term)) {
+        if (!CheckForInitialPing({committedSegmentId, committedSequenceNumber}, acknowledgedSequenceNumber, term)) {
             THROW_ERROR_EXCEPTION(
                 NRpc::EErrorCode::Unavailable,
                 "Cannot accept mutations before initial ping with OK version is received");
@@ -2311,6 +2322,7 @@ private:
                 Options_.ResponseKeeper,
                 epochContext.Get(),
                 epochContext->ReachableState,
+                epochContext->ReachableState.SequenceNumber,
                 true,
                 Logger);
             WaitFor(epochContext->Recovery->Run())
@@ -2793,7 +2805,7 @@ private:
         YT_TLOG_INFO("Peer is discombobulated");
     }
 
-    bool CheckForInitialPing(TReachableState committedState, int term)
+    bool CheckForInitialPing(TReachableState committedState, i64 acknowledgedSequenceNumber, int term)
     {
         YT_ASSERT_THREAD_AFFINITY(ControlThread);
 
@@ -2812,8 +2824,10 @@ private:
 
         YT_TLOG_INFO("Received initial ping from leader")
             .With("CommittedState", committedState)
+            .With("AcknowledgedSequenceNumber", acknowledgedSequenceNumber)
             .With("Term", term);
 
+        auto loggedSequenceNumber = std::max(committedState.SequenceNumber, acknowledgedSequenceNumber);
         epochContext->Recovery = New<TRecovery>(
             Config_->Get(),
             Options_,
@@ -2825,9 +2839,10 @@ private:
             Options_.ResponseKeeper,
             epochContext.Get(),
             committedState,
+            loggedSequenceNumber,
             false,
             Logger);
-        epochContext->FollowerCommitter->SetSequenceNumber(committedState.SequenceNumber);
+        epochContext->FollowerCommitter->SetSequenceNumber(committedState.SequenceNumber, loggedSequenceNumber);
 
         auto isPersistenceEnabled = IsPersistenceEnabled(epochContext->CellManager, Options_);
         // If we join an active quorum, we wont get an AcquireChangelog request from leader,

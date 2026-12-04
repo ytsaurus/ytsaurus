@@ -27,7 +27,18 @@ void ValidateSingleCluster(const TAsyncQueueWriterParametersBase& parameters)
 void TQueueInfoSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("queue_path", &TThis::QueuePath)
-        .AddOption(EYTPathOwnership::ReadOnly);
+        .AddOption(TYTPathOwnershipResolver{
+            .Resolve = [] (const NYTree::TYsonStruct& parameters) -> std::optional<EYTPathOwnership> {
+                // Sources and sinks share the spec but not the ownership.
+                if (dynamic_cast<const TCommonQueueSinkParameters*>(&parameters)) {
+                    return EYTPathOwnership::SharedWrite;
+                }
+                if (dynamic_cast<const TQueueSourceParameters*>(&parameters)) {
+                    return EYTPathOwnership::ReadOnly;
+                }
+                return std::nullopt;
+            },
+        });
 
     registrar.Parameter("update_partition_count_period", &TThis::UpdatePartitionCountPeriod)
         .Default(TDuration::Seconds(60));
@@ -181,15 +192,6 @@ void TDynamicAsyncQueueWriterParameters::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void ValidateAsyncSinkTabletRoutingUnsupported(const TQueueSinkTabletRoutingParameters& parameters)
-{
-    THROW_ERROR_EXCEPTION_IF(
-        parameters.TabletIndexExpression || parameters.TabletIndexRoutingHashExpression ||
-            parameters.TabletIndexRoutingHashPolicy || parameters.TabletCount,
-        "Tablet routing is not supported on async queue sinks yet (tracked by YTFLOW-766); "
-        "use a sync queue sink");
-}
-
 void TAtMostOnceStrategyParameters::Register(TRegistrar registrar)
 {
     registrar.Parameter("enabled", &TThis::Enabled)
@@ -216,7 +218,6 @@ void TAsyncQueueSinkParameters::Register(TRegistrar registrar)
         .Optional();
 
     registrar.Postprocessor([] (TThis* parameters) {
-        ValidateAsyncSinkTabletRoutingUnsupported(*parameters);
         parameters->ValidateClusters();
     });
 }
@@ -234,10 +235,26 @@ void TAsyncMultiClusterQueueSinkParameters::Register(TRegistrar registrar)
 {
     registrar.Parameter("use_clusters", &TThis::UseClusters)
         .Default(false);
+
+    registrar.Postprocessor([] (TThis* parameters) {
+        if (parameters->WriteFlowQueueMeta && parameters->AtMostOnceStrategy && parameters->AtMostOnceStrategy->Enabled) {
+            THROW_ERROR_EXCEPTION(
+                "\"write_flow_queue_meta\" is not supported together with an enabled \"at_most_once_strategy\" "
+                "in a multi-cluster async queue sink");
+        }
+    });
 }
 
 void TAsyncMultiClusterQueueSinkParameters::ValidateClusters() const
 {
+    bool unsupportedVerbatimRouting = !QueuePath.GetCluster() && TabletIndexExpression;
+
+    THROW_ERROR_EXCEPTION_IF(unsupportedVerbatimRouting, "\"tablet_index_expression\" is not supported when queue clusters are specified only by \"clusters\"");
+
+    bool requiresExplicitTabletCount = !QueuePath.GetCluster() && TabletIndexRoutingHashExpression && !TabletCount;
+
+    THROW_ERROR_EXCEPTION_IF(requiresExplicitTabletCount, "Tablet routing with multiple queue clusters requires an explicit \"tablet_count\"");
+
     auto getClusters = [] (const NYPath::TRichYPath& path) {
         THashSet<std::string> result;
         if (auto cluster = path.GetCluster()) {

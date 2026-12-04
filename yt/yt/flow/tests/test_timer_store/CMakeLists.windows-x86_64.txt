@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-tests-test_timer_store PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-tests-test_timer_store PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main

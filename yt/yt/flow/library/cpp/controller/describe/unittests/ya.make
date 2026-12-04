@@ -8,6 +8,12 @@ SRCS(
     describe_ut.cpp
 )
 
+RESOURCE(
+    ${ARCADIA_ROOT}/yt/yt/flow/tests/key_visitor/cpp/pipeline/pipeline.yson key_visitor/cpp/pipeline/pipeline.yson
+    ${ARCADIA_ROOT}/yt/yt/flow/tests/key_visitor/cpp/pipeline_external/pipeline.yson key_visitor/cpp/pipeline_external/pipeline.yson
+    ${ARCADIA_ROOT}/yt/yt/flow/tests/key_visitor/joiner/pipeline/pipeline.yson key_visitor/joiner/pipeline/pipeline.yson
+)
+
 PEERDIR(
     library/cpp/testing/common
     yt/yt/flow/library/cpp/common/unittests/mock

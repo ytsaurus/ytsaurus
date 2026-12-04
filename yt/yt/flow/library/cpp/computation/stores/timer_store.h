@@ -4,6 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/common/public.h>
 #include <yt/yt/flow/library/cpp/common/timer.h>
+#include <yt/yt/flow/library/cpp/common/trigger_condition.h>
 
 #include <yt/yt/flow/library/cpp/tables/public.h>
 
@@ -68,6 +69,8 @@ DEFINE_REFCOUNTED_TYPE(TDynamicTimerStoreContext);
 struct ITimerStore
     : public TRefCounted
 {
+    //! Takes the triggered timers of the groups whose streams are all in |allowedStreams|. A taken timer stays
+    //! registered and counted by #BuildInflight() until it is unregistered.
     virtual std::vector<TInputTimerConstPtr> GetNextBatch(const THashSet<TStreamId>& allowedStreams, i64 maxRows, i64 maxByteSize) = 0;
 
     virtual void Reconfigure(TDynamicTimerStoreContextPtr dynamicContext) = 0;
@@ -107,17 +110,6 @@ struct ITimerStore
 DEFINE_REFCOUNTED_TYPE(ITimerStore);
 
 ////////////////////////////////////////////////////////////////////////////////
-
-struct TTimerTriggerCondition
-{
-    ETimeType TimeType = ETimeType::EventTime;
-    THashMap<TStreamId, TDuration> StreamsWithDelays;
-};
-
-using TTimerTriggerConditions = THashMap<TStreamId, TTimerTriggerCondition>;
-
-TTimerTriggerConditions BuildTimerTriggerConditions(const TTimerStoreContextPtr& context);
-std::vector<std::vector<TStreamId>> BuildTimerStreamGroups(const TTimerTriggerConditions& conditions);
 
 ITimerStorePtr CreateTimerStore(TTimerStoreContextPtr context, TDynamicTimerStoreContextPtr dynamicContext);
 

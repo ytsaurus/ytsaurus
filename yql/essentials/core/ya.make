@@ -34,6 +34,8 @@ SRCS(
     yql_holding_file_storage.h
     yql_join.cpp
     yql_join.h
+    yql_lazy_udf_secure_params_provider.cpp
+    yql_lazy_udf_secure_params_provider.h
     yql_module_helpers.cpp
     yql_library_compiler.cpp
     yql_linear_checker.cpp
@@ -82,9 +84,20 @@ SRCS(
     yql_window_frame_settings_pg.cpp
     yql_window_frame_settings_pg.h
     yql_sqlselect.cpp
+    yql_arrow_resolver.cpp
+    yql_arrow_resolver.h
+    yql_data_provider.cpp
+    yql_match_recognize.cpp
+    yql_match_recognize.h
+    yql_node_transform.cpp
+    yql_node_transform.h
+    yql_range_frame_collector_bounds.cpp
+    yql_range_frame_collector_bounds.h
+    yql_window_frame_setting_bound.cpp
 )
 
 PEERDIR(
+    yql/essentials/core/project_settings
     library/cpp/enumbitset
     library/cpp/random_provider
     library/cpp/threading/future
@@ -125,9 +138,15 @@ GENERATE_ENUM_SERIALIZATION(yql_type_annotation.h)
 
 GENERATE_ENUM_SERIALIZATION(yql_cost_function.h)
 
+PEERDIR_FROM_POLICY(
+    ALLOW
+    toloka/analytics/programs/yql_parser
+)
+
 END()
 
 RECURSE(
+    project_settings
     cbo
     credentials
     dq_expr_nodes

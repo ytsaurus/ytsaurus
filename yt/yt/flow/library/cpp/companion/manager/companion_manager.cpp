@@ -16,8 +16,35 @@ namespace NYT::NFlow::NCompanion {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+struct TLoadedManagerPort
+{
+    const TCompanionManager* Owner;
+    ECompanionTransport Transport;
+};
+
+struct TLoadedManagerPorts
+{
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
+    THashMap<int, TLoadedManagerPort> Owners;
+};
+
+TLoadedManagerPorts& GetLoadedManagerPorts()
+{
+    static TLoadedManagerPorts ports;
+    return ports;
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TCompanionManagerParameters::Register(TRegistrar registrar)
 {
+    registrar.Parameter("transport", &TThis::Transport)
+        .Default(ECompanionTransport::Grpc)
+        .DontSerializeDefault();
     registrar.Parameter("timeout", &TThis::Timeout)
         .Default(TDuration::Seconds(10));
     registrar.Parameter("backoff", &TThis::Backoff)
@@ -53,9 +80,15 @@ void TCompanionManagerParameters::Register(TRegistrar registrar)
 
 TCompanionManager::TCompanionManager(TResourceContextPtr context, TDynamicResourceContextPtr dynamicContext)
     : TResourceBase(context, std::move(dynamicContext))
-    , CompanionConfig_(GetCompanionExecutionConfig())
-    , CompanionAddress_(Format("0.0.0.0:%v", CompanionConfig_->Port))
-    , CompanionClient_(CreateCompanionClient(GetContext()->StatusProfiler->WithPrefix("/common_companion_client")))
+    , CompanionConfig_([this] {
+        auto config = NYTree::CloneYsonStruct(GetCompanionExecutionConfig());
+        config->Transport = GetParameters()->Transport;
+        return config;
+    }())
+    , CompanionAddress_(Format("%v:%v", CompanionConfig_->Transport == ECompanionTransport::YTRpc ? "localhost" : "0.0.0.0", CompanionConfig_->Port))
+    , CompanionClient_(CreateCompanionClient(
+        GetContext()->StatusProfiler->WithPrefix("/common_companion_client"),
+        context->Profiler))
     , Profiler_(context->Profiler.WithPrefix("/companion_manager"))
     , OrphanJobRemovalCounter_(Profiler_.Counter("/orphan_job_removals"))
     , JobRemovalFailureCounter_(Profiler_.Counter("/job_removal_failures"))
@@ -69,15 +102,20 @@ TCompanionManager::~TCompanionManager()
     if (ProcessManager_) {
         ProcessManager_->Shutdown();
     }
+    ReleasePort();
 }
 
-ICompanionClientPtr TCompanionManager::CreateCompanionClient(IStatusProfilerPtr statusProfiler)
+ICompanionClientPtr TCompanionManager::CreateCompanionClient(
+    IStatusProfilerPtr statusProfiler,
+    NProfiling::TProfiler profiler)
 {
     return New<TCompanionClient>(
         CompanionAddress_,
+        CompanionConfig_->Transport,
         GetParameters()->Timeout,
         GetParameters()->Backoff,
-        statusProfiler);
+        statusProfiler,
+        std::move(profiler));
 }
 
 TProcessManagerBasePtr TCompanionManager::CreateProcessManager()
@@ -93,24 +131,76 @@ TProcessManagerBasePtr TCompanionManager::CreateProcessManager()
         Logger,
         Profiler_,
         GetContext()->StatusProfiler->WithPrefix("/companion_process_manager"),
-        GetParameters()->Entrypoint);
+        GetParameters()->Entrypoint,
+        CompanionConfig_);
 }
 
 TFuture<void> TCompanionManager::Load(const THashMap<TResourceId, IResourcePtr>& /*dependencies*/)
 {
+    if (LoadFuture_) {
+        auto result = LoadFuture_.TryGet();
+        if (!result || result->IsOK()) {
+            return LoadFuture_;
+        }
+    }
     ProcessManager_ = CreateProcessManager();
-    JobReconciliationExecutor_ = New<NConcurrency::TPeriodicExecutor>(
-        GetContext()->Invoker,
-        BIND(&TCompanionManager::ReconcileJobs, MakeWeak(this)),
-        GetParameters()->JobReconciliationPeriod);
-    return BIND([this, weakThis = MakeWeak(this)] () {
+    LoadFuture_ = BIND([this, weakThis = MakeWeak(this)] () {
         if (auto strongThis = weakThis.Lock()) {
-            ProcessManager_->Start();
-            JobReconciliationExecutor_->Start();
+            JobReconciliationExecutor_ = New<NConcurrency::TPeriodicExecutor>(
+                GetContext()->Invoker,
+                BIND(&TCompanionManager::ReconcileJobs, MakeWeak(this)),
+                GetParameters()->JobReconciliationPeriod);
+            // A replacement may be constructed while the previous manager is still loaded.
+            // Claim the port before Start(), whose zombie cleanup may kill its companion.
+            ClaimPort();
+            try {
+                ProcessManager_->Start();
+                JobReconciliationExecutor_->Start();
+            } catch (...) {
+                ProcessManager_->Shutdown();
+                ReleasePort();
+                throw;
+            }
         }
     })
         .AsyncVia(GetContext()->Invoker)
         .Run();
+    return LoadFuture_;
+}
+
+ECompanionTransport TCompanionManager::GetLoadedTransport(int port)
+{
+    auto& ports = GetLoadedManagerPorts();
+    auto guard = Guard(ports.Lock);
+    auto it = ports.Owners.find(port);
+
+    THROW_ERROR_EXCEPTION_UNLESS(it != ports.Owners.end(), "No loaded companion manager owns port %v", port);
+
+    return it->second.Transport;
+}
+
+void TCompanionManager::ClaimPort()
+{
+    auto& ports = GetLoadedManagerPorts();
+    auto guard = Guard(ports.Lock);
+    if (!ports.Owners.emplace(
+        CompanionConfig_->Port,
+        TLoadedManagerPort{this, CompanionConfig_->Transport})
+            .second)
+    {
+        THROW_ERROR_EXCEPTION("Another loaded companion manager owns this process-local port")
+            .With("port", CompanionConfig_->Port);
+    }
+}
+
+void TCompanionManager::ReleasePort()
+{
+    auto& ports = GetLoadedManagerPorts();
+    auto guard = Guard(ports.Lock);
+    auto it = ports.Owners.find(CompanionConfig_->Port);
+    if (it != ports.Owners.end() && it->second.Owner == this) {
+        ports.Owners.erase(it);
+    }
 }
 
 std::string TCompanionManager::GetSessionId() const

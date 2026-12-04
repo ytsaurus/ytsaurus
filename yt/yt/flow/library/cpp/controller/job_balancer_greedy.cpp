@@ -30,7 +30,7 @@ TRebalanceResult DoBalanceGreedy(
             }
             freePartitions[partition->ComputationId].insert(partitionId);
             auto controller = GetOrCrash(controllers, partition->ComputationId);
-            double weight = controller->ComputePartitionWeight(partitionId, flowView);
+            double weight = ComputePartitionWeight(*partition, *controller);
             THROW_ERROR_EXCEPTION_IF(std::isnan(weight), "Partition weight is none");
             weights[partitionId] = weight;
             totalWeightPerComputation[partition->ComputationId] += weight;

@@ -20,7 +20,7 @@ namespace NYT::NTabletBalancer {
 extern const std::string DefaultParameterizedMetricFormula;
 extern const std::vector<NYPath::TYPath> ParameterizedBalancingAttributes;
 
-///////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////
 
 double ExtractMetricValue(
     const NTableClient::TUnversionedValue& value,

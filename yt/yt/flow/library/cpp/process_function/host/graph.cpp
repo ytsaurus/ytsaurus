@@ -139,6 +139,11 @@ public:
         return Underlying_->GetProfiler().WithPrefix(ProfilerPrefix_);
     }
 
+    IComputationTracerPtr GetComputationTracer() const override
+    {
+        return Underlying_->GetComputationTracer();
+    }
+
     NHttp::IClientPtr GetHttpClient() const override
     {
         return Underlying_->GetHttpClient();
@@ -160,14 +165,20 @@ public:
     }
 
 protected:
+    void RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const override
+    {
+        THROW_ERROR_EXCEPTION("Async processors are not supported inside a process function graph")
+            .With("async_processor", descriptor->Name);
+    }
+
     IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& /*name*/) const override
     {
         THROW_ERROR_EXCEPTION("External state managers are not supported inside a process function graph");
     }
 
-    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& /*name*/) const override
+    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const override
     {
-        THROW_ERROR_EXCEPTION("External state joiners are not supported inside a process function graph");
+        return ForwardExternalStateJoiner(Underlying_, name);
     }
 
 private:
@@ -219,6 +230,7 @@ TComputationSpecPtr BuildNodeView(
     view->ProcessingFunction = node->ProcessingFunction;
     view->ProcessingFunctionParameters = node->ProcessingFunctionParameters;
     view->GroupBySchema = computation->GroupBySchema;
+    view->ExternalStateJoiners = computation->ExternalStateJoiners;
     view->InputStreamIds = node->InputStreamIds;
     view->OutputStreamIds = node->OutputStreamIds;
     // A node sees the sources it reads and the sinks of the streams it writes, as a function hosted alone would.
@@ -336,6 +348,16 @@ public:
             localState,
             dynamicParameters,
             Swift_ ? std::nullopt : std::optional(outer->GetEpochUniqueSeqNo()));
+    }
+
+    IComputationTracerPtr GetComputationTracer() const override
+    {
+        return Outer_->GetComputationTracer();
+    }
+
+    TSystemTimestamp GetOutputSystemTimestamp() const override
+    {
+        return Outer_->GetOutputSystemTimestamp();
     }
 
     NConcurrency::IThroughputThrottlerPtr GetThrottlerOrThrow(const TThrottlerId& throttlerId) override
@@ -565,6 +587,11 @@ private:
     {
         THROW_ERROR_EXCEPTION_UNLESS(graph.Active_ && InvocationId_ == graph.InvocationId_,
             "Process function graph output collector was used outside its Process invocation");
+    }
+
+    void DoAddFailedMessage(const TInputMessageConstPtr& /*message*/, const TError& /*reason*/) override
+    {
+        THROW_ERROR_EXCEPTION("Failed message capture is not supported inside a process function graph");
     }
 
     void DoAddMessage(TMessage&& message, TAddMessageOptions options) override

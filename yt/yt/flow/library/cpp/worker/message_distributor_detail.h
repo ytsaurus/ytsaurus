@@ -130,7 +130,7 @@ using TRoutedTaskSet = std::set<TRoutedTask, TRoutedTaskKeyComparator>;
 
 struct TOrderingTimestampBiases final
 {
-    THashMap<std::pair<TStreamId, TComputationId>, double> Biases;
+    THashMap<std::pair<TStreamId, TComputationId>, TStreamOrderingParams> Params;
 };
 
 using TOrderingTimestampBiasesPtr = TIntrusivePtr<TOrderingTimestampBiases>;
@@ -148,16 +148,11 @@ class TMessageDistributorState
     : public TRefCounted
 {
 public:
-    explicit TMessageDistributorState(IJobDirectoryPtr jobDirectory)
-        : JobDirectory(std::move(jobDirectory))
-        , DynamicSpec(New<TDynamicMessageDistributorSpec>())
-        , PipelineSpec(New<TPipelineSpec>())
-        , CachedBiases_(New<TOrderingTimestampBiases>())
-    { }
+    explicit TMessageDistributorState(IJobDirectoryPtr jobDirectory);
 
     const IJobDirectoryPtr JobDirectory;
-    TAtomicIntrusivePtr<TDynamicMessageDistributorSpec> DynamicSpec;
     TAtomicIntrusivePtr<TPipelineSpec> PipelineSpec;
+    TAtomicIntrusivePtr<TDynamicPipelineSpec> DynamicPipelineSpec;
     TAtomicIntrusivePtr<TMessageTransferingInfo> MessageTransferingInfo;
 
     //! Returns the per-stream statistics holder (creating it on first use) together with whether the
@@ -231,7 +226,7 @@ public:
 
     void Start() noexcept;
 
-    void Send(TRoutedTask task) noexcept;
+    void Send(std::deque<TRoutedTask> tasks) noexcept;
 
     void Reconfigure(const TDynamicMessageDistributorSpecPtr& dynamicSpec) noexcept;
 
@@ -283,7 +278,10 @@ private:
     TInstant UpdateGaugesInstant_ = TInstant::Zero();
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, SentTasksLock_);
-    std::vector<TRoutedTask> SentTasks_;
+    std::vector<std::deque<TRoutedTask>> SentTasks_;
+
+    // Counts handed-off tasks in benchmarks.
+    friend class TMessageDistributorBenchmarkPeer;
 
 private:
     std::vector<TTask> DoStopJob(const TJobId& jobId) noexcept;
@@ -323,7 +321,7 @@ public:
         TJobId fromJobId,
         std::deque<TDistributorOutputMessage>&& messages) override;
 
-    void Reconfigure(TPipelineSpecPtr pipelineSpec, TDynamicMessageDistributorSpecPtr dynamicSpec) override;
+    void Reconfigure(TPipelineSpecPtr pipelineSpec, TDynamicPipelineSpecPtr dynamicPipelineSpec) override;
 
     void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo) override;
 
@@ -333,11 +331,44 @@ protected:
     const NLogging::TLogger Logger;
 
 private:
+    //! Routing-thread state of a destination worker.
+    struct TDestinationWorkerState
+        : public TRefCounted
+    {
+        const TWorkerConnectionPtr Connection;
+
+        //! Tasks routed in the current pass; batching amortizes the lock and invoker enqueue
+        //! that a per-message send would pay.
+        std::deque<TRoutedTask> PendingTasks;
+
+        explicit TDestinationWorkerState(TWorkerConnectionPtr connection);
+    };
+
+    using TDestinationWorkerStatePtr = TIntrusivePtr<TDestinationWorkerState>;
+
     struct TDestinationJobState
     {
-        TFuture<void> CanRouteFuture;
-        TWorkerConnectionPtr Connection;
+        const i64 RoutingGateGeneration;
+
+        //! Null if no messages were routed to the job yet.
+        TDestinationWorkerStatePtr Worker;
+
+        explicit TDestinationJobState(i64 routingGateGeneration);
     };
+
+    //! Destination of a task in a particular job directory snapshot.
+    struct TTaskRoute
+    {
+        bool SourceJobAlive = false;
+        //! Null for an unknown computation.
+        std::optional<TKey> Key;
+        //! Points into the snapshot; null when no executing partition owns the key.
+        const TMessageRoute* Route = nullptr;
+    };
+
+    // Drives routing passes directly in benchmarks.
+    friend class TMessageDistributorBenchmarkPeer;
+    friend class TMessageDistributorTestPeer;
 
     const TMessageDistributorStatePtr State_;
     const IJobDirectoryPtr JobDirectory_;
@@ -363,12 +394,14 @@ private:
     //! only. Source liveness uses the latest snapshot from JobDirectory_, not this one.
     TJobDirectorySnapshotPtr RoutingSnapshot_;
 
-    THashMap<std::string, TWorkerConnectionPtr> WorkerAddressToConnection_;
+    THashMap<std::string, TDestinationWorkerStatePtr> DestinationWorkerStates_;
     THashMap<TJobId, TDestinationJobState> DestinationJobStates_;
 
     //! Gate: a newly added destination job becomes routable only after every job removed in the
     //! same reconfiguration has returned its tasks. Serialized-thread only.
     TFuture<void> CanRouteToNewJobsFuture_ = OKFuture;
+    i64 RoutingGateGeneration_ = 0;
+    i64 CompletedRoutingGateGeneration_ = 0;
 
 private:
     static void ProcessUnknownTasks(TWeakPtr<TMessageDistributor> weakThis);
@@ -376,7 +409,20 @@ private:
     //! Routes everything currently in UnknownTasks_; returns whether any task was routed.
     bool DoProcessUnknownTasks() noexcept;
 
-    bool TryRouteTask(const TJobDirectorySnapshotPtr& routingSnapshot, TTask& task, const std::optional<TKey>& key) noexcept;
+    //! Computes the source liveness against |latestSnapshot| and the destination of each task against
+    //! |routingSnapshot|.
+    std::vector<TTaskRoute> ComputeTaskRoutes(
+        const TJobDirectorySnapshotPtr& latestSnapshot,
+        const TJobDirectorySnapshotPtr& routingSnapshot,
+        const std::vector<TTask*>& tasks) noexcept;
+
+    //! On success moves |task| to its worker's pending tasks; a worker that had none
+    //! is added to |workersWithPendingTasks|.
+    bool TryRouteTask(
+        TTask& task,
+        const TTaskRoute& taskRoute,
+        i64 completedRoutingGateGeneration,
+        std::vector<TDestinationWorkerState*>* workersWithPendingTasks) noexcept;
 
     void EnqueueProducedTasks(std::vector<TTask>&& tasks) noexcept;
 
@@ -386,6 +432,8 @@ private:
 
     //! Stops removed jobs/workers, refreshes the routing gate and advances RoutingSnapshot_.
     void DoOnSnapshotPublished(const TJobDirectorySnapshotPtr& snapshot) noexcept;
+
+    void UpdateRoutingGate(std::vector<TFuture<void>> gateFutures) noexcept;
 
     void DoReconfigure() noexcept;
 };
@@ -453,7 +501,8 @@ DEFINE_REFCOUNTED_TYPE(TExponentialThinner);
 template <typename TTaskIterateFunction, typename TSelectedCallback>
 bool SelectTasksToSend(
     TTaskIterateFunction queuedTaskIterateFunction,
-    const THashMap<std::pair<TStreamId, TComputationId>, double>& orderingTimestampBiases,
+    const THashMap<std::pair<TStreamId, TComputationId>, TStreamOrderingParams>& streamOrderingParams,
+    TInstant now,
     THashMap<std::pair<TJobId, TStreamId>, i64> inflatedNextBatchByteLimit,
     TWorkerConnection::TBatchLimiter& batchTotalLimiter,
     TSelectedCallback selectedCallback)
@@ -466,7 +515,8 @@ bool SelectTasksToSend(
         TJobId JobId;
         TSetIterator It;
         TSet* Set = nullptr;
-        double Bias = 0;
+        TStreamOrderingParams OrderingParams;
+        TSystemTimestamp StaleBound;
         i64* InflatedLimit = nullptr;
     };
 
@@ -485,8 +535,11 @@ bool SelectTasksToSend(
     const auto& Logger = WorkerLogger();
 #endif
 
-    auto getTaskPriority = [] (const TRoutedTask& routedTask, double bias) {
-        return TTaskKey(TSystemTimestamp(routedTask.Task.Message->AlignmentTimestamp.Underlying() + bias), routedTask.Task.Id);
+    auto getTaskPriority = [] (const TRoutedTask& routedTask, const TState& state) {
+        const auto& message = routedTask.Task.Message;
+        return TTaskKey(
+            MakeOrderingKey(message->AlignmentTimestamp, message->SystemTimestamp, state.OrderingParams, state.StaleBound),
+            routedTask.Task.Id);
     };
 
     std::deque<TState> states;
@@ -494,11 +547,18 @@ bool SelectTasksToSend(
     queuedTaskIterateFunction([&] (const auto& jobId, const auto& streamId, auto& tasks) {
         if (!tasks.empty()) {
             const auto it = tasks.begin();
-            const double bias = GetOrDefault(orderingTimestampBiases, std::pair<TStreamId, TComputationId>(it->Task.Message->StreamId, it->Task.ComputationId));
+            const auto orderingParams = GetOrDefault(streamOrderingParams, std::pair<TStreamId, TComputationId>(it->Task.Message->StreamId, it->Task.ComputationId));
             // THashMap is node-based, so this slot reference stays valid as more queues insert below.
             auto& inflatedLimit = inflatedNextBatchByteLimit[std::pair{jobId, streamId}];
-            auto& state = states.emplace_back(TState{.JobId = jobId, .It = it, .Set = &tasks, .Bias = bias, .InflatedLimit = &inflatedLimit});
-            heap.push_back(THeapElement{.TaskKey = getTaskPriority(*it, bias), .State = &state});
+            auto& state = states.emplace_back(TState{
+                .JobId = jobId,
+                .It = it,
+                .Set = &tasks,
+                .OrderingParams = orderingParams,
+                .StaleBound = GetStaleInputBoostBound(now, orderingParams.StaleInputBoostAge),
+                .InflatedLimit = &inflatedLimit,
+            });
+            heap.push_back(THeapElement{.TaskKey = getTaskPriority(*it, state), .State = &state});
         }
     });
 
@@ -510,7 +570,7 @@ bool SelectTasksToSend(
     auto advanceFront = [&] {
         auto* state = heap.front().State;
         if (++state->It != state->Set->end()) {
-            heap.front().TaskKey = getTaskPriority(*state->It, state->Bias);
+            heap.front().TaskKey = getTaskPriority(*state->It, *state);
             AdjustHeapFront(heap.begin(), heap.end());
         } else {
             dropFront();

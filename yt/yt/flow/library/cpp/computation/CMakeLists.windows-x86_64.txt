@@ -25,6 +25,7 @@ target_link_libraries(library-cpp-computation PUBLIC
   cpp-containers-absl
   cpp-containers-insert_only_concurrent_cache
   library-cpp-iterator
+  library-cpp-int128
   cpp-yt-misc
   library-cpp-serializer
   library-query-base
@@ -39,6 +40,7 @@ target_link_libraries(library-cpp-computation PUBLIC
 )
 
 target_sources(library-cpp-computation PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/async_processor_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/key_count_observer.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/read_delay.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/computation_base.cpp
@@ -46,6 +48,7 @@ target_sources(library-cpp-computation PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/controller_base.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/event_timestamp_assigner.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/external_state_manager_base.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/external_state_timestamp.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/key_visitor.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/static_table_key_visitor_joiner.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/key_visitor_store.cpp
@@ -88,6 +91,7 @@ target_link_libraries(library-cpp-computation.global PUBLIC
   cpp-containers-absl
   cpp-containers-insert_only_concurrent_cache
   library-cpp-iterator
+  library-cpp-int128
   cpp-yt-misc
   library-cpp-serializer
   library-query-base

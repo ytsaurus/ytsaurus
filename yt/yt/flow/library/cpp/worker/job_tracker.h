@@ -26,10 +26,12 @@ namespace NYT::NFlow::NWorker {
 struct TJobTrackerContext
     : public TRefCounted
 {
+    TStateCacheConfigPtr StateCacheConfig;
     TNodeInfoPtr WorkerNodeInfo;
     NClient::NCache::IClientsCachePtr ClientsCache;
     NYPath::TRichYPath PipelinePath;
     IInvokerPtr ControlInvoker;
+    IInvokerPtr InputBufferPoolInvoker;
     IMessageDistributorPtr MessageDistributor;
     IInputManagerPtr InputManager;
     IPipelineAuthenticatorPtr PipelineAuthenticator;
@@ -37,6 +39,7 @@ struct TJobTrackerContext
     IJobDirectoryPtr JobDirectory;
     //! Groups this worker belongs to; select the per-group buffer pool overrides.
     std::vector<TWorkerGroupId> WorkerGroups;
+    THashMap<std::string, ssize_t> Capabilities;
     NObjectClient::TCellTag ClockClusterTag;
     NYT::NHttp::IClientPtr HttpClient;
     NYT::NHttp::IClientPtr HttpsClient;
@@ -44,10 +47,8 @@ struct TJobTrackerContext
     IStatusProfilerPtr StatusProfiler;
     NFileStorage::IFileStoragePtr FileStorage;
 
-    //! Returns the current channel to the controller's distributed-throttler
-    //! service, or null if disconnected. Forwarded into each computation's
-    //! context. Thread-safe.
-    std::function<NRpc::IChannelPtr()> DistributedThrottlerChannel;
+    NRpc::IChannelPtr ControllerChannel;
+    NDistributedThrottler::IWorkerThrottlerFactoryPtr ThrottlerFactory;
 
     NApi::IClientPtr GetClient() const;
 };
@@ -65,15 +66,14 @@ struct IJobTracker
 
     virtual TFuture<std::vector<TJobStatusPtr>> GetStatuses() = 0;
 
-    virtual THashMap<TResourceId, TWorkerResourceStatusPtr> GetResourceStatuses() = 0;
-
-    virtual THashMap<TResourceId, EPreloadedResourceState> GetPreloadedStates() = 0;
+    virtual void FillRuntimeStatus(const TWorkerStatusPtr& status) = 0;
 
     virtual TLineageRatios GetLineageRatios(TInstant now) = 0;
 
     virtual void Reconfigure(
         TExecutionSpecPtr executionSpec,
-        const THashMap<TJobId, TDynamicPartitionSpecPtr>& dynamicComputationPartitionSpecs) = 0;
+        const THashMap<TJobId, TDynamicPartitionSpecPtr>& dynamicComputationPartitionSpecs,
+        const THashMap<TResourceInstanceId, TResourceInstanceDynamicSpecPtr>& resourceDynamicSpecs) = 0;
 
     virtual void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo) = 0;
 

@@ -1,5 +1,7 @@
 PY3TEST()
 
+SET(YT_SIZE_TESTS_BUNDLE yes)
+
 SET(YT_SPLIT_FACTOR 55)
 
 SET(YT_TIMEOUT 2400)
@@ -22,7 +24,7 @@ IF (SANITIZER_TYPE)
 ELSE()
     REQUIREMENTS(
         cpu:16
-        ram:20
+        ram:28
     )
 ENDIF()
 

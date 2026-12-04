@@ -65,6 +65,7 @@ target_link_libraries(yt-yt-core PUBLIC
   contrib-deprecated-yajl
   contrib-libs-lz4
   contrib-libs-openssl
+  cpp-containers-absl
   cpp-openssl-init
   cpp-openssl-io
   cpp-threading-thread_local
@@ -225,6 +226,7 @@ target_sources(yt-yt-core PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/core/misc/fair_share_hierarchical_queue.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/core/misc/jitter.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/core/misc/linear_probe.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/core/misc/mex_set.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/core/misc/relaxed_mpsc_queue.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/core/misc/parser_helpers.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/core/misc/pattern_formatter.cpp
@@ -419,6 +421,7 @@ target_link_libraries(yt-yt-core.global PUBLIC
   contrib-deprecated-yajl
   contrib-libs-lz4
   contrib-libs-openssl
+  cpp-containers-absl
   cpp-openssl-init
   cpp-openssl-io
   cpp-threading-thread_local

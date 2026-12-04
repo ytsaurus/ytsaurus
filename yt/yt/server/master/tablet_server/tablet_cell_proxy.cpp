@@ -282,7 +282,7 @@ private:
                         const std::vector<IMapNodePtr>& remoteTablets)
                     {
                         TStringStream output;
-                        TYsonWriter writer(&output, EYsonFormat::Pretty, EYsonType::Node);
+                        TBufferedYsonWriter writer(&output, EYsonFormat::Pretty, EYsonType::Node);
 
                         writer.OnBeginMap();
 

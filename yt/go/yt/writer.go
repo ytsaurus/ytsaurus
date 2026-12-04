@@ -473,12 +473,12 @@ type (
 		createOptions *CreateNodeOptions
 		computeMD5    bool
 
-		buffer *bytes.Buffer
+		buffer []byte
 		err    error
 	}
 )
 
-// WithWriteFileBatchSize sets batch size (in bytes) for WriteFile.
+// WithWriteFileBatchSize sets batch size (in bytes) for WriteFile. Every batch but the last one has exactly this size.
 func WithWriteFileBatchSize(batchSize int) WriteFileOption {
 	return func(w *fileWriter) {
 		w.batchSize = batchSize
@@ -513,17 +513,32 @@ func (w *fileWriter) Write(p []byte) (int, error) {
 		return 0, w.err
 	}
 
-	w.buffer.Write(p)
-	if w.buffer.Len() >= w.batchSize {
-		if err := w.writeBatch(); err != nil {
-			return 0, err
+	written := len(p)
+	for len(p) > 0 {
+		size := len(p)
+		if room := w.batchSize - len(w.buffer); room > 0 {
+			size = min(size, room)
+		}
+		if need := len(w.buffer) + size; need > cap(w.buffer) {
+			newCap := max(2*cap(w.buffer), need)
+			if need <= w.batchSize {
+				newCap = min(newCap, w.batchSize)
+			}
+			w.buffer = append(make([]byte, 0, newCap), w.buffer...)
+		}
+		w.buffer = append(w.buffer, p[:size]...)
+		p = p[size:]
+		if len(w.buffer) >= w.batchSize {
+			if err := w.writeBatch(); err != nil {
+				return 0, err
+			}
 		}
 	}
-	return len(p), nil
+	return written, nil
 }
 
 func (w *fileWriter) flush() error {
-	if w.buffer.Len() == 0 {
+	if len(w.buffer) == 0 {
 		return nil
 	}
 	return w.writeBatch()
@@ -533,14 +548,14 @@ func (w *fileWriter) writeBatch() error {
 	w.err = writeBatchWithRetries(w.ctx, w.yc, w.retryCount, func(attemptTx Tx) error {
 		return attemptTx.(rawFileWriter).WriteFileRaw(w.ctx, w.path, &WriteFileOptions{
 			ComputeMD5: w.computeMD5,
-		}, w.buffer)
+		}, bytes.NewBuffer(w.buffer))
 	})
 	if w.err != nil {
 		return w.err
 	}
 
 	w.path.SetAppend()
-	w.buffer.Reset()
+	w.buffer = w.buffer[:0]
 	return nil
 }
 
@@ -581,7 +596,6 @@ func WriteFile(ctx context.Context, yc CypressClient, path ypath.Path, opts ...W
 		ctx:        ctx,
 		batchSize:  defaultBatchSize,
 		retryCount: 10,
-		buffer:     new(bytes.Buffer),
 	}
 
 	var ok bool

@@ -5,6 +5,7 @@
 #include "hunk_lock_manager.h"
 #include "hunks_serialization.h"
 #include "private.h"
+#include "replication_stream_manager.h"
 #include "serialize.h"
 #include "sorted_dynamic_store.h"
 #include "sorted_store_manager.h"
@@ -83,6 +84,7 @@ public:
         IWireWriteCommandsReader* reader,
         EAtomicity atomicity,
         bool versioned,
+        TReplicationStreamId replicationStreamId,
         int rowCount,
         i64 dataWeight) override
     {
@@ -90,6 +92,13 @@ public:
             ? TWriteContext{}
             : CreateWriteContext(transaction);
         context.Phase = EWritePhase::Prelock;
+
+        if (transaction) {
+            ReplicationStreamManager_.TryAcquireFence(
+                replicationStreamId,
+                transaction->GetId())
+                .ThrowOnError();
+        }
 
         auto lockless =
             atomicity == EAtomicity::None ||
@@ -119,6 +128,7 @@ public:
         TTransaction* transaction,
         TTransactionGeneration generation,
         const TTransactionWriteRecord& writeRecord,
+        TReplicationStreamId replicationStreamId,
         bool lockless) override
     {
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
@@ -159,11 +169,17 @@ public:
             transaction,
             writeRecord,
             lockless ? EWriteLockingMode::Lockless : EWriteLockingMode::Locked);
+
+        if (replicationStreamId) {
+            ReplicationStreamManager_.VerifyFence(replicationStreamId, transaction->GetId());
+            PersistReplicationStreamId(replicationStreamId, transaction->GetId());
+        }
     }
 
     void AtomicFollowerWriteRows(
         TTransaction* transaction,
         const TTransactionWriteRecord& writeRecord,
+        TReplicationStreamId replicationStreamId,
         bool lockless) override
     {
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
@@ -177,6 +193,11 @@ public:
             transaction,
             writeRecord,
             lockless ? EWriteLockingMode::Lockless : EWriteLockingMode::Locked);
+
+        if (replicationStreamId) {
+            AcquireReplicationFenceOrCrash(replicationStreamId, transaction->GetId());
+            PersistReplicationStreamId(replicationStreamId, transaction->GetId());
+        }
     }
 
     void NonAtomicWriteRows(
@@ -374,6 +395,8 @@ public:
             CommitLocklessRows(transaction, /*delayed*/ false);
         }
 
+        ReplicationStreamManager_.ReleaseFence(transaction->GetId());
+
         if (NeedsSerialization(transaction)) {
             YT_TLOG_DEBUG("Transaction requires serialization in tablet")
                 .With("TransactionId", transaction->GetId());
@@ -388,18 +411,11 @@ public:
                 auto partsAddedInTablet = transaction->GetPartsLeftToPerRowSerialize() - partCountBefore;
                 YT_ASSERT(partsAddedInTablet >= 0);
 
-                // COMPAT(ponasenko-rs)
-                if (auto reign = static_cast<ETabletReign>(GetCurrentMutationContext()->Request().Reign);
-                    reign >= ETabletReign::PerRowSequencerFixes)
-                {
-                    // All parts related to current tablet can be already serialized.
-                    if (partsAddedInTablet > 0) {
-                        transaction->PerRowSerializingTabletIds().insert(Tablet_->GetId());
-                    } else {
-                        OnTransactionFinished(transaction);
-                    }
-                } else {
+                // All parts related to current tablet can be already serialized.
+                if (partsAddedInTablet > 0) {
                     transaction->PerRowSerializingTabletIds().insert(Tablet_->GetId());
+                } else {
+                    OnTransactionFinished(transaction);
                 }
             } else {
                 transaction->CoarseSerializingTabletIds().insert(Tablet_->GetId());
@@ -419,6 +435,7 @@ public:
         AbortLocklessRows(transaction);
         AbortLockedRows(transaction);
         AbortPrelockedRows(transaction);
+        ReplicationStreamManager_.ReleaseFence(transaction->GetId());
 
         OnTransactionFinished(transaction);
     }
@@ -476,8 +493,8 @@ public:
     {
         auto writeLogState = FindTransactionWriteLogState(transaction->GetId());
         const auto& writeLog = writeLogState->LockedWriteLog;
-        const auto& batchIt = writeLog[writeLogIndex.CommandBatchIndex];
-        const auto& command = batchIt.WriteCommands.Commands()[writeLogIndex.CommandIndexInBatch];
+        const auto& batch = writeLog[writeLogIndex.CommandBatchIndex];
+        const auto& command = batch.WriteCommands.Commands()[writeLogIndex.CommandIndexInBatch];
 
         rowRef.StoreManager->CommitPerRowsSerializedLockGroup(
             transaction,
@@ -490,7 +507,9 @@ public:
             lockIndex,
             onAfterSnapshotLoaded);
 
-        if (transaction->GetPartsLeftToPerRowSerialize() == 0) {
+        // During snapshot loading, other tablets and transactions may not have
+        // reconstructed their pending parts yet.
+        if (!onAfterSnapshotLoaded && transaction->GetPartsLeftToPerRowSerialize() == 0) {
             const auto& transactionManager = Host_->GetTransactionManager();
             transactionManager->PerRowSerialized(transaction);
         }
@@ -547,6 +566,12 @@ public:
                 EraseOrCrash(TransactionIdToLockState_, transaction->GetId());
             }
         }
+
+        // COMPAT(tea-mur): Merge with the block above once
+        // DetectTransientTransactionsPerTablet is enabled everywhere.
+        if (!TransactionIdToWriteLogState_.contains(transaction->GetId())) {
+            ReplicationStreamManager_.ReleaseFence(transaction->GetId());
+        }
     }
 
     void OnTransientGenerationPromoted(TTransaction* transaction) override
@@ -555,6 +580,7 @@ public:
 
         AbortPrelockedRows(transaction);
         AbortLockedRows(transaction);
+        ReplicationStreamManager_.ReleaseFence(transaction->GetId());
     }
 
     void OnPersistentGenerationPromoted(TTransaction* transaction) override
@@ -609,6 +635,7 @@ public:
                 .Item("prelocked_row_count").Value(lockState ? lockState->PrelockedRows.size() : 0)
                 .Item("locked_write_log_size").Value(writeLogState ? writeLogState->LockedWriteLog.Size() : 0)
                 .Item("lockless_write_log_size").Value(writeLogState ? writeLogState->LocklessWriteLog.Size() : 0)
+                .Item("replication_stream_id").Value(ReplicationStreamManager_.FindStream(transaction->GetId()))
             .EndMap();
     }
 
@@ -665,6 +692,14 @@ public:
             TransactionIdToLockState_.contains(transaction->GetId());
     }
 
+    TTransactionId FindReplicationStreamFence(
+        TReplicationStreamId replicationStreamId) const override
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        return ReplicationStreamManager_.FindFence(replicationStreamId);
+    }
+
     void StartEpoch() override
     {
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
@@ -705,6 +740,7 @@ public:
 
         TransactionIdToLockState_.clear();
         TransactionIdToWriteLogState_.clear();
+        ReplicationStreamManager_.Clear();
 
         WriteLogsMemoryTrackerGuard_.SetSize(0);
         Tablet_->RuntimeData()->DynamicMemoryUsagePerType[ETabletDynamicMemoryType::WriteLogs].store(
@@ -789,6 +825,10 @@ public:
                 FreezeWriteLog(&writeLogState->LockedWriteLog);
             }
 
+            if (!writeLogState->SomeRowsCommitted) {
+                AcquireReplicationFenceOrCrash(writeLogState->ReplicationStreamId, transactionId);
+            }
+
             for (const auto& writeRecord : writeLogState->LockedWriteLog) {
                 LockRows(transaction, writeRecord);
             }
@@ -813,26 +853,15 @@ public:
         for (const auto& [transactionId, writeLogState] : TransactionIdToWriteLogState_) {
             auto* transaction = transactionManager->GetPersistentTransaction(transactionId, externalizationToken);
             if (writeLogState->SomeRowsCommitted && Tablet_->GetSerializationType() == ETabletTransactionSerializationType::PerRow) {
-                transaction->IncrementPartsLeftToPerRowSerialize();
-
                 // Lock groups that were already serialized before the snapshot saving were persisted to the snapshot as part of TSortedDynamicStore.
                 // StartSerializingLockedRows at this point is needed to recalculate prepare sets and serializing heaps.
                 // Some heaps will be drained during OnAfterSnapshotLoaded but its values already in edit lists so edit list modifications will be skipped.
                 StartSerializingLockedRows(transaction, /*onAfterSnapshotLoaded*/ true);
-                transaction->DecrementPartsLeftToPerRowSerialize();
 
-                // NB: Otherwise this transaction should be committed and removed from TransactionIdToWriteLogState_ before saving to snapshot.
-                YT_VERIFY(transaction->GetPartsLeftToPerRowSerialize() != 0);
-
-                // COMPAT(ponasenko-rs): Remove after PersistPerRowSerializingTabletIds.
-                if (!transaction->PerRowSerializingTabletIds().contains(Tablet_->GetId())) {
-                    Y_UNUSED(ETabletReign::PersistPerRowSerializingTabletIds);
-
-                    YT_TLOG_ALERT("Per-row serializing transaction is not found in PerRowSerializingTabletIds")
-                        .With("TransactionId", transaction->GetId())
-                        .With("TabletId", Tablet_->GetId());
-                    transaction->PerRowSerializingTabletIds().insert(Tablet_->GetId());
-                }
+                // Pending parts are counted across all tablets. This tablet may have
+                // already serialized all its parts while another tablet is still blocked.
+                // Validate the counter in TTabletCellWriteManager::OnAfterSnapshotLoaded
+                // after all tablets have reconstructed their serialization state.
             }
         }
 
@@ -870,6 +899,7 @@ private:
 
         bool RowsPrepared = false;
         bool SomeRowsCommitted = false;
+        TReplicationStreamId ReplicationStreamId;
 
         struct TDelayedWriteState
         {
@@ -892,6 +922,7 @@ private:
 
             Save(context, RowsPrepared);
             Save(context, SomeRowsCommitted);
+            Save(context, ReplicationStreamId);
         }
 
         void Load(TLoadContext& context)
@@ -900,6 +931,10 @@ private:
 
             Load(context, RowsPrepared);
             Load(context, SomeRowsCommitted);
+            // COMPAT(tea-mur)
+            if (context.GetVersion() >= ETabletReign::ReplicationStreamFences) {
+                Load(context, ReplicationStreamId);
+            }
         }
 
         TCallback<void(TSaveContext&)> AsyncSave()
@@ -1059,6 +1094,31 @@ private:
 
     THashMap<TTransactionId, TTransactionWriteLogStatePtr> TransactionIdToWriteLogState_;
     THashMap<TTransactionId, TTransactionLockStatePtr> TransactionIdToLockState_;
+
+    TReplicationStreamManager ReplicationStreamManager_;
+
+    void AcquireReplicationFenceOrCrash(
+        TReplicationStreamId replicationStreamId,
+        TTransactionId transactionId)
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+
+        auto error = ReplicationStreamManager_.TryAcquireFence(replicationStreamId, transactionId);
+        YT_TLOG_FATAL_UNLESS(error.IsOK(), "Failed to acquire replication fence")
+            .With(error);
+    }
+
+    void PersistReplicationStreamId(
+        TReplicationStreamId replicationStreamId,
+        TTransactionId transactionId)
+    {
+        YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
+        YT_VERIFY(HasHydraContext());
+
+        const auto& writeLogState = GetOrCrash(TransactionIdToWriteLogState_, transactionId);
+        YT_VERIFY(!writeLogState->ReplicationStreamId);
+        writeLogState->ReplicationStreamId = replicationStreamId;
+    }
 
     TTransactionWriteLogStatePtr FindTransactionWriteLogState(TTransactionId transactionId)
     {
@@ -1272,6 +1332,8 @@ private:
         if (writeLogState->DelayedWriteState) {
             DropTransactionWriteLog(transaction, &writeLogState->DelayedWriteState->WriteLog);
         }
+
+        writeLogState->ReplicationStreamId = {};
     }
 
     void PrepareLocklessRows(TTransaction* transaction, bool persistent, bool snapshotLoading = false)

@@ -171,7 +171,8 @@ DEFINE_ENUM(EMasterReign,
     ((FixValidationHeartbeatSchedulingAndClearing)                  (3266))  // grphil
     ((ExpirationArmingTime_26_1)                                    (3267))  // theevilbird
 
-    // 26.2 starts here.
+    // 26.2 doesn't exist.
+    // 26.3 starts here.
     ((Start_26_2)                                                   (3300))  // ermolovd
     ((RemoveStagedNodesInTransactions_26_2)                         (3301))  // theevilbird
     ((AbortStuckTransactions_26_2)                                  (3302))  // h0pless
@@ -241,6 +242,29 @@ DEFINE_ENUM(EMasterReign,
     ((ReedSolomon46And55)                                           (3366))  // savrus
     ((ForbidMergingTabletsWithCumulativeDataWeight)                 (3367))  // akozhikhov
     ((FixHunkTabletValidateReshard)                                 (3368))  // akozhikhov
+    ((BatchUnstageChunkTrees)                                       (3369))  // aleksandra-zh
+    ((HydraCausalTime_26_2)                                         (3370))  // danilalexeev
+    ((FixPreserveAclUnderTransaction)                               (3371))  // achains
+    ((CheckPendingLocksAfterPrelockRelease_26_2)                    (3372))  // ivpiskarev
+    ((AccountMasterCellGroupLimits)                                 (3373))  // evanevannnn
+    ((LocationSpecificMaintenance)                                  (3374))  // evanevannnn
+    ((ValidateHunkChunksRemovalDuringPrepare)                       (3375))  // akozhikhov
+    ((TransactionSupervisorCausalTimestamps_26_2)                   (3376))  // danilalexeev
+    ((CleanupCrossCellCopyCompats)                                  (3377))  // h0pless
+    ((RemoveChunkWiseAccountingMigrationAccount)                    (3378))  // theevilbird
+    ((ConfigureSolomonExporterViaDynConfig)                         (3379))  // ivanzhukov
+
+    // 27.1 starts here.
+    ((Start_27_1)                                                   (3400))  // ermolovd
+    ((SequoiaSecondaryIndices)                                      (3401))  // sabdenovch
+    ((HydraCausalTime)                                              (3402))  // danilalexeev
+    ((CheckPendingLocksAfterPrelockRelease)                         (3403))  // ivpiskarev
+    ((TransactionSupervisorCausalTimestamps)                        (3404))  // danilalexeev
+    ((CleanupCrossCellCopyCompats_27_1)                             (3405))  // h0pless
+    ((FilteredDataNodeMediumDirectory)                              (3406))  // aleksandra-zh
+    ((ForbidNonExternalSequoiaChunkOwners)                          (3407))  // babenko
+    ((FixSecondaryIndexMovementFlag)                                (3408))  // sabdenovch
+    ((RemoveChunkWiseAccountingMigrationAccount_27_1)               (3409))  // theevilbird
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");

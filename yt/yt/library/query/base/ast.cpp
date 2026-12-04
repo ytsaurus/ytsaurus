@@ -4,9 +4,16 @@
 #include <library/cpp/yt/misc/variant.h>
 #include <library/cpp/yt/misc/optional.h>
 
+#include <util/string/cast.h>
 #include <util/string/escape.h>
 
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <iterator>
+#include <limits>
 #include <stack>
+#include <system_error>
 
 namespace NYT::NQueryClient::NAst {
 
@@ -116,6 +123,16 @@ bool operator==(const TIdentifierList& lhs, const TIdentifierList& rhs)
     return ExpressionListEqual(lhs, rhs);
 }
 
+namespace {
+
+bool IsNanLiteral(const TLiteralValue& value)
+{
+    const auto* number = std::get_if<double>(&value);
+    return number && std::isnan(*number);
+}
+
+} // namespace
+
 bool operator==(const TExpression& lhs, const TExpression& rhs)
 {
     if (const auto* typedLhs = lhs.As<TLiteralExpression>()) {
@@ -123,7 +140,8 @@ bool operator==(const TExpression& lhs, const TExpression& rhs)
         if (!typedRhs) {
             return false;
         }
-        return typedLhs->Value == typedRhs->Value;
+        return typedLhs->Value == typedRhs->Value ||
+            (IsNanLiteral(typedLhs->Value) && IsNanLiteral(typedRhs->Value));
     } else if (const auto* typedLhs = lhs.As<TReferenceExpression>()) {
         const auto* typedRhs = rhs.As<TReferenceExpression>();
         if (!typedRhs) {
@@ -335,6 +353,27 @@ void FormatElision(TStringBuilderBase* builder, int size)
     builder->AppendFormat(" ..[%v]", size);
 }
 
+namespace {
+
+void FormatDoubleLiteral(TStringBuilderBase* builder, double value)
+{
+    THROW_ERROR_EXCEPTION_IF(std::isnan(value), "NaN is not supported in query literals");
+
+    // Allow a sign, a decimal point, and a signed three-digit exponent.
+    std::array<char, std::numeric_limits<double>::max_digits10 + 7> buffer;
+    auto [end, error] = std::to_chars(buffer.data(), buffer.data() + std::ssize(buffer), value);
+    THROW_ERROR_EXCEPTION_IF(error != std::errc{}, "Failed to format double literal");
+
+    auto str = TStringBuf(buffer.data(), end);
+    builder->AppendString(str);
+    bool hasNoDecimalPointOrExponent = str.find_first_of(".e") == TStringBuf::npos;
+    if (std::isfinite(value) && hasNoDecimalPointOrExponent) {
+        builder->AppendChar('.');
+    }
+}
+
+} // namespace
+
 void FormatLiteralValue(TStringBuilderBase* builder, const TLiteralValue& value, const TFormatOptions& options)
 {
     Visit(value,
@@ -348,7 +387,7 @@ void FormatLiteralValue(TStringBuilderBase* builder, const TLiteralValue& value,
             builder->AppendFormat("%vu", value);
         },
         [&] (double value) {
-            builder->AppendFormat("%v", value);
+            FormatDoubleLiteral(builder, value);
         },
         [&] (bool value) {
             builder->AppendFormat("%v", value ? "true" : "false");
@@ -614,7 +653,11 @@ void FormatExpression(TStringBuilderBase* builder, const TExpression& expr, int 
     };
 
     if (auto* typedExpr = expr.As<TLiteralExpression>()) {
-        FormatLiteralValue(builder, typedExpr->Value, options);
+        if (IsNanLiteral(typedExpr->Value)) {
+            builder->AppendString("parse_double('%nan')");
+        } else {
+            FormatLiteralValue(builder, typedExpr->Value, options);
+        }
     } else if (auto* typedExpr = expr.As<TReferenceExpression>()) {
         FormatReference(builder, typedExpr->Reference, depth + 1, options);
     } else if (auto* typedExpr = expr.As<TAliasExpression>()) {
@@ -994,6 +1037,13 @@ std::string FormatExpression(const TExpressionList& exprs)
 {
     TStringBuilder builder;
     FormatExpression(&builder, exprs, /*depth*/ 0, {});
+    return builder.Flush();
+}
+
+std::string FormatExpressionConcise(const TExpression& expr)
+{
+    TStringBuilder builder;
+    FormatExpression(&builder, expr, /*depth*/ 0, {.ExpandAliases = false, .IsFinal = true, .Concise = true});
     return builder.Flush();
 }
 

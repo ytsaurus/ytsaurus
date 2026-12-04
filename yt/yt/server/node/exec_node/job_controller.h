@@ -30,7 +30,7 @@ struct IJobController
 {
     virtual void Initialize() = 0;
 
-    virtual void Start() = 0;
+    virtual TFuture<void> Start() = 0;
 
     //! Finds the job by its id, returns |nullptr| if no job is found.
     /*
@@ -57,6 +57,8 @@ struct IJobController
     virtual void SetJobsDisabledByMaster(bool value) = 0;
 
     virtual TFuture<void> GetAllJobsCleanupFinishedFuture() = 0;
+
+    virtual TFuture<void> GetJobCleanupDelayReleasedFuture() const = 0;
 
     virtual TFuture<void> AbortAllJobs(const TError& error) = 0;
 

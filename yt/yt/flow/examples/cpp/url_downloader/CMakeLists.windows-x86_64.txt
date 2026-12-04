@@ -25,7 +25,7 @@ set_property(TARGET yt-flow-examples-cpp-url_downloader PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-examples-cpp-url_downloader PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-url_downloader-lib
   cpp-process_function-host

@@ -1,11 +1,15 @@
 #include <yt/yt/flow/tests/transform_ordered_source/pipeline/proto/event_record.pb.h>
 
 #include <yt/yt/flow/library/cpp/computation/job_state/job_init_context.h>
+
+#include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 #include <yt/yt/flow/library/cpp/computation/transform_ordered_source_computation.h>
 
 #include <yt/yt/flow/library/cpp/parsers/proto.h>
 
+#include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
+#include <yt/yt/flow/library/cpp/common/runtime_context.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 
@@ -71,6 +75,49 @@ public:
 };
 
 YT_FLOW_DEFINE_COMPUTATION(TEventTransform);
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TOutputTimestampProcessFunction
+    : public IProcessFunction
+{
+public:
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        auto builder = context->MakeOutputMessageBuilder();
+        builder.Payload().SetValue(MakeUnversionedUint64Value(GetColumnValue<ui64>(message, "reduce_id")), "reduce_id");
+        builder.Payload().SetValue(MakeUnversionedInt64Value(GetColumnValue<i64>(message, "event_id")), "event_id");
+        builder.Payload().SetValue(MakeUnversionedUint64Value(context->GetOutputSystemTimestamp().Underlying()), "output_system_timestamp");
+        output->AddMessage(builder.Finish());
+    }
+};
+
+YT_FLOW_DEFINE_PROCESS_FUNCTION(TOutputTimestampProcessFunction);
+
+class TOutputTimestampVerifier
+    : public TTransformComputation
+{
+public:
+    using TTransformComputation::TTransformComputation;
+
+    void DoProcessMessage(const TMessage& message, IOutputCollectorPtr output) override
+    {
+        auto invalidOutputTimestamp = message.SystemTimestamp <= ZeroSystemTimestamp ||
+            message.SystemTimestamp.Underlying() != GetColumnValue<ui64>(message, "output_system_timestamp");
+
+        THROW_ERROR_EXCEPTION_IF(invalidOutputTimestamp, "Output system timestamp does not match the runtime context");
+
+        auto builder = MakeOutputMessageBuilder();
+        builder.Payload().SetValue(MakeUnversionedUint64Value(GetColumnValue<ui64>(message, "reduce_id")), "reduce_id");
+        builder.Payload().SetValue(MakeUnversionedInt64Value(GetColumnValue<i64>(message, "event_id")), "event_id");
+        output->AddMessage(builder.Finish());
+    }
+};
+
+YT_FLOW_DEFINE_COMPUTATION(TOutputTimestampVerifier);
 
 ////////////////////////////////////////////////////////////////////////////////
 

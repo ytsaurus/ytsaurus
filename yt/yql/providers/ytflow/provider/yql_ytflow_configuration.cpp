@@ -90,8 +90,15 @@ TYtflowConfiguration::TYtflowConfiguration()
 
     REGISTER_SETTING(*this, _ControllerConfig);
     REGISTER_SETTING(*this, _ControllerConnectorConfig);
+    REGISTER_SETTING(*this, _EnablePortoResourceTracker);
+    REGISTER_SETTING(*this, _SolomonExporterConfig);
 
     REGISTER_SETTING(*this, _JobManagerConfig);
+    REGISTER_SETTING(*this, _ComputationConfig);
+    REGISTER_SETTING(*this, _YtQueueSourceUpdateInfoPeriod)
+        .Lower(TDuration::MilliSeconds(1));
+    REGISTER_SETTING(*this, _LogbrokerSourceUpdateInfoPeriod)
+        .Lower(TDuration::MilliSeconds(1));
 
     REGISTER_SETTING(*this, _FiniteStreams);
     REGISTER_SETTING(*this, _YtUseSourceWatermark);

@@ -502,6 +502,8 @@ void TControllerAgentConnectorDynamicConfig::Register(TRegistrar registrar)
         .Default(true);
     registrar.Parameter("omit_data_statistics_from_yson", &TThis::OmitDataStatisticsFromYson)
         .Default(false);
+    registrar.Parameter("compact_job_statistics", &TThis::CompactJobStatistics)
+        .Default(false);
 }
 
 void FormatValue(TStringBuilderBase* builder, const TControllerAgentConnectorDynamicConfig& config, TStringBuf spec)
@@ -781,7 +783,7 @@ void TJobCommonConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(5));
 
     registrar.Parameter("statistics_reporting_period", &TThis::StatisticsReportingPeriod)
-        .Default();
+        .Default(TDuration::Seconds(30));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -789,6 +791,17 @@ void TJobCommonConfig::Register(TRegistrar registrar)
 void TAllocationConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("enable_multiple_jobs", &TThis::EnableMultipleJobs)
+        .Default(false);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TJobControllerTestingConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("resource_acquisition_delay", &TThis::ResourceAcquisitionDelay)
+        .Default();
+
+    registrar.Parameter("release_job_cleanup_delays", &TThis::ReleaseJobCleanupDelays)
         .Default(false);
 }
 
@@ -820,7 +833,7 @@ void TJobControllerDynamicConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(60));
 
     registrar.Parameter("job_proxy_build_info_update_period", &TThis::JobProxyBuildInfoUpdatePeriod)
-        .Default(TDuration::Seconds(5));
+        .Default(TDuration::Minutes(1));
 
     registrar.Parameter("disable_job_proxy_profiling", &TThis::DisableJobProxyProfiling)
         .Default(false);
@@ -844,8 +857,8 @@ void TJobControllerDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("profile_job_proxy_process_exit", &TThis::ProfileJobProxyProcessExit)
         .Default(false);
 
-    registrar.Parameter("test_resource_acquisition_delay", &TThis::TestResourceAcquisitionDelay)
-        .Default();
+    registrar.Parameter("testing", &TThis::Testing)
+        .DefaultNew();
 
     registrar.Parameter("allocation", &TThis::Allocation)
         .DefaultNew();

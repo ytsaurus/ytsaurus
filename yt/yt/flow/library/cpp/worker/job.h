@@ -31,15 +31,18 @@ struct TJobContext
     IPartitionBufferStatePtr PartitionBufferState;
 
     std::string WorkerAddress;
+    TFlowCoreTarget FlowCoreTarget;
     NClient::NCache::IClientsCachePtr ClientsCache;
     NYPath::TRichYPath PipelinePath;
     NQueryClient::IColumnEvaluatorCachePtr EvaluatorCache;
     IPayloadConverterCachePtr ConverterCache;
     IMessageDistributorPtr MessageDistributor;
     IResourceManagerPtr ResourceManager;
+    THashMap<TResourceId, TResourceInstanceId> ResourceInstanceIds;
     IInvokerPtr ControlSerializedInvoker;
     IInvokerPtr SerializedInvoker;
     IInvokerPtr PoolInvoker;
+    IInvokerPtr InputBufferPoolInvoker;
     NObjectClient::TCellTag ClockClusterTag;
     TLoadThroughputThrottlerPtr LoadThroughputThrottler;
     ITimerPageCataloguePtr TimerPageCatalogue;
@@ -51,9 +54,8 @@ struct TJobContext
     NYT::NHttp::IClientPtr HttpsClient;
     NYT::NConcurrency::IPollerPtr Poller;
 
-    //! Raw channel provider to the controller's distributed-throttler service.
-    //! Forwarded into TComputationContext.
-    std::function<NRpc::IChannelPtr()> DistributedThrottlerControllerChannelProvider;
+    NRpc::IChannelPtr ControllerChannel;
+    NDistributedThrottler::IWorkerThrottlerFactoryPtr ThrottlerFactory;
 };
 
 DEFINE_REFCOUNTED_TYPE(TJobContext);
@@ -97,9 +99,8 @@ struct IJob
     virtual TFuture<void> UpdateWatermarkState(TWatermarkStatePtr watermarkState) = 0;
     virtual TFuture<void> UpdateTraverseData(TToPartitionTraverseDataPtr traverse) = 0;
     virtual void UpdateMessageTransferingInfo(TMessageTransferingInfoPtr messageTransferingInfo) = 0;
-    virtual TFuture<void> Stop() = 0;
-    //! Stops the job so that its status reports |error| as the failure reason.
-    virtual TFuture<void> Stop(TError error) = 0;
+    virtual void Stop() = 0;
+    virtual const TCancelableContextPtr& GetCancelableContext() const = 0;
 
     virtual TJobId GetJobId() = 0;
     virtual TComputationId GetComputationId() = 0;

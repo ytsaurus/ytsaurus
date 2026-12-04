@@ -47,6 +47,7 @@ struct TUserSandboxOptions
 {
     std::vector<TVolumeMountPtr> JobVolumeMounts;
     TBaseVolumeParamsPtr RootVolumeParams;
+    std::vector<TBaseVolumeParamsPtr> NonRootVolumeParams;
     std::optional<i64> InodeLimit;
     std::optional<i64> DiskSpaceLimit;
     bool DisableRbindRootVolume = false;
@@ -65,6 +66,17 @@ struct TVolumePreparationOptions
     TJobId JobId;
     TUserSandboxOptions UserSandboxOptions;
     TArtifactDownloadContext ArtifactDownloadContext;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Resources of the slot the volume is being prepared for: the journal NBD backend formats the
+//! device on #HeavyInvoker, runs mke2fs on #ToolInvoker and stages the image under #SlotPath.
+struct TVolumePreparationContext
+{
+    IInvokerPtr HeavyInvoker;
+    IInvokerPtr ToolInvoker;
+    std::string SlotPath;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

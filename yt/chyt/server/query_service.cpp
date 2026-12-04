@@ -25,10 +25,10 @@
 #include <Common/ThreadPool.h>
 #include <Common/SettingsChanges.h>
 #include <Interpreters/Context.h>
-#include <Parsers/ASTSetQuery.h>
 #include <Interpreters/executeQuery.h>
 #include <Interpreters/Session.h>
 #include <Parsers/parseQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Processors/Executors/CompletedPipelineExecutor.h>
 #include <Processors/Executors/PullingAsyncPipelineExecutor.h>
 
@@ -150,6 +150,7 @@ private:
         for (size_t i = 0; i < queries.size(); ++i) {
             SetupHostContext(Host_, QueryContext_, additionalQueryIds[i], traceContext);
             SetNextQueryId(additionalQueryIds[i]);
+            PrepareSettings();
             BuildPipeline(TString(queries[i]));
             ProcessPipeline();
         }
@@ -187,9 +188,9 @@ private:
         DB::SettingsChanges settingsChanges;
         auto& chytRequest = Request_->chyt_request();
         for (const auto& [key, value] : chytRequest.settings()) {
-            static const TStringBuf ParameterPrefix(DB::QUERY_PARAMETER_NAME_PREFIX);
-            if (TStringBuf(key).StartsWith(ParameterPrefix)) {
-                std::string name(TStringBuf(key).SubStr(ParameterPrefix.size()));
+            constexpr std::string_view ParameterPrefix(DB::QUERY_PARAMETER_NAME_PREFIX);
+            if (key.StartsWith(ParameterPrefix)) {
+                auto name = std::string(std::string_view(key).substr(ParameterPrefix.size()));
                 if (!name.empty() && !QueryContext_->getQueryParameters().contains(name)) {
                     QueryContext_->setQueryParameter(name, std::string(value));
                 }
@@ -200,11 +201,11 @@ private:
         }
         QueryContext_->checkSettingsConstraints(settingsChanges, DB::SettingSource::QUERY);
         QueryContext_->applySettingsChanges(settingsChanges);
+    }
 
-        auto querySettings = ParseCustomSettings(
-            Host_->GetConfig()->QuerySettings,
-            QueryContext_->getSettingsRef().changes(),
-            Logger);
+    void PrepareSettings()
+    {
+        auto querySettings = GetQueryContext(QueryContext_)->GetContextSettings(QueryContext_);
         ConversionSettings_ = querySettings->Conversion;
         ConversionSettings_->Composite->ConvertUnsupportedTypesToString = true;
         ConversionSettings_->Composite->AnnotateResultSchemaWithNativeTypes =
@@ -313,6 +314,9 @@ private:
             settings[DB::Setting::implicit_select]);
         if (!parseRes.second) {
             THROW_ERROR_EXCEPTION("Cannot parse and execute query part %Qv", parseRes.first);
+        }
+        if (queries.empty()) {
+            THROW_ERROR_EXCEPTION("Query is empty");
         }
 
         return queries;

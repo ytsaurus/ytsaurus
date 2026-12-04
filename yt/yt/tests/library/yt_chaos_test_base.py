@@ -92,6 +92,21 @@ class ChaosTestBase(DynamicTablesBase):
             meta_cluster_names=meta_cluster_names,
             align_cell_tags=align_cell_tags)
 
+    def _sync_chaos_cell_peers(self, cell_id, peer_cluster_names):
+        peer_orchids = []
+        for peer_index, cluster_name in enumerate(peer_cluster_names):
+            driver = get_driver(cluster=cluster_name)
+            address = get(f"#{cell_id}/@peers/{peer_index}/address", driver=driver)
+            orchid_path = f"//sys/cluster_nodes/{address}/orchid/chaos_cells/{cell_id}"
+            peer_orchids.append((driver, orchid_path))
+
+        def peer_orchids_are_ready():
+            states = [get(f"{path}/hydra/state", driver=driver) for driver, path in peer_orchids]
+            return states.count("leading") == 1 and all(
+                state in ("leading", "following") for state in states)
+
+        wait(peer_orchids_are_ready, ignore_exceptions=True)
+
     def _list_chaos_nodes(self, driver=None):
         nodes = ls("//sys/cluster_nodes", attributes=["state", "flavors"], driver=driver)
         return [node for node in nodes if ("chaos" in node.attributes["flavors"])]
@@ -116,6 +131,16 @@ class ChaosTestBase(DynamicTablesBase):
     def _has_chaos_cell_orchid(self, cell_id, path, driver=None):
         orchid_path = self._get_chaos_cell_orchid_path(cell_id, driver=driver)
         return exists("{0}{1}".format(orchid_path, path), driver=driver)
+
+    def _wait_for_chaos_lease_shortcuts(self, cell_id, lease_id, driver=None):
+        def _are_shortcuts_granted():
+            coordinators = self._get_chaos_cell_orchid(
+                cell_id,
+                f"/chaos_lease_manager/chaos_leases/{lease_id}/coordinators",
+                driver=driver)
+            return coordinators and all(state == "granted" for state in coordinators.values())
+
+        wait(_are_shortcuts_granted)
 
     def _wait_for_card_era(self, replica, card_id, era=1, driver=None):
         import logging
@@ -436,6 +461,7 @@ class ChaosTestBase(DynamicTablesBase):
         super(ChaosTestBase, self)._create_ordered_table(path, **attributes)
 
     def _create_queue_table(self, path, **attributes):
+        self._update_mount_config(attributes)
         attributes.update({"dynamic": True})
         if "schema" not in attributes:
             attributes.update({
@@ -456,6 +482,18 @@ class ChaosTestBase(DynamicTablesBase):
                 return False
         wait(_do)
 
+    def _insistent_create(self, type, path, **kwargs):
+        def _do():
+            try:
+                create(type, path, **kwargs)
+                return True
+            except YtError as err:
+                if not err.contains_code(yt_error_codes.Unavailable):
+                    raise
+                print_debug("Create of {0} failed: ".format(path), err)
+                return False
+        wait(_do)
+
     def _init_replicated_table_tracker(self):
         def init_tracker(driver):
             set("//sys/@config/tablet_manager/replicated_table_tracker/use_new_replicated_table_tracker", True, driver=driver)
@@ -469,7 +507,7 @@ class ChaosTestBase(DynamicTablesBase):
 
         map_in_parallel(init_tracker, self._get_drivers())
 
-    def _setup_bunlde_clock(self, bundle_name: str):
+    def _setup_bundle_clock(self, bundle_name: str):
         primary_cell_tag = get("//sys/@primary_cell_tag")
         clock_tag_path = f"//sys/tablet_cell_bundles/{bundle_name}/@options/clock_cluster_tag"
         for driver in self._get_drivers():
@@ -501,7 +539,7 @@ class ChaosTestBase(DynamicTablesBase):
         map_in_parallel(setup_for_driver, self._get_drivers())
 
         if self.SETUP_DEFAULT_BUNDLE_CLOCK_CLUSTER_TAG:
-            self._setup_bunlde_clock("default")
+            self._setup_bundle_clock("default")
 
     def _get_schemas_by_name(self, schema_names):
         schemas = {

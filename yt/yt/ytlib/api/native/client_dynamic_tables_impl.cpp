@@ -34,6 +34,8 @@
 #include <yt/yt/ytlib/cypress_client/cypress_ypath_proxy.h>
 #include <yt/yt/ytlib/cypress_client/rpc_helpers.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+
 #include <yt/yt/ytlib/hive/cell_directory.h>
 #include <yt/yt/ytlib/hive/cluster_directory.h>
 
@@ -393,7 +395,8 @@ std::vector<TTabletInfo> GetChaosTabletInfosImpl(
     TClient& client,
     const TTableMountInfoPtr& tableInfo,
     const std::vector<int>& tabletIndexes,
-    const TGetTabletInfosOptions& options)
+    const TGetTabletInfosOptions& options,
+    const TLogger& Logger)
 {
     if (!tableInfo->ReplicationCardId) {
         return {};
@@ -408,6 +411,7 @@ std::vector<TTabletInfo> GetChaosTabletInfosImpl(
     auto clientOptions = NNative::TClientOptions::FromUser(NSecurityClient::ReplicatorUserName);
 
     std::vector<TFuture<std::vector<TTabletInfo>>> tabletInfoFutures;
+    std::vector<TReplicaId> replicaIds;
     std::vector<IClientPtr> clients;
 
     for (const auto& [replicaId, replicaInfo] : replicationCard->Replicas) {
@@ -424,6 +428,7 @@ std::vector<TTabletInfo> GetChaosTabletInfosImpl(
 
         auto alienClient = alienConnection->CreateNativeClient(clientOptions);
         tabletInfoFutures.push_back(alienClient->GetTabletInfos(replicaInfo.ReplicaPath, tabletIndexes, options));
+        replicaIds.push_back(replicaId);
         clients.push_back(std::move(alienClient));
     }
 
@@ -434,16 +439,63 @@ std::vector<TTabletInfo> GetChaosTabletInfosImpl(
             .With("table_replication_card_id", tableInfo->ReplicationCardId);
     }
 
-    auto result = WaitFor(AllSucceeded(std::move(tabletInfoFutures)).AsUnique())
+    auto result = WaitFor(AllSet(std::move(tabletInfoFutures)).AsUnique())
         .ValueOrThrow();
 
+    i64 tabletIndexesSize = std::ssize(tabletIndexes);
+    for (i64 i = 0; i < std::ssize(result); ++i) {
+        if (auto& replicaTabletInfos = result[i]; replicaTabletInfos.IsOK()) {
+            if (i64 replicaTabletInfosSize = std::ssize(replicaTabletInfos.Value());
+                replicaTabletInfosSize != tabletIndexesSize)
+            {
+                replicaTabletInfos = TError("Replica %v returned %v tablet infos for %v requested tablets",
+                    replicaIds[i],
+                    replicaTabletInfosSize,
+                    tabletIndexesSize);
+            }
+        } else {
+            replicaTabletInfos = replicaTabletInfos.With("replica_id", replicaIds[i]);
+        }
+    }
+
+    std::vector<TError> accumulatedErrors;
     auto replicaTabletInfosIt = result.begin();
-    std::vector<TTabletInfo> tabletInfos = std::move(*replicaTabletInfosIt);
+    for (; replicaTabletInfosIt != result.end() && !replicaTabletInfosIt->IsOK(); ++replicaTabletInfosIt) {
+        YT_TLOG_DEBUG("Could not get tablet infos from replica")
+            .With("TablePath", tableInfo->Path)
+            .With("TableId", tableInfo->TableId)
+            .With("ReplicationCardId", tableInfo->ReplicationCardId)
+            .With(*replicaTabletInfosIt);
+
+        accumulatedErrors.push_back(std::move(*replicaTabletInfosIt));
+    }
+
+    if (replicaTabletInfosIt == result.end()) {
+        THROW_ERROR_EXCEPTION("No valid answers from replicas")
+            .With(std::move(accumulatedErrors))
+            .With("table_path", tableInfo->Path)
+            .With("table_id", tableInfo->TableId)
+            .With("table_replication_card_id", tableInfo->ReplicationCardId);
+    }
+
+    auto tabletInfos = std::move(replicaTabletInfosIt->Value());
     ++replicaTabletInfosIt;
+
     for (; replicaTabletInfosIt != result.end(); ++replicaTabletInfosIt) {
-        for (int tabletIndexIndex = 0; tabletIndexIndex < std::ssize(tabletInfos); ++tabletIndexIndex) {
+        if (!replicaTabletInfosIt->IsOK()) {
+            YT_TLOG_DEBUG("Could not get tablet infos from replica")
+                .With("TablePath", tableInfo->Path)
+                .With("TableId", tableInfo->TableId)
+                .With("ReplicationCardId", tableInfo->ReplicationCardId)
+                .With(*replicaTabletInfosIt);
+            continue;
+        }
+
+        const auto& replicaTabletInfos = replicaTabletInfosIt->Value();
+
+        for (int tabletIndexIndex = 0; tabletIndexIndex < tabletIndexesSize; ++tabletIndexIndex) {
             auto& resultTabletInfo = tabletInfos[tabletIndexIndex];
-            const auto& patchTabletInfo = (*replicaTabletInfosIt)[tabletIndexIndex];
+            const auto& patchTabletInfo = replicaTabletInfos[tabletIndexIndex];
 
             resultTabletInfo.BarrierTimestamp = std::min(
                 resultTabletInfo.BarrierTimestamp,
@@ -641,7 +693,7 @@ std::vector<TTabletInfo> TClient::DoGetTabletInfos(
         .ValueOrThrow();
 
     if (tableInfo->IsChaosReplicated()) {
-        return GetChaosTabletInfosImpl(*this, tableInfo, tabletIndexes, options);
+        return GetChaosTabletInfosImpl(*this, tableInfo, tabletIndexes, options, Logger);
     }
 
     return GetTabletInfosImpl(tableInfo, tabletIndexes, options);
@@ -1146,6 +1198,15 @@ TLookupRowsResult<IRowset> TClient::DoLookupRowsOnce(
     auto tableInfo = WaitFor(tableMountCache->GetTableInfo(path))
         .ValueOrThrow();
     auto mountCacheWaitTime = timer.GetElapsedTime();
+
+    if (const auto& accessLogger = Connection_->TryGetAccessLoggerIfEnabled()) {
+        accessLogger->LogAccess({
+            .User = Options_.GetAuthenticatedUser(),
+            .TableId = tableInfo->TableId,
+            .TablePath = tableInfo->Path,
+            .Method = std::is_same_v<TRow, TVersionedRow> ? "VersionedLookupRows" : "LookupRows",
+        });
+    }
 
     tableInfo->ValidateDynamic();
     tableInfo->ValidateSorted();
@@ -1924,6 +1985,9 @@ TQueryOptions GetQueryOptions(const TSelectRowsOptions& options, const TConnecti
     queryOptions.AllowReverseScanForOrderBy = queryConfig
         ? queryConfig->AllowReverseScanForOrderBy.value_or(false)
         : false;
+    if (queryConfig) {
+        queryOptions.MaxJitStackFrameSize = queryConfig->MaxJitStackFrameSize;
+    }
 
     THROW_ERROR_EXCEPTION_UNLESS(queryOptions.RowsetProcessingBatchSize > 0,
         "Expected \"rowset_processing_batch_size\" > 0, found %v",
@@ -1938,16 +2002,6 @@ TQueryOptions GetQueryOptions(const TSelectRowsOptions& options, const TConnecti
         queryOptions.MaxJoinBatchSize);
 
     return queryOptions;
-}
-
-void PreheatCache(NAst::TQuery* query, const ITableMountCachePtr& mountCache)
-{
-    WaitForFast(AllSucceeded(GetQueryTableInfos(
-        query,
-        mountCache,
-        /*omitIndex*/ false,
-        /*allowMissingIndex*/ true)))
-        .ValueOrThrow();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2040,11 +2094,32 @@ TSelectRowsResult TClient::DoSelectRowsOnce(
     auto mainTable = NAst::GetMainTablePath(*astQuery);
 
     auto mountCache = CreateStickyCache(Connection_->GetTableMountCache());
-    PreheatCache(astQuery, mountCache);
+    auto tableInfos = WaitForFast(AllSucceeded(GetQueryTableInfos(
+        astQuery,
+        mountCache,
+        /*omitIndex*/ false,
+        /*allowMissingIndex*/ true)))
+        .ValueOrThrow();
+
+    if (const auto& accessLogger = Connection_->TryGetAccessLoggerIfEnabled()) {
+        for (const auto& tableInfo : tableInfos) {
+            if (!tableInfo) {
+                continue;
+            }
+
+            accessLogger->LogAccess({
+                .User = Options_.GetAuthenticatedUser(),
+                .TableId = tableInfo->TableId,
+                .TablePath = tableInfo->Path,
+                .Method = "SelectRows",
+            });
+        }
+    }
 
     TransformWithIndexStatement(
         astQuery,
         mountCache,
+        Connection_->FindReplicationCardCache(),
         &parsedQuery->AstHead);
 
     auto replicaStatusCache = GetNativeConnection()->GetTableReplicaSynchronicityCache();
@@ -2092,6 +2167,11 @@ TSelectRowsResult TClient::DoSelectRowsOnce(
         options.DetailedProfilingInfo,
         options.ExpectedTableSchemas);
 
+    auto requestFeatureFlags = MostFreshFeatureFlags();
+
+    bool allowUnorderedGroupByWithLimit = requestFeatureFlags.GroupByWithLimitIsUnordered &&
+        dynamicConfig->GroupByWithLimitIsUnordered;
+
     auto fragment = PreparePlanFragment(
         queryPreparer.Get(),
         parsedQuery->Source,
@@ -2121,6 +2201,8 @@ TSelectRowsResult TClient::DoSelectRowsOnce(
             .EnableScalarSubqueryOrderByAndLimit = queryEngineConfig
                 ? queryEngineConfig->EnableScalarSubqueryOrderByAndLimit.value_or(false)
                 : false,
+            .AllowUnorderedGroupByWithLimit = allowUnorderedGroupByWithLimit,
+            .MergeVersionedRows = options.MergeVersionedRows,
         },
         HeavyRequestMemoryUsageTracker_);
 
@@ -2181,9 +2263,7 @@ TSelectRowsResult TClient::DoSelectRowsOnce(
         }
     }
 
-    auto requestFeatureFlags = MostFreshFeatureFlags();
-
-    queryOptions.AllowUnorderedGroupByWithLimit = requestFeatureFlags.GroupByWithLimitIsUnordered && dynamicConfig->GroupByWithLimitIsUnordered;
+    queryOptions.AllowUnorderedGroupByWithLimit = allowUnorderedGroupByWithLimit;
 
     IUnversionedRowsetWriterPtr writer;
     TFuture<IUnversionedRowsetPtr> asyncRowset;
@@ -2250,7 +2330,11 @@ NYson::TYsonString TClient::DoExplainQuery(
     auto singletonsConfig = TSingletonManager::GetDynamicConfig();
     auto queryEngineConfig = singletonsConfig ? singletonsConfig->GetSingletonConfig<TQueryEngineDynamicConfig>() : nullptr;
 
-    TransformWithIndexStatement(astQuery, cache, &parsedQuery->AstHead);
+    TransformWithIndexStatement(
+        astQuery,
+        cache,
+        Connection_->FindReplicationCardCache(),
+        &parsedQuery->AstHead);
 
     auto replicaStatusCache = Connection_->GetTableReplicaSynchronicityCache();
     auto pickReplicaSession = CreatePickReplicaSession(
@@ -2291,7 +2375,7 @@ NYson::TYsonString TClient::DoExplainQuery(
 
     auto requestFeatureFlags = MostFreshFeatureFlags();
 
-    auto allowUnorderedGroupByWithLimit = requestFeatureFlags.GroupByWithLimitIsUnordered && GetNativeConnection()
+    bool allowUnorderedGroupByWithLimit = requestFeatureFlags.GroupByWithLimitIsUnordered && GetNativeConnection()
         ->GetConfig()
         ->GroupByWithLimitIsUnordered;
 
@@ -2324,6 +2408,8 @@ NYson::TYsonString TClient::DoExplainQuery(
             .EnableScalarSubqueryOrderByAndLimit = queryEngineConfig
                 ? queryEngineConfig->EnableScalarSubqueryOrderByAndLimit.value_or(false)
                 : false,
+            .AllowUnorderedGroupByWithLimit = allowUnorderedGroupByWithLimit,
+            .MergeVersionedRows = options.MergeVersionedRows,
         },
         HeavyRequestMemoryUsageTracker_);
 
@@ -2338,7 +2424,6 @@ NYson::TYsonString TClient::DoExplainQuery(
         udfRegistryPath,
         options,
         memoryChunkProvider,
-        allowUnorderedGroupByWithLimit,
         /*allowReverseScanForOrderBy*/ queryEngineConfig
             ? queryEngineConfig->AllowReverseScanForOrderBy.value_or(false)
             : false);

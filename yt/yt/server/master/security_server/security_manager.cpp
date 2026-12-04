@@ -22,6 +22,8 @@
 #include <yt/yt/server/master/cell_master/bootstrap.h>
 #include <yt/yt/server/master/cell_master/config_manager.h>
 #include <yt/yt/server/master/cell_master/hydra_facade.h>
+#include <yt/yt/server/master/cell_master/master_cell_group.h>
+#include <yt/yt/server/master/cell_master/master_cell_group_manager.h>
 #include <yt/yt/server/master/cell_master/multicell_manager.h>
 #include <yt/yt/server/master/cell_master/serialize.h>
 #include <yt/yt/server/master/cell_master/config.h>
@@ -92,6 +94,7 @@
 
 #include <library/cpp/yt/string/raw_formatter.h>
 
+#include <algorithm>
 #include <optional>
 
 namespace NYT::NSecurityServer {
@@ -505,7 +508,6 @@ public:
         SysAccountId_ = MakeWellKnownId(EObjectType::Account, cellTag, 0xffffffffffffffff);
         TmpAccountId_ = MakeWellKnownId(EObjectType::Account, cellTag, 0xfffffffffffffffe);
         IntermediateAccountId_ = MakeWellKnownId(EObjectType::Account, cellTag, 0xfffffffffffffffd);
-        ChunkWiseAccountingMigrationAccountId_ = MakeWellKnownId(EObjectType::Account, cellTag, 0xfffffffffffffffc);
         SequoiaAccountId_ = MakeWellKnownId(EObjectType::Account, cellTag, 0xfffffffffffffffa);
 
         EveryoneGroupId_ = MakeWellKnownId(EObjectType::Group, cellTag, 0xffffffffffffffff);
@@ -650,7 +652,7 @@ public:
 
         if (auto* rootAccount = GetRootAccount(); IsShardActive(rootAccount->GetShardIndex())) {
             auto& buffer = bufferForAccount(rootAccount);
-            auto topmostAccountLimits =  rootAccount->ComputeTotalChildrenLimits();
+            auto topmostAccountLimits = rootAccount->ComputeTotalChildrenLimits();
             addLimitGauges(buffer, topmostAccountLimits, "/total_allocated_limits", /* includeLimitToSensorName */ false);
         }
 
@@ -664,9 +666,13 @@ public:
 
                 TWithTagGuard accountTag(&buffer, "account", account->GetName());
 
-                addLimitGauges(buffer, account->ClusterResourceLimits(), /* prefix */ "", /* includeLimitToSensorName */ true);
+                addLimitGauges(
+                    buffer,
+                    account->GetResourceLimits(),
+                    /* prefix */ "",
+                    /* includeLimitToSensorName */ true);
 
-                const auto& statistics = account->ClusterStatistics();
+                const auto& statistics = account->GetStatistics();
                 buffer.AddGauge("/node_count", statistics.CommittedResourceUsage.GetNodeCount());
                 buffer.AddGauge("/total_node_count", statistics.ResourceUsage.GetNodeCount());
                 buffer.AddGauge("/chunk_count", statistics.ResourceUsage.GetChunkCount());
@@ -692,7 +698,7 @@ public:
                     "/detailed_chunk_count");
 
                 TCompactVector<int, 4> additionalMediumIndexes;
-                for (auto [mediumIndex, _] : account->ClusterResourceLimits().DiskSpace()) {
+                for (auto [mediumIndex, _] : account->GetResourceLimits().DiskSpace()) {
                     additionalMediumIndexes.push_back(mediumIndex);
                 }
                 auto diskSpace = statistics.ResourceUsage.GetPatchedDiskSpace(
@@ -730,7 +736,7 @@ public:
                     statistics.CommittedResourceUsage.GetTabletCount(),
                     "/detailed_tablet_count");
 
-                const auto& multicellStatistics = account->MulticellStatistics();
+                const auto& multicellStatistics = account->CellToStatistics();
                 for (const auto& [cellTag, cellStatistics] : multicellStatistics) {
                     TWithTagGuard guard(&buffer, "cell_tag", ToString(cellTag));
                     auto usage = cellStatistics.ResourceUsage;
@@ -897,11 +903,6 @@ public:
         return GetBuiltin(IntermediateAccount_);
     }
 
-    TAccount* GetChunkWiseAccountingMigrationAccount() override
-    {
-        return GetBuiltin(ChunkWiseAccountingMigrationAccount_);
-    }
-
     template <class... TArgs>
     void ThrowWithDetailedViolatedResources(
         const TClusterResourceLimits& limits, const TClusterResourceLimits& usage, TFormatString<TArgs...> format, TArgs&&... args)
@@ -909,7 +910,7 @@ public:
         auto violatedResources = limits.GetViolatedBy(usage);
 
         TStringStream output;
-        TYsonWriter writer(&output, EYsonFormat::Binary);
+        TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
         SerializeViolatedClusterResourceLimitsInCompactFormat(violatedResources, &writer, Bootstrap_);
         writer.Flush();
 
@@ -922,7 +923,7 @@ public:
         const TViolatedClusterResourceLimits& violated)
     {
         TStringStream output;
-        TYsonWriter writer(&output, EYsonFormat::Binary);
+        TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
         SerializeViolatedClusterResourceLimitsInCompactFormat(violated, &writer, Bootstrap_);
         writer.Flush();
 
@@ -933,10 +934,11 @@ public:
             .With("violated_resources", TYsonString(output.Str()));
     }
 
-    TClusterResourceLimits ComputeAccountTotalChildrenLimitsForValidation(TAccount* account)
+    TClusterResourceLimits ComputeAccountTotalChildrenLimitsForValidation(
+        TAccount* account,
+        TMasterCellGroupId groupId)
     {
-        auto totalChildrenLimits = account->ComputeTotalChildrenLimits();
-
+        auto totalChildrenLimits = account->ComputeTotalChildrenLimits(groupId);
         if (!GetDynamicConfig()->EnableMasterMemoryUsageAccountOvercommitValidation) {
             totalChildrenLimits.SetMasterMemory(TMasterMemoryLimits::Zero());
         }
@@ -945,44 +947,51 @@ public:
 
     bool IsAccountOvercommitted(TAccount* account)
     {
-        auto totalChildrenLimits = ComputeAccountTotalChildrenLimitsForValidation(account);
-        return account->ClusterResourceLimits().IsViolatedBy(totalChildrenLimits);
+        for (const auto& [groupId, limits] : account->CellGroupToResourceLimits()) {
+            if (limits.IsViolatedBy(ComputeAccountTotalChildrenLimitsForValidation(account, groupId))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     template <class... TArgs>
     void ThrowAccountOvercommitted(TAccount* account, TFormatString<TArgs...> format, TArgs&&... args)
     {
-        ThrowWithDetailedViolatedResources(
-            account->ClusterResourceLimits(),
-            ComputeAccountTotalChildrenLimitsForValidation(account),
-            format,
-            std::forward<TArgs>(args)...);
+        for (const auto& [groupId, limits] : SortHashMapByKeys(account->CellGroupToResourceLimits())) {
+            auto childrenLimits = ComputeAccountTotalChildrenLimitsForValidation(account, groupId);
+            if (limits.IsViolatedBy(childrenLimits)) {
+                ThrowWithDetailedViolatedResources(limits, childrenLimits, format, std::forward<TArgs>(args)...);
+            }
+        }
+        YT_ABORT();
     }
 
-    void ValidateResourceLimits(TAccount* account, const TClusterResourceLimits& oldResourceLimits)
+    void ValidateResourceLimits(TAccount* account, const TCellGroupToResourceLimits& oldResourceLimits)
     {
-        const auto& multicellManager = Bootstrap_->GetMulticellManager();
-        if (!multicellManager->IsPrimaryMaster()) {
+        if (!Bootstrap_->IsPrimaryMaster()) {
             return;
         }
 
-        const auto& newResourceLimits = account->ClusterResourceLimits();
+        for (const auto& [groupId, newLimits] : SortHashMapByKeys(account->CellGroupToResourceLimits())) {
+            auto oldLimitsIt = oldResourceLimits.find(groupId);
+            const bool isNewGroup = oldLimitsIt == oldResourceLimits.end();
 
-        if (newResourceLimits.IsViolatedBy(oldResourceLimits)) {
-            for (const auto& [key, child] : SortHashMapByKeys(account->KeyToChild())) {
-                if (newResourceLimits.IsViolatedBy(child->ClusterResourceLimits())) {
-                    ThrowWithDetailedViolatedResources(
-                        newResourceLimits,
-                        child->ClusterResourceLimits(),
-                        "Failed to change resource limits for account %Qv: "
-                        "the limit cannot be below that of its child account %Qv",
-                        account->GetName(),
-                        child->GetName());
+            if (isNewGroup || newLimits.IsViolatedBy(oldLimitsIt->second)) {
+                for (const auto& [key, child] : SortHashMapByKeys(account->KeyToChild())) {
+                    const auto& childResourceLimits = child->CellGroupToResourceLimits();
+                    auto childLimitsIt = childResourceLimits.find(groupId);
+                    if (childLimitsIt != childResourceLimits.end() && newLimits.IsViolatedBy(childLimitsIt->second)) {
+                        ThrowWithDetailedViolatedResources(
+                            newLimits,
+                            childLimitsIt->second,
+                            "Failed to change resource limits for account %Qv: "
+                            "the limit cannot be below that of its child account %Qv",
+                            account->GetName(),
+                            child->GetName());
+                    }
                 }
-            }
-
-            if (!account->GetAllowChildrenLimitOvercommit()) {
-                if (IsAccountOvercommitted(account)) {
+                if (!account->GetAllowChildrenLimitOvercommit() && IsAccountOvercommitted(account)) {
                     ThrowAccountOvercommitted(
                         account,
                         "Failed to change resource limits for account %Qv: "
@@ -990,23 +999,23 @@ public:
                         account->GetName());
                 }
             }
-        }
-
-        if (oldResourceLimits.IsViolatedBy(newResourceLimits)) {
-            if (auto parent = account->GetParent()) {
-                const auto& parentResourceLimits = parent->ClusterResourceLimits();
-                if (parentResourceLimits.IsViolatedBy(newResourceLimits)) {
-                    ThrowWithDetailedViolatedResources(
-                        parentResourceLimits,
-                        newResourceLimits,
-                        "Failed to change resource limits for account %Qv: "
-                        "the limit cannot be above that of its parent %Qv",
-                        account->GetName(),
-                        parent->GetName());
-                }
-
-                if (!parent->GetAllowChildrenLimitOvercommit()) {
-                    if (IsAccountOvercommitted(parent)) {
+            if (isNewGroup || oldLimitsIt->second.IsViolatedBy(newLimits)) {
+                if (auto parent = account->GetParent()) {
+                    const auto& parentResourceLimits = parent->CellGroupToResourceLimits();
+                    auto parentLimitsIt = parentResourceLimits.find(groupId);
+                    if (parentLimitsIt == parentResourceLimits.end()) {
+                        continue;
+                    }
+                    if (parentLimitsIt->second.IsViolatedBy(newLimits)) {
+                        ThrowWithDetailedViolatedResources(
+                            parentLimitsIt->second,
+                            newLimits,
+                            "Failed to change resource limits for account %Qv: "
+                            "the limit cannot be above that of its parent %Qv",
+                            account->GetName(),
+                            parent->GetName());
+                    }
+                    if (!parent->GetAllowChildrenLimitOvercommit() && IsAccountOvercommitted(parent)) {
                         ThrowAccountOvercommitted(
                             parent,
                             "Failed to change resource limits for account %Qv: "
@@ -1024,7 +1033,7 @@ public:
     public:
         struct TModification
         {
-            const TClusterResourceLimits* ResourceLimits = nullptr;
+            const TCellGroupToResourceLimits* ResourceLimits = nullptr;
             TAccount* ChildToAttach = nullptr;
             bool RollbackNeeded = true;
         };
@@ -1036,7 +1045,7 @@ public:
             , RollbackNeeded_(modification.RollbackNeeded)
         {
             if (modification.ResourceLimits) {
-                ResourceLimitsBackup_ = std::exchange(Account_->ClusterResourceLimits(), *modification.ResourceLimits);
+                ResourceLimitsBackup_ = std::exchange(Account_->CellGroupToResourceLimits(), *modification.ResourceLimits);
             }
 
             if (AttachedChild_) {
@@ -1064,7 +1073,7 @@ public:
             }
 
             if (ResourceLimitsBackup_) {
-                Account_->ClusterResourceLimits() = std::move(*ResourceLimitsBackup_);
+                Account_->CellGroupToResourceLimits() = std::move(*ResourceLimitsBackup_);
             }
         }
 
@@ -1085,14 +1094,14 @@ public:
             return *this;
         }
 
-        const TClusterResourceLimits& GetOldResourceLimits() const
+        const TCellGroupToResourceLimits& GetOldResourceLimits() const
         {
             return ResourceLimitsBackup_.value();
         }
 
     private:
         TAccount* Account_ = nullptr;
-        std::optional<TClusterResourceLimits> ResourceLimitsBackup_;
+        std::optional<TCellGroupToResourceLimits> ResourceLimitsBackup_;
         TAccount* AttachedChild_ = nullptr;
         TAccount* ParentBackup_ = nullptr;
         int UncaughtExceptionCount_ = 0;
@@ -1109,21 +1118,41 @@ public:
         }
     };
 
-    void TrySetResourceLimits(TAccount* account, const TClusterResourceLimits& resourceLimits) override
+    void TrySetResourceLimits(TAccount* account, const TCellGroupToResourceLimits& resourceLimits) override
     {
         TAccountModificationGuard guard(account, {.ResourceLimits = &resourceLimits, .RollbackNeeded = false});
         ValidateResourceLimits(account, guard.GetOldResourceLimits());
     }
 
+    void TrySetResourceLimits(TAccount* account, const TClusterResourceLimits& resourceLimits)
+    {
+        TrySetResourceLimits(account, TCellGroupToResourceLimits{{account->GetUniversumGroupId(), resourceLimits}});
+    }
+
+    void OnMasterCellGroupChanged(TMasterCellGroup* group) override
+    {
+        for (auto* account : GetValuesSortedByKey(AccountMap_)) {
+            if (!IsObjectAlive(group)) {
+                account->CellGroupToStatistics().erase(group->GetId());
+            } else if (Bootstrap_->IsPrimaryMaster()) {
+                account->RecomputeGroupStatistics(group);
+            } else {
+                account->CellGroupToStatistics().erase(group->GetId());
+                if (group->Contains(Bootstrap_->GetMulticellManager()->GetCellTag())) {
+                    account->CellGroupToStatistics()[group->GetId()] = account->LocalStatistics();
+                }
+            }
+            AddStatisticsUpdateToGossipQueue(account);
+        }
+    }
+
     void TransferAccountResources(
         TAccount* srcAccount,
         TAccount* dstAccount,
-        const TClusterResourceLimits& resourceDelta) override
+        const TCellGroupToResourceLimits& resourceDelta) override
     {
         YT_VERIFY(srcAccount);
         YT_VERIFY(dstAccount);
-
-        const auto zeroResourceLimits = TClusterResourceLimits::Zero();
 
         TCompactVector<std::optional<TAccountModificationGuard>, 4> backup;
         // NB: Std::vector destruction order is unspecified.
@@ -1150,18 +1179,32 @@ public:
 
             auto tryChangeLimits = [&] (
                 TAccount* account,
-                const TClusterResourceLimits& delta,
+                const TCellGroupToResourceLimits& delta,
                 const TClusterResourceLimits::TModification& modification)
             {
-                auto newLimits = account->ClusterResourceLimits();
+                auto newLimits = account->CellGroupToResourceLimits();
 
-                if (auto failed = (newLimits.*modification.Check)(delta)) {
-                    ThrowInvalidResourceLimitsChange(
-                        account->GetName(),
-                        *failed);
+                for (const auto& [groupId, groupDelta] : SortHashMapByKeys(delta)) {
+                    if (groupDelta.IsZeroDelta()) {
+                        continue;
+                    }
+
+                    auto limitsIt = newLimits.find(groupId);
+                    if (limitsIt == newLimits.end()) {
+                        if (account != srcAccount && account != dstAccount) {
+                            continue;
+                        }
+                        THROW_ERROR_EXCEPTION(
+                            "Account %Qv has no explicit resource limits for master cell group %v",
+                            account->GetName(),
+                            groupId);
+                    }
+                    auto& limits = limitsIt->second;
+                    if (auto failed = (limits.*modification.Check)(groupDelta)) {
+                        ThrowInvalidResourceLimitsChange(account->GetName(), *failed);
+                    }
+                    (limits.*modification.Do)(groupDelta);
                 }
-
-                (newLimits.*modification.Do)(delta);
 
                 const auto& guard = backup.emplace_back(TAccountModificationGuard(
                     account,
@@ -1361,16 +1404,8 @@ public:
         YT_ASSERT(chunk->IsDiskSizeFinal());
 
         auto stagingTransaction = chunk->GetStagingTransaction();
-        auto* stagingAccount = chunk->StagingAccount().Get();
 
         auto chargeTransaction = [&] (TAccount* account, int mediumIndex, i64 chunkCount, i64 diskSpace, i64 /*chunkMasterMemoryUsage*/, bool /*committed*/) {
-            // If a chunk has been created before the migration but is being confirmed after it,
-            // charge it to the staging account anyway: it's ok, because transaction resource usage accounting
-            // isn't really delta-based, and it's nicer from the user's point of view.
-            if (account == ChunkWiseAccountingMigrationAccount_) [[unlikely]] {
-                account = stagingAccount;
-            }
-
             auto* transactionUsage = GetTransactionAccountUsage(stagingTransaction, account);
             transactionUsage->AddToMediumDiskSpace(mediumIndex, diskSpace);
             transactionUsage->SetChunkCount(transactionUsage->GetChunkCount() + chunkCount);
@@ -2685,145 +2720,207 @@ public:
         }
 
         ValidateObjectActive(account);
-
         if (!allowRootAccount && account == GetRootAccount()) {
             THROW_ERROR_EXCEPTION("Root account cannot be used");
         }
 
-        auto* initialAccount = account;
+        auto cellTag = Bootstrap_->GetMulticellManager()->GetCellTag();
+        const auto& groupManager = Bootstrap_->GetMasterCellGroupManager();
+        auto groups = groupManager->GetMasterCellGroupsForCell(cellTag);
 
+        auto* initialAccount = account;
+        for (; account; account = account->GetParent()) {
+            for (auto* group : groups) {
+                ValidateResourceUsageIncreaseForGroup(account, initialAccount, delta, group);
+            }
+        }
+    }
+
+    void ValidateResourceUsageIncreaseForGroup(
+        TAccount* account,
+        TAccount* initialAccount,
+        const TClusterResources& delta,
+        const TMasterCellGroup* group,
+        const TCellToStatistics* multicellStatisticsDelta = nullptr)
+    {
+        auto groupId = group->GetId();
+        const auto& resourceLimits = account->CellGroupToResourceLimits();
+        auto limitsIt = resourceLimits.find(groupId);
+        if (limitsIt == resourceLimits.end()) {
+            return;
+        }
+
+        const auto& limits = limitsIt->second;
         const auto& dynamicConfig = GetDynamicConfig();
-        const auto& multicellManager = Bootstrap_->GetMulticellManager();
-        auto cellTag = multicellManager->GetCellTag();
+        const auto& statistics = account->GetStatistics(groupId);
+        const auto& usage = statistics.ResourceUsage;
+        const auto& committedUsage = statistics.CommittedResourceUsage;
 
         auto throwOverdraftError = [&] (
             const std::string& resourceType,
-            TAccount* overdrawnAccount,
             const auto& usage,
             const auto& increase,
             const auto& limit,
             const TMedium* medium = nullptr)
         {
-            auto errorMessage = Format("%v %Qv is over %v limit%v%v",
-                overdrawnAccount == initialAccount
+            auto errorMessage = Format(
+                "%v %Qv is over %v limit%v%v",
+                account == initialAccount
                     ? "Account"
-                    : overdrawnAccount == initialAccount->GetParent()
+                    : account == initialAccount->GetParent()
                         ? "Parent account"
                         : "Ancestor account",
-                overdrawnAccount->GetName(),
+                account->GetName(),
                 resourceType,
                 medium
                     ? Format(" in medium %Qv", medium->GetName())
                     : TString(),
-                overdrawnAccount != initialAccount
+                account != initialAccount
                     ? Format(" (while validating account %Qv)", initialAccount->GetName())
                     : TString());
 
             THROW_ERROR_EXCEPTION(
                 NSecurityClient::EErrorCode::AccountLimitExceeded, std::move(errorMessage), TError::DisableFormat)
+                .With("master_cell_group", group->GetName())
                 .With("usage", usage)
                 .With("increase", increase)
                 .With("limit", limit.ToUnderlying());
         };
 
-        auto validateMasterMemoryIncrease = [&] (TAccount* account) {
+        auto validateMasterMemoryIncrease = [&] {
             auto totalMasterMemoryDelta = delta.GetTotalMasterMemory();
             if (!dynamicConfig->EnableMasterMemoryUsageValidation || totalMasterMemoryDelta <= 0) {
                 return;
             }
-            const auto& limits = account->ClusterResourceLimits();
-            const auto& multicellStatistics = account->MulticellStatistics();
+            const auto& multicellStatistics = account->CellToStatistics();
 
-            const auto& perCellLimit = limits.MasterMemory().PerCell;
-            auto cellLimitsIt = perCellLimit.find(cellTag);
-            auto multicellStatisticsIt = multicellStatistics.find(cellTag);
-            if (cellLimitsIt != perCellLimit.end() && multicellStatisticsIt != multicellStatistics.end()) {
-                auto cellTotalMasterMemory = multicellStatisticsIt->second.ResourceUsage.GetTotalMasterMemory();
-                if (TLimit64(cellTotalMasterMemory + totalMasterMemoryDelta) > cellLimitsIt->second) {
-                    throwOverdraftError(Format("cell %v master memory", cellTag),
-                        account,
-                        cellTotalMasterMemory,
-                        totalMasterMemoryDelta,
-                        cellLimitsIt->second);
+            auto validateCellMasterMemoryIncrease = [&] (TCellTag cellTag, i64 cellMasterMemoryDelta) {
+                if (cellMasterMemoryDelta <= 0) {
+                    return;
                 }
+
+                const auto& perCellLimit = limits.MasterMemory().PerCell;
+                auto cellLimitsIt = perCellLimit.find(cellTag);
+                auto multicellStatisticsIt = multicellStatistics.find(cellTag);
+                if (cellLimitsIt != perCellLimit.end() && multicellStatisticsIt != multicellStatistics.end()) {
+                    auto cellTotalMasterMemory = multicellStatisticsIt->second.ResourceUsage.GetTotalMasterMemory();
+                    if (TLimit64(cellTotalMasterMemory + cellMasterMemoryDelta) > cellLimitsIt->second) {
+                        throwOverdraftError(
+                            Format("cell %v master memory", cellTag),
+                            cellTotalMasterMemory,
+                            cellMasterMemoryDelta,
+                            cellLimitsIt->second);
+                    }
+                }
+            };
+
+            // Ordinary operations affect the local cell; attaching an account moves usage from all cells.
+            i64 chunkHostMasterMemoryDelta;
+            if (multicellStatisticsDelta) {
+                for (const auto& [cellTag, cellStatistics] : SortHashMapByKeys(*multicellStatisticsDelta)) {
+                    if (group->Contains(cellTag)) {
+                        validateCellMasterMemoryIncrease(cellTag, cellStatistics.ResourceUsage.GetTotalMasterMemory());
+                    }
+                }
+                chunkHostMasterMemoryDelta = delta.GetChunkHostCellMasterMemory();
+            } else {
+                auto cellTag = Bootstrap_->GetMulticellManager()->GetCellTag();
+                validateCellMasterMemoryIncrease(cellTag, totalMasterMemoryDelta);
+                chunkHostMasterMemoryDelta = IsChunkHostCell_ ? totalMasterMemoryDelta : 0;
             }
 
-            if (IsChunkHostCell_) {
-                auto chunkHostCellMasterMemory = account->GetChunkHostCellMasterMemoryUsage();
-                if (TLimit64(chunkHostCellMasterMemory + totalMasterMemoryDelta) > limits.MasterMemory().ChunkHost) {
-                    throwOverdraftError(Format("chunk host master memory"),
-                        account,
+            if (chunkHostMasterMemoryDelta > 0) {
+                auto chunkHostCellMasterMemory = usage.GetChunkHostCellMasterMemory();
+                if (TLimit64(chunkHostCellMasterMemory + chunkHostMasterMemoryDelta) >
+                    limits.MasterMemory().ChunkHost)
+                {
+                    throwOverdraftError(
+                        "chunk host master memory",
                         chunkHostCellMasterMemory,
-                        totalMasterMemoryDelta,
+                        chunkHostMasterMemoryDelta,
                         limits.MasterMemory().ChunkHost);
                 }
             }
 
-            auto masterMemoryUsage = account->ClusterStatistics().ResourceUsage.GetTotalMasterMemory();
+            auto masterMemoryUsage = usage.GetTotalMasterMemory();
             if (TLimit64(masterMemoryUsage + totalMasterMemoryDelta) > limits.MasterMemory().Total) {
-                throwOverdraftError("master memory",
-                    account,
+                throwOverdraftError(
+                    "master memory",
                     masterMemoryUsage,
                     totalMasterMemoryDelta,
                     limits.MasterMemory().Total);
             }
         };
 
-        for (; account; account = account->GetParent()) {
-            const auto& usage = account->ClusterStatistics().ResourceUsage;
-            const auto& committedUsage = account->ClusterStatistics().CommittedResourceUsage;
-            const auto& limits = account->ClusterResourceLimits();
+        for (auto [index, deltaSpace] : SortHashMapByKeys(delta.DiskSpace())) {
+            auto usageSpace = GetOrDefault(usage.DiskSpace(), index);
+            auto limitsSpace = limits.DiskSpace().GetOrDefault(index);
 
-            for (auto [index, deltaSpace] : SortHashMapByKeys(delta.DiskSpace())) {
-                auto usageSpace = GetOrDefault(usage.DiskSpace(), index);
-                auto limitsSpace = limits.DiskSpace().GetOrDefault(index);
+            if (TLimit64(usageSpace + deltaSpace) > limitsSpace) {
+                const auto& chunkManager = Bootstrap_->GetChunkManager();
+                const auto* medium = chunkManager->GetMediumByIndex(index);
 
-                if (TLimit64(usageSpace + deltaSpace) > limitsSpace) {
-                    const auto& chunkManager = Bootstrap_->GetChunkManager();
-                    const auto* medium = chunkManager->GetMediumByIndex(index);
-
-                    throwOverdraftError("disk space", account, usageSpace, deltaSpace, limitsSpace, medium);
-                }
+                throwOverdraftError("disk space", usageSpace, deltaSpace, limitsSpace, medium);
             }
-            // Branched nodes are usually "paid for" by the originating node's
-            // account, which is wrong, but can't be easily avoided. To mitigate the
-            // issue, only committed node count is checked here. All this does is
-            // effectively ignores non-trunk nodes, which constitute the majority of
-            // problematic nodes.
-            if (delta.GetNodeCount() > 0 && TLimit64(committedUsage.GetNodeCount() + delta.GetNodeCount()) > limits.GetNodeCount()) {
-                throwOverdraftError("Cypress node count", account, committedUsage.GetNodeCount(), delta.GetNodeCount(), limits.GetNodeCount());
-            }
-            if (delta.GetChunkCount() > 0 && TLimit64(usage.GetChunkCount() + delta.GetChunkCount()) > limits.GetChunkCount()) {
-                throwOverdraftError("chunk count", account, usage.GetChunkCount(), delta.GetChunkCount(), limits.GetChunkCount());
-            }
-
-            if (dynamicConfig->EnableTabletResourceValidation) {
-                if (delta.GetTabletCount() > 0 && TLimit32(usage.GetTabletCount() + delta.GetTabletCount()) > limits.GetTabletCount()) {
-                    throwOverdraftError("tablet count", account, usage.GetTabletCount(), delta.GetTabletCount(), limits.GetTabletCount());
-                }
-                if (delta.GetTabletStaticMemory() > 0 && TLimit64(usage.GetTabletStaticMemory() + delta.GetTabletStaticMemory()) > limits.GetTabletStaticMemory()) {
-                    throwOverdraftError("tablet static memory", account, usage.GetTabletStaticMemory(), delta.GetTabletStaticMemory(), limits.GetTabletStaticMemory());
-                }
-            }
-
-            validateMasterMemoryIncrease(account);
         }
+        // Branched nodes are usually "paid for" by the originating node's
+        // account, which is wrong, but can't be easily avoided. To mitigate the
+        // issue, only committed node count is checked here. All this does is
+        // effectively ignores non-trunk nodes, which constitute the majority of
+        // problematic nodes.
+        if (delta.GetNodeCount() > 0 &&
+            TLimit64(committedUsage.GetNodeCount() + delta.GetNodeCount()) > limits.GetNodeCount())
+        {
+            throwOverdraftError(
+                "Cypress node count",
+                committedUsage.GetNodeCount(),
+                delta.GetNodeCount(),
+                limits.GetNodeCount());
+        }
+        if (delta.GetChunkCount() > 0 &&
+            TLimit64(usage.GetChunkCount() + delta.GetChunkCount()) > limits.GetChunkCount())
+        {
+            throwOverdraftError("chunk count", usage.GetChunkCount(), delta.GetChunkCount(), limits.GetChunkCount());
+        }
+
+        if (dynamicConfig->EnableTabletResourceValidation) {
+            if (delta.GetTabletCount() > 0 &&
+                TLimit32(usage.GetTabletCount() + delta.GetTabletCount()) > limits.GetTabletCount())
+            {
+                throwOverdraftError(
+                    "tablet count",
+                    usage.GetTabletCount(),
+                    delta.GetTabletCount(),
+                    limits.GetTabletCount());
+            }
+            if (delta.GetTabletStaticMemory() > 0 &&
+                TLimit64(usage.GetTabletStaticMemory() + delta.GetTabletStaticMemory()) > limits.GetTabletStaticMemory())
+            {
+                throwOverdraftError(
+                    "tablet static memory",
+                    usage.GetTabletStaticMemory(),
+                    delta.GetTabletStaticMemory(),
+                    limits.GetTabletStaticMemory());
+            }
+        }
+
+        validateMasterMemoryIncrease();
     }
 
     void ValidateAttachChildAccount(TAccount* parentAccount, TAccount* childAccount) override
     {
-        const auto& childUsage = childAccount->ClusterStatistics().ResourceUsage;
-        const auto& childLimits = childAccount->ClusterResourceLimits();
-
-        const auto& parentLimits = parentAccount->ClusterResourceLimits();
-        if (parentLimits.IsViolatedBy(childLimits)) {
-            ThrowWithDetailedViolatedResources(
-                parentLimits,
-                childLimits,
-                "Failed to change account %Qv parent to %Qv: "
-                "child resource limit cannot be above that of its parent",
-                childAccount->GetName(),
-                parentAccount->GetName());
+        for (const auto& [groupId, parentLimits] : SortHashMapByKeys(parentAccount->CellGroupToResourceLimits())) {
+            const auto& childResourceLimits = childAccount->CellGroupToResourceLimits();
+            auto childLimitsIt = childResourceLimits.find(groupId);
+            if (childLimitsIt != childResourceLimits.end() && parentLimits.IsViolatedBy(childLimitsIt->second)) {
+                ThrowWithDetailedViolatedResources(
+                    parentLimits,
+                    childLimitsIt->second,
+                    "Failed to change account %Qv parent to %Qv: "
+                    "child resource limit cannot be above that of its parent",
+                    childAccount->GetName(),
+                    parentAccount->GetName());
+            }
         }
 
         if (!parentAccount->GetAllowChildrenLimitOvercommit()) {
@@ -2838,7 +2935,26 @@ public:
             }
         }
 
-        ValidateResourceUsageIncrease(parentAccount, childUsage, true /*allowRootAccount*/);
+        if (IsPermissionValidationSuppressed()) {
+            return;
+        }
+        ValidateObjectActive(parentAccount);
+
+        const auto& groupManager = Bootstrap_->GetMasterCellGroupManager();
+        for (const auto& [groupId, statistics] : SortHashMapByKeys(childAccount->CellGroupToStatistics())) {
+            auto* group = groupManager->FindMasterCellGroup(groupId);
+            if (!IsObjectAlive(group)) {
+                continue;
+            }
+            for (auto* account = parentAccount; account; account = account->GetParent()) {
+                ValidateResourceUsageIncreaseForGroup(
+                    account,
+                    parentAccount,
+                    statistics.ResourceUsage,
+                    group,
+                    &childAccount->CellToStatistics());
+            }
+        }
     }
 
     void SetAccountAllowChildrenLimitOvercommit(
@@ -3074,7 +3190,7 @@ public:
         if (delta == TAccountStatistics::Empty) {
             return;
         }
-        account->IncreaseStatistics(delta);
+        account->IncreaseCellStatistics(Bootstrap_->GetMulticellManager()->GetCellTag(), delta);
         AddStatisticsUpdateToGossipQueue(account);
     }
 
@@ -3130,9 +3246,6 @@ private:
 
     TAccountId IntermediateAccountId_;
     TAccount* IntermediateAccount_ = nullptr;
-
-    TAccountId ChunkWiseAccountingMigrationAccountId_;
-    TAccount* ChunkWiseAccountingMigrationAccount_ = nullptr;
 
     TAccountId SequoiaAccountId_;
     TAccount* SequoiaAccount_ = nullptr;
@@ -3525,11 +3638,20 @@ private:
     {
         TMasterAutomatonPart::OnAfterSnapshotLoaded();
 
+        // COMPAT(theevilbird)
+        auto cellTag = Bootstrap_->GetMulticellManager()->GetPrimaryCellTag();
+        auto legacyChunkWiseAccountingMigrationAccountId = MakeWellKnownId(EObjectType::Account, cellTag, 0xfffffffffffffffc);
+
         AccountNameMap_.clear();
         for (auto [accountId, account] : AccountMap_) {
             // Initialize statistics for this cell.
             // NB: This also provides the necessary data migration for pre-0.18 versions.
             InitializeAccountStatistics(account);
+
+            // COMPAT(theevilbird): RemoveChunkWiseAccountingMigrationAccount_27_1.
+            if (accountId == legacyChunkWiseAccountingMigrationAccountId) {
+                continue;
+            }
 
             // Removing accounts from this map on destroy, so zombies should still be added.
             IncumbentShardIndexToAccountsForProfiling_[account->GetShardIndex()].push_back(account);
@@ -3556,6 +3678,33 @@ private:
             if (account->GetBackupConfig()) {
                 RegisterBackupConfigForAccount(account);
             }
+        }
+
+        // COMPAT(theevilbird)
+        if (auto* chunkWiseAccountingMigrationAccount = AccountMap_.Find(legacyChunkWiseAccountingMigrationAccountId)) {
+            YT_VERIFY(chunkWiseAccountingMigrationAccount->GetObjectRefCounter() == 1);
+
+            YT_VERIFY(chunkWiseAccountingMigrationAccount->KeyToChild().empty());
+
+            for (auto [_, statistics] : chunkWiseAccountingMigrationAccount->CellGroupToStatistics()) {
+                YT_VERIFY(statistics.IsPersistentlyEmpty());
+            }
+
+            YT_VERIFY(!chunkWiseAccountingMigrationAccount->GetBackupConfig());
+
+            for (auto index = MigrationChunkRequisitionIndex; index <= MigrationErasureChunkRequisitionIndex; ++index) {
+                chunkWiseAccountingMigrationAccount->WeakUnrefObject();
+            }
+            YT_VERIFY(chunkWiseAccountingMigrationAccount->GetObjectWeakRefCounter() == 0);
+
+            if (auto parent = chunkWiseAccountingMigrationAccount->GetParent()) {
+                parent->DetachChild(chunkWiseAccountingMigrationAccount);
+                Bootstrap_->GetObjectManager()->UnrefObject(parent);
+            }
+
+            chunkWiseAccountingMigrationAccount->Acd().Clear();
+
+            AccountMap_.Remove(legacyChunkWiseAccountingMigrationAccountId);
         }
 
         UserNameMap_.clear();
@@ -3791,9 +3940,10 @@ private:
             auto newLocalStatistics = TAccountStatistics(
                 expectedUsage,
                 expectedCommittedUsage);
-            account->SetLocalStatistics(std::move(newLocalStatistics));
 
             const auto& multicellManager = Bootstrap_->GetMulticellManager();
+            account->SetCellStatistics(multicellManager->GetCellTag(), newLocalStatistics);
+
             if (multicellManager->IsPrimaryMaster()) {
                 account->RecomputeClusterStatistics();
             }
@@ -4036,7 +4186,6 @@ private:
         SysAccount_ = nullptr;
         TmpAccount_ = nullptr;
         IntermediateAccount_ = nullptr;
-        ChunkWiseAccountingMigrationAccount_ = nullptr;
         SequoiaAccount_ = nullptr;
 
         MustRecomputeMembershipClosure_ = false;
@@ -4098,7 +4247,8 @@ private:
     void InitializeRootAccount()
     {
         if (EnsureBuiltinAccountInitialized(RootAccount_, RootAccountId_, RootAccountName)) {
-            RootAccount_->ClusterResourceLimits() = TClusterResourceLimits::Infinity();
+            auto& universumGroupLimits = GetOrCrash(RootAccount_->CellGroupToResourceLimits(), RootAccount_->GetUniversumGroupId());
+            universumGroupLimits = TClusterResourceLimits::Infinity();
         }
         RootAccount_->SetAllowChildrenLimitOvercommit(true);
     }
@@ -4145,7 +4295,7 @@ private:
         // root, infinite resources, not meant to be used
         InitializeRootAccount();
 
-        auto defaultResources = TClusterResourceLimits()
+        auto defaultResources = TClusterResourceLimits::Zero()
             .SetNodeCount(TLimit64(100'000))
             .SetChunkCount(TLimit64(1'000'000'000))
             .SetMediumDiskSpace(NChunkServer::DefaultStoreMediumIndex, 1_TB)
@@ -4182,23 +4332,9 @@ private:
                 EPermission::Use));
         }
 
-        // chunk_wise_accounting_migration, maximum disk space, maximum nodes, maximum chunks, 100_GB master memory allowed for: root
-        if (EnsureBuiltinAccountInitialized(ChunkWiseAccountingMigrationAccount_, ChunkWiseAccountingMigrationAccountId_, ChunkWiseAccountingMigrationAccountName)) {
-            auto resourceLimits = TClusterResourceLimits()
-                .SetNodeCount(TLimit64::Infinity())
-                .SetChunkCount(TLimit64::Infinity())
-                .SetMasterMemory({TLimit64(100_GB), TLimit64(100_GB), {}})
-                .SetMediumDiskSpace(NChunkServer::DefaultStoreMediumIndex, TLimit64::Infinity());
-            TrySetResourceLimits(ChunkWiseAccountingMigrationAccount_, resourceLimits);
-            ChunkWiseAccountingMigrationAccount_->Acd().AddEntry(TAccessControlEntry(
-                ESecurityAction::Allow,
-                RootUser_,
-                EPermission::Use));
-        }
-
         // sequoia, 1 TB disk space, 100 000 nodes, 1 000 000 chunks, 100 GB master memory allowed for: root
         if (EnsureBuiltinAccountInitialized(SequoiaAccount_, SequoiaAccountId_, SequoiaAccountName)) {
-            auto resourceLimits = TClusterResourceLimits()
+            auto resourceLimits = TClusterResourceLimits::Zero()
                 .SetNodeCount(TLimit64(i64(100'000)))
                 .SetChunkCount(TLimit64(i64(1'000'000)))
                 .SetMasterMemory({TLimit64(i64(100_GB)), TLimit64(i64(100_GB)), {}})
@@ -4212,9 +4348,7 @@ private:
 
         const auto& chunkManager = Bootstrap_->GetChunkManager();
         auto* requisitionRegistry = chunkManager->GetChunkRequisitionRegistry();
-        requisitionRegistry->EnsureBuiltinRequisitionsInitialized(
-            GetChunkWiseAccountingMigrationAccount(),
-            Bootstrap_->GetObjectManager());
+        requisitionRegistry->EnsureBuiltinRequisitionsInitialized(Bootstrap_->GetObjectManager());
     }
 
     bool EnsureBuiltinGroupInitialized(TGroup*& group, TGroupId& id, const std::string& name)
@@ -4458,8 +4592,8 @@ private:
         const auto& multicellManager = Bootstrap_->GetMulticellManager();
         auto selfCellTag = multicellManager->GetCellTag();
 
-        auto& multicellStatistics = account->MulticellStatistics();
-        multicellStatistics.emplace(selfCellTag, account->ClusterStatistics());
+        auto& multicellStatistics = account->CellToStatistics();
+        multicellStatistics.emplace(selfCellTag, account->GetStatistics());
 
         if (multicellManager->IsPrimaryMaster()) {
             for (auto cellTag : multicellManager->GetRegisteredMasterCellTags()) {
@@ -4479,7 +4613,15 @@ private:
         }
 
         account->SetLocalStatisticsPtr(&multicellStatistics[selfCellTag]);
-        account->DetailedMasterMemoryUsage() = multicellStatistics[selfCellTag].ResourceUsage.DetailedMasterMemory();
+        account->DetailedMasterMemoryUsage() = account->LocalStatistics().ResourceUsage.DetailedMasterMemory();
+
+        if (multicellManager->IsPrimaryMaster()) {
+            account->RecomputeClusterStatistics();
+        } else {
+            for (auto* group : Bootstrap_->GetMasterCellGroupManager()->GetMasterCellGroupsForCell(selfCellTag)) {
+                account->CellGroupToStatistics().try_emplace(group->GetId(), account->LocalStatistics());
+            }
+        }
     }
 
     void AddStatisticsUpdateToGossipQueue(TAccount* account)
@@ -4512,6 +4654,25 @@ private:
         }
     }
 
+    void AddGroupStatisticsToGossip(
+        NProto::TReqSetAccountStatistics::TEntry* entry,
+        TAccount* account,
+        TCellTag cellTag)
+    {
+        const auto& cellStatistics = GetOrCrash(account->CellToStatistics(), cellTag);
+        ToProto(entry->mutable_account_id(), account->GetId());
+        ToProto(
+            entry->mutable_statistics(),
+            account->GetStatistics() - cellStatistics);
+        const auto& groupManager = Bootstrap_->GetMasterCellGroupManager();
+        for (auto* group : groupManager->GetMasterCellGroupsForCell(cellTag)) {
+            auto groupId = group->GetId();
+            auto* groupEntry = entry->add_group_statistics();
+            ToProto(groupEntry->mutable_group_id(), groupId);
+            ToProto(groupEntry->mutable_statistics(), account->GetStatistics(groupId) - cellStatistics);
+        }
+    }
+
     void SendAccountStatisticsGossipFromPrimaryCell()
     {
         // For each secondary cell, account statistics are being combined and sent.
@@ -4540,12 +4701,9 @@ private:
                     continue;
                 }
 
-                const auto& clusterStatistics = account->ClusterStatistics();
                 for (auto& [cellTag, request] : cellTagToRequest) {
-                    const auto& cellStatistics = GetOrCrash(account->MulticellStatistics(), cellTag);
                     auto* entry = request.add_entries();
-                    ToProto(entry->mutable_account_id(), account->GetId());
-                    ToProto(entry->mutable_statistics(), clusterStatistics - cellStatistics);
+                    AddGroupStatisticsToGossip(entry, account, cellTag);
                 }
             }
 
@@ -4559,15 +4717,8 @@ private:
             for (auto cellTag : multicellManager->GetRegisteredMasterCellTags()) {
                 NProto::TReqSetAccountStatistics request;
                 for (auto account : GetValuesSortedByKey(AccountMap_)) {
-                    if (!IsObjectAlive(account)) {
-                        continue;
-                    }
-
-                    const auto& cellStatistics = GetOrCrash(account->MulticellStatistics(), cellTag);
-                    const auto& clusterStatistics = account->ClusterStatistics();
                     auto* entry = request.add_entries();
-                    ToProto(entry->mutable_account_id(), account->GetId());
-                    ToProto(entry->mutable_statistics(), clusterStatistics - cellStatistics);
+                    AddGroupStatisticsToGossip(entry, account, cellTag);
                 }
                 multicellManager->PostToMaster(request, cellTag, true);
             }
@@ -4609,10 +4760,6 @@ private:
             NProto::TReqSetAccountStatistics request;
             request.set_cell_tag(multicellManager->GetCellTag().Underlying());
             for (auto account : GetValuesSortedByKey(AccountMap_)) {
-                if (!IsObjectAlive(account)) {
-                    continue;
-                }
-
                 auto* entry = request.add_entries();
                 ToProto(entry->mutable_account_id(), account->GetId());
                 ToProto(entry->mutable_statistics(), account->LocalStatistics());
@@ -4657,20 +4804,8 @@ private:
                 continue;
             }
 
-            auto newStatistics = FromProto<TAccountStatistics>(entry.statistics());
-
-            if (GetDynamicConfig()->SendOnlyUpdatesInAccountGossip) {
-                account->IncreaseClusterStatistics(-(*account->GetCellStatistics(cellTag)));
-                *account->GetCellStatistics(cellTag) = newStatistics;
-                account->IncreaseClusterStatistics(newStatistics);
-
-                AddStatisticsUpdateToGossipQueue(account);
-            } else {
-                *account->GetCellStatistics(cellTag) = newStatistics;
-                account->RecomputeClusterStatistics();
-
-                AddStatisticsUpdateToGossipQueue(account);
-            }
+            account->SetCellStatistics(cellTag, FromProto<TAccountStatistics>(entry.statistics()));
+            AddStatisticsUpdateToGossipQueue(account);
         }
     }
 
@@ -4688,8 +4823,22 @@ private:
                 continue;
             }
 
-            auto newClusterStatistics = FromProto<TAccountStatistics>(entry.statistics()) + account->LocalStatistics();
-            account->SetClusterStatistics(newClusterStatistics);
+            account->CellGroupToStatistics().clear();
+            const auto& groupManager = Bootstrap_->GetMasterCellGroupManager();
+            for (const auto& groupEntry : entry.group_statistics()) {
+                auto groupId = FromProto<TMasterCellGroupId>(groupEntry.group_id());
+                auto* group = groupManager->FindMasterCellGroup(groupId);
+                if (!IsObjectAlive(group) || !group->Contains(multicellManager->GetCellTag())) {
+                    continue;
+                }
+                account->CellGroupToStatistics()[groupId] =
+                    FromProto<TAccountStatistics>(groupEntry.statistics()) + account->LocalStatistics();
+            }
+            // COMPAT(evanevannnn): gossip from an old primary contains only the total.
+            if (entry.group_statistics().empty()) {
+                account->CellGroupToStatistics()[account->GetUniversumGroupId()] =
+                    FromProto<TAccountStatistics>(entry.statistics()) + account->LocalStatistics();
+            }
         }
     }
 
@@ -4883,7 +5032,7 @@ private:
 
         auto accounts = GetValuesSortedByKey(AccountMap_);
         for (auto* account : accounts) {
-            account->MulticellStatistics().emplace(cellTag, TAccountStatistics{});
+            account->CellToStatistics().emplace(cellTag, TAccountStatistics{});
         }
     }
 
@@ -5101,6 +5250,52 @@ private:
         if (HasMutationContext()) {
             RecomputeMasterMemoryUsageOnConfigChange();
         }
+
+        // COMPAT(theevilbird): Remove after 27.1.
+        if (newConfig->SyncClusterwideAndDefaultLimits) {
+            for (auto [userId, user] : UserMap_) {
+
+                auto getTotalPerCellLimit = [](const THashMap<NObjectServer::TCellTag, int>& perCellLimits) -> int {
+                    auto result = std::accumulate(perCellLimits.begin(), perCellLimits.end(), 0,
+                        [](int lhs, std::pair<NObjectServer::TCellTag, int> rhs) {
+                            return lhs + rhs.second;
+                        });
+                    return result;
+                };
+
+                auto requestLimits = user->GetObjectServiceRequestLimits();
+
+                auto defaultReadRequestRate = requestLimits->ReadRequestRateLimits->GetCellDefault();
+                auto clusterwideReadRequestRate = requestLimits->ReadRequestRateLimits->GetClusterwide();
+                auto totalPerCellReadRequestRate = getTotalPerCellLimit(requestLimits->ReadRequestRateLimits->PerCell());
+                std::optional<int> newClusterwideReadRequestRate;
+                if (!defaultReadRequestRate || !clusterwideReadRequestRate) {
+                    newClusterwideReadRequestRate = std::nullopt;
+                } else {
+                    newClusterwideReadRequestRate = Max<int>(*defaultReadRequestRate, *clusterwideReadRequestRate, totalPerCellReadRequestRate);
+                }
+                requestLimits->ReadRequestRateLimits->SetClusterwide(newClusterwideReadRequestRate);
+
+                auto defaultWriteRequestRate = requestLimits->WriteRequestRateLimits->GetCellDefault();
+                auto clusterwideWriteRequestRate = requestLimits->WriteRequestRateLimits->GetClusterwide();
+                auto totalPerCellWriteRequestRate = getTotalPerCellLimit(requestLimits->WriteRequestRateLimits->PerCell());
+                std::optional<int> newClusterwideWriteRequestRate;
+                if (!defaultWriteRequestRate || !clusterwideWriteRequestRate) {
+                    newClusterwideWriteRequestRate = std::nullopt;
+                } else {
+                    newClusterwideWriteRequestRate = Max<int>(*defaultWriteRequestRate, *clusterwideWriteRequestRate, totalPerCellWriteRequestRate);
+                }
+                requestLimits->WriteRequestRateLimits->SetClusterwide(newClusterwideWriteRequestRate);
+
+                auto defaultRequestQueueSize = requestLimits->RequestQueueSizeLimits->GetCellDefault();
+                auto clusterwideRequestQueueSize = requestLimits->RequestQueueSizeLimits->GetClusterwide();
+                auto totalPerCellRequestQueueSize = getTotalPerCellLimit(requestLimits->RequestQueueSizeLimits->PerCell());
+                auto newClusterwideRequestQueueSize = Max<int>(defaultRequestQueueSize, clusterwideRequestQueueSize, totalPerCellRequestQueueSize);
+                requestLimits->RequestQueueSizeLimits->SetClusterwide(newClusterwideRequestQueueSize);
+            }
+
+            newConfig->SyncClusterwideAndDefaultLimits = false;
+        }
     }
 
     void RecomputeMasterMemoryUsageOnConfigChange()
@@ -5128,12 +5323,13 @@ private:
 
                     IncreaseLocalAndClusterAccountStatistics(account, statisticsDelta);
 
-                    if (account->ClusterStatistics().ResourceUsage.GetChunkHostCellMasterMemory() < 0) {
+                    const auto& statistics = account->GetStatistics();
+                    if (statistics.ResourceUsage.GetChunkHostCellMasterMemory() < 0) {
                         YT_TLOG_ALERT("Chunk host cell memory is negative after removing chunk host role from cell")
                             .With("CellTag", cellTag);
                     }
 
-                    if (account->ClusterStatistics().CommittedResourceUsage.GetChunkHostCellMasterMemory() < 0) {
+                    if (statistics.CommittedResourceUsage.GetChunkHostCellMasterMemory() < 0) {
                         YT_TLOG_ALERT("Committed chunk host cell memory is negative after removing chunk host role from cell")
                             .With("CellTag", cellTag);
                     }

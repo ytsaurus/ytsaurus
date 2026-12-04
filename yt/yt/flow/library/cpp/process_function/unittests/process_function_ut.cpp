@@ -1,3 +1,5 @@
+#include <yt/yt/flow/library/cpp/common/unittests/mock/resource.h>
+
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/runtime_context.h>
 #include <yt/yt/flow/library/cpp/common/runtime_init_context.h>
@@ -619,6 +621,52 @@ TEST(TProcessFunctionTest, EpochUniqueSeqNoThrowsWhenNotPublished)
         "was not published for this epoch");
 }
 
+TEST(TProcessFunctionTest, StandaloneContextsHaveNoComputationTracer)
+{
+    TTestStateEnvironment environment;
+    EXPECT_FALSE(environment.GetInitContext()->GetComputationTracer());
+    EXPECT_FALSE(environment.GetInitContext()->WithPrefix("child")->GetComputationTracer());
+    EXPECT_FALSE(TTestRuntimeContextBuilder().Build()->GetComputationTracer());
+}
+
+TEST(TProcessFunctionTest, HarnessRecordsFailedMessagesPerEpoch)
+{
+    class TFailingFunction
+        : public IProcessFunction
+    {
+    public:
+        void ProcessMessage(
+            const TInputMessageConstPtr& message,
+            const IOutputCollectorPtr& output,
+            const IRuntimeContextPtr& /*context*/) override
+        {
+            output->AddFailedMessage(message, TError("Invalid input"));
+        }
+    };
+
+    TTestStateEnvironment environment;
+    TProcessFunctionTestHarness harness(environment, New<TFailingFunction>());
+    auto schema = New<TTableSchema>();
+    std::vector<TInputMessageConstPtr> messages{
+        MakeTestMessage("input", MakeKey<ui64>(1), schema),
+        MakeTestMessage("input", MakeKey<ui64>(2), schema),
+    };
+
+    EXPECT_TRUE(harness.GetFailedMessages().empty());
+    harness.RunEpoch(messages);
+    const auto& failures = harness.GetFailedMessages();
+    ASSERT_EQ(std::ssize(failures), std::ssize(messages));
+    for (int index = 0; index < std::ssize(messages); ++index) {
+        EXPECT_EQ(failures[index].Message, messages[index]);
+        EXPECT_EQ(failures[index].Reason.GetMessage(), "Invalid input");
+    }
+    EXPECT_TRUE(harness.GetMessages().empty());
+    EXPECT_TRUE(harness.GetTimers().empty());
+
+    harness.RunEpoch(std::vector<TInputMessageConstPtr>{});
+    EXPECT_TRUE(harness.GetFailedMessages().empty());
+}
+
 TEST(TProcessFunctionTest, OutputCollectorStampsParents)
 {
     auto output = New<TRecordingOutputCollector>();
@@ -770,7 +818,7 @@ TEST(TProcessFunctionTest, ConstructorReceivesRuntimeDependencies)
         statusProfiler,
         logger);
     auto clientsCache = New<TMockClientsCache>();
-    auto invoker = GetSyncInvoker();
+    const auto& invoker = GetSyncInvoker();
 
     environment.SetLogger(logger);
     environment.SetStatusProfiler(statusProfiler);
@@ -893,6 +941,126 @@ TEST(TProcessFunctionTest, ExternalStateJoiner)
 
     ASSERT_EQ(std::ssize(output->GetMessages()), 1);
     EXPECT_EQ(GetColumnValue<std::string>(output->GetMessages()[0].Message, "word"), "100");
+}
+
+TEST(TProcessFunctionTest, ExternalJoinerRemainsLoadedDuringSync)
+{
+    class TResettableJoiner
+        : public TInMemorySimpleExternalStateJoiner
+    {
+    public:
+        std::vector<std::string> Events;
+
+        explicit TResettableJoiner(TTableSchemaPtr stateSchema)
+            : TInMemorySimpleExternalStateJoiner(std::move(stateSchema), DefaultTestKeySchema())
+        { }
+
+        TFuture<void> PreloadKeyStates(const THashSet<TKey>& keys) override
+        {
+            Events.push_back("preload");
+            LoadedKeys_ = keys;
+            return OKFuture;
+        }
+
+        IStateHolderPtr GetState(const TKey& key) override
+        {
+            THROW_ERROR_EXCEPTION_UNLESS(LoadedKeys_.contains(key), "Key was not preloaded");
+
+            Events.push_back("read");
+            return TInMemorySimpleExternalStateJoiner::GetState(key);
+        }
+
+        void Reset() override
+        {
+            Events.push_back("reset");
+            LoadedKeys_.clear();
+        }
+
+    private:
+        THashSet<TKey> LoadedKeys_;
+    };
+
+    class TSyncJoinerFunction
+        : public IBatchProcessFunction
+        , public ISyncProcessFunction
+    {
+    public:
+        std::vector<i64> ReadValues;
+        bool FailSync = false;
+
+        void Init(const IRuntimeInitContextPtr& context) override
+        {
+            context->InitExternalStateClient(Joiner_, "/reference");
+        }
+
+        void Process(
+            const IInputContextPtr& input,
+            const IOutputCollectorPtr& /*output*/,
+            const IRuntimeContextPtr& /*context*/) override
+        {
+            Keys_ = ExtractKeys(input);
+            NConcurrency::WaitFor(Joiner_.PreloadKeyStates(Keys_))
+                .ThrowOnError();
+        }
+
+        void Sync(const IRetryableTransactionPtr& transaction, const IRuntimeContextPtr& /*context*/) override
+        {
+            EXPECT_TRUE(transaction);
+
+            for (const auto& key : Keys_) {
+                ReadValues.push_back(Joiner_.GetState(key)->GetColumnValue<i64>("limit"));
+            }
+
+            THROW_ERROR_EXCEPTION_IF(FailSync, "Injected sync failure");
+        }
+
+    private:
+        TJoinedStateKeyClient<TSimpleExternalState> Joiner_;
+        THashSet<TKey> Keys_;
+    };
+
+    for (int storeCount : {0, 2}) {
+        SCOPED_TRACE(storeCount);
+        TTestStateEnvironment environment;
+        auto stateSchema = ConvertTo<TTableSchemaPtr>(TYsonStringBuf("[{name=limit;type=int64;}]"));
+        auto joiner = New<TResettableJoiner>(stateSchema);
+        environment.RegisterExternalStateJoiner("/reference", joiner);
+        auto key = MakeKey<ui64>(42);
+        TPayloadBuilder builder(stateSchema);
+        builder.Set(i64{100}, "limit");
+        joiner->GetMutableState(key)->Get().Payload = builder.Finish();
+
+        int commitCount = 0;
+        for (int index = 0; index < storeCount; ++index) {
+            environment.RegisterEpochCommit([&] (const IRetryableTransactionPtr& transaction) {
+                EXPECT_TRUE(transaction);
+                joiner->Events.push_back("commit");
+                ++commitCount;
+            });
+        }
+
+        auto function = New<TSyncJoinerFunction>();
+        TProcessFunctionTestHarness harness(environment, function);
+        auto message = MakeTestMessage("input", key, New<TTableSchema>());
+        std::vector<std::string> expectedEvents = {"preload", "read", "reset"};
+        expectedEvents.insert(expectedEvents.end(), storeCount, "commit");
+        for (int epoch = 0; epoch < 2; ++epoch) {
+            SCOPED_TRACE(epoch);
+            joiner->Events.clear();
+            harness.RunEpoch({message});
+            EXPECT_EQ(joiner->Events, expectedEvents);
+            EXPECT_EQ(function->ReadValues, std::vector<i64>(epoch + 1, 100));
+            EXPECT_EQ(commitCount, (epoch + 1) * storeCount);
+            EXPECT_THROW_WITH_SUBSTRING(joiner->GetState(key), "Key was not preloaded");
+        }
+
+        // A failed user hook must not reset the joiner or commit a store.
+        function->FailSync = true;
+        joiner->Events.clear();
+        EXPECT_THROW_WITH_SUBSTRING(harness.RunEpoch({message}), "Injected sync failure");
+        EXPECT_EQ(joiner->Events, (std::vector<std::string>{"preload", "read"}));
+        EXPECT_EQ(commitCount, 2 * storeCount);
+    }
 }
 
 TEST(TProcessFunctionTest, WholeBatchFunctionSeesAllKeys)
@@ -1555,7 +1723,7 @@ TEST(TProcessFunctionSpecValidationTest, RejectsUnknownDynamicField)
 
 //! Minimal resource for testing the init-context accessor.
 class TTaggedTestResource
-    : public IResource
+    : public TResourceMockBase
 {
 public:
     explicit TTaggedTestResource(int tag)
@@ -1571,9 +1739,6 @@ public:
     {
         return MakeFuture(TError());
     }
-
-    void Reconfigure(const TDynamicResourceContextPtr& /*dynamicContext*/) override
-    { }
 
     TResourceRevisionState GetRevisionState() const override
     {

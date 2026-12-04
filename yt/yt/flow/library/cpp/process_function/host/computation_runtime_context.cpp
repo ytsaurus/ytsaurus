@@ -24,13 +24,15 @@ TComputationRuntimeContext::TComputationRuntimeContext(
     TComputationStreamSpecStoragePtr streamSpecs,
     TTableSchemaPtr keySchema,
     IPayloadConverterCachePtr converterCache,
-    NDistributedThrottler::IDistributedThrottlerFactoryPtr throttlerFactory,
-    TYsonStructPtr parameters)
+    NDistributedThrottler::IJobThrottlerFactoryPtr throttlerFactory,
+    TYsonStructPtr parameters,
+    IComputationTracerPtr tracer)
     : Spec_(std::move(spec))
     , StreamSpecs_(std::move(streamSpecs))
     , KeySchema_(std::move(keySchema))
     , ConverterCache_(std::move(converterCache))
     , ThrottlerFactory_(std::move(throttlerFactory))
+    , Tracer_(std::move(tracer))
     , ParametersNode_(Spec_->ProcessingFunctionParameters
             ? Spec_->ProcessingFunctionParameters
             : GetEphemeralNodeFactory()->CreateMap())
@@ -43,6 +45,7 @@ void TComputationRuntimeContext::RefreshEpochState(
     NYTree::IMapNodePtr dynamicParametersNode,
     std::optional<TUniqueSeqNo> epochUniqueSeqNo)
 {
+    OutputSystemTimestampProvider_ = {};
     WatermarkState_ = std::move(watermarkState);
     const auto& node = dynamicParametersNode ? dynamicParametersNode : EmptyDynamicParametersNode_;
     if (DynamicParametersNode_ != node) {
@@ -54,6 +57,11 @@ void TComputationRuntimeContext::RefreshEpochState(
             : nullptr;
     }
     EpochUniqueSeqNo_ = epochUniqueSeqNo;
+}
+
+IComputationTracerPtr TComputationRuntimeContext::GetComputationTracer() const
+{
+    return Tracer_;
 }
 
 TSystemTimestamp TComputationRuntimeContext::GetWatermark(const TStreamId& streamId) const
@@ -78,6 +86,25 @@ TWatermarkStatePtr TComputationRuntimeContext::GetEpochWatermarkState() const
 TSystemTimestamp TComputationRuntimeContext::GetCurrentTimestamp() const
 {
     return GetEpochWatermarkState()->GetCurrentTimestamp();
+}
+
+void TComputationRuntimeContext::SetOutputSystemTimestampProvider(TOutputSystemTimestampProvider provider)
+{
+    OutputSystemTimestampProvider_ = std::move(provider);
+}
+
+TSystemTimestamp TComputationRuntimeContext::GetOutputSystemTimestamp() const
+{
+    if (const auto* timestamp = std::get_if<TSystemTimestamp>(&OutputSystemTimestampProvider_)) {
+        return *timestamp;
+    }
+
+    if (const auto* provider = std::get_if<TCallback<TSystemTimestamp()>>(&OutputSystemTimestampProvider_); provider && *provider) {
+        return (*provider)();
+    }
+
+    THROW_ERROR_EXCEPTION("The output system timestamp is unavailable outside Process or for this computation mode")
+        .With("computation_class_name", Spec_->ComputationClassName);
 }
 
 TUniqueSeqNo TComputationRuntimeContext::GetEpochUniqueSeqNo() const

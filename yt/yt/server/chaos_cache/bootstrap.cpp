@@ -10,6 +10,8 @@
 
 #include <yt/yt/library/monitoring/http_integration.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/helpers.h>
 #include <yt/yt/library/program/config.h>
 
@@ -59,12 +61,13 @@ namespace NYT::NChaosCache {
 using namespace NAdmin;
 using namespace NApi::NNative;
 using namespace NConcurrency;
-using namespace NMonitoring;
-using namespace NOrchid;
-using namespace NYTree;
-using namespace NNodeTrackerClient;
 using namespace NFusion;
+using namespace NMonitoring;
+using namespace NNodeTrackerClient;
+using namespace NOrchid;
+using namespace NProfiling;
 using namespace NServer;
+using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -255,6 +258,7 @@ private:
         const TChaosCacheDynamicConfigPtr& newConfig)
     {
         TSingletonManager::Reconfigure(newConfig);
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 };
 

@@ -1,4 +1,6 @@
 #include "companion_client_detail.h"
+
+#include "batch_codec.h"
 #include "companion_model.h"
 #include "state_codec.h"
 
@@ -13,6 +15,8 @@
 #include <yt/yt/flow/library/cpp/common/visit.h>
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+
+#include <yt/yt/core/rpc/message.h>
 
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
@@ -110,25 +114,36 @@ void AddCompanionResourcesToJobInfo(
     }
 }
 
+template <typename TJobInfoPtr>
+void AddPartitionIdToJobInfo(TJobInfoPtr jobInfo, const std::optional<TPartitionId>& partitionId)
+{
+    if (partitionId) {
+        ToProto(jobInfo->mutable_partition_id(), *partitionId);
+    }
+}
+
 template <typename TMutableStatesPtr, typename TStatePayload>
 void AddStatesToRequest(
     TMutableStatesPtr mutableStates,
-    const THashMap<std::string, TStateHolder<TStatePayload>>& States)
+    const THashMap<std::string, TStateHolder<TStatePayload>>& states,
+    std::vector<TSharedRef>* attachments)
 {
-    for (const auto& [stateName, state] : States) {
-        SerializeStateHolder(mutableStates->Add(), state, EStateDirection::Request);
+    for (const auto& [stateName, state] : states) {
+        SerializeStateHolder(mutableStates->Add(), state, EStateDirection::Request, attachments);
     }
 }
 
 template <typename TStatePayload, typename TStatesPtr>
 void ExtractStatesFromRequest(
     std::vector<TStateHolder<TStatePayload>>& states,
-    const TStatesPtr& protoStates)
+    const TStatesPtr& protoStates,
+    const std::vector<TSharedRef>* attachments)
 {
     for (const auto& protoState : protoStates) {
         states.push_back(ParseStateHolder<TStatePayload>(
             protoState,
-            EStateDirection::Response));
+            EStateDirection::Response,
+            attachments));
     }
 }
 
@@ -169,13 +184,30 @@ TCompanionClient::TCompanionClient(
     const std::string& address,
     const TDuration& timeout,
     const TExponentialBackoffOptions& backoffOptions,
-    const IStatusProfilerPtr& statusProfiler)
-    : Timeout_(timeout)
+    const IStatusProfilerPtr& statusProfiler,
+    NProfiling::TProfiler profiler)
+    : TCompanionClient(address, ECompanionTransport::Grpc, timeout, backoffOptions, statusProfiler, std::move(profiler))
+{ }
+
+TCompanionClient::TCompanionClient(
+    const std::string& address,
+    ECompanionTransport transport,
+    const TDuration& timeout,
+    const TExponentialBackoffOptions& backoffOptions,
+    const IStatusProfilerPtr& statusProfiler,
+    NProfiling::TProfiler profiler,
+    size_t maxBatchRpcSize)
+    : Transport_(transport)
+    , MaxBatchRpcSize_(maxBatchRpcSize)
+    , Timeout_(timeout)
     , BackoffOptions_(backoffOptions)
     , Logger(CompanionLogger().WithTag("Client", "Companion"))
-    , CompanionProxy_(CreateCompanionProxy(address))
+    , CompanionProxy_(CreateCompanionProxy(address, transport))
     , StatusProfiler_(statusProfiler)
-{ }
+    , Profiler_(profiler.WithPrefix("/companion_client"))
+{
+    YT_VERIFY(maxBatchRpcSize > 0 && maxBatchRpcSize <= MaxCompanionBatchRpcSize);
+}
 
 TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     const TCompanionProcessRequestPtr& companionRequest,
@@ -183,6 +215,8 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
 {
     auto request = CompanionProxy_.ProcessBatch();
     request->SetTimeout(Timeout_);
+    const bool useAttachments = Transport_ == ECompanionTransport::YTRpc;
+    auto* requestAttachments = useAttachments ? &request->Attachments() : nullptr;
 
     SetupBasicRequestFields(
         request,
@@ -227,6 +261,7 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
         AddCompanionResourcesToJobInfo(
             jobInfo,
             companionRequest->CompanionResources);
+        AddPartitionIdToJobInfo(jobInfo, companionRequest->PartitionId);
         YT_TLOG_DEBUG("JobInfo added to process batch request");
     }
 
@@ -234,18 +269,22 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     request->mutable_messages()->Reserve(companionRequest->Messages.size());
     for (auto& msg : companionRequest->Messages) {
         auto addMessagePtr = request->add_messages();
-        ToProto(addMessagePtr->mutable_message(), *msg, messageStreamSpecs);
+        auto* message = addMessagePtr->mutable_message();
+        ToProto(message, *msg, messageStreamSpecs);
+        if (requestAttachments) {
+            MoveMessagePayloadToAttachment(message, requestAttachments, addMessagePtr->mutable_payload_attachment());
+        }
         ToProto(addMessagePtr->mutable_key(), msg->Key);
     }
     YT_TLOG_DEBUG("Messages added to process batch request")
         .With("Size", companionRequest->Messages.size());
 
     // Internal states.
-    AddStatesToRequest(request->mutable_internal_states(), companionRequest->InternalStates);
+    AddStatesToRequest(request->mutable_internal_states(), companionRequest->InternalStates, requestAttachments);
     // External states.
-    AddStatesToRequest(request->mutable_external_states(), companionRequest->ExternalStates);
+    AddStatesToRequest(request->mutable_external_states(), companionRequest->ExternalStates, requestAttachments);
     // Read-only joined external states.
-    AddStatesToRequest(request->mutable_joined_external_states(), companionRequest->JoinedExternalStates);
+    AddStatesToRequest(request->mutable_joined_external_states(), companionRequest->JoinedExternalStates, requestAttachments);
     // Timers.
     request->mutable_timers()->Reserve(companionRequest->Timers.size());
     for (const auto& timer : companionRequest->Timers) {
@@ -267,10 +306,23 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     for (const auto& watermark : companionRequest->Watermarks) {
         auto addWatermarkPtr = request->add_watermarks();
         addWatermarkPtr->set_stream_id(ToProto<TProtobufString>(watermark.StreamId));
-        addWatermarkPtr->set_watermark(watermark.Watermark.Underlying());
+        addWatermarkPtr->set_watermark(watermark.EventWatermark.Underlying());
+        addWatermarkPtr->set_system_watermark(watermark.SystemWatermark.Underlying());
     }
     YT_TLOG_DEBUG("Watermarks added to process batch request")
         .With("Size", request->watermarks_size());
+
+    // Epoch state.
+    if (companionRequest->CurrentTimestamp) {
+        request->set_current_timestamp(companionRequest->CurrentTimestamp->Underlying());
+    }
+    if (companionRequest->EpochUniqueSeqNo) {
+        request->set_epoch_unique_seq_no(companionRequest->EpochUniqueSeqNo->Underlying());
+    }
+
+    if (requestAttachments) {
+        ValidateCompanionBatchRpcSize(request->ByteSizeLong(), *requestAttachments, MaxBatchRpcSize_);
+    }
 
     auto reqReqId = request->request_id();
     // Request itself with retry logic.
@@ -299,6 +351,14 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
         return companionResponse;
     }
 
+    const auto* responseAttachments = useAttachments ? &response->Attachments() : nullptr;
+    if (responseAttachments) {
+        ValidateCompanionBatchRpcSize(
+            NRpc::GetMessageBodySize(response->GetResponseMessage()),
+            *responseAttachments,
+            MaxBatchRpcSize_);
+    }
+
     // Message Groups.
     companionResponse->Groups.reserve(response->data().output_size());
     for (const auto& protoGroup : response->data().output()) {
@@ -308,8 +368,25 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
         group.ParentIds.reserve(protoGroup.parent_ids().size());
         group.Timers.reserve(protoGroup.timers().size());
         // Messages.
-        for (auto& msg : protoGroup.messages()) {
-            group.Messages.push_back(FromProto<TMessage>(msg, messageStreamSpecs));
+        const int attachmentCount = protoGroup.message_payload_attachments_size();
+        const bool referencesMatch = responseAttachments
+            ? attachmentCount == protoGroup.messages_size()
+            : attachmentCount == 0;
+
+        THROW_ERROR_EXCEPTION_UNLESS(referencesMatch, NRpc::EErrorCode::ProtocolError, "Companion ProcessBatch output payload references do not match the messages")
+            .With("message_count", protoGroup.messages_size())
+            .With("reference_count", attachmentCount);
+
+        for (int index = 0; index < protoGroup.messages_size(); ++index) {
+            if (responseAttachments) {
+                group.Messages.push_back(DecodeBatchMessage(
+                    protoGroup.messages(index),
+                    messageStreamSpecs,
+                    *responseAttachments,
+                    &protoGroup.message_payload_attachments(index)));
+            } else {
+                group.Messages.push_back(FromProto<TMessage>(protoGroup.messages(index), messageStreamSpecs));
+            }
         }
         // Distribute flags. Empty means "distribute all".
         if (protoGroup.distribute_size() > 0) {
@@ -351,11 +428,11 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     }
 
     // Internal states.
-    ExtractStatesFromRequest(companionResponse->InternalStates, response->data().internal_states());
+    ExtractStatesFromRequest(companionResponse->InternalStates, response->data().internal_states(), responseAttachments);
     YT_TLOG_DEBUG("Received internal states")
         .With("Size", companionResponse->InternalStates.size());
     // External states.
-    ExtractStatesFromRequest(companionResponse->ExternalStates, response->data().external_states());
+    ExtractStatesFromRequest(companionResponse->ExternalStates, response->data().external_states(), responseAttachments);
     YT_TLOG_DEBUG("Received external states")
         .With("Size", companionResponse->ExternalStates.size());
 
@@ -410,6 +487,7 @@ TCompanionPutJobResponsePtr TCompanionClient::PutJob(
     AddCompanionResourcesToJobInfo(
         jobInfo,
         companionRequest->CompanionResources);
+    AddPartitionIdToJobInfo(jobInfo, companionRequest->PartitionId);
     auto responseFuture = ExecuteWithRetry(BIND([request, this_ = MakeStrong(this)] () {
         return request->Invoke();
     }),
@@ -519,9 +597,10 @@ TFuture<TResponse> TCompanionClient::ExecuteWithRetry(
             return future;
         }
         errorState->SetError(resultOrError);
-        if (!backoffStrategy.Next()) {
+        if (resultOrError.FindMatching(EErrorCode::CompanionBatchTooLarge) || !backoffStrategy.Next()) {
             resultOrError.ThrowOnError();
         }
+        ProfileRetry(operationName);
         auto backoff = backoffStrategy.GetBackoff();
         YT_TLOG_WARNING("Operation failed, retrying")
             .With("Operation", operationName)
@@ -530,6 +609,21 @@ TFuture<TResponse> TCompanionClient::ExecuteWithRetry(
             .With(resultOrError);
         NConcurrency::TDelayedExecutor::WaitForDuration(backoff);
     }
+}
+
+void TCompanionClient::ProfileRetry(const std::string& operationName)
+{
+    auto guard = Guard(RetryCountersLock_);
+    auto it = RetryCounters_.find(operationName);
+    if (it == RetryCounters_.end()) {
+        it = RetryCounters_.emplace(
+            operationName,
+            Profiler_
+                .WithTag("operation", operationName)
+                .Counter("/retry_count"))
+            .first;
+    }
+    it->second.Increment();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

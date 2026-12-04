@@ -261,10 +261,6 @@ class TBlockingListKeyStates
     : public NTables::TInMemoryKeyStates
 {
 public:
-    explicit TBlockingListKeyStates(int blockedCall = 1)
-        : RemainingCalls_(blockedCall)
-    { }
-
     TFuture<TListResult> List(
         TTableKeyFilter filter,
         i64 limit,
@@ -298,7 +294,7 @@ public:
     }
 
 private:
-    int RemainingCalls_;
+    int RemainingCalls_ = 1;
     const TPromise<void> BlockedListStartedPromise_ = NewPromise<void>();
     const TPromise<void> ReleaseListPromise_ = NewPromise<void>();
 };
@@ -346,7 +342,9 @@ protected:
         }
     }
 
-    TJobStateManagerPtr MakeStateManagerWithScriptedJoiner(const std::string& joinerName)
+    TJobStateManagerPtr MakeStateManagerWithScriptedJoiner(
+        const std::string& joinerName = {},
+        NTables::IKeyStatesPtr keyStates = nullptr)
     {
         auto context = New<TJobStateManagerContext>();
         context->ComputationId = ComputationId;
@@ -355,7 +353,7 @@ protected:
         context->Profiler = NProfiling::TProfiler();
         context->StatusProfiler = CreateSyncStatusProfiler();
         context->SerializedInvoker = Queue_->GetInvoker();
-        context->KeyStates = KeyStates_;
+        context->KeyStates = keyStates ? std::move(keyStates) : KeyStates_;
         context->PartitionStates = New<NTables::TInMemoryPartitionStates>();
         context->PipelinePath = NYPath::TRichYPath("//pipeline");
         context->PipelinePath.SetCluster("test");
@@ -368,7 +366,9 @@ protected:
             .EndMap()
             ->AsMap();
         // clang-format on
-        context->ExternalStateJoiners[joinerName] = std::move(joinerSpec);
+        if (!joinerName.empty()) {
+            context->ExternalStateJoiners[joinerName] = std::move(joinerSpec);
+        }
 
         auto dynamicContext = New<TDynamicJobStateManagerContext>();
         dynamicContext->StateManager = New<TDynamicStateManagerSpec>();
@@ -394,8 +394,7 @@ protected:
         ctx->StreamId = StreamId;
         ctx->Spec = std::move(spec);
         ctx->PartitionRange = std::move(partitionRange);
-        ctx->KeyStates = KeyStates_;
-        ctx->StateManager = std::move(stateManager);
+        ctx->StateManager = stateManager ? std::move(stateManager) : MakeStateManagerWithScriptedJoiner();
         ctx->KeyVisitorStates = KeyVisitorStates_;
         ctx->TimeProvider = TimeProvider_;
         ctx->SerializedInvoker = Queue_->GetInvoker();
@@ -596,6 +595,14 @@ protected:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TKeyVisitorTest, InternalStateManagerRejectsTimestampFiltering)
+{
+    auto manager = MakeStateManagerWithScriptedJoiner();
+    EXPECT_THROW_WITH_SUBSTRING(
+        WaitFor(manager->ListKeyStates({}, 10, TSystemTimestamp(0))).ValueOrThrow(),
+        "Timestamp filtering of internal states is not supported");
+}
 
 TEST_F(TKeyVisitorTest, EachPassEmitsEverySeededKeyWithoutDuplicates)
 {
@@ -882,7 +889,7 @@ TEST_F(TKeyVisitorTest, CompletionAtInitSeedsFinalFirstPass)
     }
 
     auto context = MakeContext(MakeUintKeyRange(1, 100), /*names*/ std::nullopt, /*bucketCount*/ 1);
-    context->KeyStates = keyStates;
+    context->StateManager = MakeStateManagerWithScriptedJoiner({}, keyStates);
     auto dynamicContext = MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
         /*bufferRowLimit*/ 100);
@@ -904,6 +911,60 @@ TEST_F(TKeyVisitorTest, CompletionAtInitSeedsFinalFirstPass)
     StopOnQueue(visitor);
 }
 
+TEST_F(TKeyVisitorTest, MixedPassMergeRequiresFreshFullFinalPassByDefault)
+{
+    const std::vector<TKey> seeded{MakeUintKey(10), MakeUintKey(40), MakeUintKey(60), MakeUintKey(90)};
+    SeedKeys(seeded, "/state");
+    for (bool fullFinalPass : {true, false}) {
+        SCOPED_TRACE(fullFinalPass);
+        KeyVisitorStates_ = New<NTables::TInMemoryKeyVisitorStates>();
+        for (int index = 0; index < 2; ++index) {
+            auto store = New<TKeyVisitorStore>(
+                ComputationId,
+                StreamId,
+                MakeUintKeyRange(1 + 50 * index, 51 + 50 * index),
+                /*bucketCount*/ 1,
+                KeyVisitorStates_,
+                NLogging::TLogger("Test"));
+            WaitFor(store->Init())
+                .ThrowOnError();
+            store->StartNewPass(/*finalPass*/ index == 0);
+            const auto committed = MakeUintKeyRange(1 + 50 * index, 31 + 50 * index);
+            store->MarkBuffered(committed, TSystemTimestamp(100 + index));
+            store->MarkCommitted(committed);
+            store->Sync(/*transaction*/ nullptr);
+        }
+
+        auto dynamicContext = MakeDynamicContext(
+            /*period*/ TDuration::MilliSeconds(10),
+            /*bufferRowLimit*/ 100);
+        if (!fullFinalPass) {
+            dynamicContext->DynamicSpec->FullFinalPass = false;
+        }
+        auto visitor = New<TKeyVisitor>(
+            MakeContext(MakeUintKeyRange(1, 101), /*names*/ std::nullopt, /*bucketCount*/ 2),
+            dynamicContext);
+        WaitFor(visitor->Init(/*upstreamCompleted*/ true))
+            .ThrowOnError();
+
+        std::vector<TKey> remainder;
+        EXPECT_EQ(DrainKeys(visitor, &remainder, /*stopCount*/ 2, /*batchSize*/ 1), 2);
+        EXPECT_EQ(ToSet(remainder), ToSet({MakeUintKey(40), MakeUintKey(90)}));
+        if (fullFinalPass) {
+            EXPECT_FALSE(IsEmptyOnQueue(visitor));
+            std::vector<TKey> finalPass;
+            EXPECT_EQ(DrainKeys(visitor, &finalPass, std::ssize(seeded), /*batchSize*/ 1), std::ssize(seeded));
+            EXPECT_EQ(ToSet(finalPass), ToSet(seeded));
+        }
+
+        std::vector<TKey> extra;
+        DrainKeys(visitor, &extra, /*stopCount*/ 1, /*batchSize*/ 100, /*timeout*/ TDuration::MilliSeconds(500));
+        EXPECT_TRUE(extra.empty());
+        EXPECT_TRUE(IsEmptyOnQueue(visitor));
+        StopOnQueue(visitor);
+    }
+}
+
 // A background read can suspend after taking its snapshot while the last upstream epoch
 // commits. The completion signal must not finalize that still-unrecorded scan in place: the
 // following Final pass is what observes the newly committed key.
@@ -911,7 +972,7 @@ TEST_F(TKeyVisitorTest, CompletionDuringBackgroundReadStartsFreshFinalPass)
 {
     auto keyStates = New<TBlockingListKeyStates>();
     auto context = MakeContext(MakeUintKeyRange(1, 100), /*names*/ std::nullopt, /*bucketCount*/ 1);
-    context->KeyStates = keyStates;
+    context->StateManager = MakeStateManagerWithScriptedJoiner({}, keyStates);
     auto visitor = New<TKeyVisitor>(
         context,
         MakeDynamicContext(
@@ -1335,37 +1396,6 @@ TEST_F(TKeyVisitorTest, BackgroundFillErrorClearsAfterListRecovers)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TKeyVisitorTest, OfferedTracksMatchingPopulationDespiteFullBuffer)
-{
-    std::vector<TKey> keys;
-    for (ui64 hash = 0; hash < 100; hash += 10) {
-        keys.push_back(MakeKey(hash));
-    }
-    SeedKeys(keys, "/first");
-    SeedKeys(keys, "/second");
-    SeedKeys({MakeUintKey(5)}, "/excluded");
-    auto context = MakeContext(
-        MakeUintKeyRange(0, 100),
-        THashSet<std::string>{"/first", "/second"},
-        /*bucketCount*/ 1);
-    auto dynamicContext = MakeDynamicContext(TDuration::MilliSeconds(10), 1, 5);
-    auto visitor = New<TKeyVisitor>(context, dynamicContext);
-    // Accumulate one full range of throttler tokens before the first capped read.
-    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(20));
-    WaitFor(visitor->Init()).ThrowOnError();
-
-    WaitForOffered(visitor, 2, 1000);
-    ReconfigureOnQueue(visitor, MakeDynamicContext(TDuration::MilliSeconds(20), 1, 5));
-    WaitForOffered(visitor, 2, 500);
-    // Several fill ticks with a full buffer must not lower the scheduled supply.
-    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(150));
-    const auto metrics = ReadMetricsOnQueue(visitor);
-    EXPECT_EQ(metrics->ReadyCount, 2);
-    EXPECT_DOUBLE_EQ(metrics->OfferedCountPerSec.value_or(-1), 500);
-    EXPECT_EQ(metrics->NewCountPerSec, metrics->OfferedCountPerSec);
-    StopOnQueue(visitor);
-}
-
 TEST_F(TKeyVisitorTest, ReadyIncludesUnscannedWorkOnlyFromTheCurrentPass)
 {
     std::vector<TKey> keys;
@@ -1410,161 +1440,6 @@ TEST_F(TKeyVisitorTest, ReadyIncludesUnscannedWorkOnlyFromTheCurrentPass)
     EXPECT_EQ(ToSet(drained), ToSet(keys));
     EXPECT_TRUE(IsEmptyOnQueue(visitor));
     EXPECT_EQ(ReadMetricsOnQueue(visitor, TSystemTimestamp(1000))->ReadyCount, 0);
-    StopOnQueue(visitor);
-}
-
-TEST_F(TKeyVisitorTest, OfferedRetainsDensityObservationsAcrossPasses)
-{
-    std::vector<TKey> keys;
-    for (ui64 hash = 0; hash < 100; hash += 10) {
-        keys.push_back(MakeKey(hash));
-    }
-    SeedKeys(keys, "/state");
-    auto visitor = New<TKeyVisitor>(
-        MakeContext(MakeUintKeyRange(0, 100), std::nullopt, 1),
-        MakeDynamicContext(TDuration::MilliSeconds(10), 100));
-    WaitFor(visitor->Init()).ThrowOnError();
-    WaitForOffered(visitor, 10, 1000);
-
-    WaitFor(BIND([this] {
-        for (ui64 hash = 5; hash < 100; hash += 10) {
-            SeedKeys({MakeUintKey(hash)}, "/state");
-        }
-    })
-            .AsyncVia(Queue_->GetInvoker())
-            .Run())
-        .ThrowOnError();
-    std::vector<TKey> drained;
-    EXPECT_EQ(DrainKeys(visitor, &drained, 10, 10), 10);
-    WaitForOffered(visitor, 20, 1500);
-    EXPECT_EQ(DrainKeys(visitor, &drained, 20, 20), 20);
-    WaitForOffered(visitor, 20, 5000.0 / 3);
-    StopOnQueue(visitor);
-}
-
-TEST_F(TKeyVisitorTest, OfferedUsesOnlyLocallyObservedCoverageAfterRestart)
-{
-    std::vector<TKey> keys;
-    for (ui64 hash = 0; hash < 100; hash += 10) {
-        keys.push_back(MakeKey(hash));
-    }
-    SeedKeys(keys, "/state");
-    auto context = MakeContext(MakeUintKeyRange(0, 100), std::nullopt, 1);
-    auto dynamicContext = MakeDynamicContext(TDuration::MilliSeconds(10), 100);
-    auto visitor = New<TKeyVisitor>(context, dynamicContext);
-    WaitFor(visitor->Init()).ThrowOnError();
-    WaitForOffered(visitor, 10, 1000);
-    std::vector<TKey> drained;
-    EXPECT_EQ(DrainKeys(visitor, &drained, 5, 5), 5);
-    SyncOnQueue(visitor);
-    StopOnQueue(visitor);
-
-    auto resumed = New<TKeyVisitor>(context, dynamicContext);
-    EXPECT_FALSE(ReadMetricsOnQueue(resumed)->OfferedCountPerSec);
-    WaitFor(resumed->Init()).ThrowOnError();
-    WaitForOffered(resumed, 5, 1000);
-    EXPECT_EQ(DrainKeys(resumed, &drained, 5, 5), 5);
-    EXPECT_EQ(ToSet(drained), ToSet(keys));
-    WaitForOffered(resumed, 10, 1000);
-    StopOnQueue(resumed);
-}
-
-TEST_F(TKeyVisitorTest, OfferedIsUnknownWithoutHashCoverageUntilFiniteCompletion)
-{
-    SeedKeys({
-            MakeKey(ui64(50), TStringBuf("alpha")),
-            MakeKey(ui64(50), TStringBuf("beta")),
-            MakeKey(ui64(50), TStringBuf("gamma")),
-             },
-        "/state");
-    auto visitor = New<TKeyVisitor>(
-        MakeContext({
-                .Lower = MakeKey(ui64(50), TStringBuf("a")),
-                .Upper = MakeKey(ui64(50), TStringBuf("z")),
-                    },
-            std::nullopt,
-            1),
-        MakeDynamicContext(TDuration::MilliSeconds(10), 100, 2));
-    WaitFor(visitor->Init(/*upstreamCompleted*/ true)).ThrowOnError();
-    const auto deadline = TInstant::Now() + TDuration::Seconds(5);
-    while (ReadMetricsOnQueue(visitor)->ReadyCount != 3 && TInstant::Now() < deadline) {
-        TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(5));
-    }
-    EXPECT_EQ(ReadMetricsOnQueue(visitor)->ReadyCount, 3);
-    EXPECT_FALSE(ReadMetricsOnQueue(visitor)->OfferedCountPerSec);
-    std::vector<TKey> drained;
-    EXPECT_EQ(DrainKeys(visitor, &drained, 3, 3), 3);
-    EXPECT_TRUE(IsEmptyOnQueue(visitor));
-    WaitForOffered(visitor, 0, 0);
-    StopOnQueue(visitor);
-}
-
-TEST_F(TKeyVisitorTest, EmptyPrefixContributesZeroDensityWithoutCompletingVisitor)
-{
-    auto keyStates = New<TBlockingListKeyStates>(2);
-    keyStates->Set({ComputationId, MakeUintKey(90), "/state"});
-    auto context = MakeContext(MakeUintKeyRange(0, 100), std::nullopt, 2);
-    context->KeyStates = keyStates;
-    auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(TDuration::MilliSeconds(10), 100));
-    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(20));
-    WaitFor(visitor->Init()).ThrowOnError();
-    WaitFor(keyStates->GetBlockedListStartedFuture()).ThrowOnError();
-
-    // The empty first bucket has been processed, but the nonempty second one is still pending.
-    const auto metrics = ReadMetricsOnQueue(visitor);
-    EXPECT_EQ(metrics->NewCountPerSec, 0);
-    EXPECT_EQ(metrics->OfferedCountPerSec, 0);
-    EXPECT_FALSE(IsEmptyOnQueue(visitor));
-
-    keyStates->ReleaseList();
-    WaitForOffered(visitor, 1, 100);
-    StopOnQueue(visitor);
-}
-
-TEST_F(TKeyVisitorTest, OfferedUsesRecentDensityAfterEmaWarmup)
-{
-    auto keyStates = New<TBlockingListKeyStates>(2);
-    for (ui64 hash = 0; hash < 50; hash += 10) {
-        keyStates->Set({ComputationId, MakeUintKey(hash), "/state"});
-    }
-    for (ui64 hash = 51; hash < 100; hash += 5) {
-        keyStates->Set({ComputationId, MakeUintKey(hash), "/state"});
-    }
-    auto context = MakeContext(MakeUintKeyRange(0, 100), std::nullopt, 2);
-    context->KeyStates = keyStates;
-    auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(TDuration::MilliSeconds(10), 100));
-    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(20));
-    WaitFor(visitor->Init()).ThrowOnError();
-    WaitFor(keyStates->GetBlockedListStartedFuture()).ThrowOnError();
-    WaitForOffered(visitor, 5, 1000);
-    ReconfigureOnQueue(visitor, MakeDynamicContext(TDuration::MilliSeconds(10), 1));
-
-    // Crossing the default 30-second window without an observation must not decay the estimate.
-    TDelayedExecutor::WaitForDuration(TDuration::Seconds(31));
-    WaitForOffered(visitor, 5, 1000);
-    keyStates->ReleaseList();
-    const auto deadline = TInstant::Now() + TDuration::Seconds(5);
-    while (ReadMetricsOnQueue(visitor)->ReadyCount != 15 && TInstant::Now() < deadline) {
-        TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(5));
-    }
-    const auto metrics = ReadMetricsOnQueue(visitor);
-    EXPECT_EQ(metrics->ReadyCount, 15);
-    // Recent density is 0.2, lifetime density is 0.15: the EMA must favor the recent sample.
-    ASSERT_TRUE(metrics->OfferedCountPerSec);
-    EXPECT_GT(*metrics->OfferedCountPerSec, 1600);
-    EXPECT_LT(*metrics->OfferedCountPerSec, 2000);
-    EXPECT_EQ(metrics->NewCountPerSec, metrics->OfferedCountPerSec);
-    StopOnQueue(visitor);
-}
-
-TEST_F(TKeyVisitorTest, OfferedIsZeroAfterScanningEmptyState)
-{
-    auto visitor = New<TKeyVisitor>(
-        MakeContext(MakeUintKeyRange(0, 100), std::nullopt, 1),
-        MakeDynamicContext(TDuration::MilliSeconds(10), 100));
-    WaitFor(visitor->Init()).ThrowOnError();
-    WaitForOffered(visitor, 0, 0);
-    EXPECT_FALSE(IsEmptyOnQueue(visitor));
     StopOnQueue(visitor);
 }
 
@@ -1685,14 +1560,6 @@ TEST(TKeyVisitorSweepRateTest, LargeSpanIsClampedToI64SafeRate)
         EXPECT_GE(static_cast<i64>(rate), 0)
             << "the throttler's double->i64 cast must stay non-negative; period=" << period;
     }
-}
-
-// A bounded span keeps the exact "cover the span in one period" rate.
-TEST(TKeyVisitorSweepRateTest, BoundedSpanKeepsExactRate)
-{
-    const double period = 2.0;
-    const double span = 1000.0;
-    EXPECT_DOUBLE_EQ(ComputeKeyVisitorSweepRate(span, period), span / period);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

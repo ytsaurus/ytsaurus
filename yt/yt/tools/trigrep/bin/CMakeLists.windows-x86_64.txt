@@ -18,7 +18,7 @@ add_executable(trigrep)
 target_link_libraries(trigrep PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-yt-core
   yt-library-program

@@ -132,7 +132,7 @@ public:
     Y_FORCE_INLINE TRange<TTimestamp> GetWriteTimestamps(ui32 rowIndex, TChunkedMemoryPool* memoryPool) const;
     Y_FORCE_INLINE TRange<TTimestamp> GetDeleteTimestamps(ui32 rowIndex, TChunkedMemoryPool* memoryPool) const;
 
-    Y_FORCE_INLINE size_t GetMemoryUsage() const;
+    Y_FORCE_INLINE i64 ComputeMemoryUsage() const;
 
 private:
     // For each row index value offsets.
@@ -200,7 +200,7 @@ public:
 
     Y_FORCE_INLINE void Extract(TUnversionedValue* value, ui32 position) const;
 
-    Y_FORCE_INLINE size_t DoGetMemoryUsage() const;
+    Y_FORCE_INLINE i64 DoComputeMemoryUsage() const;
 
 private:
     TMemoryHolder<T> Items_;
@@ -246,7 +246,7 @@ public:
 
     Y_FORCE_INLINE void Extract(TUnversionedValue* value, ui32 position) const;
 
-    Y_FORCE_INLINE size_t DoGetMemoryUsage() const;
+    Y_FORCE_INLINE i64 DoComputeMemoryUsage() const;
 
 private:
     TMemoryHolder<char> Holder_;
@@ -275,7 +275,7 @@ public:
 
     Y_FORCE_INLINE void Extract(TUnversionedValue* value, ui32 position) const;
 
-    Y_FORCE_INLINE size_t DoGetMemoryUsage() const;
+    Y_FORCE_INLINE i64 DoComputeMemoryUsage() const;
 
 private:
     TMemoryHolder<char> Holder_;
@@ -305,7 +305,7 @@ public:
 
     Y_FORCE_INLINE void Extract(TUnversionedValue* value, ui32 position) const;
 
-    Y_FORCE_INLINE size_t DoGetMemoryUsage() const;
+    Y_FORCE_INLINE i64 DoComputeMemoryUsage() const;
 
 private:
     struct TItem
@@ -426,6 +426,9 @@ public:
     // No check valueIdx != valueIdxEnd for initial value of index.
     Y_FORCE_INLINE ui32 AdjustLowerIndex(ui32 valueIdx, ui32 valueIdxEnd, ui32 id) const;
 
+protected:
+    Y_FORCE_INLINE i64 DoComputeMemoryUsage() const;
+
 private:
     TMemoryHolder<ui32> WriteTimestampIds_;
 };
@@ -460,7 +463,7 @@ public:
     Y_FORCE_INLINE ui32 SkipTo(ui32 rowIndex, ui32 position) const;
     Y_FORCE_INLINE ui32 GetValueCount() const;
 
-    Y_FORCE_INLINE size_t DoGetMemoryUsage() const;
+    Y_FORCE_INLINE i64 DoComputeMemoryUsage() const;
 
 protected:
     // Keep IndexCount_ + 1 items to eliminate extra branches in read routines.

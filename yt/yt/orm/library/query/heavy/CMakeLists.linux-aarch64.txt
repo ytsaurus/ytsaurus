@@ -38,10 +38,12 @@ target_link_libraries(library-query-heavy PUBLIC
   library-query-engine_api
   yt-yt-core
   yt-yt-client
+  cpp-threading-thread_local
 )
 
 target_sources(library-query-heavy PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/orm/library/query/heavy/expression_evaluator.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/orm/library/query/heavy/filter_matcher.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/orm/library/query/heavy/function_registry.cpp
 )
 

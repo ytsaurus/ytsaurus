@@ -4,8 +4,11 @@
 
 #include <yt/yt/flow/library/cpp/common/persisted_state_control.h>
 
+#include <yt/yt/flow/library/cpp/common/unittests/mock/controller.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/state.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
+
+#include <yt/yt/flow/library/cpp/misc/remedian_splitter.h>
 
 #include <yt/yt/client/table_client/schema.h>
 
@@ -31,7 +34,7 @@ using namespace NYson;
 ////////////////////////////////////////////////////////////////////////////////
 
 class TRangeController
-    : public IComputationController
+    : public TControllerMockBase<IComputationController>
 {
 public:
     struct TRangeParameters
@@ -44,9 +47,23 @@ public:
         { }
     };
 
+    struct TDynamicRangeParameters
+        : public TDynamicParameters
+        , public TDynamicPartitioningSpec
+    {
+        REGISTER_YSON_STRUCT(TDynamicRangeParameters);
+
+        static void Register(TRegistrar)
+        { }
+    };
+
     TIntrusivePtr<TRangeParameters> StaticPartitioningSpec = New<TRangeParameters>();
-    TDynamicPartitioningSpecPtr PartitioningSpec = New<TDynamicPartitioningSpec>();
-    TVersion SinkTopologyVersion;
+    TIntrusivePtr<TDynamicRangeParameters> PartitioningSpec = New<TDynamicRangeParameters>();
+
+    THashMap<TPartitionId, NYTree::IMapNodePtr> BuildDynamicPartitionSpec(const std::vector<TPartitionPtr>&) const override
+    {
+        return {};
+    }
 
     TParametersPtr GetParametersBase() const override
     {
@@ -55,45 +72,7 @@ public:
 
     TDynamicParametersPtr GetDynamicParametersBase() const override
     {
-        return {};
-    }
-
-    void Init(IInitContextPtr) override
-    { }
-
-    void Sync() override
-    { }
-
-    void Commit() override
-    { }
-
-    TProcessPartitionTraverseDataResultPtr ProcessPartitionTraverseData(
-        const THashMap<TPartitionId, TNodeTraverseDataPtr>&,
-        const TNodeTraverseDataPtr&,
-        const TFlowViewPtr&) override
-    {
-        YT_ABORT();
-    }
-
-    TPartitioningTopology DescribePartitioningTopology() override
-    {
-        return {.Value = TPartitioningTopology::TRange{}};
-    }
-
-    TPartitioningDescription DescribePartitioning(const TPartitioningStatus&) override
-    {
-        return {
-            .Value = TPartitioningDescription::TRange{
-                .PartitioningSpec = StaticPartitioningSpec,
-                .DynamicPartitioningSpec = PartitioningSpec,
-                .SinkTopologyVersion = SinkTopologyVersion,
-            },
-        };
-    }
-
-    double ComputePartitionWeight(const TPartitionId&, const TFlowViewPtr&) override
-    {
-        return 1;
+        return PartitioningSpec;
     }
 
     void UpdateWatermarkState(TWatermarkStatePtr) override
@@ -101,6 +80,31 @@ public:
 };
 
 DEFINE_REFCOUNTED_TYPE(TRangeController);
+
+class TChannelCountSinkController
+    : public TControllerMockBase<ISinkController>
+{
+public:
+    std::optional<i64> Count;
+
+    std::optional<i64> GetReceiverChannelCount() override
+    {
+        return Count;
+    }
+
+    TParametersPtr GetParametersBase() const override
+    {
+        return nullptr;
+    }
+
+    TDynamicParametersPtr GetDynamicParametersBase() const override
+    {
+        return nullptr;
+    }
+
+    void UpdateWatermarkState(TWatermarkStatePtr) override
+    { }
+};
 
 class TPartitioningTransactionTest
     : public ::testing::Test
@@ -111,6 +115,7 @@ protected:
     TInstant Now_ = TInstant::Seconds(1'789'400'000);
     TStateManagerMockPtr Storage_ = New<TStateManagerMock>();
     TIntrusivePtr<TRangeController> Controller_ = New<TRangeController>();
+    TIntrusivePtr<TChannelCountSinkController> Sink_ = New<TChannelCountSinkController>();
     TPipelineSpecPtr Spec_ = New<TPipelineSpec>();
     TFlowViewPtr FlowView_ = New<TFlowView>();
     NProfiling::TSolomonRegistryPtr Registry_ = New<NProfiling::TSolomonRegistry>();
@@ -190,8 +195,11 @@ protected:
         Coordinator_.Reset();
         Coordinator_ = New<TPartitioningCoordinator>(
             THashMap<TComputationId, IComputationControllerPtr>{{ComputationId_, Controller_}},
+            THashMap<TComputationId, TComputationConnectorControllers>{{ComputationId_, {.Sinks = {{"sink", Sink_}}}}},
             Spec_,
             Storage_->CreateContext(),
+            THashMap<TComputationId, TYsonString>{},
+            TestVersionProvider(),
             NLogging::TLogger("test"),
             NLogging::TLogger("test"),
             NProfiling::TProfiler(Registry_, "/partitioning"));
@@ -489,7 +497,7 @@ TEST_F(TPartitioningTransactionTest, KeyCountHistoryUnionUsesFiveFourFour)
     EXPECT_EQ(ranges, (std::vector<TKeyRange>{{MinKey(), MakeKey(6u)}, {MakeKey(6u), MakeKey(10u)}, {MakeKey(10u), MaxKey()}}));
 }
 
-TEST_F(TPartitioningTransactionTest, KeyCountPeriodicRebalanceRecreatesOnlyWhenSpreadExceedsOne)
+TEST_F(TPartitioningTransactionTest, KeyCountPeriodicRebalanceKeepsBalancedNonemptyRanges)
 {
     EnableKeyCount(6)->RebalancePeriod = TDuration::Seconds(10);
     const auto& layout = FlowView_->State->ExecutionSpec->Layout;
@@ -529,6 +537,50 @@ TEST_F(TPartitioningTransactionTest, KeyCountPeriodicRebalanceRecreatesOnlyWhenS
     }
     std::sort(ranges.begin(), ranges.end());
     EXPECT_EQ(ranges, (std::vector<TKeyRange>{{MinKey(), MakeKey(6u)}, {MakeKey(6u), MaxKey()}}));
+    EXPECT_EQ(GetOrCrash(layout->Partitions, first->PartitionId)->State, EPartitionState::Interrupting);
+    EXPECT_EQ(GetOrCrash(layout->Partitions, second->PartitionId)->State, EPartitionState::Interrupting);
+}
+
+TEST_F(TPartitioningTransactionTest, KeyCountPeriodicRebalanceCompactsEmptyRangesWithObservedKeys)
+{
+    EnableKeyCount()->RebalancePeriod = TDuration::Seconds(10);
+    const auto& layout = FlowView_->State->ExecutionSpec->Layout;
+    const auto original = layout->Partitions.begin()->second;
+    FlowView_->State->StartMutation();
+    auto first = CloneYsonStruct(original);
+    first->UpperKey = MakeKey(1u);
+    layout->Partitions.insert_or_assign(first->PartitionId, first);
+    auto second = CloneYsonStruct(original);
+    second->PartitionId = TPartitionId(TGuid::Create());
+    second->CurrentJobId.reset();
+    second->LowerKey = MakeKey(1u);
+    second->StateTimestamp = Now_;
+    layout->CreatePartition(second);
+    FlowView_->State->CommitMutation();
+
+    Coordinator_->BeginIteration(FlowView_);
+    RunPass();
+    Coordinator_->Commit();
+    Now_ += TDuration::Seconds(11);
+    Coordinator_->BeginIteration(FlowView_);
+    RunPass();
+    Coordinator_->Commit();
+    ASSERT_EQ(layout->Partitions.size(), 2u);
+
+    Job_->ObservedKeys.emplace().emplace(MakeKey(0u), Now_);
+    Now_ += TDuration::Seconds(11);
+    Coordinator_->BeginIteration(FlowView_);
+    RunPass();
+    Coordinator_->Commit();
+
+    std::vector<TKeyRange> ranges;
+    for (const auto& [_, partition] : layout->Partitions) {
+        if (partition->State == EPartitionState::Executing) {
+            ranges.push_back({*partition->LowerKey, *partition->UpperKey});
+        }
+    }
+    EXPECT_EQ(ranges, std::vector{UniversalKeyRange()});
+    EXPECT_TRUE(ReadState()->KeyCountPartitioning->ObservedKeys.contains(MakeKey(0u)));
     EXPECT_EQ(GetOrCrash(layout->Partitions, first->PartitionId)->State, EPartitionState::Interrupting);
     EXPECT_EQ(GetOrCrash(layout->Partitions, second->PartitionId)->State, EPartitionState::Interrupting);
 }
@@ -1008,6 +1060,35 @@ TEST_F(TPivotRebalanceTest, PivotThresholdUsesCurrentCountDuringGrowth)
     EXPECT_EQ(*partitions[2]->UpperKey, MakeKey(ui64(30)));
 }
 
+TEST_F(TPivotRebalanceTest, RemedianPivotsProduceContiguousPartitions)
+{
+    TRemedianSplitter<ui64> splitter(/*partCount*/ 8, /*desiredWindowSize*/ 408);
+    for (int batch = 0; batch < 17; ++batch) {
+        for (int index = 0; index < 24; ++index) {
+            splitter.Push(ui64(10 + (index < 4 ? batch - 2 * (batch % 2) : batch)));
+        }
+    }
+
+    ASSERT_TRUE(splitter.IsResultReady());
+
+    Controller_->PartitioningSpec->DesiredPartitionCount = 8;
+    SetFeedback(/*lowCpu*/ 0.9, /*highCpu*/ 0.1, /*lowPivot*/ 25, /*highPivot*/ 75);
+    auto& pivots = GetFeedback(0)->InputMetrics->Global.Pivots;
+    pivots.clear();
+
+    for (ui64 pivot : splitter.Result()) {
+        pivots.push_back(MakeKey(pivot));
+    }
+
+    RunIteration();
+    auto partitions = GetPartitions();
+    ASSERT_EQ(partitions.size(), 8u);
+
+    for (int index = 1; index < std::ssize(partitions); ++index) {
+        EXPECT_EQ(*partitions[index - 1]->UpperKey, *partitions[index]->LowerKey);
+    }
+}
+
 TEST_F(TPivotRebalanceTest, RepeatedPivotsDoNotCreateEmptyPartitions)
 {
     Controller_->PartitioningSpec->DesiredPartitionCount = 4;
@@ -1212,11 +1293,11 @@ TEST_F(TPartitioningTransactionTest, ManualPartitionCountRemovesThroughputTeleme
 
 TEST_F(TPartitioningTransactionTest, RepartitionCounterSurvivesCollectionAndCountsOnlyCommits)
 {
-    Controller_->SinkTopologyVersion = TVersion(42);
+    Sink_->Count = 1;
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
     Coordinator_->Commit();
-    Controller_->SinkTopologyVersion = TVersion(43);
+    Sink_->Count = 2;
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
     Registry_->Collect();
@@ -1311,17 +1392,18 @@ TEST_F(TPartitioningTransactionTest, RepeatedPassCannotReplaceRollbackBoundary)
 
 TEST_F(TPartitioningTransactionTest, RollbackPreservesExistingSinkTopologyBoundary)
 {
-    Controller_->SinkTopologyVersion = TVersion(42);
+    Sink_->Count = 1;
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
-    EXPECT_EQ(ReadState()->LastAppliedSinkTopologyVersion, TVersion(42));
+    const auto applied = ReadState()->LastAppliedSinkTopologyVersion;
+    ASSERT_TRUE(applied);
 
     Coordinator_->BeginIteration(FlowView_);
     EXPECT_FALSE(ReadState()->LastAppliedSinkTopologyVersion);
     RunPass();
     Coordinator_->Commit();
     Coordinator_->BeginIteration(FlowView_);
-    EXPECT_EQ(ReadState()->LastAppliedSinkTopologyVersion, TVersion(42));
+    EXPECT_EQ(ReadState()->LastAppliedSinkTopologyVersion, applied);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

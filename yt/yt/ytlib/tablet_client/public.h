@@ -42,6 +42,7 @@ DEFINE_ENUM(ETabletBackgroundActivity,
     ((Rotation)             (4))
     ((Pull)                 (5))
     ((DictionaryBuilding)   (6))
+    ((HunkChunkSweep)       (7))
 );
 
 DEFINE_ENUM(ETabletCellLifeStage,
@@ -65,6 +66,7 @@ DEFINE_ENUM(ETabletServiceFeatures,
     ((WriteGenerations)         (0))
     ((SharedWriteLocks)         (1))
     ((DelayedWrite)             (2))
+    ((ReplicationFences)        (3))
 );
 
 ////////////////////////////////////////////////////////////////////////////////

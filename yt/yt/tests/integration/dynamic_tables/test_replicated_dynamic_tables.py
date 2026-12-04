@@ -129,13 +129,12 @@ class TestReplicatedDynamicTablesBase(DynamicTablesBase):
             },
         },
         "tablet_node": {
-            "replicator_data_weight_throttling_granularity": 1
+            "hint_manager": {
+                "replicator_hint_config_fetcher": {
+                    "update_period": 100,
+                },
+            },
         },
-        "tablet_node_hint_manager": {
-            "replicator_hint_config_fetcher": {
-                "update_period": 100
-            }
-        }
     }
 
     MASTER_CELL_DESCRIPTORS_REMOTE_0 = {
@@ -3438,6 +3437,7 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
     @authors("akozhikhov")
     def test_collocated_replicated_tables(self):
         set("//sys/@config/tablet_manager/replicate_table_collocations", False)
+        set("//sys/@config/tablet_manager/replicated_table_tracker/preferred_sync_replica_switch_cooldown", 0)
 
         self._create_cells()
 
@@ -4039,6 +4039,7 @@ class TestReplicatedDynamicTablesMulticell(TestReplicatedDynamicTables):
 
 class TestReplicatedDynamicTablesRpcProxy(TestReplicatedDynamicTables):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 12
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
     NUM_RPC_PROXIES = 1

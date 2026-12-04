@@ -20,6 +20,8 @@
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
+#include <yt/yt/core/ytree/ephemeral_node_factory.h>
+
 #include <library/cpp/containers/absl/flat_hash_map.h>
 #include <library/cpp/iterator/zip.h>
 
@@ -138,7 +140,7 @@ void TSwiftOrderedSourceComputation::DoExecute(const IComputationRunContextPtr& 
         auto iterGuard = StartRunIteration(context);
         auto dynamicSpec = GetDynamicSpec();
 
-        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec, GetDynamicPartitionSpec());
+        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec);
         const auto partitionReadWatermark = WatermarkGenerator_->GetPartitionReadWatermark(OrderedSource_->GetReadEventWatermark());
         const bool alignmentCheck = !dynamicSpec->Draining
             ? watermarkAligner->IsAllowToRead(partitionReadWatermark, GetEpochWatermarkState())
@@ -242,9 +244,14 @@ std::vector<TReadDelayInput> TSwiftOrderedSourceComputation::ProcessSourceBatche
     THashMap<TStreamId, TBatchStatistics> skippedStatistics;
     std::vector<ISource::TMessageBatch> keptBatches;
     keptBatches.reserve(sourceMessageBatches.size());
+    // The timestamp memory is keyed by these ids, so they are taken before filtering: a dynamic
+    // filter change must not move a re-read batch past the registered boundary.
+    std::vector<TMessageId> keptFirstMessageIds;
+    keptFirstMessageIds.reserve(sourceMessageBatches.size());
     i64 skippedCount = 0;
     for (int batchIndex = 0; batchIndex < std::ssize(sourceMessageBatches); ++batchIndex) {
         auto& batch = sourceMessageBatches[batchIndex];
+        auto firstMessageId = batch.Messages.empty() ? TMessageId{} : batch.Messages.front()->MessageId;
         if (Filter_->IsEnabled()) {
             auto [kept, skipped, statistics] = Filter_->Partition(std::move(batch.Messages));
             skippedCount += std::ssize(skipped);
@@ -262,6 +269,7 @@ std::vector<TReadDelayInput> TSwiftOrderedSourceComputation::ProcessSourceBatche
             keptSampleIndices.push_back(batchIndex);
         }
         keptBatches.push_back(std::move(batch));
+        keptFirstMessageIds.push_back(std::move(firstMessageId));
     }
     if (skippedCount > 0) {
         SkippedByExpressionCounter_.Increment(skippedCount);
@@ -352,7 +360,7 @@ std::vector<TReadDelayInput> TSwiftOrderedSourceComputation::ProcessSourceBatche
         }
         ReadDelayQueue_.Push(
             {
-                .FirstMessageId = sourceMessageBatches[i].Messages[0]->MessageId,
+                .FirstMessageId = std::move(keptFirstMessageIds[i]),
                 .BatchCookie = std::move(sourceMessageBatches[i].Cookie),
                 .InputStatistics = readSamples.empty() ? TBatchStatistics{} : readSamples[keptSampleIndices[i]].Statistics,
                 .CandidateOutputMessages = std::move(candidateOutputMessages[i]),
@@ -423,7 +431,10 @@ TSwiftOrderedSourceComputation::TPublishResult TSwiftOrderedSourceComputation::C
             }
             publishedOutputs += 1;
 
-            auto outputMessage = New<TSwiftOrderedSourceComputationOutputMessage>(std::move(message), GetContext()->StreamSpecStorage);
+            auto outputMessage = New<TSwiftOrderedSourceComputationOutputMessage>(
+                std::move(message),
+                GetContext()->StreamSpecStorage,
+                GetSpec()->MaxLocalMessageByteSize);
             outputMessage->OnDistributedCallback = batchTracker.AddDestination();
             if (outputMessagesSorted && !allOutputMessages.empty()) {
                 outputMessagesSorted = allOutputMessages.back()->MessageId <= outputMessage->MessageId;
@@ -470,17 +481,13 @@ void TSwiftOrderedSourceComputation::ProcessDistributedMessages(const IComputati
         });
 }
 
-bool TSwiftOrderedSourceComputation::HasReadDelays() const
-{
-    const auto& alignment = GetSpec()->WatermarkStrategy->WatermarkAlignment;
-    return alignment && alignment->ReadDelays && !alignment->ReadDelays->empty();
-}
-
 TComputationStatusPtr TSwiftOrderedSourceComputation::GetStatus()
 {
     auto status = TOrderedSourceComputationBase::GetStatus();
     if (auto readDelay = ReadDelayStatus_.Acquire()) {
-        status->PartitionStatus->AddChild("read_delay", ConvertTo<IMapNodePtr>(readDelay));
+        auto& payload = status->PartitionStatus->ComputationStatus;
+        payload = GetEphemeralNodeFactory()->CreateMap();
+        payload->AddChild("read_delay", ConvertTo<IMapNodePtr>(readDelay));
     }
     return status;
 }

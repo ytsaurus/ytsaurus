@@ -1,10 +1,12 @@
-"""E2E coverage for C++ companion state and metric export."""
+"""E2E coverage for C++ companion state, metric export and profiling."""
 
+import gzip
 import json
 import logging
 import random
 import string
 import time
+from pathlib import Path
 
 import pytest
 import requests
@@ -17,6 +19,7 @@ from yt.yt.flow.library.python.integration_test_base.yt_flow_cpp_base import (
 )
 from yt.yt.flow.library.python.integration_test_base.helpers import get_yson_config
 from yt.yt.flow.library.python.queue import batching_write_rows
+from yt.test_helpers import wait
 
 from .yt_sync import run_yt_sync
 
@@ -25,6 +28,7 @@ from .yt_sync import run_yt_sync
 PIPELINE_CONFIG_PATH = yatest.common.source_path(f"{yatest.common.context.project_path}/pipeline.yson")
 
 TOTAL_EVENTS = 300
+SWIFT_JOIN_ORDINAL = {"name": "ordinal", "type": "int64"}
 
 ##################################################################
 
@@ -105,6 +109,7 @@ class Test(FlowTestCppCompanionBase):
         word_metadata,
         word_state,
         tag_metadata,
+        finite,
     ):
         pipeline_config = get_yson_config(PIPELINE_CONFIG_PATH)
 
@@ -113,7 +118,7 @@ class Test(FlowTestCppCompanionBase):
             {
                 "queue_path": f"<cluster={cluster}>{input_queue}",
                 "consumer_path": f"<cluster={cluster}>{input_consumer}",
-                "finite": True,
+                "finite": finite,
             }
         )
         reader = pipeline_config["spec"]["computations"]["reader"]
@@ -130,7 +135,8 @@ class Test(FlowTestCppCompanionBase):
         return self.dump_config_to_log_dir(pipeline_config, "pipeline.yson")
 
     @pytest.mark.authors(["sergeypozdeev"])
-    def test_all_states(self):
+    @pytest.mark.parametrize("finite", [True, False])
+    def test_all_states(self, finite):
         input_queue = f"{self.work_yt_path}/input_queue"
         input_consumer = f"{self.work_yt_path}/consumer"
         source_output_queue = f"{self.work_yt_path}/source_output_queue"
@@ -148,6 +154,7 @@ class Test(FlowTestCppCompanionBase):
             word_metadata,
             word_state,
             tag_metadata,
+            finite,
         )
 
         with self.start_flow_process_federation(
@@ -155,6 +162,13 @@ class Test(FlowTestCppCompanionBase):
             workers_count=1,
             controllers_count=1,
         ) as federation:
+            if not finite:
+                self._check_companion_sensors(federation)
+                self._check_companion_profiles(federation)
+                self.client.stop_pipeline(self.pipeline_path)
+                self.wait_pipeline_state("stopped", timeout=240)
+                return
+
             self.wait_pipeline_state("completed", timeout=240)
             logging.info("pipeline completed")
 
@@ -201,7 +215,181 @@ class Test(FlowTestCppCompanionBase):
             assert all(row["tag_weight"] == tag_weight(row["word"][::-1]) for row in output_rows)
             logging.info("check completed")
 
-            self._check_companion_sensors(federation)
+    def _prepare_swift_join_config(self, release, observations, relaxed):
+        config = get_yson_config(PIPELINE_CONFIG_PATH)
+        spec = config["spec"]
+        reader, counter = (spec["computations"][name] for name in ("reader", "counter"))
+        output_sink = counter["sinks"]["queue"]
+        output_sink["parameters"]["queue_path"] = f"{self.work_yt_path}/unique_words_queue"
+        joiner = counter["external_state_joiners"]["/tag-metadata"]
+        joiner["auto_preload"] = True
+        joiner["join_on"]["key_provider_streams"] = ["lookup"]
+        joiner["parameters"]["path"] = f"{self.work_yt_path}/tag_metadata"
+
+        def companion_computation(class_name, function, inputs, outputs):
+            return {
+                "computation_class_name": f"NYT::NFlow::NCompanion::T{class_name}CompanionComputation",
+                "processing_function": f"NYT::NFlow::NCompanionTest::{function}",
+                "input_stream_ids": inputs,
+                "output_stream_ids": outputs,
+                "group_by_schema": counter["group_by_schema"],
+                "required_resource_ids": counter["required_resource_ids"],
+            }
+
+        join_reader = companion_computation(
+            "TransformOrderedSource", "TSwiftJoinSourceFunction", [], ["filtered", "lookup"]
+        )
+        del join_reader["group_by_schema"]
+        join_reader["source_streams"] = reader["source_streams"]
+        join_reader["source_streams"]["queue"]["parameters"].update(
+            queue_path=f"<cluster={self.primary_cluster_name}>{self.work_yt_path}/input_queue",
+            consumer_path=f"<cluster={self.primary_cluster_name}>{self.work_yt_path}/consumer",
+            finite=False,
+        )
+        join = companion_computation("SwiftMap", "TSwiftJoinFunction", ["filtered", "lookup"], ["enriched"])
+        if relaxed:
+            join["parameters"] = {"allow_batching_with_relaxed_guarantees": True}
+        join["external_state_joiners"] = {"/tag-metadata": joiner}
+        observe = companion_computation("SwiftMap", "TSwiftJoinDeliveryFunction", ["enriched"], ["observed"])
+        observe["processing_function_parameters"] = {"observations_path": str(observations)}
+        gate = companion_computation("Transform", "TSwiftJoinDeliveryFunction", ["observed"], ["unique-words"])
+        gate["processing_function_parameters"] = {"release_path": str(release)}
+        gate["sinks"] = {"queue": output_sink}
+        spec["computations"] = {"join-reader": join_reader, "join": join, "observe": observe, "gate": gate}
+
+        input_stream = {
+            "schema": [column for column in spec["streams"]["words"]["schema"] if column["name"] != "source_sequence"]
+        }
+        output_stream = spec["streams"]["unique-words"]
+        output_stream["schema"].append(SWIFT_JOIN_ORDINAL)
+        spec["streams"] = {
+            "filtered": input_stream,
+            "lookup": input_stream,
+            "enriched": {"schema": output_stream["schema"] + [{"name": "parent_id", "type": "string"}]},
+            "observed": output_stream,
+            "unique-words": output_stream,
+        }
+        config["dynamic_spec"]["computations"] = {
+            "join-reader": {},
+            **{name: {"parameters": {"desired_partition_count": 1}} for name in ("join", "observe", "gate")},
+        }
+        self.patch_config(config)
+        return self.dump_config_to_log_dir(config, "swift_join.yson")
+
+    def _get_swift_join_job(self):
+        view = self.client.get_flow_view(self.pipeline_path, cache=False)
+        partitions = view["state"]["execution_spec"]["layout"]["partitions"]
+        (job_id,) = [p["current_job_id"] for p in partitions.values() if p["computation_id"] == "join"]
+        return job_id
+
+    @pytest.mark.authors(["sergeypozdeev"])
+    @pytest.mark.parametrize("relaxed", [False, True], ids=["strong", "relaxed"])
+    def test_swift_join_replay(self, relaxed):
+        run_yt_sync(self.primary_cluster_name, self.work_yt_path, 1, output_columns=[SWIFT_JOIN_ORDINAL])
+        input_queue = f"{self.work_yt_path}/input_queue"
+        output_queue = f"{self.work_yt_path}/unique_words_queue"
+        reference_table = f"{self.work_yt_path}/tag_metadata"
+        observations = Path(self.path_to_flow_logs, "swift_join_attempts.tsv")
+        release = Path(self.path_to_flow_logs, "swift_join.release")
+        entered = release.with_suffix(".release.entered")
+
+        def read_outputs(word):
+            return list(self.client.select_rows(f"tag_weight FROM [{output_queue}] WHERE word = '{word}'"))
+
+        def read_attempts():
+            if not observations.exists():
+                return []
+            return [line.split("\t") for line in observations.read_text().split("\n")[:-1]]
+
+        self.client.insert_rows(reference_table, [{"tag": "reference", "weight": 11}])
+        self.client.insert_rows(input_queue, [{"word": "filtered"}])
+        config_path = self._prepare_swift_join_config(release, observations, relaxed)
+        final_weight = 22 if relaxed else 11
+
+        with self.start_flow_process_federation(
+            pipeline_binary_args={"--config": config_path},
+            workers_count=1,
+            controllers_count=1,
+        ) as federation:
+            try:
+                # Complete a filtered-only first batch, then an all-missing lookup batch.
+                wait(lambda: read_outputs("filtered") == [{"tag_weight": -2}], timeout=90)
+                self.client.insert_rows(input_queue, [{"word": "missing"}])
+                wait(lambda: read_outputs("missing") == [{"tag_weight": -1}], timeout=90)
+
+                self.client.insert_rows(input_queue, [{"word": "replay"}])
+                wait(lambda: entered.exists() and len(read_attempts()) >= 2, timeout=90)
+                first_job = self._get_swift_join_job()
+                assert first_job
+                assert not read_outputs("replay")
+
+                first = read_attempts()
+                assert len(first) == 2
+                assert first[0][0] == first[1][0]
+                assert first[0][1] != first[1][1]
+                assert first[0][2] == first[1][2]
+                assert [int(row[3]) for row in first] == [0, 1]
+                assert [int(row[4]) for row in first] == [11, 11]
+
+                def restart_join(expected_rows):
+                    # Wait for this worker to reach the still-closed downstream gate.
+                    entered.unlink()
+                    federation.workers[0].restart()
+                    wait(lambda: entered.exists() and len(read_attempts()) >= expected_rows, timeout=90)
+                    job = self._get_swift_join_job()
+                    assert job
+                    assert not read_outputs("replay")
+                    return job
+
+                jobs = [first_job, restart_join(4)]
+                attempts = first + first
+                assert read_attempts() == attempts
+
+                if relaxed:
+                    self.client.insert_rows(reference_table, [{"tag": "reference", "weight": final_weight}])
+                    jobs.append(restart_join(6))
+                    attempts += [row[:4] + [str(final_weight)] for row in first]
+
+                assert len(set(jobs)) == len(jobs)
+                assert read_attempts() == attempts
+                logging.info("Swift join job IDs %s, observed children %s", jobs, attempts)
+            finally:
+                release.touch()
+
+            wait(lambda: len(read_outputs("replay")) >= 2, timeout=90)
+            assert {row["tag_weight"] for row in read_outputs("replay")} <= {11, final_weight}
+            assert list(self.client.select_rows(f"tag, weight FROM [{reference_table}]")) == [
+                {"tag": "reference", "weight": final_weight}
+            ]
+            self.client.stop_pipeline(self.pipeline_path)
+            self.wait_pipeline_state("stopped", timeout=90)
+            assert read_attempts() == attempts
+            if not relaxed:
+                ordinals = self.client.select_rows(f"ordinal FROM [{output_queue}] WHERE word = 'replay'")
+                assert sorted(row["ordinal"] for row in ordinals) == [0, 1]
+
+    def _check_companion_profiles(self, federation):
+        """Check that the worker forwards ytprof requests to the companion."""
+        worker = federation.workers[0]
+        companion_ytprof = f"http://localhost:{worker.monitoring_port}/companion/ytprof"
+
+        version = requests.get(f"{companion_ytprof}/version", timeout=30)
+        version.raise_for_status()
+        assert version.text
+
+        # Only the forwarding is under test, so skip the slow pprof symbolization.
+        profile = requests.get(f"{companion_ytprof}/tcmalloc/current", params={"symbolize": "0"}, timeout=120)
+        profile.raise_for_status()
+        # A pprof profile is a gzipped protobuf; decompression fails on a truncated or corrupted one.
+        gzip.decompress(profile.content)
+
+        # The companion executable is not relayed.
+        binary = requests.get(f"{companion_ytprof}/binary", timeout=30)
+        assert binary.status_code == 404
+
+        # The proxy exposes nothing but the profiling subtree.
+        metrics = requests.get(f"http://localhost:{worker.monitoring_port}/companion/metrics", timeout=30)
+        assert metrics.status_code == 404
 
     def _check_companion_sensors(self, federation):
         """Check that the merged endpoint contains companion and node sensors."""
@@ -214,6 +402,17 @@ class Test(FlowTestCppCompanionBase):
             {"computation_id": "counter", "flow_process": "companion"},
         )
 
+        labels = {"computation_id": "counter", "request_type": "process_batch", "flow_process": "companion"}
+        for item in ("message", "timer", "visit"):
+            name = f"yt.flow.companion.request.{item}_count.max"
+            sensors = self._wait_for_sensor(worker.monitoring_port, name, labels)
+            assert find_sensor(sensors, name, labels)["value"] >= 0
+
+        state_labels = dict(labels, direction="response", state_type="internal", state_name="word-state")
+        name = "yt.flow.companion.state.item_count.max"
+        sensors = self._wait_for_sensor(worker.monitoring_port, name, state_labels)
+        assert find_sensor(sensors, name, state_labels)["value"] >= 0
+
         # Node sensors remain present and untagged as companion.
         node_sensor = find_sensor(sensors, "yt.flow.worker.job_count", {"computation_id": "counter"})
         assert node_sensor is not None, "node sensors are missing from the merged endpoint"
@@ -222,7 +421,12 @@ class Test(FlowTestCppCompanionBase):
     def _wait_for_sensor(self, monitoring_port, name, labels, timeout=90, period=2):
         deadline = time.monotonic() + timeout
         while True:
-            sensors = fetch_merged_sensors(monitoring_port)
+            last_error = None
+            try:
+                sensors = fetch_merged_sensors(monitoring_port)
+            except requests.RequestException as error:
+                last_error = error
+                sensors = []
             if find_sensor(sensors, name, labels) is not None:
                 return sensors
             if time.monotonic() >= deadline:
@@ -236,5 +440,5 @@ class Test(FlowTestCppCompanionBase):
                 raise AssertionError(
                     f"sensor {name} with {labels} is missing from the merged endpoint; "
                     f"companion sensors seen: {companion_sensors}"
-                )
+                ) from last_error
             time.sleep(period)

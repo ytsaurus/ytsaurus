@@ -111,7 +111,7 @@ private:
     const IFunctionRegistry::TPtr FuncRegistry_;
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     NCommon::TCodecContext CodecContext;
     TMkqlIOSpecs Specs;
@@ -190,7 +190,7 @@ private:
     const IFunctionRegistry::TPtr FuncRegistry_;
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     NCommon::TCodecContext CodecContext;
     TMkqlIOSpecs Specs;

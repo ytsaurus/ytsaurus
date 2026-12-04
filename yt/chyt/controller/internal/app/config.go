@@ -1,7 +1,10 @@
 package app
 
 import (
+	"fmt"
+
 	"go.ytsaurus.tech/yt/chyt/controller/internal/agent"
+	"go.ytsaurus.tech/yt/chyt/controller/internal/strawberry"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
@@ -29,6 +32,10 @@ type Config struct {
 
 	// Strawberry contains strawberry-specific configuration.
 	Strawberry agent.Config `yson:"strawberry"`
+
+	// Agents contains partial Strawberry configs keyed by controller family.
+	// The robot_username must match Strawberry because the token is shared.
+	Agents map[string]yson.RawValue `yson:"agents"`
 
 	LocationOverrides map[string]LocationOverrides `yson:"location_overrides"`
 
@@ -97,4 +104,34 @@ func (c *Config) HTTPMetricsEndpointOrDefault() string {
 		return *c.HTTPMetricsEndpoint
 	}
 	return DefaultHTTPMetricsEndpoint
+}
+
+func (c *Config) agentConfig(proxy, family string) (agent.Config, error) {
+	cfg := c.Strawberry
+	if patch, ok := c.Agents[family]; ok {
+		base, err := yson.Marshal(c.Strawberry)
+		if err != nil {
+			return agent.Config{}, fmt.Errorf("failed to marshal shared agent config: %w", err)
+		}
+		merged, err := strawberry.MergeConfigYSON(base, patch)
+		if err != nil {
+			return agent.Config{}, fmt.Errorf("invalid agent config for family %q: %w", family, err)
+		}
+		cfg = agent.Config{}
+		if err := yson.Unmarshal(merged, &cfg); err != nil {
+			return agent.Config{}, fmt.Errorf("invalid agent config for family %q: %w", family, err)
+		}
+		if cfg.RobotUsername != c.Strawberry.RobotUsername {
+			return agent.Config{}, fmt.Errorf("agent config for family %q cannot override robot_username while the token is shared", family)
+		}
+		if cfg.RootOrDefault() != c.Strawberry.RootOrDefault() {
+			return agent.Config{}, fmt.Errorf("agent config for family %q cannot override root", family)
+		}
+	}
+
+	// COMPAT(buyval01): Remove after migrating agent settings to location_overrides.
+	cfg = cfg.ApplyOverrides(c.LocationStrawberryOverrides[proxy])
+	cfg = cfg.ApplyOverrides(c.LocationOverrides[proxy].Agent)
+	cfg.BaseACL = c.BaseACL
+	return cfg, nil
 }

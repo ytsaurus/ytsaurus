@@ -2,7 +2,7 @@
 
 #include <yt/yt/flow/library/cpp/runner/root_clients_cache.h>
 
-#include <yt/yt/flow/library/cpp/common/job_proxy_client.h>
+#include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/misc/testing/env_guard.h>
 
@@ -79,7 +79,15 @@ DEFINE_REFCOUNTED_TYPE(TFakeClientsCache)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TRootClientsCacheTest, BuiltInFactory)
+class TRootClientsCacheTest
+    : public ::testing::Test
+{
+private:
+    NTesting::TEnvGuard ClusterGuard_{"YT_FLOW_JOB_PROXY_CLUSTER"};
+    NTesting::TEnvGuard SocketGuard_{"YT_JOB_PROXY_SOCKET_PATH"};
+};
+
+TEST_F(TRootClientsCacheTest, BuiltInFactory)
 {
     auto cache = CreateRootClientsCache(MakeOptions());
 
@@ -87,7 +95,47 @@ TEST(TRootClientsCacheTest, BuiltInFactory)
     EXPECT_TRUE(cache->GetClient("localhost:1"));
 }
 
-TEST(TRootClientsCacheTest, FactoryParametersWithoutFactory)
+TEST_F(TRootClientsCacheTest, PipelineClusterOfFullUrlMatchesShortName)
+{
+    auto client = CreateRootClientsCache(MakeOptions())->GetClient("hahn.yt.yandex.net");
+    ASSERT_TRUE(client);
+    const auto& clusterName = client->GetConnection()->GetClusterName();
+    EXPECT_EQ(clusterName, "hahn");
+
+    // The runner preflight and #RunPipeline() validate with this name, so both see the conflict.
+    auto spec = ConvertTo<TPipelineSpecPtr>(TYsonStringBuf(R""""({
+        computations = {
+            c = {
+                computation_class_name = "NYT::NFlow::TPassthroughComputation";
+                group_by_schema = [
+                    { name = hash; expression = "farm_hash(key)"; type = uint64; required = %true; sort_order = ascending; };
+                    { name = key; type = string; sort_order = ascending; };
+                ];
+                key_visitor_streams = { visit = {}; };
+                output_stream_ids = [t];
+                external_state_managers = {
+                    "/m1" = {
+                        external_state_manager_class_name = "NYT::NFlow::TSimpleExternalStateManager";
+                        parameters = { path = "//tmp/state"; };
+                    };
+                    "/m2" = {
+                        external_state_manager_class_name = "NYT::NFlow::TSimpleExternalStateManager";
+                        parameters = { path = "<cluster=hahn>//tmp/state"; };
+                    };
+                };
+            };
+        };
+        streams = {
+            t = { schema = [ { name = key; type = string; } ]; };
+        };
+    })""""));
+    ValidatePipelineSpec(spec);
+    EXPECT_THROW_WITH_SUBSTRING(
+        ValidatePipelineSpec(spec, clusterName),
+        "claimed for writing");
+}
+
+TEST_F(TRootClientsCacheTest, FactoryParametersWithoutFactory)
 {
     auto options = MakeOptions();
     options.Parameters = ConvertToNode(TYsonString(TStringBuf("{federation=[a]}")));
@@ -97,7 +145,7 @@ TEST(TRootClientsCacheTest, FactoryParametersWithoutFactory)
         "no root clients cache factory is installed");
 }
 
-TEST(TRootClientsCacheTest, ProxyRoleReachesPerClusterConnection)
+TEST_F(TRootClientsCacheTest, ProxyRoleReachesPerClusterConnection)
 {
     TFactoryGuard guard([] (const TRootClientsCacheOptions& options) -> IClientsCachePtr {
         return New<TFakeClientsCache>(options);
@@ -120,7 +168,7 @@ TEST(TRootClientsCacheTest, ProxyRoleReachesPerClusterConnection)
     EXPECT_FALSE(options.ClientsCacheConfig->DefaultConnection->ProxyRole);
 }
 
-TEST(TRootClientsCacheTest, CustomFactory)
+TEST_F(TRootClientsCacheTest, CustomFactory)
 {
     auto parameters = ConvertToNode(TYsonString(TStringBuf("{federation=[a;b]}")));
 
@@ -140,17 +188,13 @@ TEST(TRootClientsCacheTest, CustomFactory)
     EXPECT_EQ(parameters, fakeCache->Options.Parameters);
 }
 
-TEST(TRootClientsCacheTest, RoutesAllLocalClientsThroughJobProxy)
+TEST_F(TRootClientsCacheTest, RoutesAllLocalClientsThroughJobProxy)
 {
     NTesting::TEnvGuard clusterGuard("YT_FLOW_JOB_PROXY_CLUSTER", "localhost");
     NTesting::TEnvGuard socketGuard("YT_JOB_PROXY_SOCKET_PATH", "/tmp/job.sock");
     auto options = MakeOptions();
     options.ProxyRole = "flow";
-    auto rootCache = CreateRootClientsCache(options);
-    auto original = ConvertTo<NApi::NRpcProxy::TConnectionConfigPtr>(
-        rootCache->GetClient("localhost")->GetConnection()->GetConfigYson());
-    EXPECT_FALSE(original->ProxyUnixDomainSocket);
-    auto cache = CreateJobProxyClientsCache(std::move(rootCache));
+    auto cache = CreateRootClientsCache(options);
     for (auto cluster : {"localhost", "localhost/explicit"}) {
         auto client = cache->GetClient(cluster);
         auto config = ConvertTo<NApi::NRpcProxy::TConnectionConfigPtr>(client->GetConnection()->GetConfigYson());
@@ -165,16 +209,16 @@ TEST(TRootClientsCacheTest, RoutesAllLocalClientsThroughJobProxy)
     EXPECT_EQ(config->ProxyRole, "explicit");
 }
 
-TEST(TRootClientsCacheTest, RequiresJobProxySocket)
+TEST_F(TRootClientsCacheTest, RequiresJobProxySocket)
 {
     NTesting::TEnvGuard clusterGuard("YT_FLOW_JOB_PROXY_CLUSTER", "localhost");
     NTesting::TEnvGuard socketGuard("YT_JOB_PROXY_SOCKET_PATH");
     EXPECT_THROW_WITH_SUBSTRING(
-        CreateJobProxyClientsCache(CreateRootClientsCache(MakeOptions())),
+        CreateRootClientsCache(MakeOptions()),
         "YT_JOB_PROXY_SOCKET_PATH is absent");
 }
 
-TEST(TRootClientsCacheTest, RejectsCustomFactoryWithJobProxy)
+TEST_F(TRootClientsCacheTest, RejectsCustomFactoryWithJobProxy)
 {
     NTesting::TEnvGuard clusterGuard("YT_FLOW_JOB_PROXY_CLUSTER", "localhost");
     NTesting::TEnvGuard socketGuard("YT_JOB_PROXY_SOCKET_PATH", "/tmp/job.sock");

@@ -1,36 +1,54 @@
 #include "global_worker_manager.h"
+
+#include "literal_requests_hard_reserve.h"
 #include "workers_storage.h"
 
-#include <contrib/ydb/library/yql/providers/dq/actors/events/events.h>
-#include <contrib/ydb/library/yql/providers/dq/common/attrs.h>
+#include <yt/yql/providers/dq/actors/events/events.h>
+
+#include <yt/yql/providers/dq/common/attrs/attrs.h>
+#include <yt/yql/providers/dq/common/grpc_endpoint.h>
+
 #include <yt/yql/providers/dq/scheduler/dq_scheduler.h>
 
-#include <contrib/ydb/library/yql/providers/dq/worker_manager/worker_manager_common.h>
+#include <yt/yql/providers/dq/worker_manager/interface/allocate_workers_response.h>
+
+#include <contrib/ydb/library/actors/core/hfunc.h>
+
+#include <contrib/ydb/library/actors/interconnect/interconnect.h>
+
 #include <contrib/ydb/library/yql/providers/dq/actors/actor_helpers.h>
 #include <contrib/ydb/library/yql/providers/dq/actors/execution_helpers.h>
+
 #include <contrib/ydb/library/yql/providers/dq/api/grpc/api.grpc.pb.h>
+
 #include <contrib/ydb/library/yql/providers/dq/counters/counters.h>
+
+#include <contrib/ydb/library/yql/providers/dq/worker_manager/worker_manager_common.h>
+
+#include <contrib/ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
+
+#include <library/cpp/protobuf/util/pb_io.h>
+
+#include <library/cpp/svnversion/svnversion.h>
+
+#include <library/cpp/yson/node/node_io.h>
+
+#include <yql/essentials/utils/yql_panic.h>
 
 #include <yql/essentials/utils/failure_injector/failure_injector.h>
 
-#include <yql/essentials/utils/yql_panic.h>
 #include <yql/essentials/utils/log/log.h>
 
-#include <contrib/ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
-#include <library/cpp/protobuf/util/pb_io.h>
-#include <contrib/ydb/library/actors/core/hfunc.h>
-#include <contrib/ydb/library/actors/interconnect/interconnect.h>
-#include <library/cpp/yson/node/node_io.h>
-#include <library/cpp/svnversion/svnversion.h>
-
 #include <util/generic/algorithm.h>
-#include <util/generic/vector.h>
 #include <util/generic/guid.h>
-#include <util/system/fs.h>
-#include <util/system/hostname.h>
-#include <util/system/getpid.h>
+#include <util/generic/maybe.h>
 #include <util/generic/scope.h>
+#include <util/generic/vector.h>
+
 #include <util/random/shuffle.h>
+
+#include <util/system/fs.h>
+#include <util/system/getpid.h>
 
 #include <algorithm>
 
@@ -323,14 +341,11 @@ private:
     void Rebuild() {
         Resources.clear();
         THashSet<TString> uniq;
-        THashSet<TString> uniqExe;
         for (const auto& [_, v] : PerServiceNode) {
+            // The last entry is the executable revision.
             for (int i = 0; i < static_cast<int>(v.OrderedFiles.size()) - 1; ++i) {
                 const auto& f = v.OrderedFiles[i];
                 uniq.insert(f);
-            }
-            if (!v.Files.empty()) {
-                uniqExe.insert(v.OrderedFiles.back());
             }
         }
         for (const auto& f : uniq) {
@@ -339,18 +354,138 @@ private:
             resource.SetObjectId(f);
             Resources.push_back(resource);
         }
-        //exe upload controlled via DqControl
-        //for (const auto& f : uniqExe) {
-        //    TWorkerInfo::TFileResource resource;
-        //    resource.SetName("dq_vanilla_job.lite");
-        //    resource.SetObjectType(TWorkerInfo::TFileResource::EEXE_FILE);
-        //    resource.SetObjectId(f);
-        //    Resources.push_back(resource);
-        //}
     }
 
     THashMap<TGUID, TServiceNodeFiles> PerServiceNode; // serviceNodeId -> List
     TVector<TWorkerInfo::TFileResource> Resources;
+};
+
+struct TLiteralHardReserveValues {
+    ui64 Capacity = 0;
+    ui64 FreeSlots = 0;
+    ui64 EffectiveReserve = 0;
+    ui64 CurrentEpochLargeSlots = 0;
+    ui64 LargeLimit = 0;
+    ui64 LargeHeadroom = 0;
+    ui64 LargeBudget = 0;
+    ui64 Deficit = 0;
+
+    static TLiteralHardReserveValues Calculate(
+        ui64 capacity,
+        ui64 freeSlots,
+        ui64 effectiveReserve,
+        ui64 currentEpochLargeSlots)
+    {
+        TLiteralHardReserveValues values;
+        values.Capacity = capacity;
+        values.FreeSlots = freeSlots;
+        values.EffectiveReserve = effectiveReserve;
+        values.CurrentEpochLargeSlots = currentEpochLargeSlots;
+        values.LargeLimit = capacity - effectiveReserve;
+        values.LargeHeadroom = currentEpochLargeSlots < values.LargeLimit
+            ? values.LargeLimit - currentEpochLargeSlots
+            : 0;
+        values.LargeBudget = Min(freeSlots, values.LargeHeadroom);
+        values.Deficit = currentEpochLargeSlots > values.LargeLimit
+            ? currentEpochLargeSlots - values.LargeLimit
+            : 0;
+        return values;
+    }
+};
+
+struct TLiteralHardReserveState {
+    struct TCluster {
+        ui32 ConfiguredPercent = 0;
+        ui64 ConfiguredMinSlots = 0;
+        TLiteralHardReserveValues Values;
+    };
+
+    NDq::IScheduler::TProcessLimits ProcessLimits;
+    THashMap<TString, TCluster> Clusters;
+    TWorkersStorage::TLargeSlotsBudgetByCluster LargeSlotsBudgetByCluster;
+};
+
+struct TLiteralHardReserveCounters {
+    struct TValueCounters {
+        const TDynamicCounters::TCounterPtr EffectiveSlots;
+        const TDynamicCounters::TCounterPtr ProtectedFreeSlots;
+        const TDynamicCounters::TCounterPtr CurrentEpochLargeSlots;
+        const TDynamicCounters::TCounterPtr LargeSlotsLimit;
+        const TDynamicCounters::TCounterPtr LargeSlotsHeadroom;
+        const TDynamicCounters::TCounterPtr Deficit;
+
+        explicit TValueCounters(const TSensorsGroupPtr& group)
+            : EffectiveSlots(group->GetCounter("LiteralHardReserveEffectiveSlots"))
+            , ProtectedFreeSlots(group->GetCounter("LiteralHardReserveProtectedFreeSlots"))
+            , CurrentEpochLargeSlots(group->GetCounter("LiteralHardReserveCurrentEpochLargeSlots"))
+            , LargeSlotsLimit(group->GetCounter("LiteralHardReserveLargeSlotsLimit"))
+            , LargeSlotsHeadroom(group->GetCounter("LiteralHardReserveLargeSlotsHeadroom"))
+            , Deficit(group->GetCounter("LiteralHardReserveDeficit"))
+        { }
+
+        void Update(const TLiteralHardReserveValues& values) const {
+            *EffectiveSlots = values.EffectiveReserve;
+            *ProtectedFreeSlots = values.FreeSlots - values.LargeBudget;
+            *CurrentEpochLargeSlots = values.CurrentEpochLargeSlots;
+            *LargeSlotsLimit = values.LargeLimit;
+            *LargeSlotsHeadroom = values.LargeHeadroom;
+            *Deficit = values.Deficit;
+        }
+    };
+
+    struct TClusterCounters {
+        const TDynamicCounters::TCounterPtr ConfiguredPercent;
+        const TDynamicCounters::TCounterPtr ConfiguredMinSlots;
+        const TValueCounters Values;
+
+        explicit TClusterCounters(const TSensorsGroupPtr& group)
+            : ConfiguredPercent(group->GetCounter("LiteralHardReserveConfiguredPercent"))
+            , ConfiguredMinSlots(group->GetCounter("LiteralHardReserveConfiguredMinSlots"))
+            , Values(group)
+        { }
+
+        void Update(const TLiteralHardReserveState::TCluster& state) const {
+            *ConfiguredPercent = state.ConfiguredPercent;
+            *ConfiguredMinSlots = state.ConfiguredMinSlots;
+            Values.Update(state.Values);
+        }
+    };
+
+    THashMap<TString, TClusterCounters> Clusters;
+    const TDynamicCounters::TCounterPtr ConfiguredClusters;
+    const TValueCounters Total;
+
+    TLiteralHardReserveCounters(
+        const TSensorsGroupPtr& group,
+        const TLiteralRequestsHardReserveSettings& settings)
+        : ConfiguredClusters(group->GetCounter("LiteralHardReserveConfiguredClusters"))
+        , Total(group)
+    {
+        for (const auto& [clusterName, _] : settings.GetClusters()) {
+            Clusters.emplace(
+                clusterName,
+                TClusterCounters(group->GetSubgroup("ClusterName", clusterName)));
+        }
+    }
+
+    void Update(const TLiteralHardReserveState& state) const {
+        *ConfiguredClusters = state.Clusters.size();
+
+        TLiteralHardReserveValues aggregate;
+        for (const auto& [clusterName, cluster] : state.Clusters) {
+            Clusters.at(clusterName).Update(cluster);
+            const auto& values = cluster.Values;
+            aggregate.Capacity += values.Capacity;
+            aggregate.FreeSlots += values.FreeSlots;
+            aggregate.EffectiveReserve += values.EffectiveReserve;
+            aggregate.CurrentEpochLargeSlots += values.CurrentEpochLargeSlots;
+            aggregate.LargeLimit += values.LargeLimit;
+            aggregate.LargeHeadroom += values.LargeHeadroom;
+            aggregate.LargeBudget += values.LargeBudget;
+            aggregate.Deficit += values.Deficit;
+        }
+        Total.Update(aggregate);
+    }
 };
 
 class TGlobalWorkerManager: public TWorkerManagerCommon<TGlobalWorkerManager> {
@@ -383,14 +518,22 @@ public:
             ->GetCounter("NoWorkers", /*derivative=*/ true))
         , RejectedAfterWorkersLost(Metrics->GetSubgroup("component", "overload")
             ->GetCounter("WorkersLost", /*derivative=*/ true))
-        , Workers(Coordinator->GetNodeId(), Metrics, metricsRegistry->GetSensors()->GetSubgroup("counters", "workers"))
+        , AllocationTimeouts(Metrics->GetSubgroup("component", "scheduler")->GetCounter("AllocationTimeouts", /*derivative=*/true))
+        , AllocationTimeoutWaitTime(Metrics->GetSubgroup("component", "scheduler")->GetHistogram("AllocationTimeoutWaitTime", ExponentialHistogram(18, 2, 1)))
+        , LiteralHardReserve(resourceUploaderOptions)
+        , Workers(
+            Coordinator->GetNodeId(),
+            Metrics,
+            metricsRegistry->GetSensors()->GetSubgroup("counters", "workers"),
+            LiteralHardReserve.IsEnabled())
+        , HardReserveCounters(Metrics->GetSubgroup("component", "scheduler"), LiteralHardReserve)
         , Scheduler(NDq::IScheduler::Make(
             schedulerConfig,
             metricsRegistry,
             schedulerConfig.GetLimitRunningTasksPerUserPercent() > 0
                 ? ComputeTargetCapacity(resourceUploaderOptions)
                 : 0))
-        , Revision(ToString(GetProgramCommitId()))
+        , Revision(GetProgramHash())
         , ResourceUploaderOptions(resourceUploaderOptions)
         , ActorIdOptions(actorIdOptions)
         , WaitListSize(nullptr)
@@ -475,6 +618,10 @@ private:
     STRICT_STFUNC(Follower, {
         HHFunc(TEvBecomeLeader, StartLeader)
         HHFunc(TEvBecomeFollower, StartFollower)
+        // Notifications from the previous leader's sessions can already be queued.
+        HHFunc(TEvInterconnect::TEvNodeConnected, OnExecuterConnectedStub)
+        HHFunc(TEvInterconnect::TEvNodeDisconnected, OnExecuterDisconnected)
+        HHFunc(TEvents::TEvUndelivered, OnUndelivered)
         HHFunc(TEvAllocateWorkersRequest, StartUploadAndForward)
         FORWARD(TEvFreeWorkersNotify)
         FORWARD(TEvRegisterNode)
@@ -497,14 +644,19 @@ private:
         Schedule(ScheduleInterval, new TEvTick);
     }
 
+    // Legacy cleanup uses wall-clock timestamps; the shortage countdown uses runtime
+    // monotonic time for elapsed-time semantics and simulated-time actor tests.
+    // TODO: Migrate GWM-owned intervals/deadlines and helper timestamps to runtime
+    // monotonic time separately, keeping calendar timestamps for monitoring.
     void OnTick() {
-        auto now = TInstant::Now();
-        if (now - LastCleanTime > CleanInterval) {
+        auto wallNow = TInstant::Now();
+        if (wallNow - LastCleanTime > CleanInterval) {
             Y_SCOPE_EXIT(&) { UpdateMetrics(/*updateRunningLimitedQueueSize*/ true); };
-            CleanUp(now);
-            LastCleanTime = now;
+            CleanUp(wallNow);
+            LastCleanTime = wallNow;
         }
         TryResume();
+        ProcessAllocationTimeouts();
         Tick();
     }
 
@@ -584,7 +736,6 @@ private:
 
         TVector<TResourceFile> preparedFiles;
         TVector<TString> preparedFilesIds;
-        TVector<TResourceFile> preparedExeFiles;
         auto now = TInstant::Now();
         auto cacheTimeout = TDuration::Hours(1);
 
@@ -709,14 +860,8 @@ private:
             *AllocateWorkersWithoutExeFileCounter += 1;
         }
 
-        if (!hasExeFile && LeaderRevision != Revision) {
-            YQL_CLOG(INFO, ProviderDq) << "StartUploadAndForward, Wrong revision " << LeaderRevision << ", " << Revision;
-            Send(ev->Sender, new TEvAllocateWorkersResponse(
-                Sprintf("Wrong revision %s!=%s", LeaderRevision.c_str(), Revision.c_str()), NYql::NDqProto::StatusIds::UNSUPPORTED));
-        } else {
-            ev->Get()->Record.SetIsForwarded(true);
-            ctx.Send(ev->Forward(GetGlobalWorkerManagerActorId(LeaderId)));
-        }
+        ev->Get()->Record.SetIsForwarded(true);
+        ctx.Send(ev->Forward(GetGlobalWorkerManagerActorId(LeaderId)));
     }
 
     void OnFileUploaded(TEvUploadComplete::TPtr& ev, const TActorContext& ctx)
@@ -756,6 +901,7 @@ private:
     }
 
     void TransitionToFollowerOfRemoteLeader() {
+        UnsubscribeAll();
         WaitListSize = nullptr;
         Workers.Clear();
         for (const auto& [key, value] : AllocatedResources) {
@@ -765,6 +911,12 @@ private:
             Send(sender, new TEvAllocateWorkersResponse("Worker reallocation is required because of DQ leader change", NYql::NDqProto::StatusIds::UNAVAILABLE));
         }
         AllocatedResources.clear();
+        CurrentEpochLargeSlotsByCluster.clear();
+        if (LiteralHardReserve.IsEnabled()) {
+            YQL_CLOG(INFO, ProviderDq)
+                << "Literal hard reserve accounting reset; tasks of previous leaders are not classified, epoch="
+                << LeaderEpoch;
+        }
         for (auto& [k, v] : LiteralQueries) {
             *v -= *v;
         }
@@ -785,6 +937,8 @@ private:
         // update leader info (used for leader)
         auto attributes = NYT::NodeFromYsonString(ev->Get()->Attributes).AsMap();
         UpdateLeaderInfo(attributes);
+        // Report the leader even before its first IsReady request.
+        UpdateLocalCriticalFiles();
 
         YQL_CLOG(INFO, ProviderDq) << "Become leader, epoch=" << CurrentResourceId.Epoch;
         YQL_CLOG(INFO, ProviderDq) << "Leader resolver=" << LeaderHost << ":" << LeaderPort;
@@ -832,11 +986,9 @@ private:
     void UpdateRemoteLeaderInfo(const THashMap<TString, NYT::TNode>& attributes) {
         LeaderId = attributes.at(NCommonAttrs::ACTOR_NODEID_ATTR).AsUint64();
         LeaderResolver->SetLeaderHostPort(
-            attributes.at(NCommonAttrs::HOSTNAME_ATTR).AsString() + ":" +
-            attributes.at(NCommonAttrs::GRPCPORT_ATTR).AsString());
-        if (attributes.contains(NCommonAttrs::REVISION_ATTR)) {
-            LeaderRevision = attributes.at(NCommonAttrs::REVISION_ATTR).AsString();
-        }
+            MakeDqGrpcEndpoint(
+                attributes.at(NCommonAttrs::HOSTNAME_ATTR).AsString(),
+                attributes.at(NCommonAttrs::GRPCPORT_ATTR).AsString()));
         UpdateLeaderInfo(attributes);
         YQL_CLOG(INFO, ProviderDq) << "Remote leader update: "
             << LeaderHost << ":" << LeaderPort << " nodeId=" << LeaderId;
@@ -931,7 +1083,7 @@ private:
                 }
 
                 if (workerInfo && !workerInfo->IsDead && i->Match(*workerInfo, now)) {
-                    workerInfo->Stopping = true;
+                    Workers.SetStopping(workerInfo);
                     if (workerInfo->RunningRequests == 0 && workerInfo->RunningWorkerActors == 0) {
                         YQL_CLOG(DEBUG, ProviderDq) << "Stop worker on user request " << GetGuidAsString(workerId);
                         Send(MakeWorkerManagerActorID(nodeId), new TEvents::TEvPoison);
@@ -995,6 +1147,45 @@ private:
         ScheduleWaitCount = Min(ScheduleWaitCount, count);
     }
 
+    void ProcessAllocationTimeouts() {
+        if (!Scheduler->HasAllocationTimeoutRequests()) {
+            return;
+        }
+        const auto monotonicNow = TActivationContext::Monotonic();
+        const auto freeSlots = Workers.CountFreeSlotsForAllocation();
+        Scheduler->ProcessAllocationTimeoutRequests(AllocationTimeoutRequestsPerTickLimit, [&] (const auto& item) {
+            bool hasShortage = freeSlots.Total < item.Request.GetCount();
+            for (const auto& [clusterName, requiredSlots] : item.RequiredSlotsPerCluster) {
+                if (freeSlots.PerCluster.Value(clusterName, 0) < requiredSlots) {
+                    hasShortage = true;
+                    break;
+                }
+            }
+
+            item.ApplyAllocationStatus(
+                hasShortage
+                    ? NDq::EAllocationStatus::NotAllocatedNoFreeCapacity
+                    : NDq::EAllocationStatus::NotAllocatedUnclassified,
+                monotonicNow);
+
+            if (!item.IsAllocationTimeoutExpired(monotonicNow)) {
+                return false;
+            }
+
+            const auto waited = item.GetAllocationTimeoutElapsed(monotonicNow);
+            *AllocationTimeouts += 1;
+            AllocationTimeoutWaitTime->Collect(waited.MilliSeconds());
+            auto response = MakeHolder<TEvAllocateWorkersResponse>(
+                TStringBuilder() << "Timed out waiting for DQ worker allocation after " << waited,
+                NYql::NDqProto::StatusIds::LIMIT_EXCEEDED);
+            response->Record.MutableError()->SetAllocationErrorReason(
+                NYql::NDqProto::ALLOCATION_TIMEOUT);
+            Send(item.Sender, response.Release());
+            MarkDirty();
+            return true;
+        });
+    }
+
     void TryResume() {
         if (!Workers.Capacity() && ScheduleWaitCount > 0U) {
             Scheduler->ProcessAll([&] (const auto& item) {
@@ -1008,13 +1199,32 @@ private:
 
             ScheduleWaitCount = 0U;
         } else if (Workers.FreeSlots() >= ScheduleWaitCount) {
-            Scheduler->Process(Workers.Capacity(), Workers.FreeSlots(), [&] (const auto& item) {
-                auto candidates = Workers.TryAllocate(item);
+            TWorkersStorage::TLargeSlotsBudgetByCluster remainingLargeSlotsByCluster;
+            TWorkersStorage::TLargeSlotsBudgetByCluster* largeSlotsBudgetByCluster = nullptr;
+            const auto process = [&] (const auto& item) {
+                auto* clusterBudget = largeSlotsBudgetByCluster && item.Request.GetCount() > 1
+                    ? largeSlotsBudgetByCluster
+                    : nullptr;
+                auto candidates = Workers.TryAllocate(item, clusterBudget);
                 if (!candidates.empty()) {
                     DoAllocate(item, candidates);
                 }
                 return !candidates.empty();
-            });
+            };
+
+            if (LiteralHardReserve.IsEnabled()) {
+                const auto state = GetLiteralHardReserveState();
+                remainingLargeSlotsByCluster = state.LargeSlotsBudgetByCluster;
+                largeSlotsBudgetByCluster = &remainingLargeSlotsByCluster;
+                Scheduler->Process(
+                    state.ProcessLimits,
+                    process);
+            } else {
+                Scheduler->Process(
+                    Workers.Capacity(),
+                    Workers.FreeSlots(),
+                    process);
+            }
             ScheduleWaitCount = std::numeric_limits<size_t>::max();
         }
     }
@@ -1032,7 +1242,12 @@ private:
         TFailureInjector::Reach("allocate_workers_failure", [] { ::_exit(1); });
 
         const auto count = ev->Get()->Record.GetCount();
-        Y_ASSERT(count != 0);
+        if (count == 0) {
+            Send(ev->Sender, new TEvAllocateWorkersResponse(
+                "DQ allocation request count must be positive",
+                NYql::NDqProto::StatusIds::BAD_REQUEST));
+            return;
+        }
 
         const auto runningTasksPerUserLimit = Scheduler->GetRunningTasksPerUserLimit();
         if (runningTasksPerUserLimit > 0 && count > runningTasksPerUserLimit) {
@@ -1109,6 +1324,7 @@ private:
         Y_ABORT_UNLESS(allocated.size() == waitInfo.Request.GetCount());
 
         THashSet<TString> clusters;
+        const bool trackLargeSlots = allocated.size() > 1 && LiteralHardReserve.IsEnabled();
 
         for (const auto& workerInfo : allocated) {
             YQL_CLOG(DEBUG, ProviderDq) << "Allocating worker " << GetGuidAsString(workerInfo->WorkerId);
@@ -1117,6 +1333,10 @@ private:
                 YQL_CLOG(DEBUG, ProviderDq) << " " << k << " : " << v;
             }
             clusters.insert(workerInfo->ClusterName);
+            if (trackLargeSlots && LiteralHardReserve.Find(workerInfo->ClusterName)) {
+                // Each entry is a task slot; one worker may occur several times.
+                ++CurrentEpochLargeSlotsByCluster[workerInfo->ClusterName];
+            }
         }
 
         THashSet<TString> usedFiles;
@@ -1138,7 +1358,7 @@ private:
             .StartTime = TInstant::Now(),
         };
 
-        auto response = MakeHolder<TEvAllocateWorkersResponse>(resourceId, allocated);
+        auto response = MakeAllocateWorkersResponse(resourceId, allocated);
         waitInfo.Stat.FlushCounters(response->Record);
         Send(
             resourceAllocator,
@@ -1187,6 +1407,10 @@ private:
         });
     }
 
+    void OnExecuterConnectedStub(TEvInterconnect::TEvNodeConnected::TPtr& ev, const NActors::TActorContext&) {
+        YQL_CLOG(DEBUG, ProviderDq) << "TGlobalWorkerManager::OnExecuterConnectedStub " << ev->Get()->NodeId;
+    }
+
     void OnExecuterDisconnected(TEvInterconnect::TEvNodeDisconnected::TPtr& ev, const NActors::TActorContext& /*ctx*/)
     {
         YQL_CLOG(DEBUG, ProviderDq) << "OnExecuterDisconnected " << ev->Get()->NodeId;
@@ -1214,6 +1438,25 @@ private:
 
         auto& resource = resourceIt->second;
 
+        bool rebuildLargeSlots = false;
+        if (LiteralHardReserve.IsEnabled() && resource.Workers.size() > 1) {
+            for (const auto& worker : resource.Workers) {
+                if (!LiteralHardReserve.Find(worker->ClusterName)) {
+                    continue;
+                }
+                auto activeIt = CurrentEpochLargeSlotsByCluster.find(worker->ClusterName);
+                if (activeIt == CurrentEpochLargeSlotsByCluster.end() || activeIt->second == 0) {
+                    YQL_CLOG(ERROR, ProviderDq) << "Inconsistent literal hard reserve accounting"
+                        << " resourceId=" << resourceId << " cluster=" << worker->ClusterName;
+                    rebuildLargeSlots = true;
+                    break;
+                }
+                if (--activeIt->second == 0) {
+                    CurrentEpochLargeSlotsByCluster.erase(activeIt);
+                }
+            }
+        }
+
         auto now = TInstant::Now();
 
         for (const auto& worker : resource.Workers) {
@@ -1233,6 +1476,21 @@ private:
         Workers.UpdateResourceUseTime(now - resource.StartTime, resource.UsedFiles);
         Scheduler->ReleaseRunningTasks(resource.User, resource.Workers.size());
         AllocatedResources.erase(resourceIt);
+
+        if (rebuildLargeSlots) {
+            // Do not leave an understated count that would allow consuming the reserve.
+            CurrentEpochLargeSlotsByCluster.clear();
+            for (const auto& [_, remainingResource] : AllocatedResources) {
+                if (remainingResource.Workers.size() <= 1) {
+                    continue;
+                }
+                for (const auto& worker : remainingResource.Workers) {
+                    if (LiteralHardReserve.Find(worker->ClusterName)) {
+                        ++CurrentEpochLargeSlotsByCluster[worker->ClusterName];
+                    }
+                }
+            }
+        }
     }
 
     void OnFreeWorkers(TEvFreeWorkersNotify::TPtr& ev, const TActorContext& /*ctx*/) {
@@ -1289,7 +1547,7 @@ private:
 
         Workers.Visit([&](const TWorkerInfo::TPtr& workerInfo) {
             if (!workerInfo->IsDead && filter.Match(*workerInfo, now)) {
-                workerInfo->Stopping = true;
+                Workers.SetStopping(workerInfo);
                 if (request.GetForce() ||
                     (workerInfo->RunningRequests == 0 && workerInfo->RunningWorkerActors == 0))
                 {
@@ -1319,8 +1577,6 @@ private:
     void OnClusterStatus(TEvClusterStatus::TPtr& ev, const TActorContext& ctx) {
         YQL_CLOG(DEBUG, ProviderDq) << "TEvClusterStatus ";
 
-        Y_UNUSED(ctx);
-
         auto response = MakeHolder<TEvClusterStatusResponse>();
 
         auto* r = response->Record.MutableResponse();
@@ -1329,12 +1585,17 @@ private:
 
         Workers.ClusterStatus(r);
 
+        const auto monotonicNow = Scheduler->HasAllocationTimeoutRequests() ? ctx.Monotonic() : TMonotonic::Zero();
         Scheduler->ForEach([&] (const auto& item) {
             auto* info = r->AddWaitList();
             info->SetCount(item.Request.GetCount());
             info->SetOperationId(item.Request.GetTraceId());
             info->SetUserName(item.Request.GetUser());
             info->SetEnqueueTime(item.StartTime.ToString());
+            if (item.Request.GetAllocationTimeoutMs()) {
+                info->SetWaitState(NDq::GetAllocationStatusName(item.GetAllocationStatus()));
+                info->SetAllocationTimeoutElapsedMs(item.GetAllocationTimeoutElapsed(monotonicNow).MilliSeconds());
+            }
 
             THashMap<TString, Yql::DqsProto::ClusterStatusResponse::File> files;
 
@@ -1469,6 +1730,10 @@ private:
             //}
             LocalCriticalFiles->AddFile("unused", f.GetObjectId());
         }
+        UpdateLocalCriticalFiles();
+    }
+
+    void UpdateLocalCriticalFiles() {
         TVector<TFileResource> files;
         LocalCriticalFiles->Walk([&](const TString& objectId) {
             TFileResource r;
@@ -1479,7 +1744,7 @@ private:
         r.SetObjectId(Revision);
         files.push_back(r);
 
-        AllCriticalFiles.Add(TGUID(), SelfId().NodeId(), Revision, Address, Pid, TString(), files);
+        AllCriticalFiles.Add(TGUID(), SelfId().NodeId(), Revision, Coordinator->GetIp(), Pid, TString(), files);
     }
 
     void OnIsReadyForward(TEvIsReady::TPtr& ev, const TActorContext& ctx) {
@@ -1586,11 +1851,58 @@ private:
         }
     }
 
+    TLiteralHardReserveState GetLiteralHardReserveState() const {
+        TLiteralHardReserveState state;
+        // Keep the scheduler's existing global limits independent of hard-reserve settings.
+        // The schedulable snapshot is used only to derive the new large-request budget.
+        state.ProcessLimits = {
+            .TotalSlots = Workers.Capacity(),
+            .FreeSlots = Workers.FreeSlots(),
+            .LargeSlotsBudget = Workers.FreeSlots(),
+        };
+
+        if (!LiteralHardReserve.IsEnabled()) {
+            return state;
+        }
+
+        const auto& snapshot = Workers.GetSlotsSnapshot();
+        state.ProcessLimits.LargeSlotsBudget = snapshot.Free;
+
+        for (const auto& [clusterName, settings] : LiteralHardReserve.GetClusters()) {
+            auto& cluster = state.Clusters[clusterName];
+            cluster.ConfiguredPercent = settings.Percent;
+            cluster.ConfiguredMinSlots = settings.MinSlots;
+            ui64 capacity = 0;
+            ui64 freeSlots = 0;
+            if (const auto snapshotIt = snapshot.Clusters.find(clusterName); snapshotIt != snapshot.Clusters.end()) {
+                capacity = snapshotIt->second.Capacity;
+                freeSlots = snapshotIt->second.Free;
+            }
+            ui64 currentEpochLargeSlots = 0;
+            if (const auto activeIt = CurrentEpochLargeSlotsByCluster.find(clusterName); activeIt != CurrentEpochLargeSlotsByCluster.end()) {
+                currentEpochLargeSlots = activeIt->second;
+            }
+
+            cluster.Values = TLiteralHardReserveValues::Calculate(
+                capacity,
+                freeSlots,
+                settings.CalculateReserve(capacity),
+                currentEpochLargeSlots);
+            const auto& values = cluster.Values;
+
+            state.LargeSlotsBudgetByCluster[clusterName] = values.LargeBudget;
+            state.ProcessLimits.LargeSlotsBudget -= values.FreeSlots;
+            state.ProcessLimits.LargeSlotsBudget += values.LargeBudget;
+        }
+        return state;
+    }
+
     void UpdateMetrics(bool updateRunningLimitedQueueSize) {
         if (!WaitListSize) {
             WaitListSize = Metrics->GetSubgroup("component", "lists")->GetCounter("WaitListSize");
         }
         *WaitListSize = Scheduler->UpdateMetrics(updateRunningLimitedQueueSize);
+        HardReserveCounters.Update(GetLiteralHardReserveState());
         Workers.UpdateMetrics();
     }
 
@@ -1614,8 +1926,12 @@ private:
     const TDynamicCounters::TCounterPtr OverloadedTotal;
     const TDynamicCounters::TCounterPtr RejectedNoWorkers;
     const TDynamicCounters::TCounterPtr RejectedAfterWorkersLost;
+    const TDynamicCounters::TCounterPtr AllocationTimeouts;
+    const THistogramPtr AllocationTimeoutWaitTime;
     THashMap<TString,NMonitoring::TDynamicCounters::TCounterPtr> LiteralQueries;
+    const TLiteralRequestsHardReserveSettings LiteralHardReserve;
     TWorkersStorage Workers;
+    const TLiteralHardReserveCounters HardReserveCounters;
 
     struct TResourceInfo {
         TActorId ActorId;
@@ -1626,9 +1942,9 @@ private:
         TInstant StartTime;
     };
     THashMap<ui64, TResourceInfo> AllocatedResources;
+    THashMap<TString, ui64> CurrentEpochLargeSlotsByCluster;
 
     ui32 LeaderId = static_cast<ui32>(-1);
-    TString LeaderRevision;
     TString LeaderHost;
     ui32 LeaderPort = 0u;
 
@@ -1666,10 +1982,10 @@ private:
     // Don't reschedule too frequently to avoid GWM hanging
     TDuration ScheduleInterval;
     size_t ScheduleWaitCount = std::numeric_limits<size_t>::max(); // max - no, 0 - any, > 0 count
+    static constexpr size_t AllocationTimeoutRequestsPerTickLimit = 200;
     TInstant LastCleanTime;
     TDuration CleanInterval = TDuration::Seconds(2);
     bool TerminatingMode = false;
-    const TString Address = HostName();
     const ui32 Pid = GetPID();
 };
 
