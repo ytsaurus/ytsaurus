@@ -11,6 +11,7 @@
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 
+#include <yt/yt/flow/library/cpp/companion/client/batch_codec.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
 
 #include <yt/yt/flow/library/cpp/computation/simple_external_state_manager.h>
@@ -267,7 +268,8 @@ protected:
         // Collect synchronously so summaries belong to the batch under test.
         Server_->GetMonitoring()->GetSolomonExporter()->Stop();
         Proxy_.emplace(NCompanion::CreateCompanionProxy(
-            Format("localhost:%v", static_cast<int>(Port_))));
+            Format("localhost:%v", static_cast<int>(Port_)),
+            NCompanion::ECompanionTransport::YTRpc));
 
         THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>> streamSpecMap;
         for (const auto& [streamId, specId, schema] : {
@@ -693,7 +695,10 @@ TEST_F(TProfilingTest, StateSizesCoverEveryWireSection)
     externalItem->set_reset(false);
     TPayloadBuilder externalPayloadBuilder(Schema_);
     externalPayloadBuilder.Set(ui64{42}, "key");
-    externalItem->set_state(ToProto<TProtobufString>(externalPayloadBuilder.Finish()));
+    NCompanion::AddBatchAttachment(
+        &req->Attachments(),
+        externalItem->mutable_state_attachment(),
+        TSharedRef::FromString(ToProto<TProtobufString>(externalPayloadBuilder.Finish())));
     auto* resetItem = externalState->add_stateitems();
     ToProto(resetItem->mutable_key(), MakeKey(ui64{99}));
     resetItem->set_reset(true);
@@ -737,12 +742,21 @@ TEST_F(TProfilingTest, StateSizesCoverEveryWireSection)
 
     ASSERT_EQ(rsp->data().internal_states_size(), 1);
     ASSERT_EQ(rsp->data().external_states_size(), 1);
+    auto getWireSize = [] (const NProto::NCompanion::TState& state, const std::vector<TSharedRef>& attachments) {
+        auto size = state.ByteSizeLong();
+        for (const auto& item : state.stateitems()) {
+            if (item.has_state_attachment()) {
+                size += NCompanion::GetBatchAttachment(attachments, item.state_attachment()).Size();
+            }
+        }
+        return size;
+    };
     const THashMap<std::string, ui64> expectedSizes = {
-        {"request/internal/declared", req->internal_states(0).ByteSizeLong()},
-        {"request/external/external", req->external_states(0).ByteSizeLong()},
-        {"request/joined_external/joined", req->joined_external_states(0).ByteSizeLong()},
-        {"response/internal/declared", rsp->data().internal_states(0).ByteSizeLong()},
-        {"response/external/external", rsp->data().external_states(0).ByteSizeLong()},
+        {"request/internal/declared", getWireSize(req->internal_states(0), req->Attachments())},
+        {"request/external/external", getWireSize(req->external_states(0), req->Attachments())},
+        {"request/joined_external/joined", getWireSize(req->joined_external_states(0), req->Attachments())},
+        {"response/internal/declared", getWireSize(rsp->data().internal_states(0), rsp->Attachments())},
+        {"response/external/external", getWireSize(rsp->data().external_states(0), rsp->Attachments())},
     };
     for (const auto& [labels, size] : expectedSizes) {
         ASSERT_TRUE(stateMetrics.contains(labels)) << labels << " is missing from " << Format("%v", stateMetrics);

@@ -1,6 +1,5 @@
 #include <yt/yt/core/test_framework/framework.h>
 
-#include <yt/yt/flow/library/cpp/companion/client/companion_singleton_state.h>
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 #include <yt/yt/flow/library/cpp/companion/manager/java_process_manager.h>
 
@@ -34,19 +33,14 @@ public:
     using TJavaProcessManager::ValidateParameters;
 };
 
-//! Installs a singleton config with the given knob value, constructs the manager
-//! (which captures the config), then restores the previous singleton — also pinning
-//! that the config is captured at construction time, not at validation time.
 TIntrusivePtr<TTestJavaProcessManager> CreateManager(
     int companionProcessCount,
     const TString& jdkBinPath,
     const THashMap<std::string, std::string>& environment = {})
 {
-    auto previousConfig = GetCompanionExecutionConfig();
     auto config = New<TCompanionExecutionConfig>();
     config->CompanionProcessCount = companionProcessCount;
-    SetCompanionExecutionConfig(config);
-    auto manager = New<TTestJavaProcessManager>(
+    return New<TTestJavaProcessManager>(
         GetSyncInvoker(),
         /*companionClient*/ nullptr,
         TExponentialBackoffOptions{},
@@ -60,9 +54,8 @@ TIntrusivePtr<TTestJavaProcessManager> CreateManager(
         std::string(jdkBinPath),
         /*classpath*/ "/opt/app/*",
         /*mainClass*/ "com.example.Main",
-        environment);
-    SetCompanionExecutionConfig(previousConfig);
-    return manager;
+        environment,
+        std::move(config));
 }
 
 TEST(TJavaProcessManagerValidateParametersTest, RejectsCompanionProcessCount)

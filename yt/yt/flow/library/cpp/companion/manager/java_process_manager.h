@@ -31,7 +31,8 @@ public:
         const std::string& jdkBinPath,
         const std::string& classpath,
         const std::string& mainClass,
-        const THashMap<std::string, std::string>& environment = {});
+        const THashMap<std::string, std::string>& environment,
+        TCompanionExecutionConfigPtr companionConfig);
 
 protected:
     //! Validates that JDK binary path, main class, and classpath are properly configured.

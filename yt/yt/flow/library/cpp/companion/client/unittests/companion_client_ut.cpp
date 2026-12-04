@@ -1,12 +1,26 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/actions/future.h>
+#include <yt/yt/core/actions/invoker_util.h>
 
+#include <yt/yt/core/bus/tcp/config.h>
+#include <yt/yt/core/bus/tcp/server.h>
+
+#include <yt/yt/core/concurrency/scheduler_api.h>
+
+#include <yt/yt/core/misc/finally.h>
+
+#include <yt/yt/core/rpc/bus/server.h>
+#include <yt/yt/core/rpc/server.h>
+#include <yt/yt/core/rpc/service_detail.h>
+
+#include <yt/yt/flow/library/cpp/companion/client/batch_codec.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_client.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_client_detail.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
 #include <yt/yt/flow/library/cpp/companion/proto/companion_service.pb.h>
 
+#include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
@@ -16,6 +30,8 @@
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/library/profiling/solomon/registry.h>
+
+#include <library/cpp/testing/common/network.h>
 
 #include <library/cpp/yt/yson_string/convert.h>
 
@@ -103,6 +119,96 @@ TEST(TCompanionClientTest, RetriesAreCountedPerOperation)
                 fluent);
         });
     EXPECT_EQ(ConvertTo<i64>(value), 2);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TBatchSizeLimitTestService
+    : public NRpc::TServiceBase
+{
+public:
+    TBatchSizeLimitTestService()
+        : TServiceBase(GetSyncInvoker(), TCompanionProxy::GetDescriptor(), NLogging::TLogger("BatchSizeLimitTest"))
+    {
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
+    }
+
+    int GetAttemptCount() const
+    {
+        return AttemptCount_.load();
+    }
+
+private:
+    std::atomic<int> AttemptCount_ = 0;
+
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ProcessBatch)
+    {
+        ++AttemptCount_;
+        *response->mutable_request_id() = request->request_id();
+        response->Attachments().push_back(TSharedRef::FromString(std::string("payload")));
+        const auto bodySize = response->ByteSizeLong();
+        ValidateCompanionBatchRpcSize(bodySize, response->Attachments(), bodySize);
+        context->Reply();
+    }
+};
+
+TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
+{
+    auto port = ::NTesting::GetFreePort();
+    auto server = NRpc::NBus::CreateBusServer(
+        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateTcp(port)));
+    auto service = New<TBatchSizeLimitTestService>();
+    server->RegisterService(service);
+    server->Start();
+    auto stopServer = Finally([&] {
+        NConcurrency::WaitFor(server->Stop()).ThrowOnError();
+    });
+
+    const auto address = Format("localhost:%v", static_cast<int>(port));
+    const auto backoffOptions = TExponentialBackoffOptions{
+        .InvocationCount = 2,
+        .MinBackoff = TDuration::MilliSeconds(1),
+        .MaxBackoff = TDuration::MilliSeconds(1),
+    };
+    const auto statusProfiler = CreateSyncStatusProfiler();
+
+    auto request = New<TCompanionProcessRequest>();
+    request->ComputationId = TComputationId("test");
+    request->JobId = TJobId(TGuid::Create());
+    request->ComputationSpec = New<TComputationSpec>();
+
+    constexpr size_t SmallLimit = 512;
+    request->ExternalStates["state"] = {
+        .StateName = "state",
+        .StateItems = {{
+            .Key = MakeKey(ui64{1}),
+            .State = TSharedRef::FromString(std::string(SmallLimit, 'x')),
+        }},
+        .Format = EStateFormat::Proto,
+    };
+    auto limitedClient = New<TCompanionClient>(
+        address,
+        ECompanionTransport::YTRpc,
+        TDuration::Seconds(5),
+        backoffOptions,
+        statusProfiler,
+        NProfiling::TProfiler{},
+        SmallLimit);
+    EXPECT_THROW_WITH_ERROR_CODE(
+        limitedClient->DoProcessWithCompanionSync(request, nullptr),
+        EErrorCode::CompanionBatchTooLarge);
+    EXPECT_EQ(service->GetAttemptCount(), 0);
+
+    auto client = New<TCompanionClient>(
+        address,
+        ECompanionTransport::YTRpc,
+        TDuration::Seconds(5),
+        backoffOptions,
+        statusProfiler);
+    EXPECT_THROW_WITH_ERROR_CODE(
+        client->DoProcessWithCompanionSync(request, nullptr),
+        EErrorCode::CompanionBatchTooLarge);
+    EXPECT_EQ(service->GetAttemptCount(), 1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -59,6 +59,12 @@ void FromProto(
     const NProto::TMessage& protoMessage,
     const TStreamSpecsPtr& specStorage);
 
+void FromProto(
+    TMessage* message,
+    const NProto::TMessage& protoMessage,
+    const TStreamSpecsPtr& specStorage,
+    const TProtobufString& serializedPayload);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 NTableClient::TUnversionedValue GetColumn(const TMessage& message, int columnId);

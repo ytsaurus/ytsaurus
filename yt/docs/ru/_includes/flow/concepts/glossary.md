@@ -202,7 +202,7 @@ Flow взаимодействует с внешними системами (оч
 
 ### Companion (компаньон) {#companion}
 
-Отдельный процесс, запускаемый на одном хосте с [воркером](#worker) и выполняющий пользовательский код на [Python](../../../flow/python/getting-started.md), [Go](../../../flow/go/getting-started.md), [Java или Kotlin](../../../flow/java/getting-started.md) либо C++. Взаимодействует с [воркером](#worker) по gRPC. Выполняет [компьютейшены](#computation) вне процесса воркера: как на языках, отличных от C++, так и с помощью [C++-компаньона](../../../flow/concepts/companion.md#cpp-companion).
+Отдельный процесс, запускаемый на одном хосте с [воркером](#worker) и выполняющий пользовательский код на [Python](../../../flow/python/getting-started.md), [Go](../../../flow/go/getting-started.md), [Java или Kotlin](../../../flow/java/getting-started.md) либо C++. Выполняет [компьютейшены](#computation) вне процесса воркера: как на языках, отличных от C++, так и с помощью [C++-компаньона](../../../flow/concepts/companion.md#cpp-companion). C++-компаньоны общаются с воркером по YT RPC. Компаньоны на Python, Go и JVM используют gRPC.
 
 Подробнее в разделе [Companion](../../../flow/concepts/companion.md).
 

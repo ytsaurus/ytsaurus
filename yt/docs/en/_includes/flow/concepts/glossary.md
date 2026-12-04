@@ -202,7 +202,7 @@ A component responsible for creating and maintaining the current sizes of all (o
 
 ### Companion {#companion}
 
-A separate process launched on the same host as the [worker](#worker) and executing user code in [Python](../../../flow/python/getting-started.md), [Go](../../../flow/go/getting-started.md), [Java or Kotlin](../../../flow/java/getting-started.md), or C++. It interacts with the [worker](#worker) via gRPC. It runs [computations](#computation) outside the worker process, including non-C++ implementations and C++ code through the [C++ companion](../../../flow/concepts/companion.md#cpp-companion).
+A separate process launched on the same host as the [worker](#worker) and executing user code in [Python](../../../flow/python/getting-started.md), [Go](../../../flow/go/getting-started.md), [Java or Kotlin](../../../flow/java/getting-started.md), or C++. It runs [computations](#computation) outside the worker process, including non-C++ implementations and C++ code through the [C++ companion](../../../flow/concepts/companion.md#cpp-companion). C++ companions communicate with the worker over YT RPC. Python, Go, and JVM companions use gRPC.
 
 For more details, see the [Companion](../../../flow/concepts/companion.md) section.
 
