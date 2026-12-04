@@ -58,7 +58,6 @@ private:
         context->AnnotateRequest()
             .With("QueryId", queryId)
             .With("Async", request->async())
-            .With("BuildRowsets", request->build_rowsets())
             .With("RowCountLimit", request->row_count_limit());
 
         if (ComponentStateChecker_->IsComponentBanned()) {

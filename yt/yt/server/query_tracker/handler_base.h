@@ -30,6 +30,13 @@ struct TRowset
     NYson::TYsonString FullResult;
 };
 
+struct TQueryResultData
+{
+    TErrorOr<TWireRowset> WireRowset;
+    NYson::TYsonString RawResult;
+    bool IsRawTruncated = false;
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TQueryHandlerBase
@@ -86,12 +93,16 @@ protected:
     void OnQueryThrottled();
     void OnQueryFailed(const TError& error);
     void OnQueryCompleted(const std::vector<TErrorOr<TRowset>>& rowsetOrErrors);
-    void OnQueryCompletedWire(const std::vector<TErrorOr<TWireRowset>>& wireRowsetOrErrors);
+    void OnQueryCompletedWire(const std::vector<TQueryResultData>& results);
 
     void WriteProgress();
     virtual bool TryWriteProgress();
     bool OnProgressWriteFailed(const std::exception& ex);
-    bool TryWriteQueryState(EQueryState state, EQueryState previousState, const TError& error, const std::vector<TErrorOr<TWireRowset>>& wireRowsetOrErrors);
+    bool TryWriteQueryState(
+        EQueryState state,
+        EQueryState previousState,
+        const TError& error,
+        const std::vector<TQueryResultData>& results);
 
     NYson::TYsonString SetYsonAttribute(const NYson::TYsonString& to, const std::string& key, const NYson::TYsonString& value);
 };

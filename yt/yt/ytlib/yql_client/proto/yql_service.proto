@@ -68,9 +68,10 @@ message TReqStartQuery
 {
     optional bool async = 1;
     optional TYqlRequest yql_request = 2;
-    optional bool build_rowsets = 3;
+    optional bool build_rowsets = 3; // deprecated
     optional int64 row_count_limit = 4;
     optional NYT.NProto.TGuid query_id = 5;
+    optional bool build_raw_result = 6 [default = false];
 }
 
 message TRspStartQuery
@@ -79,13 +80,16 @@ message TRspStartQuery
     // May be missing if request mode is async.
     optional TYqlResponse yql_response = 2;
 
-    // Filled only if build_rowset in request was false.
-    // In such case there are as many attachments as there are errors in this field;
+    // There are 2 * N attachments, where N is the number of rowset errors.
+    // The first N attachments correspond to these errors;
     // non-OK error corresponds to empty attachment and OK error corresponds to
     // wire-encoded schema + schemaful rowset attachment.
+    // The next N attachments contain raw YSON results; missing results have empty attachments.
     repeated NYT.NProto.TError rowset_errors = 3;
     repeated bool incomplete = 4;
     repeated bytes full_result = 5; // YSON
+    // One flag per result; true if Data was removed due to the raw result size limits.
+    repeated bool raw_result_incomplete = 6;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
