@@ -1611,8 +1611,8 @@ DEFINE_REFCOUNTED_TYPE(TDynamicControllerConnectorSpec);
 struct TStateCacheConfig
     : public virtual NYTree::TYsonStruct
 {
-    int UncompressedCacheShardCount;
-    int CompressedCacheShardCount;
+    int UncompressedCacheShardCount{};
+    int CompressedCacheShardCount{};
 
     REGISTER_YSON_STRUCT(TStateCacheConfig);
 
