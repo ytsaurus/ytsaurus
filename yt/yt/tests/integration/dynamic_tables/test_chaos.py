@@ -4327,7 +4327,13 @@ class TestChaos(ChaosTestBase):
     @pytest.mark.parametrize("tablet_count", [1, 3])
     @pytest.mark.parametrize("mode", ["sync", "async", "async_queue"])
     def test_schema_compatibility(self, schemas, tablet_count, mode):
-        cell_id = self._sync_create_chaos_bundle_and_cell()
+        _, remote_driver0, remote_driver1 = self._get_drivers()
+        cell_id, _, _, _ = map_in_parallel(lambda create_cells: create_cells(), [
+            self._sync_create_chaos_bundle_and_cell,
+            lambda: sync_create_cells(1),
+            lambda: sync_create_cells(1, driver=remote_driver0),
+            lambda: sync_create_cells(1, driver=remote_driver1),
+        ])
 
         enabled = mode != "async_queue"
         replica_mode = "sync" if mode == "sync" else "async"
@@ -4338,12 +4344,24 @@ class TestChaos(ChaosTestBase):
             {"cluster_name": "remote_1", "content_type": "queue", "mode": "sync", "enabled": True, "replica_path": "//tmp/r"},
         ]
         card_id, replica_ids = self._create_chaos_tables(cell_id, replicas, create_replica_tables=False, sync_replication_era=False)
-        _, remote_driver0, remote_driver1 = self._get_drivers()
 
         pivot_keys = [[]] + [[i] for i in range(1, tablet_count)]
         schema1, schema2 = self._get_schemas_by_name(schemas)
-        self._create_replica_tables(replicas[:2], replica_ids[:2], schema=schema2, pivot_keys=pivot_keys)
-        self._create_replica_tables(replicas[2:], replica_ids[2:], schema=schema1, pivot_keys=pivot_keys)
+
+        def _create_replica_group(args):
+            group_replicas, group_replica_ids, schema = args
+            self._create_replica_tables(
+                group_replicas,
+                group_replica_ids,
+                create_tablet_cells=False,
+                schema=schema,
+                pivot_keys=pivot_keys,
+            )
+
+        map_in_parallel(_create_replica_group, [
+            (replicas[:2], replica_ids[:2], schema2),
+            (replicas[2:], replica_ids[2:], schema1),
+        ])
 
         self._sync_alter_replica(card_id, replicas, replica_ids, 1, enabled=True)
 
