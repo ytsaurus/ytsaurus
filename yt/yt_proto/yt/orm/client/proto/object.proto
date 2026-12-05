@@ -1044,7 +1044,8 @@ extend google.protobuf.FieldOptions
 {
     optional bool column = 31001;
 
-    // Create a reference to this foreign type with this field as the key.
+    // COMPAT(dgolear): ORM codegen edition 14. Review the legacy foreign_key options.
+    // Remove their declarations together with the field and database option checks in codegen.
     optional string foreign_key = 31002;
     // Generate new-style reference in codegen output.
     optional bool convert_to_new_reference = 31057;
