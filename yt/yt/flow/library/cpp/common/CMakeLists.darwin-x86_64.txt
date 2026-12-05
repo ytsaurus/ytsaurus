@@ -92,6 +92,7 @@ target_sources(library-cpp-common PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/progress.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/inflight_tracker.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/input_context.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/internal_urls.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/job_directory.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/key.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/common/key_column_names.cpp
