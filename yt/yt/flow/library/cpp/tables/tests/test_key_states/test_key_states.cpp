@@ -6,6 +6,8 @@
 #include <yt/yt/flow/library/cpp/tables/key_states.h>
 #include <yt/yt/flow/library/cpp/tables/state.h>
 
+#include <yt/yt/flow/library/cpp/tables/tests/lib/helpers.h>
+
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
 
 #include <yt/yt/flow/library/cpp/serializer/public.h>
@@ -61,7 +63,7 @@ protected:
 
         WaitFor(Client_->CreateNode(GetPipelinePath(), EObjectType::Pipeline))
             .ThrowOnError();
-        WaitUntilTableMounted(YPathJoin(GetPipelinePath(), "states"));
+        NTables::NTesting::WaitUntilTableMounted(Client_, YPathJoin(GetPipelinePath(), "states"));
     }
 
     void TearDown() override
@@ -75,17 +77,6 @@ protected:
     static TYPath GetPipelinePath()
     {
         return "//pipeline_key_states";
-    }
-
-    void WaitUntilTableMounted(const TYPath& tablePath)
-    {
-        WaitForPredicate(
-            [&] {
-                auto state = WaitFor(Client_->GetNode(tablePath + "/@tablet_state")).ValueOrThrow();
-                return NYTree::ConvertTo<std::string>(state) == "mounted";
-            },
-            /*iterationCount*/ 100,
-            /*period*/ TDuration::MilliSeconds(500));
     }
 
     NTables::TContextPtr PrepareTablesContext()
@@ -124,10 +115,9 @@ protected:
         const NTables::TKeyStates::TTableKey& key,
         const NYsonSerializer::TStateMutation& mutation)
     {
-        auto tx = WaitFor(Client_->StartTransaction(NTransactionClient::ETransactionType::Tablet))
-            .ValueOrThrow();
-        table->Write(tx, key, mutation);
-        WaitFor(tx->Commit()).ThrowOnError();
+        NTables::NTesting::CommitTabletTransaction(Client_, [&] (const auto& tx) {
+            table->Write(tx, key, mutation);
+        });
     }
 
     // Commits an Erase() call inside a dynamic table transaction.
@@ -135,10 +125,9 @@ protected:
         const NTables::TKeyStatesPtr& table,
         const THashSet<NTables::TKeyStates::TTableKey>& keys)
     {
-        auto tx = WaitFor(Client_->StartTransaction(NTransactionClient::ETransactionType::Tablet))
-            .ValueOrThrow();
-        table->Erase(tx, keys);
-        WaitFor(tx->Commit()).ThrowOnError();
+        NTables::NTesting::CommitTabletTransaction(Client_, [&] (const auto& tx) {
+            table->Erase(tx, keys);
+        });
     }
 };
 

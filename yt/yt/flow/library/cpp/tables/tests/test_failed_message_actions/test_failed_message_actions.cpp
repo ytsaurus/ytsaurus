@@ -12,6 +12,8 @@
 #include <yt/yt/flow/library/cpp/tables/failed_message_actions.h>
 #include <yt/yt/flow/library/cpp/tables/failed_messages.h>
 
+#include <yt/yt/flow/library/cpp/tables/tests/lib/helpers.h>
+
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/transaction.h>
 
@@ -77,19 +79,8 @@ protected:
         WaitFor(Client_->CreateNode(Path_, NObjectClient::EObjectType::MapNode))
             .ThrowOnError();
         for (const auto& name : {"failed_messages", "repaired_messages"}) {
-            TCreateNodeOptions options;
-            options.Attributes = BuildPipelineTableAttributes(GetOrCrash(GetPipelineTableDefinitions().Tables, name));
-            WaitFor(Client_->CreateNode(Path_ + "/" + name, NObjectClient::EObjectType::Table, options))
-                .ThrowOnError();
-            WaitFor(Client_->MountTable(Path_ + "/" + name))
-                .ThrowOnError();
-            WaitForPredicate([&] {
-                auto state = WaitFor(Client_->GetNode(Path_ + "/" + name + "/@tablet_state"))
-                    .ValueOrThrow();
-                return ConvertTo<std::string>(state) == "mounted";
-            },
-                /*iterationCount*/ 100,
-                /*period*/ TDuration::MilliSeconds(100));
+            NTables::NTesting::CreatePipelineTable(Client_, Path_, name, GetOrCrash(GetPipelineTableDefinitions().Tables, name));
+            NTables::NTesting::WaitUntilTableMounted(Client_, Path_ + "/" + name);
         }
         auto spec = New<TStreamSpec>();
         auto columns = GetPayloadColumns();

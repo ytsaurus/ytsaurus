@@ -16,6 +16,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/native_client
     yt/yt/flow/library/cpp/pipeline_tables
     yt/yt/flow/library/cpp/tables
+    yt/yt/flow/library/cpp/tables/tests/lib
     yt/yt/library/query/engine
     yt/yt/ytlib
 )
