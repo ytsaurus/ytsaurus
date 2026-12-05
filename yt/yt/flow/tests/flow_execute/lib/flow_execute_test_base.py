@@ -1021,6 +1021,7 @@ class FlowExecuteTestBase(FlowTestBase):
             assert pin_id == get_spec()["version"]
             patch = get_patches(pin_id)["patches"][0]
             assert patch["patch_id"] == pin_id
+            assert patch["author"] == self.client.get_current_user()["user"]
             assert patch["comment"] == "Pin period / причина"
             assert patch["changes"] == [{"path": period_path, "value": 1001}]
             assert patch["zero_diff"]

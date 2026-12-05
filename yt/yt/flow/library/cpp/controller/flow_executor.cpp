@@ -10,6 +10,7 @@
 
 #include <yt/yt/flow/library/cpp/common/authenticator.h>
 #include <yt/yt/flow/library/cpp/common/checksum.h>
+#include <yt/yt/flow/library/cpp/common/flow_core_build_info.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/payload_converter.h>
@@ -276,10 +277,11 @@ public:
 
 private:
     using TExecuteHandler = std::function<TYsonString(const TYsonString& argument)>;
+    using TUserExecuteHandler = std::function<TYsonString(const TYsonString& argument, const std::string& user)>;
 
     struct TCommandDescriptor
     {
-        TExecuteHandler Handler;
+        TUserExecuteHandler Handler;
         EPermission RequiredPermission = EPermission::Write;
     };
 
@@ -291,6 +293,10 @@ private:
         std::string command,
         EPermission requiredPermission,
         TExecuteHandler handler);
+    void RegisterCommand(
+        std::string command,
+        EPermission requiredPermission,
+        TUserExecuteHandler handler);
 
     EPermission GetCommandRequiredPermission(const std::string& command) const;
     [[noreturn]] void ThrowCommandNotFound(const std::string& command) const;
@@ -356,7 +362,7 @@ TFlowExecutor::TFlowExecutor(IFlowExecutorRuntimePtr runtime)
             ReadDynamicSpecMetadata(Runtime_->GetPipelineDynamicSpecNode()),
             arg.Patch));
     });
-    RegisterCommand("patch-pipeline-dynamic-spec", EPermission::Write, [this] (const auto& argument) {
+    RegisterCommand("patch-pipeline-dynamic-spec", EPermission::Write, [this] (const auto& argument, const auto& user) {
         auto arg = ConvertTo<TPatchPipelineDynamicSpecArg>(argument);
         auto result = Runtime_->PatchPipelineDynamicSpec({
             .Operation = arg.SetPath || arg.SetChanges ? EDynamicSpecPatchAction::Set : EDynamicSpecPatchAction::UpdateComment,
@@ -365,6 +371,7 @@ TFlowExecutor::TFlowExecutor(IFlowExecutorRuntimePtr runtime)
             .Changes = arg.SetChanges.value_or(std::vector<TDynamicSpecPatchChange>{}),
             .PatchVersion = arg.Patch,
             .Comment = arg.Comment,
+            .Author = user,
             .ExpectedVersion = arg.ExpectedVersion,
         });
         // clang-format off
@@ -488,7 +495,7 @@ TYsonString TFlowExecutor::Execute(
 {
     return Runtime_->RunCommand(command, argument, user, [&] {
         if (auto it = CommandDescriptors_.find(command); it != CommandDescriptors_.end()) {
-            return it->second.Handler(argument);
+            return it->second.Handler(argument, user);
         }
         ThrowCommandNotFound(command);
     });
@@ -623,6 +630,19 @@ void TFlowExecutor::RegisterCommand(
     std::string command,
     EPermission requiredPermission,
     TExecuteHandler handler)
+{
+    RegisterCommand(
+        std::move(command),
+        requiredPermission,
+        [handler = std::move(handler)] (const TYsonString& argument, const std::string&) {
+            return handler(argument);
+        });
+}
+
+void TFlowExecutor::RegisterCommand(
+    std::string command,
+    EPermission requiredPermission,
+    TUserExecuteHandler handler)
 {
     auto inserted = CommandDescriptors_.emplace(
         command,

@@ -29,6 +29,7 @@ SRCS(
     progress.cpp
     inflight_tracker.cpp
     input_context.cpp
+    internal_urls.cpp
     job_directory.cpp
     key.cpp
     key_column_names.cpp

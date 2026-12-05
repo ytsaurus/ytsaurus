@@ -5,7 +5,9 @@
 #include <yt/yt/flow/library/cpp/controller/unittests/mock/persisted_state_manager.h>
 #include <yt/yt/flow/library/cpp/controller/unittests/mock/yt_connector.h>
 
+#include <yt/yt/flow/library/cpp/common/flow_core_build_info.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/internal_urls.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
@@ -113,8 +115,8 @@ TDynamicPipelineSpecPtr MakeGraphDynamicSpec(TStringBuf nodeId)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TFlowExecutorSpecUpdateTest
-    : public ::testing::TestWithParam<bool>
+class TFlowExecutorTest
+    : public ::testing::Test
 {
 protected:
     TActionQueuePtr Queue_;
@@ -211,7 +213,43 @@ protected:
         State_->ExecutionSpec->DynamicPipelineSpec = DynamicSpec_;
         Keeper_->Init(State_, New<TFlowEphemeralState>(), Spec_, DynamicSpec_);
     }
+};
 
+TEST_F(TFlowExecutorTest, PatchRecordsAuthenticatedUserAndControllerRevision)
+{
+    WaitFor(BIND([this] {
+        auto argument = ConvertToNode(TYsonStringBuf(R"({set_path="/x";set_value=1;comment=reason;})"));
+        argument->AsMap()->AddChild("expected_version", ConvertToNode(DynamicSpec_->GetVersion()));
+        auto result = ConvertTo<IMapNodePtr>(Executor_->Execute(
+            "patch-pipeline-dynamic-spec",
+            ConvertToYsonString(argument),
+            "alice"));
+
+        auto select = ConvertToNode(TYsonStringBuf("{}"));
+        select->AsMap()->AddChild("patch", ConvertToNode(result->GetChildValueOrThrow<TVersion>("patch_id")));
+        auto patches = ConvertTo<IMapNodePtr>(Executor_->Execute(
+            "get-pipeline-dynamic-spec-patches",
+            ConvertToYsonString(select),
+            "bob"));
+        auto records = patches->GetChildOrThrow("patches")->AsList();
+        ASSERT_EQ(records->GetChildCount(), 1);
+        auto patch = records->GetChildOrThrow(0)->AsMap();
+        EXPECT_EQ(patch->GetChildValueOrThrow<std::string>("author"), "alice");
+        EXPECT_EQ(patch->GetChildValueOrDefault<std::optional<std::string>>("commit_url", std::nullopt),
+            NInternalUrls::CommitUrl(GetFlowCoreBuildInfo()->CommitHash));
+        EXPECT_FALSE(patch->FindChild("revision"));
+        EXPECT_EQ(patch->GetChildValueOrDefault<std::optional<std::string>>("revision_url", std::nullopt),
+            NInternalUrls::RevisionUrl(GetFlowCoreBuildInfo()->BaseSvnRevision));
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ThrowOnError();
+}
+
+class TFlowExecutorSpecUpdateTest
+    : public TFlowExecutorTest
+    , public ::testing::WithParamInterface<bool>
+{
+protected:
     void UpdateDynamicSpec(const TDynamicPipelineSpecPtr& spec)
     {
         if (GetParam()) {

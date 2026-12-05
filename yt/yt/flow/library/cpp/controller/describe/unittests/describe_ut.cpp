@@ -2826,7 +2826,7 @@ TEST_W(TDescribeTest, DescribePipelineShowsFlowCoreRevision)
     auto expectedMarkdown = [] (int revision) {
         auto revisionLink = NInternalUrls::VcsRevisionUrlPrefix.empty()
             ? Format("`r%v`", revision)
-            : Format("[r%v](https://a.yandex-team.ru/arcadia?rev=r%v)", revision, revision);
+            : Format("[r%v](https://a.yandex-team.ru/arcadia/commit/r%v)", revision, revision);
         return revisionLink + " -- the base trunk revision of the FlowCore library, excluding commits from the user's branch.";
     };
 

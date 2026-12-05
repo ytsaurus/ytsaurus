@@ -26,26 +26,8 @@ using namespace NYTree;
 
 namespace {
 
-constexpr auto& VcsCommitUrlPrefix = NInternalUrls::VcsCommitUrlPrefix;
-constexpr auto& VcsRevisionUrlPrefix = NInternalUrls::VcsRevisionUrlPrefix;
 constexpr auto& VcsBranchUrlPrefix = NInternalUrls::VcsBranchUrlPrefix;
 constexpr auto& FlowCoreTargetDocUrl = NInternalUrls::FlowCoreTargetDocUrl;
-
-TString CommitUrl(const TFlowCoreBuildInfo& buildInfo)
-{
-    if (buildInfo.CommitHash.empty() || VcsCommitUrlPrefix.empty()) {
-        return {};
-    }
-    return Format("%v%v", VcsCommitUrlPrefix, buildInfo.CommitHash);
-}
-
-TString RevisionUrl(const TFlowCoreBuildInfo& buildInfo)
-{
-    if (buildInfo.SvnRevision <= 0 || VcsRevisionUrlPrefix.empty()) {
-        return {};
-    }
-    return Format("%v%v", VcsRevisionUrlPrefix, buildInfo.SvnRevision);
-}
 
 TString BranchUrl(const TFlowCoreBuildInfo& buildInfo)
 {
@@ -72,17 +54,14 @@ TString FormatMaybeLink(std::string_view text, std::string_view url)
 }
 
 //! Parses a `FlowCoreVersion` value and, when the value is a commit hash, returns {hash, commit-url}.
-std::pair<std::string_view, TString> ExtractCommit(std::string_view flowCoreVersion)
+std::pair<std::string_view, std::string> ExtractCommit(std::string_view flowCoreVersion)
 {
     constexpr std::string_view kSuffix = " (commit hash)";
     if (!flowCoreVersion.ends_with(kSuffix)) {
         return {};
     }
     auto hash = flowCoreVersion.substr(0, flowCoreVersion.size() - kSuffix.size());
-    auto url = VcsCommitUrlPrefix.empty()
-        ? TString{}
-        : Format("%v%v", VcsCommitUrlPrefix, hash);
-    return {hash, std::move(url)};
+    return {hash, NInternalUrls::CommitUrl(hash).value_or("")};
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -112,9 +91,9 @@ TString FormatControllerBuildInfo(std::string_view controllerFlowCoreVersion, co
         return out.Flush();
     }
     if (!buildInfo.CommitHash.empty()) {
-        out.AppendFormat("* Commit: %v", FormatMaybeLink(buildInfo.CommitHash, CommitUrl(buildInfo)));
+        out.AppendFormat("* Commit: %v", FormatMaybeLink(buildInfo.CommitHash, NInternalUrls::CommitUrl(buildInfo.CommitHash).value_or("")));
         if (buildInfo.SvnRevision > 0) {
-            out.AppendFormat(" (%v)", FormatMaybeLink(Format("r%v", buildInfo.SvnRevision), RevisionUrl(buildInfo)));
+            out.AppendFormat(" (%v)", FormatMaybeLink(Format("r%v", buildInfo.SvnRevision), NInternalUrls::RevisionUrl(buildInfo.SvnRevision).value_or("")));
         }
         out.AppendChar('\n');
     }
@@ -813,9 +792,7 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
     if (revision > 0) {
         auto& message = pipeline.Messages.emplace_back();
         message.Text = "FlowCore library revision";
-        auto url = VcsRevisionUrlPrefix.empty()
-            ? TString{}
-            : Format("%v%v", VcsRevisionUrlPrefix, revision);
+        auto url = NInternalUrls::RevisionUrl(revision).value_or("");
         TStringBuilder markdownText;
         markdownText.AppendString(FormatMaybeLink(Format("r%v", revision), url));
         markdownText.AppendString(" -- the base trunk revision of the FlowCore library, excluding commits from the user's branch.");
