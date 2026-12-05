@@ -1250,6 +1250,9 @@ private:
             .BeginMap()
                 .Item("static_config").Value(StaticConfig_)
                 .Item("dynamic_config").Value(Config_.Acquire())
+                .Item("clock_manager").Do([this] (TFluentAny fluent) {
+                    ClockManager_->BuildOrchid(fluent);
+                })
                 .Item("master_cache")
                     .BeginMap()
                         .Item("enabled").Value(hasMasterCache)
