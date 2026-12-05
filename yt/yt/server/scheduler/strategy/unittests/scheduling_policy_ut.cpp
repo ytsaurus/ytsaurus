@@ -13,6 +13,7 @@
 
 #include <yt/yt/server/scheduler/strategy/policy/scheduling_policy_detail.h>
 #include <yt/yt/server/scheduler/strategy/policy/pool_tree_snapshot_state.h>
+#include <yt/yt/server/scheduler/strategy/policy/scheduling_segment_manager.h>
 
 #include <yt/yt/server/scheduler/common/public.h>
 #include <yt/yt/server/scheduler/common/exec_node.h>
@@ -701,7 +702,112 @@ MATCHER_P2(ResourceVectorNear, vec, absError, "") {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TDefaultGpuFullHostTest
+    : public TSchedulingPolicyTest
+    , public testing::WithParamInterface<std::pair<std::optional<ESchedulingSegment>, int>>
+{ };
+
+TEST_P(TDefaultGpuFullHostTest, UsesEffectiveSchedulingSegment)
+{
+    const auto [specifiedSegment, gpuDemand] = GetParam();
+    TreeConfig_->GpuSchedulingPolicy->FullHostAllocationGpuDemand = 4;
+    TreeConfig_->SchedulingSegments->Mode = ESegmentedSchedulingMode::LargeGpu;
+
+    TJobResourcesWithQuota resources;
+    resources.SetUserSlots(1);
+    resources.SetCpu(1);
+    resources.SetMemory(1);
+    resources.SetGpu(gpuDemand);
+    auto strategyHost = CreateTestStrategyHost(CreateTestExecNodeList(1, resources));
+    InitializeTestSchedulingPolicy(strategyHost);
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList{resources});
+    auto spec = New<TStrategyOperationSpec>();
+    spec->IsGang = true;
+    spec->SchedulingSegment = specifiedSegment;
+    auto element = CreateTestOperationElement(strategyHost.Get(), operation, rootElement.Get(), nullptr, spec);
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+    SchedulingPolicy_->OnOperationMaterialized(element.Get(), /*revivedFromSnapshot*/ false)
+        .ThrowOnError();
+    auto treeSnapshot = DoFairShareUpdate(strategyHost.Get(), rootElement);
+    const auto& state = GetPoolTreeSnapshotState(treeSnapshot)->GetEnabledOperationState(element.Get());
+
+    auto expectedSegment = specifiedSegment.value_or(
+        gpuDemand == 4 ? ESchedulingSegment::LargeGpu : ESchedulingSegment::Default);
+    EXPECT_EQ(state->SchedulingSegment, expectedSegment);
+    EXPECT_EQ(
+        TSchedulingPolicy::IsDefaultGpuFullHostOperation(element.Get(), *state),
+        expectedSegment == ESchedulingSegment::Default && gpuDemand == 4);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DefaultGpuFullHost,
+    TDefaultGpuFullHostTest,
+    testing::Values(
+        std::pair{std::optional<ESchedulingSegment>{}, 4},
+        std::pair{std::optional{ESchedulingSegment::Default}, 4},
+        std::pair{std::optional<ESchedulingSegment>{}, 8}));
+
+////////////////////////////////////////////////////////////////////////////////
+
 // Schedule allocations tests.
+
+class TFullHostDiskAccountingTest
+    : public TSchedulingPolicyTest
+    , public testing::WithParamInterface<std::pair<int, i64>>
+{ };
+
+TEST_P(TFullHostDiskAccountingTest, UsesAllocationDemandForDiskAccounting)
+{
+    const auto [allocationGpuCount, diskRequest] = GetParam();
+    TreeConfig_->GpuSchedulingPolicy->FullHostAllocationGpuDemand = 4;
+
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetUserSlots(10);
+    nodeResources.SetCpu(10);
+    nodeResources.SetMemory(100_MB);
+    nodeResources.SetGpu(4);
+    nodeResources.DiskQuota() = CreateDiskQuota(100_MB);
+
+    auto nodes = CreateTestExecNodeList(1, nodeResources);
+    const auto& node = nodes.front();
+    node->DiskResources().DiskLocationResources.front().Usage = 80_MB;
+    auto strategyHost = CreateTestStrategyHost(nodes);
+    InitializeTestSchedulingPolicy(strategyHost);
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetUserSlots(1);
+    allocationResources.SetCpu(1);
+    allocationResources.SetMemory(10_MB);
+    allocationResources.SetGpu(allocationGpuCount);
+    allocationResources.DiskQuota() = CreateDiskQuota(diskRequest);
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList{allocationResources});
+    auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, rootElement.Get());
+    auto treeSnapshot = DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    // Whole-host allocations ignore stale disk usage; smaller allocations must fit the free space.
+    bool fullHost = allocationGpuCount == 4;
+    bool canSchedule = fullHost || diskRequest <= static_cast<i64>(20_MB);
+    auto& controller = operation->GetSchedulingOperationController();
+    if (canSchedule) {
+        EXPECT_CALL(controller, ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+            .WillOnce(testing::WithArg<2>([&] (const TDiskResources& diskResources) {
+                EXPECT_EQ(diskResources.DiskLocationResources.front().Usage, fullHost ? 0 : 80_MB);
+                return MakeFuture(New<TControllerScheduleAllocationResult>());
+            }));
+    } else {
+        EXPECT_CALL(controller, ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+            .Times(0);
+    }
+
+    DoTestSchedule(strategyHost.Get(), treeSnapshot, node, operationElement);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FullHostDiskAccounting,
+    TFullHostDiskAccountingTest,
+    testing::Values(std::pair{4, 50_MB}, std::pair{1, 50_MB}, std::pair{1, 10_MB}));
 
 TEST_F(TSchedulingPolicyTest, UpdatePreemptibleAllocationsList)
 {
@@ -2022,6 +2128,30 @@ TEST_F(TSchedulingPolicyTest, BuildDynamicAttributesListFromSnapshot)
         },
         treeSnapshot,
         resourceUsageSnapshot);
+}
+
+TEST(TSchedulingSegmentManagerTest, ConfigurableFullHostAllocationGpuDemand)
+{
+    auto config = New<TStrategySchedulingSegmentsConfig>();
+    config->Mode = ESegmentedSchedulingMode::LargeGpu;
+    config->AllowOnlyGangOperationsInLargeSegment = true;
+
+    TSchedulingSegmentManager manager(
+        "default",
+        config,
+        SchedulerLogger(),
+        NProfiling::TProfiler());
+
+    auto operationState = New<TOperationState>(New<TStrategyOperationSpec>(), /*isGang*/ true);
+    TJobResources resources;
+    resources.SetGpu(4);
+    operationState->AggregatedInitialMinNeededResources = resources;
+
+    EXPECT_TRUE(manager.InitOrUpdateOperationSchedulingSegment(
+        TOperationId(TGuid::Create()),
+        operationState,
+        /*fullHostAllocationGpuDemand*/ 4).IsOK());
+    EXPECT_EQ(operationState->SchedulingSegment, ESchedulingSegment::LargeGpu);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
