@@ -240,7 +240,26 @@ PIPELINE_TABLES_PRESET = {
         "$merge_presets": ["builtin:pipeline_sorted_table_preset"],
         "clusters": {
             "_all_data_clusters": {
-                "attributes": {},
+                "attributes": {
+                    # Frequently rewritten state with larger rows than leases.
+                    "mount_config": {
+                        "min_partition_data_size": 300,
+                        "desired_partition_data_size": 1500,
+                        "max_partition_data_size": 15000,
+                        "min_compaction_store_count": 2,
+                        "min_partitioning_data_size": 1,
+                    },
+                    "chunk_writer": {
+                        "block_size": 900,
+                        "max_block_size": 1500,
+                    },
+                    "tablet_balancer_config": {
+                        "min_tablet_size": 900,
+                        "desired_tablet_size": 3000,
+                        "max_tablet_size": 9000,
+                    },
+                    "erasure_codec": "none",
+                },
             },
         },
     },
