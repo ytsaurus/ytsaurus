@@ -8,13 +8,17 @@ namespace NYT::NFlow::NTables {
 
 TSelectLimiter::TSelectLimiter(TDynamicTableRequestSpecPtr spec)
     : Spec_(spec)
-    , Current_(Spec_->SelectMinLimit)
+    , Current_(std::min<i64>(Spec_->SelectMinLimit, Spec_->SelectMaxLimit))
 { }
 
 i64 TSelectLimiter::Get()
 {
     auto value = Current_;
-    Current_ = std::min<i64>(Current_ * Spec_->SelectLimitMultiplier, Spec_->SelectMaxLimit);
+    const i64 maxLimit = Spec_->SelectMaxLimit;
+    // Compare before multiplying: a large multiplier would overflow i64.
+    Current_ = Current_ > maxLimit / Spec_->SelectLimitMultiplier
+        ? maxLimit
+        : std::min(Current_ * Spec_->SelectLimitMultiplier, maxLimit);
     return value;
 }
 

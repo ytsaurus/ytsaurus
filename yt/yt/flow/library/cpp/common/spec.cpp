@@ -1002,11 +1002,14 @@ void TDynamicStateFormatSpec::Register(TRegistrar registrar)
 void TDynamicTableRequestSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("select_min_limit", &TThis::SelectMinLimit)
-        .Default(NYTree::TSize::FromString("10"));
+        .Default(NYTree::TSize::FromString("10"))
+        .GreaterThan(NYTree::TSize(0));
     registrar.Parameter("select_limit_multiplier", &TThis::SelectLimitMultiplier)
-        .Default(5);
+        .Default(5)
+        .GreaterThan(0);
     registrar.Parameter("select_max_limit", &TThis::SelectMaxLimit)
-        .Default(NYTree::TSize::FromString("10K"));
+        .Default(NYTree::TSize::FromString("10K"))
+        .GreaterThan(NYTree::TSize(0));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

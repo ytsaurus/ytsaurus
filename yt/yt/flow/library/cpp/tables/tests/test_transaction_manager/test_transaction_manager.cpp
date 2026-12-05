@@ -4,6 +4,8 @@
 #include <yt/yt/flow/library/cpp/tables/context.h>
 #include <yt/yt/flow/library/cpp/tables/transaction_manager.h>
 
+#include <yt/yt/flow/library/cpp/tables/tests/lib/helpers.h>
+
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
 
@@ -60,7 +62,7 @@ protected:
         WaitFor(Client_->CreateNode(GetPipelinePath(), EObjectType::Pipeline))
             .ThrowOnError();
         // Wait for any table to be mounted — partition_transactions is created by the pipeline.
-        WaitUntilTableMounted(YPathJoin(GetPipelinePath(), "input_messages"));
+        NTables::NTesting::WaitUntilTableMounted(Client_, YPathJoin(GetPipelinePath(), "input_messages"));
     }
 
     void TearDown() override
@@ -78,17 +80,6 @@ protected:
     static TYPath GetPipelinePath()
     {
         return "//pipeline_transaction_manager";
-    }
-
-    void WaitUntilTableMounted(const TYPath& tablePath)
-    {
-        WaitForPredicate(
-            [&] {
-                auto state = WaitFor(Client_->GetNode(tablePath + "/@tablet_state")).ValueOrThrow();
-                return NYTree::ConvertTo<std::string>(state) == "mounted";
-            },
-            /*iterationCount*/ 100,
-            /*period*/ TDuration::MilliSeconds(500));
     }
 
     NTables::TTransactionManagerContextPtr PrepareTransactionManagerContext()
