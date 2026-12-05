@@ -318,24 +318,28 @@ void TTableNode::RegisterMetadata(auto&& registrar)
     registrar.template BaseType<TSchemafulNode>();
 
     // COMPAT(cherepashka)
-    registrar.template VirtualField<1>("OptimizeFor_", [] (TThis* this_, auto& context) {
-        if (context.GetVersion() < NCellMaster::EMasterReign::ReduceSchemaModeAndOptimizeFor) {
-            auto compatOptimizeFor = NYT::Load<TVersionedBuiltinAttribute<ECompatOptimizeFor>>(context);
-            if (compatOptimizeFor.IsNull()) {
-                this_->OptimizeFor_.Reset();
-            } else if (compatOptimizeFor.IsTombstoned()) {
-                this_->OptimizeFor_.Remove();
-            } else if (compatOptimizeFor.IsSet()) {
-                auto optimizeFor = compatOptimizeFor.ToOptional();
-                YT_VERIFY(optimizeFor);
-                this_->OptimizeFor_.Set(CheckedEnumCast<EOptimizeFor>(*optimizeFor));
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "OptimizeFor_",
+        [] (TThis* this_, auto& context) {
+            if (context.GetVersion() < NCellMaster::EMasterReign::ReduceSchemaModeAndOptimizeFor) {
+                auto compatOptimizeFor = NYT::Load<TVersionedBuiltinAttribute<ECompatOptimizeFor>>(context);
+                if (compatOptimizeFor.IsNull()) {
+                    this_->OptimizeFor_.Reset();
+                } else if (compatOptimizeFor.IsTombstoned()) {
+                    this_->OptimizeFor_.Remove();
+                } else if (compatOptimizeFor.IsSet()) {
+                    auto optimizeFor = compatOptimizeFor.ToOptional();
+                    YT_VERIFY(optimizeFor);
+                    this_->OptimizeFor_.Set(CheckedEnumCast<EOptimizeFor>(*optimizeFor));
+                }
+            } else {
+                NYT::Load(context, this_->OptimizeFor_);
             }
-        } else {
-            NYT::Load(context, this_->OptimizeFor_);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->OptimizeFor_);
-    })();
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->OptimizeFor_);
+        })();
 
     PHOENIX_REGISTER_FIELD(2, ChunkFormat_);
     PHOENIX_REGISTER_FIELD(3, HunkErasureCodec_);

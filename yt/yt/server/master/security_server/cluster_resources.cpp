@@ -168,13 +168,15 @@ void TClusterResources::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(4, TabletCount_);
     PHOENIX_REGISTER_FIELD(5, TabletStaticMemory_);
     PHOENIX_REGISTER_FIELD(6, ChunkHostCellMasterMemory_);
-    registrar.template PropertyField<7,
+    registrar.PropertyField(
+        /*tag*/ 7,
+        "DetailedMasterMemory_",
         [] (const TThis* this_) -> const auto& {
             return this_->DetailedMasterMemory_.MasterMemoryArray();
         },
         [] (TThis* this_, TDetailedMasterMemory::TMasterMemoryArray memory) {
             this_->DetailedMasterMemory_.MasterMemoryArray() = std::move(memory);
-        }>("DetailedMasterMemory_")();
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(TClusterResources);

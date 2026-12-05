@@ -38,9 +38,12 @@ void TChunkList::THunkTreeChunkListTraits::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(1, Statistics);
 
     // COMPAT(akozhikhov).
-    registrar.template VirtualField<2>("HunkChunkIdToRefCount", [] (TThis* /*this_*/, auto& context) {
-        NYT::Load<THashMap<TChunkId, int>>(context);
-    })
+    registrar.VirtualField(
+        /*tag*/ 2,
+        "HunkChunkIdToRefCount",
+        [] (TThis* /*this_*/, auto& context) {
+            NYT::Load<THashMap<TChunkId, int>>(context);
+        })
         .InVersions([] (EMasterReign version) {
             return
                 version < EMasterReign::NewWayToStoreHunkChunkListStatistics_26_1 ||
@@ -199,31 +202,38 @@ void TChunkList::RegisterMetadata(auto&& registrar)
 
     PHOENIX_REGISTER_FIELD(1, Children_);
 
-    registrar.template VirtualField<2>("Parents_", [] (TThis* this_, auto& context) {
-        // COMPAT(grphil)
-        if (context.GetVersion() < EMasterReign::ChunkListRefactoring) {
-            auto parentChunkLists = NYT::Load<std::vector<TChunkListRawPtr>>(context);
-            this_->Parents_.Reserve(parentChunkLists.size());
-            for (auto chunkList : parentChunkLists) {
-                this_->Parents_.PushBack(chunkList);
+    registrar.VirtualField(
+        /*tag*/ 2,
+        "Parents_",
+        [] (TThis* this_, auto& context) {
+            // COMPAT(grphil)
+            if (context.GetVersion() < EMasterReign::ChunkListRefactoring) {
+                auto parentChunkLists = NYT::Load<std::vector<TChunkListRawPtr>>(context);
+                this_->Parents_.Reserve(parentChunkLists.size());
+                for (auto chunkList : parentChunkLists) {
+                    this_->Parents_.PushBack(chunkList);
+                }
+            } else {
+                NYT::Load(context, this_->Parents_);
             }
-        } else {
-            NYT::Load(context, this_->Parents_);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->Parents_);
-    })();
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->Parents_);
+        })();
 
     PHOENIX_REGISTER_FIELD(3, TrunkOwningNodes_);
     PHOENIX_REGISTER_FIELD(4, BranchedOwningNodes_);
 
     // COMPAT(akozhikhov): Legacy statistics are stashed into main tree traits
     // and finalized in AfterLoad (once Kind_ is known).
-    registrar.template VirtualField<5>("LegacyStatistics", [] (TThis* this_, auto& context) {
-        TMainTreeChunkListTraits chunkListTraits;
-        NYT::Load(context, chunkListTraits.Statistics);
-        this_->ChunkListTraits_ = std::move(chunkListTraits);
-    })
+    registrar.VirtualField(
+        /*tag*/ 5,
+        "LegacyStatistics",
+        [] (TThis* this_, auto& context) {
+            TMainTreeChunkListTraits chunkListTraits;
+            NYT::Load(context, chunkListTraits.Statistics);
+            this_->ChunkListTraits_ = std::move(chunkListTraits);
+        })
         .InVersions(ShouldApplyHunkTreeStatisticsOverhaulCompat)();
 
     PHOENIX_REGISTER_FIELD(6, CumulativeStatistics_);
@@ -231,9 +241,12 @@ void TChunkList::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(8, TrimmedChildCount_);
 
     // COMPAT(akozhikhov)
-    registrar.template VirtualField<9>("LegacyPivotKey", [] (TThis* this_, auto& context) {
-        NYT::Load(context, std::get<TMainTreeChunkListTraits>(this_->ChunkListTraits_).PivotKey);
-    })
+    registrar.VirtualField(
+        /*tag*/ 9,
+        "LegacyPivotKey",
+        [] (TThis* this_, auto& context) {
+            NYT::Load(context, std::get<TMainTreeChunkListTraits>(this_->ChunkListTraits_).PivotKey);
+        })
         .InVersions(ShouldApplyHunkTreeStatisticsOverhaulCompat)();
 
     PHOENIX_REGISTER_FIELD(10, ChunkListTraits_,

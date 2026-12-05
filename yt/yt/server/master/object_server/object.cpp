@@ -486,13 +486,15 @@ void TObject::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(6, Attributes_,
         .template Serializer<TUniquePtrSerializer<>>());
 
-    registrar.template PropertyField<7,
+    registrar.PropertyField(
+        /*tag*/ 7,
+        "Foreign_",
         &TThis::IsForeign,
         [] (TThis* this_, bool foreign) {
             if (foreign) {
                 this_->SetForeign();
             }
-        }>("Foreign_")();
+        })();
 
     PHOENIX_REGISTER_FIELD(8, AttributeRevision_);
     PHOENIX_REGISTER_FIELD(9, ContentRevision_);
