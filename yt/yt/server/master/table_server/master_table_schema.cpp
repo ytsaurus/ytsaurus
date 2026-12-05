@@ -44,22 +44,26 @@ void TMasterTableSchema::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TBase>();
 
-    registrar.template VirtualField<1>("CompactTableSchema_", [] (TThis* this_, auto& context) {
-        this_->CompactTableSchema_ = New<TCompactTableSchema>();
-        NYT::Load(context, *this_->CompactTableSchema_);
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "CompactTableSchema_",
+        [] (TThis* this_, auto& context) {
+            this_->CompactTableSchema_ = New<TCompactTableSchema>();
+            NYT::Load(context, *this_->CompactTableSchema_);
 
-        if (IsObjectAlive(this_)) {
-            if (this_->IsNative()) {
-                const auto& tableManager = context.GetBootstrap()->GetTableManager();
-                this_->SetNativeTableSchemaToObjectMapIterator(tableManager->RegisterNativeSchema(this_, this_->CompactTableSchema_));
-            } else {
-                // Imported schemas require no registration because reverse
-                // index for imported schemas is not necessary.
+            if (IsObjectAlive(this_)) {
+                if (this_->IsNative()) {
+                    const auto& tableManager = context.GetBootstrap()->GetTableManager();
+                    this_->SetNativeTableSchemaToObjectMapIterator(tableManager->RegisterNativeSchema(this_, this_->CompactTableSchema_));
+                } else {
+                    // Imported schemas require no registration because reverse
+                    // index for imported schemas is not necessary.
+                }
             }
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, *this_->CompactTableSchema_);
-    })();
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, *this_->CompactTableSchema_);
+        })();
 
     PHOENIX_REGISTER_FIELD(2, CellTagToExportCount_);
     PHOENIX_REGISTER_FIELD(3, ReferencingAccounts_);

@@ -44,7 +44,11 @@ void TAlienClusterRegistry::Clear()
 
 void TAlienClusterRegistry::RegisterMetadata(auto&& registrar)
 {
-    registrar.template PropertyField<1, &TThis::GetIndexToName, &TThis::SetIndexToName>("IndexToName_")();
+    registrar.PropertyField(
+        /*tag*/ 1,
+        "IndexToName_",
+        &TThis::GetIndexToName,
+        &TThis::SetIndexToName)();
 }
 
 PHOENIX_DEFINE_TYPE(TAlienClusterRegistry);

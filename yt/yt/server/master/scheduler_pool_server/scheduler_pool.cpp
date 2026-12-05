@@ -170,11 +170,15 @@ void TSchedulerPool::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TBase>();
 
-    registrar.template VirtualField<1>("SpecifiedAttributes_", [] (TThis* this_, auto& context) {
-        this_->LoadSpecifiedAttributes(context);
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->SpecifiedAttributes_);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "SpecifiedAttributes_",
+        [] (TThis* this_, auto& context) {
+            this_->LoadSpecifiedAttributes(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->SpecifiedAttributes_);
+        })();
 
     PHOENIX_REGISTER_FIELD(2, MaybePoolTree_);
 

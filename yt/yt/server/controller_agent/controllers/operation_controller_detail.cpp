@@ -11652,13 +11652,15 @@ void TOperationControllerBase::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(23, CellTagToRequiredOutputChunkListCount_);
     PHOENIX_REGISTER_FIELD(82, CellTagToRequiredOutputHunkChunkListCount_);
     PHOENIX_REGISTER_FIELD(24, CellTagToRequiredDebugChunkListCount_);
-    registrar.template PropertyField<25,
+    registrar.PropertyField(
+        /*tag*/ 25,
+        "PendingJobCount_",
         [] (const TThis* this_) {
             return this_->CachedPendingJobCount_.Load();
         },
         [] (TThis* this_, TCompositePendingJobCount pendingJobCount) {
             this_->CachedPendingJobCount_.Store(pendingJobCount);
-        }>("PendingJobCount_")();
+        })();
     PHOENIX_REGISTER_FIELD(26, CachedNeededResources_);
     PHOENIX_REGISTER_FIELD(27, ChunkOriginMap_);
 
