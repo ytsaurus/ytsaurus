@@ -51,6 +51,8 @@ type Speclet struct {
 	UseTmpfs          *bool    `yson:"use_tmpfs"`
 	TmpfsSize         *uint64  `yson:"tmpfs_size"`
 
+	RPCProxyWorkerThreadPoolSize *int `yson:"rpc_proxy_worker_thread_pool_size"`
+
 	EnableRuntimeData            *bool   `yson:"enable_runtime_data"`
 	RuntimeDataPath              *string `yson:"runtime_data_path"`
 	RuntimeDataExpirationTimeout *uint64 `yson:"runtime_data_expiration_timeout"`
@@ -259,6 +261,9 @@ func parseSpeclet(raw yson.RawValue) (Speclet, error) {
 	}
 	if s.InstanceCountOrDefault() <= 0 || s.MinNodeIDOrDefault() <= 0 || s.CPULimitOrDefault() <= 0 || s.MemoryLimitOrDefault() == 0 {
 		return s, fmt.Errorf("instance_count, min_node_id, cpu_limit and memory_limit must be positive")
+	}
+	if s.RPCProxyWorkerThreadPoolSize != nil && *s.RPCProxyWorkerThreadPoolSize <= 0 {
+		return s, fmt.Errorf("rpc_proxy_worker_thread_pool_size must be positive")
 	}
 	lastPort := s.InterconnectPortOrDefault()
 	if !s.SameActorPortsOrDefault() {
