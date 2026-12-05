@@ -52,6 +52,10 @@ const std::vector<TSchedulerTreeAlertDescriptor>& GetSchedulerTreeAlertDescripto
             .Type = ESchedulerAlertType::InvalidDefaultParentPool,
             .Message = "Default parent pool is misconfigured",
         },
+        TSchedulerTreeAlertDescriptor{
+            .Type = ESchedulerAlertType::StaticPoolTreeConfigMismatch,
+            .Message = "Pool tree configs contain changes to static options",
+        },
     };
 
     return SchedulerTreeAlertDescriptors;

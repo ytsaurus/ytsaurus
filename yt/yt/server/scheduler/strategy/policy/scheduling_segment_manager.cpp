@@ -181,7 +181,8 @@ void TSchedulingSegmentManager::UpdateSchedulingSegments(TUpdateSchedulingSegmen
 
 TError TSchedulingSegmentManager::InitOrUpdateOperationSchedulingSegment(
     TOperationId operationId,
-    const TOperationStatePtr& operationState) const
+    const TOperationStatePtr& operationState,
+    int fullHostAllocationGpuDemand) const
 {
     TError error;
 
@@ -199,7 +200,7 @@ TError TSchedulingSegmentManager::InitOrUpdateOperationSchedulingSegment(
             case ESegmentedSchedulingMode::LargeGpu: {
                 bool meetsGangCriterion = operationState->IsGang || !Config_->AllowOnlyGangOperationsInLargeSegment;
                 auto allocationGpuDemand = operationState->AggregatedInitialMinNeededResources->GetGpu();
-                bool meetsAllocationGpuDemandCriterion = (allocationGpuDemand == FullHostGpuAllocationGpuDemand);
+                bool meetsAllocationGpuDemandCriterion = allocationGpuDemand == fullHostAllocationGpuDemand;
                 return (meetsGangCriterion || operationState->SingleAllocationVanillaOperation) && meetsAllocationGpuDemandCriterion
                     ? ESchedulingSegment::LargeGpu
                     : ESchedulingSegment::Default;
