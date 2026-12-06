@@ -2,6 +2,9 @@
 
 #include "public.h"
 
+#include <yt/yt/client/api/public.h>
+
+#include <yt/yt/core/ypath/public.h>
 #include <yt/yt/core/yson/string.h>
 
 #include <yt/yt/core/ytree/public.h>
@@ -70,6 +73,9 @@ IPersistedStateManagerPtr CreatePersistedStateManager(
     TPersistedStateManagerConfigPtr config);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+//! Reads the committed pipeline state at one tablet transaction timestamp.
+EPipelineState ReadPersistedPipelineState(const NApi::IClientPtr& client, const NYPath::TYPath& pipelinePath);
 
 TPipelineImportantVersionsPtr MakePipelineImportantVersions(const TFlowStatePtr& flowState, const TVersionedPipelineSpecPtr& spec);
 
