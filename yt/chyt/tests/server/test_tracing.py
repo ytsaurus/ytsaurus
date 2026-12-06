@@ -1,4 +1,4 @@
-from base import ClickHouseTestBase, Clique
+from base import ClickHouseTestBase, Clique, enable_sequoia
 
 from yt_commands import (write_table, authors, print_debug, create, merge)
 
@@ -12,13 +12,13 @@ def is_tracing_enabled():
 
 
 class TestTracing(ClickHouseTestBase):
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     @pytest.mark.parametrize("trace_method", ["x-yt-sampled", "traceparent", "chyt.enable_tracing"])
     def test_tracing_via_http_proxy(self, trace_method):
         with Clique(1) as clique:
-            create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
+            create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
             for i in range(5):
-                write_table("<append=%true>//tmp/t", [{"a": 2 * i}, {"a": 2 * i + 1}])
+                write_table(f"<append=%true>{self.tmp_path}/t", [{"a": 2 * i}, {"a": 2 * i + 1}])
 
             settings = None
             headers = {}
@@ -30,7 +30,7 @@ class TestTracing(ClickHouseTestBase):
                 settings = {"chyt.enable_tracing": 1}
 
             result = clique.make_query_via_proxy(
-                'select avg(a) from "//tmp/t"',
+                f'select avg(a) from "{self.tmp_path}/t"',
                 headers=headers,
                 full_response=True,
                 settings=settings,
@@ -62,12 +62,17 @@ class TestTracing(ClickHouseTestBase):
             else:
                 pytest.skip("Rest of this test is not working because YT_TRACE_DUMP_DIR is not in env")
 
-    @authors("max42")
+    @authors("ivanzhukov", "max42")
     @pytest.mark.skipif(not is_tracing_enabled(), reason="YT_TRACE_DUMP_DIR should be in env")
     def test_large_tracing(self):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "string"}]})
-        write_table("//tmp/t", [{"a": "a"}])
-        merge(in_=["//tmp/t"] * 100, out="//tmp/t")
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "string"}]})
+        write_table(f"{self.tmp_path}/t", [{"a": "a"}])
+        merge(in_=[f"{self.tmp_path}/t"] * 100, out=f"{self.tmp_path}/t")
 
         with Clique(5) as clique:
-            assert clique.make_query('select count(*) from "//tmp/t"')[0]["count()"] == 100
+            assert clique.make_query(f'select count(*) from "{self.tmp_path}/t"')[0]["count()"] == 100
+
+
+@enable_sequoia
+class TestTracingSequoia(TestTracing):
+    pass

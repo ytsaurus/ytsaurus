@@ -31,11 +31,13 @@ public:
 
     bool IsStepFunctionForGangOperationsEnabled() const override;
 
+    bool IsFifoChildrenReorderingForGuaranteeUtilizationEnabled() const override;
+
     bool CanAcceptFreeVolume() const override;
 
     bool ShouldDistributeFreeVolumeAmongChildren() const override;
 
-    bool ShouldComputePromisedGuaranteeFairShare() const override;
+    bool IsPromisedGuaranteeFairShareComputationEnabled() const override;
 
     bool IsPriorityStrongGuaranteeAdjustmentEnabled() const override;
 
@@ -80,4 +82,4 @@ public:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-}  // namespace NYT::NVectorHdrf
+} // namespace NYT::NVectorHdrf

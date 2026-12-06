@@ -3,11 +3,9 @@
 #include "public.h"
 #include "acl.h"
 
-#include <yt/yt/server/master/cell_master/bootstrap.h>
-
 #include <yt/yt/server/master/object_server/object.h>
 
-#include <yt/yt/core/misc/property.h>
+#include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NSecurityServer {
 
@@ -39,9 +37,6 @@ public:
     const std::string& GetName() const;
     virtual void SetName(const std::string& name);
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
-
     bool IsUser() const;
     //! Casts the current instance to TUser.
     TUser* AsUser();
@@ -57,6 +52,8 @@ public:
 
 protected:
     std::string Name_;
+
+    PHOENIX_DECLARE_TYPE(TSubject, 0x1d6f9a43);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TSubject)

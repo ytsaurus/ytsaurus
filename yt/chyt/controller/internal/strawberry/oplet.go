@@ -1,7 +1,6 @@
 package strawberry
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"reflect"
@@ -24,7 +23,6 @@ type persistentStateModification int
 
 const (
 	beginPersistentStateModification persistentStateModification = iota
-	addOpletInfo
 	addYTOpControllerSnapshot
 )
 
@@ -37,13 +35,16 @@ type AgentInfo struct {
 	ServiceToken       string // TODO: move me somewhere
 	Family             string
 	OperationNamespace string
+	BaseACL            []yt.ACE
 	// RobotUsername is needed for a temporary workaround to add the robot to the operation acl.
 	//
 	// TODO(dakovalkov): remove after YT-17557
-	RobotUsername            string
-	DefaultNetworkProject    *string
-	ClusterURL               string
-	UseFamilyPrefixInOpAlias bool
+	RobotUsername                          string
+	DefaultNetworkProject                  *string
+	ClusterURL                             string
+	UseFamilyPrefixInOpAlias               bool
+	BrokenStateSignalErrorCodes            []yterrors.ErrorCode
+	MaxConsecutiveBrokenStateSignalRetries int
 }
 
 func DescribeOptions(a AgentInfo, speclet Speclet) []OptionGroupDescriptor {
@@ -178,6 +179,10 @@ type Oplet struct {
 	// brokenReason is a brief reason why the oplet is in broken state.
 	// It contains a message from brokenError without any details like attributes and inner errors.
 	brokenReason string
+	// nodeDeleted is set when the oplet's cypress node has been resolved to be missing.
+	// Unlike other broken reasons, this one can never be fixed by the oplet itself (there is nothing
+	// left to reread), so the agent forgets such an oplet instead of keeping it broken forever.
+	nodeDeleted bool
 
 	acl []yt.ACE
 
@@ -240,21 +245,79 @@ func (oplet *Oplet) CypressNode() ypath.Path {
 	return oplet.cypressNode
 }
 
-func (oplet *Oplet) Broken() bool {
+const restartsExhaustedReason = "too many consecutive restart attempts"
+
+// stateCorrupted returns |true| whenever the oplet state is damaged and can not be processed at all.
+func (oplet *Oplet) stateCorrupted() bool {
 	return oplet.brokenError != nil
 }
 
+// restartsExhausted returns |true| whenever the operation restart repeatedly failed with a permanent error
+// and neither the speclet nor the secrets have been changed since then,
+// so there is no point in restarting the operation again.
+func (oplet *Oplet) restartsExhausted() bool {
+	maxAttempts := oplet.agentInfo.MaxConsecutiveBrokenStateSignalRetries
+	return maxAttempts > 0 &&
+		oplet.persistentState.ConsecutiveBrokenRestartAttempts >= maxAttempts &&
+		oplet.persistentState.BadRestartSpecletRevision == oplet.persistentState.SpecletRevision &&
+		oplet.persistentState.BadRestartSecretsRevision == oplet.secretsRevision
+}
+
+func (oplet *Oplet) Broken() bool {
+	return oplet.stateCorrupted() || oplet.restartsExhausted()
+}
+
 func (oplet *Oplet) BrokenReason() string {
-	return oplet.brokenReason
+	switch {
+	case oplet.stateCorrupted():
+		return oplet.brokenReason
+	case oplet.restartsExhausted():
+		return restartsExhaustedReason
+	default:
+		return ""
+	}
+}
+
+func (oplet *Oplet) SetExceedingFailedJobsLimitFailure() {
+	oplet.infoState.ExceedingFailedJobsLimit = true
+}
+
+func (oplet *Oplet) ClearExceedingFailedJobsLimitFailure() {
+	oplet.infoState.ExceedingFailedJobsLimit = false
+}
+
+// JobCount returns the saved job count and whether it is known.
+func (oplet *Oplet) JobCount() (int, bool) {
+	if oplet.persistentState.YTOpJobCount == nil {
+		return 0, false
+	}
+	return *oplet.persistentState.YTOpJobCount, true
 }
 
 func (oplet *Oplet) BrokenError() error {
-	return oplet.brokenError
+	switch {
+	case oplet.stateCorrupted():
+		return oplet.brokenError
+	case oplet.restartsExhausted():
+		var args []any
+		if oplet.infoState.Error != nil {
+			args = append(args, yterrors.Attr("last_restart_error", *oplet.infoState.Error))
+		}
+		args = append(args,
+			yterrors.Attr("consecutive_restart_attempts", oplet.persistentState.ConsecutiveBrokenRestartAttempts),
+			restartsExhaustedReason)
+		return yterrors.Err(args...)
+	default:
+		return nil
+	}
 }
 
-// Inappropriate returns |true| whenever the oplet does not belong to provided agent.
+// Inappropriate returns |true| whenever the oplet does not belong to provided agent
+// or its cypress node has been deleted (e.g. removed directly or via strawberry): in both
+// cases there is nothing left to reread or fix, so the oplet should be forgotten by the agent.
 func (oplet *Oplet) Inappropriate() bool {
-	return oplet.strawberrySpeclet.FamilyOrDefault() != oplet.c.Family() ||
+	return oplet.nodeDeleted ||
+		oplet.strawberrySpeclet.FamilyOrDefault() != oplet.c.Family() ||
 		oplet.strawberrySpeclet.StageOrDefault() != oplet.agentInfo.Stage
 }
 
@@ -286,13 +349,8 @@ func (oplet *Oplet) SetSecret(secret string, value any) {
 	oplet.secrets[secret] = value
 }
 
-func (oplet *Oplet) SetOpletInfo(info any) {
-	parsedInfo, err := yson.Marshal(info)
-	if err != nil {
-		oplet.l.Error("Failed to marshal oplet info", log.Error(err))
-		return
-	}
-	oplet.persistentState.OpletInfo = parsedInfo
+func (oplet *Oplet) OpletInfo() yson.RawValue {
+	return oplet.persistentState.OpletInfo
 }
 
 type OpletState string
@@ -324,10 +382,13 @@ const (
 
 func (oplet *Oplet) Health() (health OpletHealth, healthReason string) {
 	if oplet.Broken() {
-		return OpletHealthFailed, "oplet is broken: " + oplet.brokenReason
+		return OpletHealthFailed, "oplet is broken: " + oplet.BrokenReason()
 	}
 	if oplet.infoState.Error != nil {
 		return OpletHealthFailed, "info state contains error"
+	}
+	if oplet.HasYTOperation() && oplet.infoState.ExceedingFailedJobsLimit {
+		return OpletHealthFailed, "crash loop detected: too many jobs are simultaneously unavailable"
 	}
 
 	if ok, reason := oplet.needsRestart(); ok {
@@ -367,12 +428,16 @@ func (oplet *Oplet) Health() (health OpletHealth, healthReason string) {
 	return oplet.infoState.Health, oplet.infoState.HealthReason
 }
 
-// setBroken sets oplet state to broken and returns corresponding error.
 func (oplet *Oplet) setBroken(reason string, args ...any) (brokenError error) {
 	oplet.brokenReason = reason
 	oplet.brokenError = yterrors.Err(append(args, reason)...)
 	oplet.l.Debug("Oplet is broken", log.Error(oplet.brokenError))
 	return oplet.brokenError
+}
+
+func (oplet *Oplet) clearBroken() {
+	oplet.brokenError = nil
+	oplet.brokenReason = ""
 }
 
 func (oplet *Oplet) OnCypressNodeChanged() {
@@ -401,6 +466,7 @@ func (oplet *Oplet) EnsureUpdatedFromCypress(ctx context.Context) error {
 			return err
 		}
 	}
+	oplet.clearBroken()
 	return nil
 }
 
@@ -425,7 +491,7 @@ func (oplet *Oplet) CheckOperationLiveness(ctx context.Context) error {
 	oplet.l.Debug("getting operation info", log.String("operation_id", opID.String()))
 
 	ytOp, err := oplet.systemClient.GetOperation(ctx, opID, nil)
-	if yterrors.ContainsMessageRE(err, noSuchOperationRE) {
+	if containsNoSuchOperationError(err) {
 		oplet.l.Info("operation with current operation id does not exist",
 			log.String("operation_id", opID.String()))
 		oplet.persistentState.YTOpState = yt.StateCompleted
@@ -449,6 +515,7 @@ func (oplet *Oplet) CheckOperationLiveness(ctx context.Context) error {
 func (oplet *Oplet) EnsureOperationInValidState(ctx context.Context) error {
 	if ok, reason := oplet.needsRestart(); ok {
 		if err := oplet.restartOp(ctx, reason); err != nil {
+			oplet.registerRestartFailure(err)
 			return err
 		}
 	}
@@ -465,6 +532,7 @@ func (oplet *Oplet) EnsureOperationInValidState(ctx context.Context) error {
 
 	if ctlOpletState.NeedsRestart {
 		if err := oplet.restartOp(ctx, "controller decided to restart the oplet"); err != nil {
+			oplet.registerRestartFailure(err)
 			return err
 		}
 	}
@@ -503,7 +571,7 @@ func (oplet *Oplet) EnsurePersistentStateFlushed(ctx context.Context) (err error
 	if oplet.needFlushPersistentState() {
 		for {
 			err = oplet.flushPersistentState(ctx)
-			if !yterrors.ContainsMessageRE(err, prerequisiteCheckFailedRE) {
+			if !yterrors.ContainsErrorCode(err, yterrors.CodePrerequisiteCheckFailed) {
 				break
 			}
 			err = oplet.updateFromCypressNode(ctx)
@@ -521,6 +589,11 @@ func (oplet *Oplet) needFlushPersistentState() bool {
 }
 
 func (oplet *Oplet) setError(err error) {
+	if err == nil {
+		oplet.clearError()
+		return
+	}
+
 	oplet.l.Debug("oplet is in error state", log.Error(err))
 	stringError := err.Error()
 	oplet.infoState.Error = &stringError
@@ -562,15 +635,43 @@ func (oplet *Oplet) needsRestart() (needsRestart bool, reason string) {
 	if oplet.secretsRevision != oplet.persistentState.YTOpSecretsRevision {
 		return true, "secrets changed"
 	}
-	if oplet.strawberrySpeclet.RestartOnControllerChangeOrDefault() {
-		snapshot, err := oplet.c.GetControllerSnapshot()
+	if oplet.strawberrySpeclet.RestartOnControllerChangeOrDefault() && oplet.persistentState.YTOpControllerSnapshot != nil {
+		outdated, err := oplet.c.IsControllerSnapshotOutdated(oplet.persistentState.YTOpControllerSnapshot, oplet)
 		if err != nil {
-			oplet.l.Error("failed to get controller snapshot", log.Error(err))
-		} else if oplet.persistentState.YTOpControllerSnapshot != nil && !bytes.Equal(oplet.persistentState.YTOpControllerSnapshot, snapshot) {
+			oplet.l.Error("failed to compare controller snapshots", log.Error(err))
+		} else if outdated {
 			return true, "controller snapshot changed"
 		}
 	}
 	return false, "up to date"
+}
+
+func (oplet *Oplet) registerRestartFailure(err error) {
+	if !containsAnyErrorCode(err, oplet.agentInfo.BrokenStateSignalErrorCodes) {
+		oplet.persistentState.ConsecutiveBrokenRestartAttempts = 0
+		return
+	}
+
+	// The speclet or the secrets have been changed since the last failed restart,
+	// so we are trying to start the operation with a new configuration
+	// and the old counter can be reset.
+	if oplet.persistentState.BadRestartSpecletRevision != oplet.persistentState.SpecletRevision ||
+		oplet.persistentState.BadRestartSecretsRevision != oplet.secretsRevision {
+		oplet.persistentState.ConsecutiveBrokenRestartAttempts = 0
+		oplet.persistentState.BadRestartSpecletRevision = oplet.persistentState.SpecletRevision
+		oplet.persistentState.BadRestartSecretsRevision = oplet.secretsRevision
+	}
+
+	oplet.persistentState.ConsecutiveBrokenRestartAttempts++
+
+	oplet.l.Warn("restart failed with a permanent error", log.Error(err),
+		log.Int("consecutive_bad_restart_failures", oplet.persistentState.ConsecutiveBrokenRestartAttempts))
+
+	if oplet.restartsExhausted() {
+		oplet.l.Warn("restart repeatedly failed with a permanent error, oplet is broken",
+			log.String("reason", restartsExhaustedReason),
+			log.Int("consecutive_bad_restart_failures", oplet.persistentState.ConsecutiveBrokenRestartAttempts))
+	}
 }
 
 func (oplet *Oplet) needsUpdateOpParameters() (needsUpdate bool, reason string) {
@@ -635,9 +736,6 @@ func (oplet *Oplet) needsModifyState() persistentStateModification {
 	if oplet.persistentState.YTOpControllerSnapshot == nil {
 		return addYTOpControllerSnapshot
 	}
-	if oplet.persistentState.OpletInfo == nil {
-		return addOpletInfo
-	}
 
 	return beginPersistentStateModification
 }
@@ -652,16 +750,30 @@ func (oplet *Oplet) modifyPersistentState(ctx context.Context, mod persistentSta
 		oplet.persistentState.YTOpControllerSnapshot = snapshot
 	}
 
-	if mod >= addOpletInfo {
-		info, err := oplet.c.GetOpletInfo(ctx, oplet)
-		if err != nil {
-			oplet.l.Error("failet to get oplet info", log.Error(err))
-			return err
-		}
-		oplet.SetOpletInfo(info)
-	}
-
 	return nil
+}
+
+func integerAsInt(value any) (int, bool) {
+	var n uint64
+	switch v := value.(type) {
+	case int:
+		n = uint64(v)
+	case int64:
+		n = uint64(v)
+	case uint64:
+		n = v
+	case *uint64:
+		if v == nil {
+			return 0, false
+		}
+		n = *v
+	default:
+		return 0, false
+	}
+	if n > uint64(^uint(0)>>1) {
+		return 0, false
+	}
+	return int(n), true
 }
 
 func (oplet *Oplet) needsBackoff() bool {
@@ -708,6 +820,7 @@ func (oplet *Oplet) updateFromCypressNode(ctx context.Context) error {
 	err := oplet.systemClient.GetNode(ctx, oplet.cypressNode, &node, &yt.GetNodeOptions{Attributes: CypressStateAttributes})
 
 	if yterrors.ContainsResolveError(err) {
+		oplet.nodeDeleted = true
 		return oplet.setBroken("cypress state does not exist", err)
 	} else if err != nil {
 		oplet.l.Error("failed to get operation state from cypress", log.Error(err))
@@ -887,7 +1000,7 @@ func (oplet *Oplet) abortOp(ctx context.Context, reason string) error {
 		yt.OperationID(oplet.persistentState.YTOpID),
 		&yt.AbortOperationOptions{})
 
-	if err == nil || yterrors.ContainsMessageRE(err, noSuchOperationRE) {
+	if err == nil || containsNoSuchOperationError(err) {
 		oplet.persistentState.YTOpState = yt.StateAborted
 	} else {
 		oplet.setError(err)
@@ -945,6 +1058,21 @@ func (oplet *Oplet) getOpACL() (acl []yt.ACE) {
 			},
 		}
 	}
+	for _, ace := range oplet.agentInfo.BaseACL {
+		var permissions []yt.Permission
+		for _, permission := range ace.Permissions {
+			if permission == yt.PermissionRead || permission == yt.PermissionManage {
+				permissions = append(permissions, permission)
+			}
+		}
+		if len(permissions) > 0 {
+			acl = append(acl, yt.ACE{
+				Action:      ace.Action,
+				Subjects:    ace.Subjects,
+				Permissions: permissions,
+			})
+		}
+	}
 	readACL := toOperationACL(oplet.acl)
 	if readACL != nil {
 		acl = append(acl, readACL...)
@@ -967,15 +1095,62 @@ func (oplet *Oplet) getUserClient() (yt.Client, error) {
 	return client, nil
 }
 
-func (oplet *Oplet) restartOp(ctx context.Context, reason string) error {
+// TODO(iharbychyk): add new package for strawberry-specific error codes
+const CodePoolIsNotSet yterrors.ErrorCode = 800000
+
+func (oplet *Oplet) operationStartChecksum(controllerSnapshot, preparedOpletInfo yson.RawValue) (string, error) {
+	encoder := NewYsonHashEncoder()
+	var snapshot, opletInfo any
+	if len(controllerSnapshot) > 0 {
+		snapshot = controllerSnapshot
+	}
+	if len(preparedOpletInfo) > 0 {
+		opletInfo = preparedOpletInfo
+	}
+
+	// These key incarnation properties identify changes in oplet state that prevent adoption.
+	for _, value := range []any{
+		oplet.persistentState.SpecletRevision,
+		oplet.specletYson,
+		oplet.secretsRevision,
+		snapshot,
+		opletInfo,
+	} {
+		if err := encoder.Encode(value); err != nil {
+			return "", err
+		}
+	}
+	return encoder.Sum(), nil
+}
+
+func (oplet *Oplet) MatchesNextIncarnation(op *yt.OperationStatus) bool {
+	incarnation, ok := integerAsInt(op.RuntimeParameters.Annotations["strawberry_incarnation"])
+	return ok && incarnation == oplet.NextIncarnationIndex()
+}
+
+func (oplet *Oplet) getOperationByAlias(ctx context.Context, alias string) (*yt.OperationStatus, error) {
+	includeRuntime := true
+	op, err := oplet.systemClient.GetOperationByAlias(ctx, alias, &yt.GetOperationOptions{
+		Attributes: []string{
+			"id", "state", "start_time", "finish_time", "suspended", "runtime_parameters",
+		},
+		IncludeRuntime: &includeRuntime,
+	})
+	if containsNoSuchOperationError(err) {
+		return nil, nil
+	}
+	return op, err
+}
+
+func (oplet *Oplet) restartOp(ctx context.Context, reason string) (err error) {
+	defer func() { oplet.setError(err) }()
+
 	oplet.l.Info("restarting operation",
 		log.Int("next_incarnation_index", oplet.NextIncarnationIndex()),
 		log.String("reason", reason))
 
 	if oplet.strawberrySpeclet.Pool == nil && oplet.strawberrySpeclet.StageOrDefault() != StageUntracked {
-		err := yterrors.Err("can't run operation because pool is not set")
-		oplet.setError(err)
-		return err
+		return yterrors.Err(CodePoolIsNotSet, "can't run operation because pool is not set")
 	}
 
 	if oplet.passTimeout != 0 {
@@ -989,35 +1164,40 @@ func (oplet *Oplet) restartOp(ctx context.Context, reason string) error {
 
 	controllerSnapshot, err := oplet.c.GetControllerSnapshot()
 	if err != nil {
-		oplet.setError(err)
 		return err
 	}
 
-	spec, description, annotations, runAsUser, err := oplet.c.Prepare(ctx, oplet)
+	prepared, err := oplet.c.Prepare(ctx, oplet)
 	if err != nil {
-		oplet.setError(err)
+		return err
+	}
+
+	spec := prepared.Spec
+
+	checksum, err := oplet.operationStartChecksum(controllerSnapshot, prepared.OpletInfo)
+	if err != nil {
 		return err
 	}
 
 	// Extend our own annotations and description by controller's annotation and description.
-	strawberryAnnotations := oplet.OpAnnotations()
+	strawberryAnnotations := oplet.OpAnnotations(checksum)
 	for k, v := range strawberryAnnotations {
-		annotations[k] = v
+		prepared.Annotations[k] = v
 	}
 	strawberryDescription := oplet.OpDescription()
 	for k, v := range strawberryDescription {
-		description[k] = v
+		prepared.Description[k] = v
 	}
 
 	// TODO(gudqeit): move speclet patching to a separate method.
-	spec["annotations"] = annotations
-	spec["description"] = description
+	spec["annotations"] = prepared.Annotations
+	spec["description"] = prepared.Description
 
+	operationAlias := "*" + oplet.alias
 	if oplet.agentInfo.UseFamilyPrefixInOpAlias {
-		spec["alias"] = "*" + oplet.c.Family() + OpAliasFamilyDelimiter + oplet.alias
-	} else {
-		spec["alias"] = "*" + oplet.alias
+		operationAlias = "*" + oplet.c.Family() + OpAliasFamilyDelimiter + oplet.alias
 	}
+	spec["alias"] = operationAlias
 
 	if oplet.strawberrySpeclet.Pool != nil {
 		spec["pool"] = *oplet.strawberrySpeclet.Pool
@@ -1039,6 +1219,7 @@ func (oplet *Oplet) restartOp(ctx context.Context, reason string) error {
 		networkProject = oplet.strawberrySpeclet.NetworkProject
 	}
 
+	var jobCount *int
 	if _, ok := spec["tasks"]; ok {
 		tasks, ok := spec["tasks"].(map[string]any)
 		if !ok {
@@ -1046,6 +1227,7 @@ func (oplet *Oplet) restartOp(ctx context.Context, reason string) error {
 				yterrors.Attr("tasks", spec["tasks"]),
 				yterrors.Attr("type", reflect.TypeOf(spec["tasks"]).String()))
 		}
+		totalJobCount := 0
 		for key := range tasks {
 			task, ok := tasks[key].(map[string]any)
 			if !ok {
@@ -1054,6 +1236,13 @@ func (oplet *Oplet) restartOp(ctx context.Context, reason string) error {
 					yterrors.Attr("task", tasks[key]),
 					yterrors.Attr("type", reflect.TypeOf(tasks[key]).String()))
 			}
+			count, ok := integerAsInt(task["job_count"])
+			if !ok {
+				return yterrors.Err("invalid task job_count",
+					yterrors.Attr("task_name", key),
+					yterrors.Attr("job_count", task["job_count"]))
+			}
+			totalJobCount += count
 			if networkProject != nil {
 				task["network_project"] = *networkProject
 			}
@@ -1061,6 +1250,7 @@ func (oplet *Oplet) restartOp(ctx context.Context, reason string) error {
 				task["layer_paths"] = oplet.strawberrySpeclet.LayerPaths
 			}
 		}
+		jobCount = &totalJobCount
 	}
 
 	spec["secure_vault"] = oplet.Secrets()
@@ -1071,66 +1261,76 @@ func (oplet *Oplet) restartOp(ctx context.Context, reason string) error {
 
 	if oplet.HasYTOperation() {
 		if err := oplet.abortOp(ctx, "operation restart"); err != nil {
-			oplet.setError(err)
 			return err
 		}
 	}
 
 	var ytClientForOpStart yt.Client
-	if runAsUser {
+	if prepared.RunAsUser {
 		ytClientForOpStart, err = oplet.getUserClient()
 		if err != nil {
-			oplet.setError(err)
 			return err
 		}
 	} else {
 		ytClientForOpStart = oplet.systemClient
 	}
 
+	var adoptedOp *yt.OperationStatus
 	opID, err := ytClientForOpStart.StartOperation(ctx, yt.OperationVanilla, spec, nil)
-
-	// TODO(dakovalkov): Add GetOperationByAlias in go yt api and eliminate this.
 	if yterrors.ContainsMessageRE(err, aliasAlreadyUsedRE) {
-		oplet.l.Debug("alias is already used, aborting previous operation")
-		// Try to abort already existing operation with that alias.
-		oldOpID := extractOpID(err)
-		oplet.l.Debug("aborting operation", log.String("operation_id", oldOpID.String()))
-		abortErr := oplet.systemClient.AbortOperation(ctx, yt.OperationID(oldOpID), &yt.AbortOperationOptions{})
-		if abortErr != nil {
-			oplet.setError(abortErr)
-			return abortErr
+		op, lookupErr := oplet.getOperationByAlias(ctx, operationAlias)
+		if lookupErr != nil {
+			return lookupErr
 		}
-		opID, err = ytClientForOpStart.StartOperation(ctx, yt.OperationVanilla, spec, nil)
+		if op != nil && !op.State.IsFinished() {
+			if oplet.MatchesNextIncarnation(op) && op.RuntimeParameters.Annotations["strawberry_start_checksum"] == checksum {
+				opID, err = op.ID, nil
+				adoptedOp = op
+				opACL = op.RuntimeParameters.ACL
+			} else {
+				if err := oplet.systemClient.AbortOperation(ctx, op.ID, nil); err != nil {
+					return err
+				}
+			}
+		}
+		if adoptedOp == nil {
+			opID, err = ytClientForOpStart.StartOperation(ctx, yt.OperationVanilla, spec, nil)
+		}
 	}
 
 	if err != nil {
-		oplet.setError(err)
 		return err
-	} else {
-		oplet.clearError()
 	}
 
+	oplet.persistentState.OpletInfo = prepared.OpletInfo
 	oplet.persistentState.YTOpID = opID
-	oplet.persistentState.YTOpState = yt.StateInitializing
-	oplet.persistentState.YTOpSuspended = false
-	oplet.persistentState.ResumeMarker = oplet.strawberrySpeclet.ResumeMarker
-	oplet.infoState.YTOpStartTime = yson.Time{}
-	oplet.infoState.YTOpFinishTime = yson.Time{}
+	if adoptedOp != nil {
+		oplet.UpdateOpStatus(adoptedOp)
+		oplet.persistentState.YTOpSuspended = adoptedOp.Suspended
+	} else {
+		oplet.persistentState.YTOpState = yt.StateInitializing
+		oplet.persistentState.YTOpSuspended = false
+		oplet.infoState.YTOpStartTime = yson.Time{}
+		oplet.infoState.YTOpFinishTime = yson.Time{}
+	}
+	oplet.persistentState.YTOpJobCount = jobCount
 
+	oplet.persistentState.ResumeMarker = oplet.strawberrySpeclet.ResumeMarker
 	oplet.persistentState.YTOpSpeclet = oplet.specletYson
 	oplet.persistentState.YTOpSpecletRevision = oplet.persistentState.SpecletRevision
-	oplet.persistentState.YTOpControllerSnapshot = controllerSnapshot
-
-	oplet.ytOpStrawberrySpeclet = oplet.strawberrySpeclet
-	oplet.ytOpControllerSpeclet = oplet.controllerSpeclet
-
 	oplet.persistentState.YTOpSecretsRevision = oplet.secretsRevision
+	oplet.persistentState.YTOpControllerSnapshot = controllerSnapshot
+	oplet.persistentState.ConsecutiveBrokenRestartAttempts = 0
 
 	oplet.persistentState.YTOpACL = opACL
 	oplet.persistentState.YTOpPool = oplet.strawberrySpeclet.Pool
 	oplet.persistentState.YTOpPoolTrees = oplet.strawberrySpeclet.PoolTrees
 
 	oplet.persistentState.IncarnationIndex++
+
+	oplet.ytOpStrawberrySpeclet = oplet.strawberrySpeclet
+	oplet.ytOpControllerSpeclet = oplet.controllerSpeclet
+	oplet.ClearExceedingFailedJobsLimitFailure()
 
 	oplet.l.Info("operation started",
 		log.String("alias", oplet.alias),
@@ -1209,7 +1409,7 @@ func (oplet *Oplet) flushPersistentState(ctx context.Context) error {
 		log.UInt64("flushed_state_revision", uint64(oplet.flushedStateRevision)))
 
 	// Sanity check, should never happen.
-	if oplet.Broken() {
+	if oplet.stateCorrupted() {
 		return yterrors.Err("cannot flush persistent state of broken oplet",
 			yterrors.Attr("broken_reason", oplet.brokenReason))
 	}
@@ -1239,7 +1439,7 @@ func (oplet *Oplet) flushPersistentState(ctx context.Context) error {
 		})
 
 	if err != nil {
-		if yterrors.ContainsMessageRE(err, prerequisiteCheckFailedRE) {
+		if yterrors.ContainsErrorCode(err, yterrors.CodePrerequisiteCheckFailed) {
 			oplet.l.Info("prerequisite check failed during flushing persistent state", log.Error(err))
 			// If the state revision is outdated, we can not flush the state because we can accidentally
 			// override changed cypress state. In that case we assume that cypress state is correct
@@ -1378,9 +1578,9 @@ func (oplet *Oplet) GetBriefInfo() (briefInfo OpletBriefInfo) {
 		// NB: We should get a list of available options even if
 		// an oplet is broken and there is no speclet.
 		defaultSpeclet, _ := oplet.c.ParseSpeclet(yson.RawValue("{}"))
-		briefInfo.CtlAttributes = oplet.c.GetOpBriefAttributes(defaultSpeclet)
+		briefInfo.CtlAttributes = oplet.c.GetOpBriefAttributes(defaultSpeclet, briefInfo.OpletInfo)
 	} else {
-		briefInfo.CtlAttributes = oplet.c.GetOpBriefAttributes(oplet.controllerSpeclet)
+		briefInfo.CtlAttributes = oplet.c.GetOpBriefAttributes(oplet.controllerSpeclet, briefInfo.OpletInfo)
 	}
 
 	if oplet.Broken() {

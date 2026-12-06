@@ -12,6 +12,7 @@ struct TAlienCellSynchronizerConfig
     : public NYTree::TYsonStruct
 {
     bool Enable;
+    bool EnablePerClusterSync;
     TDuration SyncPeriod;
     TDuration FullSyncPeriod;
 
@@ -29,6 +30,7 @@ struct TDynamicChaosManagerConfig
 {
     TAlienCellSynchronizerConfigPtr AlienCellSynchronizer;
     bool EnableMetadataCells;
+    TDuration CellDirectorySynchronizerErrorDelay;
 
     REGISTER_YSON_STRUCT(TDynamicChaosManagerConfig);
 

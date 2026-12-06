@@ -1,0 +1,17 @@
+-- TPC-DS 4.0.0 query 93; dsqgen -SCALE 3000 -RNGSEED 19620718 -STREAMS 1.
+-- NB: Subqueries
+select  ss_customer_sk
+            ,sum(act_sales) sumsales
+      from (select ss_item_sk
+                  ,ss_ticket_number
+                  ,ss_customer_sk
+                  ,case when sr_return_quantity is not null then (ss_quantity-sr_return_quantity)*ss_sales_price
+                                                            else (ss_quantity*ss_sales_price) end act_sales
+            from store_sales left join store_returns on (store_returns.sr_item_sk = store_sales.ss_item_sk
+                                                               and store_returns.sr_ticket_number = store_sales.ss_ticket_number)
+                cross join reason
+            where sr_reason_sk = r_reason_sk
+              and r_reason_desc = 'No service location in my area') t
+      group by ss_customer_sk
+      order by sumsales, ss_customer_sk
+limit 100;

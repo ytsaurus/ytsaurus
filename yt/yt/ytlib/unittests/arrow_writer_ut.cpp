@@ -32,6 +32,9 @@
 #include <yt/yt/core/concurrency/async_stream_helpers.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
+#include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/ypath_client.h>
+
 #include <util/stream/null.h>
 #include <util/string/hex.h>
 
@@ -57,6 +60,7 @@ using namespace NNamedValue;
 using namespace NTableClient;
 using namespace NTzTypes;
 using namespace NYson;
+using namespace NYTree;
 using namespace NConcurrency;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -506,8 +510,9 @@ TOwnerRows MakeUnversionedNullableStringRows(
 std::string BinaryYsonFromTextYson(const std::string& ysonString) {
     TStringStream binaryYsonString;
 
-    TYsonWriter ysonWriter(&binaryYsonString, EYsonFormat::Binary);
+    TBufferedYsonWriter ysonWriter(&binaryYsonString, EYsonFormat::Binary);
     ParseYsonStringBuffer(ysonString, EYsonType::Node, &ysonWriter);
+    ysonWriter.Flush();
 
     return binaryYsonString.Str();
 }
@@ -1132,7 +1137,9 @@ TEST(TArrowWriterTest, SimpleString)
     EXPECT_EQ(ReadAnyStringArray(batch->column(0)), column);
 }
 
-TEST(TArrowWriterTest, TzTypeIndex)
+constexpr ui16 tzEuropeMoscow = 1;
+
+TEST(TArrowWriterTest, TzType)
 {
     std::vector<std::string> columnNames = {"tzDate", "tzDatetime", "tzTimestamp", "tzDate32", "tzDatetime64", "tzTimestamp64"};
     std::vector<TTableSchemaPtr> tableSchemas;
@@ -1147,12 +1154,12 @@ TEST(TArrowWriterTest, TzTypeIndex)
 
     TStringStream outputStream;
 
-    auto dateValue = MakeTzString<ui16>(42, "Europe/Moscow");
-    auto datetimeValue = MakeTzString<ui32>(42, "Europe/Moscow");
-    auto timestampValue = MakeTzString<ui64>(42, "Europe/Moscow");
-    auto date32Value = MakeTzString<i32>(42, "Europe/Moscow");
-    auto datetime64Value = MakeTzString<i64>(42, "Europe/Moscow");
-    auto timestamp64Value = MakeTzString<i64>(42, "Europe/Moscow");
+    auto dateValue = MakeTzString<ui16>(42, tzEuropeMoscow);
+    auto datetimeValue = MakeTzString<ui32>(42, tzEuropeMoscow);
+    auto timestampValue = MakeTzString<ui64>(42, tzEuropeMoscow);
+    auto date32Value = MakeTzString<i32>(42, tzEuropeMoscow);
+    auto datetime64Value = MakeTzString<i64>(42, tzEuropeMoscow);
+    auto timestamp64Value = MakeTzString<i64>(42, tzEuropeMoscow);
 
     auto rows = MakeUnversionedStringRows({
         {dateValue},
@@ -1164,7 +1171,6 @@ TEST(TArrowWriterTest, TzTypeIndex)
         columnNames);
 
     TArrowFormatConfigPtr arrowConfig = New<TArrowFormatConfig>();
-    arrowConfig->EnableTzIndex = true;
     auto writer = CreateArrowWriter(rows.NameTable, &outputStream, tableSchemas, arrowConfig);
 
     EXPECT_TRUE(writer->Write(rows.Rows));
@@ -1179,157 +1185,65 @@ TEST(TArrowWriterTest, TzTypeIndex)
     {
         auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(0));
         auto timestampArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
+        auto tzIdArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
         EXPECT_EQ(timestampArray->Value(0), 42);
-        EXPECT_EQ(tzNameArray->Value(0), 1);
+        EXPECT_EQ(tzIdArray->Value(0), tzEuropeMoscow);
     }
 
     {
         auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(1));
         auto timestampArray = std::dynamic_pointer_cast<arrow20::UInt32Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
+        auto tzIdArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
         EXPECT_EQ(timestampArray->Value(0), static_cast<ui32>(42));
-        EXPECT_EQ(tzNameArray->Value(0), 1);
+        EXPECT_EQ(tzIdArray->Value(0), tzEuropeMoscow);
     }
 
     {
         auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(2));
         auto timestampArray = std::dynamic_pointer_cast<arrow20::UInt64Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
+        auto tzIdArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
         EXPECT_EQ(timestampArray->Value(0), static_cast<ui64>(42));
-        EXPECT_EQ(tzNameArray->Value(0), 1);
+        EXPECT_EQ(tzIdArray->Value(0), tzEuropeMoscow);
     }
 
     {
         auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(3));
         auto timestampArray = std::dynamic_pointer_cast<arrow20::Int32Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
+        auto tzIdArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
         EXPECT_EQ(timestampArray->Value(0), static_cast<i32>(42));
-        EXPECT_EQ(tzNameArray->Value(0), 1);
+        EXPECT_EQ(tzIdArray->Value(0), tzEuropeMoscow);
     }
 
     {
         auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(4));
         auto timestampArray = std::dynamic_pointer_cast<arrow20::Int64Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
+        auto tzIdArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
         EXPECT_EQ(timestampArray->Value(0), 42);
-        EXPECT_EQ(tzNameArray->Value(0), 1);
+        EXPECT_EQ(tzIdArray->Value(0), tzEuropeMoscow);
     }
 
     {
         auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(5));
         auto timestampArray = std::dynamic_pointer_cast<arrow20::Int64Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
+        auto tzIdArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
         EXPECT_EQ(timestampArray->Value(0), 42);
-        EXPECT_EQ(tzNameArray->Value(0), 1);
+        EXPECT_EQ(tzIdArray->Value(0), tzEuropeMoscow);
     }
 
 }
 
-TEST(TArrowWriterTest, TzTypeName)
+TEST(TArrowWriterTest, TzDictionary)
 {
-    std::vector<std::string> columnNames = {"tzDate", "tzDatetime", "tzTimestamp", "tzDate32", "tzDatetime64", "tzTimestamp64"};
+    std::vector<std::string> columnNames = {"tzDate32"};
     std::vector<TTableSchemaPtr> tableSchemas;
+
     tableSchemas.push_back(New<TTableSchema>(std::vector{
-        TColumnSchema(columnNames[0], ESimpleLogicalValueType::TzDate),
-        TColumnSchema(columnNames[1], ESimpleLogicalValueType::TzDatetime),
-        TColumnSchema(columnNames[2], ESimpleLogicalValueType::TzTimestamp),
-        TColumnSchema(columnNames[3], ESimpleLogicalValueType::TzDate32),
-        TColumnSchema(columnNames[4], ESimpleLogicalValueType::TzDatetime64),
-        TColumnSchema(columnNames[5], ESimpleLogicalValueType::TzTimestamp64),
+        TColumnSchema(columnNames[0], ESimpleLogicalValueType::TzDate32),
     }));
 
     TStringStream outputStream;
 
-    auto dateValue = MakeTzString<ui16>(42, "Europe/Moscow");
-    auto datetimeValue = MakeTzString<ui32>(42, "Europe/Moscow");
-    auto timestampValue = MakeTzString<ui64>(42, "Europe/Moscow");
-    auto date32Value = MakeTzString<i32>(42, "Europe/Moscow");
-    auto datetime64Value = MakeTzString<i64>(42, "Europe/Moscow");
-    auto timestamp64Value = MakeTzString<i64>(42, "Europe/Moscow");
-
-    auto rows = MakeUnversionedStringRows({
-        {dateValue},
-        {datetimeValue},
-        {timestampValue},
-        {date32Value},
-        {datetime64Value},
-        {timestamp64Value}},
-        columnNames);
-
-    auto writer = CreateArrowWriter(rows.NameTable, &outputStream, tableSchemas);
-
-    EXPECT_TRUE(writer->Write(rows.Rows));
-
-    WaitForFast(writer->Close())
-        .ThrowOnError();
-
-    auto batch = MakeBatch(outputStream);
-
-    CheckColumnNames(batch, columnNames);
-
-    {
-        auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(0));
-        auto timestampArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::BinaryArray>(structArrowArray->field(1));
-        EXPECT_EQ(timestampArray->Value(0), 42);
-        EXPECT_EQ(tzNameArray->Value(0), "Europe/Moscow");
-    }
-
-    {
-        auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(1));
-        auto timestampArray = std::dynamic_pointer_cast<arrow20::UInt32Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::BinaryArray>(structArrowArray->field(1));
-        EXPECT_EQ(timestampArray->Value(0), static_cast<ui32>(42));
-        EXPECT_EQ(tzNameArray->Value(0), "Europe/Moscow");
-    }
-
-    {
-        auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(2));
-        auto timestampArray = std::dynamic_pointer_cast<arrow20::UInt64Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::BinaryArray>(structArrowArray->field(1));
-        EXPECT_EQ(timestampArray->Value(0), static_cast<ui64>(42));
-        EXPECT_EQ(tzNameArray->Value(0), "Europe/Moscow");
-    }
-
-    {
-        auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(3));
-        auto timestampArray = std::dynamic_pointer_cast<arrow20::Int32Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::BinaryArray>(structArrowArray->field(1));
-        EXPECT_EQ(timestampArray->Value(0), static_cast<i32>(42));
-        EXPECT_EQ(tzNameArray->Value(0), "Europe/Moscow");
-    }
-
-    {
-        auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(4));
-        auto timestampArray = std::dynamic_pointer_cast<arrow20::Int64Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::BinaryArray>(structArrowArray->field(1));
-        EXPECT_EQ(timestampArray->Value(0), 42);
-        EXPECT_EQ(tzNameArray->Value(0), "Europe/Moscow");
-    }
-
-    {
-        auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(5));
-        auto timestampArray = std::dynamic_pointer_cast<arrow20::Int64Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::BinaryArray>(structArrowArray->field(1));
-        EXPECT_EQ(timestampArray->Value(0), 42);
-        EXPECT_EQ(tzNameArray->Value(0), "Europe/Moscow");
-    }
-
-}
-
-TEST(TArrowWriterTest, TzRle)
-{
-    std::vector<std::string> columnNames = {"tzDate"};
-    std::vector<TTableSchemaPtr> tableSchemas;
-
-    tableSchemas.push_back(New<TTableSchema>(std::vector{
-        TColumnSchema(columnNames[0], ESimpleLogicalValueType::TzDate),
-    }));
-
-    TStringStream outputStream;
-
-    auto dateValue = MakeTzString<ui16>(42, "Europe/Moscow");
+    auto dateValue = MakeTzString<i32>(42, tzEuropeMoscow);
     std::vector<std::string> tzValues;
     for (int i = 0; i < 100; ++i) {
         tzValues.push_back(dateValue);
@@ -1352,10 +1266,10 @@ TEST(TArrowWriterTest, TzRle)
         auto dictArray = std::dynamic_pointer_cast<arrow20::DictionaryArray>(batch->column(0));
 
         auto structArrowArray = std::dynamic_pointer_cast<arrow20::StructArray>(dictArray->dictionary());
-        auto timestampArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(0));
-        auto tzNameArray = std::dynamic_pointer_cast<arrow20::BinaryArray>(structArrowArray->field(1));
+        auto timestampArray = std::dynamic_pointer_cast<arrow20::Int32Array>(structArrowArray->field(0));
+        auto tzIdArray = std::dynamic_pointer_cast<arrow20::UInt16Array>(structArrowArray->field(1));
         EXPECT_EQ(timestampArray->Value(0), 42);
-        EXPECT_EQ(tzNameArray->Value(0), "Europe/Moscow");
+        EXPECT_EQ(tzIdArray->Value(0), tzEuropeMoscow);
     }
 
 }
@@ -1910,6 +1824,41 @@ TEST(TArrowWriterTest, AnyMetadata)
     EXPECT_TRUE(columnMetadata);
     auto value = *(columnMetadata->Get("YtType"));
     EXPECT_EQ(value, "yson");
+}
+
+TEST(TArrowWriterTest, EmptyTable)
+{
+    std::vector<TTableSchemaPtr> tableSchemas;
+    std::vector<std::string> columnNames = {"integer"};
+
+    tableSchemas.push_back(New<TTableSchema>(std::vector{
+        TColumnSchema(columnNames[0], EValueType::Int64),
+    }));
+
+    TColumnInteger column;
+
+    TStringStream writtenStream;
+    {
+        auto rows = MakeUnversionedIntegerRows({column}, columnNames);
+        auto writer = CreateArrowWriter(rows.NameTable, &writtenStream, tableSchemas);
+        EXPECT_TRUE(writer->Write(rows.Rows));
+        WaitForFast(writer->Close())
+            .ThrowOnError();
+    }
+
+    TStringStream notWrittenStream;
+    {
+        auto rows = MakeUnversionedIntegerRows({column}, columnNames);
+        auto writer = CreateArrowWriter(rows.NameTable, &notWrittenStream, tableSchemas);
+        WaitForFast(writer->Close())
+            .ThrowOnError();
+    }
+
+    EXPECT_EQ(writtenStream.Str(), notWrittenStream.Str());
+
+    auto batch = MakeBatch(notWrittenStream);
+    CheckColumnNames(batch, columnNames);
+    EXPECT_EQ(ReadInteger64Array(batch->column(0)), column);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2473,69 +2422,14 @@ TEST(TArrowWriterComplexTest, NestedTzType)
     using TInt = TUnderlyingTimestampIntegerType<UnderlyingDateType>;
 
     std::vector<std::string> ysonStrings = {
-        "[\"123\";\"" + MakeTzString<TInt>(0, GetTzName(0)) + "\";]",
-        "[\"456\";\"" + MakeTzString<TInt>(1, GetTzName(1)) + "\";]",
+        "[\"123\";\"" + MakeTzString<TInt>(0, 0) + "\";]",
+        "[\"456\";\"" + MakeTzString<TInt>(1, 1) + "\";]",
     };
 
     auto rows = MakeUnversionedAnyRowsFromYson({ysonStrings}, columnNames);
 
     auto config = New<TArrowFormatConfig>();
     config->EnableComplexTypes = true;
-    config->EnableTzIndex = false;
-
-    TStringStream outputStream;
-
-    auto writer = CreateArrowWriter(
-        rows.NameTable,
-        &outputStream,
-        tableSchemas,
-        config);
-
-    EXPECT_TRUE(writer->Write(rows.Rows));
-
-    WaitForFast(writer->Close())
-        .ThrowOnError();
-
-    auto batch = MakeBatch(outputStream);
-
-    CheckColumnNames(batch, columnNames);
-
-    auto structArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(0));
-    auto tzArray = std::dynamic_pointer_cast<arrow20::StructArray>(structArray->GetFieldByName("b"));
-    auto timestampArray = ReadUInteger64Array(tzArray->GetFieldByName("Timestamp"));
-    auto tzNameArray = ReadStringArray(tzArray->GetFieldByName("TzName"));
-
-    ASSERT_EQ(timestampArray, std::vector<ui64>({0, 1}));
-    ASSERT_EQ(tzNameArray, std::vector<std::string>({std::string(GetTzName(0)), std::string(GetTzName(1))}));
-}
-
-TEST(TArrowWriterComplexTest, NestedTzTypeWithIndices)
-{
-    std::vector<TTableSchemaPtr> tableSchemas;
-    std::vector<std::string> columnNames = {"tz"};
-
-    auto type = StructLogicalType({
-        {"a", "a", SimpleLogicalType(ESimpleLogicalValueType::String)},
-        {"b", "b", SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp)},
-    }, /*removedFieldStableNames*/ {});
-
-    tableSchemas.push_back(New<TTableSchema>(std::vector{
-        TColumnSchema(columnNames[0], type),
-    }));
-
-    constexpr ESimpleLogicalValueType UnderlyingDateType = GetUnderlyingDateType<ESimpleLogicalValueType::TzTimestamp>();
-    using TInt = TUnderlyingTimestampIntegerType<UnderlyingDateType>;
-
-    std::vector<std::string> ysonStrings = {
-        "[\"123\";\"" + MakeTzString<TInt>(0, GetTzName(0)) + "\";]",
-        "[\"456\";\"" + MakeTzString<TInt>(1, GetTzName(1)) + "\";]",
-    };
-
-    auto rows = MakeUnversionedAnyRowsFromYson({ysonStrings}, columnNames);
-
-    auto config = New<TArrowFormatConfig>();
-    config->EnableComplexTypes = true;
-    config->EnableTzIndex = true;
 
     TStringStream outputStream;
 
@@ -2692,6 +2586,154 @@ TEST(TArrowWriterComplexTest, ColumnarBatchWithStartIndex)
         EXPECT_EQ(
             ReadInteger64Array(structArray->GetFieldByName("b")),
             std::vector<i64>({3, 4}));
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+const std::vector<std::string> NestedYsonValues = {
+    "{}",
+    "{a=1;b=[x;y]}",
+    "[]",
+    "[1;2u;3.5]",
+    "-5",
+    "5u",
+    "2.5",
+    "%true",
+    "%false",
+    "\"str\"",
+    "\"" + std::string(8_KB, 'x') + "\"",
+    "{x=<attr=1>y;z=#}",
+    "[<attr=1>#;#]",
+};
+
+void WriteBatchFromYson(
+    const TLogicalTypePtr& type,
+    const std::vector<std::string>& ysonValues,
+    bool columnar,
+    TStringStream* outputStream)
+{
+    std::vector<std::string> columnNames = {"column"};
+    std::vector<TTableSchemaPtr> tableSchemas = {
+        New<TTableSchema>(std::vector{TColumnSchema(columnNames[0], type)}),
+    };
+
+    auto rows = MakeUnversionedAnyRowsFromYson({ysonValues}, columnNames);
+
+    auto config = New<TArrowFormatConfig>();
+    config->EnableComplexTypes = true;
+
+    auto writer = CreateArrowWriter(rows.NameTable, outputStream, tableSchemas, config);
+
+    bool ready = columnar
+        ? writer->WriteBatch(MakeColumnarRowBatch(rows.Rows, tableSchemas[0]))
+        : writer->Write(rows.Rows);
+    if (!ready) {
+        WaitForFast(writer->GetReadyEvent())
+            .ThrowOnError();
+    }
+
+    WaitForFast(writer->Close())
+        .ThrowOnError();
+
+    EXPECT_EQ(writer->GetEncodedColumnarBatchCount(), columnar ? 1 : 0);
+    EXPECT_EQ(writer->GetEncodedRowBatchCount(), columnar ? 0 : 1);
+}
+
+void ExpectYsonEqual(TStringBuf expected, TStringBuf actual)
+{
+    auto expectedNode = ConvertToNode(TYsonStringBuf(expected));
+    auto actualNode = ConvertToNode(TYsonStringBuf(actual));
+    EXPECT_TRUE(AreNodesEqual(expectedNode, actualNode))
+        << "Expected: " << ConvertToYsonString(expectedNode, EYsonFormat::Pretty).AsStringBuf()
+        << "\nActual: " << ConvertToYsonString(actualNode, EYsonFormat::Pretty).AsStringBuf();
+}
+
+TEST(TArrowWriterComplexTest, YsonInStruct)
+{
+    auto structType = StructLogicalType({
+        TStructField{"before", "before", SimpleLogicalType(ESimpleLogicalValueType::String)},
+        TStructField{"yson", "yson", OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::Any))},
+        TStructField{"after", "after", SimpleLogicalType(ESimpleLogicalValueType::Int64)},
+    }, /*removedFieldStableNames*/ {});
+
+    std::vector<std::string> ysonValues;
+    for (const auto& value : NestedYsonValues) {
+        ysonValues.push_back("[foo;" + value + ";42]");
+    }
+    ysonValues.push_back("[foo;#;42]");
+
+    for (bool columnar : {false, true}) {
+        TStringStream arrowData;
+        SCOPED_TRACE(Format("Columnar: %v", columnar));
+        WriteBatchFromYson(structType, ysonValues, columnar, &arrowData);
+        auto batch = MakeBatch(arrowData);
+
+        auto structArray = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(0));
+        ASSERT_TRUE(structArray);
+
+        EXPECT_EQ(
+            ReadStringArray(structArray->GetFieldByName("before")),
+            std::vector<std::string>(ysonValues.size(), "foo"));
+        EXPECT_EQ(
+            ReadInteger64Array(structArray->GetFieldByName("after")),
+            std::vector<i64>(ysonValues.size(), 42));
+
+        auto ysonField = structArray->struct_type()->GetFieldByName("yson");
+        ASSERT_TRUE(ysonField);
+        EXPECT_TRUE(ysonField->nullable());
+        ASSERT_TRUE(ysonField->metadata());
+        auto metadataValue = ysonField->metadata()->Get(YTTypeMetadataKey);
+        ASSERT_TRUE(metadataValue.ok()) << metadataValue.status().ToString();
+        EXPECT_EQ(*metadataValue, YTTypeMetadataValueYson);
+
+        auto ysonArray = std::dynamic_pointer_cast<arrow20::BinaryArray>(structArray->GetFieldByName("yson"));
+        ASSERT_TRUE(ysonArray);
+        ASSERT_EQ(ysonArray->length(), std::ssize(ysonValues));
+        EXPECT_TRUE(ysonArray->IsNull(ysonArray->length() - 1));
+        for (int index = 0; index < std::ssize(NestedYsonValues); ++index) {
+            ASSERT_TRUE(ysonArray->IsValid(index));
+            auto view = ysonArray->GetView(index);
+            ExpectYsonEqual(NestedYsonValues[index], TStringBuf(view.data(), view.size()));
+        }
+    }
+}
+
+TEST(TArrowWriterComplexTest, OmittedTrailingFieldsAreNull)
+{
+    auto structType = StructLogicalType({
+        TStructField{"a", "a", SimpleLogicalType(ESimpleLogicalValueType::String)},
+        TStructField{"b", "b", OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::Any))},
+        TStructField{"c", "c", OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::Int64))},
+    }, /*removedFieldStableNames*/ {});
+
+    for (bool columnar : {false, true}) {
+        SCOPED_TRACE(Format("Columnar: %v", columnar));
+        TStringStream arrowData;
+        WriteBatchFromYson(structType, {"[foo]", "[bar;{}]", "[baz;[1];2]"}, columnar, &arrowData);
+        auto batch = MakeBatch(arrowData);
+        auto array = std::dynamic_pointer_cast<arrow20::StructArray>(batch->column(0));
+        ASSERT_TRUE(array);
+        ASSERT_EQ(array->length(), 3);
+
+        auto strings = std::dynamic_pointer_cast<arrow20::BinaryArray>(array->GetFieldByName("a"));
+        ASSERT_TRUE(strings);
+        EXPECT_EQ(ReadStringArray(strings), (std::vector<std::string>{"foo", "bar", "baz"}));
+
+        auto yson = std::dynamic_pointer_cast<arrow20::BinaryArray>(array->GetFieldByName("b"));
+        ASSERT_TRUE(yson);
+        EXPECT_TRUE(yson->IsNull(0));
+        ASSERT_TRUE(yson->IsValid(1));
+        ASSERT_TRUE(yson->IsValid(2));
+        ExpectYsonEqual("{}", yson->GetString(1));
+        ExpectYsonEqual("[1]", yson->GetString(2));
+
+        auto integers = std::dynamic_pointer_cast<arrow20::Int64Array>(array->GetFieldByName("c"));
+        ASSERT_TRUE(integers);
+        EXPECT_TRUE(integers->IsNull(0));
+        EXPECT_TRUE(integers->IsNull(1));
+        ASSERT_TRUE(integers->IsValid(2));
+        EXPECT_EQ(integers->Value(2), 2);
     }
 }
 

@@ -31,7 +31,7 @@ target_link_libraries(unittester-scheduler-strategy PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
@@ -58,10 +58,10 @@ target_link_options(unittester-scheduler-strategy PRIVATE
 )
 
 target_sources(unittester-scheduler-strategy PRIVATE
-  ${PROJECT_SOURCE_DIR}/yt/yt/server/scheduler/strategy/unittests/assignment_plan_update_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/scheduler/strategy/unittests/packing_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/scheduler/strategy/unittests/pool_tree_element_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/scheduler/strategy/unittests/scheduling_policy_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/scheduler/strategy/unittests/scheduling_segment_change_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/scheduler/strategy/unittests/operation_controller_ut.cpp
 )
 

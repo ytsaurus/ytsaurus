@@ -31,10 +31,11 @@ using NYT::ToProto;
 ////////////////////////////////////////////////////////////////////////////////
 
 TAutoMergeChunkPoolAdapter::TAutoMergeChunkPoolAdapter(
-    IPersistentChunkPoolPtr underlyingPool,
+    IUnorderedChunkPoolPtr underlyingPool,
     int poolIndex,
     TAutoMergeTask* task)
     : TChunkPoolAdapterBase(underlyingPool)
+    , UnderlyingPool_(std::move(underlyingPool))
     , Task_(task)
     , PoolIndex_(poolIndex)
 {
@@ -94,6 +95,11 @@ void TAutoMergeChunkPoolAdapter::SetShouldScheduleJob(bool shouldScheduleJob)
     UpdatePendingJobCount();
 }
 
+void TAutoMergeChunkPoolAdapter::TeleportRemainingChunks(const TInputChunkMappingPtr& chunkMapping)
+{
+    UnderlyingPool_->TeleportRemainingChunks(chunkMapping);
+}
+
 void TAutoMergeChunkPoolAdapter::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TChunkPoolAdapterBase>();
@@ -103,6 +109,12 @@ void TAutoMergeChunkPoolAdapter::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(3, PoolIndex_);
     PHOENIX_REGISTER_FIELD(4, ShouldScheduleJob_);
     PHOENIX_REGISTER_FIELD(5, JobCounter_);
+    PHOENIX_REGISTER_FIELD(6, UnderlyingPool_,
+        .SinceVersion(ESnapshotVersion::AutoMergeRemainingInput)
+        .WhenMissing([] (TThis* this_, auto& /*context*/) {
+            this_->UnderlyingPool_ = DynamicPointerCast<IUnorderedChunkPool>(this_->UnderlyingInput_);
+            YT_VERIFY(this_->UnderlyingPool_);
+        }));
 
     registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
         this_->SetupCallbacks();
@@ -177,7 +189,7 @@ TAutoMergeTask::TAutoMergeTask(
         options.JobSizeConstraints = std::move(autoMergeJobSizeConstraints);
         options.MinTeleportChunkSize = maxChunkSize;
         options.MinTeleportChunkDataWeight = maxChunkDataWeight;
-        options.Logger = Logger().WithTag("Name: %v(%v)", GetTitle(), poolIndex);
+        options.Logger = Logger().WithTagFormat("Name", "%v(%v)", GetTitle(), poolIndex);
         options.SingleChunkTeleportStrategy = TaskHost_->GetSpec()->AutoMerge->SingleChunkTeleportStrategy;
 
         auto unorderedPool = CreateUnorderedChunkPool(
@@ -241,7 +253,7 @@ void TAutoMergeTask::UpdateOutputEdgesForTeleport(const NChunkClient::NProto::TD
         dataStatistics);
 }
 
-TString TAutoMergeTask::GetTitle() const
+std::string TAutoMergeTask::GetTitle() const
 {
     return Format("AutoMerge");
 }
@@ -310,14 +322,12 @@ void TAutoMergeTask::AddJobTypeToJoblet(const TJobletPtr& joblet) const
         i64 dataWeightPerChunk = dataWeight / std::max<i64>(chunkCount, 1);
         i64 minDataWeightPerChunk = TaskHost_->GetSpec()->AutoMerge->ShallowMergeMinDataWeightPerChunk;
         if (dataWeightPerChunk <= minDataWeightPerChunk) {
-            YT_LOG_DEBUG(
-                "Falling back to deep merge due to low data weight per chunk "
-                "(JobId: %v, DataWeight: %v, ChunkCount: %v, DataWeightPerChunk: %v, ShallowMergeMinDataWeightPerChunk: %v)",
-                joblet->JobId,
-                dataWeight,
-                chunkCount,
-                dataWeightPerChunk,
-                minDataWeightPerChunk);
+            YT_TLOG_DEBUG("Falling back to deep merge due to low data weight per chunk")
+                .With("JobId", joblet->JobId)
+                .With("DataWeight", dataWeight)
+                .With("ChunkCount", chunkCount)
+                .With("DataWeightPerChunk", dataWeightPerChunk)
+                .With("ShallowMergeMinDataWeightPerChunk", minDataWeightPerChunk);
             enableShallowMerge = false;
         }
     }
@@ -363,7 +373,8 @@ void TAutoMergeTask::UpdateSelf()
 
     TaskHost_->UpdateTask(this);
 
-    YT_LOG_DEBUG("Task updated (ShouldScheduleJobs: %v)", shouldScheduleJobs);
+    YT_TLOG_DEBUG("Task updated")
+        .With("ShouldScheduleJobs", shouldScheduleJobs);
 }
 
 void TAutoMergeTask::OnJobStarted(TJobletPtr joblet)
@@ -385,7 +396,8 @@ TJobFinishedResult TAutoMergeTask::OnJobAborted(TJobletPtr joblet, const TAborte
 
     if (jobSummary.AbortReason == EAbortReason::ShallowMergeFailed) {
         if (EnableShallowMerge_.exchange(false)) {
-            YT_LOG_DEBUG("Shallow merge failed; switching to deep merge (JobId: %v)", jobSummary.Id);
+            YT_TLOG_DEBUG("Shallow merge failed; switching to deep merge")
+                .With("JobId", jobSummary.Id);
         }
     }
 
@@ -421,6 +433,16 @@ TJobFinishedResult TAutoMergeTask::OnJobFailed(TJobletPtr joblet, const TFailedJ
     return result;
 }
 
+void TAutoMergeTask::TeleportRemainingChunks()
+{
+    YT_VERIFY(GetJobCounter()->GetRunning() == 0);
+    FinishInput();
+
+    for (const auto& chunkPool : ChunkPools_) {
+        chunkPool->TeleportRemainingChunks(GetChunkMapping());
+    }
+}
+
 void TAutoMergeTask::SetupCallbacks()
 {
     TTask::SetupCallbacks();
@@ -454,6 +476,10 @@ void TAutoMergeTask::OnChunkTeleported(TInputChunkPtr teleportChunk, std::any ta
 
     auto poolIndex = std::any_cast<int>(tag);
     TaskHost_->RegisterTeleportChunk(std::move(teleportChunk), /*key*/ TChunkStripeKey(), GetTableIndex(poolIndex));
+
+    if (TaskHost_->IsFinished()) {
+        return;
+    }
 
     --CurrentChunkCounts_[poolIndex];
     TaskHost_->GetAutoMergeDirector()->AccountMergeInputChunks(-1);

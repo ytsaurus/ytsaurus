@@ -17,6 +17,8 @@
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/ExpressionActionsSettings.h>
 
+#include <algorithm>
+
 namespace DB::Setting {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -105,39 +107,28 @@ void TFilterInfo::Execute(TBlockWithFilter& blockWithFilter) const
         currentFilter.resize_fill(rowCount, 1);
     }
 
-    auto throwIllegalType = [&] {
-        THROW_ERROR_EXCEPTION("Illegal column type %Qv for filter in PREWHERE", filterColumn->getName());
-    };
+    YT_VERIFY(std::ssize(*filterColumn) == rowCount);
 
-    // Combine current filter and filter column.
-    // Note that filter column is either UInt8 or Nullable(UInt8).
-    if (const auto* nullableFilterColumn = DB::checkAndGetColumn<DB::ColumnNullable>(filterColumn.get())) {
-        const auto* nullMapColumn = DB::checkAndGetColumn<DB::ColumnVector<DB::UInt8>>(&nullableFilterColumn->getNullMapColumn());
-        YT_VERIFY(nullMapColumn);
-        const auto& nullMap = nullMapColumn->getData();
-        YT_VERIFY(std::ssize(nullMap) == rowCount);
-
-        const auto* nestedColumn = DB::checkAndGetColumn<DB::ColumnVector<DB::UInt8>>(&nullableFilterColumn->getNestedColumn());
-        if (!nestedColumn) {
-            throwIllegalType();
+    const auto* nullableColumn = DB::checkAndGetColumn<DB::ColumnNullable>(filterColumn.get());
+    const auto* nestedColumn = nullableColumn ? &nullableColumn->getNestedColumn() : filterColumn.get();
+    if (const auto* valueColumn = DB::checkAndGetColumn<DB::ColumnVector<DB::UInt8>>(nestedColumn)) {
+        const auto& values = valueColumn->getData();
+        if (nullableColumn) {
+            const auto& nullMap = nullableColumn->getNullMapData();
+            for (i64 index = 0; index < rowCount; ++index) {
+                currentFilter[index] &= !nullMap[index] && values[index];
+            }
+        } else {
+            for (i64 index = 0; index < rowCount; ++index) {
+                currentFilter[index] &= static_cast<bool>(values[index]);
+            }
         }
-        const auto& values = nestedColumn->getData();
-        YT_VERIFY(std::ssize(values) == rowCount);
-
+    } else if (nestedColumn->isNumeric()) {
         for (i64 index = 0; index < rowCount; ++index) {
-            currentFilter[index] &= !nullMap[index] && values[index];
+            currentFilter[index] &= filterColumn->getBool(index);
         }
     } else {
-        const auto* valueColumn = DB::checkAndGetColumn<DB::ColumnVector<DB::UInt8>>(filterColumn.get());
-        if (!valueColumn) {
-            throwIllegalType();
-        }
-        const auto& values = valueColumn->getData();
-        YT_VERIFY(std::ssize(values) == rowCount);
-
-        for (i64 index = 0; index < rowCount; ++index) {
-            currentFilter[index] &= static_cast<bool>(values[index]);
-        }
+        THROW_ERROR_EXCEPTION("Illegal column type %Qv for filter in PREWHERE", filterColumn->getName());
     }
 
     rowCountAfterFilter = DB::countBytesInFilter(currentFilter);
@@ -156,7 +147,11 @@ int TReadPlanWithFilter::GetReadColumnCount() const
 
 bool TReadPlanWithFilter::SuitableForTwoStagePrewhere() const
 {
-    return Steps.size() > 1 && !Steps.back().FilterInfo;
+    return Steps.size() > 1 &&
+        !Steps.back().FilterInfo &&
+        std::ranges::none_of(Steps, [] (const auto& step) {
+            return step.FilterInfo && step.FilterInfo->Actions->getActionsDAG().hasNonDeterministic();
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -270,7 +265,7 @@ TReadPlanWithFilterPtr ExtractPrewhereOnlyReadPlan(const TReadPlanWithFilterPtr&
 
 ////////////////////////////////////////////////////////////////////////////////
 
-DB::Block DeriveHeaderBlockFromReadPlan(const TReadPlanWithFilterPtr& readPlan, const TCompositeSettingsPtr& settings)
+DB::Block DeriveHeaderBlockFromReadPlan(const TReadPlanWithFilterPtr& readPlan, const TConversionSettingsPtr& settings)
 {
     TBlockWithFilter blockWithFilter(/*rowCount*/ 0);
 
@@ -291,7 +286,7 @@ DB::Block DeriveHeaderBlockFromReadPlan(const TReadPlanWithFilterPtr& readPlan, 
     return blockWithFilter.Block;
 }
 
-bool SuitableForDistinctReadOptimization(const TReadPlanWithFilterPtr& readPlan, const TCompositeSettingsPtr& settings)
+bool SuitableForDistinctReadOptimization(const TReadPlanWithFilterPtr& readPlan, const TConversionSettingsPtr& settings)
 {
     return DeriveHeaderBlockFromReadPlan(readPlan, settings).columns() == 1;
 }

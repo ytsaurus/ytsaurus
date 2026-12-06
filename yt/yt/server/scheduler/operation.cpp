@@ -4,7 +4,6 @@
 #include "helpers.h"
 
 #include <yt/yt/server/lib/scheduler/config.h>
-#include <yt/yt/server/lib/scheduler/config.h>
 #include <yt/yt/server/lib/scheduler/experiments.h>
 
 #include <yt/yt/ytlib/scheduler/helpers.h>
@@ -92,7 +91,7 @@ TOperation::TOperation(
     const std::string& authenticatedUser,
     TInstant startTime,
     IInvokerPtr controlInvoker,
-    const std::optional<TString>& alias,
+    const std::optional<std::string>& alias,
     std::vector<TExperimentAssignmentPtr> experimentAssignments,
     NYson::TYsonString providedSpecString,
     EOperationState state,
@@ -424,7 +423,10 @@ bool TOperation::SetAlertWithoutArchivation(EOperationAlertType alertType, const
 {
     auto& alert = Alerts_[alertType];
 
-    if (alert.Error.GetSkeleton() == error.GetSkeleton()) {
+    // Skeletons collapse identical inner errors, including entries for different tasks.
+    bool taskCountChanged = alertType == EOperationAlertType::HighJobThreadCount &&
+        alert.Error.InnerErrors().size() != error.InnerErrors().size();
+    if (!taskCountChanged && alert.Error.GetSkeleton() == error.GetSkeleton()) {
         return false;
     }
 
@@ -529,9 +531,9 @@ void TOperation::EraseTrees(const std::vector<std::string>& treeIds)
     }
 }
 
-std::vector<TString> TOperation::GetExperimentAssignmentNames() const
+std::vector<std::string> TOperation::GetExperimentAssignmentNames() const
 {
-    std::vector<TString> result;
+    std::vector<std::string> result;
     result.reserve(ExperimentAssignments_.size());
     for (const auto& experimentAssignment : ExperimentAssignments_) {
         result.emplace_back(experimentAssignment->GetName());
@@ -539,7 +541,7 @@ std::vector<TString> TOperation::GetExperimentAssignmentNames() const
     return result;
 }
 
-std::vector<std::string> TOperation::GetJobShellOwners(const TString& jobShellName)
+std::vector<std::string> TOperation::GetJobShellOwners(const std::string& jobShellName)
 {
     TJobShellPtr jobShell;
     for (const auto& shell : Spec_->JobShells) {
@@ -569,24 +571,25 @@ TFuture<void> TOperation::AbortCommonTransactions()
     const auto Logger = SchedulerLogger().WithTag("OperationId", GetId());
     std::vector<TFuture<void>> asyncResults;
     THashSet<ITransactionPtr> abortedTransactions;
-    auto scheduleAbort = [&] (const ITransactionPtr& transaction, TString transactionType) {
+    auto scheduleAbort = [&] (const ITransactionPtr& transaction, std::string transactionType) {
         if (abortedTransactions.contains(transaction)) {
             return;
         }
 
         if (transaction) {
-            YT_LOG_DEBUG("Aborting transaction (TransactionId: %v, Type: %v)",
-                transaction->GetId(),
-                transactionType);
+            YT_TLOG_DEBUG("Aborting transaction")
+                .With("TransactionId", transaction->GetId())
+                .With("Type", transactionType);
             YT_VERIFY(abortedTransactions.emplace(transaction).second);
             asyncResults.push_back(transaction->Abort());
         } else {
-            YT_LOG_DEBUG("Transaction is missing, skipping abort (Type: %v)",
-                transactionType);
+            YT_TLOG_DEBUG("Transaction is missing, skipping abort")
+                .With("Type", transactionType);
         }
     };
 
     scheduleAbort(Transactions_->AsyncTransaction, "Async");
+    scheduleAbort(Transactions_->JournalNbdTransaction, "JournalNbd");
     scheduleAbort(Transactions_->InputTransaction, "Input");
     scheduleAbort(Transactions_->OutputTransaction, "Output");
     scheduleAbort(Transactions_->DebugTransaction, "Debug");
@@ -602,19 +605,19 @@ TFuture<void> TOperation::AbortCommonTransactions()
         });
 }
 
-bool TOperation::AddSecureVaultEntry(const TString& key, const INodePtr& value)
+bool TOperation::AddSecureVaultEntry(const std::string& key, const INodePtr& value)
 {
     YT_VERIFY(State_ == EOperationState::Starting);
 
     if (!SecureVault_) {
-        YT_LOG_DEBUG("Creating empty secure vault due to scheduler request (OperationId: %v)",
-            Id_);
+        YT_TLOG_DEBUG("Creating empty secure vault due to scheduler request")
+            .With("OperationId", Id_);
         SecureVault_ = GetEphemeralNodeFactory()->CreateMap();
     }
 
-    YT_LOG_DEBUG("Adding secure vault entry (OperationId: %v, Key: %v)",
-        Id_,
-        key);
+    YT_TLOG_DEBUG("Adding secure vault entry")
+        .With("OperationId", Id_)
+        .With("Key", key);
     return SecureVault_->AddChild(key, value);
 }
 
@@ -624,7 +627,7 @@ void TOperation::SetTemporaryToken(const std::string& token, const TNodeId& node
     YT_VERIFY(Spec_->IssueTemporaryToken);
     // We allow issuing unused temporary tokens to support enabling this option by default.
     if (!AddSecureVaultEntry(Spec_->TemporaryTokenEnvironmentVariableName, ConvertToNode(token))) {
-        YT_LOG_DEBUG("Not using temporary token as there is an explicit one");
+        YT_TLOG_DEBUG("Not using temporary token as there is an explicit one");
     }
 
     TemporaryTokenNodeId_ = nodeId;
@@ -686,9 +689,21 @@ void ParseSpec(
                 ConvertTo<TSerializableAccessControlList>(aclNode);
             }
         } catch (const std::exception& ex) {
-            YT_LOG_WARNING(ex, "Failed to parse operation ACL from spec, removing it (OperationId: %v)",
-                *operationId);
+            YT_TLOG_WARNING("Failed to parse operation ACL from spec, removing it")
+                .With("OperationId", *operationId)
+                .With(ex);
             specNode->RemoveChild("acl");
+        }
+
+        try {
+            if (auto jobShellsNode = specNode->FindChild("job_shells")) {
+                ConvertTo<std::vector<TJobShellPtr>>(jobShellsNode);
+            }
+        } catch (const std::exception& ex) {
+            YT_TLOG_WARNING("Failed to parse operation job shells from spec, removing them")
+                .With("OperationId", *operationId)
+                .With(ex);
+            specNode->RemoveChild("job_shells");
         }
     }
 
@@ -696,7 +711,7 @@ void ParseSpec(
         preprocessedSpec->Spec = ConvertTo<TOperationSpecBasePtr>(specNode);
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION("Error parsing operation spec")
-            << ex;
+            .With(ex);
     }
 
     if (operationType == EOperationType::Vanilla) {
@@ -741,7 +756,7 @@ IMapNodePtr ConvertSpecStringToNode(
         specNode = ConvertToNode(specString, treeSizeLimit)->AsMap();
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION("Error parsing operation spec string")
-            << ex;
+            .With(ex);
     }
 
     return specNode;
@@ -756,7 +771,7 @@ TBriefVanillaTaskSpecMap GetBriefVanillaTaskSpecs(const IMapNodePtr& specNode)
         vanillaOperationSpec = ConvertTo<TVanillaOperationSpecPtr>(specNode);
     } catch (const std::exception& ex) {
         THROW_ERROR_EXCEPTION("Error parsing vanilla operation spec")
-            << ex;
+            .With(ex);
     }
 
     THashMap<std::string, TBriefVanillaTaskSpec> briefVanillaTaskSpecs;

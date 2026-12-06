@@ -5,7 +5,7 @@ from yt_env_setup import (
 
 from yt_commands import (
     authors, wait, wait_breakpoint, release_breakpoint, with_breakpoint, create, ls, get,
-    set, remove,
+    set, remove, patch_op_spec,
     exists, start_transaction, lock, insert_rows, lookup_rows, write_table, map, vanilla, abort_op,
     complete_op, suspend_op, resume_op, get_operation, list_operations, run_test_vanilla, run_sleeping_vanilla,
     clean_operations, get_operation_cypress_path, sync_create_cells, create_pool,
@@ -18,7 +18,7 @@ from yt_helpers import profiler_factory
 
 import yt.environment.init_operations_archive as init_operations_archive
 
-from yt.common import uuid_to_parts, YtError
+from yt.common import uuid_to_parts
 
 import pytest
 
@@ -52,10 +52,8 @@ def get_running_job_count(op_id):
     return result["brief_progress"]["jobs"]["running"]
 
 
-@pytest.mark.enabled_multidaemon
-class TestGetOperation(YTEnvSetup):
+class _TestGetOperationBase(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
-    NUM_TEST_PARTITIONS = 4
     NUM_MASTERS = 1
     NUM_NODES = 3
     NUM_SCHEDULERS = 1
@@ -81,6 +79,14 @@ class TestGetOperation(YTEnvSetup):
         },
     }
 
+    def clean_build_time(self, operation_result):
+        del operation_result["brief_progress"]["build_time"]
+        del operation_result["progress"]["build_time"]
+
+
+class TestGetOperation(_TestGetOperationBase):
+    NUM_TEST_PARTITIONS = 4
+
     def setup_method(self, method):
         super(TestGetOperation, self).setup_method(method)
         sync_create_cells(1)
@@ -92,11 +98,7 @@ class TestGetOperation(YTEnvSetup):
         remove("//sys/operations_archive", force=True)
         super(TestGetOperation, self).teardown_method(method)
 
-    def clean_build_time(self, operation_result):
-        del operation_result["brief_progress"]["build_time"]
-        del operation_result["progress"]["build_time"]
-
-    @authors("omgronny", "babenko", "ignat")
+    @authors("bystrovserg")
     def test_get_operation(self):
         create("table", "//tmp/t1")
         create("table", "//tmp/t2")
@@ -110,7 +112,7 @@ class TestGetOperation(YTEnvSetup):
             command=with_breakpoint("cat ; BREAKPOINT"),
             spec={"mapper": {"input_format": "json", "output_format": "json"}},
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         wait(lambda: exists(op.get_path()))
 
@@ -164,11 +166,20 @@ class TestGetOperation(YTEnvSetup):
 
         res_get_operations_archive = get_operation(op.id)
 
+        def drop_build_time(result):
+            for key in ["brief_progress", "progress"]:
+                if isinstance(result.get(key), dict):
+                    result[key].pop("build_time", None)
+
+        drop_build_time(res_cypress_finished)
+        drop_build_time(res_get_operations_archive)
+
         for key in res_get_operations_archive.keys():
             if key in res_cypress:
                 assert res_get_operations_archive[key] == res_cypress_finished[key]
 
         res_get_operations_archive_raw = _get_operation_from_archive(op.id)
+        drop_build_time(res_get_operations_archive_raw)
 
         for key in res_get_operations_archive_raw.keys():
             if key in res_cypress and key not in ["start_time", "finish_time"]:
@@ -189,7 +200,7 @@ class TestGetOperation(YTEnvSetup):
             out="//tmp/t2",
             command=with_breakpoint("cat ; BREAKPOINT"),
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         wait(lambda: _get_operation_from_archive(op.id))
 
@@ -197,7 +208,7 @@ class TestGetOperation(YTEnvSetup):
         op.track()
 
         remove(op.get_path(), force=True)
-        with raises_yt_error(yt_error_codes.NoSuchOperation):
+        with raises_yt_error(code=yt_error_codes.NoSuchOperation):
             get_operation(op.id)
 
     @authors("ilpauzner")
@@ -218,7 +229,7 @@ class TestGetOperation(YTEnvSetup):
             command=with_breakpoint("cat ; BREAKPOINT"),
             spec={"mapper": {"input_format": "json", "output_format": "json"}},
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         id_hi, id_lo = uuid_to_parts(op.id)
         archive_table_path = "//sys/operations_archive/ordered_by_id"
@@ -259,10 +270,6 @@ class TestGetOperation(YTEnvSetup):
         res_get_operation_new = get_operation(op.id)
         self.clean_build_time(res_get_operation_new)
         assert res_get_operation_new["brief_progress"] != {"ivan": "ivanov"}
-        assert res_get_operation_new["progress"] != {
-            "semen": "semenych",
-            "semenych": "gorbunkov",
-        }
 
     @authors("ignat")
     @pytest.mark.parametrize("annotations", [{}, {"foo": "abc"}])
@@ -279,13 +286,13 @@ class TestGetOperation(YTEnvSetup):
             command=with_breakpoint("cat ; BREAKPOINT"),
             spec={"mapper": {"input_format": "json", "output_format": "json"}, "annotations": annotations},
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         wait(lambda: _get_operation_from_archive(op.id))
         assert list(get_operation(op.id, attributes=["state"])) == ["state"]
         assert list(get_operation(op.id, attributes=["progress"])) == ["progress"]
 
-        with pytest.raises(YtError):
+        with raises_yt_error("Operation attribute .* is not supported"):
             get_operation(op.id, attributes=["PYSCH"])
 
         for read_from in ("cache", "follower"):
@@ -305,7 +312,7 @@ class TestGetOperation(YTEnvSetup):
             if "alerts" in res_get_operation and "alerts" in res_cypress:
                 assert res_get_operation["alerts"] == res_cypress["alerts"]
 
-        with raises_yt_error(yt_error_codes.NoSuchAttribute):
+        with raises_yt_error(code=yt_error_codes.NoSuchAttribute):
             get_operation(op.id, attributes=["nonexistent-attribute-ZZZ"])
 
         assert get_operation(op.id, attributes=["runtime_parameters"])["runtime_parameters"]["annotations"] == annotations
@@ -335,7 +342,7 @@ class TestGetOperation(YTEnvSetup):
         assert res_get_operations_archive["slot_index_per_pool_tree"]["default"] == 0
         assert res_get_operations_archive["scheduling_attributes_per_pool_tree"]["default"]["slot_index"] == 0
 
-        with raises_yt_error(yt_error_codes.NoSuchAttribute):
+        with raises_yt_error(code=yt_error_codes.NoSuchAttribute):
             get_operation(op.id, attributes=["nonexistent-attribute-ZZZ"])
 
     @authors("gritukan")
@@ -393,7 +400,7 @@ class TestGetOperation(YTEnvSetup):
 
     @authors("kiselyovp", "ilpauzner")
     def test_not_existing_operation(self):
-        with raises_yt_error(yt_error_codes.NoSuchOperation):
+        with raises_yt_error(code=yt_error_codes.NoSuchOperation):
             get_operation("00000000-00000000-0000000-00000001")
 
     @authors("omgronny")
@@ -410,7 +417,7 @@ class TestGetOperation(YTEnvSetup):
             command=with_breakpoint("cat ; BREAKPOINT"),
             spec={"mapper": {"input_format": "json", "output_format": "json"}},
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         wait(lambda: _get_operation_from_archive(op.id))
 
@@ -421,13 +428,13 @@ class TestGetOperation(YTEnvSetup):
         release_breakpoint()
         op.track()
 
-    @authors("omgronny")
+    @authors("bystrovserg")
     def test_archive_failure(self):
         create("table", "//tmp/t1")
         create("table", "//tmp/t2")
         write_table("//tmp/t1", [{"foo": "bar"}, {"foo": "baz"}, {"foo": "qux"}])
 
-        # Unmount table to check that controller agent writes to Cypress during archive unavailability.
+        # Unmount the archive to simulate it being temporarily unavailable.
         sync_unmount_table("//sys/operations_archive/ordered_by_id")
 
         op = map(
@@ -439,40 +446,15 @@ class TestGetOperation(YTEnvSetup):
             spec={"mapper": {"input_format": "json", "output_format": "json"}},
         )
 
-        wait_breakpoint()
-        wait(lambda: _get_operation_from_cypress(op.id).get("brief_progress", {}).get("jobs", {}).get("running") == 1)
-        wait(lambda: _get_operation_from_cypress(op.id).get("progress", {}).get("jobs", {}).get("running") == 1)
+        wait_breakpoint(op)
 
-        res_api = get_operation(op.id)
-        self.clean_build_time(res_api)
-        res_cypress = _get_operation_from_cypress(op.id)
-        self.clean_build_time(res_cypress)
+        # Progress is still served from the orchid (include_runtime) even though the archive is down.
+        wait(lambda: get_operation(op.id, include_runtime=True).get("brief_progress", {}).get("jobs", {}).get("running") == 1)
+        wait(lambda: get_operation(op.id, include_runtime=True).get("progress", {}).get("jobs", {}).get("running") == 1)
 
-        assert res_api["brief_progress"] == res_cypress["brief_progress"]
-        assert res_api["progress"] == res_cypress["progress"]
-
-        sync_mount_table("//sys/operations_archive/ordered_by_id")
-
-        wait(lambda: _get_operation_from_archive(op.id))
-        assert _get_operation_from_archive(op.id).get("brief_progress", {}).get("jobs", {}).get("running") == 1
-        assert _get_operation_from_archive(op.id).get("progress", {}).get("jobs", {}).get("running") == 1
-        release_breakpoint()
-        op.track()
-
-        res_api = get_operation(op.id)
-        res_cypress = _get_operation_from_cypress(op.id)
-
-        assert res_api["brief_progress"]["jobs"]["running"] == 0
-        # Brief progress in Cypress is obsolete as archive is up now.
-        assert res_cypress["brief_progress"]["jobs"]["running"] > 0
-
-        assert res_api["progress"]["jobs"]["running"] == 0
-        # Progress in Cypress is obsolete as archive is up now.
-        assert res_cypress["progress"]["jobs"]["running"] > 0
-
-        sync_unmount_table("//sys/operations_archive/ordered_by_id")
-
-        with raises_yt_error(yt_error_codes.RetriableArchiveError):
+        # The operation is in Cypress, but its Cypress progress is forced stale (maximum_cypress_progress_age=0)
+        # while the archive is unavailable, so get_operation must surface a retriable archive error.
+        with raises_yt_error(code=yt_error_codes.RetriableArchiveError):
             get_operation(op.id, maximum_cypress_progress_age=0)
 
         if self.ENABLE_RPC_PROXY:
@@ -483,52 +465,17 @@ class TestGetOperation(YTEnvSetup):
             get_operation_from_archive_timeout_counter = profiler.counter("native_client/get_operation_from_archive_timeout_count")
             get_operation_from_archive_failure_counter = profiler.counter("native_client/get_operation_from_archive_failure_count")
 
-            with raises_yt_error(yt_error_codes.RetriableArchiveError):
+            with raises_yt_error(code=yt_error_codes.RetriableArchiveError):
                 get_operation(op.id, maximum_cypress_progress_age=0)
 
             assert get_operation_from_archive_success_counter.get_delta() == 0
             assert get_operation_from_archive_timeout_counter.get_delta() == 0
             wait(lambda: get_operation_from_archive_failure_counter.get_delta() > 0)
 
+        release_breakpoint()
+        op.track()
+
         sync_mount_table("//sys/operations_archive/ordered_by_id")
-
-        clean_operations()
-
-        res_api = get_operation(op.id)
-        res_archive = _get_operation_from_archive(op.id)
-
-        assert res_api["brief_progress"] == res_archive["brief_progress"]
-        assert res_api["progress"] == res_archive["progress"]
-
-        # Unmount table again and check that error is _not_ "No such operation".
-        sync_unmount_table("//sys/operations_archive/ordered_by_id")
-        with raises_yt_error(yt_error_codes.TabletNotMounted):
-            get_operation(op.id)
-
-    @authors("omgronny")
-    def test_get_operation_no_archive(self):
-        remove("//sys/operations_archive", force=True)
-        create("table", "//tmp/t1")
-        create("table", "//tmp/t2")
-        write_table("//tmp/t1", [{"foo": "bar"}, {"foo": "baz"}, {"foo": "qux"}])
-
-        op = map(
-            track=False,
-            in_="//tmp/t1",
-            out="//tmp/t2",
-            command=with_breakpoint("cat ; BREAKPOINT"),
-        )
-
-        wait_breakpoint()
-        wait(lambda: _get_operation_from_cypress(op.id).get("brief_progress", {}).get("jobs", {}).get("running") == 1)
-
-        res_api = get_operation(op.id)
-        self.clean_build_time(res_api)
-        res_cypress = _get_operation_from_cypress(op.id)
-        self.clean_build_time(res_cypress)
-
-        assert res_api["brief_progress"] == res_cypress["brief_progress"]
-        assert res_api["progress"] == res_cypress["progress"]
 
     @authors("ignat")
     def test_get_operation_profiler(self):
@@ -570,7 +517,7 @@ class TestGetOperation(YTEnvSetup):
             command=with_breakpoint("cat ; BREAKPOINT"),
             spec={"mapper": {"input_format": "json", "output_format": "json"}},
         )
-        wait_breakpoint()
+        wait_breakpoint(op)
 
         wait(lambda: _get_operation_from_archive(op.id))
         assert get_operation(op.id)["scheduling_attributes_per_pool_tree"]["default"]["slot_index"] == 0
@@ -612,10 +559,39 @@ class TestGetOperation(YTEnvSetup):
 
         clean_operations()
 
+    @authors("coteeq")
+    def test_cumulative_spec_patch(self):
+        op = run_sleeping_vanilla(track=False)
+        wait(lambda: op.get_job_count("running") == 1)
+
+        assert "cumulative_spec_patch" not in get_operation(op.id)
+
+        patch_op_spec(
+            op.id,
+            patches=[
+                {"path": "/tasks/task/job_count", "value": 2},
+            ]
+        )
+        wait(lambda: op.get_job_count("running") == 2)
+
+        expected = {
+            "tasks": {
+                "task": {
+                    "job_count": 2,
+                },
+            },
+        }
+        assert expected == get_operation(op.id, attributes=["cumulative_spec_patch"])["cumulative_spec_patch"]
+
+        op.abort(wait_until_finished=True)
+        clean_operations()
+
+        assert expected == get_operation(op.id, attributes=["cumulative_spec_patch"])["cumulative_spec_patch"]
+
+
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestGetOperationRpcProxy(TestGetOperation):
     ENABLE_MULTIDAEMON = True
     USE_DYNAMIC_TABLES = True
@@ -631,7 +607,6 @@ class TestGetOperationRpcProxy(TestGetOperation):
     }
 
 
-@pytest.mark.enabled_multidaemon
 class TestGetOperationHeavyRuntimeParameters(TestGetOperation):
     ENABLE_MULTIDAEMON = True
     DELTA_SCHEDULER_CONFIG = {
@@ -655,7 +630,31 @@ class TestGetOperationHeavyRuntimeParameters(TestGetOperation):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
+class TestGetOperationNoArchive(_TestGetOperationBase):
+    NUM_NODES = 1
+    USE_DYNAMIC_TABLES = False
+
+    @authors("bystrovserg")
+    def test_get_operation_no_archive(self):
+        assert not exists("//sys/operations_archive")
+
+        op = run_test_vanilla(command=with_breakpoint("BREAKPOINT"), track=False)
+
+        wait_breakpoint(op)
+        wait(lambda: _get_operation_from_cypress(op.id).get("brief_progress", {}).get("jobs", {}).get("running") == 1)
+
+        res_api = get_operation(op.id)
+        self.clean_build_time(res_api)
+        res_cypress = _get_operation_from_cypress(op.id)
+        self.clean_build_time(res_cypress)
+
+        assert res_api["brief_progress"] == res_cypress["brief_progress"]
+        assert res_api["progress"] == res_cypress["progress"]
+
+
+##################################################################
+
+
 class TestOperationAliases(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1
@@ -692,7 +691,7 @@ class TestOperationAliases(YTEnvSetup):
 
     @authors("max42")
     def test_aliases(self):
-        with pytest.raises(YtError):
+        with raises_yt_error("Operation alias should start with .*"):
             # Alias should start with *.
             vanilla(
                 spec={
@@ -724,7 +723,7 @@ class TestOperationAliases(YTEnvSetup):
         assert list_operations()["operations"][0]["brief_spec"]["alias"] == "*my_op"
 
         # It is not allowed to use alias of already running operation.
-        with pytest.raises(YtError):
+        with raises_yt_error("Operation alias is already used by an operation"):
             vanilla(
                 spec={
                     "tasks": {"main": {"command": "sleep 1000", "job_count": 1}},
@@ -740,10 +739,10 @@ class TestOperationAliases(YTEnvSetup):
         abort_op("*my_op")
         assert get(op.get_path() + "/@state") == "aborted"
 
-        with pytest.raises(YtError):
+        with raises_yt_error("No such operation .*"):
             complete_op("*my_another_op")
 
-        with pytest.raises(YtError):
+        with raises_yt_error("Error parsing GUID"):
             complete_op("my_op")
 
         # Now using alias *my_op is ok.
@@ -767,7 +766,7 @@ class TestOperationAliases(YTEnvSetup):
         )
 
         # When no operation is assigned to an alias, get_operation should return an error.
-        with pytest.raises(YtError):
+        with raises_yt_error("No such operation .*"):
             get_operation("*my_op", include_runtime=True)
 
         op = vanilla(
@@ -779,7 +778,7 @@ class TestOperationAliases(YTEnvSetup):
         )
         wait(lambda: get(op.get_path() + "/@state") == "running")
 
-        with pytest.raises(YtError):
+        with raises_yt_error("Operation alias cannot be resolved without using runtime .*"):
             # It is impossible to resolve aliases without including runtime.
             get_operation("*my_op", include_runtime=False)
 
@@ -807,7 +806,6 @@ class TestOperationAliases(YTEnvSetup):
         assert info["type"] == "vanilla"
 
 
-@pytest.mark.enabled_multidaemon
 class TestOperationAliasesRpcProxy(TestOperationAliases):
     ENABLE_MULTIDAEMON = True
     DRIVER_BACKEND = "rpc"

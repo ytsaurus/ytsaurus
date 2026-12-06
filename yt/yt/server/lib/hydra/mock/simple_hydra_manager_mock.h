@@ -33,6 +33,7 @@ public:
     TSnapshot SaveSnapshot();
     void LoadSnapshot(const TSnapshot& snapshot);
     void SaveLoad();
+    void FireStopLeading();
 
     // ISimpleHydraManager overrides.
 
@@ -44,8 +45,9 @@ public:
     TCancelableContextPtr GetAutomatonCancelableContext() const override;
     TEpochId GetAutomatonEpochId() const override;
     int GetAutomatonTerm() const override;
-    TFuture<void> Reconfigure(TDynamicDistributedHydraManagerConfigPtr config) override;
+    void Reconfigure(TDynamicDistributedHydraManagerConfigPtr config) override;
     NLogging::ELogLevel GetMutationHandlerFailureLogLevel(TStringBuf mutationType) const override;
+    NLogging::ELogLevel GetUnknownAutomatonPartsLogLevel() const override;
     bool IsEnteringReadOnlyMode() const override;
 
     // NB: Semantics for these signals is not properly reproduced. Only the
@@ -78,6 +80,7 @@ private:
     void DoApplyUpTo(int sequenceNumber);
     TSnapshot DoSaveSnapshot();
     void DoLoadSnapshot(const TSnapshot& snapshot);
+    void DoFireStopLeading();
 };
 
 DEFINE_REFCOUNTED_TYPE(TSimpleHydraManagerMock)

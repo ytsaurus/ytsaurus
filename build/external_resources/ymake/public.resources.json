@@ -1,19 +1,19 @@
 {
     "by_platform": {
         "darwin": {
-            "uri": "sbr:11691374246"
+            "uri": "sbr:14405044113"
         },
         "darwin-arm64": {
-            "uri": "sbr:11691372463"
+            "uri": "sbr:14405043639"
         },
         "linux": {
-            "uri": "sbr:11691377664"
+            "uri": "sbr:14405044956"
         },
         "linux-aarch64": {
-            "uri": "sbr:11691370521"
+            "uri": "sbr:14405043240"
         },
         "win32": {
-            "uri": "sbr:11691376078"
+            "uri": "sbr:14405044499"
         }
     }
 }

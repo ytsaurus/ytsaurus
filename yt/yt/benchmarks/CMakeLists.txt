@@ -13,7 +13,6 @@
 # changes in this file.
 
 add_subdirectory(action_queue)
-add_subdirectory(bus)
 add_subdirectory(future)
 add_subdirectory(context_switch)
 add_subdirectory(exceptions)
@@ -29,6 +28,7 @@ add_subdirectory(mpsc_sharded_queue)
 add_subdirectory(proto)
 add_subdirectory(rng)
 add_subdirectory(rpc)
+add_subdirectory(row_io)
 add_subdirectory(sendfile)
 add_subdirectory(skiff)
 add_subdirectory(versioned_block_format)

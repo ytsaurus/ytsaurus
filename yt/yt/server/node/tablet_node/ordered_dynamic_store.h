@@ -29,7 +29,7 @@ public:
     //! Returns the reader to be used during store serialization.
     NTableClient::ISchemafulUnversionedReaderPtr CreateSnapshotReader();
 
-    TOrderedDynamicRow WriteRow(
+    void WriteRow(
         NTableClient::TUnversionedRow row,
         TWriteContext* context);
 
@@ -95,7 +95,7 @@ private:
     void OnSetRemoved() override;
 
     void AllocateCurrentSegment(int index);
-    void OnDynamicMemoryUsageUpdated();
+    void OnDynamicMemoryUsageUpdated() override;
 
     void CommitRow(TOrderedDynamicRow row);
     void LoadRow(NTableClient::TUnversionedRow row);
@@ -106,7 +106,8 @@ private:
         i64 upperRowIndex,
         NTransactionClient::TTimestamp timestamp,
         const std::optional<NTableClient::TColumnFilter>& columnFilter,
-        NTableClient::EInitialQueryKind initialQueryKind);
+        NTableClient::EInitialQueryKind initialQueryKind,
+        IMemoryUsageTrackerPtr memoryUsageTracker);
 };
 
 DEFINE_REFCOUNTED_TYPE(TOrderedDynamicStore)

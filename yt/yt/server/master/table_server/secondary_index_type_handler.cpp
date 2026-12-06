@@ -65,43 +65,7 @@ public:
         TObjectId hintId,
         IAttributeDictionary* attributes) override
     {
-        auto kind = attributes->GetAndRemove<ESecondaryIndexKind>(
-            EInternedAttributeKey::Kind.Unintern(),
-            ESecondaryIndexKind::FullSync);
-        auto tableId = attributes->GetAndRemove<TTableId>(EInternedAttributeKey::TableId.Unintern());
-        auto indexTableId = attributes->GetAndRemove<TTableId>(EInternedAttributeKey::IndexTableId.Unintern());
-        auto predicate = attributes->FindAndRemove<std::string>(EInternedAttributeKey::Predicate.Unintern());
-
-        auto getUnfoldedColumns = [&] {
-            if (auto unfoldedColumn = attributes->FindAndRemove<std::string>("unfolded_column")) {
-                attributes->Remove("unfolded_table_column");
-                attributes->Remove("unfolded_index_column");
-                return TUnfoldedColumns{
-                    .TableColumn = *unfoldedColumn,
-                    .IndexColumn = *unfoldedColumn,
-                };
-            } else {
-                return TUnfoldedColumns{
-                    .TableColumn = attributes->GetAndRemove<std::string>("unfolded_table_column"),
-                    .IndexColumn = attributes->GetAndRemove<std::string>("unfolded_index_column"),
-                };
-            }
-        };
-        auto unfoldedColumns = kind == ESecondaryIndexKind::Unfolding
-            ? std::optional(getUnfoldedColumns())
-            : std::nullopt;
-
-        auto evaluatedColumns = attributes->FindAndRemove<TTableSchemaPtr>(
-            EInternedAttributeKey::EvaluatedColumnsSchema.Unintern());
-
-        return Bootstrap_->GetTableManager()->CreateSecondaryIndex(
-            hintId,
-            kind,
-            tableId,
-            indexTableId,
-            std::move(predicate),
-            std::move(unfoldedColumns),
-            std::move(evaluatedColumns));
+        return Bootstrap_->GetTableManager()->ValidateAndCreateSecondaryIndex(hintId, attributes);
     }
 
 private:
@@ -113,16 +77,16 @@ private:
         auto* table = tableManager->FindTableNode(secondaryIndex->GetTableId());
         auto* indexTable = tableManager->FindTableNode(secondaryIndex->GetIndexTableId());
         if (table) {
-            YT_LOG_DEBUG("Drop index links from table due to index removal (IndexId: %v, TableId: %v)",
-                secondaryIndex->GetId(),
-                secondaryIndex->GetTableId());
+            YT_TLOG_DEBUG("Drop index links from table due to index removal")
+                .With("IndexId", secondaryIndex->GetId())
+                .With("TableId", secondaryIndex->GetTableId());
             EraseOrCrash(table->MutableSecondaryIndices(), secondaryIndex);
             secondaryIndex->SetTableId({});
         }
         if (indexTable) {
-            YT_LOG_DEBUG("Drop index links from index table due to index removal (IndexId: %v, TableId: %v)",
-                secondaryIndex->GetId(),
-                secondaryIndex->GetIndexTableId());
+            YT_TLOG_DEBUG("Drop index links from index table due to index removal")
+                .With("IndexId", secondaryIndex->GetId())
+                .With("TableId", secondaryIndex->GetIndexTableId());
             indexTable->SetIndexTo(nullptr);
             secondaryIndex->SetIndexTableId({});
         }
@@ -135,12 +99,9 @@ private:
         return CreateSecondaryIndexProxy(Bootstrap_, &Metadata_, secondaryIndex);
     }
 
-    TCellTagList DoGetReplicationCellTags(const TSecondaryIndex* secondaryIndex) override
+    TCellTagSet DoGetReplicationCellTags(const TSecondaryIndex* secondaryIndex) override
     {
-        auto cellTag = secondaryIndex->GetExternalCellTag();
-        return cellTag == NObjectClient::NotReplicatedCellTagSentinel
-            ? TCellTagList{}
-            : TCellTagList{cellTag};
+        return secondaryIndex->ExternalCellTags();
     }
 
     TAccessControlDescriptor* DoFindAcd(TSecondaryIndex* secondaryIndex) override

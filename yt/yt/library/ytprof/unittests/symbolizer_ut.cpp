@@ -72,7 +72,6 @@ TEST(TSymbolizeTest, FillLinesAndFunctions)
         << "function name is " << name;
 }
 
-
 TEST(TSymbolizeTest, GetBuildId)
 {
     if (!IsProfileBuild()) {
@@ -86,7 +85,7 @@ TEST(TSymbolizeTest, GetBuildId)
     ASSERT_NE(*buildId, std::string{""});
 }
 
-TEST(TBuildInfoTest, Test)
+TEST(TBuildInfoTest, GetDefault)
 {
     if (!IsProfileBuild()) {
         GTEST_SKIP();

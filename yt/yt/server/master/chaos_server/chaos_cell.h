@@ -19,11 +19,11 @@
 
 #include <yt/yt/client/node_tracker_client/node_directory.h>
 
-#include <yt/yt/core/misc/property.h>
-
 #include <yt/yt/core/yson/public.h>
 
 #include <library/cpp/yt/compact_containers/compact_flat_map.h>
+
+#include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NChaosServer {
 
@@ -40,9 +40,6 @@ public:
 
 public:
     using TCellBase::TCellBase;
-
-    void Save(NCellMaster::TSaveContext& context) const override;
-    void Load(NCellMaster::TLoadContext& context) override;
 
     NHiveClient::TCellDescriptor GetDescriptor() const override;
     int GetDescriptorConfigVersion() const override;
@@ -61,6 +58,8 @@ private:
     int CumulativeAlienConfigVersion_ = 0;
 
     bool IsAlienCell() const;
+
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TChaosCell, 0xd4b5a7a1);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TChaosCell)

@@ -7,7 +7,8 @@ from .test_replicated_dynamic_tables import (
 from yt_env_setup import parametrize_external
 from yt_commands import (
     authors, wait, get, generate_uuid,
-    sync_mount_table, sync_unmount_table, create_table_replica, sync_enable_table_replica, sync_disable_table_replica,
+    sync_mount_table, sync_unmount_table, create_table_replica,
+    sync_enable_table_replica, sync_disable_table_replica, sync_alter_table_replica_mode,
     insert_rows, select_rows, remove, generate_timestamp, sync_unfreeze_table)
 
 from flaky import flaky
@@ -18,7 +19,6 @@ from time import sleep, time
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestReplicatedDynamicTablesProfiling(TestReplicatedDynamicTablesBase):
     ENABLE_MULTIDAEMON = True
 
@@ -134,14 +134,56 @@ class TestReplicatedDynamicTablesProfiling(TestReplicatedDynamicTablesBase):
         assert get_lag_time() == 0
 
     @authors("ifsmirnov")
+    def test_replica_count(self):
+        table_path = f"//tmp/{generate_uuid()}"
+        self._create_cells()
+
+        self._create_replicated_table(
+            table_path,
+            self.SIMPLE_SCHEMA_SORTED,
+            enable_profiling=True,
+            dynamic_store_auto_flush_period=None,
+        )
+
+        create_table_replica(
+            table_path,
+            self.REPLICA_CLUSTER_NAME,
+            "//tmp/sync_replica",
+            attributes={"mode": "sync"})
+        async_replica_id = create_table_replica(
+            table_path,
+            self.REPLICA_CLUSTER_NAME,
+            "//tmp/async_replica",
+            attributes={"mode": "async"})
+
+        tablet_profiling = self._get_table_profiling(table_path)
+
+        def get_replica_count(mode):
+            tags = {
+                "table_path": table_path,
+                "replica_cluster": self.REPLICA_CLUSTER_NAME,
+                "mode": mode,
+            }
+            if not tablet_profiling.has_projections_with_tags("replica/replica_count", tags):
+                return None
+            return tablet_profiling.get_counter("replica/replica_count", tags=tags)
+
+        wait(lambda: [get_replica_count("sync"), get_replica_count("async")] == [1, 1])
+
+        sync_alter_table_replica_mode(async_replica_id, "sync")
+
+        wait(lambda: [get_replica_count("sync"), get_replica_count("async")] == [2, 0])
+
+    @authors("ifsmirnov")
     @flaky(max_runs=5)
     @pytest.mark.parametrize("with_lag", [True, False])
     @pytest.mark.parametrize("offset_mode", ["row_index", "timestamp"])
     def test_new_replica_lag(self, offset_mode, with_lag):
+        table_path = f"//tmp/{generate_uuid()}"
         self._create_cells()
-        self._create_replicated_table("//tmp/t", schema=self.SIMPLE_SCHEMA_SORTED)
+        self._create_replicated_table(table_path, schema=self.SIMPLE_SCHEMA_SORTED)
 
-        tablet_profiling = self._get_table_profiling("//tmp/t")
+        tablet_profiling = self._get_table_profiling(table_path)
 
         replica_tags = {
             "replica_cluster": self.REPLICA_CLUSTER_NAME,
@@ -151,14 +193,14 @@ class TestReplicatedDynamicTablesProfiling(TestReplicatedDynamicTablesBase):
             return tablet_profiling.get_counter("replica/lag_time", tags=replica_tags)
 
         first_replica_id = create_table_replica(
-            "//tmp/t",
+            table_path,
             self.REPLICA_CLUSTER_NAME,
             "//tmp/r1",
             attributes={"mode": "async"})
         sync_enable_table_replica(first_replica_id)
         self._create_replica_table("//tmp/r1", first_replica_id, schema=self.SIMPLE_SCHEMA_SORTED)
 
-        insert_rows("//tmp/t", [{"key": 1, "value1": "foo"}], require_sync_replica=False)
+        insert_rows(table_path, [{"key": 1, "value1": "foo"}], require_sync_replica=False)
 
         # Sleep before inserting next rows to verify that lag will be computed
         # correctly after delay between consequent writes.
@@ -173,10 +215,10 @@ class TestReplicatedDynamicTablesProfiling(TestReplicatedDynamicTablesBase):
             attributes["start_replication_timestamp"] = generate_timestamp()
 
         if with_lag:
-            insert_rows("//tmp/t", [{"key": 1, "value1": "foo"}], require_sync_replica=False)
+            insert_rows(table_path, [{"key": 1, "value1": "foo"}], require_sync_replica=False)
 
         second_replica_id = create_table_replica(
-            "//tmp/t",
+            table_path,
             self.REPLICA_CLUSTER_NAME,
             "//tmp/r2",
             attributes=attributes)
@@ -262,7 +304,6 @@ class TestReplicatedDynamicTablesProfiling(TestReplicatedDynamicTablesBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestReplicatedDynamicTablesProfilingMulticell(TestReplicatedDynamicTablesProfiling):
     ENABLE_MULTIDAEMON = True
     NUM_SECONDARY_MASTER_CELLS = 2

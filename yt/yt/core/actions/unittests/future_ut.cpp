@@ -7,7 +7,9 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/context_switch.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
+#include <yt/yt/core/concurrency/suspendable_invoker.h>
 
+#include <yt/yt/core/misc/finally.h>
 #include <yt/yt/core/misc/ref_counted_tracker.h>
 #include <yt/yt/core/misc/mpsc_stack.h>
 
@@ -895,7 +897,7 @@ TEST_F(TFutureTest, ApplyIntToFutureInt)
     EXPECT_EQ(42, target.GetOrCrash().Value());
 }
 
-TEST_F(TFutureTest, TestCancelDelayed)
+TEST_F(TFutureTest, CancelDelayed)
 {
     auto future = NConcurrency::TDelayedExecutor::MakeDelayed(TDuration::Seconds(10));
     future.Cancel(TError("Canceled"));
@@ -1098,6 +1100,207 @@ TEST_F(TFutureTest, AnyCombiner1)
         future
     };
     EXPECT_EQ(future, AnySucceeded(futures));
+}
+
+TEST_F(TFutureTest, AnySetMatchingCombiner)
+{
+    auto p1 = NewPromise<int>();
+    auto p2 = NewPromise<int>();
+    auto p3 = NewPromise<int>();
+    std::vector<TFuture<int>> futures{
+        p1.ToFuture(),
+        p2.ToFuture(),
+        p3.ToFuture(),
+    };
+
+    auto f = AnySetMatching(
+        futures,
+        [] (const TErrorOr<int>& result) noexcept {
+            return result.IsOK() && result.Value() % 2 == 0;
+        });
+
+    p1.Set(1);
+    EXPECT_FALSE(f.IsSet());
+    p2.Set(TError("oops"));
+    EXPECT_FALSE(f.IsSet());
+    p3.Set(4);
+
+    auto resultOrError = f.GetOrCrash();
+    EXPECT_TRUE(resultOrError.IsOK());
+    const auto& result = resultOrError.Value();
+    ASSERT_TRUE(result.MatchingIndex);
+    EXPECT_EQ(2, *result.MatchingIndex);
+    ASSERT_EQ(3, std::ssize(result.Results));
+    ASSERT_TRUE(result.Results[2]);
+    EXPECT_TRUE(result.Results[2]->IsOK());
+    EXPECT_EQ(4, result.Results[2]->Value());
+}
+
+TEST_F(TFutureTest, AnySetMatchingCombinerCopiesPredicate)
+{
+    struct TThresholdPredicate
+    {
+        int Threshold;
+
+        bool operator()(const TErrorOr<int>& result) const noexcept
+        {
+            return result.IsOK() && result.Value() >= Threshold;
+        }
+    };
+
+    auto p1 = NewPromise<int>();
+    auto p2 = NewPromise<int>();
+    std::vector<TFuture<int>> futures{
+        p1.ToFuture(),
+        p2.ToFuture(),
+    };
+
+    TThresholdPredicate predicate{10};
+    auto f = AnySetMatching(futures, predicate);
+    predicate.Threshold = 0;
+
+    p1.Set(5);
+    EXPECT_FALSE(f.IsSet());
+    p2.Set(11);
+
+    auto resultOrError = f.GetOrCrash();
+    EXPECT_TRUE(resultOrError.IsOK());
+    const auto& result = resultOrError.Value();
+    ASSERT_TRUE(result.MatchingIndex);
+    EXPECT_EQ(1, *result.MatchingIndex);
+}
+
+TEST_F(TFutureTest, AnySetMatchingCombinerAllRejected)
+{
+    auto p1 = NewPromise<int>();
+    auto p2 = NewPromise<int>();
+    std::vector<TFuture<int>> futures{
+        p1.ToFuture(),
+        p2.ToFuture(),
+    };
+
+    auto f = AnySetMatching(
+        futures,
+        [] (const TErrorOr<int>& result) noexcept {
+            return result.IsOK() && result.Value() > 10;
+        });
+
+    p2.Set(TError("oops"));
+    EXPECT_FALSE(f.IsSet());
+    p1.Set(7);
+
+    auto resultOrError = f.GetOrCrash();
+    EXPECT_TRUE(resultOrError.IsOK());
+    const auto& result = resultOrError.Value();
+    EXPECT_FALSE(result.MatchingIndex);
+    ASSERT_EQ(2, std::ssize(result.Results));
+    ASSERT_TRUE(result.Results[0]);
+    EXPECT_TRUE(result.Results[0]->IsOK());
+    EXPECT_EQ(7, result.Results[0]->Value());
+    ASSERT_TRUE(result.Results[1]);
+    EXPECT_FALSE(result.Results[1]->IsOK());
+}
+
+TEST_F(TFutureTest, AnySetMatchingCombinerSuccessShortcut)
+{
+    auto p1 = NewPromise<int>();
+    auto p2 = NewPromise<int>();
+    std::vector<TFuture<int>> futures{
+        p1.ToFuture(),
+        p2.ToFuture(),
+    };
+
+    auto f = AnySetMatching(
+        futures,
+        [] (const TErrorOr<int>& result) noexcept {
+            return result.IsOK();
+        });
+
+    p1.Set(1);
+    auto resultOrError = f.GetOrCrash();
+    EXPECT_TRUE(resultOrError.IsOK());
+    EXPECT_TRUE(resultOrError.Value().MatchingIndex);
+    EXPECT_TRUE(p2.IsCanceled());
+}
+
+TEST_F(TFutureTest, AnySetMatchingCombinerEmpty)
+{
+    std::vector<TFuture<int>> futures;
+    auto resultOrError = AnySetMatching(
+        futures,
+        [] (const TErrorOr<int>&) noexcept {
+            return true;
+        }).GetOrCrash();
+    EXPECT_FALSE(resultOrError.IsOK());
+    EXPECT_EQ(NYT::EErrorCode::FutureCombinerFailure, resultOrError.GetCode());
+}
+
+TEST_F(TFutureTest, AnySetMatchingCombinerAlreadySet)
+{
+    auto p1 = NewPromise<int>();
+    auto p2 = NewPromise<int>();
+    p1.Set(7);
+    std::vector<TFuture<int>> futures{
+        p1.ToFuture(),
+        p2.ToFuture(),
+    };
+
+    auto f = AnySetMatching(
+        futures,
+        [] (const TErrorOr<int>& result) noexcept {
+            return result.IsOK() && result.Value() > 5;
+        });
+
+    auto resultOrError = f.GetOrCrash();
+    EXPECT_TRUE(resultOrError.IsOK());
+    const auto& result = resultOrError.Value();
+    ASSERT_TRUE(result.MatchingIndex);
+    EXPECT_EQ(0, *result.MatchingIndex);
+    EXPECT_TRUE(p2.IsCanceled());
+}
+
+TEST_F(TFutureTest, AnySetMatchingCombinerDontCancelOnShortcut)
+{
+    auto p1 = NewPromise<int>();
+    auto p2 = NewPromise<int>();
+    std::vector<TFuture<int>> futures{
+        p1.ToFuture(),
+        p2.ToFuture(),
+    };
+
+    auto f = AnySetMatching(
+        futures,
+        [] (const TErrorOr<int>& result) noexcept {
+            return result.IsOK();
+        },
+        TFutureCombinerOptions{.CancelInputOnShortcut = false});
+
+    p1.Set(1);
+    EXPECT_TRUE(f.IsSet());
+    EXPECT_FALSE(p2.IsCanceled());
+}
+
+TEST_F(TFutureTest, AnySetMatchingCombinerDontPropagateCancelation)
+{
+    auto p1 = NewPromise<int>();
+    auto p2 = NewPromise<int>();
+    std::vector<TFuture<int>> futures{
+        p1.ToFuture(),
+        p2.ToFuture(),
+    };
+
+    auto f = AnySetMatching(
+        futures,
+        [] (const TErrorOr<int>& result) noexcept {
+            return result.IsOK();
+        },
+        TFutureCombinerOptions{.PropagateCancelationToInput = false});
+
+    EXPECT_FALSE(p1.IsCanceled());
+    EXPECT_FALSE(p2.IsCanceled());
+    f.Cancel(TError("oops"));
+    EXPECT_FALSE(p1.IsCanceled());
+    EXPECT_FALSE(p2.IsCanceled());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1646,9 +1849,9 @@ TEST_F(TFutureTest, WithDeadlineOnSet)
     auto p = NewPromise<void>();
     p.Set();
     auto f1 = p.ToFuture();
-    auto f2 = f1.WithDeadline(TInstant::Now());
+    auto f2 = f1.WithDeadline(TInstant::Zero());
     EXPECT_TRUE(f1.GetOrCrash().IsOK());
-    EXPECT_TRUE(f2.GetOrCrash().IsOK());
+    EXPECT_EQ(NYT::EErrorCode::Timeout, f2.GetOrCrash().GetCode());
 }
 
 TEST_F(TFutureTest, WithDeadlineFail)
@@ -1659,6 +1862,102 @@ TEST_F(TFutureTest, WithDeadlineFail)
     auto f2 = f1.WithDeadline(deadline);
     EXPECT_EQ(NYT::EErrorCode::Timeout, f2.BlockingGet().GetCode());
     EXPECT_EQ(deadline, f2.BlockingGet().Attributes().Get<TInstant>("deadline"));
+}
+
+TEST_F(TFutureTest, WithDeadlineOnSetValue)
+{
+    auto future = MakeFuture(42);
+    auto deadline = TInstant::Zero();
+    auto result = future.WithDeadline(deadline);
+
+    EXPECT_EQ(NYT::EErrorCode::Timeout, result.GetOrCrash().GetCode());
+    EXPECT_EQ(deadline, result.GetOrCrash().Attributes().Get<TInstant>("deadline"));
+    EXPECT_EQ(42, future.GetOrCrash().ValueOrThrow());
+}
+
+TEST_F(TFutureTest, WithDeadlineWithError)
+{
+    auto deadline = TInstant::Zero();
+    auto result = OKFuture.WithDeadline(deadline, {
+        .Error = TError("Update timed out"),
+    });
+
+    const auto& error = result.GetOrCrash();
+    EXPECT_EQ("Update timed out", error.GetMessage());
+    ASSERT_EQ(1u, error.InnerErrors().size());
+    EXPECT_EQ(NYT::EErrorCode::Timeout, error.InnerErrors()[0].GetCode());
+    EXPECT_EQ(deadline, error.InnerErrors()[0].Attributes().Get<TInstant>("deadline"));
+}
+
+TEST_F(TFutureTest, WithDeadlineBeforeExpiry)
+{
+    auto future = MakeFuture(42);
+    auto result = future.WithDeadline(TInstant::Max());
+    EXPECT_EQ(future, result);
+    EXPECT_EQ(42, result.GetOrCrash().ValueOrThrow());
+}
+
+TEST_F(TFutureTest, WithDeadlinePreservesCompletedError)
+{
+    auto future = MakeFuture<int>(TError("Read failed").With("chunk_id", 42));
+    auto result = future.WithDeadline(TInstant::Zero(), {
+        .Error = TError("Read timed out"),
+    });
+
+    EXPECT_EQ(future, result);
+    EXPECT_EQ("Read failed", result.GetOrCrash().GetMessage());
+    EXPECT_EQ(42, result.GetOrCrash().Attributes().Get<int>("chunk_id"));
+}
+
+TEST_F(TFutureTest, WithDeadlineCancelsSynchronously)
+{
+    auto callerThreadId = std::this_thread::get_id();
+    auto promise = NewPromise<int>();
+    auto canceled = NewPromise<std::thread::id>();
+    promise.OnCanceled(BIND([canceled] (const TError& error) {
+        EXPECT_EQ(NYT::EErrorCode::Timeout, error.GetCode());
+        canceled.Set(std::this_thread::get_id());
+    }));
+
+    auto result = promise.ToFuture().WithDeadline(TInstant::Zero());
+    ASSERT_TRUE(result.IsSet());
+    EXPECT_EQ(NYT::EErrorCode::Timeout, result.GetOrCrash().GetCode());
+    EXPECT_TRUE(canceled.ToFuture().IsSet());
+
+    ASSERT_TRUE(canceled.ToFuture().BlockingWait(TDuration::Seconds(10)));
+    EXPECT_EQ(callerThreadId, canceled.GetOrCrash().ValueOrThrow());
+    EXPECT_TRUE(promise.IsCanceled());
+    promise.Set(42);
+    EXPECT_EQ(NYT::EErrorCode::Timeout, result.GetOrCrash().GetCode());
+}
+
+TEST_F(TFutureTest, WithDeadlineCancelsInInvoker)
+{
+    auto queue = New<TActionQueue>();
+    auto invoker = CreateSuspendableInvoker(queue->GetInvoker());
+    WaitUntilSet(invoker->Suspend());
+
+    auto promise = NewPromise<int>();
+    auto canceled = NewPromise<void>();
+    promise.OnCanceled(BIND([canceled, invoker] (const TError& error) {
+        EXPECT_EQ(NYT::EErrorCode::Timeout, error.GetCode());
+        EXPECT_EQ(invoker.Get(), GetCurrentInvoker());
+        canceled.Set();
+    }));
+
+    auto result = promise.ToFuture().WithDeadline(TInstant::Zero(), {
+        .Invoker = invoker,
+    });
+    ASSERT_TRUE(result.IsSet());
+    EXPECT_EQ(NYT::EErrorCode::Timeout, result.GetOrCrash().GetCode());
+    EXPECT_FALSE(promise.IsCanceled());
+    EXPECT_FALSE(canceled.ToFuture().IsSet());
+
+    invoker->Resume();
+    ASSERT_TRUE(canceled.ToFuture().BlockingWait(TDuration::Seconds(10)));
+    EXPECT_TRUE(promise.IsCanceled());
+    promise.Set(42);
+    EXPECT_EQ(NYT::EErrorCode::Timeout, result.GetOrCrash().GetCode());
 }
 
 TEST_F(TFutureTest, WithTimeoutSuccess)
@@ -1781,7 +2080,7 @@ TEST_F(TFutureTest, OnCanceledResult)
     }
 }
 
-TString OnCallResult(const TErrorOr<int>& /*callResult*/)
+std::string OnCallResult(const TErrorOr<int>& /*callResult*/)
 {
     THROW_ERROR_EXCEPTION("Call failed");
 }
@@ -2008,12 +2307,12 @@ TEST_F(TFutureTest, ErrorFromException)
     });
 
     static auto getAttribute = [] (const TError& error) {
-        return error.Attributes().Get<TString>("test_attribute", "");
+        return error.Attributes().Get<std::string>("test_attribute", "");
     };
 
     TError::RegisterFromExceptionEnricher([](TError* error, const std::exception&) {
         if (testFromExceptionEnricherEnabled) {
-            *error <<= TErrorAttribute("test_attribute", getAttribute(*error) + "X");
+            error->Add("test_attribute", getAttribute(*error) + "X");
         }
     });
 
@@ -2208,7 +2507,23 @@ TEST_F(TFutureTest, UniqueFutureGetOrCrashOnUnset)
     EXPECT_DEATH({ auto _ = future.GetOrCrash(); }, "IsSet");
 }
 
+TEST_F(TFutureTest, ApplyError)
+{
+    auto cb = BIND([] { return TError{}; });
 
+    EXPECT_TRUE(
+        OKFuture
+            .Apply(cb)
+            .GetOrCrash()
+            .IsOK());
+
+    EXPECT_TRUE(
+        OKFuture
+            .AsUnique()
+            .Apply(cb)
+            .GetOrCrash()
+            .IsOK());
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

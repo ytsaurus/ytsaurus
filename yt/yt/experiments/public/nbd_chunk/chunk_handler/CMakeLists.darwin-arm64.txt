@@ -18,9 +18,10 @@ add_executable(chunk_handler)
 target_link_libraries(chunk_handler PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   yt-yt-core
   server-lib-nbd
+  lib-nbd-chunk
   yt-library-program
   yt-yt-ytlib
 )

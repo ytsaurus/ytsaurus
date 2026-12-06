@@ -27,7 +27,6 @@ struct TFilterInfo
     //! Filter actions to execute.
     DB::ExpressionActionsPtr Actions;
     //! The name of the column that is used as a filter.
-    //! The column type is either `UInt8` or `Nullable(UInt8)`.
     std::string FilterColumnName;
     //! If |true|, the filter column is not needed for the following steps and can be removed.
     bool RemoveFilterColumn = false;
@@ -84,9 +83,9 @@ TReadPlanWithFilterPtr ExtractPrewhereOnlyReadPlan(const TReadPlanWithFilterPtr&
 
 ////////////////////////////////////////////////////////////////////////////////
 
-DB::Block DeriveHeaderBlockFromReadPlan(const TReadPlanWithFilterPtr& readPlan,  const TCompositeSettingsPtr& settings);
+DB::Block DeriveHeaderBlockFromReadPlan(const TReadPlanWithFilterPtr& readPlan,  const TConversionSettingsPtr& settings);
 
-bool SuitableForDistinctReadOptimization(const TReadPlanWithFilterPtr& readPlan, const TCompositeSettingsPtr& settings);
+bool SuitableForDistinctReadOptimization(const TReadPlanWithFilterPtr& readPlan, const TConversionSettingsPtr& settings);
 
 ////////////////////////////////////////////////////////////////////////////////
 

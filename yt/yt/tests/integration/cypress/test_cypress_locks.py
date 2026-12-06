@@ -19,7 +19,6 @@ import builtins
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestCypressLocks(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 3
@@ -38,11 +37,11 @@ class TestCypressLocks(YTEnvSetup):
 
         # at non-existing node
         tx = start_transaction()
-        with raises_yt_error("Node //tmp has no child with key \"non_existent\""):
+        with raises_yt_error("Node .* has no child with key .*"):
             lock("//tmp/non_existent", tx=tx)
 
         # error while parsing mode
-        with raises_yt_error("Error parsing ELockMode value \"invalid\""):
+        with raises_yt_error("Error parsing .* value"):
             lock("/", mode="invalid", tx=tx)
 
         # taking None lock is forbidden
@@ -480,7 +479,6 @@ class TestCypressLocks(YTEnvSetup):
         commit_transaction(tx1)
 
     @authors("shakurov")
-    @not_implemented_in_sequoia
     def test_unlock_unreachable_node(self):
         create("map_node", "//tmp/m1")
         create("map_node", "//tmp/m1/m2")
@@ -731,14 +729,19 @@ class TestCypressLocks(YTEnvSetup):
         # Must not be crashed YT_LOG_ALERT.
         abort_transaction(tx)
 
-    @authors("babenko", "ignat")
+    @authors("danilalexeev")
     def test_remove_map_subtree_lock(self):
-        set("//tmp/a", {"b": 1})
+        set("//sys/@config/cypress_manager/enable_recursive_node_removal_locking", True)
+        set("//tmp/a", {"b": {"c": 1}})
         tx = start_transaction()
-        lock("//tmp/a/b", mode="exclusive", tx=tx)
-        with raises_yt_error("Cannot take \"exclusive\" lock for node //tmp/a/b since \"exclusive\""
+        lock("//tmp/a/b/c", mode="exclusive", tx=tx)
+        with raises_yt_error("Cannot take \"exclusive\" lock for node //tmp/a/b/c since \"exclusive\""
                              f" lock is taken by concurrent transaction {tx}"):
             remove("//tmp/a")
+        with raises_yt_error('Cannot take "exclusive" lock for node //tmp/a/b/c'):
+            remove("//tmp/a/*")
+        assert get("//tmp/a") == {"b": {"c": 1}}
+        abort_transaction(tx)
 
     @authors("babenko", "ignat")
     def test_exclusive_vs_snapshot_locks1(self):
@@ -1172,8 +1175,9 @@ class TestCypressLocks(YTEnvSetup):
 
         assert get("//tmp/t/@parent_id") == get("//tmp/@id")
 
-    @authors("babenko", "ignat")
+    @authors("danilalexeev")
     def test_remove_locks(self):
+        set("//sys/@config/cypress_manager/enable_recursive_node_removal_locking", True)
         set("//tmp/a", {"b": 1})
 
         tx1 = start_transaction()
@@ -1184,6 +1188,34 @@ class TestCypressLocks(YTEnvSetup):
                              " since \"exclusive\" lock is taken by concurrent "
                              f"transaction {tx1}"):
             remove("//tmp/a", tx=tx2)
+
+        abort_transaction(tx1)
+
+        # Removing an already locked root must still lock its descendants.
+        lock("//tmp/a", mode="exclusive", tx=tx2)
+        remove("//tmp/a", tx=tx2)
+        tx3 = start_transaction()
+        with raises_yt_error('Cannot take "exclusive" lock for node //tmp/a/b'):
+            set("//tmp/a/b", 3, tx=tx3)
+
+        abort_transaction(tx2)
+        set("//tmp/a/b", 3, tx=tx3)
+        commit_transaction(tx3)
+        assert get("//tmp/a/b") == 3
+
+        for remove_path, value in (("//tmp/a", 4), ("//tmp/a/*", 5)):
+            removing_tx = start_transaction()
+            lock("//tmp/a/b", mode="exclusive", tx=removing_tx)
+            remove(remove_path, tx=removing_tx)
+
+            writing_tx = start_transaction()
+            with raises_yt_error('Cannot take "exclusive" lock for node //tmp/a/b'):
+                set("//tmp/a/b", value, tx=writing_tx)
+
+            abort_transaction(removing_tx)
+            set("//tmp/a/b", value, tx=writing_tx)
+            commit_transaction(writing_tx)
+            assert get("//tmp/a/b") == value
 
     @authors("babenko", "ignat")
     def test_map_locks1(self):
@@ -1267,7 +1299,7 @@ class TestCypressLocks(YTEnvSetup):
         assert get("//tmp/a", tx=tx) == 1
         assert get("//tmp") == {}
 
-        with raises_yt_error("Node //tmp has no child with key \"a\""):
+        with raises_yt_error("Node .* has no child with key .*"):
             remove("//tmp/a")
         remove("//tmp/a", tx=tx)
         assert get("//tmp", tx=tx) == {}
@@ -1350,9 +1382,9 @@ class TestCypressLocks(YTEnvSetup):
 
         assert get("//tmp/@a", tx=tx1) == 1
         assert get("//tmp/@b", tx=tx2) == 2
-        with raises_yt_error("Attribute \"a\" is not found"):
+        with raises_yt_error("Attribute .* is not found"):
             get("//tmp/@a")
-        with raises_yt_error("Attribute \"b\" is not found"):
+        with raises_yt_error("Attribute .* is not found"):
             get("//tmp/@b")
 
         commit_transaction(tx1)
@@ -1407,17 +1439,17 @@ class TestCypressLocks(YTEnvSetup):
         tx = start_transaction()
         set("//tmp/@a", 1, tx=tx)
         assert get("//tmp/@a", tx=tx) == 1
-        with raises_yt_error("Attribute \"a\" is not found"):
+        with raises_yt_error("Attribute .* is not found"):
             get("//tmp/@a")
 
-        with raises_yt_error("Attribute \"a\" is not found"):
+        with raises_yt_error("Attribute .* is not found"):
             remove("//tmp/@a")
         remove("//tmp/@a", tx=tx)
-        with raises_yt_error("Attribute \"a\" is not found"):
+        with raises_yt_error("Attribute .* is not found"):
             get("//tmp/@a", tx=tx)
 
         commit_transaction(tx)
-        with raises_yt_error("Attribute \"a\" is not found"):
+        with raises_yt_error("Attribute .* is not found"):
             get("//tmp/@a")
 
     @authors("ignat")
@@ -1482,9 +1514,6 @@ class TestCypressLocks(YTEnvSetup):
 
     @authors("babenko", "ignat")
     def test_nested_tx5(self):
-        get("//sys/clusters", driver=get_driver(cluster="primary"))
-        get("//sys/clusters", driver=get_driver(cluster="primary_ground"))
-
         set("//tmp/x", 1)
         tx1 = start_transaction()
         tx2 = start_transaction(tx=tx1)
@@ -1613,6 +1642,163 @@ class TestCypressLocks(YTEnvSetup):
                            "transaction .* its descendants already have . locks associated with them"):
             lock("//tmp/table", mode="shared", tx=tx12)
 
+    @authors("ivpiskarev")
+    def test_waitable_lock_count_limit_deny_0(self):
+        set("//sys/@config/cypress_manager/max_locks_per_transaction_subtree", 2)
+        create("table", "//tmp/t")
+
+        tx1 = start_transaction()
+        tx2 = start_transaction()
+        tx3 = start_transaction()
+
+        lock_id1 = lock("//tmp/t", tx=tx1, mode="exclusive")["lock_id"]
+        lock_id2 = lock("//tmp/t", tx=tx2, mode="shared", waitable=True)["lock_id"]
+        lock_id3 = lock("//tmp/t", tx=tx2, mode="shared", waitable=True)["lock_id"]
+        lock_id4 = lock("//tmp/t", tx=tx3, mode="exclusive", waitable=True)["lock_id"]
+
+        assert get(f"#{lock_id1}/@state") == "acquired"
+        assert get(f"#{lock_id2}/@state") == "pending"
+        assert get(f"#{lock_id3}/@state") == "pending"
+        assert get(f"#{lock_id4}/@state") == "pending"
+
+        with raises_yt_error(f"Cannot create \"shared\" lock for node //tmp/t since "
+                             f"transaction {tx2} and its descendants already have {2} locks associated with them"):
+            lock("//tmp/t", tx=tx2, mode="shared", waitable=True)
+
+        commit_transaction(tx=tx1)
+
+        state2 = get(f"#{lock_id2}/@state")
+        state3 = get(f"#{lock_id3}/@state")
+        state4 = get(f"#{lock_id4}/@state")
+
+        if state4 == "acquired":
+            assert [state2, state3, state4] == ["pending", "pending", "acquired"]
+            commit_transaction(tx=tx3)
+            assert get(f"#{lock_id2}/@state") == "acquired"
+            assert get(f"#{lock_id3}/@state") == "acquired"
+            commit_transaction(tx=tx2)
+        else:
+            assert [state2, state3, state4] == ["acquired", "acquired", "pending"]
+            commit_transaction(tx=tx2)
+            assert get(f"#{lock_id4}/@state") == "acquired"
+            commit_transaction(tx=tx3)
+
+    @authors("ivpiskarev")
+    def test_waitable_lock_count_limit_deny_1(self):
+        set("//sys/@config/cypress_manager/max_locks_per_transaction_subtree", 3)
+        create("table", "//tmp/t")
+
+        tx1 = start_transaction()
+        tx2 = start_transaction(tx=tx1)
+        tx3 = start_transaction(tx=tx2)
+
+        lock_id1 = lock("//tmp/t", tx=tx3, mode="exclusive")["lock_id"]
+        lock_id2 = lock("//tmp/t", tx=tx2, mode="shared", waitable=True)["lock_id"]
+        lock_id3 = lock("//tmp/t", tx=tx1, mode="exclusive", waitable=True)["lock_id"]
+
+        assert get(f"#{lock_id1}/@state") == "acquired"
+        assert get(f"#{lock_id2}/@state") == "pending"
+        assert get(f"#{lock_id3}/@state") == "pending"
+
+        with raises_yt_error(f"Cannot create \"shared\" lock for node //tmp/t since "
+                             f"transaction {tx1} and its descendants already have {3} locks associated with them"):
+            lock("//tmp/t", tx=tx3, mode="shared", waitable=True)
+
+        commit_transaction(tx=tx3)
+
+        assert get(f"#{lock_id1}/@state") == "acquired"
+        assert get(f"#{lock_id2}/@state") == "acquired"
+        assert get(f"#{lock_id3}/@state") == "pending"
+
+        commit_transaction(tx=tx2)
+
+        assert get(f"#{lock_id1}/@state") == "acquired"
+        assert get(f"#{lock_id2}/@state") == "acquired"
+        assert get(f"#{lock_id3}/@state") == "acquired"
+
+        commit_transaction(tx=tx1)
+
+    @authors("ivpiskarev")
+    @pytest.mark.parametrize("mode", ["shared", "exclusive"])
+    def test_waitable_snapshot_locks_0(self, mode):
+        create("table", "//tmp/t")
+
+        tx1 = start_transaction()
+        lock("//tmp/t", tx=tx1, mode=mode)
+
+        with raises_yt_error(f"Cannot take \"snapshot\" lock for node //tmp/t since \"{mode}\" lock is already taken by same transaction {tx1}"):
+            lock("//tmp/t", tx=tx1, mode="snapshot", waitable=False)
+
+        lock_id2 = lock("//tmp/t", tx=tx1, mode="snapshot", waitable=True)["lock_id"]
+        assert get(f"#{lock_id2}/@state") == "pending"
+        commit_transaction(tx=tx1)
+
+    @authors("ivpiskarev")
+    @pytest.mark.parametrize("mode", ["shared", "exclusive"])
+    @pytest.mark.parametrize("depth", [0, 1, 2, 3, 4])
+    def test_waitable_snapshot_locks_1(self, mode, depth):
+        create("table", "//tmp/t")
+
+        txs = []
+        txs += [start_transaction()]
+        for _ in range(depth):
+            txs += [start_transaction(tx=txs[-1])]
+
+        lock_id1 = lock("//tmp/t", tx=txs[-1], mode=mode)["lock_id"]
+        assert get(f"#{lock_id1}/@state") == "acquired"
+
+        for tx in txs[:-1]:
+            with raises_yt_error(f"Cannot take \"snapshot\" lock for node //tmp/t since \"{mode}\" lock is already taken by a descendant transaction"):
+                lock("//tmp/t", tx=tx, mode="snapshot", waitable=False)
+
+        lock_id2 = lock("//tmp/t", tx=txs[0], mode="snapshot", waitable=True)["lock_id"]
+        while len(txs):
+            assert get(f"#{lock_id2}/@state") == "pending"
+            commit_transaction(tx=txs.pop())
+
+    @authors("ivpiskarev")
+    def test_waitable_snapshot_locks_2(self):
+        create("table", "//tmp/t")
+        tx1 = start_transaction()
+        tx2 = start_transaction(tx=tx1)
+
+        lock("//tmp/t", tx=tx2, mode="snapshot")
+
+        lock_id2 = lock("//tmp/t", tx=tx1, mode="shared", waitable=False)["lock_id"]
+        lock_id3 = lock("//tmp/t", tx=tx1, mode="shared", waitable=True)["lock_id"]
+        assert get(f"#{lock_id2}/@state") == "acquired"
+        assert get(f"#{lock_id3}/@state") == "acquired"
+
+        commit_transaction(tx=tx2)
+        commit_transaction(tx=tx1)
+
+    @authors("ivpiskarev")
+    def test_waitable_snapshot_locks_3(self):
+        create("table", "//tmp/t")
+        tx1 = start_transaction()
+        tx2 = start_transaction(tx=tx1)
+        tx3 = start_transaction(tx=tx2)
+        tx4 = start_transaction(tx=tx3)
+
+        lock_id1 = lock("//tmp/t", tx=tx2, mode="snapshot")["lock_id"]
+        lock_id2 = lock("//tmp/t", tx=tx2, mode="snapshot", waitable=True)["lock_id"]
+        assert get(f"#{lock_id1}/@state") == "acquired"
+        assert get(f"#{lock_id2}/@state") == "acquired"
+
+        for tx in [tx3, tx4]:
+            with raises_yt_error(f"Cannot take \"shared\" lock for node //tmp/t since \"snapshot\" lock is already taken by parent transaction {tx2}"):
+                lock("//tmp/t", tx=tx, mode="shared", waitable=False)
+
+        lock_id4 = lock("//tmp/t", tx=tx4, mode="shared", waitable=True)["lock_id"]
+        assert get(f"#{lock_id4}/@state") == "pending"
+        commit_transaction(tx=tx4)
+        assert get(f"#{lock_id4}/@state") == "pending"
+        commit_transaction(tx=tx3)
+        assert get(f"#{lock_id4}/@state") == "pending"
+        commit_transaction(tx=tx2)
+        assert get(f"#{lock_id4}/@state") == "acquired"
+        commit_transaction(tx=tx1)
+
     @authors("danilalexeev")
     @not_implemented_in_sequoia
     def test_map_node_copy_on_write(self):
@@ -1627,11 +1813,36 @@ class TestCypressLocks(YTEnvSetup):
 
         assert get("//tmp/m/@cow_cookie") != get("//tmp/m/@cow_cookie", tx=tx)
 
+    @authors("ivpiskarev")
+    def test_pending_locks_acquisition_after_prelock_release_0(self):
+        create("table", "//tmp/t")
+        cell_tag = get("//tmp/t/@native_cell_tag")
+        tx1, tx2 = [start_transaction(replicate_to_master_cell_tags=[cell_tag]) for i in range(2)]
+        set("//tmp/t/@acquire_prelock", {"owning_transaction": tx1, "locking_transaction": tx1, "lock_mode": "exclusive"})
+        lock_id = lock("//tmp/t", mode="exclusive", tx=tx2, waitable=True)["lock_id"]
+        assert get(f"#{lock_id}/@state") == "pending"
+        commit_transaction(tx1)
+        assert get(f"#{lock_id}/@state") == "acquired"
+        commit_transaction(tx2)
+
+    @authors("ivpiskarev")
+    def test_pending_locks_acquisition_after_prelock_release_1(self):
+        create("table", "//tmp/t")
+        cell_tag = get("//tmp/t/@native_cell_tag")
+        tx1, tx2, tx3 = [start_transaction(replicate_to_master_cell_tags=[cell_tag]) for i in range(3)]
+        lock_id1 = lock("//tmp/t", mode="shared", tx=tx2)["lock_id"]
+        lock_id2 = lock("//tmp/t", mode="exclusive", tx=tx1, waitable=True)["lock_id"]
+        assert [get(f"#{lock_id1}/@state"), get(f"#{lock_id2}/@state")] == ["acquired", "pending"]
+        set("//tmp/t/@acquire_prelock", {"owning_transaction": tx3, "locking_transaction": tx3, "lock_mode": "shared"})
+        commit_transaction(tx2)
+        assert get(f"#{lock_id2}/@state") == "pending"
+        commit_transaction(tx3)
+        assert get(f"#{lock_id2}/@state") == "acquired"
+
 
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestCypressLocksMulticell(TestCypressLocks):
     ENABLE_MULTIDAEMON = True
     NUM_SECONDARY_MASTER_CELLS = 2
@@ -1642,14 +1853,12 @@ class TestCypressLocksMulticell(TestCypressLocks):
     }
 
 
-@pytest.mark.enabled_multidaemon
 class TestCypressLocksRpcProxy(TestCypressLocks):
     ENABLE_MULTIDAEMON = True
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
 
 
-@pytest.mark.enabled_multidaemon
 class TestCypressLocksMulticellRpcProxy(TestCypressLocksMulticell, TestCypressLocksRpcProxy):
     ENABLE_MULTIDAEMON = True
 
@@ -1657,7 +1866,6 @@ class TestCypressLocksMulticellRpcProxy(TestCypressLocksMulticell, TestCypressLo
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestCypressLocksShardedTx(TestCypressLocksMulticell):
     ENABLE_MULTIDAEMON = True
     NUM_SECONDARY_MASTER_CELLS = 4
@@ -1674,7 +1882,6 @@ class TestCypressLocksShardedTx(TestCypressLocksMulticell):
 
 
 @authors("kvk1920")
-@pytest.mark.enabled_multidaemon
 class TestCypressLocksSequoia(TestCypressLocksShardedTx):
     ENABLE_MULTIDAEMON = True
     USE_SEQUOIA = True

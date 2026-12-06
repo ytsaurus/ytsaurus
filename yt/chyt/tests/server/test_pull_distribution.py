@@ -1,12 +1,13 @@
 from yt_commands import (authors, create, write_table)
 
-from base import ClickHouseTestBase, Clique, enable_sequoia
+from base import ClickHouseTestBase, Clique, enable_sequoia, with_tablet_cell
 
 from yt.test_helpers import assert_items_equal
 
 import pytest
 
 
+@with_tablet_cell
 class TestPullDistributionMode(ClickHouseTestBase):
     NUM_TEST_PARTITIONS = 4
 
@@ -55,15 +56,15 @@ class TestPullDistributionMode(ClickHouseTestBase):
             "pull_request_count": pull_request_count,
         }
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_simple_select(self, instance_count):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
         for i in range(self.CHUNKS_COUNT):
-            write_table("<append=%true>//tmp/t", [{"a": 2 * i}, {"a": 2 * i + 1}])
+            write_table(f"<append=%true>{self.tmp_path}/t", [{"a": 2 * i}, {"a": 2 * i + 1}])
 
         with Clique(instance_count, export_query_log=True, config_patch=self._get_config_patch()) as clique:
-            query = 'select * from "//tmp/t"'
+            query = f'select * from "{self.tmp_path}/t"'
             result = clique.make_query(query, full_response=True)
             assert_items_equal(result.json()["data"], [{"a": i} for i in range(2 * self.CHUNKS_COUNT)])
 
@@ -75,17 +76,17 @@ class TestPullDistributionMode(ClickHouseTestBase):
             assert pulling_stats['processed_reader_count'] == tasks_count
             assert pulling_stats['pull_request_count'] >= tasks_count
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_sorted_join(self, instance_count):
-        create("table", "//tmp/t1", attributes={"schema": [{"name": "a", "type": "int64", "sort_order": "ascending"}]})
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64", "sort_order": "ascending"}]})
         for chunk_index in range(self.CHUNKS_COUNT):
             row = [{"a": i} for i in range(self.CHUNKS_COUNT * chunk_index, self.CHUNKS_COUNT * (chunk_index + 1))]
-            write_table("<append=%true>//tmp/t1", row)
+            write_table(f"<append=%true>{self.tmp_path}/t1", row)
 
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "a", "type": "int64", "sort_order": "ascending"},
@@ -97,10 +98,10 @@ class TestPullDistributionMode(ClickHouseTestBase):
         str_size = 1000
         for chunk_index in range(self.CHUNKS_COUNT):
             row = [{"a": i, "b": "a" * str_size} for i in range(self.CHUNKS_COUNT * chunk_index, self.CHUNKS_COUNT * (chunk_index + 1), 2)]
-            write_table("<append=%true>//tmp/t2", row)
+            write_table(f"<append=%true>{self.tmp_path}/t2", row)
 
         with Clique(instance_count, export_query_log=True, config_patch=self._get_config_patch()) as clique:
-            query = 'select * from "//tmp/t1" t1 inner join "//tmp/t2" t2 using a order by a'
+            query = f'select * from "{self.tmp_path}/t1" t1 inner join "{self.tmp_path}/t2" t2 using a order by a'
             result = clique.make_query(query, full_response=True)
             assert_items_equal(result.json()["data"], [{"a": i, "b": "a" * str_size} for i in range(0, self.CHUNKS_COUNT * self.CHUNKS_COUNT, 2)])
 
@@ -114,21 +115,21 @@ class TestPullDistributionMode(ClickHouseTestBase):
             assert pulling_stats['processed_reader_count'] == 2 * (tasks_count + 1)
             assert pulling_stats['pull_request_count'] >= tasks_count
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_concat_tables(self, instance_count):
-        create("map_node", "//tmp/test_dir")
+        create("map_node", f"{self.tmp_path}/test_dir")
         for table_index in range(1, 5):
             create(
                 "table",
-                "//tmp/test_dir/table_" + str(table_index),
+                f"{self.tmp_path}/test_dir/table_" + str(table_index),
                 attributes={"schema": [{"name": "i", "type": "int64"}]},
                 )
             for chunk_index in range(self.CHUNKS_COUNT):
-                write_table("<append=%true>//tmp/test_dir/table_" + str(table_index), [{"i": self.CHUNKS_COUNT * (table_index - 1) + chunk_index}])
+                write_table(f"<append=%true>{self.tmp_path}/test_dir/table_" + str(table_index), [{"i": self.CHUNKS_COUNT * (table_index - 1) + chunk_index}])
         with Clique(instance_count, export_query_log=True, config_patch=self._get_config_patch()) as clique:
             result = clique.make_query(
-                "select * from concatYtTablesRange('//tmp/test_dir', 'table_1', 'table_4') order by i",
+                f"select * from concatYtTablesRange('{self.tmp_path}/test_dir', 'table_1', 'table_4') order by i",
                 full_response=True
             )
             assert result.json()['data'] == [{"i": i} for i in range(4 * self.CHUNKS_COUNT)]
@@ -139,20 +140,23 @@ class TestPullDistributionMode(ClickHouseTestBase):
 
             assert pulling_stats["pull_mode_queries_count"] == instance_count
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_global_join(self, instance_count):
-        create("table", "//tmp/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        for i in range(50):
-            write_table("<append=%true>//tmp/t1", [{"a": 2 * i}, {"a": 2 * i + 1}])
-        create("table", "//tmp/t2", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        for i in range(50):
-            write_table("<append=%true>//tmp/t2", [{"a": 2 * i}])
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        for i in range(self.CHUNKS_COUNT):
+            write_table(f"<append=%true>{self.tmp_path}/t1", [{"a": 2 * i}, {"a": 2 * i + 1}])
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        for i in range(self.CHUNKS_COUNT):
+            write_table(f"<append=%true>{self.tmp_path}/t2", [{"a": 2 * i}])
 
         with Clique(instance_count, export_query_log=True, config_patch=self._get_config_patch()) as clique:
-            query = 'select * from "//tmp/t1" t1 global join "//tmp/t2" t2 using a'
+            query = f'select * from "{self.tmp_path}/t1" t1 global join "{self.tmp_path}/t2" t2 using a'
             result = clique.make_query(query, full_response=True)
-            assert_items_equal(result.json()["data"], [{"a": 2 * i} for i in range(50)])
+            assert_items_equal(
+                result.json()["data"],
+                [{"a": 2 * i} for i in range(self.CHUNKS_COUNT)],
+            )
 
             pulling_stats = self.extract_pulling_stats(
                 clique,
@@ -162,40 +166,40 @@ class TestPullDistributionMode(ClickHouseTestBase):
             assert pulling_stats["secondary_queries_count"] == 2 * instance_count
             assert pulling_stats["pull_mode_queries_count"] == 2 * instance_count
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     @pytest.mark.parametrize("instance_count", [1, 2])
     def test_filter_joined_subquery(self, instance_count):
-        create("table", "//tmp/t1", attributes={"schema": [{"name": "a", "type": "int64", "sort_order": "ascending"}]})
-        write_table("//tmp/t1", [
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": [{"name": "a", "type": "int64", "sort_order": "ascending"}]})
+        write_table(f"{self.tmp_path}/t1", [
             {"a": 1},
             {"a": 3},
         ])
-        write_table("<append=%true>//tmp/t1", [
+        write_table(f"<append=%true>{self.tmp_path}/t1", [
             {"a": 13},
             {"a": 17},
         ])
         # Enlarge table to get enough tasks count.
         for chunk_index in range(2, self.CHUNKS_COUNT):
-            write_table("<append=%true>//tmp/t1", [{"a": 20 + chunk_index}])
+            write_table(f"<append=%true>{self.tmp_path}/t1", [{"a": 20 + chunk_index}])
 
-        create("table", "//tmp/t2", attributes={"schema": [{"name": "b", "type": "int64"}]})
-        write_table("//tmp/t2", [
+        create("table", f"{self.tmp_path}/t2", attributes={"schema": [{"name": "b", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t2", [
             {"b": 1},
             {"b": 2},
             {"b": 3},
         ])
-        write_table("<append=%true>//tmp/t2", [
+        write_table(f"<append=%true>{self.tmp_path}/t2", [
             {"b": 13},
             {"b": 15},
             {"b": 17},
         ])
         # Enlarge table to get enough tasks count.
         for chunk_index in range(2, self.CHUNKS_COUNT):
-            write_table("<append=%true>//tmp/t2", [{"b": 0}])
+            write_table(f"<append=%true>{self.tmp_path}/t2", [{"b": 0}])
 
         with Clique(instance_count, export_query_log=True, config_patch=self._get_config_patch()) as clique:
-            query = '''
-                select * from "//tmp/t1" t1 right join (select * from "//tmp/t2") t2 on t1.a = t2.b order by b
+            query = f'''
+                select * from "{self.tmp_path}/t1" t1 right join (select * from "{self.tmp_path}/t2") t2 on t1.a = t2.b order by b
             '''
             result = clique.make_query(query, full_response=True)
             assert result.json()["data"] == [{"a": None, "b": 0} for i in range(2, self.CHUNKS_COUNT)] + [
@@ -217,19 +221,19 @@ class TestPullDistributionMode(ClickHouseTestBase):
             assert pulling_stats["secondary_queries_count"] == 2 * instance_count
             assert pulling_stats["pull_mode_queries_count"] == 2 * instance_count
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_subquery_with_url(self):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "id", "type": "int64"}]})
-        write_table("//tmp/t", [{"id": 1}])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "id", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t", [{"id": 1}])
 
         with Clique(1, export_query_log=True, config_patch=self._get_config_patch()) as clique:
-            table_url = self._get_proxy_address() + "/api/v3/read_table?path=//tmp/t&output_format=json"
+            table_url = self._get_proxy_address() + f"/api/v3/read_table?path={self.tmp_path}/t&output_format=json"
 
             # The clique speclet orders 4 tasks per secondary query.
             # The table is too small and has only one block with one row, which gives only one task.
             # So regardless of specs pulling being enabled, the query will be executed in push mode.
             query = f'''
-                select * from "//tmp/t" where id in (select id from url('{table_url}', 'JSONEachRow', 'id Int64'))
+                select * from "{self.tmp_path}/t" where id in (select id from url('{table_url}', 'JSONEachRow', 'id Int64'))
             '''
             assert clique.make_query(query) == [{"id": 1}]
 

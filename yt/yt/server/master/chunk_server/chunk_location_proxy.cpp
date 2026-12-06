@@ -9,6 +9,8 @@
 
 #include <yt/yt/server/master/object_server/object_detail.h>
 
+#include <yt/yt/server/master/maintenance_tracker_server/helpers.h>
+
 #include <yt/yt/server/master/node_tracker_server/node.h>
 #include <yt/yt/server/master/node_tracker_server/node_statistics_helpers.h>
 
@@ -69,6 +71,11 @@ private:
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::Uuid)
             .SetReplicated(true)
             .SetMandatory(true));
+        descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::Decommissioned)
+            .SetWritable(false));
+        descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::DisableWriteSessions)
+            .SetWritable(false));
+        descriptors->push_back(EInternedAttributeKey::MaintenanceRequests);
     }
 
     bool GetBuiltinAttribute(TInternedAttributeKey key, NYson::IYsonConsumer* consumer) override
@@ -126,6 +133,20 @@ private:
                     .Value(Bootstrap_->GetDataNodeTracker()->GetChunkLocationLastSeenTime(*location));
                 return true;
 
+            case EInternedAttributeKey::Decommissioned:
+                BuildYsonFluently(consumer)
+                    .Value(location->IsDecommissioned());
+                return true;
+
+            case EInternedAttributeKey::DisableWriteSessions:
+                BuildYsonFluently(consumer)
+                    .Value(location->AreWriteSessionsDisabled());
+                return true;
+
+            case EInternedAttributeKey::MaintenanceRequests:
+                SerializeMaintenanceRequestsOf(location, consumer);
+                return true;
+
             default:
                 break;
         }
@@ -145,10 +166,10 @@ private:
                 if (medium->IsOffshore()) {
                     // TODO(cherepashka): allow this when offshore media will be implemented, but do not forget to forbid it for journal chunks.
                     THROW_ERROR_EXCEPTION("Chunk location medium cannot be overridden with offshore medium")
-                        << TErrorAttribute("location_id", location->GetId())
-                        << TErrorAttribute("medium_index", medium->GetIndex())
-                        << TErrorAttribute("medium_name", medium->GetName())
-                        << TErrorAttribute("medium_type", medium->GetType());
+                        .With("location_id", location->GetId())
+                        .With("medium_index", medium->GetIndex())
+                        .With("medium_name", medium->GetName())
+                        .With("medium_type", medium->GetType());
                 }
 
                 auto* domesticMedium = medium->AsDomestic();
@@ -163,8 +184,8 @@ private:
                     THROW_ERROR_EXCEPTION("Inconsistent medium override: location's disk family %Qv is absent from medium %Qv whitelist",
                         location->Statistics().disk_family(),
                         mediumName)
-                        << TErrorAttribute("location_id", location->GetId())
-                        << TErrorAttribute("medium_family_whitelist", whitelist);
+                        .With("location_id", location->GetId())
+                        .With("medium_family_whitelist", whitelist);
                 }
                 location->MediumOverride() = TDomesticMediumPtr(domesticMedium);
 

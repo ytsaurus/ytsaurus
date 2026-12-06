@@ -10,6 +10,7 @@
 
 #include <yt/yt/server/master/chunk_server/chunk_list.h>
 
+#include <yt/yt/server/master/tablet_server/config.h>
 #include <yt/yt/server/master/tablet_server/helpers.h>
 #include <yt/yt/server/master/tablet_server/hunk_storage_node.h>
 #include <yt/yt/server/master/tablet_server/mount_config_storage.h>
@@ -19,6 +20,8 @@
 #include <yt/yt/server/master/object_server/object.h>
 #include <yt/yt/server/master/object_server/public.h>
 
+#include <yt/yt/server/master/cell_master/config.h>
+#include <yt/yt/server/master/cell_master/config_manager.h>
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/server/lib/misc/interned_attributes.h>
@@ -32,6 +35,8 @@
 #include <yt/yt/client/chaos_client/helpers.h>
 
 #include <yt/yt/client/object_client/helpers.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
 
 namespace NYT::NTableServer {
 
@@ -61,11 +66,12 @@ constinit const auto Logger = TableServerLogger;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TDynamicTableLock::Persist(const NCellMaster::TPersistenceContext& context)
+void TDynamicTableLock::RegisterMetadata(auto&& registrar)
 {
-    using ::NYT::Persist;
-    Persist(context, PendingTabletCount);
+    PHOENIX_REGISTER_FIELD(1, PendingTabletCount);
 }
+
+PHOENIX_DEFINE_TYPE(TDynamicTableLock);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -74,91 +80,51 @@ TTableNode::TDynamicTableAttributes::TDynamicTableAttributes()
     , MountConfigStorage(New<TMountConfigStorage>())
 { }
 
-void TTableNode::TDynamicTableAttributes::Save(NCellMaster::TSaveContext& context) const
+void TTableNode::TDynamicTableAttributes::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-    Save(context, Atomicity);
-    Save(context, CommitOrdering);
-    Save(context, UpstreamReplicaId);
-    Save(context, LastCommitTimestamp);
-    Save(context, RetainedTimestamp);
-    Save(context, UnflushedTimestamp);
-    Save(context, ForcedCompactionRevision);
-    Save(context, ForcedStoreCompactionRevision);
-    Save(context, ForcedHunkCompactionRevision);
-    Save(context, ForcedChunkViewCompactionRevision);
-    Save(context, Dynamic);
-    Save(context, *TabletBalancerConfig);
-    Save(context, DynamicTableLocks);
-    Save(context, UnconfirmedDynamicTableLockCount);
-    Save(context, EnableDynamicStoreRead);
-    Save(context, MountedWithEnabledDynamicStoreRead);
-    Save(context, ProfilingMode);
-    Save(context, ProfilingTag);
-    Save(context, EnableDetailedProfiling);
-    Save(context, EnableConsistentChunkReplicaPlacement);
-    Save(context, BackupState);
-    Save(context, TabletCountByBackupState);
-    Save(context, AggregatedTabletBackupState);
-    Save(context, BackupCheckpointTimestamp);
-    Save(context, BackupMode);
-    Save(context, BackupError);
-    Save(context, ReplicaBackupDescriptors);
-    Save(context, QueueAgentStage);
-    Save(context, TreatAsQueueConsumer);
-    Save(context, IsVitalConsumer);
-    Save(context, *MountConfigStorage);
-    Save(context, HunkStorage);
-    Save(context, SecondaryIndices);
-    Save(context, IndexTo);
-    Save(context, TreatAsQueueProducer);
-    Save(context, SerializationType);
-    Save(context, ReplicationCollocation);
-    Save(context, CustomRuntimeData);
+    PHOENIX_REGISTER_FIELD(1, Atomicity);
+    PHOENIX_REGISTER_FIELD(2, CommitOrdering);
+    PHOENIX_REGISTER_FIELD(3, UpstreamReplicaId);
+    PHOENIX_REGISTER_FIELD(4, LastCommitTimestamp);
+    PHOENIX_REGISTER_FIELD(5, RetainedTimestamp);
+    PHOENIX_REGISTER_FIELD(6, UnflushedTimestamp);
+    PHOENIX_REGISTER_FIELD(7, ForcedCompactionRevision);
+    PHOENIX_REGISTER_FIELD(8, ForcedStoreCompactionRevision);
+    PHOENIX_REGISTER_FIELD(9, ForcedHunkCompactionRevision);
+    PHOENIX_REGISTER_FIELD(10, ForcedChunkViewCompactionRevision);
+    PHOENIX_REGISTER_FIELD(11, Dynamic);
+    PHOENIX_REGISTER_FIELD(12, TabletBalancerConfig,
+        .template Serializer<TDerefSerializer<>>());
+    PHOENIX_REGISTER_FIELD(13, DynamicTableLocks);
+    PHOENIX_REGISTER_FIELD(14, UnconfirmedDynamicTableLockCount);
+    PHOENIX_REGISTER_FIELD(15, EnableDynamicStoreRead);
+    PHOENIX_REGISTER_FIELD(16, MountedWithEnabledDynamicStoreRead);
+    PHOENIX_REGISTER_FIELD(17, ProfilingMode);
+    PHOENIX_REGISTER_FIELD(18, ProfilingTag);
+    PHOENIX_REGISTER_FIELD(19, EnableDetailedProfiling);
+    PHOENIX_REGISTER_FIELD(20, EnableConsistentChunkReplicaPlacement);
+    PHOENIX_REGISTER_FIELD(21, BackupState);
+    PHOENIX_REGISTER_FIELD(22, TabletCountByBackupState);
+    PHOENIX_REGISTER_FIELD(23, AggregatedTabletBackupState);
+    PHOENIX_REGISTER_FIELD(24, BackupCheckpointTimestamp);
+    PHOENIX_REGISTER_FIELD(25, BackupMode);
+    PHOENIX_REGISTER_FIELD(26, BackupError);
+    PHOENIX_REGISTER_FIELD(27, ReplicaBackupDescriptors);
+    PHOENIX_REGISTER_FIELD(28, QueueAgentStage);
+    PHOENIX_REGISTER_FIELD(29, TreatAsQueueConsumer);
+    PHOENIX_REGISTER_FIELD(30, IsVitalConsumer);
+    PHOENIX_REGISTER_FIELD(31, MountConfigStorage,
+        .template Serializer<TDerefSerializer<>>());
+    PHOENIX_REGISTER_FIELD(32, HunkStorage);
+    PHOENIX_REGISTER_FIELD(33, SecondaryIndices);
+    PHOENIX_REGISTER_FIELD(34, IndexTo);
+    PHOENIX_REGISTER_FIELD(35, TreatAsQueueProducer);
+    PHOENIX_REGISTER_FIELD(36, SerializationType);
+    PHOENIX_REGISTER_FIELD(37, ReplicationCollocation);
+    PHOENIX_REGISTER_FIELD(38, CustomRuntimeData);
 }
 
-void TTableNode::TDynamicTableAttributes::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-    Load(context, Atomicity);
-    Load(context, CommitOrdering);
-    Load(context, UpstreamReplicaId);
-    Load(context, LastCommitTimestamp);
-    Load(context, RetainedTimestamp);
-    Load(context, UnflushedTimestamp);
-    Load(context, ForcedCompactionRevision);
-    Load(context, ForcedStoreCompactionRevision);
-    Load(context, ForcedHunkCompactionRevision);
-    Load(context, ForcedChunkViewCompactionRevision);
-    Load(context, Dynamic);
-    Load(context, *TabletBalancerConfig);
-    Load(context, DynamicTableLocks);
-    Load(context, UnconfirmedDynamicTableLockCount);
-    Load(context, EnableDynamicStoreRead);
-    Load(context, MountedWithEnabledDynamicStoreRead);
-    Load(context, ProfilingMode);
-    Load(context, ProfilingTag);
-    Load(context, EnableDetailedProfiling);
-    Load(context, EnableConsistentChunkReplicaPlacement);
-    Load(context, BackupState);
-    Load(context, TabletCountByBackupState);
-    Load(context, AggregatedTabletBackupState);
-    Load(context, BackupCheckpointTimestamp);
-    Load(context, BackupMode);
-    Load(context, BackupError);
-    Load(context, ReplicaBackupDescriptors);
-    Load(context, QueueAgentStage);
-    Load(context, TreatAsQueueConsumer);
-    Load(context, IsVitalConsumer);
-    Load(context, *MountConfigStorage);
-    Load(context, HunkStorage);
-    Load(context, SecondaryIndices);
-    Load(context, IndexTo);
-    Load(context, TreatAsQueueProducer);
-    Load(context, SerializationType);
-    Load(context, ReplicationCollocation);
-    Load(context, CustomRuntimeData);
-}
+PHOENIX_DEFINE_TYPE(TTableNode::TDynamicTableAttributes);
 
 #define FOR_EACH_COPYABLE_ATTRIBUTE(XX) \
     XX(Dynamic) \
@@ -235,7 +201,7 @@ void TTableNode::ValidateBeginUpload(const TBeginUploadContext& context)
 {
     // COMPAT(h0pless): This check protects from requests from pre-24.2 clients.
     // It is safe to remove once we become brave enough.
-    YT_LOG_ALERT_AND_THROW_UNLESS(context.TableSchema, "Schema is missing in begin upload context");
+    YT_TLOG_ALERT_AND_THROW_UNLESS(context.TableSchema, "Schema is missing in begin upload context");
 
     const auto& config = context.Bootstrap->GetConfigManager()->GetConfig();
     if (config->TableManager->ValidateNoDescendingSortOrder) {
@@ -243,6 +209,16 @@ void TTableNode::ValidateBeginUpload(const TBeginUploadContext& context)
             const auto& compactTableSchema = context.TableSchema->AsCompactTableSchema();
             ValidateNoDescendingSortOrder(compactTableSchema->GetSortOrders(), compactTableSchema->GetKeyColumns());
         }
+    }
+
+    // NB: Heavy schema is materialized only when there is something to complain about,
+    // since upload is a hot path.
+    if (!config->EnableAggregateStateType &&
+        context.TableSchema->AsCompactTableSchema()->HasAggregateStateColumns())
+    {
+        const auto& tableManager = context.Bootstrap->GetTableManager();
+        auto tableSchema = tableManager->GetHeavyTableSchemaSync(context.TableSchema);
+        ValidateNoAggregateStateType(*tableSchema);
     }
 }
 
@@ -252,24 +228,24 @@ void TTableNode::BeginUpload(const TBeginUploadContext &context)
     if (IsDynamic()) {
         auto contextMode = context.SchemaMode;
         auto* contextSchema = context.TableSchema;
-        if ((contextMode && SchemaMode_ != contextMode) ||
+        if ((SchemaMode_ != contextMode) ||
             (contextSchema && *GetSchema()->AsCompactTableSchema() != *contextSchema->AsCompactTableSchema()))
         {
-            YT_LOG_ALERT("Schema of a dynamic table changed during upload (TableId: %v, TransactionId: %v, "
-                "OriginalSchemaMode: %v, NewSchemaMode: %v, OriginalSchema: %v, NewSchema: %v)",
-                GetId(),
-                GetTransaction()->GetId(),
-                SchemaMode_,
-                context.SchemaMode,
-                tableManager->GetHeavyTableSchemaSync(GetSchema()),
-                tableManager->GetHeavyTableSchemaSync(context.TableSchema));
+            YT_TLOG_ALERT("Schema of a dynamic table changed during upload")
+                .With("TableId", GetId())
+                .With("TransactionId", GetTransaction()->GetId())
+                .With("OriginalSchemaMode", SchemaMode_)
+                .With("NewSchemaMode", context.SchemaMode)
+                .With("OriginalSchema", tableManager->GetHeavyTableSchemaSync(GetSchema()))
+                .With("NewSchema", tableManager->GetHeavyTableSchemaSync(context.TableSchema));
         }
     }
 
-    if (context.SchemaMode) {
-        SchemaMode_ = *context.SchemaMode;
+    if (context.OptimizeFor) {
+        OptimizeFor_.Set(*context.OptimizeFor);
     }
 
+    SchemaMode_ = context.SchemaMode;
     tableManager->SetTableSchema(this, context.TableSchema);
 
     TTabletOwnerBase::BeginUpload(context);
@@ -336,50 +312,42 @@ TReplicationCardId TTableNode::GetReplicationCardId() const
     return ReplicationCardIdFromUpstreamReplicaIdOrNull(GetUpstreamReplicaId());
 }
 
-void TTableNode::Save(NCellMaster::TSaveContext& context) const
+void TTableNode::RegisterMetadata(auto&& registrar)
 {
-    TTabletOwnerBase::Save(context);
-    TSchemafulNode::Save(context);
+    registrar.template BaseType<TTabletOwnerBase>();
+    registrar.template BaseType<TSchemafulNode>();
 
-    using NYT::Save;
-    Save(context, OptimizeFor_);
-    Save(context, ChunkFormat_);
-    Save(context, HunkErasureCodec_);
-    TUniquePtrSerializer<>::Save(context, DynamicTableAttributes_);
-}
-
-void TTableNode::Load(NCellMaster::TLoadContext& context)
-{
-    TTabletOwnerBase::Load(context);
-    TSchemafulNode::Load(context);
-
-    using NYT::Load;
     // COMPAT(cherepashka)
-    if (context.GetVersion() < NCellMaster::EMasterReign::ReduceSchemaModeAndOptimizeFor) {
-        auto compatOptimizeFor = Load<TVersionedBuiltinAttribute<ECompatOptimizeFor>>(context);
-        if (compatOptimizeFor.IsNull()) {
-            OptimizeFor_.Reset();
-        } else if (compatOptimizeFor.IsTombstoned()) {
-            OptimizeFor_.Remove();
-        } else if (compatOptimizeFor.IsSet()) {
-            auto optimizeFor = compatOptimizeFor.ToOptional();
-            YT_VERIFY(optimizeFor);
-            OptimizeFor_.Set(CheckedEnumCast<EOptimizeFor>(*optimizeFor));
-        }
-    } else {
-        Load(context, OptimizeFor_);
-    }
-    Load(context, ChunkFormat_);
-    Load(context, HunkErasureCodec_);
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "OptimizeFor_",
+        [] (TThis* this_, auto& context) {
+            if (context.GetVersion() < NCellMaster::EMasterReign::ReduceSchemaModeAndOptimizeFor) {
+                auto compatOptimizeFor = NYT::Load<TVersionedBuiltinAttribute<ECompatOptimizeFor>>(context);
+                if (compatOptimizeFor.IsNull()) {
+                    this_->OptimizeFor_.Reset();
+                } else if (compatOptimizeFor.IsTombstoned()) {
+                    this_->OptimizeFor_.Remove();
+                } else if (compatOptimizeFor.IsSet()) {
+                    auto optimizeFor = compatOptimizeFor.ToOptional();
+                    YT_VERIFY(optimizeFor);
+                    this_->OptimizeFor_.Set(CheckedEnumCast<EOptimizeFor>(*optimizeFor));
+                }
+            } else {
+                NYT::Load(context, this_->OptimizeFor_);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->OptimizeFor_);
+        })();
 
-    // COMPAT(gritukan): Use TUniquePtrSerializer.
-    if (Load<bool>(context)) {
-        DynamicTableAttributes_ = std::make_unique<TDynamicTableAttributes>();
-        DynamicTableAttributes_->Load(context);
-    } else {
-        DynamicTableAttributes_.reset();
-    }
+    PHOENIX_REGISTER_FIELD(2, ChunkFormat_);
+    PHOENIX_REGISTER_FIELD(3, HunkErasureCodec_);
+    PHOENIX_REGISTER_FIELD(4, DynamicTableAttributes_,
+        .template Serializer<TUniquePtrSerializer<>>());
 }
+
+PHOENIX_DEFINE_TYPE(TTableNode);
 
 bool TTableNode::IsDynamic() const
 {
@@ -623,7 +591,8 @@ void TTableNode::ValidateReshard(
     int lastTabletIndex,
     int newTabletCount,
     const std::vector<TLegacyOwningKey>& pivotKeys,
-    const std::vector<i64>& trimmedRowCounts) const
+    const std::vector<i64>& trimmedRowCounts,
+    const std::vector<i64>& cumulativeDataWeights) const
 {
     TTabletOwnerBase::ValidateReshard(
         bootstrap,
@@ -631,7 +600,8 @@ void TTableNode::ValidateReshard(
         lastTabletIndex,
         newTabletCount,
         pivotKeys,
-        trimmedRowCounts);
+        trimmedRowCounts,
+        cumulativeDataWeights);
 
     // First, check parameters with little knowledge of the table.
     // Primary master must ensure that the table could be created.
@@ -691,6 +661,10 @@ void TTableNode::ValidateReshard(
         if (!trimmedRowCounts.empty()) {
             THROW_ERROR_EXCEPTION("Cannot reshard sorted table with \"trimmed_row_counts\"");
         }
+
+        if (!cumulativeDataWeights.empty()) {
+            THROW_ERROR_EXCEPTION("Cannot reshard sorted table with \"cumulative_data_weights\"");
+        }
     } else {
         if (!pivotKeys.empty()) {
             THROW_ERROR_EXCEPTION("Table is ordered; must provide tablet count");
@@ -709,6 +683,10 @@ void TTableNode::ValidateReshard(
     if (IsPhysicallyLog()) {
         if (!trimmedRowCounts.empty()) {
             THROW_ERROR_EXCEPTION("Cannot reshard log table with \"trimmed_row_counts\"");
+        }
+
+        if (!cumulativeDataWeights.empty()) {
+            THROW_ERROR_EXCEPTION("Cannot reshard log table with \"cumulative_data_weights\"");
         }
     }
 
@@ -736,6 +714,18 @@ void TTableNode::ValidateReshard(
         }
     } else {
         int oldTabletCount = lastTabletIndex - firstTabletIndex + 1;
+
+        if (bootstrap->GetConfigManager()->GetConfig()->TabletManager->ForbidMergingTabletsWithCumulativeDataWeight &&
+            newTabletCount < oldTabletCount)
+        {
+            const auto& tableManager = bootstrap->GetTableManager();
+            auto heavySchema = tableManager->GetHeavyTableSchemaSync(GetSchema());
+            if (heavySchema->FindColumn(CumulativeDataWeightColumnName)) {
+                THROW_ERROR_EXCEPTION("Cannot reduce tablet count of an ordered table that has column %Qv",
+                    CumulativeDataWeightColumnName);
+            }
+        }
+
         int createdTabletCount = std::max(0, newTabletCount - oldTabletCount);
         if (!trimmedRowCounts.empty() && ssize(trimmedRowCounts) != createdTabletCount) {
             THROW_ERROR_EXCEPTION("\"trimmed_row_counts\" has invalid size: expected "
@@ -749,6 +739,21 @@ void TTableNode::ValidateReshard(
             if (count < 0) {
                 THROW_ERROR_EXCEPTION("Trimmed row count must be nonnegative, got %v",
                     count);
+            }
+        }
+
+        if (!cumulativeDataWeights.empty() && ssize(cumulativeDataWeights) != createdTabletCount) {
+            THROW_ERROR_EXCEPTION("\"cumulative_data_weights\" has invalid size: expected "
+                "%v or %v, got %v",
+                0,
+                createdTabletCount,
+                ssize(cumulativeDataWeights));
+        }
+
+        for (auto dataWeight : cumulativeDataWeights) {
+            if (dataWeight < 0) {
+                THROW_ERROR_EXCEPTION("Cumulative data weight must be nonnegative, got %v",
+                    dataWeight);
             }
         }
     }
@@ -821,17 +826,17 @@ void TTableNode::ValidateAndSetHunkStorage(TObject* node)
         THROW_ERROR_EXCEPTION("Unexpected node type: expected %Qlv, got %Qlv",
             EObjectType::HunkStorage,
             node->GetType())
-            << TErrorAttribute("object_id", node->GetId());
+            .With("object_id", node->GetId());
     }
 
     auto* hunkStorage = node->As<THunkStorageNode>();
 
     if (GetExternalCellTag() != hunkStorage->GetExternalCellTag()) {
         THROW_ERROR_EXCEPTION("Table and its hunk storage must reside on the same external cell")
-            << TErrorAttribute("table_id", GetId())
-            << TErrorAttribute("table_external_cell_tag", GetExternalCellTag())
-            << TErrorAttribute("hunk_storage_id", hunkStorage->GetId())
-            << TErrorAttribute("hunk_storage_external_cell_tag", hunkStorage->GetExternalCellTag());
+            .With("table_id", GetId())
+            .With("table_external_cell_tag", GetExternalCellTag())
+            .With("hunk_storage_id", hunkStorage->GetId())
+            .With("hunk_storage_external_cell_tag", hunkStorage->GetExternalCellTag());
     }
 
     SetHunkStorage(hunkStorage);

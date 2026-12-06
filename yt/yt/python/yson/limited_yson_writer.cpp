@@ -24,8 +24,9 @@ public:
         , Writer_(&OutputStream_, ysonFormat)
     { }
 
-    const TString& GetResult() const
+    const TString& GetResult()
     {
+        Writer_.Flush();
         return Result_;
     }
 
@@ -34,7 +35,7 @@ public:
         if (LimitReached_ && !ExpectValue_) {
             return;
         }
-        Writer_.OnStringScalar(value.substr(0, std::min(std::ssize(value), Limit_ - std::ssize(Result_))));
+        Writer_.OnStringScalar(value.substr(0, std::min(std::ssize(value), GetRemainingOutputSize())));
         Postprocess();
     }
 
@@ -85,8 +86,9 @@ public:
 
     void OnBeginList()
     {
-        Stack_.push_back(std::pair(ETokenType::List, !LimitReached_));
-        if (LimitReached_ && !ExpectValue_) {
+        const bool write = !LimitReached_ || ExpectValue_;
+        Stack_.push_back(std::pair(ETokenType::List, write));
+        if (!write) {
             return;
         }
         Writer_.OnBeginList();
@@ -115,8 +117,9 @@ public:
 
     void OnBeginMap()
     {
-        Stack_.push_back(std::pair(ETokenType::Map, !LimitReached_));
-        if (LimitReached_ && !ExpectValue_) {
+        const bool write = !LimitReached_ || ExpectValue_;
+        Stack_.push_back(std::pair(ETokenType::Map, write));
+        if (!write) {
             return;
         }
         Writer_.OnBeginMap();
@@ -128,7 +131,8 @@ public:
         if (LimitReached_) {
             return;
         }
-        Writer_.OnKeyedItem(name.substr(0, std::min(std::ssize(name), Limit_ - std::ssize(Result_))));
+        i64 remainingOutputSize = GetRemainingOutputSize();
+        Writer_.OnKeyedItem(name.substr(0, std::min(std::ssize(name), remainingOutputSize)));
         // NB: Postprocess intentionally is not performed.
     }
 
@@ -145,8 +149,9 @@ public:
 
     void OnBeginAttributes()
     {
-        Stack_.push_back(std::pair(ETokenType::Attributes, !LimitReached_));
-        if (LimitReached_ && !ExpectValue_) {
+        const bool write = !LimitReached_ || ExpectValue_;
+        Stack_.push_back(std::pair(ETokenType::Attributes, write));
+        if (!write) {
             return;
         }
         Writer_.OnBeginAttributes();
@@ -171,6 +176,7 @@ public:
             return;
         }
         Writer_.OnRaw(yson, type);
+        Postprocess();
     }
 
 private:
@@ -183,13 +189,26 @@ private:
 
     TString Result_;
     TStringOutput OutputStream_;
-    TYsonWriter Writer_;
+    TBufferedYsonWriter Writer_;
+
+    i64 GetOutputSize() const
+    {
+        return std::ssize(Result_) + Writer_.GetBufferedSize();
+    }
+
+    i64 GetRemainingOutputSize()
+    {
+        return std::max<i64>(Limit_ - GetOutputSize(), 0);
+    }
+
+    bool IsLimitReached()
+    {
+        return GetOutputSize() >= Limit_;
+    }
 
     void Postprocess()
     {
-        if (std::ssize(Result_) >= Limit_) {
-            LimitReached_ = true;
-        }
+        LimitReached_ = IsLimitReached();
         ExpectValue_ = false;
     }
 };

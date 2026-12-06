@@ -14,6 +14,8 @@
 
 #include <yt/yt/server/lib/hive/public.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+
 namespace NYT::NTabletServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -23,7 +25,11 @@ class TTabletServant
 public:
     DEFINE_BYVAL_RW_PROPERTY(TTabletCellRawPtr, Cell);
     DEFINE_BYVAL_RW_PROPERTY(ETabletState, State, ETabletState::Unmounted);
+    // Revision of the physical mounting.
     DEFINE_BYVAL_RW_PROPERTY(NHydra::TRevision, MountRevision);
+    // Revision of the most recent mounting with no significant configuration changes.
+    // This revision may be preserved during smooth movement.
+    DEFINE_BYVAL_RW_PROPERTY(NHydra::TRevision, LogicalMountRevision);
     DEFINE_BYVAL_RW_PROPERTY(TInstant, MountTime);
     DEFINE_BYVAL_RW_PROPERTY(
         NTabletNode::ESmoothMovementRole,
@@ -45,10 +51,13 @@ public:
 
     void Swap(TTabletServant* other);
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
-
 private:
     const bool IsAuxiliary_;
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TTabletServant, 0x2856d5e0);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -77,9 +86,6 @@ public:
 
 public:
     using TObject::TObject;
-
-    virtual void Save(NCellMaster::TSaveContext& context) const;
-    virtual void Load(NCellMaster::TLoadContext& context);
 
     ETabletState GetState() const;
     void SetState(ETabletState state);
@@ -158,6 +164,8 @@ private:
     int TabletErrorCount_ = 0;
 
     NHiveServer::TAvenueEndpointId NodeAvenueEndpointId_;
+
+    PHOENIX_DECLARE_VIRTUAL_TYPE(TTabletBase, 0x7ff6308c);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTabletBase)

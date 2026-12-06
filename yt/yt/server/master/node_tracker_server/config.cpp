@@ -64,8 +64,6 @@ void TDynamicNodeTrackerConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(60))
         .DontSerializeDefault();
 
-    registrar.Parameter("full_node_states_gossip_period", &TThis::FullNodeStatesGossipPeriod)
-        .Default(TDuration::Minutes(1));
     registrar.Parameter("node_statistics_gossip_period", &TThis::NodeStatisticsGossipPeriod)
         .Default(TDuration::Minutes(10));
 
@@ -111,10 +109,18 @@ void TDynamicNodeTrackerConfig::Register(TRegistrar registrar)
         .Default(false);
 
     registrar.Parameter("node_disposal_tick_period", &TThis::NodeDisposalTickPeriod)
-        .Default(TDuration::Seconds(5));
+        .Default(TDuration::Seconds(1));
 
     registrar.Parameter("pending_restart_lease_timeout", &TThis::PendingRestartLeaseTimeout)
         .Default(TDuration::Minutes(10));
+
+    registrar.Parameter("temporarily_unavailable_data_center_lease_timeout", &TThis::TemporarilyUnavailableDataCenterLeaseTimeout)
+        .GreaterThan(TDuration::Zero())
+        .Default(TDuration::Days(1));
+
+    registrar.Parameter("temporarily_unavailable_data_center_lease_timeout_splay", &TThis::TemporarilyUnavailableDataCenterLeaseTimeoutSplay)
+        .GreaterThanOrEqual(TDuration::Zero())
+        .Default(TDuration::Hours(1));
 
     registrar.Parameter("reset_node_pending_restart_maintenance_period", &TThis::ResetNodePendingRestartMaintenancePeriod)
         .Default(TDuration::Seconds(2));
@@ -137,13 +143,10 @@ void TDynamicNodeTrackerConfig::Register(TRegistrar registrar)
     registrar.Parameter("max_node_incomplete_state_duration", &TThis::MaxNodeIncompleteStateDuration)
         .Default(TDuration::Days(1));
 
+    registrar.Parameter("max_node_dispose_state_duration", &TThis::MaxNodeDisposeStateDuration)
+        .Default(TDuration::Hours(1));
+
     registrar.Parameter("no_restarting_nodes_disposal", &TThis::NoRestartingNodesDisposal)
-        .Default(false);
-
-    registrar.Parameter("return_master_cells_connection_configs_on_node_registration", &TThis::ReturnMasterCellsConnectionConfigsOnNodeRegistration)
-        .Default(false);
-
-    registrar.Parameter("return_master_cells_connection_configs_on_node_heartbeat", &TThis::ReturnMasterCellsConnectionConfigsOnNodeHeartbeat)
         .Default(false);
 }
 

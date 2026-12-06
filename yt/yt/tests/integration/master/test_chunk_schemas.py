@@ -1,4 +1,4 @@
-from yt_env_setup import YTEnvSetup, with_additional_threads
+from yt_env_setup import YTEnvSetup, parametrize_external, with_additional_threads
 
 from yt_commands import (
     alter_table, authors, concatenate, create, get_driver, get, insert_rows, map as yt_map, raises_yt_error, write_table,
@@ -54,7 +54,6 @@ def _test_schemas_match(table_path, schema_equality, schema_id_equality=None, ex
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestChunkSchemas(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1
@@ -68,7 +67,7 @@ class TestChunkSchemas(YTEnvSetup):
         write_file("//tmp/file", content)
         chunk_ids = get("//tmp/file/@chunk_ids")
         for chunk_id in chunk_ids:
-            with raises_yt_error("Attribute \"schema_id\" is not found"):
+            with raises_yt_error("Attribute .* is not found"):
                 get("#{}/@schema_id".format(chunk_id))
 
     @authors("h0pless")
@@ -162,7 +161,7 @@ class ChunkSchemasMulticellBase(YTEnvSetup):
                 {"name": "key", "type": "int64"},
                 {"name": "value", "type": "string"}
             ],
-            "external_cell_tag": 12})
+            "external_cell_tag": self.CHUNK_HOST_CELL_TAGS[1]})
         write_table("//tmp/table", {"key": 123, "value": "hello"})
         write_table("//tmp/table", {"key": 1234, "value": "hello"})
 
@@ -182,14 +181,14 @@ class ChunkSchemasMulticellBase(YTEnvSetup):
                 {"name": "key", "type": "int64"},
                 {"name": "value", "type": "string"}
             ],
-            "external_cell_tag": 11})
+            "external_cell_tag": self.CHUNK_HOST_CELL_TAGS[0]})
         create("table", "//tmp/output", attributes={
             "schema": [
                 {"name": "key", "type": "int64"},
                 {"name": "value", "type": "string"},
                 {"name": "something_else", "type": "string"}
             ],
-            "external_cell_tag": 12})
+            "external_cell_tag": self.CHUNK_HOST_CELL_TAGS[1]})
 
         write_table("<append=true>//tmp/input", {"key": 123, "value": "hi"})
 
@@ -199,7 +198,7 @@ class ChunkSchemasMulticellBase(YTEnvSetup):
         _test_schemas_match("//tmp/output", schema_equality=True, schema_id_equality=False, expected_schema=expected_schema)
 
     @authors("h0pless")
-    @pytest.mark.parametrize('external', [True, False])
+    @parametrize_external
     def test_map_operation(self, external):
         create("table", "//tmp/input", attributes={
             "schema": [
@@ -381,7 +380,6 @@ class ChunkSchemasMulticellBase(YTEnvSetup):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestChunkSchemasMulticell(ChunkSchemasMulticellBase):
     ENABLE_MULTIDAEMON = True
 
@@ -430,7 +428,6 @@ class TestChunkSchemasMulticell(ChunkSchemasMulticellBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestChunkSchemasMulticellPortal(ChunkSchemasMulticellBase):
     ENABLE_MULTIDAEMON = True
     ENABLE_TMP_PORTAL = True
@@ -441,7 +438,6 @@ class TestChunkSchemasMulticellPortal(ChunkSchemasMulticellBase):
     }
 
 
-@pytest.mark.enabled_multidaemon
 class TestChunkSchemasSequoia(ChunkSchemasMulticellBase):
     ENABLE_MULTIDAEMON = True
     USE_SEQUOIA = True
@@ -451,14 +447,13 @@ class TestChunkSchemasSequoia(ChunkSchemasMulticellBase):
     MASTER_CELL_DESCRIPTORS = {
         "10": {"roles": ["cypress_node_host", "sequoia_node_host"]},
         "11": {"roles": ["chunk_host"]},
-        "12": {"roles": ["chunk_host", "sequoia_node_host"]},
+        "12": {"roles": ["chunk_host"]},
     }
 
 
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestChunkTeleportation(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1

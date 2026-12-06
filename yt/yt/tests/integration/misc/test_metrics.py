@@ -7,22 +7,15 @@ from yt_commands import (
     wait,
     ls,
     get,
-    set,
     create,
     write_table,
     remove,
     print_debug,
 )
 
-import yt.packages.requests as requests
-import yt.yson as yson
-
-import pytest
-
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class MetricsTestBase(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1
@@ -37,7 +30,6 @@ class MetricsTestBase(YTEnvSetup):
     DELTA_HTTP_PROXY_CONFIG = {
         "coordinator": {
             "heartbeat_interval": 100,
-            "death_age": 500,
             "cypress_timeout": 50,
         },
         "api": {
@@ -117,24 +109,6 @@ class TestPortoMetrics(MetricsTestBase):
     @authors("don-dron")
     def test_porto_metrics(self):
         proxies = ls("//sys/http_proxies")
-        proxy = proxies[0]
-
-        def get_yson(url):
-            return yson.loads(requests.get(url).content)
-
-        assert get_yson(self._get_proxy_address() + "/hosts") == [proxy]
-        assert get_yson(self._get_proxy_address() + "/hosts?role=data") == [proxy]
-        assert get_yson(self._get_proxy_address() + "/hosts?role=control") == []
-
-        set("//sys/http_proxies/" + proxy + "/@role", "control")
-
-        def check_role_updated():
-            return get_yson(self._get_proxy_address() + "/hosts") == [] and \
-                get_yson(self._get_proxy_address() + "/hosts?role=data") == [] and \
-                get_yson(self._get_proxy_address() + "/hosts?role=control") == [proxy]
-
-        # Wait until the proxy entry will be updated on the coordinator.
-        wait(check_role_updated)
 
         gauges = [
             "porto/cpu/burst",
@@ -176,6 +150,9 @@ class TestPortoMetrics(MetricsTestBase):
             "porto/network/tx_drops",
             "porto/network/tx_packets",
             "porto/network/tx_limit",
+            "porto/network/softlimit/bytes_forced_to_fb",
+            "porto/network/softlimit/bytes_untouched",
+            "porto/network/softlimit/packets_above_guarantee",
 
             "porto/volume/count",
 
@@ -203,6 +180,9 @@ class TestPortoMetrics(MetricsTestBase):
             "porto/network/tx_drops",
             "porto/network/tx_packets",
             "porto/network/tx_limit",
+            "porto/network/softlimit/bytes_forced_to_fb",
+            "porto/network/softlimit/bytes_untouched",
+            "porto/network/softlimit/packets_above_guarantee",
 
             "porto/volume/count",
 

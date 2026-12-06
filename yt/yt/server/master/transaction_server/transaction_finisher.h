@@ -4,6 +4,8 @@
 
 #include <yt/yt/server/master/cell_master/public.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+
 #include <yt/yt/core/rpc/authentication_identity.h>
 
 #include <yt/yt/library/profiling/producer.h>
@@ -12,21 +14,15 @@ namespace NYT::NTransactionServer {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-namespace NProto {
-
-class TTransactionFinishRequest;
-
-} // namespace NProto
-
-////////////////////////////////////////////////////////////////////////////////
-
-
 struct TTransactionFinishRequestBase
 {
     NRpc::TAuthenticationIdentity AuthenticationIdentity;
     NRpc::TMutationId MutationId;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TTransactionFinishRequestBase, 0xcdcf15e5);
 };
 
 struct TTransactionCommitRequest
@@ -34,20 +30,23 @@ struct TTransactionCommitRequest
 {
     std::vector<TTransactionId> PrerequisiteTransactionIds;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    PHOENIX_DECLARE_TYPE(TTransactionCommitRequest, 0xae48a82b);
 };
 
 struct TTransactionAbortRequest
     : public TTransactionFinishRequestBase
 {
-    bool Force;
+    bool Force = false;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    PHOENIX_DECLARE_TYPE(TTransactionAbortRequest, 0xab72ad24);
 };
 
 struct TTransactionExpirationRequest
 {
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TTransactionExpirationRequest, 0xd8c2e675);
 };
 
 using TTransactionFinishRequest = std::variant<
@@ -60,7 +59,7 @@ using TTransactionFinishRequest = std::variant<
 //! Ensures that transaction with revoked leases will be finished sometime.
 /*!
  *  In common case transaction finish request handler:
- *    1. shcedules leases revocation;
+ *    1. schedules leases revocation;
  *    2. waits until leases revocation finished;
  *    3. schedules mutation to finish transaction.
  *  If leader switch happens between these two mutations the master has to take
@@ -96,6 +95,8 @@ struct ITransactionFinisher
     virtual TFuture<void> EndRequestAndGetFailedCommitCompletionFuture(
         NRpc::TRequestId requestId,
         TTransactionId transactionId) = 0;
+
+    virtual NYTree::IYPathServicePtr GetOrchidService() = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(ITransactionFinisher)

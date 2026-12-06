@@ -31,11 +31,12 @@ target_link_libraries(cpp-integration-test-reader PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   tests-cpp-test_base
   yt-yt-ytlib
+  library-query-engine
   yt-core-test_framework
 )
 

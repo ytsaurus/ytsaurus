@@ -46,9 +46,12 @@ struct TSetNodeSchedulingSegmentOptions
     std::string NodeAddress;
     ESchedulingSegment OldSegment = ESchedulingSegment::Default;
     ESchedulingSegment NewSegment = ESchedulingSegment::Default;
+    TGuid NodeRegistrationId;
 };
 
 using TSetNodeSchedulingSegmentOptionsList = std::vector<TSetNodeSchedulingSegmentOptions>;
+
+bool TryApplyNodeSchedulingSegmentChange(TNodeState* node, const TSetNodeSchedulingSegmentOptions& options);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -89,7 +92,7 @@ public:
         const TExecNodeDescriptorPtr& nodeDescriptor,
         ESchedulingSegmentModuleType moduleType);
 
-    static TString GetNodeTagFromModuleName(
+    static std::string GetNodeTagFromModuleName(
         const std::string& moduleName,
         ESchedulingSegmentModuleType moduleType);
 
@@ -103,7 +106,8 @@ public:
 
     TError InitOrUpdateOperationSchedulingSegment(
         TOperationId operationId,
-        const TOperationStatePtr& operationState) const;
+        const TOperationStatePtr& operationState,
+        int fullHostAllocationGpuDemand) const;
 
     void UpdateConfig(TStrategySchedulingSegmentsConfigPtr config);
 
@@ -151,8 +155,9 @@ private:
         TUpdateSchedulingSegmentsContext* context) const;
 
     void CollectCurrentResourceAmountPerSegment(TUpdateSchedulingSegmentsContext* context) const;
-    void ResetOperationModuleAssignments(TUpdateSchedulingSegmentsContext* context) const;
     void CollectFairResourceAmountPerSegment(TUpdateSchedulingSegmentsContext* context) const;
+    void LogOperationFairShareTransitions(TUpdateSchedulingSegmentsContext* context) const;
+    void ResetOperationModuleAssignments(TUpdateSchedulingSegmentsContext* context) const;
     void AssignOperationsToModules(TUpdateSchedulingSegmentsContext* context) const;
 
     void ValidateInfinibandClusterTags(TUpdateSchedulingSegmentsContext* context) const;

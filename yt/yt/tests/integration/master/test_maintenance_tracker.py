@@ -18,7 +18,6 @@ from datetime import datetime
 ################################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestMaintenanceTracker(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_NODES = 3
@@ -97,13 +96,10 @@ class TestMaintenanceTracker(YTEnvSetup):
     @authors("kvk1920")
     def test_deprecation_message(self):
         set("//sys/@config/node_tracker/forbid_maintenance_attribute_writes", True)
-        try:
-            node = ls("//sys/cluster_nodes")[0]
-            for flag in self._KIND_TO_FLAG.values():
-                with raises_yt_error("deprecated"):
-                    set(f"//sys/cluster_nodes/{node}/@{flag}", True)
-        finally:
-            set("//sys/@config/node_tracker/forbid_maintenance_attribute_writes", False)
+        node = ls("//sys/cluster_nodes")[0]
+        for flag in self._KIND_TO_FLAG.values():
+            with raises_yt_error("Node attribute .* is deprecated"):
+                set(f"//sys/cluster_nodes/{node}/@{flag}", True)
 
     @authors("kvk1920")
     def test_add_remove(self):
@@ -325,7 +321,6 @@ class TestMaintenanceTracker(YTEnvSetup):
 ################################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestMaintenanceTrackerMulticell(TestMaintenanceTracker):
     ENABLE_MULTIDAEMON = True
     NUM_SECONDARY_MASTER_CELLS = 2
@@ -358,7 +353,33 @@ class TestMaintenanceTrackerMulticell(TestMaintenanceTracker):
 ################################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestMaintenanceTrackerWithRpc(TestMaintenanceTracker):
     ENABLE_MULTIDAEMON = True
     DRIVER_BACKEND = "rpc"
+
+    def teardown_method(self, method):
+        for location in ls("//sys/chunk_locations"):
+            remove_maintenance("chunk_location", location, all=True)
+        super().teardown_method(method)
+
+    @authors("evanevannnn")
+    @pytest.mark.parametrize("kind, flag", [
+        ("decommission", "decommissioned"),
+        ("disable_write_sessions", "disable_write_sessions"),
+    ])
+    def test_chunk_location_maintenance(self, kind, flag):
+        """Validate adding and removing chunk location maintenance through the RPC proxy."""
+        location = ls("//sys/chunk_locations")[0]
+        path = f"//sys/chunk_locations/{location}"
+
+        maintenance_id = add_maintenance("chunk_location", location, kind, "RPC maintenance")[location]
+        requests = get(f"{path}/@maintenance_requests")
+        assert list(requests) == [maintenance_id]
+        assert requests[maintenance_id]["type"] == kind
+        assert requests[maintenance_id]["comment"] == "RPC maintenance"
+        assert get(f"{path}/@{flag}")
+
+        removed = remove_maintenance("chunk_location", location, id_=maintenance_id)
+        assert removed == {location: {kind: 1}}
+        assert not get(f"{path}/@maintenance_requests")
+        assert not get(f"{path}/@{flag}")

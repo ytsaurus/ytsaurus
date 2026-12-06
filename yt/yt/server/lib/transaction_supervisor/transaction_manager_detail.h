@@ -6,7 +6,7 @@
 
 #include <yt/yt/core/logging/logger_owner.h>
 
-#include <yt/yt/core/misc/ring_queue.h>
+#include <library/cpp/yt/containers/ring_queue.h>
 
 namespace NYT::NTransactionSupervisor {
 
@@ -40,13 +40,12 @@ protected:
 
     void RegisterTransactionActionHandlers(
         TTypeErasedTransactionActionDescriptor<TTransaction, TSaveContext, TLoadContext> descriptor);
+    THashSet<std::string> GenerateStrongOrderingTags(TTransaction* transaction);
     void RunPrepareTransactionActions(
         TTransaction* transaction,
         const TTransactionPrepareOptions& options);
     void RunCommitTransactionActions(TTransaction* transaction, const TTransactionCommitOptions& options);
-    // COMPAT(kvk1920): drop #requireLegacyBehavior after both Chaos and tablet
-    // reigns |FixTransactionActionAbort| are removed.
-    void RunAbortTransactionActions(TTransaction* transaction, const TTransactionAbortOptions& options, bool requireLegacyBehavior);
+    void RunAbortTransactionActions(TTransaction* transaction, const TTransactionAbortOptions& options);
     void RunSerializeTransactionActions(TTransaction* transaction);
 
 private:

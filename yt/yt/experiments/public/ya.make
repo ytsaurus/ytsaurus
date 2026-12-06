@@ -1,7 +1,5 @@
 RECURSE(
     arithmetic_expression
-    bus_echo_client
-    bus_echo_server
     check_schema_compatibility
     chyt_query
     collect_chunk_statistics
@@ -11,7 +9,6 @@ RECURSE(
     crash_handler_test
     distributed_throttler
     dns_test
-    dynamic_table_nbd_server
     footprint
     formats_test
     grpc_proxy_python_sample
@@ -20,7 +17,6 @@ RECURSE(
     http_server
     hunkifier
     hydra_stress_test
-    in_memory_nbd_server
     log_compression
     lsm_simulator
     moody_camel_skew

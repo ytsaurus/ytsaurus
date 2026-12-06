@@ -12,10 +12,26 @@ TOperationPoolTreeRuntimeParametersPtr GetSchedulingOptionsPerPoolTree(const IOp
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TPoolPermissionValidationFilter
+{
+public:
+    // Filter matches every tree.
+    TPoolPermissionValidationFilter() = default;
+
+    explicit TPoolPermissionValidationFilter(const TOperationRuntimeParametersUpdate& update);
+
+    bool Matches(const IPoolTreePtr& tree) const;
+
+private:
+    const std::optional<THashSet<std::string>> AllowedTreeIds_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TSchedulerTreeAlertDescriptor
 {
     ESchedulerAlertType Type;
-    TString Message;
+    std::string Message;
 };
 
 const std::vector<TSchedulerTreeAlertDescriptor>& GetSchedulerTreeAlertDescriptors();

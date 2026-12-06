@@ -14,16 +14,18 @@ IF (NOT OPENSOURCE)
         error_manager
         excel
         firehose
-        grant_permissions
         hermes
         id_to_path_mapping
         job_log_viewer
         klacalka
         lib
         ml
+        odin-chat-bot
         perfetto
         resource-pumper
+        shiva
         solomon-resolver
         thor
+        moondiscover
     )
 ENDIF()

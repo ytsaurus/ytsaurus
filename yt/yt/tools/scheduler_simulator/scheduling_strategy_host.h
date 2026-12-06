@@ -58,17 +58,19 @@ public:
     int GetNodeShardId(NNodeTrackerClient::TNodeId nodeId) const override;
     void AbortAllocationsAtNode(NNodeTrackerClient::TNodeId nodeId, NScheduler::EAbortReason reason) override;
 
+    NObjectClient::TCellTag GetPrimaryMasterCellTag() const override;
+
     std::optional<int> FindMediumIndexByName(const std::string& mediumName) const override;
     const std::string& GetMediumNameByIndex(int mediumIndex) const override;
 
-    TString FormatResources(const NScheduler::TJobResourcesWithQuota& resources) const override;
+    std::string FormatResources(const NScheduler::TJobResourcesWithQuota& resources) const override;
     void SerializeResources(const NScheduler::TJobResourcesWithQuota& resources, NYson::IYsonConsumer* consumer) const override;
     void SerializeDiskQuota(const NScheduler::TDiskQuota& diskQuota, NYson::IYsonConsumer* consumer) const override;
 
     void ValidatePoolPermission(
         const std::string& treeId,
         NObjectClient::TObjectId poolObjectId,
-        const TString& poolName,
+        const std::string& poolName,
         const std::string& user,
         NYTree::EPermission permission) const override;
 
@@ -94,7 +96,7 @@ public:
     void LogResourceMetering(
         const NScheduler::TMeteringKey& key,
         const NScheduler::TMeteringStatistics& statistics,
-        const THashMap<TString, TString>& otherTags,
+        const THashMap<std::string, std::string>& otherTags,
         TInstant connectionTime,
         TInstant previousLogTime,
         TInstant currentTime) override;
@@ -107,14 +109,14 @@ public:
 
     void CloseEventLogger();
 
-    const THashMap<std::string, TString>& GetUserDefaultParentPoolMap() const override;
+    const THashMap<std::string, std::string>& GetUserDefaultParentPoolMap() const override;
 
 private:
     const std::vector<NScheduler::TExecNodePtr>* ExecNodes_;
     NScheduler::TJobResources TotalResourceLimits_;
     mutable THashMap<NScheduler::TSchedulingTagFilter, NScheduler::TJobResources> FilterToAllocationResources_;
     mutable THashMap<NScheduler::TSchedulingTagFilter, NScheduler::TMemoryDistribution> FilterToMemoryDistribution_;
-    std::optional<NYson::TYsonWriter> LocalEventLogWriter_;
+    std::optional<NYson::TBufferedYsonWriter> LocalEventLogWriter_;
 
     NEventLog::IEventLogWriterPtr RemoteEventLogWriter_;
     std::unique_ptr<NYson::IYsonConsumer> RemoteEventLogConsumer_;

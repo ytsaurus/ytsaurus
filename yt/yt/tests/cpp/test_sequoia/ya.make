@@ -11,6 +11,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/opensource.inc)
 
 PEERDIR(
     yt/yt/tests/cpp/test_base
+    yt/yt/server/cypress_proxy
     yt/yt/ytlib
     yt/yt/core/test_framework
     yt/yt/library/named_value
@@ -41,7 +42,7 @@ SET(NO_STRIP yes)
 
 SIZE(LARGE)
 
-YT_SPEC(yt/yt/tests/integration/spec.yson)
+INCLUDE(${ARCADIA_ROOT}/yt/yt/tests/integration/yt_spec.inc)
 
 
 IF (CLANG_COVERAGE)

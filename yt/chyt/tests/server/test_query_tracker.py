@@ -1,6 +1,7 @@
 from yt_commands import (authors,
                          create, exists, read_table, write_table,
-                         raises_yt_error, create_user, set, make_ace, wait, get)
+                         raises_yt_error, create_user, set, make_ace, wait, get,
+                         start_transaction, abort_transaction)
 
 from yt.test_helpers import assert_items_equal
 
@@ -34,7 +35,7 @@ class TestQueriesChyt(ClickHouseTestBase):
     def setup_method(self, method):
         super().setup_method(method)
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_simple_query(self, query_tracker):
         with Clique(1, alias="*ch_alias"):
             settings = {"clique": "ch_alias", "cluster": "primary"}
@@ -45,15 +46,71 @@ class TestQueriesChyt(ClickHouseTestBase):
             assert query_info["result_count"] == 1
             assert_items_equal(query.read_result(0), [{"1": 1}])
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "buyval01")
+    def test_result_schema_contains_native_types(self, query_tracker):
+        with Clique(1, alias="*ch_alias"):
+            settings = {"clique": "ch_alias", "cluster": "primary"}
+            query_text = (
+                "select toUInt8(1) as uint8, "
+                "CAST(2, 'Nullable(Int16)') as nullable_int16, "
+                "toDateTime64('2019-01-01 00:00:00', 3, 'Asia/Istanbul') as datetime64, "
+                "CAST([1], 'Array(UInt8)') as array_uint8, "
+                "CAST('value', 'Variant(UInt64, String, Array(UInt64))') as variant"
+            )
+
+            query = start_query("chyt", query_text, settings=settings)
+            query.track()
+            schema = query.get_result(0)["schema"]
+            assert schema[0]["type_v3"] == "uint8"
+            assert schema[3]["type_v3"] == {
+                "type_name": "list",
+                "item": "uint8",
+            }
+
+            settings["annotate_result_schema_with_native_types"] = True
+            query = start_query("chyt", query_text, settings=settings)
+            query.track()
+            schema = query.get_result(0)["schema"]
+            assert [column["type_v3"]["tag"] for column in schema] == [
+                "UInt8",
+                "Nullable",
+                "DateTime64(3, 'Asia/Istanbul')",
+                "Array",
+                "Variant(Array(UInt64), String, UInt64)",
+            ]
+            assert schema[3]["type_v3"] == {
+                "type_name": "tagged",
+                "tag": "Array",
+                "item": {
+                    "type_name": "list",
+                    "item": {
+                        "type_name": "tagged",
+                        "tag": "UInt8",
+                        "item": "uint8",
+                    },
+                },
+            }
+
+    @authors("ivanzhukov", "mpereskokova")
+    def test_simple_query_not_indexed(self, query_tracker):
+        with Clique(1, alias="*ch_alias"):
+            settings = {"clique": "ch_alias", "cluster": "primary", "is_indexed": False}
+            query = start_query("chyt", "select 1", settings=settings)
+            query.track()
+
+            query_info = query.get()
+            assert query_info["result_count"] == 1
+            assert_items_equal(query.read_result(0), [{"1": 1}])
+
+    @authors("ivanzhukov", "gudqeit")
     def test_read_table(self, query_tracker):
         table_schema = [{"name": "value", "type": "int64"}]
-        create("table", "//tmp/test_table", attributes={"schema": table_schema})
-        write_table("//tmp/test_table", [{"value": 1}])
+        create("table", f"{self.tmp_path}/test_table", attributes={"schema": table_schema})
+        write_table(f"{self.tmp_path}/test_table", [{"value": 1}])
 
         with Clique(1, alias="*ch_alias"):
             settings = {"clique": "ch_alias", "cluster": "primary"}
-            query = start_query("chyt", "select * from `//tmp/test_table`", settings=settings)
+            query = start_query("chyt", f"select * from `{self.tmp_path}/test_table`", settings=settings)
             query.track()
 
             query_info = query.get()
@@ -67,30 +124,30 @@ class TestQueriesChyt(ClickHouseTestBase):
             assert result_info["schema"] == table_schema
             assert_items_equal(query.read_result(0), [{"value": 1}])
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_table_mutations(self, query_tracker):
         table_schema = [{"name": "value", "type": "int64"}]
-        create("table", "//tmp/t1", attributes={"schema": table_schema})
-        write_table("//tmp/t1", [{"value": 1}])
+        create("table", f"{self.tmp_path}/t1", attributes={"schema": table_schema})
+        write_table(f"{self.tmp_path}/t1", [{"value": 1}])
 
         with Clique(1, alias="*ch_alias"):
             settings = {"clique": "ch_alias", "cluster": "primary"}
-            query = "create table `//tmp/t2` engine=YtTable() as select * from `//tmp/t1`"
+            query = f"create table `{self.tmp_path}/t2` engine=YtTable() as select * from `{self.tmp_path}/t1`"
             query = start_query("chyt", query, settings=settings)
             query.track()
 
-            query = "insert into `//tmp/t2` select * from `//tmp/t1`"
+            query = f"insert into `{self.tmp_path}/t2` select * from `{self.tmp_path}/t1`"
             query = start_query("chyt", query, settings=settings)
             query.track()
 
-            query = start_query("chyt", "select * from `//tmp/t2`", settings=settings)
+            query = start_query("chyt", f"select * from `{self.tmp_path}/t2`", settings=settings)
             query.track()
 
             query_info = query.get()
             assert query_info["result_count"] == 1
             assert_items_equal(query.read_result(0), [{"value": 1}, {"value": 1}])
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_query_settings(self, query_tracker):
         with Clique(1, alias="*ch_alias"):
             query_text = "select * from numbers(5)"
@@ -118,16 +175,79 @@ class TestQueriesChyt(ClickHouseTestBase):
             query.track()
             assert_items_equal(query.read_result(0), expected)
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "nadya73")
+    def test_query_parameters(self, query_tracker):
+        with Clique(1, alias="*ch_alias"):
+            settings = {
+                "cluster": "primary",
+                "clique": "ch_alias",
+                "query_settings": {
+                    "param_word": "hello",
+                    # An ordinary setting alongside it must still be applied as a
+                    # setting: telling the two apart is the whole point.
+                    "limit": "2",
+                },
+            }
+            query = start_query(
+                "chyt",
+                "select number, {word:String} as word from numbers(10)",
+                settings=settings)
+            query.track()
+
+            assert_items_equal(query.read_result(0), [
+                {"number": 0, "word": "hello"},
+                {"number": 1, "word": "hello"},
+            ])
+
+    @authors("ivanzhukov", "nadya73")
+    def test_transaction_query_parameter(self, query_tracker):
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t", [{"i": 1}])
+        create("table", f"{self.tmp_path}/tt", attributes={"schema": [{"name": "i", "type": "int64"}]})
+
+        with Clique(1, alias="*ch_alias"):
+            tx = start_transaction(timeout=300000)
+            try:
+                settings = {
+                    "cluster": "primary",
+                    "clique": "ch_alias",
+                    "query_settings": {"param__yt_transaction_id": tx},
+                }
+
+                # NB: `insert ... select` rather than `insert ... values`: inline
+                # VALUES data does not survive the query tracker's transport.
+                query = start_query(
+                    "chyt", f'insert into "{self.tmp_path}/tt" select * from "{self.tmp_path}/t"', settings=settings)
+                query.track()
+                assert read_table(f"{self.tmp_path}/tt", tx=tx) == [{"i": 1}]
+                # Had the parameter been dropped, the row would be here already.
+                assert read_table(f"{self.tmp_path}/tt") == []
+
+                query = start_query("chyt", f'select * from "{self.tmp_path}/tt"', settings=settings)
+                query.track()
+                assert_items_equal(query.read_result(0), [{"i": 1}])
+            finally:
+                abort_transaction(tx)
+
+    @authors("ivanzhukov", "gudqeit")
     def test_query_error(self, query_tracker):
         with Clique(1, alias="*ch_alias"):
             settings = {"clique": "ch_alias", "cluster": "primary"}
-            query = start_query("chyt", "select * from `//tmp/t`", settings=settings)
+            query = start_query("chyt", f"select * from `{self.tmp_path}/t`", settings=settings)
             with raises_yt_error("failed"):
                 query.track()
             assert query.get_state() == "failed"
 
-    @authors("gudqeit")
+    @authors("buyval01")
+    def test_empty_query(self, query_tracker):
+        with Clique(1, alias="*ch_alias"):
+            settings = {"clique": "ch_alias", "cluster": "primary"}
+            query = start_query("chyt", "", settings=settings)
+            with raises_yt_error("Query is empty"):
+                query.track()
+            assert query.get_state() == "failed"
+
+    @authors("ivanzhukov", "gudqeit")
     def test_types(self, query_tracker):
         schema = [
             {
@@ -147,8 +267,8 @@ class TestQueriesChyt(ClickHouseTestBase):
                 "type": "string",
             },
         ]
-        create("table", "//tmp/t", attributes={"schema": schema})
-        write_table("//tmp/t", [
+        create("table", f"{self.tmp_path}/t", attributes={"schema": schema})
+        write_table(f"{self.tmp_path}/t", [
             {
                 "list_int32": [1, 2, 3],
                 "decimal32": encode_decimal("1.1", 9, 2),
@@ -163,7 +283,7 @@ class TestQueriesChyt(ClickHouseTestBase):
 
         with Clique(1, alias="*ch_alias"):
             settings = {"clique": "ch_alias", "cluster": "primary"}
-            query = start_query("chyt", "select * from `//tmp/t`", settings=settings)
+            query = start_query("chyt", f"select * from `{self.tmp_path}/t`", settings=settings)
             query.track()
 
             assert_items_equal(query.read_result(0), [
@@ -179,12 +299,12 @@ class TestQueriesChyt(ClickHouseTestBase):
                 },
             ])
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_user_has_no_access_to_clique(self, query_tracker):
         create_user("u1")
 
         table_schema = [{"name": "value", "type": "int64"}]
-        create("table", "//tmp/test_table", attributes={"schema": table_schema})
+        create("table", f"{self.tmp_path}/test_table", attributes={"schema": table_schema})
 
         with Clique(1, alias="*ch_alias"):
             acl = [make_ace("deny", "u1", "use")]
@@ -195,7 +315,7 @@ class TestQueriesChyt(ClickHouseTestBase):
             }
 
             query = start_query(
-                "chyt", "select * from `//tmp/test_table`",
+                "chyt", f"select * from `{self.tmp_path}/test_table`",
                 settings=settings,
                 authenticated_user="u1",
             )
@@ -203,13 +323,13 @@ class TestQueriesChyt(ClickHouseTestBase):
             with raises_yt_error("User \"u1\" has no access to clique \"ch_alias\""):
                 query.track()
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_user_has_no_access_to_data(self, query_tracker):
         create_user("u1")
 
         acl = [make_ace("deny", "u1", "read")]
         table_schema = [{"name": "value", "type": "int64"}]
-        create("table", "//tmp/test_table", attributes={"schema": table_schema, "acl": acl})
+        create("table", f"{self.tmp_path}/test_table", attributes={"schema": table_schema, "acl": acl})
 
         with Clique(1, alias="*ch_alias"):
             acl = [make_ace("allow", "u1", "use")]
@@ -220,15 +340,15 @@ class TestQueriesChyt(ClickHouseTestBase):
             }
 
             query = start_query(
-                "chyt", "select * from `//tmp/test_table`",
+                "chyt", f"select * from `{self.tmp_path}/test_table`",
                 settings=settings,
                 authenticated_user="u1",
             )
 
-            with raises_yt_error(AuthorizationErrorCode):
+            with raises_yt_error(code=AuthorizationErrorCode):
                 query.track()
 
-    @authors("mpereskokova")
+    @authors("ivanzhukov", "mpereskokova")
     def test_query_ids(self, query_tracker):
         with Clique(1, alias="*ch_alias") as clique:
             settings = {"clique": "ch_alias", "cluster": "primary"}
@@ -237,7 +357,7 @@ class TestQueriesChyt(ClickHouseTestBase):
 
             wait(lambda: any(query.id == log["query_id"] for log in clique.make_query("select query_id from system.query_log")))
 
-    @authors("gudeqit", "dakovalkov")
+    @authors("ivanzhukov", "gudeqit", "dakovalkov")
     def test_conversion_for_const_columns(self, query_tracker):
         with Clique(1, alias="*ch_alias"):
             settings = {"clique": "ch_alias", "cluster": "primary"}
@@ -266,7 +386,7 @@ class TestQueriesChyt(ClickHouseTestBase):
             query.track()
             assert query.read_result(0) == [{"a": encode_decimal("123.23", 30, 2)}]
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_conversion_for_enums(self, query_tracker):
         with Clique(1, alias="*ch_alias"):
             settings = {"clique": "ch_alias", "cluster": "primary"}
@@ -278,7 +398,7 @@ class TestQueriesChyt(ClickHouseTestBase):
             query.track()
             assert query.read_result(0) == [{"a": "a"}]
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_conversion_for_ip_addresses(self, query_tracker):
         with Clique(1, alias="*ch_alias"):
             settings = {"clique": "ch_alias", "cluster": "primary"}
@@ -290,7 +410,7 @@ class TestQueriesChyt(ClickHouseTestBase):
             query.track()
             assert query.read_result(0) == [{"ip": "::ffff:127.0.0.1"}]
 
-    @authors("dakovalkov")
+    @authors("ivanzhukov", "dakovalkov")
     def test_system_query_log(self, query_tracker):
         with Clique(1, alias="*ch_alias") as clique:
             wait(lambda: len(clique.make_query("select * from system.query_log limit 1")) > 0)
@@ -301,7 +421,7 @@ class TestQueriesChyt(ClickHouseTestBase):
 
             assert len(query.read_result(0)) > 0
 
-    @authors("dakovalkov")
+    @authors("ivanzhukov", "dakovalkov")
     def test_unsupported_types(self, query_tracker):
         with Clique(1, alias="*ch_alias"):
             settings = {"clique": "ch_alias", "cluster": "primary"}
@@ -318,9 +438,9 @@ class TestQueriesChyt(ClickHouseTestBase):
                 "en": "hello",
             }]
 
-    @authors("a-dyu")
+    @authors("ivanzhukov", "a-dyu")
     def test_multiquery(self, query_tracker):
-        root_dir = "//tmp/exporter"
+        root_dir = f"{self.tmp_path}/exporter"
         create("map_node", root_dir)
         patch = {
             "yt": {
@@ -333,16 +453,16 @@ class TestQueriesChyt(ClickHouseTestBase):
                 },
             }
         }
-        create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
-        write_table("//tmp/t", [{"a": 1}])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t", [{"a": 1}])
         with Clique(1, config_patch=patch, alias="*ch_alias"):
             settings = {"clique": "ch_alias", "cluster": "primary"}
             query = start_query(
                 "chyt",
-                """
+                f"""
                                 select 1; // some comment
-                                 set param_x=42; select {x:UInt32} as result; /* block comment */
-                                 select a from '//tmp/t';
+                                 set param_x=42; select {{x:UInt32}} as result; /* block comment */
+                                 select a from '{self.tmp_path}/t';
                                 """,
                 settings=settings,
             )
@@ -363,33 +483,37 @@ class TestQueriesChyt(ClickHouseTestBase):
             rows = [r for r in read_table(table_path) if match(r)]
             assert len(rows) == 4
 
-    @authors("denmogilevec")
+    @authors("ivanzhukov", "denmogilevec")
     def test_instance_specification(self, query_tracker):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "test_column", "type": "int64"}]})
-        write_table("//tmp/t", [{"test_column" : i * 30} for i in range(3)])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "test_column", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t", [{"test_column" : i * 30} for i in range(3)])
         with Clique(4, export_query_log=True, alias="*ch_alias") as clique:
-            for instance_job_cookie in range(4):
-                settings = {"clique": "ch_alias", "cluster": "primary", "instance": instance_job_cookie}
-                query = "select * from `//tmp/t`"
-                query = start_query(
+            queries = [
+                start_query(
                     "chyt",
-                    query,
-                    settings=settings,
+                    f"select * from `{self.tmp_path}/t`",
+                    settings={"clique": "ch_alias", "cluster": "primary", "instance": cookie},
                 )
+                for cookie in range(4)
+            ]
+            for query in queries:
                 query.track()
 
-                rows = clique.wait_and_get_query_log_rows(query.id, include_secondary_queries=False)
-                assert len(rows) == 1
-                assert rows[0]["chyt_instance_cookie"] == instance_job_cookie
+            rows = clique.wait_and_get_query_log_rows_batch(
+                [query.id for query in queries], include_secondary_queries=False,
+            )
+            assert {row["query_id"]: row["chyt_instance_cookie"] for row in rows} == {
+                query.id: cookie for cookie, query in enumerate(queries)
+            }
 
-    @authors("denmogilevec")
+    @authors("ivanzhukov", "denmogilevec")
     def test_query_cancel(self, query_tracker):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
         for _ in range(10):
-            write_table("<append=%true>//tmp/t", [{"a": i} for i in range(100)])
+            write_table(f"<append=%true>{self.tmp_path}/t", [{"a": i} for i in range(100)])
         with Clique(1, export_query_log=True) as clique:
             settings = {"clique": clique.alias, "cluster": "primary"}
-            query = """ SELECT * FROM `//tmp/t` WHERE NOT ignore(sleep(1));"""
+            query = f""" SELECT * FROM `{self.tmp_path}/t` WHERE NOT ignore(sleep(1));"""
             query = start_query("chyt", query, settings=settings)
             time.sleep(2)
 
@@ -412,7 +536,30 @@ class TestQueriesChyt(ClickHouseTestBase):
             wait(lambda: len([r for r in read_table(clique.query_log_table_path) if match(r)]) > 0)
             rows = [r for r in read_table(clique.query_log_table_path) if match(r)]
             print(rows)
-            assert all(row["type"] == "ExceptionWhileProcessing" for row in rows)
+            for row in rows:
+                assert row["type"] in ("ExceptionBeforeStart", "ExceptionWhileProcessing")
+                assert row["exception_code"] in (236, 394)
+
+
+class TestQueriesChytWithRowLimit(ClickHouseTestBase):
+    QUERY_TRACKER_DYNAMIC_CONFIG = {
+        "chyt_engine": {
+            "row_count_limit": 100,
+        },
+    }
+
+    @authors("ivanzhukov", "ulya-sidorina")
+    def test_result_truncation(self, query_tracker):
+        with Clique(1, alias="*ch_alias"):
+            settings = {"clique": "ch_alias", "cluster": "primary"}
+
+            query = start_query("chyt", "select number from numbers(100)", settings=settings)
+            query.track()
+            assert not query.get_result(0)["is_truncated"]
+
+            query = start_query("chyt", "select number from numbers(101)", settings=settings)
+            query.track()
+            assert query.get_result(0)["is_truncated"]
 
 
 class TestChytEngineProgress(ClickHouseTestBase):
@@ -476,25 +623,23 @@ class TestChytEngineProgress(ClickHouseTestBase):
 
         return self.QUERY_QUEUE.get()
 
-    @authors("buyval01")
-    # TODO(buyval01): CHYT-1369
-    # @pytest.mark.parametrize("wait_progress_finish", [True, False])
-    @pytest.mark.parametrize("wait_progress_finish", [False])
+    @authors("ivanzhukov", "buyval01")
+    @pytest.mark.parametrize("wait_progress_finish", [True, False])
     @pytest.mark.parametrize("enable_pull_mode", [False, True])
     def test_simple(self, query_tracker, wait_progress_finish, enable_pull_mode):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "a", "type": "int64"}]})
         for _ in range(10):
-            write_table("<append=%true>//tmp/t", [{"a": i} for i in range(100)])
+            write_table(f"<append=%true>{self.tmp_path}/t", [{"a": i} for i in range(100)])
 
-        table_row_count = get("//tmp/t/@row_count")
-        table_data_weight = get("//tmp/t/@data_weight")
+        table_row_count = get(f"{self.tmp_path}/t/@row_count")
+        table_data_weight = get(f"{self.tmp_path}/t/@data_weight")
 
         with Clique(1) as clique:
             settings = {"clique": clique.alias, "cluster": "primary"}
             if enable_pull_mode:
                 settings["query_settings"] = {"chyt.execution.enable_input_specs_pulling": "1"}
 
-            query = """ SELECT * FROM `//tmp/t` WHERE NOT ignore(sleep(1));"""
+            query = f""" SELECT * FROM `{self.tmp_path}/t` WHERE NOT ignore(sleep(1));"""
             query = self.async_start_and_track_query(query, settings)
 
             previous_total_progress = defaultdict(int)

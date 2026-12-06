@@ -31,7 +31,7 @@ target_link_libraries(unittester-server-lib-misc PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
@@ -55,6 +55,8 @@ target_link_options(unittester-server-lib-misc PRIVATE
 )
 
 target_sources(unittester-server-lib-misc PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/unittests/versioned_blob_storage_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/unittests/format_manager_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/unittests/max_min_balancer_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/misc/unittests/release_queue_ut.cpp
 )

@@ -23,7 +23,7 @@ struct TChaosCacheBootstrapConfig
 {
     bool AbortOnUnrecognizedOptions;
 
-    NBus::TBusConfigPtr BusClient;
+    NBus::NTcp::TBusConfigPtr BusClient;
 
     NChaosCache::TChaosCacheConfigPtr ChaosCache;
 
@@ -56,6 +56,8 @@ DEFINE_REFCOUNTED_TYPE(TChaosCacheProgramConfig)
 struct TChaosCacheDynamicConfig
     : public TSingletonsDynamicConfig
 {
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     REGISTER_YSON_STRUCT(TChaosCacheDynamicConfig);
 
     static void Register(TRegistrar registrar);

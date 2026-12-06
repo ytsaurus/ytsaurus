@@ -1,8 +1,9 @@
 # flake8: noqa
 from yt_dashboard_generator.dashboard import Rowset
-from yt_dashboard_generator.sensor import MultiSensor
+from yt_dashboard_generator.sensor import MultiSensor, EmptyCell
 from yt_dashboard_generator.backends.monitoring import MonitoringTag
 from yt_dashboard_generator.backends.monitoring.sensors import MonitoringExpr
+from yt_dashboards.jobs_monitor import BYTES_LABEL
 
 from .common import cpu_usage
 
@@ -26,6 +27,12 @@ def build_user_lsm():
             .aggr("table_path", "table_tag")
             .all(kind)
             .series_max(kind))
+
+    throttled_update_tablet_stores = (lambda sensor:
+        MonitoringExpr(NodeTablet(sensor))
+            .aggr(MonitoringTag("host"))
+            .all("cell_tag")
+            .top_max(30))
 
     queue_size_hint = """\
 Normally queue size should be around zero. The queue larger than a few hundreds \
@@ -78,6 +85,44 @@ an additional factor of 1 to write amplification). Normal values are around 2-5.
                 "Max overlapping store count (per table)",
                 MultiSensor(osc("table_path"), osc("table_tag")).top(False))
         .row()
+            .cell(
+                "Compaction/partitioning data weight (per node)",
+                NodeTablet("yt.tablet_node.store_compactor.out_data_weight.rate")
+                    .aggr("activity", "eden", "reason", "table_path", "table_tag"))
+            .cell(
+                "Throttled update tablet stores on master",
+                MultiSensor(
+                    throttled_update_tablet_stores(
+                        "yt.tablet_node.global_stores_update_throttler.throttled_update_tablet_stores.rate|"
+                        "yt.tablet_node.store_flusher.throttled_update_tablet_stores.rate")
+                        .all("reason")
+                        .alias("reason: {{reason}}, cell_tag: {{cell_tag}}"),
+                    # COMPAT(alexelexa)
+                    throttled_update_tablet_stores("yt.tablet_node.store_compactor.throttled_update_tablet_stores.rate")
+                        .alias("reason: compaction + partitioning, cell_tag: {{cell_tag}}"),
+                ).top(False))
+        .row()
+            .aggr("eden", MonitoringTag("host"))
+            .all("table_path", "reason")
+            .stack()
+            .cell(
+                "Compaction data weight (per table, with reasons)",
+                NodeTablet("yt.tablet_node.store_compactor.out_data_weight.rate")
+                    .value("activity", "compaction"))
+            .cell(
+                "Partitioning data weight (per table, with reasons)",
+                NodeTablet("yt.tablet_node.store_compactor.out_data_weight.rate")
+                    .value("activity", "partitioning"))
+        .row()
             .cell("StoreCompact thread pool CPU usage", cpu_usage("StoreCompact"))
             .cell("Compression thread pool CPU usage", cpu_usage("Compression"))
+        .row()
+            .cell(
+                "Tablet background memory",
+                TabNode("yt.cluster_node.memory_usage.used")
+                    .value("category", "tablet_background")
+                    .host_container_legend_format()
+                    .unit("UNIT_BYTES_SI"),
+                yaxis_label=BYTES_LABEL)
+            .cell("", EmptyCell())
         ).owner

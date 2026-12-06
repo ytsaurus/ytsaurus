@@ -31,7 +31,7 @@
 
 using namespace NYT::NConcurrency;
 
-auto YsonWriter = NYT::NYson::TYsonWriter(&Cout, NYT::NYson::EYsonFormat::Text, NYT::NYson::EYsonType::ListFragment);
+auto YsonWriter = NYT::NYson::TBufferedYsonWriter(&Cout, NYT::NYson::EYsonFormat::Text, NYT::NYson::EYsonType::ListFragment);
 auto YsonList = NYT::NYTree::BuildYsonListFragmentFluently(&YsonWriter);
 
 // NOTE(dakovalkov): CreateIOEngine depends on some global variables.
@@ -170,6 +170,7 @@ void ProcessChunkMeta(const TFsPath& pathToMeta)
             .Item("string_column_avg_dw200_count").Value(stringColumnAvgDW200Count)
             .Item("table_schema_key_column_count").Value(tableSchema.GetKeyColumnCount())
         .EndMap();
+    YsonWriter.Flush();
 }
 
 void TraverseDisks(const TFsPath& currentPath);
@@ -244,9 +245,10 @@ void TraverseDisks(const TFsPath& currentPath)
     std::cerr << "Started traversing node\n\n";
     ProgressState.StartTime = TInstant::Now();
 
+    // TODO(babenko): drop TVector<TString> once TFsPath::ListNames accepts std::vector<std::string>.
     TVector<TString> children;
     currentPath.ListNames(children);
-    std::vector<TString> disks;
+    std::vector<std::string> disks;
     for (const auto& child : children) {
         if (child.StartsWith("disk")) {
             disks.emplace_back(child);
@@ -266,9 +268,10 @@ void TraverseSuffixes(const TFsPath& currentPath)
 {
     ProgressState.CurrentPartCount = 0;
     ProgressState.CurrentlyProcessedPartCount = 0;
+    // TODO(babenko): drop TVector<TString> once TFsPath::ListNames accepts std::vector<std::string>.
     TVector<TString> children;
     currentPath.ListNames(children);
-    std::vector<TString> suffixes;
+    std::vector<std::string> suffixes;
     for (const auto& child : children) {
         if (child.length() == 2) {
             suffixes.emplace_back(child);
@@ -288,9 +291,10 @@ void TraverseChunkMetas(const TFsPath& currentPath)
 {
     ProgressState.CurrentChunkCount = 0;
     ProgressState.CurrentlyProcessedChunkCount = 0;
+    // TODO(babenko): drop TVector<TString> once TFsPath::ListNames accepts std::vector<std::string>.
     TVector<TString> children;
     currentPath.ListNames(children);
-    std::vector<TString> chunkMetas;
+    std::vector<std::string> chunkMetas;
     for (const auto& child : children) {
         if (child.EndsWith(".meta")) {
             chunkMetas.emplace_back(child);
@@ -310,5 +314,6 @@ void TraverseChunkMetas(const TFsPath& currentPath)
 int main(int /*argc*/, char** /*argv*/)
 {
     TraverseDisks("./");
+    YsonWriter.Flush();
     return 0;
 }

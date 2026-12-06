@@ -1,3 +1,5 @@
+#pragma once
+
 #include "cypress_bindings.h"
 #include "public.h"
 #include "spare_instances.h"
@@ -11,19 +13,23 @@ namespace NYT::NCellBalancer {
 class TNodeTagManager
 {
 public:
+    DEFINE_BYVAL_RO_PROPERTY(int, NodeReleasementBudget);
+
+public:
     TNodeTagManager(
         std::string bundleName,
         const TSchedulerInputState& input,
         TSpareInstanceAllocator<TSpareNodesInfo>* spareNodeAllocator,
         TSchedulerMutations* mutations,
-        INodeTrackerPtr nodeTracker);
+        INodeTrackerPtr nodeTracker,
+        int nodeReleasementBudget);
 
     // * Collects alive bundle nodes (with immediate grace period).
     // * Picks data centers to populate.
     // * Creates assignment/releasement operations for bundle nodes
     //   for own nodes in active/inactive data centers.
     // * Processes assignments/releasements of bundle nodes.
-    // * Creates spare node asignments/releasements if needed.
+    // * Creates spare node assignments/releasements if needed.
     // * Processes assignments/releasements of spare nodes.
     void SetNodeTags();
 
@@ -35,6 +41,18 @@ private:
     const INodeTrackerPtr NodeTracker_;
 
     NLogging::TLogger Logger;
+
+    struct TDataCenterStatus
+    {
+        // Data center does not have enough alive bundle nodes (even with spare ones).
+        bool Unfeasible = false;
+
+        // Data center has enough alive bundle nodes with needed node tag and not decomissioned.
+        bool HaveEnoughAssignedNodes = false;
+
+        // Whether the data center is not considered redundant.
+        bool Active = false;
+    };
 
     // Handles node assignment pipeline. Performs the following actions
     // with the node in order:
@@ -118,7 +136,7 @@ private:
         const THashMap<std::string, THashSet<std::string>>& aliveBundleNodes,
         const TIndexedEntries<TTabletNodeInfo>& tabletNodes);
 
-    THashSet<std::string> GetDataCentersToPopulate(
+    THashMap<std::string, TDataCenterStatus> GetDataCentersToPopulate(
         const std::string& nodeTagFilter,
         const THashMap<std::string, THashSet<std::string>>& perDataCenterAliveNodes,
         const TPerDataCenterSpareNodesInfo& spareNodesInfo);

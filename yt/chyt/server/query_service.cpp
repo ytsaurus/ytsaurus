@@ -28,6 +28,7 @@
 #include <Interpreters/executeQuery.h>
 #include <Interpreters/Session.h>
 #include <Parsers/parseQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Processors/Executors/CompletedPipelineExecutor.h>
 #include <Processors/Executors/PullingAsyncPipelineExecutor.h>
 
@@ -65,6 +66,7 @@ struct TRowset
 {
     TSharedRef Rowset;
     i64 TotalRowCount;
+    bool IsTruncated;
 };
 
 template <class TRequest>
@@ -78,7 +80,7 @@ public:
         , Host_(host)
         , User_(user)
         , InitialQueryId_(queryId)
-        , CompositeSettings_(TCompositeSettings::Create(/*convertUnsupportedTypesToString*/ true))
+        , ConversionSettings_()
     { }
 
     TErrorOr<std::vector<TRowset>> Execute()
@@ -121,7 +123,7 @@ private:
     TQueryId InitialQueryId_;
     DB::ContextMutablePtr QueryContext_;
     DB::BlockIO BlockIO_;
-    TCompositeSettingsPtr CompositeSettings_;
+    TConversionSettingsPtr ConversionSettings_;
     std::vector<TRowset> Result_;
 
     void Run()
@@ -148,9 +150,12 @@ private:
         for (size_t i = 0; i < queries.size(); ++i) {
             SetupHostContext(Host_, QueryContext_, additionalQueryIds[i], traceContext);
             SetNextQueryId(additionalQueryIds[i]);
+            PrepareSettings();
             BuildPipeline(TString(queries[i]));
             ProcessPipeline();
         }
+
+        GetQueryContext(QueryContext_)->Finish();
     }
 
     void SetNextQueryId(TQueryId queryId)
@@ -174,14 +179,37 @@ private:
         QueryContext_->setQueryKind(DB::ClientInfo::QueryKind::INITIAL_QUERY);
         QueryContext_->setCurrentQueryId(ToString(InitialQueryId_));
 
+        if (Request_->has_parent_transaction_id()) {
+            auto parentTransactionId = FromProto<NTransactionClient::TTransactionId>(
+                Request_->parent_transaction_id());
+            QueryContext_->setQueryParameter(ParamTransactionId, ToString(parentTransactionId));
+        }
+
         DB::SettingsChanges settingsChanges;
         auto& chytRequest = Request_->chyt_request();
         for (const auto& [key, value] : chytRequest.settings()) {
+            constexpr std::string_view ParameterPrefix(DB::QUERY_PARAMETER_NAME_PREFIX);
+            if (key.StartsWith(ParameterPrefix)) {
+                auto name = std::string(std::string_view(key).substr(ParameterPrefix.size()));
+                if (!name.empty() && !QueryContext_->getQueryParameters().contains(name)) {
+                    QueryContext_->setQueryParameter(name, std::string(value));
+                }
+                continue;
+            }
             std::string_view view(value);
             settingsChanges.emplace_back(key, DB::Field(view));
         }
         QueryContext_->checkSettingsConstraints(settingsChanges, DB::SettingSource::QUERY);
         QueryContext_->applySettingsChanges(settingsChanges);
+    }
+
+    void PrepareSettings()
+    {
+        auto querySettings = GetQueryContext(QueryContext_)->GetContextSettings(QueryContext_);
+        ConversionSettings_ = querySettings->Conversion;
+        ConversionSettings_->Composite->ConvertUnsupportedTypesToString = true;
+        ConversionSettings_->Composite->AnnotateResultSchemaWithNativeTypes =
+            Request_->annotate_result_schema_with_native_types();
     }
 
     void BuildPipeline(const TString& query)
@@ -218,25 +246,26 @@ private:
             if (!Request_->has_row_count_limit()) {
                 return false;
             }
-            return std::ssize(rowset) >= Request_->row_count_limit();
+            return std::ssize(rowset) > Request_->row_count_limit();
         };
         while (!rowCountLimitExceeded() && executor.pull(block)) {
             if (!block) {
                 continue;
             }
-            auto rowRange = ToRowRange(block, dataTypes, columnIndexToId, CompositeSettings_);
+            auto rowRange = ToRowRange(block, dataTypes, columnIndexToId, ConversionSettings_);
             auto capturedRows = rowBuffer->CaptureRows(rowRange);
             rowset.insert(rowset.end(), capturedRows.begin(), capturedRows.end());
         }
 
-        if (rowCountLimitExceeded()) {
+        bool isTruncated = rowCountLimitExceeded();
+        if (isTruncated) {
             rowset.resize(Request_->row_count_limit());
         }
 
         auto totalRowCount = std::ssize(rowset);
 
         auto wireRowset = ConvertToWireRowset(schema, rowset);
-        Result_.emplace_back(TRowset{wireRowset, totalRowCount});
+        Result_.emplace_back(TRowset{wireRowset, totalRowCount, isTruncated});
         BlockIO_.onFinish();
     }
 
@@ -264,7 +293,7 @@ private:
         std::vector<TColumnSchema> columnSchemas;
         columnSchemas.reserve(block.columns());
         for (auto& column : block) {
-            columnSchemas.emplace_back(column.name, ToLogicalType(column.type, CompositeSettings_));
+            columnSchemas.emplace_back(column.name, ToLogicalType(column.type, ConversionSettings_));
         }
         return TTableSchema(columnSchemas);
     }
@@ -285,6 +314,9 @@ private:
             settings[DB::Setting::implicit_select]);
         if (!parseRes.second) {
             THROW_ERROR_EXCEPTION("Cannot parse and execute query part %Qv", parseRes.first);
+        }
+        if (queries.empty()) {
+            THROW_ERROR_EXCEPTION("Query is empty");
         }
 
         return queries;
@@ -315,10 +347,10 @@ private:
         const auto& user = context->GetAuthenticationIdentity().User;
         auto queryId = FromProto<TQueryId>(request->query_id());
 
-        context->SetRequestInfo("QueryId: %v, Query: %v, RowCountLimit: %v",
-            queryId,
-            request->chyt_request().query(),
-            request->row_count_limit());
+        context->AnnotateRequest()
+            .With("QueryId", queryId)
+            .With("Query", request->chyt_request().query())
+            .With("RowCountLimit", request->row_count_limit());
 
         ToProto(response->mutable_query_id(), queryId);
 
@@ -331,18 +363,17 @@ private:
         auto rowsetsOrError = call.Execute();
 
         if (rowsetsOrError.IsOK()) {
-            context->SetResponseInfo("QueryId: %v, ResultsCount: %v",
-                queryId,
-                rowsetsOrError.Value().size());
+            context->AnnotateResponse()
+                .With("ResultCount", rowsetsOrError.Value().size());
             std::vector<TSharedRef> attachments;
             for (auto& rowset : rowsetsOrError.Value()) {
                 attachments.push_back(std::move(rowset.Rowset));
+                response->add_is_truncated(rowset.IsTruncated);
             }
             response->Attachments() = std::move(attachments);
         } else {
-            context->SetResponseInfo("QueryId: %v, Error: %v",
-                queryId,
-                rowsetsOrError);
+            context->AnnotateResponse()
+                .With("Error", rowsetsOrError);
             ToProto(response->mutable_error(), rowsetsOrError);
         }
 
@@ -353,9 +384,10 @@ private:
     {
         auto queryId = FromProto<TQueryId>(request->query_id());
 
-        context->SetRequestInfo("QueryId: %v", queryId);
+        context->AnnotateRequest()
+            .With("QueryId", queryId);
 
-        auto isFinishedCount = 0;
+        auto finishedCount = 0;
         auto additionalQueryIds = WaitFor(Host_->GetQueryRegistry()->GetAdditionalQueryIds(queryId)).ValueOrThrow();
         if (additionalQueryIds.empty()) {
             additionalQueryIds.push_back(queryId);
@@ -364,18 +396,17 @@ private:
         for (const auto& additionalQueryId : additionalQueryIds) {
             auto queryProgress = WaitFor(Host_->GetQueryRegistry()->GetQueryProgress(additionalQueryId)).ValueOrThrow();
             if (queryProgress && queryProgress->TotalProgress.Finished) {
-                ++isFinishedCount;
+                ++finishedCount;
             }
             ToProto(response->mutable_multi_progress()->mutable_progresses()->Add(), additionalQueryId, queryProgress);
         }
         if (response->multi_progress().progresses().size() > 0) {
-            context->SetResponseInfo("QueryId: %v, ProgressesCount: %v, IsFinishedCount: %v",
-                queryId,
-                response->multi_progress().progresses().size(),
-                isFinishedCount);
+            context->AnnotateResponse()
+                .With("ProgressCount", response->multi_progress().progresses().size())
+                .With("FinishedCount", finishedCount);
         } else {
-            context->SetResponseInfo(
-                "No progress found because the query has already finished or was initiated on another instance");
+            context->AnnotateResponse()
+                .With("ProgressFound", false);
         }
 
         context->Reply();

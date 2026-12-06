@@ -2,17 +2,17 @@
 
 #include "public.h"
 
-#include <yt/yt/server/lib/rpc_proxy/config.h>
+#include <yt/yt/server/lib/api_service/config.h>
 
 #include <yt/yt/server/lib/misc/config.h>
 
 #include <yt/yt/server/lib/cypress_registrar/public.h>
 
-#include <yt/yt/server/lib/signature/public.h>
-
 #include <yt/yt/library/auth_server/config.h>
 
 #include <yt/yt/ytlib/api/native/config.h>
+
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
 
 #include <yt/yt/ytlib/node_tracker_client/public.h>
 
@@ -34,7 +34,9 @@
 
 #include <yt/yt/library/server_program/config.h>
 
-#include <yt/yt/library/tracing/jaeger/sampler.h>
+#include <yt/yt/library/tracing/jaeger/config.h>
+
+#include <yt/yt/library/signature/components/public.h>
 
 namespace NYT::NRpcProxy {
 
@@ -69,7 +71,7 @@ struct TAccessCheckerConfig
     //! Access checker will check use permission for
     //! PathPrefix/ProxyRole path or
     //! PathPrefix/ProxyRole/principal if UseAccessControlObjects is set.
-    TString PathPrefix;
+    NYPath::TYPath PathPrefix;
 
     // COMPAT(verytable): Drop it after migration to aco roles everywhere.
     bool UseAccessControlObjects;
@@ -130,7 +132,7 @@ struct TProxyBootstrapConfig
 
     int PublicRpcPort;
 
-    NBus::TBusServerConfigPtr PublicBusServer;
+    NBus::NTcp::TBusServerConfigPtr PublicBusServer;
 
     //! GRPC server configuration.
     NRpc::NGrpc::TServerConfigPtr GrpcServer;
@@ -146,14 +148,12 @@ struct TProxyBootstrapConfig
     NDynamicConfig::TDynamicConfigManagerConfigPtr DynamicConfigManager;
 
     // COMPAT(gritukan): Drop it after migration to tagged configs.
-    TString DynamicConfigPath;
+    NYPath::TYPath DynamicConfigPath;
     bool UseTaggedDynamicConfig;
 
     std::string Role;
 
     TProxyMemoryLimitsPtr MemoryLimits;
-
-    bool EnableShuffleService;
 
     THeapProfilerConfigPtr HeapProfiler;
 
@@ -192,22 +192,31 @@ struct TProxyDynamicConfig
 
     TAccessCheckerDynamicConfigPtr AccessChecker;
 
+    NDynamicTableAccessLog::TAccessLoggerConfigPtr AccessLogger;
+
     NApi::NNative::TConnectionDynamicConfigPtr ClusterConnection;
 
-    NBus::TBusServerDynamicConfigPtr BusServer;
+    NBus::NTcp::TBusServerDynamicConfigPtr BusServer;
     NRpc::TServerDynamicConfigPtr RpcServer;
 
     TProxyMemoryLimitsPtr MemoryLimits;
 
     NSignature::TSignatureComponentsConfigPtr SignatureComponents;
 
-    std::optional<NCellMasterClient::TCellDirectorySynchronizerConfigPtr> MasterCellDirectorySynchronizer;
+    NCellMasterClient::TCellDirectorySynchronizerOverrideDynamicConfigPtr MasterCellDirectorySynchronizer;
 
     THashMap<std::string, double> WorkerPoolWeightOverrides;
+
+    bool UseWorkerPoolForBusXfer;
+    bool UseWorkerPoolForRpc;
 
     std::optional<int> WorkerThreadPoolSize;
 
     TNodeMemoryTrackerConfigPtr MemoryTracker;
+
+    NAuth::TAuthenticationManagerDynamicConfigPtr Auth;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TProxyDynamicConfig);
 

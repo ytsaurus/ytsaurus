@@ -9,6 +9,8 @@
 #include "master_connector.h"
 #include "user_directory.h"
 
+#include <yt/yt/server/lib/security_server/access_log.h>
+
 #include <yt/yt/server/lib/sequoia/cypress_transaction.h>
 #include <yt/yt/server/lib/sequoia/helpers.h>
 
@@ -20,7 +22,7 @@
 
 #include <yt/yt/ytlib/object_client/master_ypath_proxy.h>
 
-#include <yt/yt/ytlib/sequoia_client/connection.h>
+#include <yt/yt/ytlib/sequoia_client/client.h>
 #include <yt/yt/ytlib/sequoia_client/prerequisite_revision.h>
 #include <yt/yt/ytlib/sequoia_client/record_helpers.h>
 #include <yt/yt/ytlib/sequoia_client/transaction.h>
@@ -37,6 +39,8 @@
 #include <yt/yt/client/object_client/helpers.h>
 
 #include <yt/yt/core/rpc/dispatcher.h>
+
+#include <yt/yt/core/ytree/fluent.h>
 
 #include <library/cpp/iterator/enumerate.h>
 #include <library/cpp/iterator/zip.h>
@@ -369,7 +373,7 @@ void TraverseSelectedSubtree(
         const auto& currentPath = currentRecords.Front().Key.Path;
         while (
             !currentAncestors.empty() &&
-            !currentPath.Underlying().StartsWith(currentAncestors.top().Front().Key.Path.Underlying()))
+            !currentPath.Underlying().starts_with(currentAncestors.top().Front().Key.Path.Underlying()))
         {
             currentAncestors.pop();
         }
@@ -392,11 +396,66 @@ void TraverseSelectedSubtree(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace NDetail {
+
+////////////////////////////////////////////////////////////////////////////////
+
+TAccessLogTransactionInfo::TAccessLogTransactionInfo(std::vector<TAccessLogTransactionEntry> entries)
+    : Entries_(std::move(entries))
+{ }
+
+void TAccessLogTransactionInfo::WriteTransactionInfo(IYsonConsumer* consumer) const
+{
+    int size = std::ssize(Entries_);
+    for (int index = 0; index < size; ++index) {
+        const auto& entry = Entries_[index];
+
+        auto fluent = BuildYsonMapFragmentFluently(consumer);
+        fluent.Item("transaction_id").Value(entry.Id);
+        if (entry.Attributes) {
+            auto attributes = ConvertTo<IMapNodePtr>(entry.Attributes);
+            if (auto child = attributes->FindChild("title")) {
+                fluent.Item("transaction_title").Value(child);
+            }
+            for (const char* key : {"operation_id", "operation_title", "operation_type"}) {
+                if (auto child = attributes->FindChild(key)) {
+                    fluent.Item(key).Value(child);
+                }
+            }
+        }
+
+        if (index + 1 < size) {
+            consumer->OnKeyedItem("parent");
+            consumer->OnBeginMap();
+        }
+    }
+
+    for (int index = 0; index + 1 < size; ++index) {
+        consumer->OnEndMap();
+    }
+}
+
+TTransactionId TAccessLogTransactionInfo::GetTransactionId() const
+{
+    return Entries_.empty() ? NullTransactionId : Entries_.front().Id;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NDetail
+
+////////////////////////////////////////////////////////////////////////////////
+
 DEFINE_REFCOUNTED_TYPE(TSequoiaSession)
 
 TTransactionId TSequoiaSession::GetCurrentCypressTransactionId() const
 {
     return CypressTransactionAncestry_.back();
+}
+
+const NSecurityServer::ITransactionAccessLogInfo& TSequoiaSession::GetAccessLogTransactionInfo() const
+{
+    return AccessLogTransactionInfo_;
 }
 
 TSequoiaSession::TSubtree TSequoiaSession::TPagedSubtreeFetcher::FetchNextPage()
@@ -443,11 +502,11 @@ TSequoiaSession::TPagedSubtreeFetcher::TPagedSubtreeFetcher(
 TSequoiaSessionPtr TSequoiaSession::Start(
     IBootstrap* bootstrap,
     const TAuthenticationIdentity& authenticationIdentity,
+    const std::string& description,
     TTransactionId cypressTransactionId,
     const std::vector<TTransactionId>& cypressPrerequisiteTransactionIds)
 {
-    const auto& sequoiaConnection = bootstrap->GetSequoiaConnection();
-    auto sequoiaClient = sequoiaConnection->CreateClient(authenticationIdentity);
+    auto sequoiaClient = bootstrap->GetOrCreateSequoiaClient(authenticationIdentity);
     auto dynamicConfig = bootstrap->GetDynamicConfigManager()->GetConfig();
 
     // Best effort pre-check for mutating requests before starting execution of master commit sessions,
@@ -462,19 +521,25 @@ TSequoiaSessionPtr TSequoiaSession::Start(
     const auto& userDirectory = bootstrap->GetUserDirectory();
     auto authenticatedUser = userDirectory->GetUserByNameOrAliasOrThrow(authenticationIdentity.User);
 
-    auto clientOptions = NNative::TClientOptions::FromAuthenticationIdentity(authenticationIdentity);
-    auto nativeAuthenticatedClient = bootstrap->GetNativeConnection()->CreateNativeClient(clientOptions);
+    auto nativeAuthenticatedClient = sequoiaClient->GetAuthenticatedLocalClient();
 
     const auto& masterConnector = bootstrap->GetMasterConnector();
+
+    TTransactionStartOptions transactionStartOptions;
+    transactionStartOptions.Attributes = CreateEphemeralAttributes();
+    transactionStartOptions.Attributes->Set("title", description);
+
     auto sequoiaTransaction = WaitFor(
         StartCypressProxyTransaction(
             sequoiaClient,
             ESequoiaTransactionType::CypressModification,
             masterConnector->GetSequoiaTransactionFeatures(),
-            cypressPrerequisiteTransactionIds))
+            cypressPrerequisiteTransactionIds,
+            transactionStartOptions))
         .ValueOrThrow();
 
     std::vector<TTransactionId> cypressTransactions;
+    std::vector<NDetail::TAccessLogTransactionEntry> accessLogTransactionChain;
 
     if (cypressTransactionId) {
         auto cypressTransactionRecords = WaitFor(sequoiaTransaction->LookupRows(
@@ -505,6 +570,17 @@ TSequoiaSessionPtr TSequoiaSession::Start(
             record->AncestorIds.end(),
             cypressTransactions.begin() + 1);
         cypressTransactions.back() = cypressTransactionId;
+
+        accessLogTransactionChain.reserve(1 + record->AncestorIds.size());
+        accessLogTransactionChain.push_back({
+            .Id = cypressTransactionId,
+            .Attributes = record->Attributes,
+        });
+        for (int i = std::ssize(record->AncestorIds) - 1; i >= 0; --i) {
+            accessLogTransactionChain.push_back({
+                .Id = record->AncestorIds[i],
+            });
+        }
     } else {
         cypressTransactions = {NullTransactionId};
     }
@@ -514,7 +590,8 @@ TSequoiaSessionPtr TSequoiaSession::Start(
         std::move(sequoiaTransaction),
         std::move(cypressTransactions),
         std::move(nativeAuthenticatedClient),
-        std::move(authenticatedUser));
+        std::move(authenticatedUser),
+        std::move(accessLogTransactionChain));
 }
 
 void TSequoiaSession::MaybeLockAndReplicateCypressTransaction()
@@ -531,7 +608,9 @@ void TSequoiaSession::MaybeLockAndReplicateCypressTransaction()
     // lib/sequoia/cypress_transaction.cpp.
     SequoiaTransaction_->LockRow(
         NRecords::TTransactionKey{.TransactionId = cypressTransactionId},
-        ELockType::SharedWrite);
+        SequoiaTransaction_->GetFeatures().UseSharedWriteLocksForCypressTransactions.value_or(true)
+            ? ELockType::SharedWrite
+            : ELockType::SharedStrong);
 
     auto affectedCellTags = SequoiaTransaction_->GetAffectedMasterCellTags();
     Erase(affectedCellTags, CellTagFromId(cypressTransactionId));
@@ -600,10 +679,16 @@ void TSequoiaSession::Commit(TCellId coordinatorCellId)
 
     MaybeLockAndReplicateCypressTransaction();
 
+    SequoiaTransaction_->AddBarrierTags({NNative::SequoiaCypressOrderingTag});
+
+    const auto& options = SequoiaTransaction_->GetOptions();
+    if (options.Features.UseCoarseGrainedOrderingTags.value_or(true)) {
+        SequoiaTransaction_->AddStrongOrderingTags({NNative::SequoiaCypressOrderingTag});
+    }
+
     WaitFor(SequoiaTransaction_->Commit({
             .CoordinatorCellId = coordinatorCellId,
             .CoordinatorPrepareMode = ETransactionCoordinatorPrepareMode::Late,
-            .StronglyOrdered = true,
         })
         .Apply(BIND([] (const TError& error) -> TError {
             if (error.IsOK()) {
@@ -611,7 +696,8 @@ void TSequoiaSession::Commit(TCellId coordinatorCellId)
             }
 
             if (error.FindMatching(NSequoiaClient::EErrorCode::InvalidSequoiaReign)) {
-                YT_LOG_ALERT(error, "Failed to commit Sequoia transaction");
+                YT_TLOG_ALERT("Failed to commit Sequoia transaction")
+                    .With(error);
 
                 return WrapCypressProxyRegistrationError(std::move(error));
             }
@@ -826,11 +912,7 @@ TFuture<TNodeIdToConstAttributes> TSequoiaSession::FetchNodeAttributesFromMaster
     auto requestTemplate = TYPathProxy::Get("&/@");
     ToProto(requestTemplate->mutable_attributes(), attributeFilter);
 
-    auto batcher = TMasterYPathProxy::CreateGetBatcher(
-        GetNativeAuthenticatedClient(),
-        requestTemplate,
-        nodeIds,
-        GetCurrentCypressTransactionId());
+    auto batcher = CreateGetBatcher(requestTemplate, nodeIds);
     return batcher.Invoke()
         .Apply(BIND([] (const TMasterYPathProxy::TVectorizedGetBatcher::TVectorizedResponse& nodeIdToRspOrError) {
             TNodeIdToConstAttributes result;
@@ -844,9 +926,53 @@ TFuture<TNodeIdToConstAttributes> TSequoiaSession::FetchNodeAttributesFromMaster
         }));
 }
 
-const NApi::NNative::IClientPtr& TSequoiaSession::GetNativeAuthenticatedClient() const
+TFuture<IConstAttributeDictionaryPtr> TSequoiaSession::FetchSingleObjectAttributes(
+    TObjectId objectId,
+    const TAttributeFilter& attributeFilter) const
+{
+    auto requestTemplate = TYPathProxy::Get("&/@");
+    if (attributeFilter) {
+        ToProto(requestTemplate->mutable_attributes(), attributeFilter);
+    }
+
+    auto batcher = CreateGetBatcher(requestTemplate, {objectId});
+    return batcher.Invoke()
+        .Apply(BIND([=] (const TMasterYPathProxy::TVectorizedGetBatcher::TVectorizedResponse& rsp) -> IConstAttributeDictionaryPtr {
+            const auto& value = GetOrCrash(rsp, objectId).ValueOrThrow();
+            return ConvertToAttributes(TYsonString(value->value()));
+        }));
+}
+
+const NNative::IClientPtr& TSequoiaSession::GetNativeAuthenticatedClient() const
 {
     return NativeAuthenticatedClient_;
+}
+
+TMasterYPathProxy::TVectorizedGetBatcher TSequoiaSession::CreateGetBatcher(
+    const TYPathProxy::TReqGetPtr& requestTemplate,
+    TRange<TObjectId> objectIds,
+    std::optional<ETreeScope> scope) const
+{
+    auto dynamicConfig = Bootstrap_->GetDynamicConfigManager()->GetConfig();
+    auto subbatchSize = dynamicConfig->DefaultVectorizedSubbatchSize;
+
+    if (scope) {
+        auto it = dynamicConfig->VectorizedSubbatchSizeOverrides.find(*scope);
+        if (it != dynamicConfig->VectorizedSubbatchSizeOverrides.end()) {
+            subbatchSize = it->second;
+        }
+    }
+
+    SetSuppressAccessLogging(requestTemplate, true);
+    SetSuppressAccessTracking(requestTemplate, true);
+    SetSuppressExpirationTimeoutRenewal(requestTemplate, true);
+
+    return TMasterYPathProxy::CreateGetBatcher(
+        GetNativeAuthenticatedClient(),
+        requestTemplate,
+        objectIds,
+        GetCurrentCypressTransactionId(),
+        subbatchSize);
 }
 
 void TSequoiaSession::AcquireCypressLockInSequoia(
@@ -950,7 +1076,7 @@ void TSequoiaSession::MultisetNodeAttributes(
     const std::vector<TMultisetAttributesSubrequest>& subrequests,
     bool force,
     const TYsonString& effectiveAcl,
-    const NApi::TSuppressableAccessTrackingOptions& options)
+    const TSuppressableAccessTrackingOptions& options)
 {
     AcquireCypressLockInSequoia(nodeId, ELockMode::Shared);
 
@@ -1568,14 +1694,16 @@ TSequoiaSession::TSequoiaSession(
     IBootstrap* bootstrap,
     ISequoiaTransactionPtr sequoiaTransaction,
     std::vector<TTransactionId> cypressTransactionIds,
-    NApi::NNative::IClientPtr nativeAuthenticatedClient,
-    TUserDescriptorPtr authenticatedUser)
+    NNative::IClientPtr nativeAuthenticatedClient,
+    TUserDescriptorPtr authenticatedUser,
+    std::vector<NDetail::TAccessLogTransactionEntry> accessLogTransactionChain)
     : SequoiaTransaction_(sequoiaTransaction)
     , Bootstrap_(bootstrap)
     , CypressTransactionAncestry_(std::move(cypressTransactionIds))
     , CypressTransactionDepths_(EnumerateCypressTransactionAncestry(CypressTransactionAncestry_))
     , NativeAuthenticatedClient_(std::move(nativeAuthenticatedClient))
     , AuthenticatedUser_(std::move(authenticatedUser))
+    , AccessLogTransactionInfo_(std::move(accessLogTransactionChain))
     , AcdFetcher_(New<TAcdFetcher>(std::move(sequoiaTransaction)))
 { }
 

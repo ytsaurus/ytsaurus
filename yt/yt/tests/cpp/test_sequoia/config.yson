@@ -1,6 +1,6 @@
 {
     NUM_MASTERS = 3;
-    NUM_SECONDARY_MASTER_CELLS = 3;
+    NUM_SECONDARY_MASTER_CELLS = 4;
     MASTER_CELL_DESCRIPTORS = {
         "10" = {roles = ["cypress_node_host"]};
         "11" = {roles = ["sequoia_node_host"; "cypress_node_host"; "chunk_host"]};
@@ -19,6 +19,16 @@
     NUM_CYPRESS_PROXIES = 2;
 
     ENABLE_LOG_COMPRESSION = %true;
+
+    DELTA_CYPRESS_PROXY_CONFIG = {
+        user_directory_synchronizer = {
+            sync_period = 100;
+            sync_splay = 100;
+        };
+        testing = {
+            enable_user_directory_per_request_sync = %true;
+        };
+    };
 
     DELTA_CYPRESS_PROXY_DYNAMIC_CONFIG = {
         object_service = {

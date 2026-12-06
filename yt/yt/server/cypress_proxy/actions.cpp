@@ -25,6 +25,7 @@
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/core/misc/protobuf_helpers.h>
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
 namespace NYT::NCypressProxy {
@@ -259,7 +260,7 @@ void CreateNode(
     NCypressServer::NProto::TReqCreateNode reqCreateNode;
     reqCreateNode.set_type(ToProto(type));
     ToProto(reqCreateNode.mutable_node_id(), nodeId.ObjectId);
-    reqCreateNode.set_path(path.ToRealPath().Underlying());
+    reqCreateNode.set_path(ToProto(path.ToRealPath()));
     ToProto(reqCreateNode.mutable_node_attributes(), *explicitAttributes);
     ToProto(reqCreateNode.mutable_transaction_id(), nodeId.TransactionId);
     ToProto(reqCreateNode.mutable_parent_id(), parentId);
@@ -305,7 +306,7 @@ TNodeId CopyNode(
     NCypressServer::NProto::TReqCloneNode reqCloneNode;
     ToProto(reqCloneNode.mutable_src_id(), sourceNodeId);
     ToProto(reqCloneNode.mutable_dst_id(), destinationNodeId);
-    reqCloneNode.set_dst_path(destinationNodePath.ToRealPath().Underlying());
+    reqCloneNode.set_dst_path(ToProto(destinationNodePath.ToRealPath()));
     ToProto(reqCloneNode.mutable_options(), options);
     ToProto(reqCloneNode.mutable_dst_parent_id(), destinationParentId);
     ToProto(reqCloneNode.mutable_transaction_id(), cypressTransactionId);
@@ -351,7 +352,7 @@ void MaterializeNodeInSequoia(
     NCypressServer::NProto::TReqFinishNodeMaterialization reqFinishNodeMaterialization;
     ToProto(reqFinishNodeMaterialization.mutable_node_id(), nodeId.ObjectId);
     ToProto(reqFinishNodeMaterialization.mutable_parent_id(), parentId);
-    reqFinishNodeMaterialization.set_path(path.ToRealPath().Underlying());
+    reqFinishNodeMaterialization.set_path(ToProto(path.ToRealPath()));
 
     reqFinishNodeMaterialization.set_preserve_acl(preserveAcl);
     reqFinishNodeMaterialization.set_preserve_modification_time(preserveModificationTime);
@@ -427,6 +428,11 @@ void AttachChild(
     const TProgenitorTransactionCache& progenitorTransactionCache,
     const ISequoiaTransactionPtr& sequoiaTransaction)
 {
+    // All child modifications have to be serialized via locking of the row (parent_id, null_tx_id, child_key).
+    sequoiaTransaction->LockRow(NRecords::TChildNodeKey{
+        .ParentId = parentId.ObjectId,
+        .ChildKey = childKey,
+    }, ELockType::Exclusive);
     sequoiaTransaction->WriteRow(NRecords::TChildNode{
         .Key = {
             .ParentId = parentId.ObjectId,
@@ -469,6 +475,12 @@ void DetachChild(
     const TProgenitorTransactionCache& progenitorTransactionCache,
     const ISequoiaTransactionPtr& transaction)
 {
+    // All child modifications have to be serialized via locking of the row (parent_id, null_tx_id, child_key).
+    transaction->LockRow(NRecords::TChildNodeKey{
+        .ParentId = parentId.ObjectId,
+        .ChildKey = childKey,
+    }, ELockType::Exclusive);
+
     auto progenitorTransactionId = GetOrCrash(
         progenitorTransactionCache.Child,
         std::pair(parentId.ObjectId, childKey));
@@ -476,7 +488,7 @@ void DetachChild(
         transaction->DeleteRow(NRecords::TChildNodeKey{
             .ParentId = parentId.ObjectId,
             .TransactionId = parentId.TransactionId,
-            .ChildKey = TString(childKey), // TODO(babenko): migrate to std::string.
+            .ChildKey = childKey,
         });
 
         if (parentId.IsBranched()) {
@@ -538,7 +550,7 @@ TLockId ExplicitlyLockNodeInMaster(
     if (attributeKey) {
         request.set_attribute_key(*attributeKey);
     }
-    request.set_timestamp(timestamp);
+    request.set_timestamp(ToProto(timestamp));
     request.set_waitable(waitable);
     auto lockId = sequoiaTransaction->GenerateObjectId(
         EObjectType::Lock,
@@ -673,6 +685,7 @@ void ToProto(TReqCloneNode::TCloneOptions* protoOptions, const TCopyOptions& opt
     protoOptions->set_preserve_expiration_time(options.PreserveExpirationTime);
     protoOptions->set_preserve_expiration_timeout(options.PreserveExpirationTimeout);
     protoOptions->set_pessimistic_quota_check(options.PessimisticQuotaCheck);
+    protoOptions->set_allow_secondary_index_abandonment(options.AllowSecondaryIndexAbandonment);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

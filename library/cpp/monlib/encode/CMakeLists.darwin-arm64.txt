@@ -23,7 +23,6 @@ add_subdirectory(prometheus)
 add_subdirectory(buffered)
 add_subdirectory(spack)
 add_subdirectory(json)
-add_subdirectory(text)
 
 add_library(cpp-monlib-encode)
 
@@ -31,6 +30,7 @@ add_library(cpp-monlib-encode)
 target_link_libraries(cpp-monlib-encode PUBLIC
   contrib-libs-cxxsupp
   yutil
+  cpp-http-io
   cpp-monlib-metrics
   tools-enum_parser-enum_serialization_runtime
 )
@@ -39,6 +39,7 @@ target_sources(cpp-monlib-encode PRIVATE
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/encoder.cpp
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/encoder_state.cpp
   ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/format.cpp
+  ${PROJECT_SOURCE_DIR}/library/cpp/monlib/encode/varint.cpp
   ${PROJECT_BINARY_DIR}/library/cpp/monlib/encode/encoder_state_enum.h_serialized.h
 )
 

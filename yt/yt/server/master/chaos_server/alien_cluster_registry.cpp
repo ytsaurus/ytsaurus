@@ -2,6 +2,8 @@
 
 #include <yt/yt/server/master/cell_master/serialize.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+
 namespace NYT::NChaosServer {
 
 using namespace NCellMaster;
@@ -20,6 +22,14 @@ int TAlienClusterRegistry::GetOrRegisterAlienClusterIndex(const std::string& clu
     return alienClusterIndex;
 }
 
+std::optional<int> TAlienClusterRegistry::FindAlienClusterIndex(const std::string& clusterName) const
+{
+    if (auto it = NameToIndex_.find(clusterName); it != NameToIndex_.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
 const std::string& TAlienClusterRegistry::GetAlienClusterName(int alienClusterIndex) const
 {
     YT_VERIFY(alienClusterIndex < std::ssize(IndexToName_));
@@ -32,28 +42,23 @@ void TAlienClusterRegistry::Clear()
     IndexToName_.clear();
 }
 
-void TAlienClusterRegistry::Save(TSaveContext& context) const
+void TAlienClusterRegistry::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-
-    Save(context, IndexToName_);
+    registrar.PropertyField(
+        /*tag*/ 1,
+        "IndexToName_",
+        &TThis::GetIndexToName,
+        &TThis::SetIndexToName)();
 }
 
-void TAlienClusterRegistry::Load(TLoadContext& context)
-{
-    using NYT::Load;
-
-    auto indexToName = Load<std::vector<std::string>>(context);
-
-    Reset(std::move(indexToName));
-}
+PHOENIX_DEFINE_TYPE(TAlienClusterRegistry);
 
 const std::vector<std::string>& TAlienClusterRegistry::GetIndexToName() const
 {
     return IndexToName_;
 }
 
-void TAlienClusterRegistry::Reset(std::vector<std::string> indexToName)
+void TAlienClusterRegistry::SetIndexToName(std::vector<std::string> indexToName)
 {
     IndexToName_ = std::move(indexToName);
 

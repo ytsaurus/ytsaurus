@@ -10,6 +10,7 @@
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/test_framework/framework.h>
+#include <yt/yt/core/test_framework/test_memory_tracker.h>
 
 #include <yt/yt/core/ytree/convert.h>
 
@@ -78,7 +79,7 @@ protected:
 
     static std::unique_ptr<TFile> OpenTempDataFile(const TChunkFileWriterPtr& writer)
     {
-        return std::make_unique<TFile>(writer->GetFileName() + NFS::TempFileSuffix, RdOnly);
+        return std::make_unique<TFile>(TString(writer->GetFileName()) + NFS::TempFileSuffix, RdOnly);
     }
 
     static TBlock MakeRandomBlock(ssize_t size)
@@ -261,12 +262,35 @@ TEST_P(TChunkFileWriterTest, Random)
     }
 }
 
+TEST_P(TChunkFileWriterTest, PrepareToReadChunkFragmentsTracksMetaRead)
+{
+    auto writer = CreateWriter(GetParam());
+
+    WaitForFast(writer->Open())
+        .ThrowOnError();
+    WriteBlock(writer, MakeRandomBlock(4_KB));
+    WaitForFast(writer->Close(IChunkWriter::TWriteBlocksOptions(), TWorkloadDescriptor(), New<TDeferredChunkMeta>()))
+        .ThrowOnError();
+
+    auto reader = New<TChunkFileReader>(CreateIOEngine(), writer->GetChunkId(), writer->GetFileName());
+    auto tracker = New<TTestNodeMemoryTracker>(/*limit*/ 0);
+    TClientChunkReadOptions options{
+        .MemoryUsageTracker = tracker,
+    };
+
+    WaitForFast(reader->PrepareToReadChunkFragments(options, /*useDirectIO*/ false))
+        .ThrowOnError();
+    EXPECT_EQ(tracker->GetTotalUsage(), reader->GetMetaSize());
+    WaitForPredicate([&] { return tracker->GetUsed() == 0; }, "Meta read buffer was not released");
+}
+
 INSTANTIATE_TEST_SUITE_P(
     TChunkFileWriterTest,
     TChunkFileWriterTest,
     Values(
         std::tuple(EIOEngineType::ThreadPool, "{ max_bytes_per_write = 65536; }"),
         std::tuple(EIOEngineType::ThreadPool, "{ max_bytes_per_write = 65536; enable_pwritev = %false; }"),
+        std::tuple(EIOEngineType::ThreadPool, "{ max_bytes_per_write = 65536; use_direct_io_for_writes = always; }"),
         std::tuple(EIOEngineType::Uring, "{ }"))
 );
 

@@ -98,6 +98,22 @@ struct TDynamicSequoiaManagerConfig
 
     bool CoordinateCypressTransactionReplicationOnCypressTransactionCoordinator;
 
+    bool EnablePrelockTracker;
+
+    bool WrapObjectServiceExecuteIntoSequoiaTransaction;
+
+    // COMPAT(shakurov)
+    bool ReplicateCypressTransactionsViaSeparateSequoiaTransactionPerCoordinator;
+
+    // NB: don't use it directly. Use ShouldUseSequoiaRevisions() instead.
+    bool EnableSequoiaRevisions;
+
+    // COMPAT(h0pless): coarse-grained tags can be removed once fine-grained are stable.
+    bool UseCoarseGrainedOrderingTags;
+    bool UseFineGrainedOrderingTags;
+
+    bool ShouldUseSequoiaRevisions() const noexcept;
+
     REGISTER_YSON_STRUCT(TDynamicSequoiaManagerConfig);
 
     static void Register(TRegistrar registrar);

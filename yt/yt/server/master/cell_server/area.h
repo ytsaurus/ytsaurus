@@ -9,9 +9,10 @@
 #include <yt/yt/server/lib/chaos_server/public.h>
 
 #include <yt/yt/core/misc/arithmetic_formula.h>
-#include <yt/yt/core/misc/property.h>
 
 #include <library/cpp/yt/memory/ref_tracked.h>
+
+#include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NCellServer {
 
@@ -35,8 +36,8 @@ public:
     std::string GetCapitalizedObjectName() const override;
     NYPath::TYPath GetObjectPath() const override;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
+private:
+    PHOENIX_DECLARE_TYPE(TArea, 0xc848cc1d);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TArea)

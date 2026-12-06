@@ -4,24 +4,27 @@
 package main
 
 import (
-	"context"
-	"fmt"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"go.ytsaurus.tech/library/go/core/metrics/prometheus"
 	"go.ytsaurus.tech/yt/go/yt"
+	"go.ytsaurus.tech/yt/go/yt/ythttp"
+	"go.ytsaurus.tech/yt/go/yterrors"
+	bac_lib "go.ytsaurus.tech/yt/microservices/bulk_acl_checker/lib_go"
 	"go.ytsaurus.tech/yt/microservices/lib/go/ytmsvc"
 )
 
+// @State external
+// @Produce json
+// @Success 200 {object} bac_lib.WhoamiResponse
+// @Router /whoami [post]
 func GetWhoamiHandler() ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
-		type Response struct {
-			User string `json:"user"`
-		}
-		return Response{
+		return bac_lib.WhoamiResponse{
 			User: "user",
 		}, nil
 	}
@@ -33,35 +36,44 @@ func (c *externalAccessChecker) CheckAccess(subject string, req *http.Request) (
 	return "user", nil
 }
 
+type tokenCallerAuthenticator struct{}
+
+// AuthenticateCaller identifies the caller by the OAuth token on the requested cluster.
+func (a *tokenCallerAuthenticator) AuthenticateCaller(req *http.Request, cluster string) (string, error) {
+	token, found := strings.CutPrefix(req.Header.Get("Authorization"), "OAuth ")
+	if !found || token == "" {
+		return "", yterrors.Err(yterrors.CodeInvalidCredentials, "an OAuth token is required")
+	}
+	client, err := ythttp.NewClient(&yt.Config{Proxy: cluster, Token: token})
+	if err != nil {
+		return "", yterrors.Err("could not create a client to authenticate the caller", yterrors.Attr("cluster", cluster), err)
+	}
+	defer client.Stop()
+	user, err := client.WhoAmI(req.Context(), nil)
+	if err != nil {
+		return "", yterrors.Err("could not authenticate the caller", yterrors.Attr("cluster", cluster), err)
+	}
+	return user.Login, nil
+}
+
 func GetCheckACLHandler() ytmsvc.HTTPHandlerE {
 	checker := &externalAccessChecker{}
 	return createCheckACLHandler(checker)
 }
 
-func GetRouterHandler(ytClient yt.Client) http.Handler {
+func GetRouterHandler(_ yt.Client, _ *cobra.Command) http.Handler {
 	return createRouter(
 		GetInfoHandler(),
 		GetWhoamiHandler(),
 		GetServedClustersHandler(),
 		GetCheckACLHandler(),
 		GetClickHouseDictHandler(),
+		createUserACLTreeHandler(&tokenCallerAuthenticator{}),
 		GetLivenessHandler(),
 		GetReadinessHandler(),
 		GetDropCacheHandler(),
 		GetMetricsHandler(),
 	)
-}
-
-func RunServer(cmd *cobra.Command, args []string) {
-	ctx, cancel := context.WithCancelCause(context.Background())
-	defer cancel(fmt.Errorf("normal terminate"))
-	ytClient := ytmsvc.MustNewYTClient(ytmsvc.Must(cmd.Flags().GetString("proxy")), ytmsvc.Must(cmd.Flags().GetString("token-env-variable")))
-	go perClusterRunner(ctx, ytClient, cmd)
-	port := ytmsvc.Must(cmd.Flags().GetUint16("port"))
-
-	addr := fmt.Sprintf(":%v", port)
-	router := GetRouterHandler(ytClient)
-	ytmsvc.Must0(http.ListenAndServe(addr, router))
 }
 
 func getHostNameForMetrics() string {

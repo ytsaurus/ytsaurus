@@ -3,9 +3,11 @@
 
 #include <contrib/ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/credentials.h>
 #include <contrib/ydb/public/sdk/cpp/src/client/impl/internal/logger/log.h>
+#include <contrib/ydb/public/sdk/cpp/src/library/grpc/client/grpc_common.h>
 
 #include <library/cpp/string_utils/quote/quote.h>
 
+#include <algorithm>
 #include <thread>
 #include <unordered_map>
 
@@ -16,14 +18,13 @@ namespace {
 
         url.assign(to, Quote(to, TStringBuf(url), safe));
     }
+
 }
 
 namespace NYdb::inline Dev {
 
 using namespace std::chrono_literals;
 
-constexpr int PESSIMIZATION_DISCOVERY_THRESHOLD = 50; // percent of endpoints pessimized by transport error to start recheck
-constexpr TDuration ENDPOINT_UPDATE_PERIOD = TDuration::Minutes(1); // period to perform endpoints update in "normal" case
 constexpr TDeadline::Duration DISCOVERY_RECHECK_PERIOD = 5s; // period to run periodic discovery task
 
 TDbDriverState::TDbDriverState(
@@ -44,7 +45,12 @@ TDbDriverState::TDbDriverState(
         auto self = shared_from_this();
         return client->GetEndpoints(self);
     }, client)
-    , StatCollector(database, client->GetMetricRegistry())
+    , StatCollector(
+        database,
+        client->GetMetricRegistry(),
+        client->GetExternalMetricRegistry(),
+        discoveryEndpoint
+    )
     , Log(Client->GetLog())
     , DiscoveryCompletedPromise(NThreading::NewPromise<void>())
 {
@@ -52,12 +58,31 @@ TDbDriverState::TDbDriverState(
     Log.SetFormatter(GetPrefixLogFormatter(GetDatabaseLogPrefix(Database)));
 }
 
-void TDbDriverState::SetCredentialsProvider(std::shared_ptr<ICredentialsProvider> credentialsProvider) {
-    CredentialsProvider = std::move(credentialsProvider);
-#ifndef YDB_GRPC_UNSECURE_AUTH
-    CallCredentials = grpc::MetadataCredentialsFromPlugin(
-        std::unique_ptr<grpc::MetadataCredentialsPlugin>(new TYdbAuthenticator(CredentialsProvider)));
-#endif
+void TDbDriverState::InitCredentials(
+    std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory
+) {
+    Credentials.Provider = credentialsProviderFactory->CreateProvider(weak_from_this());
+}
+
+std::shared_ptr<ICredentialsProvider> TDbDriverState::GetCredentialsProvider() const {
+    return Credentials.Provider;
+}
+
+bool TDbDriverState::AreClientTlsCredentialsValid() const {
+    std::call_once(ClientTlsValidationOnceFlag_, [this]() {
+        ClientTlsValidationDetail_.clear();
+        grpc::SslCredentialsOptions sslOptions{
+            .pem_root_certs = NYdb::TStringType{SslCredentials.CaCert},
+            .pem_private_key = NYdb::TStringType{SslCredentials.PrivateKey},
+            .pem_cert_chain = NYdb::TStringType{SslCredentials.Cert}
+        };
+        ClientTlsCredentialsValid_ = NYdbGrpc::ValidateTlsCredentials(sslOptions, ClientTlsValidationDetail_);
+    });
+    return ClientTlsCredentialsValid_;
+}
+
+const std::string& TDbDriverState::GetClientTlsValidationDetail() const {
+    return ClientTlsValidationDetail_;
 }
 
 void TDbDriverState::AddCb(TCb&& cb, ENotifyType type) {
@@ -92,57 +117,69 @@ void TDbDriverState::SignalDiscoveryCompleted() {
     DiscoveryCompletedPromise.TrySetValue();
 }
 
-TPeriodicCb CreatePeriodicDiscoveryTask(TDbDriverState::TPtr driverState) {
-    auto weak = std::weak_ptr<TDbDriverState>(driverState);
-    return [weak](NYdb::NIssue::TIssues&&, EStatus status) {
-        if (status != EStatus::SUCCESS) {
-            return false;
+static void UpdateDiscovery(TDbDriverState& state, TEndpointPool::EUpdate reason) {
+    state.EndpointPool.UpdateAsync(reason, [state = state.shared_from_this()](const TEndpointUpdateResult& result) {
+        if (result.Unchanged) {
+            return;
         }
-
-        TDbDriverState::TPtr strong = weak.lock();
-        if (!strong) {
-            return false;
-        } else {
-
-            bool pessThreshold = strong->EndpointPool.GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD;
-            bool expiration = strong->EndpointPool.TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD;
-
-            if (pessThreshold) {
-                strong->StatCollector.IncDiscoveryDuePessimization();
-            }
-            if (expiration) {
-                strong->StatCollector.IncDiscoveryDueExpiration();
-            }
-
-            if (pessThreshold || expiration) {
-                auto asyncResult = strong->EndpointPool.UpdateAsync();
-                // true - we were first who run UpdateAsync
-                if (asyncResult.second) {
-                    auto cb = [strong](const NThreading::TFuture<TEndpointUpdateResult>& future) {
-                        const auto& updateResult = future.GetValue();
 #ifndef YDB_GRPC_BYPASS_CHANNEL_POOL
-                        strong->Client->DeleteChannels(updateResult.Removed);
+        state->Client->DeleteChannels(result.Removed);
 #endif
-                        if (strong->DiscoveryMode == EDiscoveryMode::Sync) {
-                            std::unique_lock guard(strong->LastDiscoveryStatusRWLock);
-                            strong->LastDiscoveryStatus = updateResult.DiscoveryStatus;
-                        }
-                    };
-                    asyncResult.first.Subscribe(std::move(cb));
-                }
-            }
+        if (state->DiscoveryMode == EDiscoveryMode::Sync) {
+            std::unique_lock guard(state->LastDiscoveryStatusRWLock);
+            state->LastDiscoveryStatus = result.DiscoveryStatus;
         }
-        return true;
-    };
+    });
 }
 
-TDbDriverStateTracker::TDbDriverStateTracker(IInternalClient* client)
+void TDbDriverState::RefreshDiscovery() {
+    UpdateDiscovery(*this, TEndpointPool::EUpdate::FullRefresh);
+}
+
+static void SchedulePeriodicDiscovery(const TDbDriverState::TPtr& state, bool longPolling) {
+    auto weak = std::weak_ptr(state);
+    if (longPolling) {
+        state->EndpointPool.SetLongPollCallback([weak](TDeadline::TimePoint nextPollAt) {
+            if (auto state = weak.lock()) {
+                const auto now = TDeadline::Clock::now();
+                state->Client->AddPeriodicTask([weak](NYdb::NIssue::TIssues&&, EStatus status) {
+                    if (auto state = weak.lock(); state && status == EStatus::SUCCESS) {
+                        UpdateDiscovery(*state, TEndpointPool::EUpdate::RenewLongPoll);
+                    }
+                    return false;
+                }, std::max(nextPollAt, now) - now);
+            }
+        });
+    }
+
+    state->Client->AddPeriodicTask([weak](NYdb::NIssue::TIssues&&, EStatus status) {
+        auto state = weak.lock();
+        if (!state || status != EStatus::SUCCESS) {
+            return false;
+        }
+        const bool pessimized = state->EndpointPool.GetPessimizationRatio() > PESSIMIZATION_DISCOVERY_THRESHOLD;
+        const bool expired = state->EndpointPool.TimeSinceLastUpdate() > ENDPOINT_UPDATE_PERIOD;
+        if (pessimized) {
+            state->StatCollector.IncDiscoveryDuePessimization();
+        }
+        if (expired) {
+            state->StatCollector.IncDiscoveryDueExpiration();
+        }
+        if (pessimized || expired) {
+            state->RefreshDiscovery();
+        }
+        return true;
+    }, DISCOVERY_RECHECK_PERIOD);
+}
+
+TDbDriverStateTracker::TDbDriverStateTracker(IInternalClient* client, bool discoveryLongPolling)
     : DiscoveryClient_(client)
+    , DiscoveryLongPolling_(discoveryLongPolling)
 {}
 
 TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
-    std::string database,
-    std::string discoveryEndpoint,
+    const std::string& database,
+    const std::string& discoveryEndpoint,
     EDiscoveryMode discoveryMode,
     const TSslCredentials& sslCredentials,
     std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory
@@ -151,8 +188,9 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
     if (credentialsProviderFactory) {
         clientIdentity = credentialsProviderFactory->GetClientIdentity();
     }
-    Quote(database);
-    const TStateKey key{database, discoveryEndpoint, clientIdentity, discoveryMode, sslCredentials};
+    std::string quotedDatabase = database;
+    Quote(quotedDatabase);
+    const TStateKey key{quotedDatabase, discoveryEndpoint, clientIdentity, discoveryMode, sslCredentials};
     {
         std::shared_lock lock(Lock_);
         auto state = States_.find(key);
@@ -165,74 +203,82 @@ TDbDriverStatePtr TDbDriverStateTracker::GetDriverState(
         }
     }
     TDbDriverStatePtr strongState;
-    for (;;) {
+    {
         std::unique_lock lock(Lock_);
-        {
+        Notify_.wait(lock, [&]() {
             auto state = States_.find(key);
-            if (state != States_.end()) {
-                auto strong = state->second.lock();
-                if (strong) {
-                    return strong;
-                } else {
-                    // We could find state record, but couldn't promote weak to shared
-                    // this means weak ptr already expired but dtor hasn't been
-                    // called yet. Likely other thread now is waiting on mutex to
-                    // remove expired record from hashmap. So give him chance
-                    // to do it after that we will be able to create new state
-                    lock.unlock();
-                    std::this_thread::yield();
-                    continue;
-                }
+            if (state == States_.end()) {
+                return true;
             }
+            strongState = state->second.lock();
+            if (strongState) {
+                return true;
+            }
+            return false;
+        });
+        if (strongState) {
+            return strongState;
         }
         {
-            auto deleter = [this, key](TDbDriverState* p) {
-                {
-                    std::unique_lock lock(Lock_);
-                    States_.erase(key);
-                }
-                delete p;
+            auto forget = [this, key] {
+                std::unique_lock lock(Lock_);
+                States_.erase(key);
+                Notify_.notify_all();
             };
-            strongState = std::shared_ptr<TDbDriverState>(
-                new TDbDriverState(
-                    database,
-                    discoveryEndpoint,
-                    discoveryMode,
-                    sslCredentials,
-                    DiscoveryClient_),
-                deleter);
 
-            strongState->SetCredentialsProvider(
-                credentialsProviderFactory
-                    ? credentialsProviderFactory->CreateProvider(strongState)
-                    : CreateInsecureCredentialsProviderFactory()->CreateProvider(strongState));
+            auto [it, inserted] = States_.try_emplace(key); // creates empty weak_ptr
+            auto& weakState = it->second;
+            lock.unlock(); // temporarily release lock
 
-            if (discoveryMode != EDiscoveryMode::Off) {
-                DiscoveryClient_->AddPeriodicTask(CreatePeriodicDiscoveryTask(strongState), DISCOVERY_RECHECK_PERIOD);
+            try {
+                Y_ABORT_UNLESS(inserted);
+                auto state = std::make_unique<TDbDriverState>(quotedDatabase, discoveryEndpoint, discoveryMode, sslCredentials, DiscoveryClient_);
+                if (DiscoveryLongPolling_ && discoveryMode != EDiscoveryMode::Off) {
+                    // Poll RPCs use shared_from_this(). Only client handles keep the periodic task alive.
+                    auto rpc = TDbDriverStatePtr(std::move(state));
+                    strongState = TDbDriverStatePtr(rpc.get(), [rpc, forget](TDbDriverState*) mutable {
+                        forget();
+                        rpc->EndpointPool.CancelLongPoll();
+                        rpc.reset();
+                    });
+                } else {
+                    strongState = TDbDriverStatePtr(state.release(), [forget](TDbDriverState* p) { forget(); delete p; });
+                }
+
+                strongState->InitCredentials(
+                    credentialsProviderFactory
+                        ? std::move(credentialsProviderFactory)
+                        : CreateInsecureCredentialsProviderFactory());
+            } catch (...) {
+                lock.lock();
+                Y_ABORT_UNLESS(weakState.expired());
+                Y_ABORT_UNLESS(States_.erase(key));
+                Notify_.notify_all();
+                throw;
             }
-            Y_ABORT_UNLESS(States_.emplace(key, strongState).second);
-            break;
+
+            lock.lock(); // re-acquire lock
+            Y_ABORT_UNLESS(weakState.expired());
+            weakState = strongState; // reference remains valid
+            Notify_.notify_all();
         }
     }
 
     if (strongState->DiscoveryMode != EDiscoveryMode::Off) {
         auto updateResult = strongState->EndpointPool.UpdateAsync();
-        if (updateResult.second) {
-            auto cb = [strongState](const NThreading::TFuture<TEndpointUpdateResult>&) {
-                strongState->SignalDiscoveryCompleted();
-            };
-            updateResult.first.Subscribe(cb);
-        }
-
-        if (strongState->DiscoveryMode == EDiscoveryMode::Sync) {
-            const auto& discoveryStatus = updateResult.first.GetValueSync().DiscoveryStatus;
-            // Almost always true, except the situation when the current thread was
-            // preempted just before UpdateAsync call and other one get
-            // state from cache and call UpdateAsync before us.
-            if (Y_LIKELY(updateResult.second)) {
-                std::unique_lock guard(strongState->LastDiscoveryStatusRWLock);
-                strongState->LastDiscoveryStatus = discoveryStatus;
+        updateResult.first.Subscribe([weak = std::weak_ptr(strongState), state = strongState->shared_from_this(),
+                                      started = updateResult.second, longPolling = DiscoveryLongPolling_](const auto& future) {
+            if (started && state->DiscoveryMode == EDiscoveryMode::Sync) {
+                std::unique_lock guard(state->LastDiscoveryStatusRWLock);
+                state->LastDiscoveryStatus = future.GetValue().DiscoveryStatus;
             }
+            if (auto handle = weak.lock()) {
+                SchedulePeriodicDiscovery(handle, longPolling);
+            }
+            state->SignalDiscoveryCompleted();
+        });
+        if (strongState->DiscoveryMode == EDiscoveryMode::Sync) {
+            strongState->DiscoveryCompleted().GetValueSync();
         }
     }
 
@@ -243,8 +289,13 @@ void TDbDriverState::AddPeriodicTask(TPeriodicCb&& cb, TDeadline::Duration perio
     Client->AddPeriodicTask(std::move(cb), period);
 }
 
+void TDbDriverState::PostToResponseQueue(TPostTaskCb&& f) {
+    Client->PostToResponseQueue(std::move(f));
+}
+
 NThreading::TFuture<void> TDbDriverStateTracker::SendNotification(
-    TDbDriverState::ENotifyType type
+    TDbDriverState::ENotifyType type,
+    TNotificationCbRunner cbRunner
 ) {
     std::vector<std::weak_ptr<TDbDriverState>> states;
     {
@@ -261,7 +312,7 @@ NThreading::TFuture<void> TDbDriverStateTracker::SendNotification(
             std::lock_guard lock(strong->NotifyCbsLock);
             for (auto& cb : strong->NotifyCbs[static_cast<size_t>(type)]) {
                 if (cb) {
-                    auto future = cb();
+                    auto future = cbRunner ? cbRunner(cb) : cb();
                     if (!future.HasException()) {
                         results.push_back(future);
                     }
@@ -269,6 +320,14 @@ NThreading::TFuture<void> TDbDriverStateTracker::SendNotification(
                 }
             }
         }
+    }
+    if (results.empty()) {
+        // MakeFuture<void>() uses a process-wide singleton that may already be
+        // destroyed when driver shutdown is triggered by another singleton.
+        auto promise = NThreading::NewPromise<void>();
+        auto future = promise.GetFuture();
+        promise.SetValue();
+        return future;
     }
     return NThreading::WaitExceptionOrAll(results);
 }

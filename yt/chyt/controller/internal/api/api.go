@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"strconv"
 	"time"
 
@@ -31,6 +30,27 @@ func NewAPI(ytc yt.Client, cfg APIConfig, ctl strawberry.Controller, l log.Logge
 		ctl: ctl,
 		l:   l,
 	}
+}
+
+func (a *API) Controller() strawberry.Controller {
+	return a.ctl
+}
+
+func (a *API) checkOpletActionAllowed(action string) error {
+	if !a.cfg.Deprecated {
+		return nil
+	}
+	return yterrors.Err(fmt.Sprintf(
+		"%s is not supported for deprecated strawberry family %q",
+		action,
+		a.ctl.Family()))
+}
+
+func (a *API) checkOpletActivationAllowed(value any) error {
+	if active, _ := value.(bool); active {
+		return a.checkOpletActionAllowed("starting oplets")
+	}
+	return nil
 }
 
 func getUser(ctx context.Context) (string, error) {
@@ -194,10 +214,52 @@ func (a *API) CheckPermissionToPool(ctx context.Context, poolTrees []string, poo
 	return nil
 }
 
+func (a *API) CheckPermissionToNetworkProject(ctx context.Context, networkProject string) error {
+	user, err := getUser(ctx)
+	if err != nil {
+		a.l.Error("failed to get user", log.Error(err))
+		return err
+	}
+
+	networkProjectPath := ypath.Path("//sys/network_projects").Child(networkProject)
+
+	response, err := a.Ytc.CheckPermission(ctx, user, yt.PermissionUse, networkProjectPath, nil)
+	if err != nil {
+		return err
+	}
+	if response.Action != yt.ActionAllow {
+		return yterrors.Err(
+			fmt.Sprintf("use permission to network_project %v denied for user %v", networkProject, user),
+			yterrors.Attr("network_project", networkProject),
+			yterrors.Attr("permission", yt.PermissionUse),
+			yterrors.Attr("user", user))
+	}
+
+	if a.cfg.RobotUsername != "" {
+		response, err = a.Ytc.CheckPermission(ctx, a.cfg.RobotUsername, yt.PermissionUse, networkProjectPath, nil)
+		if err != nil {
+			return err
+		}
+		if response.Action != yt.ActionAllow {
+			return yterrors.Err(
+				fmt.Sprintf("use permission to network_project %v denied for system user %v; "+
+					"in order to use the network_project in the controller, you need to grant use permission to our system user %v",
+					networkProject,
+					a.cfg.RobotUsername,
+					a.cfg.RobotUsername),
+				yterrors.Attr("network_project", networkProject),
+				yterrors.Attr("permission", yt.PermissionUse),
+				yterrors.Attr("user", a.cfg.RobotUsername))
+		}
+	}
+
+	return nil
+}
+
 func (a *API) validatePoolOption(ctx context.Context, poolValue any, poolTreesValue any) error {
 	pool, ok := poolValue.(string)
 	if !ok {
-		typeName := reflect.TypeOf(poolValue).String()
+		typeName := fmt.Sprintf("%T", poolValue)
 		return yterrors.Err(
 			fmt.Sprintf("pool option has unexpected value type %v", typeName),
 			yterrors.Attr("type", typeName))
@@ -206,7 +268,7 @@ func (a *API) validatePoolOption(ctx context.Context, poolValue any, poolTreesVa
 	if poolTreesValue != nil {
 		poolTreeValues, ok := poolTreesValue.([]any)
 		if !ok {
-			typeName := reflect.TypeOf(poolTreesValue).String()
+			typeName := fmt.Sprintf("%T", poolTreesValue)
 			return yterrors.Err(
 				fmt.Sprintf("pool_trees option has unexpected value type %v", typeName),
 				yterrors.Attr("type", typeName))
@@ -215,7 +277,7 @@ func (a *API) validatePoolOption(ctx context.Context, poolValue any, poolTreesVa
 		for _, poolTreeValue := range poolTreeValues {
 			poolTree, ok := poolTreeValue.(string)
 			if !ok {
-				typeName := reflect.TypeOf(poolTreeValue).String()
+				typeName := fmt.Sprintf("%T", poolTreeValue)
 				return yterrors.Err(
 					fmt.Sprintf("element of pool_trees option has unexpected value type %v", typeName),
 					yterrors.Attr("type", typeName))
@@ -228,6 +290,99 @@ func (a *API) validatePoolOption(ctx context.Context, poolValue any, poolTreesVa
 	}
 	return nil
 
+}
+
+// An empty changedOptions set checks every explicit resource.
+func (a *API) checkPermissionToResources(ctx context.Context, speclet map[string]any, changedOptions map[string]struct{}) error {
+	checkAll := len(changedOptions) == 0
+	_, checkPool := changedOptions["pool"]
+	_, checkPoolTrees := changedOptions["pool_trees"]
+	_, checkNetworkProject := changedOptions["network_project"]
+	_, checkDiskRequest := changedOptions["disk_request"]
+	checkPool = checkAll || checkPool || checkPoolTrees
+	checkNetworkProject = checkAll || checkNetworkProject
+	checkDiskRequest = checkAll || checkDiskRequest
+
+	if pool, poolIsSet := speclet["pool"]; poolIsSet && checkPool {
+		if err := a.validatePoolOption(ctx, pool, speclet["pool_trees"]); err != nil {
+			return err
+		}
+	}
+	if networkProject, networkProjectIsSet := speclet["network_project"]; networkProjectIsSet && checkNetworkProject {
+		if err := validateString(networkProject); err != nil {
+			return err
+		}
+		if err := a.CheckPermissionToNetworkProject(ctx, networkProject.(string)); err != nil {
+			return err
+		}
+	}
+	if diskRequest, diskRequestIsSet := speclet["disk_request"]; diskRequestIsSet && checkDiskRequest {
+		return a.validateDiskRequestOption(ctx, diskRequest)
+	}
+	return nil
+}
+
+func (a *API) validateDiskRequestOption(ctx context.Context, value any) error {
+	if value == nil {
+		return nil
+	}
+	request, ok := value.(map[string]any)
+	if !ok {
+		typeName := fmt.Sprintf("%T", value)
+		return yterrors.Err(
+			fmt.Sprintf("disk_request option has unexpected value type %v", typeName),
+			yterrors.Attr("type", typeName))
+	}
+	if value := request["account"]; value != nil {
+		if err := validateString(value); err != nil {
+			return err
+		}
+		if err := a.CheckPermissionToAccount(ctx, value.(string)); err != nil {
+			return err
+		}
+	}
+	if value := request["medium_name"]; value != nil {
+		if err := validateString(value); err != nil {
+			return err
+		}
+		return a.CheckPermissionToMedium(ctx, value.(string))
+	}
+	return nil
+}
+
+func (a *API) CheckPermissionToAccount(ctx context.Context, account string) error {
+	if account == "" {
+		return fmt.Errorf("account must not be empty")
+	}
+	return a.checkResourceUsePermission(ctx, "account", account, ypath.Path("//sys/accounts").Child(account))
+}
+
+func (a *API) CheckPermissionToMedium(ctx context.Context, medium string) error {
+	if medium == "" {
+		return fmt.Errorf("disk_request.medium_name must not be empty")
+	}
+	return a.checkResourceUsePermission(ctx, "medium", medium, ypath.Path("//sys/media").Child(medium))
+}
+
+func (a *API) checkResourceUsePermission(ctx context.Context, resource, name string, path ypath.Path) error {
+	user, err := getUser(ctx)
+	if err != nil {
+		return err
+	}
+	users := []string{user}
+	if a.cfg.RobotUsername != "" && a.cfg.RobotUsername != user {
+		users = append(users, a.cfg.RobotUsername)
+	}
+	for _, subject := range users {
+		response, err := a.Ytc.CheckPermission(ctx, subject, yt.PermissionUse, path, nil)
+		if err != nil {
+			return err
+		}
+		if response.Action != yt.ActionAllow {
+			return yterrors.Err(fmt.Sprintf("use permission to %s %q denied for user %q", resource, name, subject), yterrors.CodeAuthorizationError)
+		}
+	}
+	return nil
 }
 
 func (a *API) newOplet(
@@ -337,6 +492,10 @@ func (a *API) Create(
 	specletOptions map[string]any,
 	secrets map[string]any,
 ) error {
+	if err := a.checkOpletActionAllowed("creating oplets"); err != nil {
+		return err
+	}
+
 	// It's not necessary to check an operation existence, but we do it to provide better error messages.
 	if err := a.CheckExistence(ctx, alias, false /*shouldExist*/); err != nil {
 		return err
@@ -344,6 +503,15 @@ func (a *API) Create(
 
 	pool, poolIsSet := specletOptions["pool"]
 	poolTrees := specletOptions["pool_trees"]
+
+	if networkProject, networkProjectIsSet := specletOptions["network_project"]; networkProjectIsSet {
+		if err := validateString(networkProject); err != nil {
+			return err
+		}
+		if err := a.CheckPermissionToNetworkProject(ctx, networkProject.(string)); err != nil {
+			return err
+		}
+	}
 
 	if active, ok := specletOptions["active"]; ok {
 		if err := validateBool(active); err != nil {
@@ -356,6 +524,12 @@ func (a *API) Create(
 
 	if poolIsSet {
 		if err := a.validatePoolOption(ctx, pool, poolTrees); err != nil {
+			return err
+		}
+	}
+
+	if diskRequest, diskRequestIsSet := specletOptions["disk_request"]; diskRequestIsSet {
+		if err := a.validateDiskRequestOption(ctx, diskRequest); err != nil {
 			return err
 		}
 	}
@@ -552,9 +726,18 @@ func (a *API) setOption(
 	value any,
 	options *yt.SetNodeOptions,
 ) error {
-	// NB: pool and pool_trees options require validation.
-	if key == "pool" || key == "pool_trees" {
+	parts, err := parseSpecletOptionPath(key)
+	if err != nil {
+		return err
+	}
+	// Resource edits need permission checks against the resulting speclet.
+	switch parts[0] {
+	case "pool", "pool_trees", "network_project", "disk_request":
 		return a.EditOptions(ctx, alias, map[string]any{key: value}, nil)
+	case "active":
+		if err := a.checkOpletActivationAllowed(value); err != nil {
+			return err
+		}
 	}
 
 	return a.Ytc.SetNode(ctx, a.cfg.AgentInfo.StrawberryRoot.JoinChild(alias, "speclet", key), value, options)
@@ -571,8 +754,13 @@ func (a *API) SetOption(ctx context.Context, alias, key string, value any) error
 }
 
 func (a *API) RemoveOption(ctx context.Context, alias, key string) error {
-	// NB: pool and pool_trees options require validation.
-	if key == "pool" || key == "pool_trees" {
+	parts, err := parseSpecletOptionPath(key)
+	if err != nil {
+		return err
+	}
+	// Removing a resource option or its child may change the effective resource.
+	switch parts[0] {
+	case "pool", "pool_trees", "network_project", "disk_request":
 		return a.EditOptions(ctx, alias, nil, []string{key})
 	}
 
@@ -696,9 +884,27 @@ func (a *API) SetSpeclet(ctx context.Context, alias string, speclet map[string]a
 	if err := a.CheckPermissionToOp(ctx, alias, yt.PermissionManage); err != nil {
 		return err
 	}
+	if err := a.checkOpletActivationAllowed(speclet["active"]); err != nil {
+		return err
+	}
 
 	if pool, ok := speclet["pool"]; ok {
 		if err := a.validatePoolOption(ctx, pool, speclet["pool_trees"]); err != nil {
+			return err
+		}
+	}
+
+	if networkProject, networkProjectIsSet := speclet["network_project"]; networkProjectIsSet {
+		if err := validateString(networkProject); err != nil {
+			return err
+		}
+		if err := a.CheckPermissionToNetworkProject(ctx, networkProject.(string)); err != nil {
+			return err
+		}
+	}
+
+	if diskRequest, diskRequestIsSet := speclet["disk_request"]; diskRequestIsSet {
+		if err := a.validateDiskRequestOption(ctx, diskRequest); err != nil {
 			return err
 		}
 	}
@@ -755,6 +961,9 @@ func (a *API) EditOptions(
 	if err := a.CheckPermissionToOp(ctx, alias, yt.PermissionManage); err != nil {
 		return err
 	}
+	if err := a.checkOpletActivationAllowed(optionsToSet["active"]); err != nil {
+		return err
+	}
 
 	if len(optionsToSet) == 0 && len(optionsToRemove) == 0 {
 		return nil
@@ -771,27 +980,29 @@ func (a *API) EditOptions(
 	}
 
 	speclet := node.Speclet
-
-	poolOptionsChanged := false
+	changedOptions := map[string]struct{}{}
 
 	for _, key := range optionsToRemove {
-		delete(speclet, key)
-		if key == "pool" || key == "pool_trees" {
-			poolOptionsChanged = true
-		}
-	}
-
-	for key, value := range optionsToSet {
-		speclet[key] = value
-		if key == "pool" || key == "pool_trees" {
-			poolOptionsChanged = true
-		}
-	}
-
-	if pool, ok := speclet["pool"]; ok && poolOptionsChanged {
-		if err := a.validatePoolOption(ctx, pool, speclet["pool_trees"]); err != nil {
+		option, err := editSpecletOption(speclet, key, nil, true)
+		if err != nil {
 			return err
 		}
+		changedOptions[option] = struct{}{}
+	}
+	for key, value := range optionsToSet {
+		option, err := editSpecletOption(speclet, key, value, false)
+		if err != nil {
+			return err
+		}
+		changedOptions[option] = struct{}{}
+	}
+	if _, activeChanged := changedOptions["active"]; activeChanged {
+		if err := a.checkOpletActivationAllowed(speclet["active"]); err != nil {
+			return err
+		}
+	}
+	if err := a.checkPermissionToResources(ctx, speclet, changedOptions); err != nil {
+		return err
 	}
 
 	return a.Ytc.SetNode(
@@ -818,6 +1029,10 @@ func (a *API) getAgentInfoForUntrackedStage() strawberry.AgentInfo {
 }
 
 func (a *API) Start(ctx context.Context, alias string, untracked bool, userClient yt.Client) error {
+	if err := a.checkOpletActionAllowed("starting oplets"); err != nil {
+		return err
+	}
+
 	if err := a.CheckExistence(ctx, alias, true /*shouldExist*/); err != nil {
 		return err
 	}
@@ -968,6 +1183,14 @@ func (a *API) DescribeOptions(ctx context.Context, alias string) ([]strawberry.O
 		return nil, err
 	}
 
+	return a.describeOptions(specletYson)
+}
+
+func (a *API) DescribeDefaultOptions() ([]strawberry.OptionGroupDescriptor, error) {
+	return a.describeOptions(yson.RawValue("{}"))
+}
+
+func (a *API) describeOptions(specletYson yson.RawValue) ([]strawberry.OptionGroupDescriptor, error) {
 	strawberrySpeclet, err := strawberry.ParseSpeclet(specletYson)
 	if err != nil {
 		return nil, err

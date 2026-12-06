@@ -1,6 +1,7 @@
 #include "tcmalloc_manager.h"
 
 #include "config.h"
+#include "memory_profile_retention.h"
 
 #include <yt/yt/library/profiling/solomon/registry.h>
 #include <yt/yt/library/profiling/resource_tracker/resource_tracker.h>
@@ -10,19 +11,25 @@
 #include <yt/yt/library/ytprof/profile.h>
 
 #include <yt/yt/core/misc/fs.h>
+#include <yt/yt/core/misc/proc.h>
 
 #include <library/cpp/yt/memory/leaky_singleton.h>
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
 #include <library/cpp/yt/system/exit.h>
 
-#include <util/system/thread.h>
 #include <util/system/shellcommand.h>
+#include <util/system/thread.h>
 
 #include <tcmalloc/malloc_extension.h>
 
+#include <sys/socket.h>
+
+#include <unistd.h>
+
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 
 namespace NYT::NTCMalloc {
 
@@ -32,7 +39,7 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-YT_DEFINE_GLOBAL(const NLogging::TLogger, Logger, "TCMalloc");
+YT_DEFINE_LEAKY_GLOBAL(const NLogging::TLogger, Logger, "TCMalloc");
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -41,8 +48,8 @@ DECLARE_REFCOUNTED_STRUCT(TOomProfileManifest)
 struct TOomProfileManifest
     : public NYTree::TYsonStruct
 {
-    TString CurrentProfilePath;
-    TString PeakProfilePath;
+    std::string CurrentProfilePath;
+    std::string PeakProfilePath;
 
     REGISTER_YSON_STRUCT(TOomProfileManifest);
 
@@ -60,12 +67,12 @@ DEFINE_REFCOUNTED_TYPE(TOomProfileManifest)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TString MakeIncompletePath(const TString& path)
+std::string MakeIncompletePath(const std::string& path)
 {
-    return NYT::Format("%v_incomplete", path);
+    return NYT::Format("%v%v", path, IncompleteMemoryProfileFileSuffix);
 }
 
-void CollectAndDumpMemoryProfile(const TString& memoryProfilePath, tcmalloc::ProfileType profileType)
+void CollectAndDumpMemoryProfile(const std::string& memoryProfilePath, tcmalloc::ProfileType profileType)
 {
     auto profile = NYTProf::CaptureHeapProfile(profileType);
     SymbolizeByExternalPProf(&profile, NYTProf::TSymbolizationOptions{
@@ -77,7 +84,8 @@ void CollectAndDumpMemoryProfile(const TString& memoryProfilePath, tcmalloc::Pro
 
     auto incompletePath = MakeIncompletePath(memoryProfilePath);
 
-    TFileOutput output(incompletePath);
+    // TODO(babenko): migrate to std::string
+    TFileOutput output{TString(incompletePath)};
     NYTProf::WriteCompressedProfile(&output, profile);
     output.Finish();
     NFS::Rename(incompletePath, memoryProfilePath);
@@ -96,13 +104,41 @@ void SetupMemoryProfileTimeout(int timeout)
     ::alarm(timeout);
 }
 
-void DumpManifest(const TOomProfileManifestPtr& manifest, const TString& fileName)
+bool IsInternetSocket(int descriptor) noexcept
 {
-    TFileOutput output(fileName);
-    NYson::TYsonWriter writer(&output, NYson::EYsonFormat::Pretty);
+    sockaddr_storage address;
+    socklen_t addressSize = sizeof(address);
+    return ::getsockname(descriptor, reinterpret_cast<sockaddr*>(&address), &addressSize) == 0 &&
+        (address.ss_family == AF_INET || address.ss_family == AF_INET6);
+}
+
+void DumpManifest(const TOomProfileManifestPtr& manifest, const std::string& fileName)
+{
+    auto incompleteFileName = MakeIncompletePath(fileName);
+
+    // TODO(babenko): migrate to std::string
+    TFileOutput output{TString(incompleteFileName)};
+    NYson::TBufferedYsonWriter writer(&output, NYson::EYsonFormat::Pretty);
     Serialize(manifest, &writer);
     writer.Flush();
     output.Finish();
+    NFS::Rename(incompleteFileName, fileName);
+}
+
+TErrorOr<TMemoryProfileCleanupResult> TryApplyMemoryProfileRetention(const THeapSizeLimitConfigPtr& config)
+{
+    if (!config->MemoryProfileRetention) {
+        return TMemoryProfileCleanupResult{};
+    }
+
+    try {
+        return CleanupMemoryProfiles(
+            *config->MemoryProfileDumpPath,
+            config->MemoryProfileDumpFilenameSuffix,
+            config->MemoryProfileRetention);
+    } catch (const std::exception& ex) {
+        return TError(ex);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -186,13 +222,35 @@ private:
 
         auto childPid = fork();
         if (childPid == 0) {
-            NFS::MakeDirRecursive(*Config_->MemoryProfileDumpPath);
             SetupMemoryProfileTimeout(Config_->MemoryProfileDumpTimeout.Seconds());
+            TryCloseDescriptors([] (int descriptor) noexcept {
+                return descriptor > STDERR_FILENO && IsInternetSocket(descriptor);
+            });
+            NFS::MakeDirRecursive(*Config_->MemoryProfileDumpPath);
             CollectAndDumpMemoryProfile(manifest->CurrentProfilePath, tcmalloc::ProfileType::kHeap);
             CollectAndDumpMemoryProfile(manifest->PeakProfilePath, tcmalloc::ProfileType::kPeakHeap);
             DumpManifest(manifest, manifestPath);
 
             Cerr << "*** Heap profiles are written" << Endl;
+
+            auto resultOrError = TryApplyMemoryProfileRetention(Config_);
+            if (resultOrError.IsOK()) {
+                const auto& result = resultOrError.Value();
+                if (result.RemovedDumpCount != 0 ||
+                    result.RemovedOrphanFileCount != 0 ||
+                    result.FailedRemovalCount != 0)
+                {
+                    Cerr << "*** Memory profile retention applied"
+                        << " (RemovedDumpCount: " << result.RemovedDumpCount
+                        << ", RemovedOrphanFileCount: " << result.RemovedOrphanFileCount
+                        << ", FailedRemovalCount: " << result.FailedRemovalCount
+                        << ", RemovedByteCount: " << result.RemovedByteCount << ')' << Endl;
+                }
+            } else {
+                Cerr << "*** Failed to apply memory profile retention: "
+                    << ToString(static_cast<const TError&>(resultOrError)) << Endl;
+            }
+
             AbortProcessSilently(EProcessExitCode::OK);
         }
 
@@ -205,7 +263,7 @@ private:
         AbortProcessSilently(EProcessExitCode::OK);
     }
 
-    auto MakeSuffixFormatter(const TString& timestamp) const
+    auto MakeSuffixFormatter(const std::string& timestamp) const
     {
         return NYT::MakeFormatterWrapper([this, &timestamp] (TStringBuilderBase* builder) {
             if (Config_->MemoryProfileDumpFilenameSuffix) {
@@ -215,28 +273,34 @@ private:
         });
     }
 
-    TString GetCurrentDumpPath(const TString& timestamp) const
+    std::string GetCurrentDumpPath(const std::string& timestamp) const
     {
         return Format(
-            "%v/current_%v.pb.gz",
+            "%v/%v%v%v",
             Config_->MemoryProfileDumpPath,
-            MakeSuffixFormatter(timestamp));
+            CurrentMemoryProfileFilePrefix,
+            MakeSuffixFormatter(timestamp),
+            MemoryProfileFileExtension);
     }
 
-    TString GetPeakDumpPath(const TString& timestamp) const
+    std::string GetPeakDumpPath(const std::string& timestamp) const
     {
         return Format(
-            "%v/peak_%v.pb.gz",
+            "%v/%v%v%v",
             Config_->MemoryProfileDumpPath,
-            MakeSuffixFormatter(timestamp));
+            PeakMemoryProfileFilePrefix,
+            MakeSuffixFormatter(timestamp),
+            MemoryProfileFileExtension);
     }
 
-    TString GetManifestPath(const TString& timestamp) const
+    std::string GetManifestPath(const std::string& timestamp) const
     {
         return Format(
-            "%v/oom_profile_paths_%v.yson",
+            "%v/%v%v%v",
             Config_->MemoryProfileDumpPath,
-            MakeSuffixFormatter(timestamp));
+            OomMemoryProfileManifestFilePrefix,
+            MakeSuffixFormatter(timestamp),
+            OomMemoryProfileManifestFileExtension);
     }
 
     void ExecWaitForChild(int pid)
@@ -371,9 +435,9 @@ private:
             return;
         }
 
-        YT_LOG_INFO("Changing TCMalloc memory limit (Limit: %v, Hard: %v)",
-            proposed.Limit,
-            proposed.Hard);
+        YT_TLOG_INFO("Changing TCMalloc memory limit")
+            .With("Limit", proposed.Limit)
+            .With("Hard", proposed.Hard);
 
         if (proposed.Hard) {
             tcmalloc::MallocExtension::SetMemoryLimit(proposed.Limit, tcmalloc::MallocExtension::LimitKind::kHard);
@@ -453,7 +517,38 @@ public:
             tcmalloc::MallocExtension::ActivateGuardedSampling();
         }
 
+        auto oldConfig = Config_.Acquire();
         Config_.Store(config);
+
+        // NB: Fail-fast is static: it is applied at the initial configuration only.
+        if (!oldConfig && config->FailFastOnOom) {
+            tcmalloc::MallocExtension::SetFailFastOnOomExitCode(
+                ToUnderlying(EProcessExitCode::OutOfMemory));
+        }
+
+        // NB: Retention is static: it is applied at the initial configuration only.
+        if (!oldConfig) {
+            const auto& heapSizeLimitConfig = config->HeapSizeLimit;
+            auto resultOrError = TryApplyMemoryProfileRetention(heapSizeLimitConfig);
+            if (resultOrError.IsOK()) {
+                const auto& result = resultOrError.Value();
+                if (result.RemovedDumpCount != 0 ||
+                    result.RemovedOrphanFileCount != 0 ||
+                    result.FailedRemovalCount != 0)
+                {
+                    YT_TLOG_INFO("Memory profile retention applied")
+                        .With("Path", *heapSizeLimitConfig->MemoryProfileDumpPath)
+                        .With("RemovedDumpCount", result.RemovedDumpCount)
+                        .With("RemovedOrphanFileCount", result.RemovedOrphanFileCount)
+                        .With("FailedRemovalCount", result.FailedRemovalCount)
+                        .With("RemovedByteCount", result.RemovedByteCount);
+                }
+            } else {
+                YT_TLOG_WARNING("Failed to apply memory profile retention")
+                    .With("Path", *heapSizeLimitConfig->MemoryProfileDumpPath)
+                    .With(resultOrError);
+            }
+        }
 
         if (tcmalloc::MallocExtension::NeedsProcessBackgroundActions()) {
             std::call_once(InitAggressiveReleaseThread_, [&] {
@@ -470,9 +565,9 @@ public:
 
                         if (static_cast<i64>(*freeBytes) > TLimitsAdjuster::Get()->GetAggressiveReleaseThreshold()) {
 
-                            YT_LOG_DEBUG("Aggressively releasing memory (FreeBytes: %v, Threshold: %v)",
-                                static_cast<i64>(*freeBytes),
-                                TLimitsAdjuster::Get()->GetAggressiveReleaseThreshold());
+                            YT_TLOG_DEBUG("Aggressively releasing memory")
+                                .With("FreeBytes", static_cast<i64>(*freeBytes))
+                                .With("Threshold", TLimitsAdjuster::Get()->GetAggressiveReleaseThreshold());
 
                             tcmalloc::MallocExtension::ReleaseMemoryToSystem(config->AggressiveReleaseSize);
                         }

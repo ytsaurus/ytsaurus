@@ -33,8 +33,9 @@ target_link_libraries(tablet-balancer-dry-mode PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   tablet_balancer-dry_run-lib
+  yt-yt-core
   cpp-getopt-small
   cpp-yt-logging
 )

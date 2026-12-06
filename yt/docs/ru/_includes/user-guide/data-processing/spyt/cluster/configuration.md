@@ -18,7 +18,7 @@ Spark кластер при чтении игнорирует метаинфор
 spark-launch-yt \
   --proxy <cluster-name> \
   --discovery-path my_discovery_path \
-  --params '{"spark_conf"={"spark.yt.jarCaching"="True";};"layer_paths"=["//.../ubuntu_xenial_app_lastest.tar.gz";...;];"operation_spec"={"max_failed_job_count"=100;};}'
+  --params '{"spark_conf"={"spark.yt.jarCaching"="True";};"layer_paths"=["//.../ubuntu_xenial_app_latest";...;];"operation_spec"={"max_failed_job_count"=100;};}'
 ```
 
 ### Spark configuration
@@ -92,7 +92,7 @@ spark-launch-yt \
 Существуют два способа обновления версии python:
 1. Установить необходимую версию python:
    1. Установить необходимую версию python на exeс nodes
-   2. Добавит версию python `//home/spark/conf/global` и путь к новому интерпретатору.
+   2. Добавить версию python `//home/spark/conf/global` и путь к новому интерпретатору.
    3. После этого в spark-submit-yt будет возможность использовать его. Параметр `--python-version`
 2. Собрать свой образ с необходимой версией python
 
@@ -102,7 +102,7 @@ spark-launch-yt \
 
 ### Сборка образа с установленными пакетами
 
-#### Сборка образа
+#### Сборка образа { #build-image }
 
 Пример Dockerfile для сборки образа python3.12 с установленными пакетами:
 ```docker
@@ -154,14 +154,38 @@ RUN python3.12 -m pip install -r requirements.txt
 
 ```text
 # requirements.txt
-ytsaurus-client==0.13.29
-ytsaurus-spyt==2.9.0
-pyspark==3.5.8
+ytsaurus-client==0.13.49
+ytsaurus-spyt==2.11.0
+pyspark==4.2.0
 ```
 
-#### Запуск кластера с docker образом
+#### Запуск кластера с Docker-образом { #docker-image }
+
+Чтобы использовать один образ для мастера, воркеров, History Server и выделенных воркеров для драйверов, передайте параметр `--docker-image` команде `spark-launch-yt`.
 
 ```bash
 spark-launch-yt \
---params '{operation_spec={tasks={history={docker_image="MY_DOCKER_IMAGE"};master={docker_image="MY_DOCKER_IMAGE"};workers={docker_image="MY_DOCKER_IMAGE"}}}}'
+    --proxy cluster.example.org \
+    --discovery-path //home/user/spark/discovery \
+    --pool my-pool \
+    --worker-cores 2 \
+    --worker-memory 4G \
+    --worker-num 2 \
+    --docker-image registry.example.org/team/spark:1.0
 ```
+
+Для приватного реестра задайте переменную окружения `SPYT_DOCKER_AUTH` в процессе, который запускает команду. В качестве значения передайте YSON-словарь с именем пользователя и паролем для реестра:
+
+```bash
+SPYT_DOCKER_AUTH='{username="<registry-user>"; password="<registry-password>"}' \
+spark-launch-yt \
+    --proxy cluster.example.org \
+    --discovery-path //home/user/spark/discovery \
+    --pool my-pool \
+    --worker-cores 2 \
+    --worker-memory 4G \
+    --worker-num 2 \
+    --docker-image registry.example.org/team/spark:1.0
+```
+
+SPYT записывает этот словарь в `secure_vault.docker_auth` в спецификации операции {{product-name}}. При запуске кластера командой `spark-launch-yt` словарь также можно передать в `operation_spec.secure_vault.docker_auth` через параметр `--params`. Значение, явно заданное в защищённом хранилище, имеет приоритет над переменной окружения.

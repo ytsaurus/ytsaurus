@@ -9,6 +9,10 @@
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 
+#include <atomic>
+#include <thread>
+#include <vector>
+
 using namespace NYT;
 using namespace NYT::NTesting;
 
@@ -65,7 +69,7 @@ void CreateTestAggregatingTable(const IClientPtr& client, const TYPath& table)
              .Add(TNode()("name", "value")("type", "int64")("aggregate", "sum")))));
 }
 
-TEST(TabletClient, TestMountUnmount)
+TEST(TTabletClientTest, MountUnmount)
 {
     TTabletFixture fixture;
     auto client = fixture.GetClient();
@@ -89,7 +93,7 @@ TEST(TabletClient, TestMountUnmount)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestFreezeUnfreeze)
+TEST(TTabletClientTest, FreezeUnfreeze)
 {
     TTabletFixture fixture;
     auto client = fixture.GetClient();
@@ -110,7 +114,7 @@ TEST(TabletClient, TestFreezeUnfreeze)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestReshard)
+TEST(TTabletClientTest, Reshard)
 {
     SKIP_IF_RPC();
 
@@ -146,7 +150,7 @@ TEST(TabletClient, TestReshard)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestInsertLookupDelete)
+TEST(TTabletClientTest, InsertLookupDelete)
 {
     SKIP_IF_RPC();
 
@@ -185,7 +189,7 @@ TEST(TabletClient, TestInsertLookupDelete)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestTrimRows)
+TEST(TTabletClientTest, TrimRows)
 {
     SKIP_IF_RPC();
 
@@ -224,7 +228,7 @@ TEST(TabletClient, TestTrimRows)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestAtomicityNoneInsert)
+TEST(TTabletClientTest, AtomicityNoneInsert)
 {
     SKIP_IF_RPC();
 
@@ -268,7 +272,7 @@ TEST(TabletClient, TestAtomicityNoneInsert)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestTimeoutType)
+TEST(TTabletClientTest, TimeoutType)
 {
     SKIP_IF_RPC();
 
@@ -304,7 +308,7 @@ TEST(TabletClient, TestTimeoutType)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestUpdateInsert)
+TEST(TTabletClientTest, UpdateInsert)
 {
     SKIP_IF_RPC();
 
@@ -339,7 +343,7 @@ TEST(TabletClient, TestUpdateInsert)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestAggregateInsert)
+TEST(TTabletClientTest, AggregateInsert)
 {
     SKIP_IF_RPC();
 
@@ -374,7 +378,56 @@ TEST(TabletClient, TestAggregateInsert)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestVersionedLookup)
+TEST(TTabletClientTest, SharedWriteLockType)
+{
+    SKIP_IF_RPC();
+
+    TTabletFixture fixture;
+    auto client = fixture.GetClient();
+    auto workingDir = fixture.GetWorkingDir();
+    const TString tablePath = workingDir + "/test-shared-write-lock-type";
+    CreateTestAggregatingTable(client, tablePath);
+    client->MountTable(tablePath);
+    WaitForTabletsState(client, tablePath, TS_MOUNTED, WaitTabletsOptions);
+
+    constexpr int ThreadCount = 8;
+    constexpr int InsertsPerThread = 50;
+
+    std::atomic<int> errorCount{0};
+    std::vector<std::thread> threads;
+    threads.reserve(ThreadCount);
+    for (int t = 0; t < ThreadCount; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < InsertsPerThread; ++i) {
+                try {
+                    client->InsertRows(
+                        tablePath,
+                        {TNode()("key", "shared")("value", 1)},
+                        TInsertRowsOptions()
+                            .Aggregate(true)
+                            .LockType(ELockType::SharedWrite));
+                } catch (const TErrorResponse&) {
+                    errorCount.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    EXPECT_EQ(errorCount.load(), 0);
+    {
+        auto result = client->LookupRows(tablePath, {TNode()("key", "shared")});
+        EXPECT_EQ(result, std::vector<TNode>{
+            TNode()("key", "shared")("value", ThreadCount * InsertsPerThread)});
+    }
+
+    client->UnmountTable(tablePath);
+    WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
+}
+
+TEST(TTabletClientTest, VersionedLookup)
 {
     SKIP_IF_RPC();
 
@@ -424,7 +477,7 @@ TEST(TabletClient, TestVersionedLookup)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestGetTabletInfos)
+TEST(TTabletClientTest, GetTabletInfos)
 {
     TTabletFixture fixture;
     auto client = fixture.GetClient();
@@ -447,7 +500,7 @@ TEST(TabletClient, TestGetTabletInfos)
     WaitForTabletsState(client, tablePath, TS_UNMOUNTED, WaitTabletsOptions);
 }
 
-TEST(TabletClient, TestInsertRowsEarlyError)
+TEST(TTabletClientTest, InsertRowsEarlyError)
 {
     SKIP_IF_RPC();
 

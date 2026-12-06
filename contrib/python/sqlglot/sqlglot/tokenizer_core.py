@@ -5,15 +5,11 @@ from enum import IntEnum, auto
 
 from sqlglot.errors import TokenError
 
-# dict lookup is faster than .upper(), .isspace(), .isdigit()
-_CHAR_UPPER: t.Dict[str, str] = {chr(i): chr(i).upper() for i in range(97, 123)}
-
-_SPACE_CHARS: t.FrozenSet[str] = frozenset(
-    "\t\n\r \x0b\x0c\x1c\x1d\x1e\x1f\x85\xa0"
-    "\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-    "\u2028\u2029\u202f\u205f\u3000"
-)
-_DIGIT_CHARS: t.FrozenSet[str] = frozenset("0123456789")
+# dict lookup is faster than .upper() and .isdigit()
+_CHAR_UPPER: dict[str, str] = {chr(i): chr(i).upper() for i in range(97, 123)}
+_DIGIT_CHARS: frozenset[str] = frozenset("0123456789")
+_DIGIT_VALUES: dict[str, int] = {c: int(c, 16) for c in "0123456789abcdefABCDEF"}
+_OCTAL_CHARS: frozenset[str] = frozenset("01234567")
 
 
 class TokenType(IntEnum):
@@ -29,6 +25,7 @@ class TokenType(IntEnum):
     PLUS = auto()
     COLON = auto()
     DOTCOLON = auto()
+    DOTCARET = auto()
     DCOLON = auto()
     DCOLONDOLLAR = auto()
     DCOLONPERCENT = auto()
@@ -67,7 +64,9 @@ class TokenType(IntEnum):
     HASH_ARROW = auto()
     DHASH_ARROW = auto()
     LR_ARROW = auto()
+    LLRR_ARROW = auto()
     DAT = auto()
+    AT_QMARK = auto()
     LT_AT = auto()
     AT_GT = auto()
     DOLLAR = auto()
@@ -104,11 +103,13 @@ class TokenType(IntEnum):
     TABLE = auto()
     WAREHOUSE = auto()
     STAGE = auto()
+    STREAM = auto()
     STREAMLIT = auto()
     VAR = auto()
     BIT_STRING = auto()
     HEX_STRING = auto()
     BYTE_STRING = auto()
+    NATIONAL_RAW_STRING = auto()
     NATIONAL_STRING = auto()
     RAW_STRING = auto()
     HEREDOC_STRING = auto()
@@ -272,6 +273,7 @@ class TokenType(IntEnum):
     CURRENT_TIME = auto()
     CURRENT_TIMESTAMP = auto()
     CURRENT_USER = auto()
+    CURRENT_USER_ID = auto()
     CURRENT_ROLE = auto()
     CURRENT_CATALOG = auto()
     DECLARE = auto()
@@ -321,6 +323,7 @@ class TokenType(IntEnum):
     INNER = auto()
     INSERT = auto()
     INSTALL = auto()
+    INTEGRATION = auto()
     INTERSECT = auto()
     INTERVAL = auto()
     INTO = auto()
@@ -369,17 +372,21 @@ class TokenType(IntEnum):
     OVER = auto()
     OVERLAPS = auto()
     OVERWRITE = auto()
+    PACKAGE = auto()
     PARTITION = auto()
     PARTITION_BY = auto()
     PERCENT = auto()
     PIVOT = auto()
     PLACEHOLDER = auto()
+    POLICY = auto()
+    POOL = auto()
     POSITIONAL = auto()
     PRAGMA = auto()
     PREWHERE = auto()
     PRIMARY_KEY = auto()
     PROCEDURE = auto()
     PROPERTIES = auto()
+    PROJECTION = auto()
     PSEUDO_TYPE = auto()
     PUT = auto()
     QUALIFY = auto()
@@ -395,10 +402,12 @@ class TokenType(IntEnum):
     REFERENCES = auto()
     RIGHT = auto()
     RLIKE = auto()
+    ROLE = auto()
     ROLLBACK = auto()
     ROLLUP = auto()
     ROW = auto()
     ROWS = auto()
+    RULE = auto()
     SELECT = auto()
     SEMI = auto()
     SEPARATOR = auto()
@@ -411,6 +420,7 @@ class TokenType(IntEnum):
     SOME = auto()
     SORT_BY = auto()
     SOUNDS_LIKE = auto()
+    SQL_SECURITY = auto()
     START_WITH = auto()
     STORAGE_INTEGRATION = auto()
     STRAIGHT_JOIN = auto()
@@ -424,7 +434,9 @@ class TokenType(IntEnum):
     TRUE = auto()
     TRUNCATE = auto()
     TRIGGER = auto()
+    TYPE = auto()
     UNCACHE = auto()
+    UNDROP = auto()
     UNION = auto()
     UNNEST = auto()
     UNPIVOT = auto()
@@ -436,6 +448,7 @@ class TokenType(IntEnum):
     VIEW = auto()
     SEMANTIC_VIEW = auto()
     VOLATILE = auto()
+    VOLUME = auto()
     WHEN = auto()
     WHERE = auto()
     WINDOW = auto()
@@ -444,8 +457,6 @@ class TokenType(IntEnum):
     UTC_DATE = auto()
     UTC_TIME = auto()
     UTC_TIMESTAMP = auto()
-    VERSION_SNAPSHOT = auto()
-    TIMESTAMP_SNAPSHOT = auto()
     OPTION = auto()
     SINK = auto()
     SOURCE = auto()
@@ -453,8 +464,9 @@ class TokenType(IntEnum):
     NAMESPACE = auto()
     EXPORT = auto()
 
-    # sentinel
+    # sentinels
     HIVE_TOKEN_STREAM = auto()
+    SENTINEL = auto()
 
     def __str__(self) -> str:
         return f"TokenType.{self.name}"
@@ -462,7 +474,7 @@ class TokenType(IntEnum):
 
 class Token:
     # mypyc doesn't expose slots
-    _attrs: t.ClassVar[t.Tuple[str, ...]] = (
+    _attrs: t.ClassVar[tuple[str, ...]] = (
         "token_type",
         "text",
         "line",
@@ -501,7 +513,7 @@ class Token:
         col: int = 1,
         start: int = 0,
         end: int = 0,
-        comments: t.Optional[t.List[str]] = None,
+        comments: list[str] | None = None,
     ) -> None:
         self.token_type = token_type
         self.text = text
@@ -510,6 +522,9 @@ class Token:
         self.start = start
         self.end = end
         self.comments = [] if comments is None else comments
+
+    def __bool__(self) -> bool:
+        return self.token_type != TokenType.SENTINEL
 
     def __repr__(self) -> str:
         attributes = ", ".join(
@@ -544,14 +559,15 @@ class TokenizerCore:
         "string_escapes",
         "byte_string_escapes",
         "identifier_escapes",
-        "escape_follow_chars",
         "commands",
         "command_prefix_tokens",
         "nested_comments",
+        "dash_comment_requires_boundary",
+        "comments_terminate_at_newline_only",
         "hint_start",
         "tokens_preceding_hint",
-        "bit_strings",
-        "hex_strings",
+        "has_bit_strings",
+        "has_hex_strings",
         "numeric_literals",
         "var_single_tokens",
         "string_escapes_allowed_in_raw_strings",
@@ -559,38 +575,51 @@ class TokenizerCore:
         "heredoc_string_alternative",
         "keyword_trie",
         "numbers_can_be_underscore_separated",
+        "numbers_can_have_decimals",
         "identifiers_can_start_with_digit",
         "unescaped_sequences",
+        "numeric_escapes",
+        "drop_unknown_escapes",
+        "numeric_escapes_are_bytes",
+        "byte_strings_are_bytes",
+        "lone_surrogate_replacement",
     )
 
     def __init__(
         self,
-        single_tokens: t.Dict[str, TokenType],
-        keywords: t.Dict[str, TokenType],
-        quotes: t.Dict[str, str],
-        format_strings: t.Dict[str, t.Tuple[str, TokenType]],
-        identifiers: t.Dict[str, str],
-        comments: t.Dict[str, t.Optional[str]],
-        string_escapes: t.Set[str],
-        byte_string_escapes: t.Set[str],
-        identifier_escapes: t.Set[str],
-        escape_follow_chars: t.Set[str],
-        commands: t.Set[TokenType],
-        command_prefix_tokens: t.Set[TokenType],
+        single_tokens: dict[str, TokenType],
+        keywords: dict[str, TokenType],
+        quotes: dict[str, str],
+        format_strings: dict[str, tuple[str, TokenType]],
+        identifiers: dict[str, str],
+        comments: dict[str, str | None],
+        string_escapes: set[str],
+        byte_string_escapes: set[str],
+        identifier_escapes: set[str],
+        commands: set[TokenType],
+        command_prefix_tokens: set[TokenType],
         nested_comments: bool,
+        dash_comment_requires_boundary: bool,
+        comments_terminate_at_newline_only: bool,
         hint_start: str,
-        tokens_preceding_hint: t.Set[TokenType],
-        bit_strings: t.List[t.Union[str, t.Tuple[str, str]]],
-        hex_strings: t.List[t.Union[str, t.Tuple[str, str]]],
-        numeric_literals: t.Dict[str, str],
-        var_single_tokens: t.Set[str],
+        tokens_preceding_hint: set[TokenType],
+        has_bit_strings: bool,
+        has_hex_strings: bool,
+        numeric_literals: dict[str, str],
+        var_single_tokens: set[str],
         string_escapes_allowed_in_raw_strings: bool,
         heredoc_tag_is_identifier: bool,
         heredoc_string_alternative: TokenType,
-        keyword_trie: t.Dict,
+        keyword_trie: dict,
         numbers_can_be_underscore_separated: bool,
+        numbers_can_have_decimals: bool,
         identifiers_can_start_with_digit: bool,
-        unescaped_sequences: t.Dict[str, str],
+        unescaped_sequences: dict[str, str],
+        numeric_escapes: dict[str, tuple[int, int, int, int]],
+        drop_unknown_escapes: bool,
+        numeric_escapes_are_bytes: bool,
+        byte_strings_are_bytes: bool,
+        lone_surrogate_replacement: str,
     ) -> None:
         self.single_tokens = single_tokens
         self.keywords = keywords
@@ -601,14 +630,15 @@ class TokenizerCore:
         self.string_escapes = string_escapes
         self.byte_string_escapes = byte_string_escapes
         self.identifier_escapes = identifier_escapes
-        self.escape_follow_chars = escape_follow_chars
         self.commands = commands
         self.command_prefix_tokens = command_prefix_tokens
         self.nested_comments = nested_comments
+        self.dash_comment_requires_boundary = dash_comment_requires_boundary
+        self.comments_terminate_at_newline_only = comments_terminate_at_newline_only
         self.hint_start = hint_start
         self.tokens_preceding_hint = tokens_preceding_hint
-        self.bit_strings = bit_strings
-        self.hex_strings = hex_strings
+        self.has_bit_strings = has_bit_strings
+        self.has_hex_strings = has_hex_strings
         self.numeric_literals = numeric_literals
         self.var_single_tokens = var_single_tokens
         self.string_escapes_allowed_in_raw_strings = string_escapes_allowed_in_raw_strings
@@ -616,25 +646,42 @@ class TokenizerCore:
         self.heredoc_string_alternative = heredoc_string_alternative
         self.keyword_trie = keyword_trie
         self.numbers_can_be_underscore_separated = numbers_can_be_underscore_separated
+        self.numbers_can_have_decimals = numbers_can_have_decimals
         self.identifiers_can_start_with_digit = identifiers_can_start_with_digit
         self.unescaped_sequences = unescaped_sequences
-        self.reset()
-
-    def reset(self) -> None:
+        self.numeric_escapes = numeric_escapes
+        self.drop_unknown_escapes = drop_unknown_escapes
+        self.numeric_escapes_are_bytes = numeric_escapes_are_bytes
+        self.byte_strings_are_bytes = byte_strings_are_bytes
+        self.lone_surrogate_replacement = lone_surrogate_replacement
         self.sql = ""
         self.size = 0
-        self.tokens: t.List[Token] = []
+        self.tokens: list[Token] = []
         self._start = 0
         self._current = 0
         self._line = 1
         self._col = 0
-        self._comments: t.List[str] = []
+        self._comments: list[str] = []
         self._char = ""
         self._end = False
         self._peek = ""
         self._prev_token_line = -1
 
-    def tokenize(self, sql: str) -> t.List[Token]:
+    def reset(self) -> None:
+        self.sql = ""
+        self.size = 0
+        self.tokens = []
+        self._start = 0
+        self._current = 0
+        self._line = 1
+        self._col = 0
+        self._comments = []
+        self._char = ""
+        self._end = False
+        self._peek = ""
+        self._prev_token_line = -1
+
+    def tokenize(self, sql: str) -> list[Token]:
         """Returns a list of tokens corresponding to the SQL string `sql`."""
         self.reset()
         self.sql = sql
@@ -646,13 +693,12 @@ class TokenizerCore:
             start = max(self._current - 50, 0)
             end = min(self._current + 50, self.size - 1)
             context = self.sql[start:end]
-            raise TokenError(f"Error tokenizing '{context}'") from e
+            raise TokenError(f"Error tokenizing '{context}'", start=start, end=end) from e
 
         return self.tokens
 
     def _scan(self, check_semicolon: bool = False) -> None:
         identifiers = self.identifiers
-        space_chars = _SPACE_CHARS
         digit_chars = _DIGIT_CHARS
 
         while self.size and not self._end:
@@ -672,7 +718,7 @@ class TokenizerCore:
             self._start = current
             self._advance(offset)
 
-            if self._char not in space_chars:
+            if not self._char.isspace():
                 if self._char in digit_chars:
                     self._scan_number()
                 elif self._char in identifiers:
@@ -736,7 +782,7 @@ class TokenizerCore:
     def _text(self) -> str:
         return self.sql[self._start : self._current]
 
-    def _add(self, token_type: TokenType, text: t.Optional[str] = None) -> None:
+    def _add(self, token_type: TokenType, text: str | None = None) -> None:
         self._prev_token_line = self._line
 
         if self._comments and token_type == TokenType.SEMICOLON and self.tokens:
@@ -779,7 +825,6 @@ class TokenizerCore:
         sql_size = self.size
         single_tokens = self.single_tokens
         char_upper = _CHAR_UPPER
-        space_chars = _SPACE_CHARS
         size = 0
         word = None
         chars = self._char
@@ -804,7 +849,7 @@ class TokenizerCore:
             if end < sql_size:
                 char = sql[end]
                 single_token = single_token or char in single_tokens
-                is_space = char in space_chars
+                is_space = char.isspace()
 
                 if not is_space or not prev_space:
                     if is_space:
@@ -824,10 +869,11 @@ class TokenizerCore:
             if self._scan_comment(word):
                 return
             if prev_space or single_token or not char:
-                self._advance(size - 1)
                 word = word.upper()
-                self._add(self.keywords[word], text=word)
-                return
+                if word in self.keywords:
+                    self._advance(size - 1)
+                    self._add(self.keywords[word], text=word)
+                    return
 
         if self._char in single_tokens:
             self._add(single_tokens[self._char], text=self._char)
@@ -838,6 +884,15 @@ class TokenizerCore:
     def _scan_comment(self, comment_start: str) -> bool:
         if comment_start not in self.comments:
             return False
+
+        if comment_start == "--" and self.dash_comment_requires_boundary:
+            boundary_index = self._current + 1
+            if boundary_index < self.size:
+                boundary_char = self.sql[boundary_index]
+                if not (
+                    boundary_char.isspace() or ord(boundary_char) < 32 or ord(boundary_char) == 127
+                ):
+                    return False
 
         comment_start_line = self._line
         comment_start_size = len(comment_start)
@@ -872,7 +927,12 @@ class TokenizerCore:
             self._advance(comment_end_size - 1)
         else:
             _peek = self._peek
-            while not self._end and _peek != "\n" and _peek != "\r":
+            terminates_at_carriage_return = not self.comments_terminate_at_newline_only
+            while (
+                not self._end
+                and _peek != "\n"
+                and (not terminates_at_carriage_return or _peek != "\r")
+            ):
                 self._advance(alnum=True)
                 _peek = self._peek
             self._comments.append(self._text[comment_start_size:])
@@ -896,10 +956,10 @@ class TokenizerCore:
     def _scan_number(self) -> None:
         if self._char == "0":
             peek = _CHAR_UPPER.get(self._peek, self._peek)
-            if peek == "B":
-                return self._scan_bits() if self.bit_strings else self._add(TokenType.NUMBER)
+            if peek == "B" and self.has_bit_strings:
+                return self._scan_bits()
             elif peek == "X":
-                return self._scan_hex() if self.hex_strings else self._add(TokenType.NUMBER)
+                return self._scan_hex() if self.has_hex_strings else self._add(TokenType.NUMBER)
 
         decimal = False
         scientific = 0
@@ -909,12 +969,25 @@ class TokenizerCore:
         numeric_literals = self.numeric_literals
         identifiers_can_start_with_digit = self.identifiers_can_start_with_digit
 
+        is_underscore_separated: bool = False
+        number_text: str = ""
+        numeric_literal: str = ""
+        numeric_type: TokenType | None = None
+
         while True:
             if self._peek in _DIGIT_CHARS:
-                self._advance()
+                # Batch consecutive digits: scan ahead to find how many
+                sql = self.sql
+                end = self._current + 1
+                size = self.size
+                while end < size and sql[end] in _DIGIT_CHARS:
+                    end += 1
+                self._advance(end - self._current)
             elif self._peek == "." and not decimal:
-                if self.tokens and self.tokens[-1].token_type == TokenType.PARAMETER:
-                    return self._add(TokenType.NUMBER)
+                if (
+                    self.tokens and self.tokens[-1].token_type == TokenType.PARAMETER
+                ) or not self.numbers_can_have_decimals:
+                    break
                 decimal = True
                 self._advance()
             elif self._peek in ("-", "+") and scientific == 1:
@@ -923,37 +996,44 @@ class TokenizerCore:
                     scientific += 1
                     self._advance()
                 else:
-                    return self._add(TokenType.NUMBER)
+                    break
             elif _CHAR_UPPER.get(self._peek, self._peek) == "E" and not scientific:
                 scientific += 1
                 self._advance()
             elif self._peek == "_" and numbers_can_be_underscore_separated:
+                is_underscore_separated = True
                 self._advance()
             elif self._peek.isidentifier():
                 number_text = self._text
-                literal = ""
 
-                while (
-                    self._peek
-                    and self._peek not in _SPACE_CHARS
-                    and self._peek not in single_tokens
-                ):
-                    literal += self._peek
+                while self._peek and not self._peek.isspace() and self._peek not in single_tokens:
+                    numeric_literal += self._peek
                     self._advance()
 
-                token_type = keywords.get(numeric_literals.get(literal.upper(), ""))
+                numeric_type = keywords.get(numeric_literals.get(numeric_literal.upper(), ""))
 
-                if token_type:
-                    self._add(TokenType.NUMBER, number_text)
-                    self._add(TokenType.DCOLON, "::")
-                    return self._add(token_type, literal)
+                if numeric_type:
+                    break
                 elif identifiers_can_start_with_digit:
                     return self._add(TokenType.VAR)
 
-                self._advance(-len(literal))
-                return self._add(TokenType.NUMBER, number_text)
+                self._advance(-len(numeric_literal))
+                break
             else:
-                return self._add(TokenType.NUMBER)
+                break
+
+        number_text = number_text or self.sql[self._start : self._current]
+
+        # Normalize inputs such as 100_000 to 100000
+        if is_underscore_separated:
+            number_text = number_text.replace("_", "")
+
+        self._add(TokenType.NUMBER, number_text)
+
+        # Normalize inputs such as 123L to 123::BIGINT so that they're parsed as casts
+        if numeric_type:
+            self._add(TokenType.DCOLON, "::")
+            self._add(numeric_type, numeric_literal)
 
     def _scan_bits(self) -> None:
         self._advance()
@@ -1036,7 +1116,9 @@ class TokenizerCore:
                 if token_type == TokenType.BYTE_STRING
                 else self.string_escapes
             ),
-            raw_string=token_type == TokenType.RAW_STRING,
+            raw_string=token_type
+            in (TokenType.RAW_STRING, TokenType.NATIONAL_RAW_STRING, TokenType.HEREDOC_STRING),
+            bytes_literal=token_type == TokenType.BYTE_STRING and self.byte_strings_are_bytes,
         )
 
         if base and text:
@@ -1063,7 +1145,7 @@ class TokenizerCore:
 
         while True:
             peek = self._peek
-            if not peek or peek in _SPACE_CHARS:
+            if not peek or peek.isspace():
                 break
             if peek not in var_single_tokens and peek in single_tokens:
                 break
@@ -1075,43 +1157,224 @@ class TokenizerCore:
             else self.keywords.get(self.sql[self._start : self._current].upper(), TokenType.VAR)
         )
 
+    def _read_numeric_escape(
+        self, start: int, base: int, min_digits: int, max_digits: int, max_value: int
+    ) -> tuple[int, int]:
+        """
+        Reads up to `max_digits` digits from `start`, stopping before the value exceeds `max_value`.
+        Returns the value and the end index, or -1 as the value if fewer than `min_digits` were read.
+        """
+        sql = self.sql
+        value = 0
+        end = start
+        limit = min(start + max_digits, self.size)
+
+        while end < limit:
+            digit = _DIGIT_VALUES.get(sql[end], 16)
+            if digit >= base or value * base + digit > max_value:
+                break
+            value = value * base + digit
+            end += 1
+
+        return (value, end) if end - start >= min_digits else (-1, end)
+
+    def _read_byte_escape(self, pos: int) -> tuple[int, int]:
+        """Reads the numeric escape at `pos` (a backslash) if it encodes a byte, else returns -1."""
+        peek = self.sql[pos + 1 : pos + 2]
+        is_octal = peek in _OCTAL_CHARS
+        spec = self.numeric_escapes.get("0" if is_octal else peek)
+        if not spec or (spec[0] != 8 and spec[3] > 0xFF):
+            return -1, pos
+
+        base, min_digits, max_digits, max_value = spec
+        value, end = self._read_numeric_escape(
+            pos + 1 if is_octal else pos + 2, base, min_digits, max_digits, max_value
+        )
+        return (value & 0xFF if value >= 0 else value), end
+
+    def _scan_numeric_escape(self) -> str:
+        """
+        Decodes the numeric escape sequence starting at the current char, which is a backslash,
+        according to `numeric_escapes`. Returns an empty string if nothing is decoded.
+        """
+        sql = self.sql
+        start = self._current
+        peek = self._peek
+
+        # Octal escapes start with a digit (e.g. \101), the others with a letter (e.g. \x41)
+        is_octal = peek in _OCTAL_CHARS
+        spec = self.numeric_escapes.get("0" if is_octal else peek)
+
+        if spec:
+            base, min_digits, max_digits, max_value = spec
+            value, end = self._read_numeric_escape(
+                start if is_octal else start + 1, base, min_digits, max_digits, max_value
+            )
+
+            # With byte semantics, octal and hex escapes encode a byte, so octal values wrap around,
+            # e.g. \541 is \x61
+            is_byte = self.numeric_escapes_are_bytes and (base == 8 or max_value <= 0xFF)
+            if is_byte and value >= 0:
+                value &= 0xFF
+
+            # A UTF-16 surrogate is only valid as a high half (D800-DBFF) followed by an escaped
+            # low half (DC00-DFFF), e.g. \uD83D\uDE00 is U+1F600
+            if 0xD800 <= value <= 0xDFFF:
+                low, low_end = -1, end
+                if value <= 0xDBFF and sql[end : end + 2] == "\\" + peek:
+                    low, low_end = self._read_numeric_escape(
+                        end + 2, base, min_digits, max_digits, max_value
+                    )
+
+                if 0xDC00 <= low <= 0xDFFF:
+                    # Combine the two halves into a single code point (standard formula)
+                    value = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00)
+                    end = low_end
+                elif self.lone_surrogate_replacement and end < self.size:
+                    # A lone surrogate isn't a character, so some engines replace it (e.g. with ?)
+                    self._advance(end - start + 1)
+                    return self.lone_surrogate_replacement
+                else:
+                    # A lone surrogate isn't a character, so the escape isn't decoded
+                    value = -1
+
+            # Decode one UTF-8 character at a time to avoid rescanning long invalid byte runs.
+            # Invalid UTF-8 falls back to decoding each byte as a code point. This first check
+            # detects whether the byte can start a multi-byte UTF-8 character.
+            if is_byte and 0xC2 <= value <= 0xF4:
+                run = bytearray([value])
+                run_end = end
+                byte_count = 2 if value < 0xE0 else 3 if value < 0xF0 else 4
+                while len(run) < byte_count and sql[run_end : run_end + 1] == "\\":
+                    byte, byte_end = self._read_byte_escape(run_end)
+                    if not 0x80 <= byte <= 0xBF:
+                        break
+                    run.append(byte)
+                    run_end = byte_end
+
+                try:
+                    decoded = run.decode("utf-8")
+                except UnicodeDecodeError:
+                    decoded = ""
+
+                if decoded and run_end < self.size:
+                    self._advance(run_end - start + 1)
+                    return decoded
+
+            # -1 means the escape isn't decoded, e.g. because it has too few digits. An escape at the
+            # end of the input is left to the caller, which reports the unterminated string
+            if value >= 0 and end < self.size:
+                # Move past the whole escape, from the backslash through its last digit
+                self._advance(end - start + 1)
+                return chr(value)
+
+        return ""
+
     def _extract_string(
         self,
         delimiter: str,
-        escapes: t.Optional[t.Set[str]] = None,
+        escapes: set[str] | None = None,
         raw_string: bool = False,
         raise_unmatched: bool = True,
+        bytes_literal: bool = False,
     ) -> str:
+        """
+        Extracts a string up to the delimiter, decoding its escape sequences. For byte literals,
+        each char of the result is a byte, so non-ASCII chars are stored as their UTF-8 bytes.
+        """
         text = ""
         delim_size = len(delimiter)
         escapes = self.string_escapes if escapes is None else escapes
         unescaped_sequences = self.unescaped_sequences
-        escape_follow_chars = self.escape_follow_chars
+        numeric_escapes = self.numeric_escapes
+        drop_unknown_escapes = self.drop_unknown_escapes
         string_escapes_allowed_in_raw_strings = self.string_escapes_allowed_in_raw_strings
         quotes = self.quotes
+        sql = self.sql
+
+        # use str.find() when the string is simple... no \ or other escapes
+        if delim_size == 1:
+            pos = self._current - 1
+            end = sql.find(delimiter, pos)
+
+            if (
+                # the closing delimiter was found
+                end != -1
+                # there's no doubled delimiter (e.g. '' escape), or the delimiter isn't an escape char
+                and (end + 1 >= self.size or sql[end + 1] != delimiter or delimiter not in escapes)
+                # no backslash in the string that would need escape processing
+                and (not (unescaped_sequences or "\\" in escapes) or sql.find("\\", pos, end) == -1)
+            ):
+                newlines = sql.count("\n", pos, end)
+                if newlines:
+                    self._line += newlines
+                    self._col = end - sql.rfind("\n", pos, end)
+                else:
+                    self._col += end - pos
+
+                self._current = end + 1
+                self._end = self._current >= self.size
+                self._char = sql[end]
+                self._peek = "" if self._end else sql[self._current]
+                text = sql[pos:end]
+                if bytes_literal and not text.isascii():
+                    text = text.encode("utf-8").decode("latin-1")
+                return text
 
         while True:
-            if not raw_string and unescaped_sequences and self._peek and self._char in escapes:
+            backslash_escape = not raw_string and self._char == "\\" and "\\" in escapes
+
+            # Numeric escapes come first, since they may overlap fixed sequences (e.g. \000 vs \0)
+            if backslash_escape and numeric_escapes:
+                decoded = self._scan_numeric_escape()
+                if decoded:
+                    text += decoded
+                    continue
+
+            # An escape at the end of the input is left to the checks below, which report the
+            # unterminated string
+            if (
+                not raw_string
+                and unescaped_sequences
+                and self._char in escapes
+                and self._current + 1 < self.size
+            ):
                 unescaped_sequence = unescaped_sequences.get(self._char + self._peek)
-                if unescaped_sequence:
-                    self._advance(2)
+                if unescaped_sequence is not None:
+                    # Advance one char at a time so that line numbers are updated for a newline
+                    if self._peek in "\n\r":
+                        self._advance()
+                        self._advance()
+                    else:
+                        self._advance(2)
                     text += unescaped_sequence
                     continue
 
-            is_valid_custom_escape = (
-                escape_follow_chars and self._char == "\\" and self._peek not in escape_follow_chars
+            # Not decoded: drop the backslash if configured, unless the string is unterminated
+            if backslash_escape and drop_unknown_escapes and self._current + 1 < self.size:
+                # Advance one char at a time so that line numbers are updated if `peek` is a newline
+                peek = self._peek
+                self._advance()
+                self._advance()
+                text += peek.encode("utf-8").decode("latin-1") if bytes_literal else peek
+                continue
+
+            # An escaped quote before the closing delimiter (e.g. \" in """a\"""") must be
+            # consumed here, otherwise it'd be picked up by the delimiter check below and
+            # terminate the string early. This is only relevant for multi-char delimiters
+            # made up of quote chars, e.g. it shouldn't apply to Snowflake's $$ strings
+            escaped_delimiter = self._peek == delimiter or (
+                delim_size > 1 and self._peek == delimiter[0] and self._peek in quotes
             )
 
             if (
                 (string_escapes_allowed_in_raw_strings or not raw_string)
                 and self._char in escapes
-                and (self._peek == delimiter or self._peek in escapes or is_valid_custom_escape)
+                and (escaped_delimiter or self._peek in escapes)
                 and (self._char not in quotes or self._char == self._peek)
             ):
-                if self._peek == delimiter:
-                    text += self._peek
-                elif is_valid_custom_escape and self._char != self._peek:
-                    text += self._peek
+                if escaped_delimiter:
+                    text += self._peek if not raw_string else self._char + self._peek
                 else:
                     text += self._char + self._peek
 
@@ -1133,6 +1396,9 @@ class TokenizerCore:
 
                 current = self._current - 1
                 self._advance(alnum=True)
-                text += self.sql[current : self._current - 1]
+                chunk = sql[current : self._current - 1]
+                if bytes_literal and not chunk.isascii():
+                    chunk = chunk.encode("utf-8").decode("latin-1")
+                text += chunk
 
         return text

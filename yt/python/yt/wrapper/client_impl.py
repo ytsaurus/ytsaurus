@@ -9,16 +9,16 @@ from . import client_api
 
 from typing import ForwardRef
 
-from typing import Any, BinaryIO, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Tuple, Union
+from typing import Any, BinaryIO, Callable, Dict, Generator, Iterable, List, Literal, Mapping, Optional, Tuple, Union
 from .auth_commands import DictCurrentUser
 from .distributed_commands import DistributedReadTablePartitionType, DistributedWriteCookePacketType, DistributedWriteFragmentPacketType, DistributedWriteSessionPacketType
 from .format import Format
 from .job_commands import GetJobJobType, JobSpecType, ListJobTracesType, ListJobsType
-from .operation_commands import CheckOperationPermissionResultType, GetOperationOperationType, ListOperationsType, OperationState
+from .operation_commands import CheckOperationPermissionResultType, GetOperationOperationType, ListOperationsType, Operation, OperationState
 from .query_commands import Query
 from .schema.table_schema import TableSchema
 from .spec_builders import SpecCommonType, SpecMapReduceType, SpecMapType, SpecReduceType, SpecSortType
-from .ypath import TablePath as TablePath_, YPath
+from .ypath import TablePath as TablePath_, FilePath, YPath
 
 
 class YtClient(ClientState):
@@ -132,7 +132,7 @@ class YtClient(ClientState):
 
         Caution: if you use this class then do not use directly methods \\*_transaction.
 
-        :param bool acquire: commit/abort transaction in exit from with. By default False if new transaction is not started else True and false values are not allowed.
+        :param bool acquire: commit/abort transaction on exit from with. By default False if new transaction is not started, else True; false values are not allowed in the latter case.
         :param bool ping: ping transaction in separate thread. By default True if acquire is also True else False.
 
         .. seealso:: `transactions in the docs <https://ytsaurus.tech/docs/en/user-guide/storage/transactions>`_
@@ -163,9 +163,7 @@ class YtClient(ClientState):
 
     def abort_operation(
         self,
-        operation: str,
-        message: str = None,
-        reason: str = None
+        operation: str = None, message: str = None, reason: str = None, operation_alias: str = None
     ):
         """
         Aborts operation.
@@ -173,13 +171,13 @@ class YtClient(ClientState):
         Do nothing if operation is in final state.
 
         :param str operation: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         :param str message: custom message for abort error.
         :param str reason: alias for message (deprecated).
         """
         return client_api.abort_operation(
-            operation,
             client=self,
-            message=message, reason=reason
+            operation=operation, message=message, reason=reason, operation_alias=operation_alias
         )
 
     def abort_query(
@@ -224,14 +222,15 @@ class YtClient(ClientState):
         component, address, type, comment
     ):
         """
-        Adds maintenance request for a given node.
+        Adds maintenance request for a given component.
 
-        :param component: component type. There are 4 component types: `cluster_node`, `http_proxy`,
-        `rpc_proxy`, `host`. Note that `host` type is "virtual" since hosts do not support maintenance
+        :param component: component type. There are 5 component types: `chunk_location`, `cluster_node`,
+        `http_proxy`, `rpc_proxy`, `host`. Note that `host` type is "virtual" since hosts do not support maintenance
         flags. Instead command is applied to all nodes on the given host.
         :param address: component address.
         :param type: maintenance type. There are 6 maintenance types: ban, decommission,
         disable_scheduler_jobs, disable_write_sessions, disable_tablet_cells, pending_restart.
+        Chunk locations support only decommission and disable_write_sessions.
         :param comment: any string with length not larger than 512 characters.
         :return: YSON map-node with maintenance IDs for each target. Maintenance IDs are unique
         per target.
@@ -440,20 +439,56 @@ class YtClient(ClientState):
             client=self
         )
 
+    def cancel_pipeline_dynamic_spec_patch(
+        self,
+        pipeline_path, patch, expected_version
+    ):
+        """
+        Cancel a DynamicSpec patch.
+
+        :param pipeline_path: path to pipeline.
+        :param patch: ID of the patch to cancel.
+        :param expected_version: required current dynamic spec state version.
+        """
+        return client_api.cancel_pipeline_dynamic_spec_patch(
+            pipeline_path, patch, expected_version,
+            client=self
+        )
+
+    def check_cluster_liveness(
+        self,
+        check_cypress_root: bool = True, check_secondary_master_cells: bool = True, check_tablet_cell_bundle: Optional[str] = None
+    ):
+        """
+        Checks cluster liveness. Raises an error if the cluster is not alive.
+
+        :param bool check_cypress_root: check master.
+        :param bool check_secondary_master_cells: check secondary masters.
+        :param str check_tablet_cell_bundle: check that tablet cell bundle's health is good or degraded.
+        """
+        return client_api.check_cluster_liveness(
+            client=self,
+            check_cypress_root=check_cypress_root, check_secondary_master_cells=check_secondary_master_cells,
+            check_tablet_cell_bundle=check_tablet_cell_bundle
+        )
+
     def check_operation_permission(
         self,
-        operation_id: str = None, user: str = None, permission: str = None, format: Union[str, Format, None] = None
+        operation_id: str = None, user: str = None, permission: str = None, operation_alias: str = None,
+        format: Union[str, Format, None] = None
     ) -> CheckOperationPermissionResultType:
         """
         Check if user has permission for operation.
 
         :param str operation_id: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         :param str user: user name.
         :param str permission: permission name (e.g., "read", "manage").
         """
         return client_api.check_operation_permission(
             client=self,
-            operation_id=operation_id, user=user, permission=permission, format=format
+            operation_id=operation_id, user=user, permission=permission, operation_alias=operation_alias,
+            format=format
         )
 
     def check_permission(
@@ -495,7 +530,7 @@ class YtClient(ClientState):
 
     def complete_operation(
         self,
-        operation: str
+        operation: str = None, operation_alias: str = None
     ):
         """
         Completes operation.
@@ -505,10 +540,11 @@ class YtClient(ClientState):
         Does nothing if operation is in final state.
 
         :param str operation: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         """
         return client_api.complete_operation(
-            operation,
-            client=self
+            client=self,
+            operation=operation, operation_alias=operation_alias
         )
 
     def concatenate(
@@ -533,19 +569,19 @@ class YtClient(ClientState):
         self,
         source_path: Union[str, YPath],
         destination_path: Union[str, YPath],
-        recursive: bool = None,
-        force: bool = None,
-        ignore_existing: bool = None,
-        lock_existing: bool = None,
-        preserve_account: bool = None,
-        preserve_owner: bool = None,
-        preserve_acl: bool = None,
-        preserve_expiration_time: bool = None,
-        preserve_expiration_timeout: bool = None,
-        preserve_creation_time: bool = None,
-        preserve_modification_time: bool = None,
-        pessimistic_quota_check: bool = None,
-        enable_cross_cell_copying: bool = None
+        recursive: Optional[bool] = None,
+        force: Optional[bool] = None,
+        ignore_existing: Optional[bool] = None,
+        lock_existing: Optional[bool] = None,
+        preserve_account: Optional[bool] = None,
+        preserve_owner: Optional[bool] = None,
+        preserve_acl: Optional[bool] = None,
+        preserve_expiration_time: Optional[bool] = None,
+        preserve_expiration_timeout: Optional[bool] = None,
+        preserve_creation_time: Optional[bool] = None,
+        preserve_modification_time: Optional[bool] = None,
+        pessimistic_quota_check: Optional[bool] = None,
+        enable_cross_cell_copying: Optional[bool] = None
     ):
         """
         Copies Cypress node.
@@ -586,8 +622,8 @@ class YtClient(ClientState):
         path: Union[str, YPath, None] = None,
         recursive: bool = False,
         ignore_existing: bool = False,
-        lock_existing: bool = None,
-        force: bool = None,
+        lock_existing: Optional[bool] = None,
+        force: Optional[bool] = None,
         attributes: Optional[Dict[str, Any]] = None,
         ignore_type_mismatch: bool = False
     ):
@@ -748,6 +784,44 @@ class YtClient(ClientState):
             atomicity=atomicity, durability=durability, format=format, raw=raw, require_sync_replica=require_sync_replica
         )
 
+    def delete_states(
+        self,
+        pipeline_path: str,
+        computation_id=None,
+        partition_id=None,
+        key=None,
+        name=None,
+        target=None,
+        force=False,
+        commit=False,
+        output_format=None
+    ):
+        """
+        Delete state rows matching the supplied filters; pipeline must be stopped/completed.
+
+        Modes match ``read_states``: computation_id only / computation_id + key / partition_id.
+
+        Dry-run by default: without ``commit`` the call counts matching rows and returns a compact
+        summary without touching the tables. Pass ``commit=True`` once the preview matches the intent.
+        The deletion runs in chunks (List + Erase loop) to avoid blowing through the per-transaction
+        row limit and to keep individual erases responsive.
+
+        :param pipeline_path: path to pipeline.
+        :param computation_id: filter by computation id; mutually exclusive with partition_id.
+        :param partition_id: filter by partition id; mutually exclusive with computation_id.
+        :param key: TKey value (list or map form, see ``read_states``). Requires computation_id.
+        :param name: optional state name filter.
+        :param target: which table(s) to delete from: ``"all"`` (default), ``"key_state"``, or ``"partition_state"``.
+        :param force: delete states even if the pipeline is only paused, not stopped.
+        :param commit: actually delete; without it the call is a preview.
+        """
+        return client_api.delete_states(
+            pipeline_path,
+            client=self,
+            computation_id=computation_id, partition_id=partition_id, key=key, name=name, target=target,
+            force=force, commit=commit, output_format=output_format
+        )
+
     def destroy_chunk_locations(
         self,
         node_address, location_uuids
@@ -894,8 +968,8 @@ class YtClient(ClientState):
         self,
         path: Union[str, YPath],
         read_from: str = None,
-        cache_sticky_group_size: int = None,
-        suppress_transaction_coordinator_sync: bool = None
+        cache_sticky_group_size: Optional[int] = None,
+        suppress_transaction_coordinator_sync: Optional[bool] = None
     ):
         """
         Checks if Cypress node exists.
@@ -1178,20 +1252,18 @@ class YtClient(ClientState):
 
     def get_job(
         self,
-        operation_id: str,
-        job_id: str,
-        format=None
+        operation_id: str = None, job_id: str = None, operation_alias: str = None, format=None
     ) -> GetJobJobType:
         """
         Get job of operation.
 
         :param str operation_id: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         :param str job_id: job id.
         """
         return client_api.get_job(
-            operation_id, job_id,
             client=self,
-            format=format
+            operation_id=operation_id, job_id=job_id, operation_alias=operation_alias, format=format
         )
 
     def get_job_input(
@@ -1247,38 +1319,36 @@ class YtClient(ClientState):
 
     def get_job_stderr(
         self,
-        operation_id: str,
-        job_id: str,
-        stderr_type: Optional[str] = None
+        operation_id: str = None, job_id: str = None, stderr_type: Optional[str] = None, operation_alias: str = None
     ) -> bytes:
         """
         Gets stderr of the specified job.
 
         :param str operation_id: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         :param str job_id: job id.
         :param str type: stderr type.
         """
         return client_api.get_job_stderr(
-            operation_id, job_id,
             client=self,
-            stderr_type=stderr_type
+            operation_id=operation_id, job_id=job_id, stderr_type=stderr_type, operation_alias=operation_alias
         )
 
     def get_job_trace(
         self,
-        operation_id: str,
-        job_id: str,
-        trace_id: Optional[str] = None,
-        from_time=None,
-        to_time=None
+        operation_id: str = None, job_id: str = None, trace_id: Optional[str] = None, from_time=None,
+        to_time=None, operation_alias: str = None
     ):
         """
         Get traces of the specified job.
+
+        :param str operation_id: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         """
         return client_api.get_job_trace(
-            operation_id, job_id,
             client=self,
-            trace_id=trace_id, from_time=from_time, to_time=to_time
+            operation_id=operation_id, job_id=job_id, trace_id=trace_id, from_time=from_time, to_time=to_time,
+            operation_alias=operation_alias
         )
 
     def get_operation(
@@ -1297,53 +1367,73 @@ class YtClient(ClientState):
 
     def get_operation_attributes(
         self,
-        operation: str,
-        fields: Optional[List[str]] = None
+        operation: str = None, fields: Optional[List[str]] = None, operation_alias: str = None
     ):
         """
         Returns dict with operation attributes.
 
         :param str operation: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         :return: operation description.
         :rtype: dict
         """
         return client_api.get_operation_attributes(
-            operation,
             client=self,
-            fields=fields
+            operation=operation, fields=fields, operation_alias=operation_alias
         )
 
     def get_operation_state(
         self,
-        operation: str
+        operation: str = None, operation_alias: str = None
     ) -> OperationState:
         """
         Returns current state of operation.
 
         :param str operation: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
 
         Raises :class:`YtError <yt.common.YtError>` if operation does not exists.
         """
         return client_api.get_operation_state(
-            operation,
-            client=self
+            client=self,
+            operation=operation, operation_alias=operation_alias
         )
 
     def get_pipeline_dynamic_spec(
         self,
         pipeline_path,
-        spec_path=None, format=None
+        spec_path=None, format=None, view="effective", blame=False
     ):
         """
         Get YT Flow pipeline dynamic spec.
 
         :param pipeline_path: path to pipeline.
         :param spec_path: path inside pipeline dynamic spec yson struct, starting with /.
+        :param view: effective or base.
+        :param blame: include patch provenance for changed fields.
         """
         return client_api.get_pipeline_dynamic_spec(
             pipeline_path,
             client=self,
-            spec_path=spec_path, format=format
+            spec_path=spec_path, format=format, view=view, blame=blame
+        )
+
+    def get_pipeline_dynamic_spec_patches(
+        self,
+        pipeline_path,
+        patch=None, format=None
+    ):
+        """
+        Get active DynamicSpec patches and the current state version.
+
+        :param pipeline_path: path to pipeline.
+        :param patch: optional ID of a single active patch.
+        :param format: optional serialized output format.
+        """
+        return client_api.get_pipeline_dynamic_spec_patches(
+            pipeline_path,
+            client=self,
+            patch=patch, format=format
         )
 
     def get_pipeline_spec(
@@ -1426,7 +1516,7 @@ class YtClient(ClientState):
     def get_query_result(
         self,
         query_id,
-        result_index=None, stage=None, format=None
+        result_index=None, stage=None, format=None, raw_result=None
     ):
         """
         Get query result.
@@ -1437,11 +1527,13 @@ class YtClient(ClientState):
         :type result_index: int
         :param stage: query tracker stage, defaults to "production"
         :type stage: str
+        :param raw_result: return metadata for the raw query result
+        :type raw_result: bool
         """
         return client_api.get_query_result(
             query_id,
             client=self,
-            result_index=result_index, stage=stage, format=format
+            result_index=result_index, stage=stage, format=format, raw_result=raw_result
         )
 
     def get_query_tracker_info(
@@ -1620,21 +1712,6 @@ class YtClient(ClientState):
             lock_type=lock_type, format=format, raw=raw
         )
 
-    def internalize(
-        self,
-        path: Union[str, YPath]
-    ):
-        """
-        Internalize cypress node
-
-        :param path: path.
-        :type path: str or :class:`YPath <yt.wrapper.ypath.YPath>`
-        """
-        return client_api.internalize(
-            path,
-            client=self
-        )
-
     def is_empty(
         self,
         table
@@ -1704,7 +1781,7 @@ class YtClient(ClientState):
         link_path: Union[str, YPath],
         recursive: bool = False,
         ignore_existing: bool = False,
-        lock_existing: bool = None,
+        lock_existing: Optional[bool] = None,
         force: bool = False,
         attributes: Optional[Dict[str, Any]] = None
     ):
@@ -1734,13 +1811,13 @@ class YtClient(ClientState):
         path: Union[str, YPath],
         max_size: Optional[int] = None,
         format: Optional[Format] = None,
-        absolute: bool = None,
+        absolute: Optional[bool] = None,
         attributes: Union[List[str], Tuple, None] = None,
         sort: bool = True,
         read_from=None,
-        cache_sticky_group_size: int = None,
-        suppress_transaction_coordinator_sync: bool = None,
-        suppress_upstream_sync: bool = None
+        cache_sticky_group_size: Optional[int] = None,
+        suppress_transaction_coordinator_sync: Optional[bool] = None,
+        suppress_upstream_sync: Optional[bool] = None
     ):
         """
         Lists directory (map_node) content. Node type must be "map_node".
@@ -1770,78 +1847,60 @@ class YtClient(ClientState):
 
     def list_job_traces(
         self,
-        operation_id: str,
-        job_id: str,
-        per_process: Optional[bool] = None,
-        limit: Optional[int] = None,
-        format=None
+        operation_id: str = None, job_id: str = None, per_process: Optional[bool] = None, limit: Optional[int] = None,
+        operation_alias: str = None, format=None
     ) -> ListJobTracesType:
         """
         List traces of the specified job.
+
+        :param str operation_id: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         """
         return client_api.list_job_traces(
-            operation_id, job_id,
             client=self,
-            per_process=per_process, limit=limit, format=format
+            operation_id=operation_id, job_id=job_id, per_process=per_process, limit=limit, operation_alias=operation_alias,
+            format=format
         )
 
     def list_jobs(
         self,
-        operation_id: str,
-        job_type=None,
-        job_state=None,
-        address=None,
-        job_competition_id=None,
-        with_competitors=None,
-        sort_field=None,
-        sort_order=None,
-        limit=None,
-        offset=None,
-        with_stderr=None,
-        with_spec=None,
-        with_fail_context=None,
-        with_monitoring_descriptor=None,
-        with_interruption_info=None,
-        include_cypress=None,
-        include_runtime=None,
-        include_archive=None,
-        data_source=None,
-        attributes=None,
-        operation_incarnation=None,
-        monitoring_descriptor=None,
-        format=None
+        operation_id: str = None, job_type=None, job_state=None, address=None, job_competition_id=None,
+        with_competitors=None, sort_field=None, sort_order=None, limit=None, offset=None, with_stderr=None,
+        with_spec=None, with_fail_context=None, with_monitoring_descriptor=None, with_interruption_info=None,
+        include_cypress=None, include_runtime=None, include_archive=None, data_source=None, attributes=None,
+        operation_incarnation=None, monitoring_descriptor=None, operation_alias: str = None, format=None
     ) -> ListJobsType:
         """
         List jobs of operation.
+
+        :param str operation_id: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         """
         return client_api.list_jobs(
-            operation_id,
             client=self,
-            job_type=job_type, job_state=job_state, address=address, job_competition_id=job_competition_id,
-            with_competitors=with_competitors, sort_field=sort_field, sort_order=sort_order, limit=limit,
-            offset=offset, with_stderr=with_stderr, with_spec=with_spec, with_fail_context=with_fail_context,
-            with_monitoring_descriptor=with_monitoring_descriptor, with_interruption_info=with_interruption_info,
-            include_cypress=include_cypress, include_runtime=include_runtime, include_archive=include_archive,
-            data_source=data_source, attributes=attributes, operation_incarnation=operation_incarnation,
-            monitoring_descriptor=monitoring_descriptor, format=format
+            operation_id=operation_id, job_type=job_type, job_state=job_state, address=address,
+            job_competition_id=job_competition_id, with_competitors=with_competitors, sort_field=sort_field,
+            sort_order=sort_order, limit=limit, offset=offset, with_stderr=with_stderr, with_spec=with_spec,
+            with_fail_context=with_fail_context, with_monitoring_descriptor=with_monitoring_descriptor,
+            with_interruption_info=with_interruption_info, include_cypress=include_cypress, include_runtime=include_runtime,
+            include_archive=include_archive, data_source=data_source, attributes=attributes, operation_incarnation=operation_incarnation,  # noqa
+            monitoring_descriptor=monitoring_descriptor, operation_alias=operation_alias, format=format
         )
 
     def list_operation_events(
         self,
-        operation_id: str,
-        event_type: str = None,
-        format: Union[str, Format, None] = None
+        operation_id: str = None, event_type: str = None, operation_alias: str = None, format: Union[str, Format, None] = None
     ):
         """
         List events of given operation.
 
         :param str operation_id: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         :param str event_type: event type.
         """
         return client_api.list_operation_events(
-            operation_id,
             client=self,
-            event_type=event_type, format=format
+            operation_id=operation_id, event_type=event_type, operation_alias=operation_alias, format=format
         )
 
     def list_operations(
@@ -1968,7 +2027,7 @@ class YtClient(ClientState):
         table, input_stream,
         timestamp=None, column_names=None, keep_missing_rows=None, enable_partial_result=None, use_lookup_cache=None,
         format=None, raw=None, versioned=None, retention_timestamp=None, versioned_read_options=None,
-        with_timestamps=None, read_from=None
+        with_timestamps=None, read_from=None, replica_consistency=None
     ):
         """
         Lookups rows in dynamic table.
@@ -1979,6 +2038,8 @@ class YtClient(ClientState):
         :type format: str or descendant of :class:`Format <yt.wrapper.format.Format>`
         :param bool raw: don't parse response to rows.
         :param bool versioned: return all versions of the requested rows.
+        :param replica_consistency: requested read consistency for chaos replicas.
+        :type replica_consistency: EReplicaConsistency
         """
         return client_api.lookup_rows(
             table, input_stream,
@@ -1986,13 +2047,13 @@ class YtClient(ClientState):
             timestamp=timestamp, column_names=column_names, keep_missing_rows=keep_missing_rows,
             enable_partial_result=enable_partial_result, use_lookup_cache=use_lookup_cache, format=format,
             raw=raw, versioned=versioned, retention_timestamp=retention_timestamp, versioned_read_options=versioned_read_options,
-            with_timestamps=with_timestamps, read_from=read_from
+            with_timestamps=with_timestamps, read_from=read_from, replica_consistency=replica_consistency
         )
 
     def mkdir(
         self,
         path: Union[str, YPath],
-        recursive: bool = None
+        recursive: Optional[bool] = None
     ):
         """
         Makes directory (Cypress node of map_node type).
@@ -2037,17 +2098,17 @@ class YtClient(ClientState):
         self,
         source_path: Union[str, YPath],
         destination_path: Union[str, YPath],
-        recursive: bool = None,
-        force: bool = None,
-        preserve_account: bool = None,
-        preserve_owner: bool = None,
-        preserve_acl: bool = None,
-        preserve_expiration_time: bool = None,
-        preserve_expiration_timeout: bool = None,
-        preserve_creation_time: bool = None,
-        preserve_modification_time: bool = None,
-        pessimistic_quota_check: bool = None,
-        enable_cross_cell_copying: bool = None
+        recursive: Optional[bool] = None,
+        force: Optional[bool] = None,
+        preserve_account: Optional[bool] = None,
+        preserve_owner: Optional[bool] = None,
+        preserve_acl: Optional[bool] = None,
+        preserve_expiration_time: Optional[bool] = None,
+        preserve_expiration_timeout: Optional[bool] = None,
+        preserve_creation_time: Optional[bool] = None,
+        preserve_modification_time: Optional[bool] = None,
+        pessimistic_quota_check: Optional[bool] = None,
+        enable_cross_cell_copying: Optional[bool] = None
     ):
         """
         Moves (renames) Cypress node.
@@ -2114,15 +2175,40 @@ class YtClient(ClientState):
 
     def patch_operation_spec(
         self,
-        operation_id: str,
-        patches: List[Mapping[str, Any]]
+        operation_id: str = None, patches: List[Mapping[str, Any]] = None, operation_alias: str = None
     ):
         """
         Patches operation spec.
+
+        :param str operation_id: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         """
         return client_api.patch_operation_spec(
-            operation_id, patches,
-            client=self
+            client=self,
+            operation_id=operation_id, patches=patches, operation_alias=operation_alias
+        )
+
+    def patch_pipeline_dynamic_spec(
+        self,
+        pipeline_path,
+        set=None, patch=None, comment=None, expected_version=None, format=None, set_changes=None
+    ):
+        """
+        Create or update a durable DynamicSpec patch.
+
+        :param pipeline_path: path to pipeline.
+        :param set: pair of a DynamicSpec path and its new value.
+        :param set_changes: sequence of path/value pairs to set in one patch.
+        :param patch: optional ID of an existing patch to update.
+        :param comment: reason for the change.
+        :param expected_version: required current state version.
+        :param format: input format for a serialized set value.
+        """
+        return client_api.patch_pipeline_dynamic_spec(
+            pipeline_path,
+            client=self,
+            set=set, patch=patch, comment=comment, expected_version=expected_version, format=format,
+            set_changes=set_changes
         )
 
     def pause_pipeline(
@@ -2363,8 +2449,11 @@ class YtClient(ClientState):
 
     def read_file(
         self,
-        path,
-        file_reader=None, offset=None, length=None, enable_read_parallel=None
+        path: Union[str, FilePath],
+        file_reader: Optional[Dict[str, Any]] = None,
+        offset: Optional[int] = None,
+        length: Optional[int] = None,
+        enable_read_parallel: Optional[bool] = None
     ):
         """
         Downloads file from path in Cypress to local machine.
@@ -2385,7 +2474,7 @@ class YtClient(ClientState):
     def read_query_result(
         self,
         query_id,
-        result_index=None, stage=None, format=None, raw=None
+        result_index=None, stage=None, format=None, raw=None, raw_result=None
     ):
         """
         Read query result.
@@ -2396,11 +2485,51 @@ class YtClient(ClientState):
         :type result_index: int
         :param stage: query tracker stage, defaults to "production"
         :type stage: str
+        :param raw_result: return one row with the raw query result in the raw_result column
+        :type raw_result: bool
         """
         return client_api.read_query_result(
             query_id,
             client=self,
-            result_index=result_index, stage=stage, format=format, raw=raw
+            result_index=result_index, stage=stage, format=format, raw=raw, raw_result=raw_result
+        )
+
+    def read_states(
+        self,
+        pipeline_path: str,
+        computation_id=None,
+        partition_id=None,
+        key=None,
+        name=None,
+        target=None,
+        limit=None,
+        output_format=None
+    ):
+        """
+        Read state rows matching the supplied filters.
+
+        Three access modes are derived from the argument combination:
+        1. computation_id only          → all tables for every partition of the computation
+        2. computation_id + key         → key_states only (target=partition_state is rejected)
+        3. partition_id                 → partition_states + key_states under the partition's
+        SourceKey (when the partition has one)
+
+        Returns a map with two arrays: "key_states" (list of {computation_id, key, entries}) and
+        "partition_states" (list of {partition_id, entries}); each "entries" is a {name: state} map.
+
+        :param pipeline_path: path to pipeline.
+        :param computation_id: filter by computation id.
+        :param partition_id: filter by partition id; mutually exclusive with computation_id.
+        :param key: TKey value as either a positional list ``[v0, v1, ...]`` or a named map ``{"col": value, ...}``; expression columns are computed via the column evaluator. Requires computation_id.
+        :param name: optional state name filter.
+        :param target: which table(s) to read: ``"all"`` (default), ``"key_state"``, or ``"partition_state"``.
+        :param limit: upper bound on rows scanned per table; defaults to 10 server-side.
+        """
+        return client_api.read_states(
+            pipeline_path,
+            client=self,
+            computation_id=computation_id, partition_id=partition_id, key=key, name=name, target=target,
+            limit=limit, output_format=output_format
         )
 
     def read_table(
@@ -2442,7 +2571,7 @@ class YtClient(ClientState):
         self,
         cookie: bytes,
         format: Union[str, Format, None] = None,
-        raw: bool = None
+        raw: Optional[bool] = None
     ):
         """
         Read table partition by cookie.
@@ -2558,9 +2687,10 @@ class YtClient(ClientState):
         id=None, ids=None, type=None, user=None, mine=False, all=False
     ):
         """
-        Removes maintenance requests from given node by id or filter.
+        Removes maintenance requests from given component by id or filter.
 
-        :param component: component type. There are 4 component types: `cluster_node`, `http_proxy`, `rpc_proxy`, `host`.
+        :param component: component type. There are 5 component types: `chunk_location`, `cluster_node`,
+        `http_proxy`, `rpc_proxy`, `host`.
         :param address: component address.
         :param id: single maintenance id. The same as `ids` but accepts single id instead of list.
         Cannot be used at the same time with `ids`.
@@ -2568,10 +2698,11 @@ class YtClient(ClientState):
         :param type: maintenance type. If set only maintenance requests with given type will be removed.
         There are 6 maintenance types: ban, decommission, disable_scheduler_jobs, disable_write_sessions,
         disable_tablet_cell, pending_restart.
+        Chunk locations support only decommission and disable_write_sessions.
         :param user: only maintenance requests with this user will be removed.
         :param mine: only maintenance requests with authenticated user will be removed.
         Cannot be used with `user`.
-        :param all: all maintenance requests from given node will be removed.
+        :param all: all maintenance requests from given component will be removed.
         Cannot be used with other options.
         :return: two-level YSON map-node: {target -> {maintenance_type -> count}}.
         """
@@ -2627,7 +2758,8 @@ class YtClient(ClientState):
         :param pipeline_path: path to pipeline.
         :param spec_path: path inside pipeline spec yson struct, starting with /.
         :param expected_version: current spec expected version.
-        :param force: if true, remove spec even if pipeline is paused.
+        :param force: if true, remove spec even if pipeline is not stopped, restarting its jobs;
+        rejected for a completed pipeline, and outside paused requires FlowCoreTarget to be set.
         """
         return client_api.remove_pipeline_spec(
             pipeline_path,
@@ -2655,11 +2787,26 @@ class YtClient(ClientState):
             format=format
         )
 
+    def reset_pipeline_dynamic_spec(
+        self,
+        pipeline_path, expected_version
+    ):
+        """
+        Cancel all DynamicSpec patches and inherit the release base.
+
+        :param pipeline_path: path to pipeline.
+        :param expected_version: current dynamic spec expected version.
+        """
+        return client_api.reset_pipeline_dynamic_spec(
+            pipeline_path, expected_version,
+            client=self
+        )
+
     def reshard_table(
         self,
         path,
         pivot_keys=None, tablet_count=None, first_tablet_index=None, last_tablet_index=None, uniform=None,
-        enable_slicing=None, slicing_accuracy=None, trimmed_row_counts=None, sync=False
+        enable_slicing=None, slicing_accuracy=None, trimmed_row_counts=None, sync=False, cumulative_data_weights=None
     ):
         """
         Changes pivot keys separating tablets of a given table.
@@ -2673,21 +2820,24 @@ class YtClient(ClientState):
         desired tablet count used by the system to determine pivot keys
         automatically.
         :param bool uniform:
-        pick pivot keys uniformly for given tablet_count. First key column
-        must have integral type.
+        pick pivot keys uniformly over the first key column's integer range.
+        The column must be ascending and integral. A top-level modulo with a
+        positive integer literal divisor narrows the range.
         :param bool enable_slicing:
         use more precise algorithm for picking pivot keys when tablet_count
         is specified.
         :param List[int] trimmed_row_counts: new initial tirmmed row counts
         for the new tablets of the ordered table.
         :param bool sync: wait for completion.
+        :param List[int] cumulative_data_weights: new initial cumulative data weights
+        for the new tablets of the ordered table.
         """
         return client_api.reshard_table(
             path,
             client=self,
             pivot_keys=pivot_keys, tablet_count=tablet_count, first_tablet_index=first_tablet_index,
             last_tablet_index=last_tablet_index, uniform=uniform, enable_slicing=enable_slicing, slicing_accuracy=slicing_accuracy,
-            trimmed_row_counts=trimmed_row_counts, sync=sync
+            trimmed_row_counts=trimmed_row_counts, sync=sync, cumulative_data_weights=cumulative_data_weights
         )
 
     def reshard_table_automatic(
@@ -2732,16 +2882,17 @@ class YtClient(ClientState):
 
     def resume_operation(
         self,
-        operation: str
+        operation: str = None, operation_alias: str = None
     ):
         """
         Continues operation after suspending.
 
         :param str operation: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         """
         return client_api.resume_operation(
-            operation,
-            client=self
+            client=self,
+            operation=operation, operation_alias=operation_alias
         )
 
     def resurrect_chunk_locations(
@@ -3079,7 +3230,7 @@ class YtClient(ClientState):
         self,
         spec_builder,
         sync=True, run_operation_mutation_id=None, enable_optimizations=False
-    ):
+    ) -> Optional[Operation]:
         """
         Runs operation.
 
@@ -3251,8 +3402,8 @@ class YtClient(ClientState):
         object_filter: Callable[[Any], bool] = None, subtree_filter: Callable[[str, Any], bool] = None,
         map_node_order: Callable[[str, List[Any]], List[int]] = _MapOrderSorted(), list_node_order: Callable[[str, List[Any]], List[int]] = None,  # noqa
         attributes: Union[List[str], Tuple, None] = None, exclude: Union[List[str], Tuple, None] = None,
-        depth_bound: int = None, follow_links: bool = False, read_from: Literal["cache"] = None, cache_sticky_group_size: int = None,  # noqa
-        enable_batch_mode: bool = None
+        depth_bound: Optional[int] = None, follow_links: bool = False, read_from: Literal["cache"] = None,
+        cache_sticky_group_size: Optional[int] = None, enable_batch_mode: Optional[bool] = None
     ):
         """
         Searches for some nodes in Cypress subtree.
@@ -3293,7 +3444,7 @@ class YtClient(ClientState):
         raw=None, execution_pool=None, response_parameters=None, retention_timestamp=None, placeholder_values=None,
         use_canonical_null_relations=None, merge_versioned_rows=None, syntax_version=None, versioned_read_options=None,
         with_timestamps=None, udf_registry_path=None, use_lookup_cache=None, execution_backend=None,
-        expression_builder_version=None, read_from=None
+        expression_builder_version=None, read_from=None, replica_consistency=None
     ):
         """
         Executes a SQL-like query on dynamic table.
@@ -3305,6 +3456,8 @@ class YtClient(ClientState):
         :param format: output format.
         :type format: str or descendant of :class:`Format <yt.wrapper.format.Format>`
         :param bool raw: don't parse response to rows.
+        :param replica_consistency: requested read consistency for chaos replicas.
+        :type replica_consistency: EReplicaConsistency
         """
         return client_api.select_rows(
             query,
@@ -3318,7 +3471,7 @@ class YtClient(ClientState):
             merge_versioned_rows=merge_versioned_rows, syntax_version=syntax_version, versioned_read_options=versioned_read_options,
             with_timestamps=with_timestamps, udf_registry_path=udf_registry_path, use_lookup_cache=use_lookup_cache,
             execution_backend=execution_backend, expression_builder_version=expression_builder_version,
-            read_from=read_from
+            read_from=read_from, replica_consistency=replica_consistency
         )
 
     def set(
@@ -3327,9 +3480,9 @@ class YtClient(ClientState):
         value,
         format=None,
         recursive: bool = False,
-        force: bool = None,
-        suppress_transaction_coordinator_sync: bool = None,
-        suppress_upstream_sync: bool = None
+        force: Optional[bool] = None,
+        suppress_transaction_coordinator_sync: Optional[bool] = None,
+        suppress_upstream_sync: Optional[bool] = None
     ):
         """
         Sets new value to Cypress node.
@@ -3376,7 +3529,7 @@ class YtClient(ClientState):
         Set YT Flow pipeline dynamic spec.
 
         :param pipeline_path: path to pipeline.
-        :param spec: new pipeline spec.
+        :param value: new pipeline dynamic spec.
         :param spec_path: path inside pipeline dynamic spec yson struct, starting with /.
         :param expected_version: current dynamic spec expected version.
         """
@@ -3395,10 +3548,11 @@ class YtClient(ClientState):
         Set YT Flow pipeline spec.
 
         :param pipeline_path: path to pipeline.
-        :param spec: new pipeline spec.
+        :param value: new pipeline spec.
         :param spec_path: path inside pipeline spec yson struct, starting with /.
         :param expected_version: current spec expected version.
-        :param force: if true, update spec even if pipeline is paused.
+        :param force: if true, update spec even if pipeline is not stopped, restarting its jobs;
+        rejected for a completed pipeline, and outside paused requires FlowCoreTarget to be set.
         """
         return client_api.set_pipeline_spec(
             pipeline_path, value,
@@ -3582,19 +3736,17 @@ class YtClient(ClientState):
 
     def suspend_operation(
         self,
-        operation: str,
-        abort_running_jobs: bool = False,
-        reason: str = None
+        operation: str = None, abort_running_jobs: bool = False, reason: str = None, operation_alias: str = None
     ):
         """
         Suspends operation.
 
         :param str operation: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         """
         return client_api.suspend_operation(
-            operation,
             client=self,
-            abort_running_jobs=abort_running_jobs, reason=reason
+            operation=operation, abort_running_jobs=abort_running_jobs, reason=reason, operation_alias=operation_alias
         )
 
     def transfer_account_resources(
@@ -3768,15 +3920,17 @@ class YtClient(ClientState):
 
     def update_operation_parameters(
         self,
-        operation_id: str,
-        parameters: Mapping[str, Any]
+        operation_id: str = None, parameters: Mapping[str, Any] = None, operation_alias: str = None
     ):
         """
         Updates operation runtime parameters.
+
+        :param str operation_id: operation id.
+        :param str operation_alias: operation alias (alternative to operation id).
         """
         return client_api.update_operation_parameters(
-            operation_id, parameters,
-            client=self
+            client=self,
+            operation_id=operation_id, parameters=parameters, operation_alias=operation_alias
         )
 
     def upload_orc(
@@ -3815,9 +3969,15 @@ class YtClient(ClientState):
 
     def write_file(
         self,
-        destination, stream,
-        file_writer=None, is_stream_compressed=False, force_create=None, compute_md5=False, size_hint=None,
-        filename_hint=None, progress_monitor=None
+        destination: Union[str, FilePath],
+        stream: Union[bytes, BinaryIO, Generator[bytes, None, None]],
+        file_writer: Optional[Dict[str, Any]] = None,
+        is_stream_compressed: bool = False,
+        force_create: Optional[bool] = None,
+        compute_md5: bool = False,
+        size_hint: Optional[int] = None,
+        filename_hint: Optional[str] = None,
+        progress_monitor=None
     ):
         """
         Uploads file to destination path from stream on local machine.

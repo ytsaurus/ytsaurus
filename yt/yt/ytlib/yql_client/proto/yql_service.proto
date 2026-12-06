@@ -43,6 +43,7 @@ message TYqlRequest
     optional bytes settings = 7; // YSON
     repeated TYqlQueryFile files = 8;
     repeated TYqlSecret secrets = 9;
+    optional int64 query_type = 10 [default = 0]; // EQueryType
 }
 
 // A counterpart to NYql::NEmbedded::IOperation and to NYqlClient::TYqlResponse.
@@ -55,6 +56,10 @@ message TYqlResponse
     optional bytes progress = 5; // YSON
     optional bytes ast = 6; // YSON
     optional bytes error = 7; // YSON
+    optional uint32 revision = 8; // deprecated
+    optional uint32 main_revision = 9;
+    optional uint32 progress_revision = 10;
+    optional bool progress_truncated = 11;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -63,9 +68,10 @@ message TReqStartQuery
 {
     optional bool async = 1;
     optional TYqlRequest yql_request = 2;
-    optional bool build_rowsets = 3;
+    optional bool build_rowsets = 3; // deprecated
     optional int64 row_count_limit = 4;
     optional NYT.NProto.TGuid query_id = 5;
+    optional bool build_raw_result = 6 [default = false];
 }
 
 message TRspStartQuery
@@ -74,13 +80,16 @@ message TRspStartQuery
     // May be missing if request mode is async.
     optional TYqlResponse yql_response = 2;
 
-    // Filled only if build_rowset in request was false.
-    // In such case there are as many attachments as there are errors in this field;
+    // There are 2 * N attachments, where N is the number of rowset errors.
+    // The first N attachments correspond to these errors;
     // non-OK error corresponds to empty attachment and OK error corresponds to
     // wire-encoded schema + schemaful rowset attachment.
+    // The next N attachments contain raw YSON results; missing results have empty attachments.
     repeated NYT.NProto.TError rowset_errors = 3;
     repeated bool incomplete = 4;
     repeated bytes full_result = 5; // YSON
+    // One flag per result; true if Data was removed due to the raw result size limits.
+    repeated bool raw_result_incomplete = 6;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -98,6 +107,14 @@ message TRspAbortQuery
 message TReqGetQueryProgress
 {
     optional NYT.NProto.TGuid query_id = 1;
+    optional uint32 revision = 2; // deprecated
+
+    message TProgressOptions
+    {
+        optional uint32 main_revision = 1;
+        optional uint32 progress_revision = 2;
+    }
+    optional TProgressOptions progress_options = 3;
 }
 
 message TRspGetQueryProgress
@@ -115,7 +132,7 @@ message TRspGetYqlAgentInfo
 {
     repeated string available_yql_versions = 1;
     required string default_ui_yql_version = 2;
-    optional bytes supported_features = 3;
+    optional bytes supported_features = 3; // YSON
 }
 
 ////////////////////////////////////////////////////////////////////////////////

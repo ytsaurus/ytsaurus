@@ -22,6 +22,9 @@ struct TInstanceRackInfo
     THashMap<std::string, int> RackToBundleInstances;
     THashMap<std::string, int> RackToSpareInstances;
 
+    int BundleNodeCountWithoutRack = 0;
+    int SpareNodeCountWithoutRack = 0;
+
     // Spare instances needed for minus one rack guarantee.
     int RequiredSpareNodeCount = 0;
 };
@@ -53,6 +56,8 @@ struct TDataCenterDisruptedState
 
 struct TSchedulerInputState
 {
+    using TDataCenterResourceMap = THashMap<std::string, NBundleControllerClient::TInstanceResourcesPtr>;
+
     TBundleControllerConfigPtr Config;
     TBundleControllerDynamicConfigPtr DynamicConfig;
 
@@ -64,14 +69,15 @@ struct TSchedulerInputState
     TIndexedEntries<TRpcProxyInfo> RpcProxies;
 
     TIndexedEntries<TAllocationRequest> AllocationRequests;
+    TIndexedEntries<TStuckAllocation> StuckAllocations;
     TIndexedEntries<TDeallocationRequest> DeallocationRequests;
 
     TIndexedEntries<TSystemAccount> SystemAccounts;
     TSystemAccountPtr RootSystemAccount;
 
     using TBundleToInstanceMapping = THashMap<std::string, TDataCenterToInstanceMap>;
-    TBundleToInstanceMapping BundleNodes;
-    TBundleToInstanceMapping BundleProxies;
+    TBundleToInstanceMapping NodesAllocatedForBundle;
+    TBundleToInstanceMapping ProxiesAllocatedForBundle;
 
     THashMap<std::string, std::string> PodIdToInstanceName;
 
@@ -90,6 +96,8 @@ struct TSchedulerInputState
     THashMap<std::string, NBundleControllerClient::TInstanceResourcesPtr> BundleResourceAlive;
     THashMap<std::string, NBundleControllerClient::TInstanceResourcesPtr> BundleResourceAllocated;
     THashMap<std::string, NBundleControllerClient::TInstanceResourcesPtr> BundleResourceTarget;
+    THashMap<std::string, TDataCenterResourceMap> BundleResourceTargetPerDataCenter;
+    THashMap<std::string, TDataCenterResourceMap> BundleResourceQuotaPerDataCenter;
 
     using TInstanceCountBySize = THashMap<std::string, int>;
     THashMap<std::string, TInstanceCountBySize> AllocatedNodesBySize;

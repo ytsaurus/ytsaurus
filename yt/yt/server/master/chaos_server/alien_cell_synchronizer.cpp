@@ -24,6 +24,8 @@
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
+
 #include <yt/yt/library/profiling/sensor.h>
 
 namespace NYT::NChaosServer {
@@ -51,14 +53,16 @@ class TAlienCellSynchronizer
 public:
     explicit TAlienCellSynchronizer(NCellMaster::TBootstrap* bootstrap)
         : Bootstrap_(bootstrap)
-        , Config_(New<TAlienCellSynchronizerConfig>())
         , SynchronizationExecutor_(New<TPeriodicExecutor>(
             Bootstrap_->GetHydraFacade()->GetAutomatonInvoker(NCellMaster::EAutomatonThreadQueue::AlienCellSynchronizer),
             BIND(&TAlienCellSynchronizer::Synchronize, MakeWeak(this))))
+        , Config_(New<TAlienCellSynchronizerConfig>())
     { }
 
     void Start() override
     {
+        ClusterSyncStates_.clear();
+        LastMetadataExpirationCheck_ = Now();
         DoReconfigure();
         SynchronizationExecutor_->Start();
     }
@@ -66,20 +70,40 @@ public:
     void Stop() override
     {
         YT_UNUSED_FUTURE(SynchronizationExecutor_->Stop());
+        ClusterSyncStates_.clear();
     }
 
     void Reconfigure(TAlienCellSynchronizerConfigPtr config) override
     {
+        if (config->EnablePerClusterSync &&
+            (!Config_->EnablePerClusterSync || (!Config_->Enable && config->Enable)))
+        {
+            auto now = Now();
+            for (auto& item : ClusterSyncStates_) {
+                item.second.LastSuccessfulSync = now;
+            }
+            LastMetadataExpirationCheck_ = now;
+        }
         Config_ = std::move(config);
         DoReconfigure();
     }
 
 private:
     NCellMaster::TBootstrap* const Bootstrap_;
+    const TPeriodicExecutorPtr SynchronizationExecutor_;
 
     TAlienCellSynchronizerConfigPtr Config_;
-    TPeriodicExecutorPtr SynchronizationExecutor_;
     TInstant LastFullSync_ = Now();
+
+    struct TClusterSyncState
+    {
+        bool InFlight = false;
+        TInstant LastFullSync = Now();
+        TInstant LastSuccessfulSync = Now();
+    };
+
+    THashMap<int, TClusterSyncState> ClusterSyncStates_;
+    TInstant LastMetadataExpirationCheck_ = Now();
 
     using TAlienDescriptorsMap = THashMap<int, std::vector<TAlienCellDescriptorLite>>;
 
@@ -104,12 +128,17 @@ private:
             return;
         }
 
-        YT_PROFILE_TIMING("/chaos_server/alien_cell_synchronizer/synchronize_time") {
-            DoSynchronize();
+        if (Config_->EnablePerClusterSync) {
+            DoSynchronizePerCluster();
+            MaybeExpireMetadataClusters();
+        } else {
+            YT_PROFILE_TIMING("/chaos_server/alien_cell_synchronizer/synchronize_time") {
+                DoSynchronizeLegacy();
+            }
         }
     }
 
-    void DoSynchronize()
+    void DoSynchronizeLegacy()
     {
         auto fullSync = IsTimeForFullSync();
         auto descriptorsMap = ScanCells();
@@ -123,10 +152,14 @@ private:
             .FullSync = fullSync
         };
 
-        for (auto& [alienClusterIndex, descriptors] : descriptorsMap) {
+        asyncAlienClusterInfos.reserve(descriptorsMap.size());
+        clusterIndexes.reserve(descriptorsMap.size());
+        clusterNames.reserve(descriptorsMap.size());
+        clients.reserve(descriptorsMap.size());
+        for (const auto& [alienClusterIndex, descriptors] : descriptorsMap) {
             auto clusterName = GetAlienClusterRegistry()->GetAlienClusterName(alienClusterIndex);
             if (auto client = GetAlienClusterClient(clusterName)) {
-                auto asyncResult = client->SyncAlienCells(std::move(descriptors), options);
+                auto asyncResult = client->SyncAlienCells(descriptors, options);
                 asyncAlienClusterInfos.push_back(std::move(asyncResult));
                 clients.push_back(std::move(client));
                 clusterIndexes.push_back(alienClusterIndex);
@@ -134,25 +167,29 @@ private:
             }
         }
 
-        YT_LOG_DEBUG("Syncing alien cells (AlienClusters: %v)",
-            clusterNames);
+        YT_TLOG_DEBUG("Syncing alien cells")
+            .With("AlienClusters", clusterNames);
 
-        auto alienClusterInfosOrError = WaitFor(AllSet(asyncAlienClusterInfos));
+        auto alienClusterInfosOrError = WaitFor(AllSet(std::move(asyncAlienClusterInfos)));
         if (!alienClusterInfosOrError.IsOK()) {
-            YT_LOG_DEBUG(alienClusterInfosOrError, "Error synchronizing alien cells");
+            YT_TLOG_DEBUG("Error synchronizing alien cells")
+                .With(alienClusterInfosOrError);
             return;
         }
 
         const auto& alienClusterInfos = alienClusterInfosOrError.Value();
-        std::vector<TAlienCellConstellation> constellations;
-        YT_VERIFY(alienClusterInfos.size() == clusterIndexes.size());
+        int clusterCount = std::ssize(clusterIndexes);
+        YT_VERIFY(std::ssize(alienClusterInfos) == clusterCount);
 
-        for (int index = 0; index < std::ssize(clusterIndexes); ++index) {
+        std::vector<TAlienCellConstellation> constellations;
+        constellations.reserve(clusterCount);
+        for (int index = 0; index < clusterCount; ++index) {
             const auto& alienClusterInfoOrError = alienClusterInfos[index];
             const auto& alienClusterIndex = clusterIndexes[index];
             if (!alienClusterInfoOrError.IsOK()) {
-                YT_LOG_DEBUG(alienClusterInfoOrError, "Error synchronizing alien cells (Cluster: %v)",
-                    GetAlienClusterRegistry()->GetAlienClusterName(alienClusterIndex));
+                YT_TLOG_DEBUG("Error synchronizing alien cells")
+                    .With("Cluster", clusterNames[index])
+                    .With(alienClusterInfoOrError);
                 continue;
             }
 
@@ -182,6 +219,119 @@ private:
             ->CommitAndLog(Logger()));
     }
 
+    void DoSynchronizePerCluster()
+    {
+        auto descriptorsMap = ScanCells();
+        for (auto& [alienClusterIndex, descriptors] : descriptorsMap) {
+            auto& state = ClusterSyncStates_[alienClusterIndex];
+            if (state.InFlight) {
+                continue;
+            }
+
+            auto clusterName = GetAlienClusterRegistry()->GetAlienClusterName(alienClusterIndex);
+            auto client = GetAlienClusterClient(clusterName);
+            if (!client) {
+                continue;
+            }
+
+            auto fullSync = Now() - state.LastFullSync > Config_->FullSyncPeriod;
+            NNative::TSyncAlienCellOptions options{
+                .FullSync = fullSync,
+            };
+            state.InFlight = true;
+
+            YT_TLOG_DEBUG("Syncing alien cells")
+                .With("AlienCluster", clusterName);
+
+            client->SyncAlienCells(descriptors, options).Subscribe(
+                BIND(
+                    &TAlienCellSynchronizer::OnSyncCompleted,
+                    MakeWeak(this),
+                    alienClusterIndex,
+                    std::move(clusterName),
+                    std::move(descriptors),
+                    fullSync)
+                    .Via(Bootstrap_->GetHydraFacade()->GetEpochAutomatonInvoker(
+                        NCellMaster::EAutomatonThreadQueue::AlienCellSynchronizer)));
+        }
+    }
+
+    void MaybeExpireMetadataClusters()
+    {
+        const auto& clusterNames = GetAlienClusterRegistry()->GetIndexToName();
+        for (int index = 0; index < std::ssize(clusterNames); ++index) {
+            ClusterSyncStates_[index];
+        }
+
+        auto now = Now();
+        if (now - LastMetadataExpirationCheck_ < Config_->FullSyncPeriod) {
+            return;
+        }
+        LastMetadataExpirationCheck_ = now;
+
+        NProto::TReqExpireMetadataClusters request;
+        for (int index = 0; index < std::ssize(clusterNames); ++index) {
+            if (now - ClusterSyncStates_[index].LastSuccessfulSync > 2 * Config_->FullSyncPeriod) {
+                request.add_expired_clusters(clusterNames[index]);
+            }
+        }
+
+        if (request.expired_clusters_size() == 0) {
+            return;
+        }
+
+        const auto& hydraManager = Bootstrap_->GetHydraFacade()->GetHydraManager();
+        YT_UNUSED_FUTURE(CreateMutation(hydraManager, request)
+            ->CommitAndLog(Logger()));
+    }
+
+    void OnSyncCompleted(
+        int alienClusterIndex,
+        const std::string& clusterName,
+        const std::vector<TAlienCellDescriptorLite>& descriptors,
+        bool fullSync,
+        const TErrorOr<NNative::TSyncAlienCellsResult>& resultOrError)
+    {
+        auto& state = GetOrCrash(ClusterSyncStates_, alienClusterIndex);
+        state.InFlight = false;
+
+        if (!Config_->Enable || !Config_->EnablePerClusterSync) {
+            return;
+        }
+
+        if (!resultOrError.IsOK()) {
+            YT_TLOG_DEBUG("Error synchronizing alien cells")
+                .With("AlienCluster", clusterName)
+                .With(resultOrError);
+            return;
+        }
+
+        auto now = Now();
+        state.LastSuccessfulSync = now;
+        if (fullSync) {
+            state.LastFullSync = now;
+        }
+
+        const auto& result = resultOrError.Value();
+        TAlienCellConstellation constellation{
+            .AlienClusterIndex = alienClusterIndex,
+            .AlienCells = result.AlienCellDescriptors,
+            .LostAlienCellIds = fullSync
+                ? CalculateLostCellIds(descriptors, result.AlienCellDescriptors)
+                : std::vector<TCellId>(),
+            .EnableMetadataCells = result.EnableMetadataCells,
+        };
+
+        NProto::TReqUpdateAlienCellPeers request;
+        ToProto(request.add_constellations(), constellation);
+        request.set_full_sync(fullSync);
+        request.set_scoped_full_sync(true);
+
+        const auto& hydraManager = Bootstrap_->GetHydraFacade()->GetHydraManager();
+        YT_UNUSED_FUTURE(CreateMutation(hydraManager, request)
+            ->CommitAndLog(Logger()));
+    }
+
     TAlienDescriptorsMap ScanCells()
     {
         TAlienDescriptorsMap result;
@@ -194,10 +344,10 @@ private:
 
             for (const auto& [alienClusterIndex, configVersion] : cell->As<TChaosCell>()->AlienConfigVersions()) {
                 result[alienClusterIndex].push_back({cell->GetId(), configVersion});
-                YT_LOG_DEBUG("Alien peers found (ChaosCellId: %v, AlienCluster: %v, AlienConfigVersion: %v)",
-                    cell->GetId(),
-                    GetAlienClusterRegistry()->GetAlienClusterName(alienClusterIndex),
-                    configVersion);
+                YT_TLOG_DEBUG("Alien peers found")
+                    .With("ChaosCellId", cell->GetId())
+                    .With("AlienCluster", GetAlienClusterRegistry()->GetAlienClusterName(alienClusterIndex))
+                    .With("AlienConfigVersion", configVersion);
             }
         }
 
@@ -222,8 +372,8 @@ private:
     {
         auto connection = NNative::FindRemoteConnection(Bootstrap_->GetClusterConnection(), clusterName);
         if (!connection) {
-            YT_LOG_WARNING("Could not find native connection config to alien cluster (ClusterName: %v)",
-                clusterName);
+            YT_TLOG_WARNING("Could not find native connection config to alien cluster")
+                .With("ClusterName", clusterName);
             return {};
         }
 

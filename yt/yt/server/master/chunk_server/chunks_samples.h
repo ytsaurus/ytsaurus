@@ -1,15 +1,18 @@
 #pragma once
 
 #include "public.h"
+
 #include "config.h"
 
 #include <yt/yt/server/master/chunk_server/proto/chunks_samples.pb.h>
 
-#include <yt/yt/server/master/cell_master/public.h>
 #include <yt/yt/server/master/cell_master/multicell_statistics_collector.h>
+#include <yt/yt/server/master/cell_master/public.h>
 
 #include <yt/yt/ytlib/object_client/object_service_proxy.h>
 #include <yt/yt/ytlib/object_client/public.h>
+
+#include <yt/yt/core/phoenix/type_decl.h>
 
 namespace NYT::NChunkServer {
 
@@ -41,10 +44,6 @@ public:
 
     void Clear();
 
-    void Load(NCellMaster::TLoadContext& context);
-
-    void Save(NCellMaster::TSaveContext& context) const;
-
     void HydraApplyMulticellStatisticsUpdate(NProto::TReqChunksSamples* request);
 
     void FinishUpdate();
@@ -73,6 +72,11 @@ private:
         const NYPath::TYPath& localChunksPath,
         NYTree::TAttributeFilter attributeFilter,
         std::optional<int> limit);
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TChunksSamples, 0xa0516e1f);
 };
 
 static_assert(NCellMaster::CMulticellStatisticsValue<TChunksSamples>);

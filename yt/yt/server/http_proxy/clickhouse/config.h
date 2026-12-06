@@ -80,13 +80,15 @@ struct TDynamicClickHouseConfig
     : public NYTree::TYsonStruct
 {
     //! Path to folder in Cypress which contains general information about all cliques.
-    TString DiscoveryPath;
+    NYPath::TYPath DiscoveryPath;
 
     NHttp::TClientConfigPtr HttpClient;
 
     //! Prevent throwing an error if the request does not contain an authorization header.
     //! If authorization is disabled in proxy config, this flag will be set to true automatically.
     bool IgnoreMissingCredentials;
+
+    bool EnableServiceTicketSubmission;
 
     //! How many times the proxy will retry sending the request to the randomly chosen instance
     //! when the chosen instance does not respond or respond with MovedPermanently status code.

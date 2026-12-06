@@ -35,6 +35,8 @@
 #include <yt/yt/ytlib/api/native/client.h>
 #include <yt/yt/ytlib/api/native/connection.h>
 
+#include <yt/yt/client/tablet_client/watermark_runtime_data.h>
+
 #include <yt/yt/client/transaction_client/timestamp_provider.h>
 
 namespace NYT::NTabletNode {
@@ -43,6 +45,8 @@ using namespace NChunkClient;
 using namespace NConcurrency;
 using namespace NObjectClient;
 using namespace NTableClient;
+using namespace NTabletClient;
+using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -83,7 +87,7 @@ private:
 
     void OnBeginSlotScan()
     {
-        YT_LOG_DEBUG("LSM interop begins slot scan");
+        YT_TLOG_DEBUG("LSM interop begins slot scan");
 
         StoreCompactor_->OnBeginSlotScan();
 
@@ -96,11 +100,13 @@ private:
             return;
         }
 
-        YT_LOG_DEBUG("LSM interop scans slot (CellId: %v)", slot->GetCellId());
+        YT_TLOG_DEBUG("LSM interop scans slot")
+            .With("CellId", slot->GetCellId());
 
         const auto& tabletManager = slot->GetTabletManager();
 
         std::vector<NLsm::TTabletPtr> lsmTablets;
+        lsmTablets.reserve(tabletManager->Tablets().size());
 
         {
             TForbidContextSwitchGuard guard;
@@ -113,9 +119,13 @@ private:
             }
         }
 
-        YT_LOG_DEBUG("Tablets collected (CellId: %v, TabletCount: %v)",
-            slot->GetCellId(),
-            lsmTablets.size());
+        YT_TLOG_DEBUG("Tablets collected")
+            .With("CellId", slot->GetCellId())
+            .With("TabletCount", lsmTablets.size());
+
+        if (Bootstrap_->GetTabletNodeDynamicConfig()->TabletManager->YieldBeforeBuildingLsmActions) {
+            Yield();
+        }
 
         auto actions = Backend_->BuildLsmActions(lsmTablets, slot->GetTabletCellBundleName());
         PartitionBalancer_->ProcessLsmActionBatch(slot, actions);
@@ -126,6 +136,8 @@ private:
                 tablet->LsmStatistics() = lsmTablet->LsmStatistics();
             }
         }
+
+        GetFinalizerInvoker()->Invoke(BIND([lsmTablets = std::move(lsmTablets)] { }));
     }
 
     void OnEndSlotScan()
@@ -215,6 +227,8 @@ private:
     {
         const auto& storeManager = tablet->GetStoreManager();
 
+        const auto& mountConfig = tablet->GetSettings().MountConfig;
+
         auto lsmTablet = New<NLsm::TTablet>();
         lsmTablet->SetId(tablet->GetId());
         lsmTablet->TablePath() = tablet->GetTablePath();
@@ -224,7 +238,7 @@ private:
         lsmTablet->SetMounted(tablet->GetState() == ETabletState::Mounted);
         lsmTablet->SetMountConfig(tablet->GetSettings().MountConfig);
         lsmTablet->SetMountRevision(tablet->GetMountRevision());
-        lsmTablet->SetLoggingTag(tablet->GetLoggingTag());
+        lsmTablet->LoggingTags() = tablet->GetLoggingTags();
         lsmTablet->SetIsOutOfBandRotationRequested(tablet->GetOutOfBandRotationRequested());
 
         lsmTablet->SetIsForcedRotationPossible(storeManager->IsForcedRotationPossible());
@@ -237,6 +251,7 @@ private:
 
         if (tablet->IsPhysicallySorted()) {
             lsmTablet->Eden() = ScanPartition(tablet->GetEden(), lsmTablet.Get());
+            lsmTablet->Partitions().reserve(tablet->PartitionList().size());
             for (const auto& partition : tablet->PartitionList()) {
                 lsmTablet->Partitions().push_back(ScanPartition(partition.get(), lsmTablet.Get()));
             }
@@ -247,7 +262,22 @@ private:
             auto tableSchema = tablet->GetTableSchema();
             lsmTablet->SetHasTtlColumn(tableSchema->HasTtlColumn());
             lsmTablet->SetHasAggregateColumn(tableSchema->HasAggregateColumns());
+
+            if (mountConfig->RowMergerType == ERowMergerType::Watermark) {
+                lsmTablet->SetHasWatermarks(true);
+            } else if (mountConfig->RowMergerType == ERowMergerType::New && tablet->CustomRuntimeData()) {
+                try {
+                    auto customRuntimeDataMap = ConvertTo<IMapNodePtr>(tablet->CustomRuntimeData());
+                    auto watermarkConfig = customRuntimeDataMap->FindChildValue<TWatermarkRuntimeDataConfig>(CustomRuntimeDataWatermarkKey);
+                    auto backgroundDeletePredicate = customRuntimeDataMap->FindChildValue<std::string>(BackgroundDeletePredicateKey);
+                    lsmTablet->SetHasWatermarks(watermarkConfig.has_value() || backgroundDeletePredicate.has_value());
+                } catch (const std::exception& ex) {
+                    YT_TLOG_ERROR("Failed to prepare watermark runtime data")
+                        .With(TError(ex));
+                }
+            }
         } else {
+            lsmTablet->Stores().reserve(tablet->StoreIdMap().size());
             for (const auto& [id, store] : tablet->StoreIdMap()) {
                 lsmTablet->Stores().push_back(ScanStore(store, lsmTablet.Get()));
             }
@@ -279,6 +309,7 @@ private:
             lsmPartition->CompactionHints().Hints()[controller.GetPartitionCompactionHintKind()] = controller.LsmCompactionHint();
         }
 
+        lsmPartition->Stores().reserve(partition->Stores().size());
         for (const auto& store : partition->Stores()) {
             lsmPartition->Stores().push_back(ScanStore(
                 store,

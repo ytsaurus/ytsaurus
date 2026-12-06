@@ -4,10 +4,6 @@ namespace NYT::NCellBalancer {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-static const std::string DefaultSpareNodeName = "spare";
-
-////////////////////////////////////////////////////////////////////////////////
-
 void TSysConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("disable_bundle_controller", &TThis::DisableBundleController)
@@ -69,7 +65,7 @@ void ConvertToInstanceResources(NBundleControllerClient::TInstanceResources& res
     resources.NetBytes = hulkResources.NetworkBandwidth;
 }
 
-void TBundleConfig::Register(TRegistrar registrar)
+void TBundleConfigBase::Register(TRegistrar registrar)
 {
     registrar.Parameter("tablet_node_count", &TThis::TabletNodeCount)
         .Default(0);
@@ -85,6 +81,8 @@ void TBundleConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("medium_throughput_limits", &TThis::MediumThroughputLimits)
         .Default();
+    registrar.Parameter("fair_share_pool_weights", &TThis::FairSharePoolWeights)
+        .Default();
     registrar.Parameter("init_chaos_bundles", &TThis::InitChaosBundles)
         .Default(false);
     registrar.Parameter("additional_chaos_cell_count", &TThis::AdditionalChaosCellCount)
@@ -95,6 +93,16 @@ void TBundleConfig::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("forbidden_data_centers", &TThis::ForbiddenDataCenters)
         .Optional();
+    registrar.Parameter("nodes_forbidden_data_centers", &TThis::NodesForbiddenDataCenters)
+        .Optional();
+    registrar.Parameter("rpc_proxies_forbidden_data_centers", &TThis::RpcProxiesForbiddenDataCenters)
+        .Optional();
+}
+
+void TBundleConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("additional_zones", &TThis::AdditionalZones)
+        .Default();
 }
 
 void TTabletCellStatus::Register(TRegistrar registrar)
@@ -169,6 +177,10 @@ void TDataCenterInfo::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("forbidden", &TThis::Forbidden)
         .Default(false);
+    registrar.Parameter("nodes_forbidden", &TThis::NodesForbidden)
+        .Default(false);
+    registrar.Parameter("rpc_proxies_forbidden", &TThis::RpcProxiesForbidden)
+        .Default(false);
 }
 
 void TBundleInfo::Register(TRegistrar registrar)
@@ -208,6 +220,8 @@ void TBundleInfo::Register(TRegistrar registrar)
     registrar.Parameter("options", &TThis::Options)
         .DefaultNew();
     registrar.Parameter("resource_quota", &TThis::ResourceQuota)
+        .Default();
+    registrar.Parameter("additional_zone_resource_quotas", &TThis::AdditionalZoneResourceQuotas)
         .Default();
     registrar.Parameter("resource_limits", &TThis::ResourceLimits)
         .DefaultNew();
@@ -259,9 +273,9 @@ void TZoneInfo::Register(TRegistrar registrar)
     registrar.Parameter("yp_cluster", &TThis::DefaultYPCluster)
         .Default();
     registrar.Parameter("max_tablet_node_count", &TThis::MaxTabletNodeCount)
-        .Default(10);
+        .Default();
     registrar.Parameter("max_rpc_proxy_count", &TThis::MaxRpcProxyCount)
-        .Default(10);
+        .Default();
     registrar.Parameter("tablet_node_nanny_service", &TThis::DefaultTabletNodeNannyService)
         .Default();
     registrar.Parameter("rpc_proxy_nanny_service", &TThis::DefaultRpcProxyNannyService)
@@ -273,11 +287,13 @@ void TZoneInfo::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("rpc_proxy_sizes", &TThis::RpcProxySizes)
         .Default();
+    registrar.Parameter("tablet_node_memory_limit_bounds", &TThis::TabletNodeMemoryLimitBounds)
+        .DefaultNew();
 
     registrar.Parameter("spare_target_config", &TThis::SpareTargetConfig)
         .DefaultNew();
     registrar.Parameter("spare_bundle_name", &TThis::SpareBundleName)
-        .Default(DefaultSpareNodeName);
+        .Default("spare");
     registrar.Parameter("disrupted_threshold_factor", &TThis::DisruptedThresholdFactor)
         .GreaterThan(0)
         .Default(1);
@@ -288,6 +304,10 @@ void TZoneInfo::Register(TRegistrar registrar)
     registrar.Parameter("redundant_data_center_count", &TThis::RedundantDataCenterCount)
         .GreaterThanOrEqual(0)
         .Default(0);
+
+    registrar.Parameter("quota_data_center_count", &TThis::QuotaDataCenterCount)
+        .GreaterThan(0)
+        .Optional();
 
     registrar.Parameter("data_centers", &TThis::DataCenters)
         .Default();
@@ -312,6 +332,8 @@ void TAllocationRequestSpec::Register(TRegistrar registrar)
 void TAllocationRequestStatus::Register(TRegistrar registrar)
 {
     registrar.Parameter("state", &TThis::State)
+        .Default();
+    registrar.Parameter("yp_cluster", &TThis::YPCluster)
         .Default();
     registrar.Parameter("node_id", &TThis::NodeId)
         .Default();
@@ -389,8 +411,20 @@ void TAllocationRequestState::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("pod_id_template", &TThis::PodIdTemplate)
         .Default();
+    registrar.Parameter("zone", &TThis::Zone)
+        .Optional();
     registrar.Parameter("data_center", &TThis::DataCenter)
         .Optional();
+}
+
+void TStuckAllocation::Register(TRegistrar registrar)
+{
+    registrar.Parameter("bundle_name", &TThis::BundleName)
+        .NonEmpty();
+    registrar.Parameter("instance_type", &TThis::InstanceType)
+        .NonEmpty();
+    registrar.Parameter("allocation_state", &TThis::AllocationState)
+        .DefaultNew();
 }
 
 void TDeallocationRequestState::Register(TRegistrar registrar)
@@ -403,6 +437,8 @@ void TDeallocationRequestState::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("hulk_request_created", &TThis::HulkRequestCreated)
         .Default(false);
+    registrar.Parameter("zone", &TThis::Zone)
+        .Optional();
     registrar.Parameter("data_center", &TThis::DataCenter)
         .Optional();
 }
@@ -441,6 +477,8 @@ void TBundleControllerInstanceAnnotations::Register(TRegistrar registrar)
         .Optional();
     registrar.Parameter("deallocation_strategy", &TThis::DeallocationStrategy)
         .Default();
+    registrar.Parameter("zone", &TThis::Zone)
+        .Optional();
     registrar.Parameter("data_center", &TThis::DataCenter)
         .Optional();
 }
@@ -540,6 +578,20 @@ bool TTabletNodeInfo::IsOnline() const
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TDataNodeInfo::Register(TRegistrar registrar)
+{
+    registrar.Parameter("host", &TThis::Host)
+        .Default();
+    registrar.Parameter("switch", &TThis::Switch)
+        .Default();
+    registrar.Parameter("state", &TThis::State)
+        .Default();
+    registrar.Parameter("last_seen_time", &TThis::LastSeenTime)
+        .Default();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TMediumThroughputLimits::Register(TRegistrar registrar)
 {
     registrar.Parameter("write_byte_rate", &TThis::WriteByteRate)
@@ -558,6 +610,9 @@ void TBundleDynamicConfig::Register(TRegistrar registrar)
         .Default();
 
     registrar.Parameter("medium_throughput_limits", &TThis::MediumThroughputLimits)
+        .Default();
+
+    registrar.Parameter("fair_share_pool_weights", &TThis::FairSharePoolWeights)
         .Default();
 }
 

@@ -18,6 +18,8 @@
 
 #include <yt/yt/library/monitoring/http_integration.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/helpers.h>
 #include <yt/yt/library/program/config.h>
 
@@ -46,6 +48,8 @@
 
 #include <yt/yt/core/http/server.h>
 
+#include <yt/yt/core/https/server.h>
+
 #include <yt/yt/core/net/local_address.h>
 
 #include <yt/yt/core/rpc/bus/server.h>
@@ -59,12 +63,13 @@ namespace NYT::NMasterCache {
 using namespace NAdmin;
 using namespace NApi::NNative;
 using namespace NConcurrency;
-using namespace NMonitoring;
-using namespace NOrchid;
-using namespace NYTree;
-using namespace NNodeTrackerClient;
 using namespace NFusion;
+using namespace NMonitoring;
+using namespace NNodeTrackerClient;
+using namespace NOrchid;
+using namespace NProfiling;
 using namespace NServer;
+using namespace NYTree;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -149,6 +154,7 @@ private:
     NBus::IBusServerPtr BusServer_;
     NRpc::IServerPtr RpcServer_;
     NHttp::IServerPtr HttpServer_;
+    NHttp::IServerPtr HttpsServer_;
 
     IMapNodePtr OrchidRoot_;
     IMonitoringManagerPtr MonitoringManager_;
@@ -173,12 +179,17 @@ private:
 
     void DoInitialize()
     {
-        BusServer_ = NBus::CreateBusServer(Config_->BusServer);
+        BusServer_ = NBus::NTcp::CreateBusServer(Config_->BusServer);
         RpcServer_ = NRpc::NBus::CreateBusServer(BusServer_);
+        RpcServer_->Configure(Config_->RpcServer);
         HttpServer_ = NHttp::CreateServer(Config_->CreateMonitoringHttpServerConfig());
+        if (auto httpsConfig = Config_->CreateMonitoringHttpsServerConfig()) {
+            HttpsServer_ = NHttps::CreateServer(httpsConfig, /*pollerThreadCount*/ 1);
+        }
 
         NMonitoring::Initialize(
             HttpServer_,
+            HttpsServer_,
             ServiceLocator_->GetServiceOrThrow<NProfiling::TSolomonExporterPtr>(),
             &MonitoringManager_,
             &OrchidRoot_);
@@ -256,10 +267,17 @@ private:
     {
         DynamicConfigManager_->Start();
 
-        YT_LOG_INFO("Listening for HTTP requests (Port: %v)", Config_->MonitoringPort);
+        YT_TLOG_INFO("Listening for HTTP requests")
+            .With("Port", Config_->MonitoringPort);
         HttpServer_->Start();
+        if (HttpsServer_) {
+            YT_TLOG_INFO("Listening for HTTPS requests")
+                .With("Port", HttpsServer_->GetAddress().GetPort());
+            HttpsServer_->Start();
+        }
 
-        YT_LOG_INFO("Listening for RPC requests (Port: %v)", Config_->RpcPort);
+        YT_TLOG_INFO("Listening for RPC requests")
+            .With("Port", Config_->RpcPort);
         RpcServer_->Start();
 
         CypressRegistrar_->Start({});
@@ -270,6 +288,10 @@ private:
         const TMasterCacheDynamicConfigPtr& newConfig)
     {
         TSingletonManager::Reconfigure(newConfig);
+
+        RpcServer_->OnDynamicConfigChanged(newConfig->RpcServer);
+        Connection_->GetMasterCellDirectorySynchronizer()->ApplyDynamicConfigOverride(newConfig->MasterCellDirectorySynchronizer);
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 };
 

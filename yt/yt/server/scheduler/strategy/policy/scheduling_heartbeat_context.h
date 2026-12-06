@@ -13,30 +13,19 @@ namespace NYT::NScheduler::NStrategy::NPolicy {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// TODO(eshcherbin): Refactor TScheduleAllocationsStatistics to allow for different scheduling strategies.
 struct TScheduleAllocationsStatistics
+    : public TRefCounted
 {
     int ControllerScheduleAllocationCount = 0;
     int ControllerScheduleAllocationTimedOutCount = 0;
-    TEnumIndexedArray<EAllocationSchedulingStage, int> ScheduleAllocationAttemptCountPerStage;
-    int MaxNonPreemptiveSchedulingIndex = -1;
-    int ScheduledDuringPreemption = 0;
     int PreemptibleAllocationCount = 0;
-    bool ScheduleWithPreemption = false;
-    TEnumIndexedArray<EOperationPreemptionPriority, int> OperationCountByPreemptionPriority;
     TJobResources ResourceLimits;
     TJobResources ResourceUsage;
-    TJobResources ResourceUsageDiscount;
-    bool SsdPriorityPreemptionEnabled = false;
-    THashSet<int> SsdPriorityPreemptionMedia;
 };
 
-void Serialize(const TScheduleAllocationsStatistics& statistics, NYson::IYsonConsumer* consumer);
+using TScheduleAllocationsStatisticsPtr = TIntrusivePtr<TScheduleAllocationsStatistics>;
 
-TString FormatScheduleAllocationAttemptsCompact(const TScheduleAllocationsStatistics& statistics);
-
-TString FormatOperationCountByPreemptionPriorityCompact(
-    const TEnumIndexedArray<EOperationPreemptionPriority, int>& operationsPerPriority);
+void BuildScheduleAllocationsStatisticsCommon(const TScheduleAllocationsStatisticsPtr& statistics, NYTree::TFluentMap fluent);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -77,7 +66,7 @@ struct ISchedulingHeartbeatContext
     virtual TJobResources GetNodeFreeResourcesWithoutDiscount() const = 0;
 
     virtual TJobResources GetNodeFreeResourcesWithDiscount() const = 0;
-    virtual TDiskResources GetNodeFreeDiskResourcesWithDiscount(const TJobResources& allocationResources) const = 0;
+    virtual TDiskResources GetNodeFreeDiskResourcesWithDiscount() const = 0;
 
     virtual const std::vector<TStartedAllocation>& StartedAllocations() const = 0;
     virtual const std::vector<TAllocationPtr>& RunningAllocations() const = 0;
@@ -86,6 +75,7 @@ struct ISchedulingHeartbeatContext
     //! Returns |true| if node has enough resources to start allocation with given limits.
     virtual bool CanStartAllocation(
         const TJobResourcesWithQuota& allocationResources,
+        bool considerDiskUsage,
         TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool>* unsatisfiedResources) const = 0;
     //! Returns |true| if any more new allocations can be scheduled at this node.
     virtual bool CanStartMoreAllocations(
@@ -111,8 +101,8 @@ struct ISchedulingHeartbeatContext
 
     virtual NProfiling::TCpuInstant GetNow() const = 0;
 
-    virtual TScheduleAllocationsStatistics GetSchedulingStatistics() const = 0;
-    virtual void SetSchedulingStatistics(TScheduleAllocationsStatistics statistics) = 0;
+    virtual TScheduleAllocationsStatisticsPtr GetSchedulingStatistics() const = 0;
+    virtual void SetSchedulingStatistics(TScheduleAllocationsStatisticsPtr statistics) = 0;
 
     virtual void StoreScheduleAllocationExecDurationEstimate(TDuration duration) = 0;
     virtual TDuration ExtractScheduleAllocationExecDurationEstimate() = 0;

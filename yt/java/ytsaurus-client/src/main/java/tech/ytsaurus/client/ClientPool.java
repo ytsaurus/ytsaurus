@@ -2,6 +2,9 @@ package tech.ytsaurus.client;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.SocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -26,6 +29,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -282,14 +286,19 @@ class ClientPoolService extends ClientPool implements AutoCloseable {
                 Objects.requireNonNull(httpBuilder.options.getRpcProxySelector())
         );
 
-        HttpClient httpClient = HttpClient.newBuilder()
-                .executor(httpBuilder.eventLoop)
-                .build();
+        HttpClient.Builder httpClientBuilder = HttpClient.newBuilder()
+                .executor(httpBuilder.eventLoop);
+        if (httpBuilder.httpConnectProxy != null) {
+            httpClientBuilder.proxy(httpConnectProxySelector(httpBuilder.httpConnectProxy));
+        }
+        HttpClient httpClient = httpClientBuilder.build();
 
-        proxyGetter = new HttpProxyGetter(
+        HttpProxyGetter httpProxyGetter = new HttpProxyGetter(
                 httpClient,
                 httpBuilder
         );
+        proxyGetter = httpProxyGetter;
+        toClose.add(httpProxyGetter);
 
         executorService = httpBuilder.eventLoop;
         updatePeriodMs = httpBuilder.options.getProxyUpdateTimeout().toMillis();
@@ -348,6 +357,21 @@ class ClientPoolService extends ClientPool implements AutoCloseable {
 
         executorService = discoveryBuilder.eventLoop;
         updatePeriodMs = discoveryBuilder.options.getProxyUpdateTimeout().toMillis();
+    }
+
+    private static java.net.ProxySelector httpConnectProxySelector(InetSocketAddress proxy) {
+        return new java.net.ProxySelector() {
+            @Override
+            public List<Proxy> select(URI uri) {
+                // Rebuild the address so that the proxy hostname is resolved anew for every request.
+                return List.of(new Proxy(Proxy.Type.HTTP,
+                        new InetSocketAddress(proxy.getHostString(), proxy.getPort())));
+            }
+
+            @Override
+            public void connectFailed(URI uri, SocketAddress address, IOException failure) {
+            }
+        };
     }
 
     static HttpBuilder httpBuilder() {
@@ -532,6 +556,13 @@ class ClientPoolService extends ClientPool implements AutoCloseable {
         String balancerFqdn;
         @Nullable
         Integer balancerPort;
+        @Nullable
+        InetSocketAddress httpConnectProxy;
+
+        HttpBuilder setHttpConnectProxy(@Nullable InetSocketAddress httpConnectProxy) {
+            this.httpConnectProxy = httpConnectProxy;
+            return this;
+        }
 
         HttpBuilder setBalancerFqdn(String fqdn) {
             if (fqdn.matches(IP_V6_REG_EX)) {
@@ -918,7 +949,7 @@ interface ProxyGetter {
 
 @NonNullApi
 @NonNullFields
-class HttpProxyGetter implements ProxyGetter {
+class HttpProxyGetter implements ProxyGetter, AutoCloseable {
     private static final int HTTP_PROXY_PORT = 80;
     private static final int HTTPS_PROXY_PORT = 443;
 
@@ -928,7 +959,7 @@ class HttpProxyGetter implements ProxyGetter {
     private static final String HTTP_SCHEME = "http";
     private static final String HTTPS_SCHEME = "https";
 
-    private final HttpClient httpClient;
+    private final AtomicReference<HttpClient> httpClientRef;
     private final String balancerFqdn;
     private final Duration discoverProxiesTimeout;
     @Nullable
@@ -944,7 +975,7 @@ class HttpProxyGetter implements ProxyGetter {
     String proxyNetworkName;
 
     HttpProxyGetter(HttpClient httpClient, ClientPoolService.HttpBuilder httpBuilder) {
-        this.httpClient = httpClient;
+        this.httpClientRef = new AtomicReference<>(httpClient);
         this.balancerFqdn = Objects.requireNonNull(httpBuilder.balancerFqdn);
         this.balancerPort = httpBuilder.balancerPort;
         this.discoverProxiesTimeout = Objects.requireNonNull(httpBuilder.options).getProxyUpdateTimeout();
@@ -958,6 +989,11 @@ class HttpProxyGetter implements ProxyGetter {
 
     @Override
     public CompletableFuture<List<HostPort>> getProxies() {
+        HttpClient httpClient = httpClientRef.get();
+        if (httpClient == null) {
+            return CompletableFuture.failedFuture(new IllegalStateException("HTTP proxy getter is closed"));
+        }
+
         var discoverProxiesUrl = String.format(
                 "%s://%s/api/v4/discover_proxies?type=rpc", createScheme(), createFqdnWithPort()
         );
@@ -1032,6 +1068,27 @@ class HttpProxyGetter implements ProxyGetter {
             }
             return result;
         });
+    }
+
+    /**
+     * Shuts down the HTTP client used for proxy discovery without waiting for in-flight requests.
+     * On Java 11-20 the client has no shutdown API, so its selector thread stops only after
+     * the client is garbage collected.
+     */
+    @Override
+    public void close() {
+        HttpClient httpClient = httpClientRef.getAndSet(null);
+        if (httpClient == null) {
+            return;
+        }
+
+        try {
+            HttpClient.class.getMethod("shutdownNow").invoke(httpClient);
+        } catch (NoSuchMethodException ignored) {
+            // HttpClient has no explicit shutdown API before Java 21.
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException("Failed to shut down HTTP proxy discovery client", e);
+        }
     }
 
     private String createScheme() {

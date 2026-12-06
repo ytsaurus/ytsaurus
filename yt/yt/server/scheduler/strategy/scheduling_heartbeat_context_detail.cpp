@@ -31,13 +31,14 @@ TSchedulingHeartbeatContextBase::TSchedulingHeartbeatContextBase(
     int nodeShardId,
     TSchedulerConfigPtr config,
     TExecNodePtr node,
+    IInvokerPtr backgroundInvoker,
     const std::vector<TAllocationPtr>& runningAllocations,
     const NChunkClient::TMediumDirectoryPtr& mediumDirectory,
     const TJobResources& defaultMinSpareAllocationResources)
     : NodeShardId_(nodeShardId)
     , Config_(std::move(config))
     , Node_(std::move(node))
-    , NodeDescriptor_(Node_->BuildExecDescriptor())
+    , NodeDescriptor_(Node_->BuildExecDescriptorWithOffloadedDtor(std::move(backgroundInvoker)))
     , NodeTags_(Node_->Tags())
     , MediumDirectory_(mediumDirectory)
     , DefaultMinSpareAllocationResources_(defaultMinSpareAllocationResources)
@@ -127,12 +128,9 @@ bool TSchedulingHeartbeatContextBase::CanSatisfyResourceRequest(
 
 bool TSchedulingHeartbeatContextBase::CanStartAllocation(
     const TJobResourcesWithQuota& allocationResourcesWithQuota,
+    bool considerDiskUsage,
     TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool>* unsatisfiedResources) const
 {
-    // TODO(eshcherbin): Remove |IsFullHostGpuAllocation| and make this decision in scheduling policy.
-    // NB(omgronny): We ignore disk usage in case of full host GPU allocation.
-    auto considerDiskUsage = !IsFullHostGpuAllocation(allocationResourcesWithQuota.ToJobResources());
-
     auto diskRequest = allocationResourcesWithQuota.DiskQuota();
     if (DiscountMediumIndex_ && considerDiskUsage) {
         if (DiskResources_.DefaultMediumIndex == *DiscountMediumIndex_ && diskRequest.DiskSpaceWithoutMedium) {
@@ -140,8 +138,11 @@ bool TSchedulingHeartbeatContextBase::CanStartAllocation(
             diskRequest.DiskSpaceWithoutMedium.reset();
         }
 
-        i64 totalDiskQuotaDiscount = Discount_.DiscountMediumDiskQuota;
-        diskRequest.DiskSpacePerMedium[*DiscountMediumIndex_] = std::max(diskRequest.DiskSpacePerMedium[*DiscountMediumIndex_] - totalDiskQuotaDiscount, 0l);
+        auto it = diskRequest.DiskSpacePerMedium.find(*DiscountMediumIndex_);
+        if (it != diskRequest.DiskSpacePerMedium.end()) {
+            i64& diskSpace = it->second;
+            diskSpace = std::max(diskSpace - Discount_.DiscountMediumDiskQuota, i64{0});
+        }
     }
 
     std::vector<TDiskQuota> diskRequests(DiskRequests_);
@@ -261,15 +262,11 @@ TJobResources TSchedulingHeartbeatContextBase::GetNodeFreeResourcesWithDiscount(
     return ResourceLimits_ - ResourceUsage_ + Discount_.JobResources;
 }
 
-TDiskResources TSchedulingHeartbeatContextBase::GetNodeFreeDiskResourcesWithDiscount(const TJobResources& allocationResources) const
+TDiskResources TSchedulingHeartbeatContextBase::GetNodeFreeDiskResourcesWithDiscount() const
 {
     auto diskResources = DiskResources_;
 
-    if (IsFullHostGpuAllocation(allocationResources)) {
-        for (auto& diskLocation : diskResources.DiskLocationResources) {
-            diskLocation.Usage = 0;
-        }
-    } else if (DiscountMediumIndex_) {
+    if (DiscountMediumIndex_) {
         auto& diskLocation = diskResources.DiskLocationResources.front();
         diskLocation.Usage = std::max(0l, diskLocation.Usage - Discount_.DiscountMediumDiskQuota);
     }
@@ -277,12 +274,12 @@ TDiskResources TSchedulingHeartbeatContextBase::GetNodeFreeDiskResourcesWithDisc
     return diskResources;
 }
 
-TScheduleAllocationsStatistics TSchedulingHeartbeatContextBase::GetSchedulingStatistics() const
+TScheduleAllocationsStatisticsPtr TSchedulingHeartbeatContextBase::GetSchedulingStatistics() const
 {
     return SchedulingStatistics_;
 }
 
-void TSchedulingHeartbeatContextBase::SetSchedulingStatistics(TScheduleAllocationsStatistics statistics)
+void TSchedulingHeartbeatContextBase::SetSchedulingStatistics(TScheduleAllocationsStatisticsPtr statistics)
 {
     SchedulingStatistics_ = statistics;
 }
@@ -342,11 +339,6 @@ i64 TSchedulingHeartbeatContextBase::GetDiscountMediumQuota(const TDiskQuota& di
     }
 
     return quota;
-}
-
-bool TSchedulingHeartbeatContextBase::IsFullHostGpuAllocation(const TJobResources& allocationResources)
-{
-    return allocationResources.GetGpu() == NPolicy::FullHostGpuAllocationGpuDemand;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

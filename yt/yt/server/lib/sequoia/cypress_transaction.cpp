@@ -330,6 +330,14 @@ private:
     {
         static_assert(CForkRecordType<TForkRecord>);
 
+        if constexpr (std::is_same_v<TForkRecord, NRecords::TChildFork>) {
+            // NB: on every modification of "child_nodes" Sequoia table the
+            // corresponding (parent_id, child_key, null_tx_id) must be locked.
+            auto key = MakeResolveRecordKey(forkRecord);
+            key.TransactionId = NullTransactionId;
+            SequoiaTransaction_->LockRow(key, ELockType::Exclusive);
+        }
+
         if (ParentCypressTransactionId_) {
             // Fork tables don't contain records for trunk versions of nodes.
             SequoiaTransaction_->WriteRow(UnderParentCypressTransaction(forkRecord));
@@ -571,7 +579,7 @@ public:
 
         #define MAYBE_SET_ATTRIBUTE(attribute_name) \
             if (auto attributeValue = \
-                    attributes->FindChildValue<TString>(#attribute_name)) \
+                    attributes->FindChildValue<std::string>(#attribute_name)) \
             { \
                 subrequest->set_##attribute_name(*attributeValue); \
             }
@@ -651,7 +659,7 @@ public:
         CollectAndTopologicallySortAllAncestors(std::move(transactions));
     }
 
-    template <CInvocable<void(TRange<std::optional<NRecords::TTransaction>>)> F>
+    template <NMpl::CInvocable<void(TRange<std::optional<NRecords::TTransaction>>)> F>
     void IterateOverInnermostTransactionGroupedByCoordinator(F&& callback)
     {
         YT_ASSERT_INVOKER_AFFINITY(Invoker_);
@@ -968,11 +976,17 @@ protected:
     {
         YT_ASSERT_INVOKER_AFFINITY(Invoker_);
 
+        SequoiaTransaction_->AddBarrierTags({NNative::SequoiaCypressOrderingTag});
+
+        const auto& options = SequoiaTransaction_->GetOptions();
+        if (options.Features.UseCoarseGrainedOrderingTags.value_or(true)) {
+            SequoiaTransaction_->AddStrongOrderingTags({NNative::SequoiaCypressOrderingTag});
+        }
+
         // NB: |CoordinatorCellId_| may be null here but it's OK.
         return SequoiaTransaction_->Commit({
             .CoordinatorCellId = CoordinatorCellId_,
             .CoordinatorPrepareMode = ETransactionCoordinatorPrepareMode::Late,
-            .StronglyOrdered = true,
         });
     }
 
@@ -1002,7 +1016,7 @@ private:
     {
         YT_ASSERT_INVOKER_AFFINITY(Invoker_);
 
-        NApi::TTransactionStartOptions options;
+        TTransactionStartOptions options;
         options.Attributes = CreateEphemeralAttributes();
         options.Attributes->Set("title", Title_);
 
@@ -1020,6 +1034,9 @@ private:
                     // should be already visible thanks to transaction
                     // sequencer.
                     .SuppressStronglyOrderedTransactionBarrier = true,
+                    // All retries should be done on client's side. server/lib
+                    // is definitely not a client.
+                    .RetrySequoiaRetriableErrors = false,
                     .Features = std::move(features),
                 })
             .AsUnique().Apply(
@@ -1056,10 +1073,9 @@ private:
             // NB: Consider disabling Cypress tx mirroring by setting
             // //sys/@config/sequoia_manager/enable_cypress_transactions_in_sequoia to false.
             // Ensure that you actually know what are you doing.
-            YT_LOG_ALERT(
-                *error,
-                "Failed to %v Cypress transaction in Sequoia",
-                Description_);
+            YT_TLOG_ALERT("Failed to apply Cypress transaction action in Sequoia")
+                .With("Action", Description_)
+                .With(*error);
         }
 
         THROW_ERROR result;
@@ -1626,7 +1642,7 @@ public:
             std::move(sequoiaClient),
             coordinatorCellId,
             "doom",
-            Format("Sequoia transaction: mark Cypress transaction %Qv as doomed", transactionId),
+            Format("Sequoia transaction: mark Cypress transaction %v as doomed", transactionId),
             std::move(invoker),
             std::move(logger))
         , TransactionId_(transactionId)
@@ -1689,11 +1705,11 @@ private:
             Invoker_)
                 ->Run()
                 .AsUnique().Apply(
-                    BIND(&TDoomCypressTransaction::MarkTrasactionSubtreeDoomed, MakeStrong(this))
+                    BIND(&TDoomCypressTransaction::MarkTransactionSubtreeDoomed, MakeStrong(this))
                         .AsyncVia(Invoker_));
     }
 
-    void MarkTrasactionSubtreeDoomed(TDependentTransactionCollector::TResult&& transactionInfos)
+    void MarkTransactionSubtreeDoomed(TDependentTransactionCollector::TResult&& transactionInfos)
     {
         YT_ASSERT_INVOKER_AFFINITY(Invoker_);
 
@@ -1958,6 +1974,26 @@ private:
 
         ValidateTransactionAncestors(*target);
 
+        /* Parent transaction tag is needed to avoid the following scenario:
+         *  |------------------------------+-------------------------------+-------------------------------------|
+         *  |          Coordinator         |           Participant         |           Dynamic table             |
+         *  |------------------------------+-------------------------------+-------------------------------------|
+         *  |       Send Abort Child       |                               | Child is present; Parent is present |
+         *  |                              |      Prepare Abort Child      | Child is present; Parent is present |
+         *  |      Commit Abort Child      |                               | Child is present; Parent is present |
+         *  |                              |                               |          Parent is present          |
+         *  |      Send Abort Parent       |                               |          Parent is present          |
+         *  |                              |      Prepare Abort Parent     |          Parent is present          |
+         *  |     Commit Abort Parent      |                               |          Parent is present          |
+         *  |                              |      Commit Abort Parent      |                                     |
+         *  |                              |      Commit Abort Child       |                                     |
+         *  |------------------------------+-------------------------------+-------------------------------------|
+         */
+        if (!target->AncestorIds.empty()) {
+            auto parentId = target->AncestorIds.back();
+            SequoiaTransaction_->AddStrongOrderingTags({ToString(parentId)});
+        }
+
         return CollectDependentAndNestedTransactionsAndFinishThem(std::move(*target));
     }
 
@@ -2172,7 +2208,7 @@ private:
         if (!replicas.empty()) {
             NTransactionServer::NProto::TReqCommitTransaction req;
             ToProto(req.mutable_transaction_id(), TransactionId_);
-            req.set_commit_timestamp(CommitTimestamp_);
+            req.set_commit_timestamp(ToProto(CommitTimestamp_));
             auto transactionActionData = MakeTransactionActionData(req);
 
             for (const auto& replica : replicas) {
@@ -2193,7 +2229,9 @@ private:
  *  1. Lock row in table "transactions";
  *  2. Modify "transaction_replicas" table;
  *  3. Modify Tx coordinator's state;
- *  4. Modify current cell's state.
+ *  4. Modify destination cells' state.
+ *  5. (optionally) Lock row in table "node_id_to_path" if boomerang request is
+ *     specified.
  */
 class TReplicateCypressTransactions
     : public TSequoiaMutation<void, ESequoiaTransactionType::CypressTransactionMirroring>
@@ -2208,6 +2246,7 @@ protected:
         TCellTagList destinationCellTags,
         std::vector<TTransactionId> transactionIds,
         std::unique_ptr<NTransactionServer::NProto::TReqReturnBoomerang> boomerang,
+        NCypressClient::TNodeId sequoiaNodeIdToLock,
         IInvokerPtr invoker,
         TLogger logger)
         : TSequoiaMutation(
@@ -2222,6 +2261,7 @@ protected:
         , TransactionIds_(std::move(transactionIds))
         , DestinationCellTags_(std::move(destinationCellTags))
         , Boomerang_(std::move(boomerang))
+        , SequoiaNodeIdToLock_(sequoiaNodeIdToLock)
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
@@ -2231,6 +2271,20 @@ protected:
     TFuture<void> ApplySequoiaTransaction() override
     {
         YT_ASSERT_INVOKER_AFFINITY(Invoker_);
+
+        if (SequoiaNodeIdToLock_) {
+            // Lock type rationale:
+            // Usually shared lock is taken for late prepare only and 2PC
+            // requires exclusive lock. But boomerangs are executed in commit
+            // actions only so they behaves similar to late prepare. For more
+            // details see TSequoiaSession::ProcessAcquiredCypressLocksInSequoia.
+            SequoiaTransaction_->LockRow(
+                NRecords::TNodeIdToPathKey{
+                    .NodeId = SequoiaNodeIdToLock_,
+                    .TransactionId = NullTransactionId,
+                },
+                ELockType::SharedStrong);
+        }
 
         return SequoiaTransaction_->LookupRows(ToTransactionKeys<NRecords::TTransactionKey>(TransactionIds_))
             .AsUnique().Apply(BIND(&TThis::ReplicateTransactions, MakeStrong(this))
@@ -2244,6 +2298,7 @@ private:
     const std::vector<TTransactionId> TransactionIds_;
     const TCellTagList DestinationCellTags_;
     const std::unique_ptr<NTransactionServer::NProto::TReqReturnBoomerang> Boomerang_;
+    const NCypressClient::TNodeId SequoiaNodeIdToLock_;
 
     TFuture<void> ReplicateTransactions(
         std::vector<std::optional<NRecords::TTransaction>>&& transactions)
@@ -2441,7 +2496,7 @@ TFuture<TSharedRefArray> FinishNonAliveCypressTransaction(
         mutationId,
         retry,
         logger)
-        .AsUnique().Apply(BIND([transactionId] (std::optional<TSharedRefArray>&& response) {
+        .Apply(BIND([transactionId] (const std::optional<TSharedRefArray>& response) {
             if (!response.has_value() || !*response) {
                 return CreateErrorResponseMessage(CreateNoSuchTransactionError(transactionId));
             }
@@ -2452,11 +2507,12 @@ TFuture<TSharedRefArray> FinishNonAliveCypressTransaction(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TFuture<void> ReplicateCypressTransactionsToCell(
+std::pair<TFuture<void>, TCellId> ReplicateCypressTransactionsToCell(
     ISequoiaClientPtr sequoiaClient,
     std::vector<TTransactionId> transactionIds,
     TCellId destinationCellId,
     std::unique_ptr<NTransactionServer::NProto::TReqReturnBoomerang> boomerang,
+    NCypressClient::TNodeId sequoiaNodeIdToLock,
     TCellId cypressTransactionCoordinatorCellId,
     TSequoiaTransactionFeatures features,
     IInvokerPtr invoker,
@@ -2464,25 +2520,29 @@ TFuture<void> ReplicateCypressTransactionsToCell(
 {
     // Fast path.
     if (transactionIds.empty() && !boomerang) {
-        return OKFuture;
+        return {OKFuture, TCellId()};
     }
 
     auto sequoiaTransactionCoordinatorCellId = destinationCellId;
-    if (features.CoordinateCypressTransactionReplicationOnCypressTransactionCoordinator &&
+    if (features.CoordinateCypressTransactionReplicationOnCypressTransactionCoordinator.value_or(false) &&
         cypressTransactionCoordinatorCellId)
     {
         sequoiaTransactionCoordinatorCellId = cypressTransactionCoordinatorCellId;
     }
 
-    return New<TReplicateCypressTransactions>(
-        std::move(sequoiaClient),
+    return {
+        New<TReplicateCypressTransactions>(
+            std::move(sequoiaClient),
+            sequoiaTransactionCoordinatorCellId,
+            TCellTagList{CellTagFromId(destinationCellId)},
+            std::move(transactionIds),
+            std::move(boomerang),
+            sequoiaNodeIdToLock,
+            std::move(invoker),
+            std::move(logger))
+            ->Apply(std::move(features)),
         sequoiaTransactionCoordinatorCellId,
-        TCellTagList{CellTagFromId(destinationCellId)},
-        std::move(transactionIds),
-        std::move(boomerang),
-        std::move(invoker),
-        std::move(logger))
-        ->Apply(std::move(features));
+    };
 }
 
 TFuture<void> ReplicateCypressTransactionToCells(
@@ -2507,6 +2567,7 @@ TFuture<void> ReplicateCypressTransactionToCells(
         std::move(destinationCellTags),
         std::vector{transactionId},
         /*boomerang*/ nullptr,
+        NullObjectId,
         std::move(invoker),
         std::move(logger))
         ->Apply(std::move(features));

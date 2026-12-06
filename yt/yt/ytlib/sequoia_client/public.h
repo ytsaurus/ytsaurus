@@ -27,6 +27,7 @@ DEFINE_ENUM(ESequoiaTransactionType,
     (GroundUpdateQueueFlush)
     (ObjectDestruction)
     (GlobalRefresh)
+    (LocationRefresh)
 );
 
 DEFINE_ENUM(ESequoiaTable,
@@ -58,27 +59,35 @@ DEFINE_ENUM(EGroundUpdateQueue,
 
 namespace NRecords {
 
-struct TAcls;
+#define FOR_EACH_RECORD(record) \
+    record(Acls) \
+    record(PathToNodeId) \
+    record(NodeIdToPath) \
+    record(ChildNode) \
+    record(ChunkReplicas) \
+    record(LocationReplicas) \
+    record(UnapprovedChunkReplicas) \
+    record(Transaction) \
+    record(TransactionDescendant) \
+    record(TransactionReplica) \
+    record(DependentTransaction) \
+    record(DoomedTransaction) \
+    record(NodeFork) \
+    record(PathFork) \
+    record(ChildFork) \
+    record(NodeSnapshot) \
+    record(SequoiaResponseKeeper)
 
-struct TPathToNodeId;
-struct TNodeIdToPath;
-struct TChildNode;
+#define DECLARE_RECORD_AND_KEY(recordName) \
+    struct T##recordName; \
+    struct T##recordName##Key;
 
-struct TChunkReplicas;
-struct TLocationReplicas;
-struct TUnapprovedChunkReplicas;
+FOR_EACH_RECORD(DECLARE_RECORD_AND_KEY)
+#undef DECLARE_RECORD_AND_KEY
+#undef FOR_EACH_RECORD
 
-struct TTransaction;
-struct TTransactionDescendant;
-struct TTransactionReplica;
-struct TDependentTransaction;
-
-struct TNodeFork;
-struct TPathFork;
-struct TChildFork;
-struct TNodeSnapshot;
-
-struct TSequoiaResponseKeeper;
+// Chunk refresh queue has no key.
+struct TChunkRefreshQueue;
 
 } // namespace NRecords
 
@@ -90,12 +99,12 @@ DECLARE_REFCOUNTED_STRUCT(ISequoiaTransaction)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-YT_DEFINE_STRONG_TYPEDEF(TMangledSequoiaPath, TString);
+YT_DEFINE_STRONG_TYPEDEF(TMangledSequoiaPath, std::string);
 //! A canonical absolute path. The canonical path format restricts the YPath grammar,
 //! allowing only a sequence of segments without additional YPath features.
-YT_DEFINE_STRONG_TYPEDEF(TRealPath, TString);
+YT_DEFINE_STRONG_TYPEDEF(TRealPath, std::string);
 
-YT_DEFINE_STRONG_TYPEDEF(TRawYPath, TString);
+YT_DEFINE_STRONG_TYPEDEF(TRawYPath, std::string);
 
 //! The following classes are the wrappers for the canonical path representation.
 template <bool Absolute>
@@ -125,6 +134,14 @@ DEFINE_STRING_SERIALIZABLE_ENUM(EForkKind,
     ((Tombstone)    (1))
     ((Snapshot)     (2))
 );
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TStrongOrderingTags
+{
+    THashSet<std::string> UniversalTags;
+    THashMap<NObjectClient::TCellTag, THashSet<std::string>> CellTagToTags;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 

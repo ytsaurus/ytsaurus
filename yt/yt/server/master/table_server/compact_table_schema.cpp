@@ -3,9 +3,12 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/client/table_client/comparator.h>
+#include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/schema.h>
 
 #include <yt/yt_proto/yt/client/table_chunk_format/proto/chunk_meta.pb.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
 
 namespace NYT::NTableServer {
 
@@ -46,6 +49,9 @@ TCompactTableSchema::TCompactTableSchema(const TTableSchema& schema)
         if (column.MaxInlineHunkSize()) {
             HasHunkColumns_ = true;
         }
+        if (HasAggregateStateType(column.LogicalType())) {
+            HasAggregateStateColumns_ = true;
+        }
     }
 }
 
@@ -71,6 +77,11 @@ bool TCompactTableSchema::IsSorted() const
 bool TCompactTableSchema::HasHunkColumns() const
 {
     return HasHunkColumns_;
+}
+
+bool TCompactTableSchema::HasAggregateStateColumns() const
+{
+    return HasAggregateStateColumns_;
 }
 
 bool TCompactTableSchema::HasNontrivialSchemaModification() const
@@ -112,22 +123,18 @@ TComparator TCompactTableSchema::ToComparator(TCallback<TUUComparerSignature> cg
     return TComparator(SortOrders_, std::move(cgComparator));
 }
 
-void TCompactTableSchema::Save(NCellMaster::TSaveContext& context) const
+void TCompactTableSchema::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
+    PHOENIX_REGISTER_FIELD(1, TableSchema_);
 
-    Save(context, TableSchema_);
+    registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
+        NTableClient::NProto::TTableSchemaExt protoTableSchema;
+        YT_VERIFY(protoTableSchema.ParseFromString(this_->TableSchema_));
+        this_->InitializeFromProto(protoTableSchema);
+    });
 }
 
-void TCompactTableSchema::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-
-    Load(context, TableSchema_);
-    NTableClient::NProto::TTableSchemaExt protoTableSchema;
-    YT_VERIFY(protoTableSchema.ParseFromString(TableSchema_));
-    InitializeFromProto(protoTableSchema);
-}
+PHOENIX_DEFINE_TYPE(TCompactTableSchema);
 
 void TCompactTableSchema::InitializePartial(
     bool empty,
@@ -156,6 +163,9 @@ void TCompactTableSchema::InitializeFromProto(const NTableClient::NProto::TTable
         }
         if (column.has_max_inline_hunk_size()) {
             HasHunkColumns_ = true;
+        }
+        if (HasAggregateStateType(column.logical_type())) {
+            HasAggregateStateColumns_ = true;
         }
     }
 }

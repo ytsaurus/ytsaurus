@@ -95,7 +95,9 @@ public:
             }
 
             builder.AppendChar(TAbsolutePath::Separator);
-            builder.AppendString(tokenizer.GetToken());
+            // NB: ToYPathLiteral escapes non-ASCII bytes to \xNN sequences, so every
+            // TAbsolutePath built here has YPath-literal-escaped components.
+            builder.AppendString(ToYPathLiteral(tokenizer.GetLiteralValue()));
             recordPrefixAndSuffix();
             tokenizer.Advance();
 
@@ -152,9 +154,10 @@ bool ShouldFollowLink(TYPathBuf unresolvedSuffix, bool pathIsAdditional, TString
     // actions leading to data loss. E.g., it's better to remove link instead
     // of table pointed by link.
 
-    YT_LOG_ALERT_IF(pathIsAdditional && method != "Copy",
-        "Attempting to resolve path as additional for an unexpected method (Method: %v)",
-        method);
+    YT_TLOG_ALERT_IF(
+        pathIsAdditional && method != "Copy",
+        "Attempting to resolve path as additional for an unexpected method")
+        .With("Method", method);
 
     if (method == "Copy" && pathIsAdditional) {
         return true;
@@ -177,11 +180,6 @@ bool ShouldFollowLink(TYPathBuf unresolvedSuffix, bool pathIsAdditional, TString
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TForwardToMaster
-{
-    TYPath Path;
-};
-
 struct TResolveHere
 {
         TSequoiaResolveResult Result;
@@ -194,7 +192,7 @@ struct TResolveThere
 };
 
 using TResolveIterationResult = std::variant<
-    TForwardToMaster,
+    TCypressResolveResult,
     TResolveHere,
     TResolveThere,
     TUnreachableSequoiaResolveResult>;
@@ -217,7 +215,7 @@ TResolveIterationResult ResolveByPath(
 
     if (index == std::ssize(nodeIds)) {
         // We haven't found neither link nor scion.
-        return TForwardToMaster{std::move(path)};
+        return TCypressResolveResult{std::move(path)};
     }
 
     TNodeId resolvedId = NullObjectId;
@@ -240,7 +238,7 @@ TResolveIterationResult ResolveByPath(
         if ((nodeType == EObjectType::Scion && StartsWithAmpersand(suffix)) ||
             (nodeType == EObjectType::Link && !ShouldFollowLink(suffix, pathIsAdditional, method)))
         {
-            return TForwardToMaster{std::move(path)};
+            return TCypressResolveResult{std::move(path)};
         }
 
         resolvedParentId = resolvedId;
@@ -285,13 +283,12 @@ TResolveIterationResult ResolveByObjectId(
 
     if (!ShouldBeResolvedInSequoia(rootDesignator)) {
         if (!ShouldFetchPathFromMaster(rootDesignator)) {
-            return TForwardToMaster{std::move(path)};
+            return TCypressResolveResult{std::move(path)};
         }
 
         const auto& pathAttribute = NServer::EInternedAttributeKey::Path.Unintern();
-        auto asyncNodeAttributes = FetchSingleObjectAttributes(
-            session->GetNativeAuthenticatedClient(),
-            TVersionedObjectId{rootDesignator, session->GetCurrentCypressTransactionId()},
+        auto asyncNodeAttributes = session->FetchSingleObjectAttributes(
+            rootDesignator,
             TAttributeFilter({pathAttribute}));
 
         auto nodeAttributes = WaitFor(asyncNodeAttributes)
@@ -299,9 +296,9 @@ TResolveIterationResult ResolveByObjectId(
 
         auto rewrittenPath = nodeAttributes->Get<TYPath>(pathAttribute);
         if (CheckStartsWithObjectIdOrThrow(rewrittenPath)) [[unlikely]] {
-            YT_LOG_ALERT("Failed to rewrite root object path (ObjectId: %v)",
-                rootDesignator);
-            return TForwardToMaster{std::move(path)};
+            YT_TLOG_ALERT("Failed to rewrite root object path")
+                .With("ObjectId", rootDesignator);
+            return TCypressResolveResult{std::move(path)};
         }
 
         rewrittenPath += pathSuffix;
@@ -329,11 +326,16 @@ TResolveIterationResult ResolveByObjectId(
             };
         }
 
+        if (TypeFromId(rootDesignator) == EObjectType::Scion && StartsWithAmpersand(pathSuffix)) {
+            pathSuffix.SkipPrefix("&"_sb);
+        }
+
         if (resolvedNode->IsSnapshot) {
             auto resolvedPath = ResolveByPath(
                 session,
                 method,
-                resolvedNode->Path.Underlying(),
+                // TODO(babenko): think about proper cast
+                TYPath(resolvedNode->Path.Underlying()),
                 pathIsAdditional);
 
             auto* resolveHere = std::get_if<TResolveHere>(&resolvedPath);
@@ -363,7 +365,10 @@ TResolveIterationResult ResolveByObjectId(
     }
 
     if (method == "Exists" || method == "Get") {
-        return TForwardToMaster{std::move(path)};
+        return TCypressResolveResult{
+            .Path = std::move(path),
+            .LookupSequoiaObjectById = IsSequoiaId(rootDesignator),
+        };
     }
 
     // NB: link creation is a bit asynchronous. Link is created at master first
@@ -371,7 +376,7 @@ TResolveIterationResult ResolveByObjectId(
     // want to treat such replication lag as node not existing.
     // TODO(aleksandra-zh): drop when Kulenov's clock will be implemented.
     if (TypeFromId(rootDesignator) == EObjectType::Link) {
-        return TForwardToMaster{std::move(path)};
+        return TCypressResolveResult{std::move(path)};
     }
 
     // NB: since ACL is non-versioned attribute there is no necessarity in
@@ -439,10 +444,8 @@ TMaybeUnreachableResolveResult DoResolvePath(
         auto iterationResult = RunResolveIteration(session, method, std::move(path), pathIsAdditional);
         static_assert(std::variant_size<decltype(iterationResult)>() == 4);
 
-        if (auto* forwardToMaster = std::get_if<TForwardToMaster>(&iterationResult)) {
-            return TCypressResolveResult{
-                .Path = std::move(forwardToMaster->Path),
-            };
+        if (auto* cypressResolveResult = std::get_if<TCypressResolveResult>(&iterationResult)) {
+            return std::move(*cypressResolveResult);
         } else if (auto* resolvedHere = std::get_if<TResolveHere>(&iterationResult)) {
             return std::move(resolvedHere->Result);
         } else if (auto* unreachableResolveResult = std::get_if<TUnreachableSequoiaResolveResult>(&iterationResult)) {
@@ -501,6 +504,13 @@ TMaybeUnreachableResolveResult ResolvePathWithUnreachableResultAllowed(
     TStringBuf method)
 {
     return DoResolvePath(session, path, /*pathIsAdditional*/ false, service, method, /*history*/ nullptr);
+}
+
+TNodeId TryParseTargetObjectId(NYPath::TYPath path)
+{
+    return Visit(GetRootDesignator(path).first,
+        [] (TNodeId id) { return id; },
+        [] (auto) { return NullObjectId; });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

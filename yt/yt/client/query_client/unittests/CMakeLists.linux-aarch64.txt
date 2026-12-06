@@ -31,7 +31,7 @@ target_link_libraries(unittester-client-query-client PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   yt-yt-client
@@ -54,6 +54,7 @@ target_link_options(unittester-client-query-client PRIVATE
 
 target_sources(unittester-client-query-client PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/client/query_client/unittests/query_builder_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/client/query_client/unittests/query_statistics_ut.cpp
 )
 
 

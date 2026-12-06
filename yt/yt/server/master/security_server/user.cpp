@@ -1,11 +1,16 @@
 #include "user.h"
 #include "helpers.h"
+#include "security_manager.h"
 
 #include "yt/yt/server/master/security_server/private.h"
 
 #include <yt/yt/server/lib/security_server/proto/security_manager.pb.h>
 
 #include <yt/yt/server/master/cell_master/serialize.h>
+
+#include <yt/yt/server/lib/hydra/hydra_context.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
 
 #include <yt/yt/core/concurrency/config.h>
 
@@ -280,7 +285,7 @@ TUserQueueSizeLimitsOptionsPtr TSerializableUserQueueSizeLimitsOptions::ToLimits
     const IMulticellManagerPtr& multicellManager) const
 {
     auto result = New<TUserQueueSizeLimitsOptions>();
-    result->SetClusterwide(Clusterwide_);
+    result->SetClusterwide(*Clusterwide_);
     result->SetCellDefault(Default_);
     for (auto [cellTag, limit] : CellNameMapToCellTagMapOrThrow(PerCell_, multicellManager)) {
         result->SetForCell(cellTag, limit);
@@ -391,45 +396,63 @@ TYPath TUser::GetObjectPath() const
     return Format("//sys/users/%v", NYPath::ToYPathLiteral(GetName()));
 }
 
-void TUser::Save(TSaveContext& context) const
+void TUser::TActiveTransactionCountLimitsOverride::RegisterMetadata(auto&& registrar)
 {
-    TSubject::Save(context);
-
-    using NYT::Save;
-    Save(context, Banned_);
-    Save(context, HashedPassword_);
-    Save(context, PasswordSalt_);
-    Save(context, PasswordRevision_);
-    Save(context, *ObjectServiceRequestLimits_);
-    Save(context, Tags_);
-    Save(context, LastSeenTime_);
-    Save(context, PendingRemoval_);
-    TNullableIntrusivePtrSerializer<>::Save(context, ChunkServiceUserRequestWeightThrottlerConfig_);
-    TNullableIntrusivePtrSerializer<>::Save(context, ChunkServiceUserRequestBytesThrottlerConfig_);
+    PHOENIX_REGISTER_FIELD(1, AlertThreshold);
+    PHOENIX_REGISTER_FIELD(2, Limit);
 }
 
-void TUser::Load(TLoadContext& context)
+PHOENIX_DEFINE_TYPE(TUser::TActiveTransactionCountLimitsOverride);
+
+void TUser::RegisterMetadata(auto&& registrar)
 {
-    TSubject::Load(context);
+    registrar.template BaseType<TSubject>();
 
-    using NYT::Load;
-    Load(context, Banned_);
-    Load(context, HashedPassword_);
-    Load(context, PasswordSalt_);
-    Load(context, PasswordRevision_);
-    Load(context, *ObjectServiceRequestLimits_);
-    Load(context, Tags_);
-    Load(context, LastSeenTime_);
-    Load(context, PendingRemoval_);
-    if (context.GetVersion() < NCellMaster::EMasterReign::DropSecondaryIndexCreationPermissionFlags) {
-        Load<bool>(context);
-    }
+    PHOENIX_REGISTER_FIELD(1, Banned_);
+    PHOENIX_REGISTER_FIELD(2, HashedPassword_);
+    PHOENIX_REGISTER_FIELD(3, PasswordSalt_);
+    PHOENIX_REGISTER_FIELD(4, PasswordRevision_);
+    PHOENIX_REGISTER_FIELD(5, ObjectServiceRequestLimits_,
+        .template Serializer<TDerefSerializer<>>());
+    // COMPAT(ivpiskarev)
+    PHOENIX_REGISTER_FIELD(6, ActiveTransactionCountAlertThresholdAndLimitOverride_,
+        .SinceVersion(EMasterReign::AddPerUserActiveTransactionCountLimit));
+    PHOENIX_REGISTER_FIELD(7, Tags_);
+    PHOENIX_REGISTER_FIELD(8, LastSeenTime_);
+    PHOENIX_REGISTER_FIELD(9, PendingRemoval_);
+    PHOENIX_REGISTER_FIELD(10, ChunkServiceUserRequestWeightThrottlerConfig_,
+        .template Serializer<TNullableIntrusivePtrSerializer<>>());
+    PHOENIX_REGISTER_FIELD(11, ChunkServiceUserRequestBytesThrottlerConfig_,
+        .template Serializer<TNullableIntrusivePtrSerializer<>>());
 
-    TNullableIntrusivePtrSerializer<>::Load(context, ChunkServiceUserRequestWeightThrottlerConfig_);
-    TNullableIntrusivePtrSerializer<>::Load(context, ChunkServiceUserRequestBytesThrottlerConfig_);
+    registrar.AfterLoad([] (TThis* this_, auto& context) {
+        if (auto version = context.GetVersion();
+            version < EMasterReign::DefaultUserClusterwideLimitToCellLimit_26_1 ||
+            (version >= EMasterReign::Start_26_2 && version < EMasterReign::DefaultUserClusterwideLimitToCellLimit))
+        {
+            auto fixClusterwideLimit = [] (auto& limitOptions)
+            {
+                // NB: this works both for std::optional<int> and int.
+                auto fixedLimit = std::max(limitOptions.GetClusterwide(), limitOptions.GetCellDefault());
+                for (auto [cellTag, perCellLimit] : limitOptions.PerCell()) {
+                    if (perCellLimit > fixedLimit) {
+                        fixedLimit = perCellLimit;
+                    }
+                }
+                limitOptions.SetClusterwide(fixedLimit);
+            };
 
-    InitializeCounters();
+            const auto& limits = this_->ObjectServiceRequestLimits_;
+            fixClusterwideLimit(*limits->ReadRequestRateLimits);
+            fixClusterwideLimit(*limits->WriteRequestRateLimits);
+            fixClusterwideLimit(*limits->RequestQueueSizeLimits);
+        }
+
+        this_->InitializeCounters();
+    });
 }
+
+PHOENIX_DEFINE_TYPE(TUser);
 
 void TUser::InitializeCounters()
 {

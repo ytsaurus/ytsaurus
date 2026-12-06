@@ -11,6 +11,8 @@
 
 #include <yt/yt/core/logging/log.h>
 
+#include <library/cpp/yt/string/stream.h>
+
 #include <util/stream/mem.h>
 
 namespace NYT::NHydra {
@@ -20,7 +22,7 @@ using namespace NLogging;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-static YT_DEFINE_GLOBAL(const NLogging::TLogger, Logger, "SimpleHydra");
+static YT_DEFINE_LEAKY_GLOBAL(const NLogging::TLogger, Logger, "SimpleHydra");
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -88,6 +90,14 @@ void TSimpleHydraManagerMock::SaveLoad()
     LoadSnapshot(snapshot);
 }
 
+void TSimpleHydraManagerMock::FireStopLeading()
+{
+    WaitFor(BIND(&TSimpleHydraManagerMock::DoFireStopLeading, MakeStrong(this))
+        .AsyncVia(AutomatonInvoker_)
+        .Run())
+        .ThrowOnError();
+}
+
 void TSimpleHydraManagerMock::DoApplyUpTo(int sequenceNumber)
 {
     YT_ASSERT_INVOKER_AFFINITY(AutomatonInvoker_);
@@ -106,9 +116,10 @@ void TSimpleHydraManagerMock::DoApplyUpTo(int sequenceNumber)
             /*randomSeed*/ 0,
             /*prevRandomSeed*/ 0,
             /*sequenceNumber*/ AppliedSequenceNumber_,
+            /*causalTime*/ TCausalTime(0),
             /*stateHash*/ 0,
             /*term*/ 0,
-            /*localHostNameOverride*/ TSharedRef::FromString("<mock-host>"));
+            /*localHostNameOverride*/ "<mock-host>");
 
         {
             TMutationContextGuard mutationContextGuard(&mutationContext);
@@ -128,8 +139,8 @@ TSimpleHydraManagerMock::TSnapshot TSimpleHydraManagerMock::DoSaveSnapshot()
 {
     YT_ASSERT_INVOKER_AFFINITY(AutomatonInvoker_);
 
-    TString snapshotData;
-    TStringOutput output(snapshotData);
+    std::string snapshotData;
+    TStdStringOutput output(snapshotData);
     auto writer = CreateAsyncAdapter(&output);
 
     TFuture<void> future;
@@ -153,7 +164,7 @@ void TSimpleHydraManagerMock::DoLoadSnapshot(const TSnapshot& snapshot)
 {
     YT_ASSERT_INVOKER_AFFINITY(AutomatonInvoker_);
 
-    StopLeading_.Fire();
+    DoFireStopLeading();
 
     Automaton_->Clear();
 
@@ -184,19 +195,26 @@ void TSimpleHydraManagerMock::DoLoadSnapshot(const TSnapshot& snapshot)
         TPhysicalVersion(),
         /*timestamp*/ TInstant::Zero(),
         /*randomSeed*/ 0,
-        /*localHostNameOverride*/ TSharedRef::FromString("<mock-host>"));
+        /*localHostNameOverride*/ "<mock-host>");
     THydraContextGuard guard(&hydraContext);
 
     Automaton_->PrepareState();
+}
+
+void TSimpleHydraManagerMock::DoFireStopLeading()
+{
+    YT_ASSERT_INVOKER_AFFINITY(AutomatonInvoker_);
+
+    StopLeading_.Fire();
 }
 
 TFuture<TMutationResponse> TSimpleHydraManagerMock::CommitMutation(TMutationRequest&& request)
 {
     YT_VERIFY(IsActiveLeader());
 
-    YT_LOG_DEBUG("Committing mutation (SequenceNumber: %v, Type: %v)",
-        MutationRequests_.size(),
-        request.Type);
+    YT_TLOG_DEBUG("Committing mutation")
+        .With("SequenceNumber", MutationRequests_.size())
+        .With("Type", request.Type);
     MutationRequests_.emplace_back(std::move(request));
     auto promise = MutationResponsePromises_.emplace_back(NewPromise<TMutationResponse>());
     return promise;
@@ -242,15 +260,17 @@ TCancelableContextPtr TSimpleHydraManagerMock::GetAutomatonCancelableContext() c
     return CancelableContext;
 }
 
-TFuture<void> TSimpleHydraManagerMock::Reconfigure(TDynamicDistributedHydraManagerConfigPtr /*config*/)
-{
-    // Do nothing.
-    return OKFuture;
-}
+void TSimpleHydraManagerMock::Reconfigure(TDynamicDistributedHydraManagerConfigPtr /*config*/)
+{ }
 
 ELogLevel TSimpleHydraManagerMock::GetMutationHandlerFailureLogLevel(TStringBuf /*mutationType*/) const
 {
     return ELogLevel::Warning;
+}
+
+ELogLevel TSimpleHydraManagerMock::GetUnknownAutomatonPartsLogLevel() const
+{
+    return ELogLevel::Fatal;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

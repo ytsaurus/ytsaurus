@@ -8,6 +8,8 @@
 
 #include <yt/yt/server/lib/misc/config.h>
 
+#include <yt/yt/server/lib/api_service/config.h>
+
 #include <yt/yt/ytlib/api/native/public.h>
 
 #include <yt/yt/ytlib/distributed_throttler/config.h>
@@ -51,6 +53,8 @@ struct TCypressProxyBootstrapConfig
     NDynamicConfig::TDynamicConfigManagerConfigPtr DynamicConfigManager;
 
     TDuration HeartbeatPeriod;
+
+    NRpcProxy::TApiServiceConfigPtr ApiService;
 
     TTestConfigPtr Testing;
 
@@ -112,9 +116,6 @@ struct TObjectServiceDynamicConfig
     // For testing purposes.
     bool EnableFastPathPrerequisiteTransactionCheck;
 
-    // COMPAT(h0pless): remove once cypress proxy throttlers are stable.
-    int RequestRateLimitFactor;
-
     REGISTER_YSON_STRUCT(TObjectServiceDynamicConfig);
 
     static void Register(TRegistrar registrar);
@@ -165,11 +166,21 @@ struct TCypressProxyDynamicConfig
 
     TBanServiceDynamicConfigPtr BanService;
 
+    NRpcProxy::TApiServiceDynamicConfigPtr ApiService;
+
     int ThreadPoolSize;
 
     int DefaultGetResponseSizeLimit;
 
     int SelectSubtreeRowsLimit;
+
+    int DefaultVectorizedSubbatchSize;
+
+    THashMap<ETreeScope, int> VectorizedSubbatchSizeOverrides;
+
+    bool EnableAccessLog;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     constexpr static int DefaultThreadPoolSize = 2;
 

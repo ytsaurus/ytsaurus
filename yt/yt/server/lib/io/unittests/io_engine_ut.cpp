@@ -5,12 +5,23 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
+#include <yt/yt/core/misc/fs.h>
+
 #include <yt/yt/core/utilex/random.h>
 
+#include <yt/yt/server/lib/io/huge_page_manager.h>
 #include <yt/yt/server/lib/io/io_engine.h>
+#include <yt/yt/server/lib/io/job_fair_share_state.h>
+#include <yt/yt/server/lib/io/private.h>
+
+#include <library/cpp/yt/cpu_clock/clock.h>
 
 #include <util/system/fs.h>
 #include <util/system/tempfile.h>
+
+#include <atomic>
+#include <limits>
+#include <optional>
 
 namespace NYT::NIO {
 namespace {
@@ -32,6 +43,422 @@ void WriteFile(const std::string& fileName, TRef data)
 {
     TFile file(fileName, WrOnly | CreateAlways);
     file.Pwrite(data.Begin(), data.Size(), 0);
+}
+
+// Provides an aligned staging blob smaller than the request to verify bounded reuse.
+class TTestHugePageManager
+    : public IHugePageManager
+{
+public:
+    TTestHugePageManager(i64 blobSize, i64 alignment)
+        : BlobSize_(blobSize)
+        , Alignment_(alignment)
+    { }
+
+    TErrorOr<TSharedMutableRef> ReserveHugePageBlob() override
+    {
+        ++ReservationCount_;
+        return TSharedMutableRef::AllocateAligned(
+            BlobSize_,
+            Alignment_,
+            {.InitializeStorage = false},
+            {});
+    }
+
+    int GetUsedHugePageCount() const override
+    {
+        return 0;
+    }
+
+    i64 GetHugePageMemoryLimit() const override
+    {
+        return BlobSize_;
+    }
+
+    i64 GetHugePageBlobSize() const override
+    {
+        return BlobSize_;
+    }
+
+    i64 GetHugePageSize() const override
+    {
+        return Alignment_;
+    }
+
+    bool IsEnabled() const override
+    {
+        return true;
+    }
+
+    void Reconfigure(const THugePageManagerDynamicConfigPtr& /*config*/) override
+    { }
+
+    int GetReservationCount() const
+    {
+        return ReservationCount_.load();
+    }
+
+private:
+    const i64 BlobSize_;
+    const i64 Alignment_;
+
+    std::atomic<int> ReservationCount_ = 0;
+};
+
+DEFINE_REFCOUNTED_TYPE(TTestHugePageManager)
+
+class TIOEngineHugePageTest
+    : public ::testing::TestWithParam<EIOEngineType>
+{ };
+
+TEST_P(TIOEngineHugePageTest, ReusesSmallerBlobForOversizedWrite)
+{
+    constexpr i64 DirectIOBlockSize = 4_KB;
+    auto hugePageManager = New<TTestHugePageManager>(2 * DirectIOBlockSize, DirectIOBlockSize);
+
+    auto config = NYTree::ConvertTo<NYTree::INodePtr>(NYson::TYsonString(TStringBuf("{}")));
+    auto engine = NIO::CreateIOEngine(
+        GetParam(),
+        config,
+        /*locationId*/ "default",
+        /*profiler*/ {},
+        /*logger*/ {},
+        /*fairShareQueue*/ nullptr,
+        /*hugePageManager*/ hugePageManager);
+
+    const i64 blockSize = engine->GetBlockSize();
+    const i64 dataSize = 3 * blockSize + 123;
+    auto storage = GenerateRandomBlob(dataSize + 1);
+    auto data = storage.Slice(1, dataSize + 1);
+    ASSERT_NE(reinterpret_cast<i64>(data.Begin()) % blockSize, 0);
+
+    auto fileName = GenerateRandomFileName("IOEngine");
+    TTempFile tempFile(fileName);
+    auto file = WaitForFast(engine->Open({fileName, RdWr | CreateAlways | DirectAligned}))
+        .ValueOrThrow();
+    ASSERT_TRUE(file->IsOpenForDirectIO());
+
+    auto firstBoundary = blockSize + 17;
+    auto secondBoundary = 2 * blockSize + 31;
+    auto response = WaitForFast(engine->Write({
+        .Handle = file,
+        .Offset = 0,
+        .Buffers = {
+            TSharedRef(),
+            data.Slice(0, firstBoundary),
+            data.Slice(firstBoundary, firstBoundary),
+            data.Slice(firstBoundary, secondBoundary),
+            data.Slice(secondBoundary, data.Size()),
+        },
+        .Flush = true,
+    }))
+        .ValueOrThrow();
+
+    auto paddedSize = AlignUp(dataSize, blockSize);
+    EXPECT_EQ(response.WrittenBytes, paddedSize);
+    EXPECT_EQ(response.IOWriteRequests, 2);
+
+    WaitForFast(engine->FlushFile({file, EFlushFileMode::Data}))
+        .ThrowOnError();
+    file.Reset();
+
+    auto actual = TSharedMutableRef::Allocate(paddedSize);
+    TFile rawFile(fileName, RdOnly);
+    rawFile.Pload(actual.Begin(), actual.Size(), 0);
+
+    auto expected = TSharedMutableRef::Allocate(paddedSize);
+    memcpy(expected.Begin(), data.Begin(), data.Size());
+    memset(expected.Begin() + data.Size(), 0, paddedSize - data.Size());
+    EXPECT_TRUE(TRef::AreBitwiseEqual(actual, expected));
+    EXPECT_EQ(hugePageManager->GetReservationCount(), 1);
+}
+
+TEST_P(TIOEngineHugePageTest, ReusesSmallerBlobForOversizedRead)
+{
+    constexpr i64 DirectIOBlockSize = 4_KB;
+    auto hugePageManager = New<TTestHugePageManager>(2 * DirectIOBlockSize, DirectIOBlockSize);
+    auto config = NYTree::ConvertTo<NYTree::INodePtr>(NYson::TYsonString(TStringBuf(
+        "{min_request_size_to_use_huge_pages = 0;}")));
+    auto engine = NIO::CreateIOEngine(
+        GetParam(),
+        config,
+        /*locationId*/ "default",
+        /*profiler*/ {},
+        /*logger*/ {},
+        /*fairShareQueue*/ nullptr,
+        /*hugePageManager*/ hugePageManager);
+
+    const i64 dataSize = 3 * engine->GetBlockSize();
+    auto data = GenerateRandomBlob(dataSize);
+    auto fileName = GenerateRandomFileName("IOEngine");
+    TTempFile tempFile(fileName);
+    WriteFile(fileName, data);
+
+    auto file = WaitForFast(engine->Open({fileName, RdOnly | DirectAligned}))
+        .ValueOrThrow();
+    ASSERT_TRUE(file->IsOpenForDirectIO());
+
+    auto response = WaitForFast(engine->Read(
+        {{file, 0, dataSize}},
+        EWorkloadCategory::Idle,
+        /*tagCookie*/ {},
+        /*sessionId*/ {},
+        /*useDedicatedAllocations*/ true))
+        .ValueOrThrow();
+
+    ASSERT_EQ(response.OutputBuffers.size(), 1u);
+    EXPECT_TRUE(TRef::AreBitwiseEqual(response.OutputBuffers[0], data));
+    EXPECT_EQ(response.IORequests, 2);
+    EXPECT_EQ(hugePageManager->GetReservationCount(), 1);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TFairShareHierarchicalIOEngineTest, RequestsWithLowerWeightedConsumptionAreProcessedFirst)
+{
+    auto scheduler = CreateFairShareHierarchicalScheduler<std::string>(
+        New<TFairShareHierarchicalSchedulerDynamicConfig>());
+    auto queue = CreateFairShareHierarchicalSlotQueue(scheduler);
+
+    const std::vector<TFairShareHierarchyLevel<std::string>> levels = {
+        {"root", 1.0},
+    };
+    auto higherWeightedConsumptionSlot = queue->EnqueueSlot(/*size*/ 1, /*resources*/ {}, levels)
+        .ValueOrThrow();
+    auto lowerWeightedConsumptionSlot = queue->EnqueueSlot(/*size*/ 1, /*resources*/ {}, levels)
+        .ValueOrThrow();
+
+    const auto compareRequests = [&] (
+        const TFairShareHierarchicalSlotQueueSlotPtr<std::string>& lhs,
+        const TFairShareHierarchicalSlotQueueSlotPtr<std::string>& rhs)
+    {
+        auto getConsumption = [&] (const auto& slot) {
+            return slot == lowerWeightedConsumptionSlot
+                ? TJobIOConsumption{.Consumption = 20, .Weight = 2.0}
+                : TJobIOConsumption{.Consumption = 15, .Weight = 1.0};
+        };
+
+        auto lhsConsumption = getConsumption(lhs);
+        auto rhsConsumption = getConsumption(rhs);
+        return CompareJobIOConsumptions(
+            lhsConsumption.Consumption,
+            lhsConsumption.Weight,
+            rhsConsumption.Consumption,
+            rhsConsumption.Weight);
+    };
+
+    EXPECT_EQ(
+        queue->PeekSlot(
+            {lowerWeightedConsumptionSlot->GetSlotId(), higherWeightedConsumptionSlot->GetSlotId()},
+            compareRequests),
+        lowerWeightedConsumptionSlot);
+}
+
+TEST(TIOFairShareStateTest, KeepsConsumerId)
+{
+    auto consumerId = TGuid::Create();
+    EXPECT_EQ(MakeIOFairShareState(/*ioConsumed*/ 0, /*ioFairShareWeight*/ 1.0, consumerId).value().ConsumerId, consumerId);
+    EXPECT_TRUE(MakeIOFairShareState(/*ioConsumed*/ 0, /*ioFairShareWeight*/ 1.0).value().ConsumerId.IsEmpty());
+}
+
+TEST(TIOFairShareStateTest, SnapshotIsTakenOnCreation)
+{
+    auto before = GetCpuInstant();
+    auto state = MakeIOFairShareState(/*ioConsumed*/ 0, /*ioFairShareWeight*/ 1.0).value();
+    auto after = GetCpuInstant();
+
+    EXPECT_GE(state.SnapshotAt, before);
+    EXPECT_LE(state.SnapshotAt, after);
+}
+
+TEST(TIOFairShareStateTest, MakesOnlyValidState)
+{
+    EXPECT_TRUE(MakeIOFairShareState(0, 1.0));
+    EXPECT_TRUE(MakeIOFairShareState(1, 0.5));
+
+    EXPECT_FALSE(MakeIOFairShareState({}, 1.0));
+    EXPECT_FALSE(MakeIOFairShareState(0, {}));
+    EXPECT_FALSE(MakeIOFairShareState(-1, 1.0));
+    EXPECT_TRUE(MakeIOFairShareState(0, 0.0));
+    EXPECT_FALSE(MakeIOFairShareState(0, -1.0));
+    EXPECT_FALSE(MakeIOFairShareState(0, std::numeric_limits<double>::quiet_NaN()));
+    EXPECT_FALSE(MakeIOFairShareState(0, std::numeric_limits<double>::infinity()));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TJobFairShareIOEngineTest, SlicedReadOfOneJobIsServed)
+{
+    constexpr i64 DataSize = 64_KB;
+    constexpr auto Timeout = TDuration::Seconds(30);
+
+    auto data = GenerateRandomBlob(DataSize);
+    auto fileName = GenerateRandomFileName("IOEngine");
+    TTempFile tempFile{TString(fileName)};
+    WriteFile(fileName, data);
+
+    auto scheduler = CreateFairShareHierarchicalScheduler<std::string>(
+        New<TFairShareHierarchicalSchedulerDynamicConfig>());
+    auto queue = CreateFairShareHierarchicalSlotQueue(scheduler);
+    auto config = NYTree::ConvertTo<NYTree::INodePtr>(NYson::TYsonString(TStringBuf(
+        "{enable_request_weighting = %true; fair_share_thread_count = 1; "
+        "enable_slicing = %true; desired_request_size = 4096; min_request_size = 4096;}")));
+    auto engine = CreateIOEngine(
+        EIOEngineType::FairShareHierarchical,
+        config,
+        /*locationId*/ "default",
+        /*profiler*/ {},
+        /*logger*/ {},
+        queue,
+        /*hugePageManager*/ nullptr);
+    auto file = WaitForFast(engine->Open({fileName, RdOnly}).WithTimeout(Timeout))
+        .ValueOrThrow();
+
+    const std::vector<TFairShareHierarchyLevel<std::string>> levels = {
+        {"root", 1.0},
+    };
+    auto slot = queue->EnqueueSlot(DataSize, /*resources*/ {}, levels)
+        .ValueOrThrow();
+    auto responseOrError = WaitForFast(engine->Read(
+        {{
+            .Handle = file,
+            .Offset = 0,
+            .Size = DataSize,
+            .FairShareSlotId = slot->GetSlotId(),
+            .FairShareState = TIOFairShareState{
+                .IOConsumed = 0,
+                .IOFairShareWeight = 1.0,
+                .ConsumerId = TGuid::Create(),
+                .SnapshotAt = GetCpuInstant(),
+            },
+        }},
+        EWorkloadCategory::UserBatch,
+        /*tagCookie*/ {},
+        /*sessionId*/ {},
+        /*useDedicatedAllocations*/ false)
+        .WithTimeout(Timeout));
+    queue->DequeueSlot(slot);
+
+    auto response = responseOrError.ValueOrThrow();
+    ASSERT_EQ(response.OutputBuffers.size(), 1u);
+    EXPECT_TRUE(TRef::AreBitwiseEqual(response.OutputBuffers[0], data));
+    EXPECT_GT(response.IORequests, 1);
+}
+
+TEST(TJobFairShareIOEngineTest, ReleasesQueuedPrivateStatesOnCancellationAndDispatch)
+{
+    constexpr auto Timeout = TDuration::Seconds(30);
+    auto scheduler = CreateFairShareHierarchicalScheduler<std::string>(
+        New<TFairShareHierarchicalSchedulerDynamicConfig>());
+    auto queue = CreateFairShareHierarchicalSlotQueue(scheduler);
+    auto config = NYTree::ConvertTo<NYTree::INodePtr>(NYson::TYsonString(TStringBuf(
+        "{fair_share_thread_count = 1; job_fair_share_window = 5000;}")));
+    auto engine = CreateIOEngine(
+        EIOEngineType::FairShareHierarchical,
+        config,
+        /*locationId*/ "default",
+        /*profiler*/ {},
+        /*logger*/ {},
+        queue,
+        /*hugePageManager*/ nullptr);
+
+    auto fileName = GenerateRandomFileName("IOEngine");
+    TTempFile tempFile{TString(fileName)};
+    auto file = WaitForFast(engine->Open({fileName, RdWr | CreateAlways}).WithTimeout(Timeout))
+        .ValueOrThrow();
+    auto slot = queue->CreateSlot(/*size*/ 1, /*resources*/ {}, {{"root", 1.0}});
+    TFlushFileRequest request{
+        .Handle = file,
+        .Mode = EFlushFileMode::Data,
+        .FairShareSlotId = slot->GetSlotId(),
+        .FairShareState = MakeIOFairShareState(/*ioConsumed*/ 0, /*ioFairShareWeight*/ 1.0),
+    };
+    auto canceledFlush = engine->FlushFile(request);
+    auto remainingFlush = engine->FlushFile(request);
+    auto initialWindow = DurationToCpuDuration(TDuration::Seconds(5));
+    EXPECT_THAT(
+        GetJobStateSnapshotForTesting(engine).QueuedPrivateJobWindows,
+        ::testing::ElementsAre(initialWindow, initialWindow));
+
+    engine->Reconfigure(NYTree::ConvertTo<NYTree::INodePtr>(NYson::TYsonString(TStringBuf(
+        "{job_fair_share_window = 2000;}"))));
+    auto updatedWindow = DurationToCpuDuration(TDuration::Seconds(2));
+    EXPECT_THAT(
+        GetJobStateSnapshotForTesting(engine).QueuedPrivateJobWindows,
+        ::testing::ElementsAre(updatedWindow, updatedWindow));
+
+    EXPECT_TRUE(canceledFlush.Cancel(TError("Cancel queued flush")));
+    WaitForPredicate([&] {
+        return GetJobStateSnapshotForTesting(engine).JobStateCount == 1;
+    });
+
+    queue->EnqueueSlot(slot)
+        .ThrowOnError();
+    auto result = WaitForFast(remainingFlush.WithTimeout(Timeout));
+    queue->DequeueSlot(slot);
+    result.ThrowOnError();
+    EXPECT_EQ(GetJobStateSnapshotForTesting(engine).JobStateCount, 0);
+}
+
+TEST(TJobFairShareIOEngineTest, IdleEngineReleasesExpiredJobState)
+{
+    constexpr i64 DataSize = 4_KB;
+    constexpr auto Timeout = TDuration::Seconds(30);
+
+    auto data = GenerateRandomBlob(DataSize);
+    auto fileName = GenerateRandomFileName("IOEngine");
+    TTempFile tempFile{TString(fileName)};
+    WriteFile(fileName, data);
+
+    auto scheduler = CreateFairShareHierarchicalScheduler<std::string>(
+        New<TFairShareHierarchicalSchedulerDynamicConfig>());
+    auto queue = CreateFairShareHierarchicalSlotQueue(scheduler);
+    auto config = NYTree::ConvertTo<NYTree::INodePtr>(NYson::TYsonString(TStringBuf(
+        "{enable_request_weighting = %true; fair_share_thread_count = 1; job_fair_share_window = 2000;}")));
+    auto engine = CreateIOEngine(
+        EIOEngineType::FairShareHierarchical,
+        config,
+        /*locationId*/ "default",
+        /*profiler*/ {},
+        /*logger*/ {},
+        queue,
+        /*hugePageManager*/ nullptr);
+    auto file = WaitForFast(engine->Open({fileName, RdOnly}).WithTimeout(Timeout))
+        .ValueOrThrow();
+
+    const std::vector<TFairShareHierarchyLevel<std::string>> levels = {
+        {"root", 1.0},
+    };
+    auto slot = queue->CreateSlot(DataSize, /*resources*/ {}, levels);
+    auto readFuture = engine->Read(
+        {{
+            .Handle = file,
+            .Offset = 0,
+            .Size = DataSize,
+            .FairShareSlotId = slot->GetSlotId(),
+            .FairShareState = TIOFairShareState{
+                .IOConsumed = 0,
+                .IOFairShareWeight = 1.0,
+                .ConsumerId = TGuid::Create(),
+                .SnapshotAt = GetCpuInstant(),
+            },
+        }},
+        EWorkloadCategory::UserBatch,
+        /*tagCookie*/ {},
+        /*sessionId*/ {},
+        /*useDedicatedAllocations*/ false);
+
+    EXPECT_EQ(GetJobStateSnapshotForTesting(engine).JobStateCount, 1);
+    queue->EnqueueSlot(slot)
+        .ThrowOnError();
+
+    auto responseOrError = WaitForFast(readFuture.WithTimeout(Timeout));
+    queue->DequeueSlot(slot);
+    responseOrError.ThrowOnError();
+
+    WaitForPredicate([&] {
+        return GetJobStateSnapshotForTesting(engine).JobStateCount == 0;
+    });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -352,7 +779,7 @@ TEST_P(TIOEngineTest, ChangeDynamicConfig)
         {
             uring_thread_count = %v;
             read_thread_count = %v;
-            enable_slicing = %v;
+            enable_slicing = %lv;
             simulated_max_bytes_per_write = 512;
         })";
 
@@ -533,6 +960,41 @@ TEST_P(TIOEngineTest, DirectIOUnalignedRandomized)
     }
 }
 
+TEST_P(TIOEngineTest, CoalescesRangesWithinOneRead)
+{
+    auto type = GetIOEngineType();
+    if ((type != EIOEngineType::ThreadPool &&
+        type != EIOEngineType::FairShareThreadPool &&
+        type != EIOEngineType::FairShareHierarchical) ||
+        UseDedicatedAllocations())
+    {
+        GTEST_SKIP();
+    }
+
+    auto engine = CreateIOEngine();
+    auto fileName = GenerateRandomFileName("IOEngine");
+    TTempFile tempFile(fileName);
+
+    auto data = GenerateRandomBlob(16);
+    WriteFile(fileName, data);
+
+    auto file = WaitForFast(engine->Open({fileName, RdOnly}))
+        .ValueOrThrow();
+    auto response = WaitForFast(engine->Read({
+        {.Handle = file, .Offset = 8, .Size = 8},
+        {.Handle = file, .Offset = 0, .Size = 8},
+        {.Handle = file, .Offset = 4, .Size = 8},
+    }, EWorkloadCategory::Idle, {}))
+        .ValueOrThrow();
+
+    EXPECT_EQ(response.IORequests, 1);
+    EXPECT_EQ(response.PaddedBytes, 3 * static_cast<i64>(GetPageSize()));
+    ASSERT_EQ(response.OutputBuffers.size(), 3UL);
+    EXPECT_TRUE(TRef::AreBitwiseEqual(response.OutputBuffers[0], data.Slice(8, 16)));
+    EXPECT_TRUE(TRef::AreBitwiseEqual(response.OutputBuffers[1], data.Slice(0, 8)));
+    EXPECT_TRUE(TRef::AreBitwiseEqual(response.OutputBuffers[2], data.Slice(4, 12)));
+}
+
 const char DefaultConfig[] =
     "{"
     "}";
@@ -540,6 +1002,7 @@ const char DefaultConfig[] =
 const char CustomConfig[] =
     "{"
     "    max_bytes_per_read = 4099;"
+    "    max_bytes_per_write = 4099;"
     "    simulated_max_bytes_per_read = 4096;"
     "    simulated_max_bytes_per_write = 4096;"
     "    large_unaligned_direct_io_read_size = 16384;"
@@ -550,30 +1013,31 @@ const char CustomConfig[] =
 bool AllocatorBehaviourCollocate(false);
 bool AllocatorBehaviourSeparate(true);
 
+const auto IOEngineTestParams = ::testing::Values(
+    std::tuple(EIOEngineType::ThreadPool, DefaultConfig, AllocatorBehaviourCollocate),
+    std::tuple(EIOEngineType::ThreadPool, CustomConfig, AllocatorBehaviourCollocate),
+    std::tuple(EIOEngineType::ThreadPool, DefaultConfig, AllocatorBehaviourSeparate),
+
+    std::tuple(EIOEngineType::FairShareThreadPool, DefaultConfig, AllocatorBehaviourCollocate),
+    std::tuple(EIOEngineType::FairShareThreadPool, CustomConfig, AllocatorBehaviourCollocate),
+    std::tuple(EIOEngineType::FairShareThreadPool, DefaultConfig, AllocatorBehaviourSeparate),
+
+    std::tuple(EIOEngineType::FairShareHierarchical, DefaultConfig, AllocatorBehaviourCollocate),
+    std::tuple(EIOEngineType::FairShareHierarchical, CustomConfig, AllocatorBehaviourCollocate),
+    std::tuple(EIOEngineType::FairShareHierarchical, DefaultConfig, AllocatorBehaviourSeparate),
+
+    std::tuple(EIOEngineType::Uring, DefaultConfig, AllocatorBehaviourCollocate),
+    std::tuple(EIOEngineType::Uring, CustomConfig, AllocatorBehaviourCollocate),
+    std::tuple(EIOEngineType::Uring, DefaultConfig, AllocatorBehaviourSeparate),
+
+    std::tuple(EIOEngineType::FairShareUring, DefaultConfig, AllocatorBehaviourCollocate),
+    std::tuple(EIOEngineType::FairShareUring, CustomConfig, AllocatorBehaviourCollocate),
+    std::tuple(EIOEngineType::FairShareUring, DefaultConfig, AllocatorBehaviourSeparate));
+
 INSTANTIATE_TEST_SUITE_P(
     TIOEngineTest,
     TIOEngineTest,
-    ::testing::Values(
-        std::tuple(EIOEngineType::ThreadPool, DefaultConfig, AllocatorBehaviourCollocate),
-        std::tuple(EIOEngineType::ThreadPool, CustomConfig, AllocatorBehaviourCollocate),
-        std::tuple(EIOEngineType::ThreadPool, DefaultConfig, AllocatorBehaviourSeparate),
-
-        std::tuple(EIOEngineType::FairShareThreadPool, DefaultConfig, AllocatorBehaviourCollocate),
-        std::tuple(EIOEngineType::FairShareThreadPool, CustomConfig, AllocatorBehaviourCollocate),
-        std::tuple(EIOEngineType::FairShareThreadPool, DefaultConfig, AllocatorBehaviourSeparate),
-
-        std::tuple(EIOEngineType::FairShareHierarchical, DefaultConfig, AllocatorBehaviourCollocate),
-        std::tuple(EIOEngineType::FairShareHierarchical, CustomConfig, AllocatorBehaviourCollocate),
-        std::tuple(EIOEngineType::FairShareHierarchical, DefaultConfig, AllocatorBehaviourSeparate),
-
-        std::tuple(EIOEngineType::Uring, DefaultConfig, AllocatorBehaviourCollocate),
-        std::tuple(EIOEngineType::Uring, CustomConfig, AllocatorBehaviourCollocate),
-        std::tuple(EIOEngineType::Uring, DefaultConfig, AllocatorBehaviourSeparate),
-
-        std::tuple(EIOEngineType::FairShareUring, DefaultConfig, AllocatorBehaviourCollocate),
-        std::tuple(EIOEngineType::FairShareUring, CustomConfig, AllocatorBehaviourCollocate),
-        std::tuple(EIOEngineType::FairShareUring, DefaultConfig, AllocatorBehaviourSeparate))
-);
+    IOEngineTestParams);
 
 TEST_P(TIOEngineTest, Lock)
 {
@@ -628,6 +1092,132 @@ TEST_P(TIOEngineTest, Lock)
     }))
         .ThrowOnError();
 }
+
+class TIOEngineDirectIOWriteTest
+    : public TIOEngineTest
+{
+protected:
+    void WriteAndUpdateExpected(
+        const IIOEnginePtr& engine,
+        const TSharedMutableRef& expected,
+        const TIOEngineHandlePtr& handle,
+        i64 offset,
+        TSharedMutableRef buffer)
+    {
+        auto size = std::ssize(buffer);
+        auto paddedSize = AlignUp(size, engine->GetBlockSize());
+        auto paddedEnd = std::min<i64>(expected.Size(), offset + paddedSize);
+        std::copy(buffer.Begin(), buffer.End(), expected.Begin() + offset);
+        std::fill(expected.Begin() + offset + size, expected.Begin() + paddedEnd, 0);
+        WaitForFast(engine->Write({
+            .Handle = handle,
+            .Offset = offset,
+            .Buffers = {std::move(buffer)},
+            .Flush = true,
+        }))
+            .ThrowOnError();
+    }
+
+    auto CreateFilledBuffer(i64 bufferSize, char symbol, std::optional<i64> alignment = {})
+    {
+        auto res = alignment
+            ? TSharedMutableRef::AllocateAligned(bufferSize, *alignment, {.InitializeStorage = false}, {})
+            : TSharedMutableRef::Allocate(bufferSize);
+        std::fill(res.Begin(), res.End(), symbol);
+        return res;
+    }
+
+    auto ReadFile(const std::string& fileName, i64 fileSize)
+    {
+        auto data = TSharedMutableRef::Allocate(fileSize);
+        TFile rawFile(fileName, RdOnly);
+        rawFile.Pload(data.Begin(), data.Size(), 0);
+        return data;
+    }
+};
+
+TEST_P(TIOEngineDirectIOWriteTest, WriteWithUnalignedOffset)
+{
+    auto engine = CreateIOEngine();
+
+    const i64 blockSize = engine->GetBlockSize();
+    const i64 fileSize = 5 * blockSize;
+
+    auto fileName = GenerateRandomFileName("IOEngine");
+    TTempFile tempFile(fileName);
+
+    auto initialData = TSharedMutableRef::Allocate(fileSize);
+    std::fill(initialData.Begin(), initialData.End(), 'A');
+    WriteFile(fileName, initialData);
+
+    auto file = WaitForFast(engine->Open({
+        fileName,
+        RdWr | DirectAligned,
+    }))
+        .ValueOrThrow();
+
+    ASSERT_TRUE(file->IsOpenForDirectIO());
+    EXPECT_THROW({
+        WaitForFast(engine->Write({
+            .Handle = file,
+            .Offset = blockSize + 1,
+            .Buffers = {CreateFilledBuffer(blockSize, 'B', blockSize)},
+            .Flush = true,
+        }))
+            .ThrowOnError();
+    }, TErrorException);
+}
+
+TEST_P(TIOEngineDirectIOWriteTest, WriteWithUnalignedBufferAndSize)
+{
+    auto engine = CreateIOEngine();
+
+    const i64 blockSize = engine->GetBlockSize();
+    const i64 fileSize = 5 * blockSize;
+
+    auto fileName = GenerateRandomFileName("IOEngine");
+    TTempFile tempFile(fileName);
+
+    auto initialData = TSharedMutableRef::Allocate(fileSize);
+    std::fill(initialData.Begin(), initialData.End(), 'A');
+    WriteFile(fileName, initialData);
+
+    auto file = WaitForFast(engine->Open({
+        fileName,
+        RdWr | DirectAligned,
+    }))
+        .ValueOrThrow();
+
+    ASSERT_TRUE(file->IsOpenForDirectIO());
+    auto unalignedBuffer = CreateFilledBuffer(blockSize + 1, 'B', blockSize).Slice(1, blockSize + 1);
+    ASSERT_NE(reinterpret_cast<i64>(unalignedBuffer.Begin()) % blockSize, 0);
+    ASSERT_NO_THROW(WriteAndUpdateExpected(engine, initialData, file, blockSize, std::move(unalignedBuffer)));
+
+    ASSERT_NO_THROW(WriteAndUpdateExpected(engine, initialData, file, blockSize * 3, CreateFilledBuffer(blockSize + 1, 'C', blockSize)));
+
+    WaitForFast(engine->FlushFile({
+        file,
+        EFlushFileMode::Data,
+    }))
+        .ThrowOnError();
+
+    file.Reset();
+
+    EXPECT_TRUE(TRef::AreBitwiseEqual(ReadFile(fileName, fileSize), initialData));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TIOEngineHugePageTest,
+    TIOEngineHugePageTest,
+    ::testing::Values(
+        EIOEngineType::ThreadPool,
+        EIOEngineType::FairShareThreadPool,
+        EIOEngineType::FairShareHierarchical));
+
+INSTANTIATE_TEST_SUITE_P(
+    TIOEngineDirectIOWriteTest,
+    TIOEngineDirectIOWriteTest,
+    IOEngineTestParams);
 
 ////////////////////////////////////////////////////////////////////////////////
 

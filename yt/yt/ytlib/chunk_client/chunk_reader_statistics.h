@@ -4,7 +4,7 @@
 
 #include <yt/yt/ytlib/chunk_client/proto/chunk_reader_statistics.pb.h>
 
-#include <yt/yt/ytlib/table_client/timing_statistics.h>
+#include <yt/yt/client/chunk_client/timing_statistics.h>
 
 #include <yt/yt/core/profiling/public.h>
 
@@ -25,6 +25,8 @@ struct TChunkReaderStatistics
     std::atomic<i64> MetaBytesReadFromDisk = 0;
     std::atomic<i64> MetaBytesTransmitted = 0;
     std::atomic<i64> MetaIORequests = 0;
+    //! Bytes read from disk on locations with I/O fair share enabled.
+    std::atomic<i64> IOConsumed = 0;
     // COMPAT(babenko): drop
     std::atomic<i64> OmittedSuspiciousNodeCount = 0;
 
@@ -86,7 +88,7 @@ void DumpChunkReaderStatistics(
 void DumpTimingStatistics(
     TStatistics* jobStatistics,
     const NStatisticPath::TStatisticPath& path,
-    const NTableClient::TTimingStatistics& timingStatistics);
+    const TTimingStatistics& timingStatistics);
 
 ////////////////////////////////////////////////////////////////////////////////
 

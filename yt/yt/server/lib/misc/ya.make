@@ -7,6 +7,7 @@ SRCS(
     archive_reporter.cpp
     cluster_throttlers_config.cpp
     config.cpp
+    versioned_blob_storage.cpp
     disk_health_checker.cpp
     estimate_size_helpers.cpp
     fork_executor.cpp
@@ -24,6 +25,7 @@ SRCS(
 
 PEERDIR(
     yt/yt/core
+    yt/yt/core/https
     yt/yt/ytlib
     yt/yt/ytlib/distributed_throttler
     yt/yt/library/coredumper
@@ -31,6 +33,8 @@ PEERDIR(
     yt/yt/library/tcmalloc
     yt/yt/library/ytprof
     yt/yt/library/ytprof/allocation_tag_profiler
+    yt/yt/server/lib/job_agent
+    library/cpp/digest/crc32c
 )
 
 IF(OS_LINUX)

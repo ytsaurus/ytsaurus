@@ -16,6 +16,8 @@
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/client/tablet_client/public.h>
+
 #include <library/cpp/iterator/zip.h>
 
 namespace NYT::NCypressProxy {
@@ -58,6 +60,7 @@ struct TSequoiaTransactionActionSequencer
         HANDLE_ACTION_TYPE(TReqSetNode, 800)
         HANDLE_ACTION_TYPE(TReqMultisetAttributes, 900)
         HANDLE_ACTION_TYPE(TReqRemoveNodeAttribute, 1000)
+        HANDLE_ACTION_TYPE(TReqExplicitlyLockNode, 1100)
         HANDLE_ACTION_TYPE(TReqImplicitlyLockNode, 1100)
 
         #undef HANDLE_ACTION_TYPE
@@ -79,6 +82,21 @@ static const TSequoiaTransactionOptions SequoiaTransactionOptionsTemplate = {
     .SequenceTabletCommitSessions = true,
 };
 
+TErrorOr<std::vector<NRecords::TPathToNodeId>> WrapSelectSubtreeError(
+    const TAbsolutePath& rootPath,
+    TErrorOr<std::vector<NRecords::TPathToNodeId>>&& result)
+{
+    if (result.IsOK() || !result.FindMatching(NTabletClient::EErrorCode::QueryOutputRowCountLimitExceeded)) {
+        return std::move(result);
+    }
+
+    return TError(
+        NSequoiaClient::EErrorCode::SequoiaSubtreeTooLarge,
+        "Sequoia subtree %v is too large to process in a single request",
+        rootPath)
+        .With(TError(std::move(result)));
+}
+
 } // namespace
 
 TFuture<ISequoiaTransactionPtr> StartCypressProxyTransaction(
@@ -91,6 +109,7 @@ TFuture<ISequoiaTransactionPtr> StartCypressProxyTransaction(
     auto sequoiaTransactionOptions = SequoiaTransactionOptionsTemplate;
     sequoiaTransactionOptions.CypressPrerequisiteTransactionIds = cypressPrerequisiteTransactionIds;
     sequoiaTransactionOptions.Features = features;
+    sequoiaTransactionOptions.RetrySequoiaRetriableErrors = false;
     return sequoiaClient->StartTransaction(type, options, std::move(sequoiaTransactionOptions));
 }
 
@@ -107,7 +126,7 @@ TFuture<std::vector<NRecords::TPathToNodeId>> SelectSubtree(
     // transaction.
     YT_VERIFY(!cypressTransactionIds.Empty());
     auto mangledPath = rootPath.ToMangledSequoiaPath();
-    auto whereConjuncts = std::vector<TString>{
+    auto whereConjuncts = std::vector<std::string>{
         Format("is_prefix(%Qv, path)", mangledPath),
         BuildMultipleTransactionSelectCondition(cypressTransactionIds),
     };
@@ -119,7 +138,9 @@ TFuture<std::vector<NRecords::TPathToNodeId>> SelectSubtree(
         .WhereConjuncts = std::move(whereConjuncts),
         .OrderBy = {"path"},
         .Limit = limit,
-    });
+    })
+        .AsUnique()
+        .Apply(BIND(&WrapSelectSubtreeError, rootPath));
 }
 
 TNodeId CreateIntermediateMapNodes(

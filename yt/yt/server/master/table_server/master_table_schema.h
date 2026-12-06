@@ -12,7 +12,7 @@
 
 #include <library/cpp/yt/compact_containers/compact_flat_map.h>
 
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
 
 namespace NYT::NTableServer {
 
@@ -49,9 +49,6 @@ public:
     //! Constructs an imported master table schema object.
     TMasterTableSchema(TMasterTableSchemaId id, TCompactTableSchemaPtr);
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
-
     const TCompactTableSchemaPtr& AsCompactTableSchema(bool crashOnZombie = true) const;
 
     //! Increases the number of times this schema is referenced by #account by #delta.
@@ -82,7 +79,7 @@ private:
     TCompactTableSchemaPtr CompactTableSchema_;
 
     mutable TFuture<NYson::TYsonString> MemoizedYson_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, MemoizedYsonLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, MemoizedYsonLock_);
 
     TNativeTableSchemaToObjectMapIterator GetNativeTableSchemaToObjectMapIterator() const;
     void SetNativeTableSchemaToObjectMapIterator(TNativeTableSchemaToObjectMapIterator it);
@@ -93,6 +90,8 @@ private:
 
     //! Decrements export ref counter.
     void UnexportRef(NObjectClient::TCellTag cellTag, int decreaseBy = 1);
+
+    PHOENIX_DECLARE_TYPE(TMasterTableSchema, 0xea796466);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TMasterTableSchema)

@@ -37,7 +37,7 @@ target_link_libraries(resource_usage_roren PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   yt_proto-yt-formats
   cpp-roren-interface
   cpp-roren-yt

@@ -122,6 +122,9 @@ message TReqAcceptMutations
 
     optional TSnapshoRequest snapshot_request = 6;
 
+    // Highest logged sequence number received from this follower in the current epoch.
+    optional int64 acknowledged_sequence_number = 7;
+
     // Records data is passed via attachments.
 }
 
@@ -164,11 +167,14 @@ message TReqCommitMutation
     optional NYT.NProto.TGuid mutation_id = 2;
     optional bool retry = 3 [default = false];
     optional int32 reign = 4 [default = 0];
+    optional uint64 causal_dependency = 5;
     // Request data is passed via attachment.
 }
 
 message TRspCommitMutation
 {
+    optional int64 ground_update_queue_sequence_number = 1;
+
     // Response data is passed via attachments.
 }
 
@@ -203,6 +209,16 @@ message TReqReportMutationsStateHashes
 }
 
 message TRspReportMutationsStateHashes
+{ }
+
+////////////////////////////////////////////////////////////////////////////////
+
+message TReqDiscombobulate
+{
+    required int64 sequence_number = 1;
+}
+
+message TRspDiscombobulate
 { }
 
 ////////////////////////////////////////////////////////////////////////////////

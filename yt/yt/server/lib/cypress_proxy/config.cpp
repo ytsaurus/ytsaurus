@@ -38,6 +38,9 @@ void TCypressProxyBootstrapConfig::Register(TRegistrar registrar)
     registrar.Parameter("heartbeat_period", &TThis::HeartbeatPeriod)
         .Default(TDuration::Seconds(15));
 
+    registrar.Parameter("api_service", &TThis::ApiService)
+        .DefaultNew();
+
     registrar.Parameter("testing", &TThis::Testing)
         .DefaultNew();
 }
@@ -70,9 +73,6 @@ void TObjectServiceDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("enable_fast_path_prerequisite_transaction_check", &TThis::EnableFastPathPrerequisiteTransactionCheck)
         .Default(true);
-
-    registrar.Parameter("request_rate_limit_factor", &TThis::RequestRateLimitFactor)
-        .Default(10);
 
     registrar.Postprocessor([] (TThis* config) {
         THROW_ERROR_EXCEPTION_IF(
@@ -132,6 +132,8 @@ void TCypressProxyDynamicConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("ban_service", &TThis::BanService)
         .DefaultNew();
+    registrar.Parameter("api_service", &TThis::ApiService)
+        .DefaultNew();
     registrar.Parameter("thread_pool_size", &TThis::ThreadPoolSize)
         .Default(DefaultThreadPoolSize);
     registrar.Parameter("default_get_response_size_limit", &TThis::DefaultGetResponseSizeLimit)
@@ -139,6 +141,14 @@ void TCypressProxyDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("select_subtree_rows_limit", &TThis::SelectSubtreeRowsLimit)
        .GreaterThanOrEqual(100)
        .Default(1'000'000);
+    registrar.Parameter("default_vectorized_subbatch_size", &TThis::DefaultVectorizedSubbatchSize)
+        .Default(100);
+    registrar.Parameter("vectorized_subbatch_size_overrides", &TThis::VectorizedSubbatchSizeOverrides)
+        .Default();
+    registrar.Parameter("enable_access_log", &TThis::EnableAccessLog)
+        .Default(false);
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

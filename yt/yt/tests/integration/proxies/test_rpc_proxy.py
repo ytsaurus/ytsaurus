@@ -1,3 +1,4 @@
+from .access_log_base import DynamicTableAccessLogBase, make_access_log_rule_and_writer
 from .proxy_format_config import _TestProxyFormatConfigBase
 
 from yt_env_setup import YTEnvSetup, Restarter, RPC_PROXIES_SERVICE, is_asan_build
@@ -13,7 +14,7 @@ from yt_commands import (
     map_reduce, sort, dump_job_context, sync_create_cells,
     sync_mount_table, sync_unmount_table, update_op_parameters, set_node_banned,
     set_account_disk_space_limit, create_dynamic_table, execute_command, Operation, raises_yt_error,
-    issue_token, discover_proxies)
+    issue_token, discover_proxies, get_driver, create_table_replica, sync_enable_table_replica)
 
 from yt_helpers import write_log_barrier, read_structured_log, read_structured_log_single_entry, profiler_factory
 
@@ -186,7 +187,6 @@ class RpcProxyAccessCheckerTestBase(YTEnvSetup):
         wait(lambda: not check_access("u"))
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyAccessChecker(RpcProxyAccessCheckerTestBase):
     ENABLE_MULTIDAEMON = True
 
@@ -200,7 +200,6 @@ class TestRpcProxyAccessChecker(RpcProxyAccessCheckerTestBase):
         set(f"//sys/rpc_proxy_roles/{role}/@acl", acl)
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyAccessCheckerWithAco(RpcProxyAccessCheckerTestBase):
     ENABLE_MULTIDAEMON = True
 
@@ -222,7 +221,6 @@ class TestRpcProxyAccessCheckerWithAco(RpcProxyAccessCheckerTestBase):
         set(f"//sys/access_control_object_namespaces/rpc_proxy_roles/{role}/principal/@acl", acl)
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyStructuredLogging(YTEnvSetup):
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
@@ -338,7 +336,7 @@ class TestRpcProxyStructuredLogging(YTEnvSetup):
 
         query = "* from [//path/to/table]"
         user_tag = "example_user"
-        with raises_yt_error(yt_error_codes.ResolveErrorCode):
+        with raises_yt_error(code=yt_error_codes.ResolveErrorCode):
             select_rows(query, user_tag=user_tag)
 
         b2 = self._write_log_barrier()
@@ -365,7 +363,7 @@ class TestRpcProxyStructuredLogging(YTEnvSetup):
         })
         time.sleep(0.5)
 
-        with raises_yt_error(yt_error_codes.ResolveErrorCode):
+        with raises_yt_error(code=yt_error_codes.ResolveErrorCode):
             select_rows(query)
 
         b2 = self._write_log_barrier()
@@ -378,7 +376,7 @@ class TestRpcProxyStructuredLogging(YTEnvSetup):
         })
         time.sleep(0.5)
 
-        with raises_yt_error(yt_error_codes.ResolveErrorCode):
+        with raises_yt_error(code=yt_error_codes.ResolveErrorCode):
             select_rows(query)
 
         b3 = self._write_log_barrier()
@@ -448,7 +446,7 @@ class TestRpcProxyStructuredLogging(YTEnvSetup):
         query = "* from [//path/to/some/table]"
         b0 = self._write_log_barrier()
 
-        with raises_yt_error(yt_error_codes.ResolveErrorCode):
+        with raises_yt_error(code=yt_error_codes.ResolveErrorCode):
             select_rows(query)
 
         b1 = self._write_log_barrier()
@@ -459,7 +457,7 @@ class TestRpcProxyStructuredLogging(YTEnvSetup):
             })
             time.sleep(0.5)
 
-            with raises_yt_error(yt_error_codes.ResolveErrorCode):
+            with raises_yt_error(code=yt_error_codes.ResolveErrorCode):
                 select_rows(query)
         finally:
             set("//sys/rpc_proxies/@config", {})
@@ -477,7 +475,116 @@ class TestRpcProxyStructuredLogging(YTEnvSetup):
         assert read_entry("SelectRows", from_barrier=b1, to_barrier=b2)["request"]["query"] == query[:10]
 
 
-@pytest.mark.enabled_multidaemon
+##################################################################
+
+
+class RpcProxyAccessLogTestBase(YTEnvSetup):
+    ENABLE_MULTIDAEMON = False  # Checks structured logs.
+    DRIVER_BACKEND = "rpc"
+    ENABLE_RPC_PROXY = True
+    NUM_RPC_PROXIES = 1
+    USE_DYNAMIC_TABLES = True
+
+    @classmethod
+    def _get_access_log_file(cls, proxy_index=0):
+        return os.path.join(cls.path_to_run, f"logs/rpc-proxy-{proxy_index}.access.yson.log")
+
+    @classmethod
+    def modify_rpc_proxy_config(cls, config, cluster_index, multidaemon_config, proxy_index):
+        super().modify_rpc_proxy_config(config, cluster_index, multidaemon_config, proxy_index)
+        if cluster_index != 0:
+            return
+
+        rule, writer = make_access_log_rule_and_writer(cls._get_access_log_file(proxy_index))
+
+        config["logging"]["flush_period"] = 100
+        config["logging"]["rules"].append(dict(rule, writers=["access"]))
+        config["logging"]["writers"]["access"] = writer
+
+    def _enable_access_logger(self):
+        set("//sys/rpc_proxies/@config", {"access_logger": {"enable": True}})
+
+
+##################################################################
+
+
+class TestRpcProxyDynamicTableAccessLog(
+    RpcProxyAccessLogTestBase,
+    TestRpcProxyStructuredLogging,
+    DynamicTableAccessLogBase,
+):
+    def _lookup_rows(self, path, keys, authenticated_user="root"):
+        lookup_rows(path, keys, authenticated_user=authenticated_user)
+
+    def _select_rows(self, query, authenticated_user="root"):
+        select_rows(query, authenticated_user=authenticated_user)
+
+
+##################################################################
+
+
+class TestRpcProxyDynamicTableAccessLogRemoteReplica(RpcProxyAccessLogTestBase):
+    NUM_REMOTE_CLUSTERS = 1
+
+    def _read_access_log(self, table_id):
+        return sorted(
+            (entry["user"], entry["method"], entry["path"])
+            for entry in read_structured_log(self._get_access_log_file())
+            if entry.get("id", None) == table_id)
+
+    @authors("atalmenev")
+    def test_remote_replica_access_log(self):
+        replica_driver = get_driver(cluster="remote_0")
+
+        sync_create_cells(1)
+        sync_create_cells(1, driver=replica_driver)
+
+        schema = [
+            {"name": "key", "type": "int64", "sort_order": "ascending"},
+            {"name": "value", "type": "string"},
+        ]
+
+        replicated_table_id = create(
+            "replicated_table",
+            "//tmp/replicated",
+            attributes={"dynamic": True, "schema": schema})
+        sync_mount_table("//tmp/replicated")
+
+        replica_id = create_table_replica(
+            "//tmp/replicated",
+            "remote_0",
+            "//tmp/replica",
+            attributes={"mode": "sync"})
+        create_dynamic_table("//tmp/replica", schema=schema, upstream_replica_id=replica_id, driver=replica_driver)
+        sync_mount_table("//tmp/replica", driver=replica_driver)
+        sync_enable_table_replica(replica_id)
+
+        replica_table_id = get("//tmp/replica/@id", driver=replica_driver)
+
+        self._enable_access_logger()
+
+        def logged():
+            lookup_rows("//tmp/replicated", [{"key": 1}])
+            select_rows("* from [//tmp/replicated]")
+            return (
+                len(self._read_access_log(replicated_table_id)) == 2
+                and len(self._read_access_log(replica_table_id)) == 2)
+
+        wait(logged)
+
+        assert self._read_access_log(replicated_table_id) == [
+            ("root", "LookupRows", "//tmp/replicated"),
+            ("root", "SelectRows", "//tmp/replicated"),
+        ]
+        assert self._read_access_log(replica_table_id) == [
+            ("root", "LookupRows", "//tmp/replica"),
+            ("root", "SelectRows", "//tmp/replica"),
+        ]
+
+
+##################################################################
+
+
 class TestRpcProxyDiscovery(YTEnvSetup):
     ENABLE_HTTP_PROXY = True
     ENABLE_RPC_PROXY = True
@@ -531,7 +638,7 @@ class TestRpcProxyDiscovery(YTEnvSetup):
 
     @authors("verytable")
     def test_invalid_address_type(self):
-        with pytest.raises(YtError):
+        with raises_yt_error("Error parsing .* value"):
             discover_proxies(type_="rpc", driver=self.driver, address_type="invalid")
 
     @authors("verytable")
@@ -540,7 +647,6 @@ class TestRpcProxyDiscovery(YTEnvSetup):
         assert len(proxies) == 0
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyDiscoveryRoleFromStaticConfig(YTEnvSetup):
     ENABLE_HTTP_PROXY = True
     ENABLE_RPC_PROXY = True
@@ -577,7 +683,6 @@ class TestRpcProxyDiscoveryRoleFromStaticConfig(YTEnvSetup):
         assert sorted(proxies) == configured_proxy_addresses
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyDiscoveryBalancers(YTEnvSetup):
     ENABLE_HTTP_PROXY = True
     ENABLE_RPC_PROXY = True
@@ -624,7 +729,7 @@ class TestRpcProxyDiscoveryBalancers(YTEnvSetup):
 
     @authors("nadya73")
     def test_invalid_address_type(self):
-        with pytest.raises(YtError):
+        with raises_yt_error("Error parsing .* value"):
             discover_proxies(type_="rpc", driver=self.driver, address_type="invalid")
 
     @authors("nadya73")
@@ -633,7 +738,6 @@ class TestRpcProxyDiscoveryBalancers(YTEnvSetup):
         assert len(proxies) == 0
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyDiscoveryViaHttp(YTEnvSetup):
     DRIVER_BACKEND = "rpc"
     ENABLE_HTTP_PROXY = True
@@ -763,7 +867,6 @@ class TestRpcProxyTls(YTEnvSetup):
         yc.get("//tmp/@")
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyBase(YTEnvSetup):
     NUM_MASTERS = 1
     NUM_NODES = 5
@@ -824,7 +927,6 @@ class TestRpcProxyBase(YTEnvSetup):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestWritingRows(TestRpcProxyBase):
     @authors("faucct")
     def test_writing_large_rows(self):
@@ -863,7 +965,6 @@ class TestWritingRows(TestRpcProxyBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyClientRetries(TestRpcProxyBase):
     NUM_NODES = 2
 
@@ -961,7 +1062,7 @@ class TestRpcProxyClientRetries(TestRpcProxyBase):
         create_user("u")
         set("//sys/users/u/@request_queue_size_limit", 0)
         start = time.time()
-        with pytest.raises(YtError):
+        with raises_yt_error("Request retries failed"):
             create("map_node", "//tmp/test", authenticated_user="u")
         end = time.time()
         assert end - start >= 1.4
@@ -989,7 +1090,7 @@ class TestRpcProxyClientRetries(TestRpcProxyBase):
         set_node_banned(nodes[0], True)
         try:
             start = time.time()
-            with pytest.raises(YtError):
+            with raises_yt_error("Not enough data nodes available to write chunk"):
                 write_file("//tmp/file", b"dabacaba")
             end = time.time()
             assert end - start < 1.4
@@ -1000,7 +1101,6 @@ class TestRpcProxyClientRetries(TestRpcProxyBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestOperationsRpcProxy(TestRpcProxyBase):
     ENABLE_MULTIDAEMON = True
 
@@ -1116,7 +1216,6 @@ class TestOperationsRpcProxy(TestRpcProxyBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestDumpJobContextRpcProxy(TestRpcProxyBase):
     ENABLE_MULTIDAEMON = True
 
@@ -1155,7 +1254,7 @@ class TestDumpJobContextRpcProxy(TestRpcProxyBase):
             spec={"mapper": {"input_format": "json", "output_format": "json"}},
         )
 
-        jobs = wait_breakpoint()
+        jobs = wait_breakpoint(op)
         # Wait till job starts reading input
         wait(lambda: get(op.get_path() + "/controller_orchid/running_jobs/" + jobs[0] + "/progress") >= 0.5)
 
@@ -1172,7 +1271,6 @@ class TestDumpJobContextRpcProxy(TestRpcProxyBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestPessimisticQuotaCheckRpcProxy(TestRpcProxyBase):
     ENABLE_MULTIDAEMON = True
 
@@ -1220,7 +1318,7 @@ class TestPessimisticQuotaCheckRpcProxy(TestRpcProxyBase):
         set("//tmp/a/@account", "max")
 
         self._set_account_chunk_count_limit("max", 0)
-        with pytest.raises(YtError):
+        with raises_yt_error("Account .* is over chunk count limit"):
             copy("//tmp/t", "//tmp/a/t")
         assert not exists("//tmp/a/t")
         copy("//tmp/t", "//tmp/a/t", pessimistic_quota_check=False)
@@ -1236,7 +1334,7 @@ class TestPessimisticQuotaCheckRpcProxy(TestRpcProxyBase):
         set("//tmp/a/@account", "max")
 
         set_account_disk_space_limit("max", 0)
-        with pytest.raises(YtError):
+        with raises_yt_error("Account .* is over disk space limit in medium .*"):
             copy("//tmp/t", "//tmp/a/t")
         assert not exists("//tmp/a/t")
         copy("//tmp/t", "//tmp/a/t", pessimistic_quota_check=False)
@@ -1248,7 +1346,7 @@ class TestPessimisticQuotaCheckRpcProxy(TestRpcProxyBase):
         sync_mount_table("//tmp/t")
         create_user("a")
         set("//sys/users/a/@banned", True)
-        with pytest.raises(YtError):
+        with raises_yt_error("User .* is banned on cluster .*"):
             explain_query("1 from [//tmp/t]", authenticated_user="a")
         set("//sys/users/a/@banned", False)
         time.sleep(0.5)
@@ -1258,7 +1356,6 @@ class TestPessimisticQuotaCheckRpcProxy(TestRpcProxyBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestPessimisticQuotaCheckMulticellRpcProxy(TestPessimisticQuotaCheckRpcProxy):
     NUM_SECONDARY_MASTER_CELLS = 2
     NUM_SCHEDULERS = 1
@@ -1273,7 +1370,6 @@ class TestPessimisticQuotaCheckMulticellRpcProxy(TestPessimisticQuotaCheckRpcPro
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestModifyRowsRpcProxy(TestRpcProxyBase):
     ENABLE_MULTIDAEMON = True
     BATCH_CAPACITY = 10
@@ -1308,7 +1404,6 @@ class TestModifyRowsRpcProxy(TestRpcProxyBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyWithoutDiscovery(TestRpcProxyBase):
     ENABLE_MULTIDAEMON = True
     NUM_RPC_PROXIES = 1
@@ -1329,7 +1424,6 @@ class TestRpcProxyWithoutDiscovery(TestRpcProxyBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestCompressionRpcProxy(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     DRIVER_BACKEND = "rpc"
@@ -1368,7 +1462,6 @@ class TestCompressionRpcProxy(YTEnvSetup):
         lookup_rows("//tmp/d", [{"key": 0}])
 
 
-@pytest.mark.enabled_multidaemon
 class TestModernCompressionRpcProxy(TestCompressionRpcProxy):
     ENABLE_MULTIDAEMON = True
     DELTA_DRIVER_CONFIG = {
@@ -1381,7 +1474,6 @@ class TestModernCompressionRpcProxy(TestCompressionRpcProxy):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyFormatConfig(TestRpcProxyBase, _TestProxyFormatConfigBase):
     ENABLE_MULTIDAEMON = True
 
@@ -1426,10 +1518,10 @@ class TestRpcProxyFormatConfig(TestRpcProxyBase, _TestProxyFormatConfigBase):
 
 
 @pytest.mark.skipif(is_asan_build(), reason="Memory allocation is not reported under ASAN")
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyHeapUsageStatisticsBase(TestRpcProxyBase):
     ENABLE_MULTIDAEMON = True
     NUM_RPC_PROXIES = 1
+    ENABLE_TCMALLOC_PROFILING = True
 
     @classmethod
     def setup_class(cls):
@@ -1592,7 +1684,6 @@ class TestRpcProxyHeapUsageStatistics(TestRpcProxyHeapUsageStatisticsBase):
 
 
 @pytest.mark.skipif(is_asan_build(), reason="Memory allocation is not reported under ASAN")
-@pytest.mark.enabled_multidaemon
 class TestRpcProxyNullApiTestingOptions(TestRpcProxyHeapUsageStatisticsBase):
     ENABLE_MULTIDAEMON = True
 
@@ -1601,23 +1692,15 @@ class TestRpcProxyNullApiTestingOptions(TestRpcProxyHeapUsageStatisticsBase):
         self.prepare_allocation("rpc_proxies", "user")
 
 
-@pytest.mark.enabled_multidaemon
-class TestRpcProxySignaturesBase(TestRpcProxyBase):
+class TestRpcProxySignaturesBase(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
-    DELTA_RPC_PROXY_CONFIG = {
-        "signature_components": {
-            "validation": {
-                "cypress_key_reader": dict(),
-            },
-            "generation": {
-                "cypress_key_writer": dict(),
-                "key_rotator": dict(),
-                "generator": dict(),
-            },
-        },
-    }
+    DRIVER_BACKEND = "rpc"
+    ENABLE_RPC_PROXY = True
 
-    # NB(pavook): to avoid key owner collision.
+    NUM_MASTERS = 1
+    NUM_NODES = 0
+    DELTA_RPC_PROXY_CONFIG = {}
+
     NUM_RPC_PROXIES = 1
 
     OWNERS_PATH = "//sys/public_keys/by_owner"
@@ -1637,19 +1720,18 @@ def deep_update(source: dict[Any, Any], overrides: dict[Any, Any]) -> dict[Any, 
     return result
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxySignaturesKeyCreation(TestRpcProxySignaturesBase):
     ENABLE_MULTIDAEMON = True
 
     @authors("pavook")
     @pytest.mark.timeout(60)
     def test_public_key_appears(self):
-        wait(lambda: len(ls(self.OWNERS_PATH)) == 1)
-        owner = ls(self.OWNERS_PATH)[0]
-        assert len(ls(f"{self.OWNERS_PATH}/{owner}")) == 1
+        owner = ls("//sys/rpc_proxies")[0]
+        owner_path = f"{self.OWNERS_PATH}/{owner}"
+        wait(lambda: exists(owner_path))
+        assert len(ls(owner_path)) == 1
 
 
-@pytest.mark.enabled_multidaemon
 class TestRpcProxySignaturesKeyRotation(TestRpcProxySignaturesBase):
     ENABLE_MULTIDAEMON = True
     DELTA_RPC_PROXY_CONFIG = deep_update(TestRpcProxySignaturesBase.DELTA_RPC_PROXY_CONFIG, {
@@ -1667,19 +1749,22 @@ class TestRpcProxySignaturesKeyRotation(TestRpcProxySignaturesBase):
     @authors("pavook")
     @pytest.mark.timeout(60)
     def test_public_key_rotates(self):
-        wait(lambda: ls(self.OWNERS_PATH))
-        owner = ls(self.OWNERS_PATH)[0]
-        wait(lambda: len(ls(f"{self.OWNERS_PATH}/{owner}")) > 1)
+        owner = ls("//sys/rpc_proxies")[0]
+        owner_path = f"{self.OWNERS_PATH}/{owner}"
+        wait(lambda: exists(owner_path) and len(ls(owner_path)) > 1)
 
     @authors("pavook")
     @pytest.mark.timeout(60)
     def test_dynamic_config(self):
-        wait(lambda: ls(self.OWNERS_PATH))
+        owner = ls("//sys/rpc_proxies")[0]
+        owner_path = f"{self.OWNERS_PATH}/{owner}"
+        wait(lambda: exists(owner_path))
+
         new_path = "//tmp/dynamic_test_rpc_proxy"
         create("map_node", new_path)
         set(
             "//sys/rpc_proxies/@config",
-            deep_update(self.DELTA_RPC_PROXY_CONFIG, {
+            {
                 "signature_components": {
                     "generation": {
                         "cypress_key_writer": {
@@ -1692,6 +1777,19 @@ class TestRpcProxySignaturesKeyRotation(TestRpcProxySignaturesBase):
                         },
                     },
                 },
-            }))
+            })
 
-        wait(lambda: ls(new_path))
+        wait(lambda: exists(f"{new_path}/{owner}"))
+
+        static_keys = frozenset(ls(owner_path))
+        with Restarter(self.Env, RPC_PROXIES_SERVICE):
+            pass
+
+        # Wait for a fresh rotation after restart, using the persisted dynamic config.
+        wait(lambda: exists(owner_path), ignore_exceptions=True)
+        dynamic_keys = frozenset(ls(f"{new_path}/{owner}"))
+        wait(lambda: frozenset(ls(f"{new_path}/{owner}")) != dynamic_keys)
+        assert frozenset(ls(owner_path)) == static_keys
+
+        set("//sys/rpc_proxies/@config", {})
+        wait(lambda: frozenset(ls(owner_path)) != static_keys)

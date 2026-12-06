@@ -63,11 +63,14 @@ DEFINE_ENUM(EAllocationPreemptionReason,
     (ResourceLimitsViolated)
     (IncompatibleSchedulingSegment)
     (FullHostAggressivePreemption)
-    (EvictionFromSchedulingModule)
     (OperationBoundToOtherModule)
     (NodeUnschedulable)
-    (OperationUnregistered)
     (UnexpectedAllocation)
+    (ModuleReconsiderationTimeout)
+    (PriorityModuleBinding)
+    (NodeUnregistered)
+    (NodeSchedulingModuleChanged)
+    (ModuleOverreservation)
 );
 
 DEFINE_ENUM(EAllocationUpdateStatus,
@@ -80,10 +83,6 @@ DEFINE_ENUM(EAllocationUpdateStatus,
 ////////////////////////////////////////////////////////////////////////////////
 
 static inline constexpr int UndefinedSchedulingIndex = -1;
-
-////////////////////////////////////////////////////////////////////////////////
-
-static inline constexpr int FullHostGpuAllocationGpuDemand = 8;
 
 ////////////////////////////////////////////////////////////////////////////////
 

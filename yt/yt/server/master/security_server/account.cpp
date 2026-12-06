@@ -1,7 +1,10 @@
 #include "account.h"
 #include "private.h"
 #include "helpers.h"
+#include "security_manager.h"
 
+#include <yt/yt/server/master/cell_master/master_cell_group.h>
+#include <yt/yt/server/master/cell_master/master_cell_group_manager.h>
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/server/master/object_server/object.h>
@@ -13,6 +16,10 @@
 #include <yt/yt/ytlib/object_client/config.h>
 
 #include <yt/yt/core/concurrency/throughput_throttler.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
+
+#include <yt/yt/core/ypath/tokenizer.h>
 
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/fluent.h>
@@ -30,14 +37,33 @@ using namespace NServer;
 ////////////////////////////////////////////////////////////////////////////////
 
 constinit const auto Logger = SecurityServerLogger;
+constinit const auto Profiler = AccountProfiler;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TAccountStatistics::Persist(const NCellMaster::TPersistenceContext& context)
+//! Missing group limits impose no additional restriction on an account.
+const TClusterResourceLimits& GetAccountResourceLimits(
+    const TCellGroupToResourceLimits& limits,
+    TMasterCellGroupId groupId)
 {
-    using NYT::Persist;
-    Persist(context, ResourceUsage);
-    Persist(context, CommittedResourceUsage);
+    static const auto Infinity = TClusterResourceLimits::Infinity();
+    auto it = limits.find(groupId);
+    return it == limits.end() ? Infinity : it->second;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TAccountStatistics::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, ResourceUsage);
+    PHOENIX_REGISTER_FIELD(2, CommittedResourceUsage);
+}
+
+PHOENIX_DEFINE_TYPE(TAccountStatistics);
+
+bool TAccountStatistics::IsPersistentlyEmpty() const
+{
+    return ResourceUsage.IsPersistentlyEmpty() && CommittedResourceUsage.IsPersistentlyEmpty();
 }
 
 void ToProto(NProto::TAccountStatistics* protoStatistics, const TAccountStatistics& statistics)
@@ -68,6 +94,17 @@ void Serialize(const TAccountStatistics& statistics, IYsonConsumer* consumer, co
     fluent
         .EndMap();
 }
+
+void FormatValue(TStringBuilderBase* builder, const TAccountStatistics& statistics, TStringBuf /*spec*/)
+{
+    builder->AppendFormat("{ResourceUsage: %v, CommittedResourceUsage: %v}",
+        statistics.ResourceUsage,
+        statistics.CommittedResourceUsage);
+}
+
+const TAccountStatistics TAccountStatistics::Empty = TAccountStatistics();
+
+////////////////////////////////////////////////////////////////////////////////
 
 TAccountStatistics& operator+=(TAccountStatistics& lhs, const TAccountStatistics& rhs)
 {
@@ -104,40 +141,39 @@ TAccountStatistics operator-(const TAccountStatistics& accountStatistics)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void AddToAccountMulticellStatistics(
-    TAccountMulticellStatistics& lhs,
-    const TAccountMulticellStatistics& rhs)
+void AddToAccountCellStatistics(
+    TCellToStatistics& lhs,
+    const TCellToStatistics& rhs)
 {
     for (const auto& [cellTag, accountStatistics] : rhs) {
         lhs[cellTag] += accountStatistics;
     }
 }
 
-void SubtractFromAccountMulticellStatistics(
-    TAccountMulticellStatistics& lhs,
-    const TAccountMulticellStatistics& rhs)
+void SubtractFromAccountCellStatistics(
+    TCellToStatistics& lhs,
+    const TCellToStatistics& rhs)
 {
     for (const auto& [cellTag, accountStatistics] : rhs) {
         lhs[cellTag] -= accountStatistics;
     }
 }
 
-
-TAccountMulticellStatistics AddAccountMulticellStatistics(
-    const TAccountMulticellStatistics& lhs,
-    const TAccountMulticellStatistics& rhs)
+TCellToStatistics AddAccountCellStatistics(
+    const TCellToStatistics& lhs,
+    const TCellToStatistics& rhs)
 {
     auto result = lhs;
-    AddToAccountMulticellStatistics(result, rhs);
+    AddToAccountCellStatistics(result, rhs);
     return result;
 }
 
-TAccountMulticellStatistics SubtractAccountMulticellStatistics(
-    const TAccountMulticellStatistics& lhs,
-    const TAccountMulticellStatistics& rhs)
+TCellToStatistics SubtractAccountCellStatistics(
+    const TCellToStatistics& lhs,
+    const TCellToStatistics& rhs)
 {
     auto result = lhs;
-    SubtractFromAccountMulticellStatistics(result, rhs);
+    SubtractFromAccountCellStatistics(result, rhs);
     return result;
 }
 
@@ -175,25 +211,24 @@ void TChunkMergerCriteria::Validate() const {
 #undef XX
 }
 
-void TChunkMergerCriteria::Save(NCellMaster::TSaveContext& context) const
+void TChunkMergerCriteria::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-#define XX(type, camelCaseName, snakeCaseName, reign) Save(context, camelCaseName);
-    FOR_EACH_CHUNK_MERGER_CRITERIA_FIELD(XX)
+    // NB: Must be kept in sync with FOR_EACH_CHUNK_MERGER_CRITERIA_FIELD;
+    // a field added there with a non-trivial reign needs .SinceVersion(reign) here.
+#define XX(type, camelCaseName, snakeCaseName, reign) + 1
+    static_assert(0 FOR_EACH_CHUNK_MERGER_CRITERIA_FIELD(XX) == 7);
 #undef XX
+
+    PHOENIX_REGISTER_FIELD(1, MaxChunkCount);
+    PHOENIX_REGISTER_FIELD(2, MaxRowCount);
+    PHOENIX_REGISTER_FIELD(3, MaxDataWeight);
+    PHOENIX_REGISTER_FIELD(4, MaxUncompressedDataSize);
+    PHOENIX_REGISTER_FIELD(5, MaxCompressedDataSize);
+    PHOENIX_REGISTER_FIELD(6, MaxInputChunkDataWeight);
+    PHOENIX_REGISTER_FIELD(7, MaxChunkMetaSize);
 }
 
-void TChunkMergerCriteria::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-#define XX(type, camelCaseName, snakeCaseName, reign) \
-    if (context.GetVersion() >= reign) { \
-        Load(context, camelCaseName); \
-    }
-
-    FOR_EACH_CHUNK_MERGER_CRITERIA_FIELD(XX)
-#undef XX
-}
+PHOENIX_DEFINE_TYPE(TChunkMergerCriteria);
 
 void Serialize(const TChunkMergerCriteria& criteria, NYson::IYsonConsumer* consumer)
 {
@@ -226,13 +261,109 @@ void Deserialize(TChunkMergerCriteria& criteria, NYTree::INodePtr node)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void ValidateCorrectPath(const TYPath& path)
+{
+    NYPath::TTokenizer tokenizer(path);
+    tokenizer.Advance();
+    tokenizer.Expect(NYPath::ETokenType::Slash);
+    tokenizer.Advance();
+    while (tokenizer.GetType() != NYPath::ETokenType::EndOfStream) {
+        tokenizer.Expect(NYPath::ETokenType::Slash);
+        tokenizer.Advance();
+        tokenizer.Expect(NYPath::ETokenType::Literal);
+        tokenizer.Advance();
+    }
+}
+
+void TAccountBackupConfig::Validate(const TBootstrap* bootstrap) const
+{
+    const auto& securityManager = bootstrap->GetSecurityManager();
+
+    auto* backupAccount = securityManager->FindAccount(BackupAccountId);
+    if (!backupAccount) {
+        THROW_ERROR_EXCEPTION("Invalid backup config: backup account %v not found", BackupAccountId);
+    }
+    if (!IsObjectActive(backupAccount)) {
+        THROW_ERROR_EXCEPTION("Invalid backup config: backup account %v is removed", BackupAccountId);
+    }
+
+    ValidateCorrectPath(BackupPath);
+    if (!TrimPathPrefix.empty()) {
+        ValidateCorrectPath(TrimPathPrefix);
+    }
+}
+
+void TAccountBackupConfig::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, BackupAccountId);
+    PHOENIX_REGISTER_FIELD(2, BackupPath);
+    PHOENIX_REGISTER_FIELD(3, TrimPathPrefix);
+}
+
+PHOENIX_DEFINE_TYPE(TAccountBackupConfig);
+
+void SerializeAccountBackupConfig(
+    const TAccountBackupConfig& config,
+    NYson::IYsonConsumer* consumer,
+    const TBootstrap* bootstrap)
+{
+    try {
+        config.Validate(bootstrap);
+    } catch (const std::exception& e) {
+        YT_TLOG_ALERT_AND_THROW("Failed to validate account during backup config serialization")
+            .With(e);
+    }
+
+    const auto& securityManager = bootstrap->GetSecurityManager();
+    const auto* backupAccount = securityManager->GetAccount(config.BackupAccountId);
+
+    BuildYsonFluently(consumer)
+        .BeginMap()
+            .Item("backup_account").Value(backupAccount->GetName())
+            .Item("backup_path").Value(config.BackupPath)
+            .Item("trim_path_prefix").Value(config.TrimPathPrefix)
+        .EndMap();
+}
+
+TAccountBackupConfig DeserializeAccountBackupConfig(
+    INodePtr node,
+    const TBootstrap* bootstrap)
+{
+    const auto& securityManager = bootstrap->GetSecurityManager();
+
+    auto map = node->AsMap();
+    auto backupAccountName = map->FindChild("backup_account")->AsString()->GetValue();
+
+    const auto* backupAccount = securityManager->FindAccountByName(backupAccountName, /*activeLifeStageOnly*/ true);
+    if (!backupAccount) {
+        THROW_ERROR_EXCEPTION("Invalid backup config: backup account %Qv not found", backupAccountName);
+    }
+    TAccountBackupConfig config;
+
+    config.BackupAccountId = backupAccount->GetId();
+    config.BackupPath = map->FindChild("backup_path")->AsString()->GetValue();
+    config.TrimPathPrefix = map->FindChild("trim_path_prefix")->AsString()->GetValue();
+    return config;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 TAccount::TAccount(TAccountId id, bool isRoot)
     : TNonversionedMapObjectBase<TAccount>(id, isRoot)
-    , MergeJobThrottler_(CreateReconfigurableThroughputThrottler(TThroughputThrottlerConfig::Create(0)))
+    , MergeJobThrottler_(CreateReconfigurableThroughputThrottler(
+        TThroughputThrottlerConfig::Create(0),
+        Logger(),
+        Profiler().WithPrefix("/merge_job_throttler")))
     , ShardIndex_(GetAccountShardIndex(id))
     , ProfilingBucketIndex_(GetAccountProfilingBucketIndex(id))
     , ChunkMergerNodeTraversals_(id)
-{ }
+{
+    CellGroupToResourceLimits_.emplace(
+        GetUniversumGroupId(),
+        TClusterResourceLimits::DefaultUniversumLimits());
+    CellGroupToStatistics_.emplace(GetUniversumGroupId(), TAccountStatistics());
+    MergeJobThrottler_->SetLimit(MergeJobRateLimit_);
+}
 
 std::string TAccount::GetLowercaseObjectName() const
 {
@@ -255,52 +386,105 @@ std::string TAccount::GetRootName() const
     return NSecurityClient::RootAccountName;
 }
 
-void TAccount::Save(NCellMaster::TSaveContext& context) const
+void TAccount::RegisterMetadata(auto&& registrar)
 {
-    TNonversionedMapObjectBase<TAccount>::Save(context);
+    registrar.template BaseType<TNonversionedMapObjectBase<TAccount>>();
 
-    using NYT::Save;
-    Save(context, ClusterStatistics_);
-    Save(context, MulticellStatistics_);
-    Save(context, ClusterResourceLimits_);
-    Save(context, AllowChildrenLimitOvercommit_);
-    Save(context, MergeJobRateLimit_);
-    TNullableIntrusivePtrSerializer<>::Save(context, AbcConfig_);
-    Save(context, FolderId_);
-    Save(context, ChunkMergerNodeTraversalConcurrency_);
-    Save(context, AllowUsingChunkMerger_);
-    Save(context, ChunkMergerCriteria_);
-    Save(context, EnableChunkReincarnation_);
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "CellGroupToStatistics_",
+        [] (TThis* this_, auto& context) {
+            if (context.GetVersion() >= EMasterReign::AccountMasterCellGroupLimits) {
+                NYT::Load(context, this_->CellGroupToStatistics_);
+            } else {
+                NYT::Load(context, this_->CellGroupToStatistics_[this_->GetUniversumGroupId()]);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->CellGroupToStatistics_);
+        })();
+    PHOENIX_REGISTER_FIELD(2, CellToStatistics_);
+    registrar.VirtualField(
+        /*tag*/ 3,
+        "CellGroupToResourceLimits_",
+        [] (TThis* this_, auto& context) {
+            if (context.GetVersion() >= EMasterReign::AccountMasterCellGroupLimits) {
+                NYT::Load(context, this_->CellGroupToResourceLimits_);
+            } else {
+                NYT::Load(context, GetOrCrash(this_->CellGroupToResourceLimits_, this_->GetUniversumGroupId()));
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->CellGroupToResourceLimits_);
+        })();
+    PHOENIX_REGISTER_FIELD(4, AllowChildrenLimitOvercommit_);
+    PHOENIX_REGISTER_FIELD(5, MergeJobRateLimit_);
+    PHOENIX_REGISTER_FIELD(6, AbcConfig_,
+        .template Serializer<TNullableIntrusivePtrSerializer<>>());
+    PHOENIX_REGISTER_FIELD(7, FolderId_);
+    PHOENIX_REGISTER_FIELD(8, ChunkMergerNodeTraversalConcurrency_);
+    PHOENIX_REGISTER_FIELD(9, AllowUsingChunkMerger_);
+    PHOENIX_REGISTER_FIELD(10, ChunkMergerCriteria_);
+    PHOENIX_REGISTER_FIELD(11, EnableChunkReincarnation_);
+    // COMPAT(grphil)
+    PHOENIX_REGISTER_FIELD(12, BackupConfig_,
+        .InVersions([] (EMasterReign version) {
+            return
+                (version >= EMasterReign::TableBackupAttributes && version < EMasterReign::Start_26_2) ||
+                version >= EMasterReign::TableBackupAttributes_26_2;
+        }));
+
+    registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
+        // COMPAT(aleksandra-zh)
+        const auto& attributeName = EInternedAttributeKey::ChunkMergerNodeTraversalConcurrency.Unintern();
+        if (auto value = this_->FindAttribute(attributeName)) {
+            YT_VERIFY(this_->Attributes_->TryRemove(attributeName));
+            YT_TLOG_INFO("Dropping custom chunk merger traversal concurrency value")
+                .With("Value", *value)
+                .With("AccountId", this_->GetId());
+        }
+
+        this_->MergeJobThrottler_->SetLimit(this_->MergeJobRateLimit_);
+    });
 }
 
-void TAccount::Load(NCellMaster::TLoadContext& context)
+PHOENIX_DEFINE_TYPE(TAccount);
+
+TMasterCellGroupId TAccount::GetUniversumGroupId() const
 {
-    TNonversionedMapObjectBase<TAccount>::Load(context);
+    return NCellMaster::GetUniversumGroupId(CellTagFromId(GetId()));
+}
 
-    using NYT::Load;
-    Load(context, ClusterStatistics_);
-    Load(context, MulticellStatistics_);
-    Load(context, ClusterResourceLimits_);
-    Load(context, AllowChildrenLimitOvercommit_);
-    Load(context, MergeJobRateLimit_);
-    TNullableIntrusivePtrSerializer<>::Load(context, AbcConfig_);
-    Load(context, FolderId_);
-    Load(context, ChunkMergerNodeTraversalConcurrency_);
+const TAccountStatistics& TAccount::GetStatistics() const
+{
+    return GetStatistics(GetUniversumGroupId());
+}
 
-    // COMPAT(aleksandra-zh)
-    const auto& attributeName = EInternedAttributeKey::ChunkMergerNodeTraversalConcurrency.Unintern();
-    if (auto value = FindAttribute(attributeName)) {
-        YT_VERIFY(Attributes_->TryRemove(attributeName));
-        YT_LOG_INFO("Dropping custom chunk merger traversal concurrency value (Value: %v, AccountId: %v)",
-            *value,
-            GetId());
+const TAccountStatistics& TAccount::GetStatistics(TMasterCellGroupId groupId) const
+{
+    auto it = CellGroupToStatistics_.find(groupId);
+    return it == CellGroupToStatistics_.end() ? TAccountStatistics::Empty : it->second;
+}
+
+const TClusterResourceLimits& TAccount::GetResourceLimits() const
+{
+    return GetResourceLimits(GetUniversumGroupId());
+}
+
+const TClusterResourceLimits& TAccount::GetResourceLimits(TMasterCellGroupId groupId) const
+{
+    return GetAccountResourceLimits(CellGroupToResourceLimits_, groupId);
+}
+
+void TAccount::RecomputeGroupStatistics(TMasterCellGroup* group)
+{
+    auto& result = CellGroupToStatistics_[group->GetId()];
+    result = {};
+    for (const auto& [cellTag, statistics] : CellToStatistics_) {
+        if (group->Contains(cellTag)) {
+            result += statistics;
+        }
     }
-
-    Load(context, AllowUsingChunkMerger_);
-    Load(context, ChunkMergerCriteria_);
-    Load(context, EnableChunkReincarnation_);
-
-    MergeJobThrottler_->SetLimit(MergeJobRateLimit_);
 }
 
 void TAccount::SetLocalStatisticsPtr(TAccountStatistics *value)
@@ -308,111 +492,123 @@ void TAccount::SetLocalStatisticsPtr(TAccountStatistics *value)
     LocalStatisticsPtr_ = value;
 }
 
-const TAccountStatistics& TAccount::LocalStatistics()
+const TAccountStatistics& TAccount::LocalStatistics() const
 {
     return *LocalStatisticsPtr_;
 }
 
-void TAccount::SetLocalStatistics(const TAccountStatistics& statistics)
+void TAccount::IncreaseCellStatistics(TCellTag cellTag, const TAccountStatistics& delta)
 {
-    *LocalStatisticsPtr_ = statistics;
+    GetOrCrash(CellToStatistics_, cellTag) += delta;
+
+    const auto& groupManager = GetBootstrap()->GetMasterCellGroupManager();
+    for (auto* group : groupManager->GetMasterCellGroupsForCell(cellTag)) {
+        CellGroupToStatistics_[group->GetId()] += delta;
+    }
 }
 
-void TAccount::IncreaseClusterStatistics(const TAccountStatistics& delta)
+void TAccount::SetCellStatistics(TCellTag cellTag, const TAccountStatistics& statistics)
 {
-    ClusterStatistics_ += delta;
+    auto& cellStatistics = GetOrCrash(CellToStatistics_, cellTag);
+    auto delta = statistics - cellStatistics;
+    cellStatistics = statistics;
+
+    const auto& groupManager = GetBootstrap()->GetMasterCellGroupManager();
+    for (auto* group : groupManager->GetMasterCellGroupsForCell(cellTag)) {
+        CellGroupToStatistics_[group->GetId()] += delta;
+    }
 }
 
-void TAccount::SetClusterStatistics(const TAccountStatistics& statistics)
+bool TAccount::IsDiskSpaceLimitViolated(TMasterCellGroupId groupId) const
 {
-    ClusterStatistics_ = statistics;
-}
-
-void TAccount::IncreaseStatistics(const TAccountStatistics& delta) {
-    *LocalStatisticsPtr_ += delta;
-    ClusterStatistics_ += delta;
-}
-
-bool TAccount::IsDiskSpaceLimitViolated() const
-{
-    for (auto [mediumIndex, diskSpace] : ClusterStatistics_.ResourceUsage.DiskSpace()) {
-        if (TLimit64(diskSpace) > ClusterResourceLimits_.DiskSpace().GetOrDefault(mediumIndex)) {
+    for (auto [mediumIndex, diskSpace] : GetStatistics(groupId).ResourceUsage.DiskSpace()) {
+        if (TLimit64(diskSpace) > GetResourceLimits(groupId).DiskSpace().GetOrDefault(mediumIndex)) {
             return true;
         }
     }
     return false;
 }
 
-bool TAccount::IsDiskSpaceLimitViolated(int mediumIndex) const
+bool TAccount::IsDiskSpaceLimitViolated(int mediumIndex, TMasterCellGroupId groupId) const
 {
-    auto usageSpace = GetOrDefault(ClusterStatistics_.ResourceUsage.DiskSpace(), mediumIndex);
-    auto limitsSpace = ClusterResourceLimits_.DiskSpace().GetOrDefault(mediumIndex);
+    auto usageSpace = GetOrDefault(GetStatistics(groupId).ResourceUsage.DiskSpace(), mediumIndex);
+    auto limitsSpace = GetResourceLimits(groupId).DiskSpace().GetOrDefault(mediumIndex);
     return TLimit64(usageSpace) > limitsSpace;
 }
 
-bool TAccount::IsNodeCountLimitViolated() const
+bool TAccount::IsNodeCountLimitViolated(TMasterCellGroupId groupId) const
 {
     // See TSecurityManager::ValidateResourceUsageIncrease for the reason why committed usage is compared here.
-    return TLimit64(ClusterStatistics_.CommittedResourceUsage.GetNodeCount()) > ClusterResourceLimits_.GetNodeCount();
+    return TLimit64(GetStatistics(groupId).CommittedResourceUsage.GetNodeCount()) >
+        GetResourceLimits(groupId).GetNodeCount();
 }
 
-bool TAccount::IsChunkCountLimitViolated() const
+bool TAccount::IsChunkCountLimitViolated(TMasterCellGroupId groupId) const
 {
-    return TLimit64(ClusterStatistics_.ResourceUsage.GetChunkCount()) > ClusterResourceLimits_.GetChunkCount();
+    return TLimit64(GetStatistics(groupId).ResourceUsage.GetChunkCount()) >
+        GetResourceLimits(groupId).GetChunkCount();
 }
 
-bool TAccount::IsTabletCountLimitViolated() const
+bool TAccount::IsTabletCountLimitViolated(TMasterCellGroupId groupId) const
 {
-    return TLimit32(ClusterStatistics_.ResourceUsage.GetTabletCount()) > ClusterResourceLimits_.GetTabletCount();
+    return TLimit32(GetStatistics(groupId).ResourceUsage.GetTabletCount()) >
+        GetResourceLimits(groupId).GetTabletCount();
 }
 
-bool TAccount::IsTabletStaticMemoryLimitViolated() const
+bool TAccount::IsTabletStaticMemoryLimitViolated(TMasterCellGroupId groupId) const
 {
-    return TLimit64(ClusterStatistics_.ResourceUsage.GetTabletStaticMemory()) > ClusterResourceLimits_.GetTabletStaticMemory();
+    return TLimit64(GetStatistics(groupId).ResourceUsage.GetTabletStaticMemory()) >
+        GetResourceLimits(groupId).GetTabletStaticMemory();
 }
 
-bool TAccount::IsTotalMasterMemoryLimitViolated() const
+bool TAccount::IsTotalMasterMemoryLimitViolated(TMasterCellGroupId groupId) const
 {
-    return TLimit64(ClusterStatistics_.ResourceUsage.GetTotalMasterMemory()) > ClusterResourceLimits_.MasterMemory().Total;
+    return TLimit64(GetStatistics(groupId).ResourceUsage.GetTotalMasterMemory()) >
+        GetResourceLimits(groupId).MasterMemory().Total;
 }
 
-bool TAccount::IsCellMasterMemoryLimitViolated(TCellTag cellTag) const
+bool TAccount::IsCellMasterMemoryLimitViolated(TCellTag cellTag, TMasterCellGroupId groupId) const
 {
-    const auto& perCellLimits = ClusterResourceLimits_.MasterMemory().PerCell;
+    if (groupId != GetUniversumGroupId()) {
+        const auto& groupManager = GetBootstrap()->GetMasterCellGroupManager();
+        auto* group = groupManager->FindMasterCellGroup(groupId);
+        if (!IsObjectAlive(group) || !group->Contains(cellTag)) {
+            return false;
+        }
+    }
+    const auto& perCellLimits = GetResourceLimits(groupId).MasterMemory().PerCell;
     auto limitsIt = perCellLimits.find(cellTag);
     if (limitsIt == perCellLimits.end()) {
         return false;
     }
 
-    auto usageIt = MulticellStatistics_.find(cellTag);
-    if (usageIt == MulticellStatistics_.end()) {
+    auto usageIt = CellToStatistics_.find(cellTag);
+    if (usageIt == CellToStatistics_.end()) {
         return false;
     }
 
     return TLimit64(usageIt->second.ResourceUsage.GetTotalMasterMemory()) > limitsIt->second;
 }
 
-bool TAccount::IsChunkHostMasterMemoryLimitViolated() const
+bool TAccount::IsChunkHostMasterMemoryLimitViolated(TMasterCellGroupId groupId) const
 {
-    auto totalChunkHostMasterMemory = GetChunkHostCellMasterMemoryUsage();
-    return TLimit64(totalChunkHostMasterMemory) > ClusterResourceLimits_.MasterMemory().ChunkHost;
+    auto totalChunkHostMasterMemory = GetChunkHostCellMasterMemoryUsage(groupId);
+    return TLimit64(totalChunkHostMasterMemory) > GetResourceLimits(groupId).MasterMemory().ChunkHost;
 }
 
-i64 TAccount::GetChunkHostCellMasterMemoryUsage() const
+i64 TAccount::GetChunkHostCellMasterMemoryUsage(TMasterCellGroupId groupId) const
 {
-    return ClusterStatistics_.ResourceUsage.GetChunkHostCellMasterMemory();
-}
-
-TAccountStatistics* TAccount::GetCellStatistics(TCellTag cellTag)
-{
-    return &GetOrCrash(MulticellStatistics_, cellTag);
+    return GetStatistics(groupId).ResourceUsage.GetChunkHostCellMasterMemory();
 }
 
 void TAccount::RecomputeClusterStatistics()
 {
-    ClusterStatistics_ = TAccountStatistics();
-    for (const auto& [cellTag, statistics] : MulticellStatistics_) {
-        ClusterStatistics_ += statistics;
+    CellGroupToStatistics_.clear();
+    const auto& groupManager = GetBootstrap()->GetMasterCellGroupManager();
+    for (auto [groupId, group] : groupManager->MasterCellGroups()) {
+        if (IsObjectAlive(group)) {
+            RecomputeGroupStatistics(group);
+        }
     }
 }
 
@@ -454,93 +650,124 @@ void TAccount::DetachChild(TAccount* child) noexcept
 
 TClusterResourceLimits TAccount::ComputeTotalChildrenLimits() const
 {
+    return ComputeTotalChildrenLimits(GetUniversumGroupId());
+}
+
+TClusterResourceLimits TAccount::ComputeTotalChildrenLimits(TMasterCellGroupId groupId) const
+{
     auto result = TClusterResourceLimits::Zero();
     for (const auto& [key, child] : KeyToChild()) {
-        result.IncreaseWithInfinityAllowed(child->ClusterResourceLimits());
+        const auto& childLimits = child->CellGroupToResourceLimits();
+        if (auto it = childLimits.find(groupId); it != childLimits.end()) {
+            result.IncreaseWithInfinityAllowed(it->second);
+        }
     }
     return result;
 }
 
-TClusterResources TAccount::ComputeTotalChildrenResourceUsage(bool committed) const
+TClusterResources TAccount::ComputeTotalChildrenResourceUsage(bool committed, TMasterCellGroupId groupId) const
 {
     auto result = TClusterResources();
     for (const auto& [key, child] : KeyToChild()) {
         result += committed
-            ? child->ClusterStatistics().CommittedResourceUsage
-            : child->ClusterStatistics().ResourceUsage;
+            ? child->GetStatistics(groupId).CommittedResourceUsage
+            : child->GetStatistics(groupId).ResourceUsage;
     }
     return result;
 }
 
-TAccountMulticellStatistics TAccount::ComputeTotalChildrenMulticellStatistics() const
+TCellToStatistics TAccount::ComputeTotalChildrenCellStatistics() const
 {
-    auto result = TAccountMulticellStatistics();
+    auto result = TCellToStatistics();
     for (const auto& [key, child] : KeyToChild()) {
-        AddToAccountMulticellStatistics(result, child->MulticellStatistics());
+        AddToAccountCellStatistics(result, child->CellToStatistics());
     }
     return result;
 }
 
 TViolatedClusterResourceLimits TAccount::GetViolatedResourceLimits(
     NCellMaster::TBootstrap* bootstrap,
-    bool enableTabletResourceValidation) const
+    bool enableTabletResourceValidation,
+    TMasterCellGroupId groupId) const
+{
+    TViolatedClusterResourceLimits violatedLimits;
+    AccumulateViolatedResourceLimits(&violatedLimits, bootstrap, enableTabletResourceValidation, groupId);
+    return violatedLimits;
+}
+
+TViolatedClusterResourceLimits TAccount::GetViolatedResourceLimitsForCell(
+    NCellMaster::TBootstrap* bootstrap,
+    bool enableTabletResourceValidation,
+    TCellTag cellTag) const
+{
+    TViolatedClusterResourceLimits violatedLimits;
+    const auto& groupManager = bootstrap->GetMasterCellGroupManager();
+    for (auto* group : groupManager->GetMasterCellGroupsForCell(cellTag)) {
+        AccumulateViolatedResourceLimits(&violatedLimits, bootstrap, enableTabletResourceValidation, group->GetId());
+    }
+    return violatedLimits;
+}
+
+void TAccount::AccumulateViolatedResourceLimits(
+    TViolatedClusterResourceLimits* violatedLimits,
+    NCellMaster::TBootstrap* bootstrap,
+    bool enableTabletResourceValidation,
+    TMasterCellGroupId groupId) const
 {
     const auto& multicellManager = bootstrap->GetMulticellManager();
 
     auto selfCellTag = multicellManager->GetCellTag();
     const auto& cellTags = multicellManager->GetRegisteredMasterCellTags();
 
-    TViolatedClusterResourceLimits violatedLimits;
     for (auto* account = this; account; account = account->GetParent()) {
-        if (account->IsNodeCountLimitViolated()) {
-            violatedLimits.SetNodeCount(1);
+        if (account->IsNodeCountLimitViolated(groupId)) {
+            violatedLimits->SetNodeCount(1);
         }
-        if (account->IsChunkCountLimitViolated()) {
-            violatedLimits.SetChunkCount(1);
+        if (account->IsChunkCountLimitViolated(groupId)) {
+            violatedLimits->SetChunkCount(1);
         }
 
         if (enableTabletResourceValidation) {
-            if (account->IsTabletCountLimitViolated()) {
-                violatedLimits.SetTabletCount(1);
+            if (account->IsTabletCountLimitViolated(groupId)) {
+                violatedLimits->SetTabletCount(1);
             }
-            if (account->IsTabletStaticMemoryLimitViolated()) {
-                violatedLimits.SetTabletStaticMemory(1);
+            if (account->IsTabletStaticMemoryLimitViolated(groupId)) {
+                violatedLimits->SetTabletStaticMemory(1);
             }
         }
 
-        for (const auto& [mediumIndex, usage] : account->ClusterStatistics().ResourceUsage.DiskSpace()) {
-            if (account->IsDiskSpaceLimitViolated(mediumIndex)) {
-                violatedLimits.SetMediumDiskSpace(mediumIndex, 1);
+        for (const auto& [mediumIndex, usage] : account->GetStatistics(groupId).ResourceUsage.DiskSpace()) {
+            if (account->IsDiskSpaceLimitViolated(mediumIndex, groupId)) {
+                violatedLimits->SetMediumDiskSpace(mediumIndex, 1);
             } else {
-                violatedLimits.AddToMediumDiskSpace(mediumIndex, 0);
+                violatedLimits->AddToMediumDiskSpace(mediumIndex, 0);
             }
         }
-        for (const auto& [mediumIndex, usage] : account->ClusterResourceLimits().DiskSpace()) {
-            violatedLimits.AddToMediumDiskSpace(mediumIndex, 0);
+        for (const auto& [mediumIndex, usage] : account->GetResourceLimits(groupId).DiskSpace()) {
+            violatedLimits->AddToMediumDiskSpace(mediumIndex, 0);
         }
 
-        if (account->IsTotalMasterMemoryLimitViolated()) {
-            violatedLimits.MasterMemory().Total = 1;
+        if (account->IsTotalMasterMemoryLimitViolated(groupId)) {
+            violatedLimits->MasterMemory().Total = 1;
         }
-        if (account->IsChunkHostMasterMemoryLimitViolated()) {
-            violatedLimits.MasterMemory().ChunkHost = 1;
+        if (account->IsChunkHostMasterMemoryLimitViolated(groupId)) {
+            violatedLimits->MasterMemory().ChunkHost = 1;
         }
-        if (account->IsCellMasterMemoryLimitViolated(selfCellTag)) {
-            violatedLimits.MasterMemory().PerCell[selfCellTag] = 1;
+        if (account->IsCellMasterMemoryLimitViolated(selfCellTag, groupId)) {
+            violatedLimits->MasterMemory().PerCell[selfCellTag] = 1;
         }
         for (auto cellTag : cellTags) {
-            if (account->IsCellMasterMemoryLimitViolated(cellTag)) {
-                violatedLimits.MasterMemory().PerCell[cellTag] = 1;
+            if (account->IsCellMasterMemoryLimitViolated(cellTag, groupId)) {
+                violatedLimits->MasterMemory().PerCell[cellTag] = 1;
             }
         }
     }
-
-    return violatedLimits;
 }
 
 TViolatedClusterResourceLimits TAccount::GetRecursiveViolatedResourceLimits(
     NCellMaster::TBootstrap* bootstrap,
-    bool enableTabletResourceValidation) const
+    bool enableTabletResourceValidation,
+    TMasterCellGroupId groupId) const
 {
     const auto& multicellManager = bootstrap->GetMulticellManager();
 
@@ -551,44 +778,44 @@ TViolatedClusterResourceLimits TAccount::GetRecursiveViolatedResourceLimits(
         this,
         TViolatedClusterResourceLimits(),
         [&] (const TAccount* account, TViolatedClusterResourceLimits* violatedLimits) {
-            if (account->IsNodeCountLimitViolated()) {
+            if (account->IsNodeCountLimitViolated(groupId)) {
                 violatedLimits->SetNodeCount(violatedLimits->GetNodeCount() + 1);
             }
-            if (account->IsChunkCountLimitViolated()) {
+            if (account->IsChunkCountLimitViolated(groupId)) {
                 violatedLimits->SetChunkCount(violatedLimits->GetChunkCount() + 1);
             }
 
             if (enableTabletResourceValidation) {
-                if (account->IsTabletCountLimitViolated()) {
+                if (account->IsTabletCountLimitViolated(groupId)) {
                     violatedLimits->SetTabletCount(violatedLimits->GetTabletCount() + 1);
                 }
-                if (account->IsTabletStaticMemoryLimitViolated()) {
+                if (account->IsTabletStaticMemoryLimitViolated(groupId)) {
                     violatedLimits->SetTabletStaticMemory(violatedLimits->GetTabletStaticMemory() + 1);
                 }
             }
 
-            for (const auto& [mediumIndex, usage] : account->ClusterStatistics().ResourceUsage.DiskSpace()) {
-                if (account->IsDiskSpaceLimitViolated(mediumIndex)) {
+            for (const auto& [mediumIndex, usage] : account->GetStatistics(groupId).ResourceUsage.DiskSpace()) {
+                if (account->IsDiskSpaceLimitViolated(mediumIndex, groupId)) {
                     violatedLimits->AddToMediumDiskSpace(mediumIndex, 1);
                 } else {
                     violatedLimits->AddToMediumDiskSpace(mediumIndex, 0);
                 }
             }
-            for (const auto& [mediumIndex, usage] : account->ClusterResourceLimits().DiskSpace()) {
+            for (const auto& [mediumIndex, usage] : account->GetResourceLimits(groupId).DiskSpace()) {
                 violatedLimits->AddToMediumDiskSpace(mediumIndex, 0);
             }
 
-            if (account->IsTotalMasterMemoryLimitViolated()) {
+            if (account->IsTotalMasterMemoryLimitViolated(groupId)) {
                 ++violatedLimits->MasterMemory().Total;
             }
-            if (account->IsChunkHostMasterMemoryLimitViolated()) {
+            if (account->IsChunkHostMasterMemoryLimitViolated(groupId)) {
                 ++violatedLimits->MasterMemory().ChunkHost;
             }
-            if (account->IsCellMasterMemoryLimitViolated(selfCellTag)) {
+            if (account->IsCellMasterMemoryLimitViolated(selfCellTag, groupId)) {
                 ++violatedLimits->MasterMemory().PerCell[selfCellTag];
             }
             for (auto cellTag : cellTags) {
-                if (account->IsCellMasterMemoryLimitViolated(cellTag)) {
+                if (account->IsCellMasterMemoryLimitViolated(cellTag, groupId)) {
                     ++violatedLimits->MasterMemory().PerCell[cellTag];
                 }
             }

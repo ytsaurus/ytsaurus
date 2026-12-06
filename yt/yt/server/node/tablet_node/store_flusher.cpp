@@ -3,6 +3,7 @@
 #include "bootstrap.h"
 #include "config.h"
 #include "error_manager.h"
+#include "global_stores_update_throttler.h"
 #include "public.h"
 #include "slot_manager.h"
 #include "store_detail.h"
@@ -48,7 +49,12 @@
 
 #include <yt/yt/core/tracing/trace_context.h>
 
+#include <yt/yt/core/ytree/composite_map.h>
 #include <yt/yt/core/ytree/virtual.h>
+
+#include <library/cpp/iterator/zip.h>
+
+#include <util/random/shuffle.h>
 
 namespace NYT::NTabletNode {
 
@@ -131,7 +137,7 @@ struct TFlushTask
     : public TGuardedTaskInfo<TFlushTaskInfo>
 {
     const ITabletSlotPtr Slot;
-    TTablet* Tablet;
+    const IInvokerPtr Invoker;
     const IDynamicStorePtr Store;
     const bool OnlyUpdateRowCache;
 
@@ -139,14 +145,14 @@ struct TFlushTask
         TFlushTaskInfoPtr info,
         TFlushOrchidPtr orchid,
         ITabletSlotPtr slot,
-        TTablet* tablet,
+        IInvokerPtr invoker,
         IDynamicStorePtr store,
         bool onlyUpdateRowCache)
         : TGuardedTaskInfo<TFlushTaskInfo>(
             std::move(info),
             std::move(orchid))
         , Slot(std::move(slot))
-        , Tablet(tablet)
+        , Invoker(std::move(invoker))
         , Store(std::move(store))
         , OnlyUpdateRowCache(onlyUpdateRowCache)
     { }
@@ -165,6 +171,10 @@ public:
         , Semaphore_(New<TProfiledAsyncSemaphore>(
             Config_->StoreFlusher->MaxConcurrentFlushes,
             Profiler_.Gauge("/running_store_flushes")))
+        , GlobalStoresUpdateThrottler_(New<TGlobalStoresUpdateThrottler>(
+            /*config*/ nullptr,
+            Bootstrap_->GetConnection(),
+            Profiler_))
         , Orchid_(New<TFlushOrchid>(
             Bootstrap_->GetTabletNodeDynamicConfig()->StoreFlusher->Orchid,
             Profiler_))
@@ -195,22 +205,33 @@ private:
     const IThreadPoolPtr ThreadPool_;
     const TProfiledAsyncSemaphorePtr Semaphore_;
 
+    const TGlobalStoresUpdateThrottlerPtr GlobalStoresUpdateThrottler_;
+
     const TFlushOrchidPtr Orchid_;
     IYPathServicePtr OrchidService_;
 
     NProfiling::TGauge DynamicMemoryUsageActiveCounter_ = Profiler_.WithTag("memory_type", "active").Gauge("/dynamic_memory_usage");
     NProfiling::TGauge DynamicMemoryUsagePassiveCounter_ = Profiler_.WithTag("memory_type", "passive").Gauge("/dynamic_memory_usage");
     NProfiling::TGauge DynamicMemoryUsageBackingCounter_ = Profiler_.WithTag("memory_type", "backing").Gauge("/dynamic_memory_usage");
+    NProfiling::TGauge DynamicMemoryUsageWriteLogsCounter_ = Profiler_.WithTag("memory_type", "write_logs").Gauge("/dynamic_memory_usage");
     NProfiling::TGauge DynamicMemoryUsageOtherCounter_ = Profiler_.WithTag("memory_type", "other").Gauge("/dynamic_memory_usage");
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    NProfiling::TCounter ScheduledFlushesCounter_ = Profiler_.Counter("/scheduled_store_flushes");
+
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
     i64 PassiveMemoryUsage_;
     i64 ActiveMemoryUsage_;
     i64 BackingMemoryUsage_;
+    i64 WriteLogsMemoryUsage_;
+
+    YT_DECLARE_SPIN_LOCK(TSpinLock, TaskSpinLock_);
+    std::vector<std::unique_ptr<TFlushTask>> Tasks_;
+
+    std::atomic<bool> SchedulingInProgress_ = false;
 
     IYPathServicePtr CreateOrchidService()
     {
-        return New<TCompositeMapService>()
+        return CreateCompositeMapService()
             ->AddAttribute(EInternedAttributeKey::Opaque, BIND([] (IYsonConsumer* consumer) {
                 NYTree::BuildYsonFluently(consumer)
                     .Value(true);
@@ -228,6 +249,7 @@ private:
         ThreadPool_->SetThreadCount(config->ThreadPoolSize.value_or(Config_->StoreFlusher->ThreadPoolSize));
         Semaphore_->SetTotal(config->MaxConcurrentFlushes.value_or(Config_->StoreFlusher->MaxConcurrentFlushes));
         Orchid_->Reconfigure(config->Orchid);
+        GlobalStoresUpdateThrottler_->Reconfigure(newNodeConfig->GlobalStoresUpdateThrottler);
     }
 
     void OnBeginSlotScan()
@@ -237,6 +259,7 @@ private:
         ActiveMemoryUsage_ = 0;
         PassiveMemoryUsage_ = 0;
         BackingMemoryUsage_ = 0;
+        WriteLogsMemoryUsage_ = 0;
 
         Orchid_->OnProfiling();
     }
@@ -274,12 +297,93 @@ private:
     {
         const auto& tracker = Bootstrap_->GetNodeMemoryUsageTracker();
         auto otherUsage = tracker->GetUsed(EMemoryCategory::TabletDynamic) -
-            ActiveMemoryUsage_ - PassiveMemoryUsage_ - BackingMemoryUsage_;
+            ActiveMemoryUsage_ - PassiveMemoryUsage_ - BackingMemoryUsage_ - WriteLogsMemoryUsage_;
 
         DynamicMemoryUsageActiveCounter_.Update(ActiveMemoryUsage_);
         DynamicMemoryUsagePassiveCounter_.Update(PassiveMemoryUsage_);
         DynamicMemoryUsageBackingCounter_.Update(BackingMemoryUsage_);
+        DynamicMemoryUsageWriteLogsCounter_.Update(WriteLogsMemoryUsage_);
         DynamicMemoryUsageOtherCounter_.Update(otherUsage);
+
+        std::vector<std::unique_ptr<TFlushTask>> tasks;
+        {
+            auto guard = Guard(TaskSpinLock_);
+            tasks.swap(Tasks_);
+        }
+
+        if (tasks.empty()) {
+            return;
+        }
+
+        SchedulingInProgress_.store(true);
+
+        Bootstrap_->GetControlInvoker()->Invoke(BIND(
+            &TStoreFlusher::ScheduleTasks,
+            MakeStrong(this),
+            Passed(std::move(tasks))));
+    }
+
+    void ScheduleTasks(std::vector<std::unique_ptr<TFlushTask>> tasks)
+    {
+        Shuffle(tasks.begin(), tasks.end());
+
+        tasks.resize(std::clamp<i64>(Semaphore_->GetFree(), 0, ssize(tasks)));
+
+        std::vector<TGlobalStoresUpdateThrottler::TRequest> requests;
+        std::vector<int> requestIndexes;
+        requests.reserve(tasks.size());
+        requestIndexes.reserve(tasks.size());
+
+        for (int index = 0; index < ssize(tasks); ++index) {
+            const auto& task = tasks[index];
+            if (task->OnlyUpdateRowCache) {
+                continue;
+            }
+
+            requests.push_back({
+                .BundleName = task->Info->TabletCellBundle,
+                .CellTag = CellTagFromId(task->Info->TabletId),
+                .StoreCount = 1,
+            });
+            requestIndexes.push_back(index);
+        }
+
+        auto throttleResult = GlobalStoresUpdateThrottler_->Throttle(
+            requests,
+            ETabletStoresUpdateReason::Flush);
+
+        YT_VERIFY(requestIndexes.size() == throttleResult.size());
+
+        for (auto&& [index, isThrottlerAcquired] : Zip(requestIndexes, throttleResult)) {
+            if (!isThrottlerAcquired) {
+                tasks[index].reset();
+            }
+        }
+
+        std::vector<TFuture<void>> futures;
+        futures.reserve(tasks.size());
+        for (auto&& task : tasks) {
+            if (!task) {
+                continue;
+            }
+
+            if (!task->OnlyUpdateRowCache) {
+                ScheduledFlushesCounter_.Increment();
+            }
+
+            auto invoker = task->Invoker;
+            futures.push_back(BIND(
+                &TStoreFlusher::ScheduleStoreFlush,
+                MakeStrong(this),
+                Passed(std::move(task)))
+                .AsyncVia(std::move(invoker))
+                .Run());
+        }
+
+        AllSet(std::move(futures))
+            .Subscribe(BIND([this, this_ = MakeStrong(this)] (const TErrorOr<std::vector<TError>>&) {
+                SchedulingInProgress_.store(false);
+            }));
     }
 
     void ScanTablet(const ITabletSlotPtr& slot, TTablet* tablet, bool isLeader)
@@ -296,11 +400,15 @@ private:
     void ScanTabletForRotationErrors(TTablet* tablet)
     {
         if (tablet->GetDynamicStoreCount() >= DynamicStoreCountLimit) {
-            auto error = TError("Dynamic store count limit is exceeded")
-                << TErrorAttribute("tablet_id", tablet->GetId())
-                << TErrorAttribute("background_activity", ETabletBackgroundActivity::Rotation)
-                << TErrorAttribute("limit", DynamicStoreCountLimit);
-            YT_LOG_DEBUG(error);
+            static constexpr auto Message = "Dynamic store count limit is exceeded"_sb;
+            YT_TLOG_DEBUG(Message)
+                .With("TabletId", tablet->GetId())
+                .With("BackgroundActivity", ETabletBackgroundActivity::Rotation)
+                .With("Limit", DynamicStoreCountLimit);
+            auto error = TError(Message)
+                .With("tablet_id", tablet->GetId())
+                .With("background_activity", ETabletBackgroundActivity::Rotation)
+                .With("limit", DynamicStoreCountLimit);
             tablet->RuntimeData()->Errors
                 .BackgroundErrors[ETabletBackgroundActivity::Rotation].Store(error);
             return;
@@ -314,11 +422,18 @@ private:
     {
         tablet->UpdateUnflushedTimestamp();
 
-        const auto& rowCache = tablet->GetRowCache();
-        if (rowCache && rowCache->GetReallocatingItems()) {
+        if (SchedulingInProgress_.load()) {
             return;
         }
 
+        // NB: The actual flush is started later via the tablet epoch invoker, and the tablet may change by then.
+        // Conditions that can change within the tablet epoch are gathered in IsTabletFlushAllowed
+        // and IsStoreFlushAllowed; they must be checked again right before the flush is started.
+        if (!IsTabletFlushAllowed(tablet)) {
+            return;
+        }
+
+        const auto& rowCache = tablet->GetRowCache();
         auto follower = slot->GetAutomatonState() == EPeerState::Following || slot->GetAutomatonState() == EPeerState::FollowerRecovery;
         if (follower && !rowCache) {
             return;
@@ -335,7 +450,7 @@ private:
 
             auto dynamicStore = store->AsDynamic();
 
-            if (tablet->GetStoreManager()->IsStoreFlushable(dynamicStore)) {
+            if (IsStoreFlushAllowed(tablet, dynamicStore)) {
                 auto taskInfo = New<TFlushTaskInfo>(
                     TGuid::Create(),
                     tablet->GetId(),
@@ -344,15 +459,33 @@ private:
                     slot->GetTabletCellBundleName(),
                     storeId);
 
-                tasks.push_back(std::make_unique<TFlushTask>(taskInfo, Orchid_, slot, tablet, std::move(dynamicStore), onlyUpdateRowCache));
+                tasks.push_back(std::make_unique<TFlushTask>(
+                    taskInfo,
+                    Orchid_,
+                    slot,
+                    tablet->GetEpochAutomatonInvoker(),
+                    std::move(dynamicStore),
+                    onlyUpdateRowCache));
                 pendingTaskInfos.push_back(std::move(taskInfo));
             }
         }
         Orchid_->AddPendingTasks(std::move(pendingTaskInfos));
 
+        auto guard = Guard(TaskSpinLock_);
         for (auto&& task : tasks) {
-            ScanStoreForFlush(std::move(task));
+            Tasks_.push_back(std::move(task));
         }
+    }
+
+    bool IsTabletFlushAllowed(const TTablet* tablet) const
+    {
+        const auto& rowCache = tablet->GetRowCache();
+        return !rowCache || !rowCache->GetReallocatingItems();
+    }
+
+    bool IsStoreFlushAllowed(const TTablet* tablet, const IDynamicStorePtr& store) const
+    {
+        return tablet->GetStoreManager()->IsStoreFlushable(store);
     }
 
     void ScanTabletForLookupCacheReallocation(TTablet* tablet)
@@ -383,7 +516,10 @@ private:
 
     void ReallocateLookupCacheMemory(TTablet* tablet)
     {
-        const auto& rowCache = tablet->GetRowCache();
+        auto rowCache = tablet->GetRowCache();
+        if (!rowCache) {
+            return;
+        }
 
         try {
             auto reallocateResult = BIND(&TRowCache::ReallocateItems, rowCache, Logger())
@@ -395,7 +531,9 @@ private:
 
             rowCache->SetReallocatingItems(false);
         } catch (const std::exception& ex) {
-            YT_LOG_ERROR(ex, "Error reallocating cache memory (TabletId: %v)", tablet->GetId());
+            YT_TLOG_ERROR("Error reallocating cache memory")
+                .With("TabletId", tablet->GetId())
+                .With(ex);
         }
     }
 
@@ -431,12 +569,40 @@ private:
         PassiveMemoryUsage_ += passiveMemoryUsage;
         ActiveMemoryUsage_ += activeMemoryUsage;
         BackingMemoryUsage_ += backingMemoryUsage;
+        WriteLogsMemoryUsage_ += tablet->RuntimeData()->DynamicMemoryUsagePerType[ETabletDynamicMemoryType::WriteLogs].load(
+            std::memory_order::relaxed);
     }
 
-    void ScanStoreForFlush(std::unique_ptr<TFlushTask> task)
+    void ScheduleStoreFlush(std::unique_ptr<TFlushTask> task)
     {
-        auto* tablet = task->Tablet;
+        const auto& slot = task->Slot;
+        auto* tablet = slot->GetTabletManager()->FindTablet(task->Info->TabletId);
+        if (!tablet) {
+            YT_TLOG_DEBUG("Tablet is missing, aborting flush")
+                .With("TabletId", task->Info->TabletId);
+            return;
+        }
+
+        if (tablet->GetMountRevision() != task->Info->MountRevision) {
+            YT_TLOG_ALERT("Unexpected tablet mount revision, aborting flush")
+                .With("TabletId", task->Info->TabletId)
+                .With("ExpectedMountRevision", task->Info->MountRevision)
+                .With("ActualMountRevision", tablet->GetMountRevision());
+            return;
+        }
+
         const auto& store = task->Store;
+        if (!tablet->FindStore(store->GetId())) {
+            return;
+        }
+
+        if (!IsTabletFlushAllowed(tablet)) {
+            return;
+        }
+
+        if (!IsStoreFlushAllowed(tablet, store)) {
+            return;
+        }
 
         const auto& movementData = tablet->SmoothMovementData();
         bool isCommonFlush = movementData.CommonDynamicStoreIds().contains(store->GetId());
@@ -462,20 +628,23 @@ private:
             IsInUnmountWorkflow(state),
             task->OnlyUpdateRowCache);
 
-        tablet->GetEpochAutomatonInvoker()->Invoke(BIND(
+        task->Invoker->Invoke(BIND(
             &TStoreFlusher::FlushStore,
             MakeStrong(this),
             Passed(std::move(guard)),
+            tablet,
+            std::move(tabletSnapshot),
             flushCallback,
             Owned(task.release())));
     }
 
     void FlushStore(
         TAsyncSemaphoreGuard /*guard*/,
+        TTablet* tablet,
+        TTabletSnapshotPtr tabletSnapshot,
         TStoreFlushCallback flushCallback,
         TFlushTask* task)
     {
-        auto* tablet = task->Tablet;
         auto tabletId = tablet->GetId();
         auto writerProfiler = New<TWriterProfiler>();
         const auto& slot = task->Slot;
@@ -483,21 +652,12 @@ private:
         const auto& storeManager = tablet->GetStoreManager();
 
         auto Logger = TabletNodeLogger()
-            .WithTag("%v, StoreId: %v",
-                tablet->GetLoggingTag(),
-                store->GetId());
+            .WithTags(tablet->GetLoggingTags())
+            .WithTag("StoreId", store->GetId());
 
         auto traceId = task->Info->TaskId;
         auto traceContext = TTraceContext::NewRoot("StoreFlusher", traceId);
         TTraceContextGuard traceContextGuard(traceContext);
-
-        const auto& snapshotStore = Bootstrap_->GetTabletSnapshotStore();
-        auto tabletSnapshot = snapshotStore->FindTabletSnapshot(tablet->GetId(), tablet->GetMountRevision());
-        if (!tabletSnapshot) {
-            YT_LOG_DEBUG("Tablet snapshot is missing, aborting flush");
-            storeManager->BackoffStoreFlush(store);
-            return;
-        }
 
         PackBaggageFromTabletSnapshot(traceContext, ETabletIOCategory::StoreFlush, tabletSnapshot);
 
@@ -505,7 +665,7 @@ private:
         try {
             NProfiling::TWallTimer timer;
 
-            YT_LOG_INFO("Store flush started");
+            YT_TLOG_INFO("Store flush started");
 
             auto transactionAttributes = CreateEphemeralAttributes();
             transactionAttributes->Set("title", Format("Store flush: table %v, store %v, tablet %v",
@@ -529,8 +689,8 @@ private:
             auto currentTimestamp = transaction->GetStartTimestamp();
             auto retainedTimestamp = CalculateRetainedTimestamp(currentTimestamp, mountConfig->MinDataTtl);
 
-            YT_LOG_INFO("Store flush transaction created (TransactionId: %v)",
-                transaction->GetId());
+            YT_TLOG_INFO("Store flush transaction created")
+                .With("TransactionId", transaction->GetId());
 
             tablet->GetStructuredLogger()->LogEvent("start_flush")
                 .Item("store_id").Value(store->GetId())
@@ -540,8 +700,12 @@ private:
 
             auto throttler = Bootstrap_->GetOutThrottler(EWorkloadCategory::SystemTabletStoreFlush);
 
+            auto flushInvoker = Bootstrap_->GetTabletNodeDynamicConfig()->StoreFlusher->UseQueryPool
+                ? Bootstrap_->GetQueryPoolInvoker("$store_flush", ToString(task->Info->TaskId))
+                : ThreadPool_->GetInvoker();
+
             auto asyncFlushResult = BIND(flushCallback)
-                .AsyncVia(ThreadPool_->GetInvoker())
+                .AsyncVia(std::move(flushInvoker))
                 .Run(transaction, std::move(throttler), currentTimestamp, writerProfiler, task->Info);
 
             auto flushResult = WaitFor(asyncFlushResult)
@@ -567,13 +731,14 @@ private:
                     ToProto(updateTabletStoresReq.mutable_unleashed_backing_store_id(), store->GetId());
                 }
 
-                updateTabletStoresReq.set_conflict_horizon_timestamp(store->GetMaxTimestamp());
+                updateTabletStoresReq.set_conflict_horizon_timestamp(ToProto(store->GetMaxTimestamp()));
             }
 
             updateTabletStoresReq.set_create_hunk_chunks_during_prepare(true);
 
             ToProto(updateTabletStoresReq.add_stores_to_remove()->mutable_store_id(), store->GetId());
             updateTabletStoresReq.set_update_reason(ToProto(ETabletStoresUpdateReason::Flush));
+            updateTabletStoresReq.set_throttle_at_master(GlobalStoresUpdateThrottler_->IsEnabled());
 
             // If dynamic stores for an ordered tablet are requested both with flush and
             // via AllocateDynamicStore, reordering is possible and dynamic stores will
@@ -595,13 +760,13 @@ private:
                 // and the tablet will have two dynamic stores as usual.
                 if (potentialDynamicStoreCount <= DynamicStoreIdPoolSize) {
                     updateTabletStoresReq.set_request_dynamic_store_id(true);
-                    YT_LOG_DEBUG("Dynamic store id requested with flush (PotentialDynamicStoreCount: %v)",
-                        potentialDynamicStoreCount);
+                    YT_TLOG_DEBUG("Dynamic store id requested with flush")
+                        .With("PotentialDynamicStoreCount", potentialDynamicStoreCount);
                 }
             }
 
             if (tabletSnapshot->Settings.MountConfig->MergeRowsOnFlush) {
-                updateTabletStoresReq.set_retained_timestamp(retainedTimestamp);
+                updateTabletStoresReq.set_retained_timestamp(ToProto(retainedTimestamp));
             }
 
             tablet->GetStructuredLogger()->LogEvent("end_flush")
@@ -638,16 +803,20 @@ private:
             tabletSnapshot->TabletRuntimeData->Errors
                 .BackgroundErrors[ETabletBackgroundActivity::Flush].Store(TError());
 
-            YT_LOG_INFO("Store flush completed (WallTime: %v)",
-                timer.GetElapsedTime());
+            YT_TLOG_INFO("Store flush completed")
+                .With("WallTime", timer.GetElapsedTime());
         } catch (const std::exception& ex) {
-            auto error = TError(ex)
-                << TErrorAttribute("tablet_id", tabletId)
-                << TErrorAttribute("background_activity", ETabletBackgroundActivity::Flush);
+            static constexpr auto Message = "Error flushing tablet store, backing off"_sb;
+            auto error = TError(Message)
+                .With("tablet_id", tabletId)
+                .With("background_activity", ETabletBackgroundActivity::Flush)
+                .With(ex);
 
             tabletSnapshot->TabletRuntimeData->Errors
                 .BackgroundErrors[ETabletBackgroundActivity::Flush].Store(error);
-            YT_LOG_ERROR(error, "Error flushing tablet store, backing off");
+            YT_TLOG_ERROR(Message)
+                .With("BackgroundActivity", ETabletBackgroundActivity::Flush)
+                .With(ex);
 
             storeManager->BackoffStoreFlush(store);
 

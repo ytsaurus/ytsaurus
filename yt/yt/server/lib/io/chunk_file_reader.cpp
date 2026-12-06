@@ -10,6 +10,7 @@
 
 #include <yt/yt/core/misc/checksum.h>
 #include <yt/yt/core/misc/fs.h>
+#include <yt/yt/core/misc/memory_usage_tracker.h>
 
 #include <yt/yt/client/misc/workload.h>
 
@@ -99,7 +100,8 @@ TRefCountedChunkMetaPtr DeserializeChunkMeta(
             try {
                 onBrokenMeta(metaBlob);
             } catch (const std::exception& ex) {
-                YT_LOG_WARNING(ex, "Caught unexpected exception during execution of OnBrokenMeta callback");
+                YT_TLOG_WARNING("Caught unexpected exception during execution of OnBrokenMeta callback")
+                    .With(ex);
             }
         }
         THROW_ERROR_EXCEPTION(
@@ -108,7 +110,7 @@ TRefCountedChunkMetaPtr DeserializeChunkMeta(
             chunkMetaFilename,
             metaHeader.Checksum,
             checksum)
-            << TErrorAttribute("meta_file_length", metaFileBlob.Size());
+            .With("meta_file_length", metaFileBlob.Size());
     }
 
     if (chunkId != NullChunkId && metaHeader.ChunkId != chunkId) {
@@ -152,7 +154,8 @@ std::vector<TBlock> DeserializeBlocks(
                     try {
                         onBrokenBlock(blockIndex, blockInfo, block);
                     } catch (const std::exception& ex) {
-                        YT_LOG_WARNING(ex, "Caught unexpected exception during execution of OnBrokenBlock callback");
+                        YT_TLOG_WARNING("Caught unexpected exception during execution of OnBrokenBlock callback")
+                            .With(ex);
                     }
                 }
                 THROW_ERROR_EXCEPTION(
@@ -162,8 +165,8 @@ std::vector<TBlock> DeserializeBlocks(
                     chunkFileName,
                     blockInfo.Checksum,
                     checksum)
-                    << TErrorAttribute("first_block_index", blockRange.StartBlockIndex)
-                    << TErrorAttribute("block_count", blockRange.EndBlockIndex - blockRange.StartBlockIndex);
+                    .With("first_block_index", blockRange.StartBlockIndex)
+                    .With("block_count", blockRange.EndBlockIndex - blockRange.StartBlockIndex);
             }
         }
         blocks.emplace_back(block, blockInfo.Checksum);
@@ -177,7 +180,7 @@ std::vector<TBlock> DeserializeBlocks(
 TChunkFileReader::TChunkFileReader(
     IIOEnginePtr ioEngine,
     TChunkId chunkId,
-    TString fileName,
+    std::string fileName,
     bool validateBlocksChecksums,
     IBlocksExtCache* blocksExtCache)
     : IOEngine_(std::move(ioEngine))
@@ -191,6 +194,7 @@ TFuture<std::vector<TBlock>> TChunkFileReader::ReadBlocks(
     const TClientChunkReadOptions& options,
     const std::vector<int>& blockIndexes,
     TFairShareSlotId fairShareSlotId,
+    std::optional<TIOFairShareState> fairShareState,
     TBlocksExtPtr blocksExt)
 {
     std::vector<TFuture<std::vector<TBlock>>> futures;
@@ -210,7 +214,13 @@ TFuture<std::vector<TBlock>> TChunkFileReader::ReadBlocks(
             }
 
             int blockCount = endLocalIndex - startLocalIndex;
-            auto subfuture = DoReadBlocks(options, startBlockIndex, blockCount, fairShareSlotId, blocksExt);
+            auto subfuture = DoReadBlocks(
+                options,
+                startBlockIndex,
+                blockCount,
+                fairShareSlotId,
+                fairShareState,
+                blocksExt);
             futures.push_back(std::move(subfuture));
 
             localIndex = endLocalIndex;
@@ -242,12 +252,19 @@ TFuture<std::vector<TBlock>> TChunkFileReader::ReadBlocks(
     int firstBlockIndex,
     int blockCount,
     TFairShareSlotId fairShareSlotId,
+    std::optional<TIOFairShareState> fairShareState,
     TBlocksExtPtr blocksExt)
 {
     YT_VERIFY(firstBlockIndex >= 0);
 
     try {
-        return DoReadBlocks(options, firstBlockIndex, blockCount, fairShareSlotId, std::move(blocksExt));
+        return DoReadBlocks(
+            options,
+            firstBlockIndex,
+            blockCount,
+            fairShareSlotId,
+            fairShareState,
+            std::move(blocksExt));
     } catch (const std::exception& ex) {
         return MakeFuture<std::vector<TBlock>>(ex);
     }
@@ -271,10 +288,17 @@ i64 TChunkFileReader::GetMetaSize() const
 TFuture<TRefCountedChunkMetaPtr> TChunkFileReader::GetMeta(
     const TClientChunkReadOptions& options,
     TFairShareSlotId fairShareSlotId,
+    std::optional<TIOFairShareState> fairShareState,
     const std::optional<TPartitionTags>& partitionTags)
 {
+    // Partition tag filtering not implemented here
+    // because there is no practical need.
+    // Implement when necessary.
+    YT_VERIFY(!partitionTags);
+
     try {
-        return DoReadMeta(options, partitionTags, fairShareSlotId);
+        return OpenMetaFile(options.WorkloadDescriptor.Category)
+            .Apply(BIND(&TChunkFileReader::DoReadMeta, MakeStrong(this), options, fairShareSlotId, fairShareState));
     } catch (const std::exception& ex) {
         return MakeFuture<TRefCountedChunkMetaPtr>(ex);
     }
@@ -325,15 +349,23 @@ TFuture<void> TChunkFileReader::PrepareToReadChunkFragments(
                     }
                 }
 
-                return DoReadMeta(options, /*partitionTags*/ {}, /*fairShareSlotId*/ {})
-                    .Apply(BIND([=, this, this_ = MakeStrong(this)] (const TRefCountedChunkMetaPtr& meta) {
-                        auto guard = Guard(ChunkFragmentReadsLock_);
-                        BlocksExt_ = New<NIO::TBlocksExt>(GetProtoExtension<NChunkClient::NProto::TBlocksExt>(meta->extensions()));
-                        if (BlocksExtCache_) {
-                            BlocksExtCache_->Put(meta, BlocksExt_);
-                        }
-                        ChunkFragmentReadsPrepared_[directIOFlag].store(true);
-                    }));
+                auto metaFileFuture = OpenMetaFile(options.WorkloadDescriptor.Category);
+                return metaFileFuture.Apply(BIND([=, this, this_ = MakeStrong(this)] (const TMetaFile& metaFile) {
+                    auto memoryGuard = TMemoryUsageTrackerGuard::Acquire(options.MemoryUsageTracker, metaFile.Size);
+                    return DoReadMeta(options, /*fairShareSlotId*/ {}, /*fairShareState*/ {}, metaFile)
+                        .Apply(BIND([=, this, this_ = MakeStrong(this), memoryGuard = std::move(memoryGuard)] (const TRefCountedChunkMetaPtr& meta) {
+                            auto guard = Guard(ChunkFragmentReadsLock_);
+                            // The other I/O mode may have already published the blocks extension.
+                            // Fragment requests access it without taking ChunkFragmentReadsLock_.
+                            if (!BlocksExt_) {
+                                BlocksExt_ = New<NIO::TBlocksExt>(GetProtoExtension<NChunkClient::NProto::TBlocksExt>(meta->extensions()));
+                                if (BlocksExtCache_) {
+                                    BlocksExtCache_->Put(meta, BlocksExt_);
+                                }
+                            }
+                            ChunkFragmentReadsPrepared_[directIOFlag].store(true);
+                        }));
+                }));
             }))
             .ToUncancelable();
 
@@ -370,8 +402,8 @@ TReadRequest TChunkFileReader::MakeChunkFragmentReadRequest(
         THROW_ERROR_EXCEPTION(
             NChunkClient::EErrorCode::MalformedReadRequest,
             "Invalid block index in fragment descriptor")
-            << makeErrorAttributes()
-            << TErrorAttribute("block_count", BlocksExt_->Blocks.size());
+            .With(makeErrorAttributes())
+            .With("block_count", BlocksExt_->Blocks.size());
     }
 
     const auto& blockInfo = BlocksExt_->Blocks[fragmentDescriptor.BlockIndex];
@@ -383,7 +415,7 @@ TReadRequest TChunkFileReader::MakeChunkFragmentReadRequest(
         THROW_ERROR_EXCEPTION(
             NChunkClient::EErrorCode::MalformedReadRequest,
             "Negative length in fragment descriptor")
-            << makeErrorAttributes();
+            .With(makeErrorAttributes());
     }
 
     if (fragmentDescriptor.BlockOffset < 0 ||
@@ -392,8 +424,8 @@ TReadRequest TChunkFileReader::MakeChunkFragmentReadRequest(
         THROW_ERROR_EXCEPTION(
             NChunkClient::EErrorCode::MalformedReadRequest,
             "Fragment is out of block range")
-            << makeErrorAttributes()
-            << TErrorAttribute("block_size", blockInfo.Size);
+            .With(makeErrorAttributes())
+            .With("block_size", blockInfo.Size);
     }
 
     return TReadRequest{
@@ -437,6 +469,7 @@ TFuture<std::vector<TBlock>> TChunkFileReader::DoReadBlocks(
     int firstBlockIndex,
     int blockCount,
     TFairShareSlotId fairShareSlotId,
+    std::optional<TIOFairShareState> fairShareState,
     NIO::TBlocksExtPtr blocksExt,
     TIOEngineHandlePtr dataFile)
 {
@@ -448,13 +481,20 @@ TFuture<std::vector<TBlock>> TChunkFileReader::DoReadBlocks(
     }
 
     if (!blocksExt) {
-        return DoReadMeta(options, /*partitionTags*/ {}, fairShareSlotId)
+        return GetMeta(options, fairShareSlotId, fairShareState)
             .Apply(BIND([=, this, this_ = MakeStrong(this)] (const TRefCountedChunkMetaPtr& meta) {
                 auto loadedBlocksExt = New<NIO::TBlocksExt>(GetProtoExtension<NChunkClient::NProto::TBlocksExt>(meta->extensions()));
                 if (BlocksExtCache_) {
                     BlocksExtCache_->Put(meta, loadedBlocksExt);
                 }
-                return DoReadBlocks(options, firstBlockIndex, blockCount, fairShareSlotId, loadedBlocksExt, dataFile);
+                return DoReadBlocks(
+                    options,
+                    firstBlockIndex,
+                    blockCount,
+                    fairShareSlotId,
+                    fairShareState,
+                    loadedBlocksExt,
+                    dataFile);
             }))
             .ToUncancelable();
     }
@@ -470,6 +510,7 @@ TFuture<std::vector<TBlock>> TChunkFileReader::DoReadBlocks(
                         firstBlockIndex,
                         blockCount,
                         fairShareSlotId,
+                        fairShareState,
                         blocksExt,
                         dataFile);
                 }));
@@ -501,6 +542,7 @@ TFuture<std::vector<TBlock>> TChunkFileReader::DoReadBlocks(
             firstBlockInfo.Offset,
             totalSize,
             fairShareSlotId,
+            fairShareState,
         }},
         options.WorkloadDescriptor.Category,
         GetRefCountedTypeCookie<TChunkFileReaderBufferTag>(),
@@ -512,38 +554,40 @@ TFuture<std::vector<TBlock>> TChunkFileReader::DoReadBlocks(
 
 TFuture<TRefCountedChunkMetaPtr> TChunkFileReader::DoReadMeta(
     const TClientChunkReadOptions& options,
-    const std::optional<TPartitionTags>& partitionTags,
-    TFairShareSlotId fairShareSlotId)
+    TFairShareSlotId fairShareSlotId,
+    std::optional<TIOFairShareState> fairShareState,
+    const TMetaFile& metaFile)
 {
-    // Partition tag filtering not implemented here
-    // because there is no practical need.
-    // Implement when necessary.
-    YT_VERIFY(!partitionTags);
-
     auto metaFileName = FileName_ + ChunkMetaSuffix;
 
-    YT_LOG_DEBUG("Started reading chunk meta file (FileName: %v)",
-        metaFileName);
+    YT_TLOG_DEBUG("Started reading chunk meta file")
+        .With("FileName", metaFileName);
 
-    return IOEngine_->ReadAll(
-        metaFileName,
+    return IOEngine_->Read(
+        {{
+            .Handle = metaFile.Handle,
+            .Offset = 0,
+            .Size = metaFile.Size,
+            .FairShareSlotId = fairShareSlotId,
+            .FairShareState = fairShareState,
+        }},
         options.WorkloadDescriptor.Category,
-        options.ReadSessionId,
-        fairShareSlotId)
+        GetRefCountedTypeCookie<TChunkFileReaderMetaBufferTag>(),
+        options.ReadSessionId)
         .Apply(BIND(&TChunkFileReader::OnMetaRead, MakeStrong(this), metaFileName, options.ChunkReaderStatistics)
             .AsyncVia(IOEngine_->GetAuxPoolInvoker()));
 }
 
 TRefCountedChunkMetaPtr TChunkFileReader::OnMetaRead(
-    const TString& metaFileName,
+    const std::string& metaFileName,
     TChunkReaderStatisticsPtr chunkReaderStatistics,
     const TReadResponse& readResponse)
 {
     YT_VERIFY(readResponse.OutputBuffers.size() == 1);
     const auto& metaFileBlob = readResponse.OutputBuffers[0];
 
-    YT_LOG_DEBUG("Finished reading chunk meta file (FileName: %v)",
-        metaFileName);
+    YT_TLOG_DEBUG("Finished reading chunk meta file")
+        .With("FileName", metaFileName);
 
     chunkReaderStatistics->MetaBytesReadFromDisk.fetch_add(
         metaFileBlob.Size(),
@@ -557,6 +601,20 @@ TRefCountedChunkMetaPtr TChunkFileReader::OnMetaRead(
         metaFileName,
         ChunkId_,
         BIND(&TChunkFileReader::DumpBrokenMeta, MakeWeak(this)));
+}
+
+TFuture<TChunkFileReader::TMetaFile> TChunkFileReader::OpenMetaFile(EWorkloadCategory category)
+{
+    auto path = FileName_ + ChunkMetaSuffix;
+    return IOEngine_->Open({path, OpenExisting | RdOnly | Seq | CloseOnExec}, category)
+        .Apply(BIND([path] (const TIOEngineHandlePtr& handle) {
+            auto size = handle->GetLength();
+            if (size < 0) {
+                THROW_ERROR_EXCEPTION(NFS::EErrorCode::IOError, "Failed to get size of file %v", path)
+                    .With(TError::FromSystem());
+            }
+            return TMetaFile{.Handle = handle, .Size = size};
+        }).AsyncVia(IOEngine_->GetAuxPoolInvoker()));
 }
 
 TFuture<TIOEngineHandlePtr> TChunkFileReader::OpenDataFile(EDirectIOFlag useDirectIO)
@@ -573,9 +631,9 @@ TFuture<TIOEngineHandlePtr> TChunkFileReader::OpenDataFile(EDirectIOFlag useDire
     }
 
     if (!fileHandleFuture) {
-        YT_LOG_DEBUG("Started opening chunk data file (FileName: %v, DirectIO: %v)",
-            FileName_,
-            useDirectIO);
+        YT_TLOG_DEBUG("Started opening chunk data file")
+            .With("FileName", FileName_)
+            .With("DirectIO", useDirectIO);
 
         EOpenMode mode = OpenExisting | RdOnly | CloseOnExec;
         if (useDirectIO == EDirectIOFlag::On) {
@@ -591,10 +649,10 @@ TFuture<TIOEngineHandlePtr> TChunkFileReader::OpenDataFile(EDirectIOFlag useDire
 
 TIOEngineHandlePtr TChunkFileReader::OnDataFileOpened(EDirectIOFlag useDirectIO, const TIOEngineHandlePtr& file)
 {
-    YT_LOG_DEBUG("Finished opening chunk data file (FileName: %v, Handle: %v, DirectIO: %v)",
-        FileName_,
-        static_cast<FHANDLE>(*file),
-        useDirectIO);
+    YT_TLOG_DEBUG("Finished opening chunk data file")
+        .With("FileName", FileName_)
+        .With("Handle", static_cast<FHANDLE>(*file))
+        .With("DirectIO", useDirectIO);
 
     DataFileHandle_[useDirectIO] = file;
 

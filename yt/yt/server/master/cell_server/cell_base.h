@@ -7,7 +7,6 @@
 #include <yt/yt/server/master/cell_master/public.h>
 #include <yt/yt/server/master/cell_master/gossip_value.h>
 
-#include <yt/yt/server/master/node_tracker_server/node.h>
 #include <yt/yt/server/master/node_tracker_server/public.h>
 
 #include <yt/yt/server/master/object_server/object.h>
@@ -20,14 +19,15 @@
 
 #include <yt/yt/client/node_tracker_client/node_directory.h>
 
-#include <yt/yt/core/misc/property.h>
-
 #include <yt/yt/core/yson/public.h>
 
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <library/cpp/yt/memory/ref_tracked.h>
 
+#include <library/cpp/yt/misc/property.h>
+
+#include <deque>
 #include <optional>
 
 namespace NYT::NCellServer {
@@ -41,13 +41,26 @@ struct TCellStatus
 
     bool operator==(const TCellStatus& other) const = default;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TCellStatus, 0x258e5957);
 };
 
 void ToProto(NProto::TCellStatus* protoStatus, const TCellStatus& statistics);
 void FromProto(TCellStatus* status, const NProto::TCellStatus& protoStatistics);
 
 void Serialize(const TCellStatus& status, NYson::IYsonConsumer* consumer);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TCellHealthHistoryItem
+{
+    TInstant Time;
+    ECellHealth Health;
+};
+
+void Serialize(const TCellHealthHistoryItem& item, NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -68,7 +81,10 @@ public:
         TError LastRevocationReason;
         NTransactionServer::TTransactionRawPtr PrerequisiteTransaction;
 
-        void Persist(const NCellMaster::TPersistenceContext& context);
+        // Diagnostics only, not persisted.
+        TError LastHydraRestartReason;
+
+        PHOENIX_DECLARE_TYPE(TPeer, 0xbb865d18);
     };
 
     using TPeerList = TCompactVector<TPeer, TypicalPeerCount>;
@@ -90,6 +106,9 @@ public:
     //! Last cell status reported during gossip.
     // NB: This field is intentionally transient.
     DEFINE_BYREF_RW_PROPERTY(std::optional<TCellStatus>, LastGossipStatus);
+
+    //! History of cluster health changes. Diagnostics only, not persisted.
+    DEFINE_BYREF_RO_PROPERTY(std::deque<TCellHealthHistoryItem>, HealthHistory);
 
     //! Overrides `peer_count` in cell bundle.
     DEFINE_BYREF_RW_PROPERTY(std::optional<int>, PeerCount);
@@ -113,9 +132,6 @@ public:
 public:
     explicit TCellBase(TTamedCellId id);
 
-    virtual void Save(NCellMaster::TSaveContext& context) const;
-    virtual void Load(NCellMaster::TLoadContext& context);
-
     virtual NHiveClient::TCellDescriptor GetDescriptor() const = 0;
     virtual int GetDescriptorConfigVersion() const;
 
@@ -132,14 +148,14 @@ public:
 
     void AssignPeer(const NHiveClient::TCellPeerDescriptor& descriptor, int peerId);
     void RevokePeer(int peerId, const TError& reason);
-    void ExpirePeerRevocationReasons(TInstant deadline);
+    void ExpireDiagnosticErrors(TInstant deadline);
 
     void AttachPeer(NNodeTrackerServer::TNode* node, int peerId);
     void DetachPeer(NNodeTrackerServer::TNode* node);
     void UpdatePeerSeenTime(int peerId, TInstant when);
     void UpdatePeerState(int peerId, EPeerState peerState);
 
-    NNodeTrackerServer::TNode::TCellSlot* FindCellSlot(int peerId) const;
+    NNodeTrackerServer::TCellSlot* FindCellSlot(int peerId) const;
 
     NHydra::EPeerState GetPeerState(int peerId) const;
 
@@ -157,6 +173,12 @@ public:
 
     //! Recompute cluster statistics from multicell statistics.
     void RecomputeClusterStatus();
+
+    void UpdateHealthHistory(
+        ECellHealth oldHealth,
+        ECellHealth newHealth,
+        int healthHistoryMaxSize,
+        TDuration healthHistoryExpirationTime);
 
     //! Helper to calculate aggregated health.
     static ECellHealth CombineHealths(ECellHealth lhs, ECellHealth rhs);
@@ -177,6 +199,8 @@ public:
 protected:
     ECellHealth GetCumulativeIndependentPeersHealth() const;
     ECellHealth GetCumulativeDependentPeersHealth() const;
+
+    PHOENIX_DECLARE_VIRTUAL_TYPE(TCellBase, 0x1965e554);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TCellBase)

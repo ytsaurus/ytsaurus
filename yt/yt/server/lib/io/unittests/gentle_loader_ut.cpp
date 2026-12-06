@@ -22,7 +22,7 @@ using namespace NConcurrency;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-YT_DEFINE_GLOBAL(const NLogging::TLogger, Logger, "GentleLoadTest");
+YT_DEFINE_LEAKY_GLOBAL(const NLogging::TLogger, Logger, "GentleLoadTest");
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -43,9 +43,9 @@ public:
         NFs::RemoveRecursive(Name_);
     }
 
-    const TString& GetName() const
+    std::string GetName() const
     {
-        return Name_;
+        return std::string(Name_);
     }
 
 private:
@@ -256,6 +256,11 @@ public:
         return EDirectIOPolicy::Never;
     }
 
+    EDirectIOPolicy UseDirectIOForWrites() const override
+    {
+        return EDirectIOPolicy::Never;
+    }
+
     bool IsInFlightRequestLimitExceeded() const override
     {
         return false;
@@ -371,9 +376,9 @@ protected:
             auto roundResult = WaitForFast(queue->Dequeue())
                 .ValueOrThrow();
             result.push_back(roundResult);
-            YT_LOG_INFO("Next congested step (Index: %v, IOPS: %v)",
-                index,
-                roundResult);
+            YT_TLOG_INFO("Next congested step")
+                .With("Index", index)
+                .With("IOPS", roundResult);
         }
 
         gentleLoader->Stop();
@@ -384,7 +389,7 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TGentleLoaderTest, TestSimple)
+TEST_F(TGentleLoaderTest, Simple)
 {
     IOEngineConfig_.ThreadsCount = 4;
     IOEngineConfig_.ReadLatency = TDuration::MilliSeconds(10);
@@ -398,7 +403,7 @@ TEST_F(TGentleLoaderTest, TestSimple)
     EXPECT_LE(lastResult, 500);
 }
 
-TEST_F(TGentleLoaderTest, TestErrorHandling)
+TEST_F(TGentleLoaderTest, ErrorHandling)
 {
     IOEngineConfig_.ThreadsCount = 4;
     IOEngineConfig_.ReadLatency = TDuration::MilliSeconds(10);
@@ -417,7 +422,7 @@ TEST_F(TGentleLoaderTest, TestErrorHandling)
     EXPECT_LE(lastResult, 600);
 }
 
-TEST_F(TGentleLoaderTest, TestAllFailing)
+TEST_F(TGentleLoaderTest, AllFailing)
 {
     IOEngineConfig_.ThreadsCount = 4;
     IOEngineConfig_.ReadLatency = TDuration::MilliSeconds(10);
@@ -435,7 +440,7 @@ TEST_F(TGentleLoaderTest, TestAllFailing)
     EXPECT_LE(lastResult, 10);
 }
 
-TEST_F(TGentleLoaderTest, TestInteractiveOverloaded)
+TEST_F(TGentleLoaderTest, InteractiveOverloaded)
 {
     // Setup high-rate environment.
     IOEngineConfig_.ThreadsCount = 4;
@@ -455,7 +460,7 @@ TEST_F(TGentleLoaderTest, TestInteractiveOverloaded)
     EXPECT_LE(lastResult, 10);
 }
 
-TEST_F(TGentleLoaderTest, TestWriteLimit)
+TEST_F(TGentleLoaderTest, WriteLimit)
 {
     GentleLoaderConfig_->MaxWriteRate = GentleLoaderConfig_->PacketSize * 50;
     GentleLoaderConfig_->DefaultReadToWriteRatio =  50; // only writes

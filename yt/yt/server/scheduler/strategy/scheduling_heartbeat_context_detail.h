@@ -4,6 +4,8 @@
 
 #include <yt/yt/ytlib/scheduler/job_resources_with_quota.h>
 
+#include <yt/yt/core/actions/public.h>
+
 #include <yt/yt/core/misc/arithmetic_formula.h>
 
 namespace NYT::NScheduler::NStrategy {
@@ -18,6 +20,7 @@ public:
         int nodeShardId,
         TSchedulerConfigPtr config,
         TExecNodePtr node,
+        IInvokerPtr backgroundInvoker,
         const std::vector<TAllocationPtr>& runningAllocations,
         const NChunkClient::TMediumDirectoryPtr& mediumDirectory,
         const TJobResources& defaultMinSpareAllocationResources);
@@ -32,7 +35,7 @@ public:
     TJobResources GetNodeFreeResourcesWithoutDiscount() const override;
 
     TJobResources GetNodeFreeResourcesWithDiscount() const override;
-    TDiskResources GetNodeFreeDiskResourcesWithDiscount(const TJobResources& allocationResources) const override;
+    TDiskResources GetNodeFreeDiskResourcesWithDiscount() const override;
 
     const TJobResources& ResourceLimits() const override;
     const TJobResources& ResourceUsage() const;
@@ -46,6 +49,7 @@ public:
 
     bool CanStartAllocation(
         const TJobResourcesWithQuota& allocationResourcesWithQuota,
+        bool considerDiskUsage,
         TEnumIndexedArray<EJobResourceWithDiskQuotaType, bool>* unsatisfiedResources) const override;
     bool CanStartMoreAllocations(
         const std::optional<TJobResources>& customMinSpareAllocationResources) const override;
@@ -69,8 +73,8 @@ public:
 
     void PreemptAllocation(const TAllocationPtr& allocation, TDuration preemptionTimeout, NPolicy::EAllocationPreemptionReason preemptionReason) override;
 
-    NPolicy::TScheduleAllocationsStatistics GetSchedulingStatistics() const override;
-    void SetSchedulingStatistics(NPolicy::TScheduleAllocationsStatistics statistics) override;
+    NPolicy::TScheduleAllocationsStatisticsPtr GetSchedulingStatistics() const override;
+    void SetSchedulingStatistics(NPolicy::TScheduleAllocationsStatisticsPtr statistics) override;
 
     void StoreScheduleAllocationExecDurationEstimate(TDuration duration) override;
     TDuration ExtractScheduleAllocationExecDurationEstimate() override;
@@ -107,7 +111,7 @@ private:
     std::optional<int> DiscountMediumIndex_;
     TJobResourcesWithQuotaDiscount Discount_;
 
-    NPolicy::TScheduleAllocationsStatistics SchedulingStatistics_;
+    NPolicy::TScheduleAllocationsStatisticsPtr SchedulingStatistics_;
 
     std::optional<TDuration> ScheduleAllocationExecDurationEstimate_;
 
@@ -121,8 +125,6 @@ private:
     TJobResourcesWithQuota ToJobResourcesWithQuota(const TJobResourcesWithQuotaDiscount& resources) const;
     TDiskQuota ToDiscountDiskQuota(std::optional<i64> discountMediumQuota) const;
     i64 GetDiscountMediumQuota(const TDiskQuota& diskQuota) const;
-
-    static bool IsFullHostGpuAllocation(const TJobResources& allocationResources);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

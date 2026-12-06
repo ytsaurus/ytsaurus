@@ -38,7 +38,8 @@ public:
         TStoreLocationPtr location,
         NConcurrency::TLease lease,
         NNode::TLockedChunkGuard lockedChunkGuard,
-        NChunkClient::IChunkWriter::TWriteBlocksOptions writeBlocksOptions);
+        NChunkClient::IChunkWriter::TWriteBlocksOptions writeBlocksOptions,
+        TWriteSessionStartCountersPtr startCounters);
 
     i64 GetMemoryUsage() const override;
     i64 GetTotalSize() const override;
@@ -88,13 +89,16 @@ private:
         int startBlockIndex,
         std::vector<NChunkClient::TBlock> blocks,
         i64 cumulativeBlockSize,
+        std::optional<NIO::TIOFairShareState> fairShareState,
         bool enableCaching) override;
-    TFuture<void> PreparePutBlocks(
+    void PreparePutBlocks(
         int startBlockIndex,
         std::vector<NChunkClient::TBlock> blocks,
         bool useCumulativeBlockSize,
         bool enableCaching);
-    void DoPerformPutBlocks(NNode::TLocationFairShareSlotPtr fairShareQueueSlot);
+    void DoPerformPutBlocks(
+        NNode::TLocationFairShareSlotPtr fairShareQueueSlot,
+        std::optional<NIO::TIOFairShareState> fairShareState);
     void OnBlocksWritten(
         int beginBlockIndex,
         int endBlockIndex,
@@ -104,6 +108,7 @@ private:
         int startBlockIndex,
         int blockCount,
         i64 cumulativeBlockSize,
+        std::optional<NIO::TIOFairShareState> fairShareState,
         TDuration requestTimeout,
         bool instantReplyOnThrottling,
         const NNodeTrackerClient::TNodeDescriptor& targetDescriptor) override;
@@ -115,7 +120,8 @@ private:
 
     TFuture<TFinishResult> DoFinish(
         const NChunkClient::TRefCountedChunkMetaPtr& chunkMeta,
-        std::optional<int> blockCount) override;
+        std::optional<int> blockCount,
+        std::optional<NIO::TIOFairShareState> fairShareState) override;
     TFinishResult OnFinished(
         NNode::TLocationFairShareSlotPtr fairShareQueueSlot,
         const TError& error);
@@ -140,4 +146,3 @@ DEFINE_REFCOUNTED_TYPE(TBlobSession)
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NDataNode
-

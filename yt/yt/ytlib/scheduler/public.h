@@ -100,6 +100,7 @@ DECLARE_REFCOUNTED_STRUCT(TDelayConfig)
 DECLARE_REFCOUNTED_STRUCT(TPatchSpecProtocolTestingOptions)
 DECLARE_REFCOUNTED_STRUCT(TTestingOperationOptions)
 DECLARE_REFCOUNTED_STRUCT(TJobSplitterConfig)
+DECLARE_REFCOUNTED_STRUCT(TSlowStartConfig)
 DECLARE_REFCOUNTED_STRUCT(TAutoMergeConfig)
 DECLARE_REFCOUNTED_STRUCT(TSchedulingTagRuleConfig)
 DECLARE_REFCOUNTED_STRUCT(TSamplingConfig)
@@ -171,11 +172,11 @@ DECLARE_REFCOUNTED_STRUCT(TInputQueryFilterOptions)
 DECLARE_REFCOUNTED_STRUCT(TInputQueryOptions)
 
 using TJobShellOptionsMap = THashMap<
-    TString,
+    std::string,
     TOperationJobShellRuntimeParametersPtr>;
 
 using TJobShellOptionsUpdateMap = THashMap<
-    TString,
+    std::string,
     std::optional<TOperationJobShellRuntimeParametersPtr>>;
 
 struct TDiskQuota;
@@ -187,8 +188,7 @@ class TAccessControlRule;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// TODO(babenko): switch to std::string
-inline const TString RootPoolName("<Root>");
+inline const std::string RootPoolName("<Root>");
 inline const NYPath::TYPath PoolTreesRootCypressPath("//sys/pool_trees");
 
 ////////////////////////////////////////////////////////////////////////////////

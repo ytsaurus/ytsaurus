@@ -3,6 +3,9 @@
     "name": "yt.Annotations"
   },
   {
+    "name": "yt.ApplyMaxJobCountToAll"
+  },
+  {
     "name": "yt.ApplyStoredConstraints"
   },
   {
@@ -24,6 +27,9 @@
     "name": "yt.BlockMapJoin"
   },
   {
+    "name": "yt.BlockMapJoinLimit"
+  },
+  {
     "name": "yt.BlockReaderSupportedDataTypes"
   },
   {
@@ -31,6 +37,12 @@
   },
   {
     "name": "yt.BufferRowCount"
+  },
+  {
+    "name": "yt.BypassIdentityMapWithSysColumns"
+  },
+  {
+    "name": "yt.BypassMergeWithInputSettings"
   },
   {
     "name": "yt.ColumnGroupMode"
@@ -264,6 +276,15 @@
     "name": "yt.JoinColumnarStatisticsFetcherMode"
   },
   {
+    "name": "yt.JoinCommonAnySideFirst"
+  },
+  {
+    "name": "yt.JoinCommonFlatPayloadColumnLimit"
+  },
+  {
+    "name": "yt.JoinCommonUseFlatPayload"
+  },
+  {
     "name": "yt.JoinCommonUseMapMultiOut"
   },
   {
@@ -310,6 +331,9 @@
   },
   {
     "name": "yt.LLVMPerNodeMemSize"
+  },
+  {
+    "name": "yt.LateFuseOperations"
   },
   {
     "name": "yt.LayerCaches"
@@ -411,6 +435,9 @@
     "name": "yt.NightlyCompress"
   },
   {
+    "name": "yt.OmitInaccessibleRows"
+  },
+  {
     "name": "yt.OperationReaders"
   },
   {
@@ -427,6 +454,9 @@
   },
   {
     "name": "yt.PartitionByConstantKeysViaMap"
+  },
+  {
+    "name": "yt.PassOptLLVMToDqCodecs"
   },
   {
     "name": "yt.Pool"
@@ -462,16 +492,19 @@
     "name": "yt.PythonCpu"
   },
   {
-    "name": "yt.QueryCacheChunkLimit"
+    "name": "yt.QLFilterDepthLimit"
   },
   {
-    "name": "yt.QueryCacheCombineChunksReplace"
+    "name": "yt.QueryCacheChunkLimit"
   },
   {
     "name": "yt.QueryCacheIgnoreTableRevision"
   },
   {
     "name": "yt.QueryCacheMode"
+  },
+  {
+    "name": "yt.QueryCacheReportProgress"
   },
   {
     "name": "yt.QueryCacheSalt"
@@ -487,6 +520,9 @@
   },
   {
     "name": "yt.ReduceLocalityTimeout"
+  },
+  {
+    "name": "yt.ReleaseSnapshotLocks"
   },
   {
     "name": "yt.ReleaseTempData"
@@ -694,6 +730,9 @@
   },
   {
     "name": "dq.ChunkSizeLimit"
+  },
+  {
+    "name": "dq.Clique"
   },
   {
     "name": "dq.CollectCoreDumps"
@@ -999,6 +1038,9 @@
     "name": "DisableEmitUnionMerge"
   },
   {
+    "name": "DisableEvaluateExprCache"
+  },
+  {
     "name": "DisableExceptIntersectBefore202503"
   },
   {
@@ -1029,7 +1071,13 @@
     "name": "DisableRegexUseRe2"
   },
   {
+    "name": "DisableRespectWarnPolicyForUnusedSqlHints"
+  },
+  {
     "name": "DisableRotateJoinTree"
+  },
+  {
+    "name": "DisableRuntimeUserAttrs"
   },
   {
     "name": "DisableSeqMode"
@@ -1066,6 +1114,9 @@
   },
   {
     "name": "DisableWindowNewPipeline"
+  },
+  {
+    "name": "DisableYqlSelectAllowUnnamedGroupByExpr"
   },
   {
     "name": "DiscoveryMode"
@@ -1105,6 +1156,9 @@
   },
   {
     "name": "ErrorMsg"
+  },
+  {
+    "name": "EvaluateExprCache"
   },
   {
     "name": "ExceptIntersectBefore202503"
@@ -1185,6 +1239,12 @@
     "name": "RegexUseRe2"
   },
   {
+    "name": "RelativePathPrefix"
+  },
+  {
+    "name": "RespectWarnPolicyForUnusedSqlHints"
+  },
+  {
     "name": "ResultRowsLimit"
   },
   {
@@ -1195,6 +1255,9 @@
   },
   {
     "name": "RuntimeLogLevel"
+  },
+  {
+    "name": "RuntimeUserAttrs"
   },
   {
     "name": "SampleSelect"
@@ -1216,6 +1279,9 @@
   },
   {
     "name": "Udf"
+  },
+  {
+    "name": "UdfBridge"
   },
   {
     "name": "UnicodeLiterals"
@@ -1255,6 +1321,9 @@
   },
   {
     "name": "YqlSelect"
+  },
+  {
+    "name": "YqlSelectAllowUnnamedGroupByExpr"
   },
   {
     "name": "yson.AutoConvert"

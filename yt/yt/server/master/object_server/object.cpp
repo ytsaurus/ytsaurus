@@ -1,5 +1,6 @@
 #include "object.h"
 
+#include "helpers.h"
 #include "garbage_collector.h"
 #include "object.h"
 #include "object_manager.h"
@@ -8,12 +9,17 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 #include <yt/yt/server/master/cell_master/bootstrap.h>
 #include <yt/yt/server/master/cell_master/hydra_facade.h>
+#include <yt/yt/server/master/cell_master/multicell_manager.h>
 
 #include <yt/yt/server/master/cypress_server/node.h>
+
+#include <yt/yt/server/master/sequoia_server/revision.h>
 
 #include <yt/yt/server/lib/hive/hive_manager.h>
 
 #include <yt/yt/client/object_client/helpers.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
 
 #include <util/generic/algorithm.h>
 
@@ -125,8 +131,8 @@ void ValidateCreatedObjectsRefs(TThreadState* threadState)
             !garbageCollector->IsRegisteredZombie(object) &&
             !garbageCollector->IsEphemeralGhost(object))
         {
-            YT_LOG_ALERT("Object leak detected (ObjectId: %v)",
-                object->GetId());
+            YT_TLOG_ALERT("Object leak detected")
+                .With("ObjectId", object->GetId());
         }
     }
 }
@@ -152,7 +158,7 @@ void OnObjectDestroyed(TObject* object)
 
 struct TEpochRefCounterShard
 {
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock);
 };
 
 constexpr int EpochRefCounterShardCount = 256;
@@ -189,9 +195,8 @@ bool IsObjectActive(const TObject* object)
 
 void ValidateObjectActive(const TObject* object)
 {
-    YT_LOG_ALERT_AND_THROW_UNLESS(IsObjectAlive(object),
-        "Object is not alive while validating its life stage (ObjectId: %v)",
-        GetObjectId(object));
+    YT_TLOG_ALERT_AND_THROW_UNLESS(IsObjectAlive(object), "Object is not alive while validating its life stage")
+        .With("ObjectId", GetObjectId(object));
 
     if (!IsObjectActive(object)) {
         THROW_ERROR_EXCEPTION(
@@ -242,13 +247,14 @@ int TEpochRefCounter::Increment(int delta)
     return result;
 }
 
-void TEpochRefCounter::Persist(const TStreamPersistenceContext& context)
+void TEpochRefCounter::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, ShardIndex_);
-    Persist(context, Value_);
-    Persist(context, Epoch_);
+    PHOENIX_REGISTER_FIELD(1, ShardIndex_);
+    PHOENIX_REGISTER_FIELD(2, Value_);
+    PHOENIX_REGISTER_FIELD(3, Epoch_);
 }
+
+PHOENIX_DEFINE_TYPE(TEpochRefCounter);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -262,14 +268,37 @@ YT_PREVENT_TLS_CACHING TRopSanTag TObject::GenerateRopSanTag()
 
 #endif
 
+TRevision TObject::GetAttributeRevision() const
+{
+    return AttributeRevision_;
+}
+
+TRevision TObject::GetContentRevision() const
+{
+    return ContentRevision_;
+}
+
+void TObject::SetAttributeRevision(TRevision revision)
+{
+    YT_TLOG_ALERT_IF(AttributeRevision_ > revision, "Trying to set stale attribute revision")
+        .With("NodeId", Id_)
+        .With("ObjectAttributeRevision", AttributeRevision_)
+        .With("NewRevision", revision);
+    AttributeRevision_ = revision;
+}
+
+void TObject::SetContentRevision(TRevision revision)
+{
+    YT_TLOG_ALERT_IF(ContentRevision_ > revision, "Trying to set stale content revision")
+        .With("NodeId", Id_)
+        .With("ObjectContentRevision", ContentRevision_)
+        .With("NewRevision", revision);
+    ContentRevision_ = revision;
+}
+
 TCellTag TObject::GetNativeCellTag() const
 {
     return CellTagFromId(Id_);
-}
-
-EObjectType TObject::GetType() const
-{
-    return TypeFromId(Id_);
 }
 
 bool TObject::IsBuiltin() const
@@ -359,15 +388,41 @@ void TObject::SetModified(EModificationType modificationType)
     YT_VERIFY(hydraContext);
     auto currentRevision = hydraContext->GetVersion().ToRevision();
 
+    if (IsNativeSequoiaNode(this)) {
+        if (auto sequoiaRevision = GetCurrentSequoiaRevision()) {
+            bool postponed = false;
+            Visit(*sequoiaRevision,
+                [&] (const TSequoiaRevisionPrepare& prepareRevision) {
+                    prepareRevision.PrepareNodeModification(As<TCypressNode>()->GetVersionedId(), modificationType);
+                    postponed = true;
+                },
+                [&] (const TSequoiaRevisionCommit& commitRevision) {
+                    currentRevision = commitRevision.Revision;
+                },
+                [] (TSequoiaRevisionDisabled /*disabled*/) { });
+            if (postponed) {
+                return;
+            }
+        } else {
+            YT_TLOG_ALERT("Changing revision of Sequoia node outside of Sequoia revision context")
+                .With("NodeId", As<TCypressNode>()->GetVersionedId());
+        }
+    }
+
+    YT_TLOG_TRACE("Setting revision")
+        .With("NodeId", Id_)
+        .With("Revision", currentRevision)
+        .With("Type", modificationType);
+
     switch (modificationType) {
-        case EModificationType::Attributes: {
-            AttributeRevision_ = currentRevision;
+        case EModificationType::Attributes:
+            SetAttributeRevision(currentRevision);
             break;
-        }
-        case EModificationType::Content: {
-            ContentRevision_ = currentRevision;
+
+        case EModificationType::Content:
+            SetContentRevision(currentRevision);
             break;
-        }
+
         default:
             YT_ABORT();
     }
@@ -417,44 +472,35 @@ void TObject::CheckInvariants(TBootstrap* bootstrap) const
     }
 }
 
-void TObject::Save(NCellMaster::TSaveContext& context) const
+void TObject::RegisterMetadata(auto&& registrar)
 {
-    YT_VERIFY(!Flags_.Disposed);
-    using NYT::Save;
-    Save(context, RefCounter_);
-    Save(context, WeakRefCounter_);
-    Save(context, ImportRefCounter_);
-    Save(context, LifeStageVoteCount_);
-    Save(context, LifeStage_);
-    if (Attributes_) {
-        Save(context, true);
-        Save(context, *Attributes_);
-    } else {
-        Save(context, false);
-    }
-    Save(context, IsForeign());
-    Save(context, AttributeRevision_);
-    Save(context, ContentRevision_);
+    registrar.BeforeSave([] (const TThis* this_, auto& /*context*/) {
+        YT_VERIFY(!this_->Flags_.Disposed);
+    });
+
+    PHOENIX_REGISTER_FIELD(1, RefCounter_);
+    PHOENIX_REGISTER_FIELD(2, WeakRefCounter_);
+    PHOENIX_REGISTER_FIELD(3, ImportRefCounter_);
+    PHOENIX_REGISTER_FIELD(4, LifeStageVoteCount_);
+    PHOENIX_REGISTER_FIELD(5, LifeStage_);
+    PHOENIX_REGISTER_FIELD(6, Attributes_,
+        .template Serializer<TUniquePtrSerializer<>>());
+
+    registrar.PropertyField(
+        /*tag*/ 7,
+        "Foreign_",
+        &TThis::IsForeign,
+        [] (TThis* this_, bool foreign) {
+            if (foreign) {
+                this_->SetForeign();
+            }
+        })();
+
+    PHOENIX_REGISTER_FIELD(8, AttributeRevision_);
+    PHOENIX_REGISTER_FIELD(9, ContentRevision_);
 }
 
-void TObject::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-    Load(context, RefCounter_);
-    Load(context, WeakRefCounter_);
-    Load(context, ImportRefCounter_);
-    Load(context, LifeStageVoteCount_);
-    Load(context, LifeStage_);
-    if (Load<bool>(context)) {
-        Attributes_ = std::make_unique<TAttributeSet>();
-        Load(context, *Attributes_);
-    }
-    if (Load<bool>(context)) {
-        SetForeign();
-    }
-    Load(context, AttributeRevision_);
-    Load(context, ContentRevision_);
-}
+PHOENIX_DEFINE_TYPE(TObject);
 
 void TObject::SaveEctoplasm(TStreamSaveContext& context) const
 {

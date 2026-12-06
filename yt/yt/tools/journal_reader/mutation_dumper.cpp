@@ -54,7 +54,7 @@ public:
             TNameTable::FromSchema(*Schema_),
             Schema_,
             {})
-        , Consumer_(std::make_unique<TYsonWriter>(
+        , Consumer_(std::make_unique<TBufferedYsonWriter>(
             &Cout,
             EYsonFormat::Pretty,
             EYsonType::ListFragment))
@@ -67,6 +67,8 @@ public:
         } else if (header.mutation_type() == "NYT.NHiveServer.NProto.TReqParticipantCommitTransaction") {
             OnCommitTransaction(header, requestData);
         }
+
+        Consumer_->Flush();
     }
 
     void OnCommitTransaction(const TMutationHeader& /*header*/, TSharedRef requestData)
@@ -109,8 +111,8 @@ public:
         while (!reader->IsFinished()) {
             auto command = reader->ReadCommand();
             if (command != EWireProtocolCommand::WriteRow) {
-                YT_LOG_INFO("Unknown wire protocol command (Command: %v)",
-                    command);
+                YT_TLOG_INFO("Unknown wire protocol command")
+                    .With("Command", command);
                 return;
             }
 
@@ -129,8 +131,8 @@ public:
 
         Consumer_->Flush();
 
-        YT_LOG_DEBUG("TReqWriteRows dumped (RowCount: %v)",
-            rowCount);
+        YT_TLOG_DEBUG("TReqWriteRows dumped")
+            .With("RowCount", rowCount);
     }
 
 private:

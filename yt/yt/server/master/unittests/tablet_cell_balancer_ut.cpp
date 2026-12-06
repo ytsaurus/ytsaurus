@@ -169,10 +169,10 @@ public:
             ValidateSmoothness();
         } catch (const std::exception& ex) {
             THROW_ERROR_EXCEPTION(ex)
-                << TErrorAttribute("peers_per_cell", PeersPerCell_)
-                << TErrorAttribute("cell_lists", CellLists_)
-                << TErrorAttribute("initial_distribution", InitialDistribution_)
-                << TErrorAttribute("resulting_distribution", GetDistribution());
+                .With("peers_per_cell", PeersPerCell_)
+                .With("cell_lists", CellLists_)
+                .With("initial_distribution", InitialDistribution_)
+                .With("resulting_distribution", GetDistribution());
         }
     }
 
@@ -217,6 +217,11 @@ public:
     }
 
     bool IsBalancingRequired() override
+    {
+        return true;
+    }
+
+    bool IsTabletCellSmoothingEnabled() override
     {
         return true;
     }
@@ -524,7 +529,7 @@ protected:
     }
 };
 
-TEST_P(TCellBaseBalancerStressTest, TestBalancerEmptyDistribution)
+TEST_P(TCellBaseBalancerStressTest, BalancerEmptyDistribution)
 {
     CellDistribution_.clear();
     for (int i = 0; i < NodesNum_; ++i) {
@@ -533,7 +538,7 @@ TEST_P(TCellBaseBalancerStressTest, TestBalancerEmptyDistribution)
 }
 
 // Emplace full bundles (first bundles first) while possible.
-TEST_P(TCellBaseBalancerStressTest, TestBalancerGeneratedDistribution1)
+TEST_P(TCellBaseBalancerStressTest, BalancerGeneratedDistribution1)
 {
     int initialBundleIdx = 0;
     int initialNodeIdx = 0;
@@ -557,7 +562,7 @@ TEST_P(TCellBaseBalancerStressTest, TestBalancerGeneratedDistribution1)
 }
 
 // Fill all nodes except last 2 with all cells.
-TEST_P(TCellBaseBalancerStressTest, TestBalancerGeneratedDistribution2)
+TEST_P(TCellBaseBalancerStressTest, BalancerGeneratedDistribution2)
 {
     int node = 0;
     int cell = 0;
@@ -582,7 +587,7 @@ TEST_P(TCellBaseBalancerStressTest, TestBalancerGeneratedDistribution2)
     }
 }
 
-TEST_P(TCellBaseBalancerStressTest, TestBalancerRandomDistribution)
+TEST_P(TCellBaseBalancerStressTest, BalancerRandomDistribution)
 {
     std::vector<THashSet<int>> filledNodes(NodesNum_);
     auto checkEmplace = [&] (int cell, int nodeIdx) -> bool {
@@ -623,7 +628,7 @@ TEST_P(TCellBaseBalancerStressTest, TestBalancerRandomDistribution)
     }
 }
 
-TEST_P(TCellBaseBalancerRevokeTest, TestBalancer)
+TEST_P(TCellBaseBalancerRevokeTest, Balancer)
 {
     auto setting = New<TSetting>(GetParam());
     auto balancer = CreateCellBalancer(setting);
@@ -647,7 +652,7 @@ TEST_P(TCellBaseBalancerRevokeTest, TestBalancer)
     setting->ValidateAssignment(balancer->GetCellMoveDescriptors());
 }
 
-TEST_P(TCellBaseBalancerTest, TestBalancer)
+TEST_P(TCellBaseBalancerTest, Balancer)
 {
     auto setting = New<TSetting>(GetParam());
     auto balancer = CreateCellBalancer(setting);

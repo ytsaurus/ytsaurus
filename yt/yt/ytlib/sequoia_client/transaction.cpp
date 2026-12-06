@@ -15,6 +15,7 @@
 #include <yt/yt/ytlib/api/native/tablet_helpers.h>
 #include <yt/yt/ytlib/api/native/transaction_helpers.h>
 
+#include <yt/yt/ytlib/cell_master_client/cell_directory.h>
 #include <yt/yt/ytlib/cell_master_client/cell_directory_synchronizer.h>
 
 #include <yt/yt/ytlib/cypress_server/proto/sequoia_actions.pb.h>
@@ -40,6 +41,7 @@
 
 #include <yt/yt/core/concurrency/action_queue.h>
 
+#include <yt/yt/core/misc/protobuf_helpers.h>
 #include <yt/yt/core/misc/random.h>
 
 #include <yt/yt/core/ytree/helpers.h>
@@ -60,6 +62,7 @@ using namespace NTransactionClient;
 using namespace NYPath;
 
 using NNative::IClientPtr;
+using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -74,17 +77,17 @@ void ValidateSequoiaTableSchema(ESequoiaTable table, const TTableSchemaPtr& actu
         return;
     }
 
-    YT_LOG_ALERT("Unexpected schema of Sequoia table (SequoiaTable: %v, Schema: %v, ExpectedSchema: %v)",
-        table,
-        *actualSchema,
-        *expectedSchema);
+    YT_TLOG_ALERT("Unexpected schema of Sequoia table")
+        .With("SequoiaTable", table)
+        .With("Schema", *actualSchema)
+        .With("ExpectedSchema", *expectedSchema);
 
     THROW_ERROR_EXCEPTION(
         NTableClient::EErrorCode::SchemaViolation,
         "Sequoia table %Qlv has unexpected schema",
         table)
-        << TErrorAttribute("expected_schema", *expectedSchema)
-        << TErrorAttribute("actual_schema", *actualSchema);
+        .With("expected_schema", *expectedSchema)
+        .With("actual_schema", *actualSchema);
 }
 
 } // namespace
@@ -140,7 +143,7 @@ TPerTransactionTypeCounters* GetPerTransactionTypeCounters(ESequoiaTransactionTy
 ////////////////////////////////////////////////////////////////////////////////
 
 ISequoiaTransaction::TThreadSafeRowBuffer::TThreadSafeRowBuffer(
-    NThreading::TSpinLock* lock,
+    TSpinLock* lock,
     TRowBufferPtr rowBuffer)
     : Guard_(Guard(*lock))
     , RowBuffer_(std::move(rowBuffer))
@@ -210,6 +213,39 @@ public:
         return cellTags;
     }
 
+    void AddBarrierTags(const std::vector<std::string>& tags) override
+    {
+        auto guard = Guard(Lock_);
+
+        UniversalBarrierTags_.insert(
+            UniversalBarrierTags_.end(),
+            tags.begin(),
+            tags.end());
+    }
+
+    void AddBarrierTags(TCellTag cellTag, const std::vector<std::string>& tags) override
+    {
+        auto guard = Guard(Lock_);
+
+        auto& existingTags = GetOrCreateMasterCellCommitSession(cellTag)->BarrierTags;
+        existingTags.insert(existingTags.end(), tags.begin(), tags.end());
+    }
+
+    void AddStrongOrderingTags(const THashSet<std::string>& tags) override
+    {
+        auto guard = Guard(Lock_);
+
+        UniversalStrongOrderingTags_.insert(tags.begin(), tags.end());
+    }
+
+    void AddStrongOrderingTags(TCellTag cellTag, const THashSet<std::string>& tags) override
+    {
+        auto guard = Guard(Lock_);
+
+        auto& existingTags = GetOrCreateMasterCellCommitSession(cellTag)->StrongOrderingTags;
+        existingTags.insert(tags.begin(), tags.end());
+    }
+
     bool CouldGenerateId(NObjectClient::TObjectId id) const noexcept override
     {
         return IsSequoiaId(id) && GetStartTimestamp() == TimestampFromId(id);
@@ -232,13 +268,21 @@ public:
                 .AsyncVia(SerializedInvoker_));
     }
 
-    TFuture<void> Commit(const NApi::TTransactionCommitOptions& options) override
+    TFuture<void> Commit(NApi::TTransactionCommitOptions options) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
         YT_VERIFY(!CommitStarted_.exchange(true));
 
         SortRequests();
+
+        YT_TLOG_ALERT_AND_THROW_UNLESS(
+            options.StrongOrderingTags.empty(),
+            "Commit options have non-empty strong ordering tags")
+            .With("TransactionId", Transaction_->GetId())
+            .With("StrongOrderingTags", options.StrongOrderingTags);
+
+        options.StrongOrderingTags = ComputeStrongOrderingTags();
 
         return
             BIND(&TSequoiaTransaction::ResolveRequests, MakeStrong(this))
@@ -250,6 +294,12 @@ public:
                 .AsyncVia(SerializedInvoker_))
             .Apply(BIND(&TSequoiaTransaction::DoCommitTransaction, MakeStrong(this), options)
                 .AsyncVia(SerializedInvoker_))
+            .Apply(BIND([groundClient = GroundClient_] (const TError& error) {
+                // Tablet resolution happens against the cached mount info, so a retry
+                // is pointless unless the stale entry is dropped.
+                groundClient->GetTableMountCache()->InvalidateOnError(error, /*forceRetry*/ true);
+                return error;
+            }))
             .Apply(BIND(TransformSequoiaTransactionCommitError<void>))
             .Apply(BIND([type = Type_] (const TError& error) {
                 auto* counters = GetPerTransactionTypeCounters(type);
@@ -284,6 +334,7 @@ public:
         TCellTag masterCellTag,
         ESequoiaTable table,
         TLegacyKey key,
+        TStrongOrderingTags strongOrderingTags,
         ELockType lockType) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
@@ -296,6 +347,8 @@ public:
             .LockType = lockType
         };
 
+        AddStrongOrderingTags(strongOrderingTags);
+
         TSequoiaTablePathDescriptor descriptor;
         descriptor.Table = table;
         auto commitSession = GetOrCreateTableCommitSession(descriptor);
@@ -305,6 +358,7 @@ public:
     void LockRow(
         ESequoiaTable table,
         TLegacyKey key,
+        TStrongOrderingTags strongOrderingTags,
         ELockType lockType) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
@@ -318,19 +372,22 @@ public:
         TSequoiaTablePathDescriptor descriptor{
             .Table = table,
         };
+
+        AddStrongOrderingTags(strongOrderingTags);
+
         auto commitSession = GetOrCreateTableCommitSession(descriptor);
         commitSession->Requests.push_back(request);
 
-        YT_LOG_DEBUG_IF(SequoiaTransactionOptions_.EnableVerboseLogging,
-            "Row locked (SequoiaTable: %v, Key: %v, LockType: %v)",
-            table,
-            key,
-            lockType);
+        YT_TLOG_DEBUG_IF(SequoiaTransactionOptions_.EnableVerboseLogging, "Row locked")
+            .With("SequoiaTable", table)
+            .With("Key", key)
+            .With("LockType", lockType);
     }
 
     void WriteRow(
         ESequoiaTable table,
         TUnversionedRow row,
+        TStrongOrderingTags strongOrderingTags,
         ELockType lockType) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
@@ -338,12 +395,13 @@ public:
         TSequoiaTablePathDescriptor descriptor{
             .Table = table,
         };
-        WriteRow(descriptor, row, lockType);
+        WriteRow(descriptor, row, std::move(strongOrderingTags), lockType);
     }
 
     void WriteRow(
         TSequoiaTablePathDescriptor tableDescriptor,
         TUnversionedRow row,
+        TStrongOrderingTags strongOrderingTags,
         ELockType lockType) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
@@ -355,19 +413,21 @@ public:
             .LockType = lockType,
         };
 
+        AddStrongOrderingTags(strongOrderingTags);
+
         auto commitSession = GetOrCreateTableCommitSession(tableDescriptor);
         commitSession->Requests.push_back(request);
 
-        YT_LOG_DEBUG_IF(SequoiaTransactionOptions_.EnableVerboseLogging,
-            "Row written (SequoiaTable: %v, Row: %v, LockType: %v)",
-            tableDescriptor.Table,
-            row,
-            lockType);
+        YT_TLOG_DEBUG_IF(SequoiaTransactionOptions_.EnableVerboseLogging, "Row written")
+            .With("SequoiaTable", tableDescriptor.Table)
+            .With("Row", row)
+            .With("LockType", lockType);
     }
 
     void DeleteRow(
         ESequoiaTable table,
-        NTableClient::TLegacyKey key) override
+        NTableClient::TLegacyKey key,
+        TStrongOrderingTags strongOrderingTags) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
@@ -377,15 +437,16 @@ public:
             .Key = key
         };
 
+        AddStrongOrderingTags(strongOrderingTags);
+
         TSequoiaTablePathDescriptor descriptor;
         descriptor.Table = table;
         auto commitSession = GetOrCreateTableCommitSession(descriptor);
         commitSession->Requests.push_back(request);
 
-        YT_LOG_DEBUG_IF(SequoiaTransactionOptions_.EnableVerboseLogging,
-            "Row deleted (SequoiaTable: %v, Key: %v)",
-            table,
-            key);
+        YT_TLOG_DEBUG_IF(SequoiaTransactionOptions_.EnableVerboseLogging, "Row deleted")
+            .With("SequoiaTable", table)
+            .With("Key", key);
     }
 
     void AddTransactionAction(
@@ -470,13 +531,17 @@ private:
 
     TTransactionStartOptions StartOptions_;
 
+    // Used to send tags to all participants.
+    std::vector<std::string> UniversalBarrierTags_ = {};
+    THashSet<std::string> UniversalStrongOrderingTags_;
+
     std::unique_ptr<TRandomGenerator> RandomGenerator_;
 
     struct TSequoiaTransactionTag
     { };
     const TRowBufferPtr RowBuffer_ = New<TRowBuffer>(TSequoiaTransactionTag());
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, Lock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
 
     // For validation only.
     std::atomic<bool> CommitStarted_ = false;
@@ -490,6 +555,9 @@ private:
         THashSet<TTabletCellId> TabletCellIds;
 
         TWriteSet WriteSet;
+
+        std::vector<std::string> BarrierTags = {};
+        THashSet<std::string> StrongOrderingTags;
     };
     using TMasterCellCommitSessionPtr = TIntrusivePtr<TMasterCellCommitSession>;
 
@@ -519,6 +587,40 @@ private:
     THashMap<std::pair<TTabletId, bool>, ITabletCommitSessionPtr> TabletCommitSessions_;
 
     ICellCommitSessionProviderPtr CellCommitSessionProvider_;
+
+    void AddStrongOrderingTags(const TStrongOrderingTags& tags)
+    {
+        YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
+
+        UniversalStrongOrderingTags_.insert(tags.UniversalTags.begin(), tags.UniversalTags.end());
+        for (const auto& [cellTag, additionalTags] : tags.CellTagToTags) {
+            auto& existingTags = GetOrCreateMasterCellCommitSession(cellTag)->StrongOrderingTags;
+            existingTags.insert(additionalTags.begin(), additionalTags.end());
+        }
+    }
+
+    TCellIdToStrongOrderingTagSet ComputeStrongOrderingTags()
+    {
+        TCellIdToStrongOrderingTagSet resultingMap;
+        const auto& authenticatedNativeConnection = AuthenticatedLocalClient_->GetNativeConnection();
+        // This is a bit of a hack, but there is no easier way to get
+        // the full list of transaction participants.
+        for (const auto& [cellTag, commitSession] : MasterCellCommitSessions_) {
+            auto cellId = authenticatedNativeConnection->GetMasterCellId(cellTag);
+            if (!commitSession->StrongOrderingTags.empty()) {
+                resultingMap[cellId] = commitSession->StrongOrderingTags;
+            }
+
+            if (!UniversalStrongOrderingTags_.empty()) {
+                auto& existingTags = resultingMap[cellId];
+                existingTags.insert(
+                    UniversalStrongOrderingTags_.begin(),
+                    UniversalStrongOrderingTags_.end());
+            }
+        }
+
+        return resultingMap;
+    }
 
     TMasterCellCommitSessionPtr GetOrCreateMasterCellCommitSession(TCellTag cellTag)
     {
@@ -584,18 +686,19 @@ private:
 
         Transaction_ = transaction;
 
-        RandomGenerator_ = std::make_unique<TRandomGenerator>(Transaction_->GetStartTimestamp());
+        RandomGenerator_ = std::make_unique<TRandomGenerator>(Transaction_->GetStartTimestamp().Underlying());
 
         CellCommitSessionProvider_ = CreateCellCommitSessionProvider(
             CreateRegisterTransactionActionsRequestFactory(GroundClient_, Logger),
             MakeWeak(Transaction_),
-            Logger);
+            Logger,
+            /*useUniformPrepareSignatures*/ false);
 
-        Logger.AddTag("TransactionId: %v", Transaction_->GetId());
+        Logger.AddTag("TransactionId", Transaction_->GetId());
 
-        YT_LOG_DEBUG("Transaction started (StartTimestamp: %v, PrerequisiteTransactionIds: %v)",
-            Transaction_->GetStartTimestamp(),
-            SequoiaTransactionOptions_.CypressPrerequisiteTransactionIds);
+        YT_TLOG_DEBUG("Transaction started")
+            .With("StartTimestamp", Transaction_->GetStartTimestamp())
+            .With("PrerequisiteTransactionIds", SequoiaTransactionOptions_.CypressPrerequisiteTransactionIds);
 
         return MakeStrong(this);
     }
@@ -869,13 +972,6 @@ private:
         for (const auto& [tabletId, tabletCommitSession] : TabletCommitSessions_) {
             tabletCommitSession->PrepareRequests();
         }
-
-        for (const auto& [cellTag, masterCellCommitSession] : MasterCellCommitSessions_) {
-            for (auto tabletCellId : masterCellCommitSession->TabletCellIds) {
-                auto cellCommitSession = CellCommitSessionProvider_->GetCellCommitSession(tabletCellId);
-                cellCommitSession->GetCommitSignatureGenerator()->RegisterRequest();
-            }
-        }
     }
 
     TFuture<void> CommitMasterSessions()
@@ -884,10 +980,14 @@ private:
 
         std::vector<TFuture<void>> futures;
         futures.reserve(MasterCellCommitSessions_.size());
+
+        const auto& connection = AuthenticatedLocalClient_->GetNativeConnection();
+        const auto& cellDirectory = connection->GetMasterCellDirectory();
+
         for (const auto& [cellTag, session] : MasterCellCommitSessions_) {
-            auto channel = AuthenticatedLocalClient_->GetNativeConnection()->GetMasterChannelOrThrow(
-                EMasterChannelKind::Leader,
-                cellTag);
+            auto channel = SequoiaTransactionOptions_.RetrySequoiaRetriableErrors
+                ? connection->GetMasterChannelOrThrow(EMasterChannelKind::Leader, cellTag)
+                : cellDirectory->GetNonRetryingMasterChannelOrThrow(EMasterChannelKind::Leader, cellTag);
             TSequoiaTransactionServiceProxy proxy(std::move(channel));
             auto req = proxy.StartTransaction();
             ToProto(req->mutable_id(), Transaction_->GetId());
@@ -908,6 +1008,16 @@ private:
             ToProto(req->mutable_prerequisite_transaction_ids(), SequoiaTransactionOptions_.CypressPrerequisiteTransactionIds);
             req->set_suppress_strongly_ordered_transaction_barrier(SequoiaTransactionOptions_.SuppressStronglyOrderedTransactionBarrier);
 
+            auto& existingTags = session->BarrierTags;
+            existingTags.insert(
+                existingTags.end(),
+                UniversalBarrierTags_.begin(),
+                UniversalBarrierTags_.end());
+
+            if (!session->BarrierTags.empty()) {
+                ToProto(req->mutable_barrier_tags(), session->BarrierTags);
+            }
+
             futures.push_back(req->Invoke().AsVoid());
         }
 
@@ -917,6 +1027,10 @@ private:
     TFuture<void> CommitTabletSessions()
     {
         YT_ASSERT_INVOKER_AFFINITY(SerializedInvoker_);
+
+        for (const auto& [tabletId, tabletCommitSession] : TabletCommitSessions_) {
+            tabletCommitSession->CalculateBatchSignatures();
+        }
 
         std::vector<TFuture<void>> futures;
         futures.reserve(TabletCommitSessions_.size());

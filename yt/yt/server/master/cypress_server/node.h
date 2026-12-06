@@ -1,6 +1,6 @@
 #pragma once
 
-#include "public.h"
+#include "private.h"
 #include "lock.h"
 
 #include <yt/yt/server/master/cell_master/public.h>
@@ -9,7 +9,6 @@
 
 #include <yt/yt/server/master/security_server/acl.h>
 #include <yt/yt/server/master/security_server/cluster_resources.h>
-#include <yt/yt/server/master/security_server/detailed_master_memory.h>
 
 #include <yt/yt/server/master/tablet_server/public.h>
 
@@ -17,15 +16,19 @@
 
 #include <yt/yt/server/lib/misc/assert_sizeof.h>
 
-#include <yt/yt/ytlib/cypress_client/public.h>
+#include <yt/yt/server/lib/security_server/detailed_master_memory.h>
 
-#include <yt/yt/core/misc/property.h>
+#include <yt/yt/ytlib/cypress_client/public.h>
 
 #include <yt/yt/core/compression/public.h>
 
 #include <yt/yt/library/erasure/public.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+
 #include <library/cpp/yt/memory/ref_tracked.h>
+
+#include <library/cpp/yt/misc/property.h>
 
 #include <queue>
 #include <variant>
@@ -69,14 +72,20 @@ private:
 
 struct TNullVersionedBuiltinAttribute
 {
-    void Persist(const NCellMaster::TPersistenceContext& context);
-    void Persist(const NCypressServer::TCopyPersistenceContext& context);
+    // NB: Stream contexts make the type persistable via both snapshot and copy contexts.
+    using TSaveContext = TStreamSaveContext;
+    using TLoadContext = TStreamLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TNullVersionedBuiltinAttribute, 0x1c2f88e3);
 };
 
 struct TTombstonedVersionedBuiltinAttribute
 {
-    void Persist(const NCellMaster::TPersistenceContext& context);
-    void Persist(const NCypressServer::TCopyPersistenceContext& context);
+    // NB: Stream contexts make the type persistable via both snapshot and copy contexts.
+    using TSaveContext = TStreamSaveContext;
+    using TLoadContext = TStreamLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TTombstonedVersionedBuiltinAttribute, 0xcfb5f765);
 };
 
 template <class T>
@@ -123,8 +132,6 @@ class TVersionedBuiltinAttribute
         "Serialization as raw is implemented only for inherently nullable types");
 
 public:
-    void Persist(const NCellMaster::TPersistenceContext& context);
-
     void Save(TSerializeNodeContext& context) const;
     void Load(TMaterializeNodeContext& context);
 
@@ -183,6 +190,11 @@ private:
         // NB: Don't reorder the types; tags are used for persistence.
         std::variant<TNullVersionedBuiltinAttribute, TTombstonedVersionedBuiltinAttribute, T>
     > BoxedValue_;
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TEMPLATE_TYPE(TVersionedBuiltinAttribute, 0x23d8ca4f);
 };
 
 #define DEFINE_CYPRESS_BUILTIN_VERSIONED_ATTRIBUTE(ownerType, attrType, name) \
@@ -235,6 +247,21 @@ YT_STATIC_ASSERT_SIZEOF_SANITY(TCypressNodeDynamicData, 48);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+template <std::copyable TTime>
+struct TExpirationValue
+{
+    NSecurityServer::TUserPtr User;
+    TTime Expiration;
+    TInstant ArmingTime;
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TEMPLATE_TYPE(TExpirationValue, 0x41bd33ce);
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Provides a common base for all versioned (aka Cypress) nodes.
 class TCypressNode
     : public NObjectServer::TObject
@@ -280,16 +307,13 @@ public:
     class TExpirationProperties
     {
     public:
-        using TView = std::pair<NSecurityServer::TUserRawPtr, TTime>;
+        using TView = std::tuple<NSecurityServer::TUserRawPtr, TTime, TInstant>;
 
         TExpirationProperties() = default;
-        TExpirationProperties(NSecurityServer::TUserPtr user, TTime time);
+        TExpirationProperties(NSecurityServer::TUserPtr user, TTime time, TInstant armingTime);
         explicit TExpirationProperties(TInstant lastReset);
 
         TExpirationProperties Clone() const;
-
-        void Save(NCellMaster::TSaveContext& context) const;
-        void Load(NCellMaster::TLoadContext& context);
 
         bool IsReset() const;
 
@@ -297,12 +321,19 @@ public:
         std::optional<TInstant> GetLastResetTime() const;
         std::optional<NSecurityServer::TUserRawPtr> GetUser() const;
         std::optional<TTime> GetExpiration() const;
+        std::optional<TInstant> GetArmingTime() const;
 
     private:
         using TLastResetInstant = TInstant;
-        using TValue = std::pair<NSecurityServer::TUserPtr, TTime>;
+        using TValue = TExpirationValue<TTime>;
+
         // NB: Don't reorder the types; tags are used for persistence.
         std::variant<TValue, TLastResetInstant> ExpirationValue_;
+
+        using TSaveContext = NCellMaster::TSaveContext;
+        using TLoadContext = NCellMaster::TLoadContext;
+
+        PHOENIX_DECLARE_TEMPLATE_TYPE(TExpirationProperties, 0xd100a847);
     };
 
     using TExpirationTimeProperties = TExpirationProperties<TInstant>;
@@ -345,17 +376,15 @@ public:
         // trunk node on topmost transaction commit.
         bool Tombstone = false;
 
-        void Save(NCellMaster::TSaveContext& context) const;
-        void Load(NCellMaster::TLoadContext& context);
+        PHOENIX_DECLARE_TYPE(TMutableSequoiaProperties, 0x4b07ccce);
     };
     DEFINE_BYREF_RW_PROPERTY(std::unique_ptr<TMutableSequoiaProperties>, MutableSequoiaProperties);
 
     using TObject::TObject;
     explicit TCypressNode(TVersionedNodeId id);
 
-    // COMPAT(shakurov): delete the #branchIsOk parameters.
-    TInstant GetTouchTime(bool branchIsOk = false) const;
-    void SetTouchTime(TInstant touchTime, bool branchIsOk = false);
+    TInstant GetTouchTime() const;
+    void SetTouchTime(TInstant touchTime);
 
     void SetModified(NObjectServer::EModificationType modificationType) override;
 
@@ -379,11 +408,13 @@ public:
     std::optional<TExpirationTimeProperties::TView> GetExpirationTimePropertiesView() const;
     std::optional<TInstant> GetExpirationTime() const;
     std::optional<NSecurityServer::TUserRawPtr> GetExpirationTimeUser() const;
+    std::optional<TInstant> GetExpirationTimeArmingTime() const;
     std::optional<TInstant> GetExpirationTimeLastResetTime() const;
 
     std::optional<TExpirationTimeoutProperties::TView> GetExpirationTimeoutPropertiesView() const;
     std::optional<TDuration> GetExpirationTimeout() const;
     std::optional<NSecurityServer::TUserRawPtr> GetExpirationTimeoutUser() const;
+    std::optional<TInstant> GetExpirationTimeoutArmingTime() const;
     std::optional<TInstant> GetExpirationTimeoutLastResetTime() const;
 
     //! Returns the static type of the node.
@@ -443,11 +474,6 @@ public:
 
     void CheckInvariants(NCellMaster::TBootstrap* bootstrap) const override;
 
-    // Similar methods are also declared in TObject but starting from TCypressNode
-    // they become virtual.
-    virtual void Save(NCellMaster::TSaveContext& context) const;
-    virtual void Load(NCellMaster::TLoadContext& context);
-
     void SaveEctoplasm(TStreamSaveContext& context) const override;
     void LoadEctoplasm(TStreamLoadContext& context) override;
 
@@ -462,6 +488,10 @@ private:
 
     // Only tracked for trunk nodes with non-null expiration timeout.
     TInstant TouchTime_;
+
+    // Similar methods are also declared in TObject but starting from TCypressNode
+    // they become virtual.
+    PHOENIX_DECLARE_VIRTUAL_TYPE(TCypressNode, 0x6df7b82a);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TCypressNode)

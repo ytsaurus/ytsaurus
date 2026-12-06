@@ -5,7 +5,7 @@
 
 #include <yt/yt/core/profiling/timing.h>
 
-#include <yt/yt/library/profiling/solomon/sensor.h>
+#include <yt/yt/library/profiling/simple_sensor_impl.h>
 
 namespace NYT::NChunkClient {
 
@@ -62,6 +62,7 @@ void TChunkReaderStatistics::RecordPass()
     XX(MetaBytesReadFromDisk, meta_bytes_read_from_disk) \
     XX(MetaBytesTransmitted, meta_bytes_transmitted) \
     XX(MetaIORequests, meta_io_requests) \
+    XX(IOConsumed, io_consumed) \
     XX(OmittedSuspiciousNodeCount, omitted_suspicious_node_count) \
     XX(P2PActivationCount, p2p_activation_count) \
     XX(RemoteCpuTime, remote_cpu_time) \
@@ -84,14 +85,14 @@ void TChunkReaderStatistics::AddFrom(const TChunkReaderStatisticsPtr& from)
     #undef XX
 
     {
-        auto value = from->MaxBlockSize.load(std::memory_order_relaxed);
-        auto prevValue = MaxBlockSize.load(std::memory_order_relaxed);
+        auto value = from->MaxBlockSize.load(std::memory_order::relaxed);
+        auto prevValue = MaxBlockSize.load(std::memory_order::relaxed);
         while (
             value > prevValue &&
             !MaxBlockSize.compare_exchange_weak(
                 prevValue,
                 value,
-                std::memory_order_relaxed))
+                std::memory_order::relaxed))
         { }
     }
 }

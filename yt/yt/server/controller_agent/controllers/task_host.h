@@ -2,6 +2,7 @@
 
 #include "data_flow_graph.h"
 #include "extended_job_resources.h"
+#include "journal_nbd_spec.h"
 #include "private.h"
 #include "table.h"
 
@@ -59,6 +60,14 @@ struct ITaskHost
     // TODO(max42): get rid of this; serialize files either in tasks or in controller.
     virtual const std::vector<TUserFile>& GetUserFiles(const NScheduler::TUserJobSpecPtr& userJobSpec) const = 0;
 
+    //! Whether this operation's RW NBD disks use the journal backend.
+    //! Decided at clean start and kept across revive.
+    virtual bool IsJournalNbdEnabled() const = 0;
+
+    //! Volume name -> resolved journal NBD spec; empty unless journal NBD is enabled.
+    virtual const THashMap<std::string, TJournalNbdSpec>& GetJournalNbdSpecs(
+        const NScheduler::TUserJobSpecPtr& userJobSpec) const = 0;
+
     /*!
      *  \note Invoker affinity: JobSpecBuildInvoker.
      */
@@ -73,6 +82,7 @@ struct ITaskHost
     virtual const TOperationOptionsPtr& GetOptions() const = 0;
 
     virtual bool IsCompleted() const = 0;
+    virtual bool IsFinished() const = 0;
 
     virtual void OnOperationCompleted(bool interrupted) = 0;
     virtual void OnOperationFailed(const TError& error, bool flush = true, bool abortAllJoblets = true) = 0;
@@ -84,8 +94,11 @@ struct ITaskHost
     virtual bool ShouldSkipSanityCheck() = 0;
 
     virtual const TChunkListPoolPtr& GetOutputChunkListPool() const = 0;
+    virtual const TChunkListPoolPtr& GetOutputHunkChunkListPool() const = 0;
     virtual NChunkClient::TChunkListId ExtractOutputChunkList(NObjectClient::TCellTag cellTag) = 0;
+    virtual NChunkClient::TChunkListId ExtractOutputHunkChunkList(NObjectClient::TCellTag cellTag) = 0;
     virtual NChunkClient::TChunkListId ExtractDebugChunkList(NObjectClient::TCellTag cellTag) = 0;
+    virtual NChunkClient::TChunkListId ExtractJournalNbdChunkList() = 0;
     virtual void ReleaseChunkTrees(
         const std::vector<NChunkClient::TChunkListId>& chunkListIds,
         bool unstageRecursively = true,
@@ -145,9 +158,9 @@ struct ITaskHost
     virtual TJobletPtr CreateJoblet(
         TTask* task,
         TJobId jobId,
-        TString treeId,
+        std::string treeId,
         int taskJobIndex,
-        std::optional<TString> poolPath,
+        std::optional<std::string> poolPath,
         bool treeIsTentative) = 0;
 
     virtual TSharedRef BuildJobSpecProto(
@@ -179,9 +192,9 @@ struct ITaskHost
     virtual const std::vector<std::string>& GetOffloadingPoolTrees() = 0;
     virtual TJobExperimentBasePtr GetJobExperiment() = 0;
 
-    virtual bool IsIdleCpuPolicyAllowedInTree(const TString& treeId) const = 0;
+    virtual bool IsIdleCpuPolicyAllowedInTree(const std::string& treeId) const = 0;
 
-    virtual bool IsTreeProbing(const TString& treeId) const = 0;
+    virtual bool IsTreeProbing(const std::string& treeId) const = 0;
 
     virtual std::shared_ptr<const THashMap<NScheduler::TClusterName, bool>> GetClusterToNetworkBandwidthAvailability() const = 0;
 

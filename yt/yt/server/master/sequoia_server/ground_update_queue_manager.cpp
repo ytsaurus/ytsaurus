@@ -17,6 +17,10 @@
 
 #include <yt/yt/server/master/sequoia_server/proto/ground_update_queue_manager.pb.h>
 
+#include <yt/yt/server/master/sequoia_server/sequoia_manager.h>
+
+#include <yt/yt/server/lib/hydra/mutation_context.h>
+
 #include <yt/yt/ytlib/transaction_client/action.h>
 #include <yt/yt/ytlib/transaction_client/transaction_manager.h>
 
@@ -26,7 +30,13 @@
 
 #include <yt/yt/client/table_client/unversioned_row.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+
+#include <yt/yt/core/concurrency/periodic_executor.h>
+
 #include <yt/yt/library/profiling/producer.h>
+
+#include <yt/yt/library/numeric/algorithm_helpers.h>
 
 namespace NYT::NSequoiaServer {
 
@@ -40,6 +50,7 @@ using namespace NSequoiaClient;
 using namespace NTableClient;
 using namespace NProfiling;
 using namespace NYson;
+using namespace NObjectServer;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -55,16 +66,19 @@ struct TTableUpdateQueueRecord
     EGroundUpdateAction Action;
     TPromise<void> SyncPromise;
 
-    void Persist(const NCellMaster::TPersistenceContext& context)
-    {
-        using NYT::Persist;
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
 
-        Persist(context, Table);
-        Persist(context, Row);
-        Persist(context, SequenceNumber);
-        Persist(context, Action);
+    PHOENIX_DECLARE_TYPE(TTableUpdateQueueRecord, 0x8da78285)
+    {
+        PHOENIX_REGISTER_FIELD(1, Table);
+        PHOENIX_REGISTER_FIELD(2, Row);
+        PHOENIX_REGISTER_FIELD(3, SequenceNumber);
+        PHOENIX_REGISTER_FIELD(4, Action);
     }
 };
+
+PHOENIX_DEFINE_TYPE(TTableUpdateQueueRecord);
 
 struct TTableUpdateQueueState
 {
@@ -78,16 +92,19 @@ struct TTableUpdateQueueState
         return !Records.empty() && !OngoingFlushTransactionId;
     }
 
-    void Persist(const NCellMaster::TPersistenceContext& context)
-    {
-        using NYT::Persist;
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
 
-        Persist(context, Records);
-        Persist(context, OngoingFlushTransactionId);
-        Persist(context, NextRecordSequenceNumber);
-        Persist(context, LastFlushedSequenceNumber);
+    PHOENIX_DECLARE_TYPE(TTableUpdateQueueState, 0xba6eb808)
+    {
+        PHOENIX_REGISTER_FIELD(1, Records);
+        PHOENIX_REGISTER_FIELD(2, OngoingFlushTransactionId);
+        PHOENIX_REGISTER_FIELD(3, NextRecordSequenceNumber);
+        PHOENIX_REGISTER_FIELD(4, LastFlushedSequenceNumber);
     }
 };
+
+PHOENIX_DEFINE_TYPE(TTableUpdateQueueState);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -177,35 +194,75 @@ public:
         TTableUpdateQueueRecord record{
             .Table = table,
             .Row = std::move(row),
-            .SequenceNumber = queueState.NextRecordSequenceNumber++,
+            .SequenceNumber = queueState.NextRecordSequenceNumber,
             .Action = action,
         };
 
-        YT_LOG_DEBUG("Table update queue record enqueued (Queue: %v, SequenceNumber: %v, Table: %v, Action: %v, Row: %v)",
-            queue,
-            record.SequenceNumber,
-            record.Table,
-            record.Action,
-            record.Row);
+        YT_TLOG_DEBUG("Table update queue record enqueued")
+            .With("Queue", queue)
+            .With("SequenceNumber", record.SequenceNumber)
+            .With("Table", record.Table)
+            .With("Action", record.Action)
+            .With("Row", record.Row);
 
         queueState.Records.push_back(std::move(record));
+
+        auto* mutationContext = GetCurrentMutationContext();
+        mutationContext->SetGroundUpdateQueueSequenceNumber(queueState.NextRecordSequenceNumber);
+        queueState.NextRecordSequenceNumber++;
     }
 
     i64 GetLastRecordSequenceNumber(EGroundUpdateQueue queue) const override
     {
+        VerifyPersistentStateRead();
+
         const auto& queueState = QueueStates_[queue];
         // Turns into -1 if no records were ever enqueued, seems OK.
         return queueState.NextRecordSequenceNumber - 1;
     }
 
-    TFuture<void> Sync(EGroundUpdateQueue queue) override
+    i64 GetLastFlushedSequenceNumber(EGroundUpdateQueue queue) const override
     {
+        VerifyPersistentStateRead();
+
+        const auto& queueState = QueueStates_[queue];
+        return queueState.LastFlushedSequenceNumber;
+    }
+
+    TFuture<void> Sync(
+        EGroundUpdateQueue queue,
+        std::optional<i64> recordSequenceNumber) override
+    {
+        VerifyPersistentStateRead();
+
+        YT_TLOG_DEBUG("Ground update queue sync requested")
+            .With("RecordSequenceNumberToSync", recordSequenceNumber);
+
         auto& queueState = QueueStates_[queue];
         if (queueState.Records.empty()) {
             return OKFuture;
         }
 
-        auto& syncPromise = queueState.Records.back().SyncPromise;
+        if (recordSequenceNumber && queueState.Records.front().SequenceNumber > *recordSequenceNumber) {
+            return OKFuture;
+        }
+
+        auto it = recordSequenceNumber
+            ? BinarySearch(
+                queueState.Records.begin(),
+                queueState.Records.end(),
+                [recordSequenceNumber] (const auto& record) {
+                    return record->SequenceNumber <= recordSequenceNumber;
+                })
+            : queueState.Records.end();
+        it = std::prev(it);
+
+        YT_TLOG_DEBUG("Actually syncing ground update queue")
+            .With("AskedSequenceNumber", recordSequenceNumber)
+            .With("RecordSequenceNumberToSync", it->SequenceNumber)
+            .With("LastSequenceNumber", queueState.Records.back().SequenceNumber);
+
+        auto& syncPromise = it->SyncPromise;
         if (!syncPromise) {
             syncPromise = NewPromise<void>();
         }
@@ -235,15 +292,16 @@ private:
         }
 
         if (queueRecords.empty()) {
-            auto error = TError("There are no updates to flush");
-            YT_LOG_DEBUG(error);
-            THROW_ERROR_EXCEPTION(error);
+            static constexpr auto Message = "There are no updates to flush"_sb;
+            YT_TLOG_DEBUG(Message);
+            THROW_ERROR_EXCEPTION(TError(Message));
         }
         if (queueRecords.front().SequenceNumber != request->start_sequence_number()) {
             auto error = TError("First record sequence number %v is different from requested sequence number %v",
                 queueRecords.front().SequenceNumber,
                 request->start_sequence_number());
-            YT_LOG_DEBUG(error);
+            YT_TLOG_DEBUG("First record sequence number differs from the requested one")
+                .With(error);
             THROW_ERROR_EXCEPTION(error);
         }
         if (queueRecords.back().SequenceNumber < request->end_sequence_number()) {
@@ -251,15 +309,16 @@ private:
                 queueRecords.back().SequenceNumber,
                 request->end_sequence_number());
             // This is still alert, looks weird.
-            YT_LOG_ALERT(error);
+            YT_TLOG_ALERT("Last queue sequence number is less than the requested one")
+                .With(error);
             THROW_ERROR_EXCEPTION(error);
         }
 
         queueState.OngoingFlushTransactionId = transaction->GetId();
 
-        YT_LOG_DEBUG("Table update queue flush prepared (Queue: %v, TransactionId: %v)",
-            queue,
-            queueState.OngoingFlushTransactionId);
+        YT_TLOG_DEBUG("Table update queue flush prepared")
+            .With("Queue", queue)
+            .With("TransactionId", queueState.OngoingFlushTransactionId);
     }
 
     void HydraCommitFlushTableUpdateQueue(
@@ -287,6 +346,8 @@ private:
             lastSequenceNumber = queueRecords.front().SequenceNumber;
             ++recordCount;
             if (const auto& syncPromise = queueRecords.front().SyncPromise) {
+                YT_TLOG_DEBUG("Ground update queue sync completed")
+                    .With("SequenceNumber", lastSequenceNumber);
                 syncPromise.Set();
             }
             queueRecords.pop_front();
@@ -297,12 +358,12 @@ private:
         YT_VERIFY(queueState.LastFlushedSequenceNumber <= endSequenceNumber);
         queueState.LastFlushedSequenceNumber = endSequenceNumber;
 
-        YT_LOG_DEBUG("Table update queue records flushed (Queue: %v, TransactionId: %v, StartSequenceNumber: %v, EndSequenceNumber: %v, RecordCount: %v)",
-            queue,
-            transaction->GetId(),
-            startSequenceNumber,
-            endSequenceNumber,
-            recordCount);
+        YT_TLOG_DEBUG("Table update queue records flushed")
+            .With("Queue", queue)
+            .With("TransactionId", transaction->GetId())
+            .With("StartSequenceNumber", startSequenceNumber)
+            .With("EndSequenceNumber", endSequenceNumber)
+            .With("RecordCount", recordCount);
 
         // I don't like it here.
         if (queue == EGroundUpdateQueue::Sequoia) {
@@ -321,14 +382,14 @@ private:
 
         if (queueState.OngoingFlushTransactionId == transaction->GetId()) {
             queueState.OngoingFlushTransactionId = {};
-            YT_LOG_DEBUG("Table update queue flush aborted (Queue: %v, TransactionId: %v)",
-                queue,
-                transaction->GetId());
+            YT_TLOG_DEBUG("Table update queue flush aborted")
+                .With("Queue", queue)
+                .With("TransactionId", transaction->GetId());
         } else {
-            YT_LOG_DEBUG("Table update queue flush abort ignored (Queue: %v, TransactionId: %v, OngoingFlushTransactionId: %v)",
-                queue,
-                transaction->GetId(),
-                queueState.OngoingFlushTransactionId);
+            YT_TLOG_DEBUG("Table update queue flush abort ignored")
+                .With("Queue", queue)
+                .With("TransactionId", transaction->GetId())
+                .With("OngoingFlushTransactionId", queueState.OngoingFlushTransactionId);
         }
     }
 
@@ -380,7 +441,10 @@ private:
         Y_UNUSED(WaitFor(Bootstrap_
             ->GetSequoiaConnection()
             ->CreateClient(NRpc::GetRootAuthenticationIdentity())
-            ->StartTransaction(ESequoiaTransactionType::GroundUpdateQueueFlush)
+            ->StartTransaction(
+                ESequoiaTransactionType::GroundUpdateQueueFlush,
+                /*options*/ {},
+                TSequoiaTransactionOptions{.Features = Bootstrap_->GetSequoiaManager()->GetSequoiaTransactionFeatures()})
             .Apply(BIND([queue, this, this_ = MakeStrong(this)] (const ISequoiaTransactionPtr& transaction) {
                 auto& queueState = QueueStates_[queue];
 
@@ -396,7 +460,6 @@ private:
                 // If there are several records from one mutation this might not actually be
                 // the last record to flush.
                 const auto& lastRecordToFlush = queueState.Records[recordsToFlush - 1];
-
                 auto endSequenceNumber = lastRecordToFlush.SequenceNumber;
 
                 TReqFlushGroundUpdateQueue request;
@@ -404,10 +467,10 @@ private:
                 request.set_start_sequence_number(startSequenceNumber);
                 request.set_end_sequence_number(endSequenceNumber);
 
-                YT_LOG_DEBUG("Started flushing table update queue records (Queue: %v, StartSequenceNumber: %v, EndSequenceNumber: %v)",
-                    queue,
-                    startSequenceNumber,
-                    endSequenceNumber);
+                YT_TLOG_DEBUG("Started flushing table update queue records")
+                    .With("Queue", queue)
+                    .With("StartSequenceNumber", startSequenceNumber)
+                    .With("EndSequenceNumber", endSequenceNumber);
 
                 for (const auto& record : queueState.Records) {
                     if (record.SequenceNumber > endSequenceNumber) {
@@ -415,11 +478,11 @@ private:
                     }
 
                     // TODO(aleksandra-zh): remove this logging when sequoia queues are stable.
-                    YT_LOG_DEBUG("Flushing table update queue row (Queue: %v, SequenceNumber: %v, Action: %v, Row: %v)",
-                        queue,
-                        record.SequenceNumber,
-                        record.Action,
-                        record.Row.Get());
+                    YT_TLOG_DEBUG("Flushing table update queue row")
+                        .With("Queue", queue)
+                        .With("SequenceNumber", record.SequenceNumber)
+                        .With("Action", record.Action)
+                        .With("Row", record.Row.Get());
 
                     switch (record.Action) {
                         case EGroundUpdateAction::Write:
@@ -443,12 +506,21 @@ private:
                     Bootstrap_->GetCellTag(),
                     NTransactionClient::MakeTransactionActionData(request));
 
+                transaction->AddBarrierTags({NApi::NNative::SequoiaCypressOrderingTag});
+
+                const auto& features = transaction->GetFeatures();
+                if (features.UseCoarseGrainedOrderingTags.value_or(true)) {
+                    transaction->AddStrongOrderingTags({NApi::NNative::SequoiaCypressOrderingTag});
+                }
+                if (features.UseFineGrainedOrderingTags.value_or(false)) {
+                    transaction->AddStrongOrderingTags({NApi::NNative::GroundUpdateQueueOrderingTag});
+                }
+
                 NApi::TTransactionCommitOptions commitOptions{
                     .CoordinatorCellId = Bootstrap_->GetCellId(),
                     .CoordinatorPrepareMode = NApi::ETransactionCoordinatorPrepareMode::Late,
-                    .StronglyOrdered = true,
                 };
-                return transaction->Commit(commitOptions);
+                return transaction->Commit(std::move(commitOptions));
             }).AsyncVia(EpochAutomatonInvoker_))));
     }
 

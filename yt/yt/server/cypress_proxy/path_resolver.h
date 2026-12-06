@@ -39,6 +39,7 @@ struct TCypressResolveResult
 {
     //! Cypress path which should be resolved by master.
     NYPath::TYPath Path;
+    bool LookupSequoiaObjectById = false;
 };
 
 struct TUnreachableSequoiaResolveResult
@@ -65,6 +66,11 @@ TMaybeUnreachableResolveResult ResolvePathWithUnreachableResultAllowed(
     NYPath::TYPath path,
     TStringBuf service,
     TStringBuf method);
+
+//! Sometimes full resolve is not needed but object ID still has to be parsed
+//! and validated.
+//! Returns null ID on failure.
+NCypressClient::TNodeId TryParseTargetObjectId(NYPath::TYPath path);
 
 ////////////////////////////////////////////////////////////////////////////////
 

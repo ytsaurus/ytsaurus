@@ -2,14 +2,15 @@ from yt_env_setup import YTEnvSetup, Restarter, NODES_SERVICE
 import yt.yson as yson
 import yt.packages.requests as requests
 from yt_commands import (
-    authors, ls, update, wait, exists, set, get, create, create_tablet_cell_bundle, create_area, execute_command, remove)
+    authors, ls, update, update_nodes_dynamic_config, wait, exists,
+    set, get, create, create_tablet_cell_bundle, create_area, execute_command, remove)
 
 from yt.common import YtError, update_inplace
 
+import pytest
+
 import time
 from typing import Tuple, override
-
-from yt_error_codes import ResolveErrorCode
 
 ##################################################################
 
@@ -105,9 +106,10 @@ class TestBundleControllerBase(YTEnvSetup):
 
         wait(config_updated_on_all_instances)
 
-    def _initialize_zone_default(self):
-        create("map_node", "//sys/bundle_controller/controller/zones/zone_default", recursive=True, force=True)
-        set("//sys/bundle_controller/controller/zones/zone_default/@rpc_proxy_sizes", {
+    def _initialize_zone_default(self, use_zone_documents=True):
+        self._apply_dynamic_config_patch({"use_zone_documents": use_zone_documents})
+
+        rpc_proxy_sizes = {
             "medium": {
                 "resource_guarantee": {
                     "memory": 21474836480,
@@ -124,8 +126,8 @@ class TestBundleControllerBase(YTEnvSetup):
                     "vcpu": 4000
                 }
             }
-        })
-        set("//sys/bundle_controller/controller/zones/zone_default/@tablet_node_sizes", {
+        }
+        tablet_node_sizes = {
             "cpu_intensive": {
                 "default_config": {
                     "cpu_limits": {
@@ -217,7 +219,18 @@ class TestBundleControllerBase(YTEnvSetup):
                     "vcpu": 4000
                 }
             }
-        }, recursive=True)
+        }
+        zone_config = {
+            "rpc_proxy_sizes": rpc_proxy_sizes,
+            "tablet_node_sizes": tablet_node_sizes,
+        }
+        create(
+            "document" if use_zone_documents else "map_node",
+            "//sys/bundle_controller/controller/zones/zone_default",
+            attributes={"value": zone_config} if use_zone_documents else zone_config,
+            recursive=True,
+            force=True,
+        )
 
     def _set_bundle_system_quotas_account_for_bundle(self, bundle):
         account_name = f"{bundle}_bundle_system_quotas"
@@ -240,8 +253,8 @@ class TestBundleControllerBase(YTEnvSetup):
             account_name,
         )
 
-    def _fill_default_bundle(self):
-        self._initialize_zone_default()
+    def _fill_default_bundle(self, use_zone_documents=True):
+        self._initialize_zone_default(use_zone_documents=use_zone_documents)
 
         set("//sys/tablet_cell_bundles/default/@zone", "zone_default")
 
@@ -426,10 +439,11 @@ class TestBundleController(TestBundleControllerBase):
         self._wait_for_bundle_controller_iterations((5, 0), sleep_duration=0.5)
 
     @authors("alexmipt")
-    def test_bundle_controller_api_set_default_check(self):
+    @pytest.mark.parametrize("use_zone_documents", [False, True])
+    def test_bundle_controller_api_set_default_check(self, use_zone_documents):
         assert len(ls("//sys/cell_balancers/instances")) == self.NUM_CELL_BALANCERS
         assert exists("//sys/bundle_controller")
-        self._fill_default_bundle()
+        self._fill_default_bundle(use_zone_documents=use_zone_documents)
         expected_config = self._get_cypress_config("default")
 
         # check solo field ("rpc_proxy_count")
@@ -505,10 +519,11 @@ class TestBundleController(TestBundleControllerBase):
         assert second_delta > first_delta + 1
 
     @authors("alexmipt")
-    def test_bundle_controller_api_set_half_structured_check(self):
+    @pytest.mark.parametrize("use_zone_documents", [False, True])
+    def test_bundle_controller_api_set_half_structured_check(self, use_zone_documents):
         assert len(ls("//sys/cell_balancers/instances")) == self.NUM_CELL_BALANCERS
         assert exists("//sys/bundle_controller")
-        self._fill_default_bundle()
+        self._fill_default_bundle(use_zone_documents=use_zone_documents)
         expected_config = self._get_cypress_config("default")
 
         # check half-structed set query (for cpu_limits, memory_limits, rpc_proxy_resource_guarantee, tablet_node_resource_guarantee)
@@ -598,10 +613,11 @@ class TestBundleController(TestBundleControllerBase):
         self._check_configs(expected_config, config)
 
     @authors("capone212")
-    def test_bundle_controller_api_get(self):
+    @pytest.mark.parametrize("use_zone_documents", [False, True])
+    def test_bundle_controller_api_get(self, use_zone_documents):
         assert len(ls("//sys/cell_balancers/instances")) == self.NUM_CELL_BALANCERS
         assert exists("//sys/bundle_controller")
-        self._fill_default_bundle()
+        self._fill_default_bundle(use_zone_documents=use_zone_documents)
         expected_config = self._get_cypress_config("default")
         expected_config["bundle_constraints"] = {
             "rpc_proxy_sizes": [
@@ -737,11 +753,34 @@ class TestBundleController(TestBundleControllerBase):
             "network_bytes": 0,
         }
 
+        for instance_sizes in expected_config["bundle_constraints"].values():
+            for instance_size in instance_sizes:
+                instance_size["memory_limit_bounds"] = {
+                    "compressed_block_cache": {},
+                    "key_filter_block_cache": {},
+                    "lookup_row_cache": {},
+                    "tablet_dynamic": {},
+                    "tablet_static": {},
+                    "uncompressed_block_cache": {},
+                    "versioned_chunk_meta": {},
+                    "reserved": {},
+                    "query": {},
+                }
+
         # check get query
         config = self._get_bundle_config("default")
         self._check_configs(expected_config, config)
-        assert expected_config["bundle_constraints"]["rpc_proxy_sizes"] == config["bundle_constraints"]["rpc_proxy_sizes"]
-        assert expected_config["bundle_constraints"]["tablet_node_sizes"] == config["bundle_constraints"]["tablet_node_sizes"]
+        for size_key in ["rpc_proxy_sizes", "tablet_node_sizes"]:
+            expected_sizes = sorted(
+                expected_config["bundle_constraints"][size_key],
+                key=lambda size: size["resource_guarantee"]["type"],
+            )
+            actual_sizes = sorted(
+                config["bundle_constraints"][size_key],
+                key=lambda size: size["resource_guarantee"]["type"],
+            )
+            assert expected_sizes == actual_sizes
+
         assert expected_config["resource_quota"] == config["resource_quota"]
 
     @authors("grachevkirill")
@@ -787,8 +826,26 @@ class TestBundleController(TestBundleControllerBase):
         set(f"//sys/tablet_cell_bundles/{BUNDLE}/@options/changelog_pirmary_medium", "invalid")
         self._wait_for_bundle_controller_iterations((3, 1))
 
+    @authors("navasardianna")
+    def test_invalid_bundle_config(self):
+        self._initialize_zone_default()
+
+        self._create_bundle(
+            "chaplin",
+            bundle_controller_target_config={
+                "tablet_node_count": 1,
+            },
+        )
+
+        self._wait_for_bundle_controller_iterations((5, 0), fail_on_error=True)
+
+        set("//sys/tablet_cell_bundles/chaplin/@bundle_controller_target_config/enable_drills_mode",
+            "incorrect_value")
+
+        self._wait_for_bundle_controller_iterations((5, 0), fail_on_error=True)
+
     @authors("grachevkirill")
-    def test_cms_requests_are_processed(self):
+    def DISABLED_test_cms_requests_are_processed(self):
         self._initialize_zone_default()
         self._move_nodes_to_spare_bundle()
         for bundle in ["chaplin", "pinoccio"]:
@@ -883,20 +940,18 @@ class TestBundleControllerLongPeriods(TestBundleControllerBase):
 
         self._wait_for_bundle_controller_iterations((10, 0), fail_on_error=True)
 
-        def _has_cell_created():
-            try:
-                cell_ids = get("//sys/tablet_cell_bundles/chaplin/@tablet_cell_ids")
-                return exists(f"#{cell_ids[0]}/@peers/0/address")
-            except YtError as e:
-                if e.contains_code(ResolveErrorCode):
-                    return False
-                raise
+        def _check_cell_active():
+            cell_ids = get("//sys/tablet_cell_bundles/chaplin/@tablet_cell_ids")
 
-        wait(lambda: _has_cell_created())
+            if not cell_ids:
+                return False
+
+            return get(f"#{cell_ids[0]}/@health") == "good"
+
+        wait(lambda: _check_cell_active())
+
         cell_ids = get("//sys/tablet_cell_bundles/chaplin/@tablet_cell_ids")
         node = get(f"#{cell_ids[0]}/@peers/0/address")
-
-        wait(lambda: get(f"#{cell_ids[0]}/@health") == "good")
 
         set("//sys/tablet_cell_bundles/chaplin/@enable_instance_allocation", False)
         set("//sys/@config/tablet_manager/peer_revocation_timeout", 1000)
@@ -905,9 +960,17 @@ class TestBundleControllerLongPeriods(TestBundleControllerBase):
             try:
                 return get(f"#{cell_ids[0]}/@peers/0/address") != node
             except YtError as e:
-                if e.contains_code(ResolveErrorCode):
+                if e.is_resolve_error():
                     return False
                 raise
+
+        update_nodes_dynamic_config({
+            "master_connector": {
+                "heartbeat_executor": {
+                    "period": 120000,
+                }
+            },
+        })
 
         node_index = get(f"//sys/cluster_nodes/{node}/@annotations/yt_env_index")
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "allocator_adapter.h"
 #include "public.h"
 
 #include <yt/yt/client/bundle_controller_client/public.h>
@@ -7,6 +8,16 @@
 #include <library/cpp/yt/logging/logger.h>
 
 namespace NYT::NCellBalancer {
+
+////////////////////////////////////////////////////////////////////////////////
+
+// Annotates online instances that have no bundle_controller_annotations yet.
+// Requires exactly 1 zone and 1 instance size; fires alerts otherwise.
+// Requires HasInstanceAllocatorService == false.
+void AnnotateNewInstances(
+    const TSchedulerInputState& input,
+    IAllocatorAdapter* adapter,
+    TSchedulerMutations* mutations);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -32,10 +43,6 @@ private:
 
     NLogging::TLogger Logger;
 
-    static bool IsResourceUsageExceeded(
-        const NBundleControllerClient::TInstanceResourcesPtr& usage,
-        const TResourceQuotaPtr& quota);
-
     int GetAllocationCountInDataCenter(
         const TIndexedEntries<TAllocationRequestState>& allocationsState,
         const std::string& dataCenterName);
@@ -45,12 +52,13 @@ private:
         const std::string& dataCenterName,
         const TZoneInfoPtr& zoneInfo);
 
-    bool CheckResourceUsageExceeded(const TResourceQuotaPtr& resourceQuota);
+    bool CheckResourceQuotaExceeded(const std::string& dataCenterName);
 
     // Creates new allocation request and makes |NewAllocations| mutation.
     TAllocationRequestStatePtr DoCreateAllocationRequest(
         const std::string& allocationId,
         const TBundleInfoPtr& bundleInfo,
+        const std::string& zoneName,
         const std::string& dataCenterName,
         const TDataCenterInfoPtr& dataCenterInfo,
         const TZoneInfoPtr& zoneInfo);
@@ -80,15 +88,15 @@ private:
     //   * Waits for the instance to become online (see |GetAliveInstances|
     //     in Adapter_->EnsureAllocatedInstanceTagsSet)
     // Fires alerts if allocation is not found, failed, or stuck.
-    // Returns false if current deallocation should not be tracked any more.
+    // Returns false if the allocation completed or moved to shared stuck allocations.
     // |cancellableBudget| is decremented when an unneeded allocation is cancelled.
     bool ProcessAllocation(
         const std::string& allocationId,
         const TAllocationRequestStatePtr& allocationState,
         int* cancellableBudget);
 
-    // Handles existing allocations and removes them from |AllocationsState|
-    // on completion.
+    // Handles existing allocations, moving stuck requests to shared storage and
+    // removing completed requests from |AllocationsState|.
     void ProcessExistingAllocations();
 
     void CompleteExistingAllocationWithoutInstanceAllocatorService(
@@ -147,6 +155,10 @@ private:
     std::string LocateAllocatedInstance(
         const TAllocationRequestPtr& requestInfo,
         const TSchedulerInputState& input) const;
+
+    static bool IsResourceQuotaExceeded(
+        const NBundleControllerClient::TInstanceResourcesPtr& usage,
+        const NBundleControllerClient::TInstanceResourcesPtr& quota);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

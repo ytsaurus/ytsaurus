@@ -1,0 +1,33 @@
+-- TPC-DS 4.0.0 query 12; dsqgen -SCALE 3000 -RNGSEED 19620718 -STREAMS 1.
+-- NB: Subqueries
+select item.i_item_id
+      ,item.i_item_desc
+      ,item.i_category
+      ,item.i_class
+      ,item.i_current_price
+      ,sum(web_sales.ws_ext_sales_price) as itemrevenue
+      ,sum(web_sales.ws_ext_sales_price)*100/sum(sum(web_sales.ws_ext_sales_price)) over
+          (partition by item.i_class) as revenueratio
+from
+	web_sales
+        cross join item
+    	cross join date_dim
+where
+	web_sales.ws_item_sk = item.i_item_sk
+  	and item.i_category in ('Electronics', 'Shoes', 'Jewelry')
+  	and web_sales.ws_sold_date_sk = date_dim.d_date_sk
+	and cast(date_dim.d_date as date) between cast('2001-06-29' as date)
+				and (cast('2001-06-29' as date) + cast('P30D' as interval))
+group by
+	item.i_item_id
+        ,item.i_item_desc
+        ,item.i_category
+        ,item.i_class
+        ,item.i_current_price
+order by
+	item.i_category
+        ,item.i_class
+        ,item.i_item_id
+        ,item.i_item_desc
+        ,revenueratio
+limit 100;

@@ -31,7 +31,14 @@ struct TSequoiaTransactionFeatures
 {
     std::optional<bool> UseSharedWriteLocksForCypressTransactions;
     std::optional<bool> CoordinateCypressTransactionReplicationOnCypressTransactionCoordinator;
+
+    std::optional<bool> UseCoarseGrainedOrderingTags;
+    std::optional<bool> UseFineGrainedOrderingTags;
+
+    bool operator==(const TSequoiaTransactionFeatures&) const noexcept = default;
 };
+
+void FormatValue(TStringBuilderBase* builder, const TSequoiaTransactionFeatures& features, TStringBuf /*spec*/);
 
 struct TSequoiaTransactionOptions
 {
@@ -41,6 +48,7 @@ struct TSequoiaTransactionOptions
     bool SequenceTabletCommitSessions = false;
     bool EnableVerboseLogging = false;
     bool SuppressStronglyOrderedTransactionBarrier = false;
+    bool RetrySequoiaRetriableErrors = true;
     TSequoiaTransactionFeatures Features = {};
 };
 

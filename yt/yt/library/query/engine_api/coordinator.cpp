@@ -11,6 +11,14 @@ Y_WEAK std::pair<TConstFrontQueryPtr, TConstQueryPtr> GetDistributedQueryPattern
     YT_ABORT();
 }
 
+Y_WEAK std::optional<TQueryWithDataSources> TrySplitGroupByLimitedScanIntoUnionScans(
+    const TConstQueryPtr& /*query*/,
+    TRange<TDataSource> /*dataSources*/)
+{
+    // Proper implementation resides in yt/yt/library/query/engine/coordinator.cpp.
+    YT_ABORT();
+}
+
 Y_WEAK TSharedRange<TRowRange> GetPrunedRanges(
     const TConstExpressionPtr& /*predicate*/,
     const TTableSchemaPtr& /*tableSchema*/,
@@ -64,7 +72,21 @@ Y_WEAK TQueryStatistics CoordinateAndExecute(
     i64 /*limit*/,
     bool /*useAdaptiveOrderedSchemafulReader*/,
     TSubQueryEvaluator /*evaluateSubQuery*/,
-    TTopQueryEvaluator /*evaluateTopQuery*/)
+    TTopQueryEvaluator /*evaluateTopQuery*/,
+    TSubplanFutureHoldersPtr /*subplanFutureHolders*/,
+    i64 /*maxConcurrentSubqueries*/)
+{
+    // Proper implementation resides in yt/yt/library/query/engine/coordinator.cpp.
+    YT_ABORT();
+}
+
+TQueryStatistics CoordinateAndExecuteWithShuffle(
+    int /*splitCount*/,
+    int /*groupKeyPrefix*/,
+    TSubQueryEvaluator /*evaluateSubQuery*/,
+    TMiddleQueryEvaluator /*evaluateMiddleQuery*/,
+    TTopQueryEvaluator /*evaluateTopQuery*/,
+    const IMemoryChunkProviderPtr& /*memoryChunkProvider*/)
 {
     // Proper implementation resides in yt/yt/library/query/engine/coordinator.cpp.
     YT_ABORT();

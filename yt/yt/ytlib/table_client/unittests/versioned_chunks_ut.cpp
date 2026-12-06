@@ -12,6 +12,8 @@
 
 #include <yt/yt/ytlib/columnar_chunk_format/versioned_chunk_reader.h>
 
+#include <yt/yt/ytlib/table_chunk_format/string_column_writer.h>
+
 #include <yt/yt/ytlib/table_client/cache_based_versioned_chunk_reader.h>
 #include <yt/yt/ytlib/table_client/cached_versioned_chunk_meta.h>
 #include <yt/yt/ytlib/table_client/chunk_column_mapping.h>
@@ -35,11 +37,14 @@
 
 #include <yt/yt/client/table_client/unittests/helpers/helpers.h>
 
+#include <yt/yt/client/transaction_client/ts_literal.h>
+
 #include <yt/yt/core/compression/public.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/misc/random.h>
+#include <yt/yt/core/misc/ref_counted_tracker.h>
 
 #include <yt/yt/library/numeric/algorithm_helpers.h>
 
@@ -59,6 +64,7 @@ using namespace NConcurrency;
 using namespace NTransactionClient;
 
 using NYT::FromProto;
+using NTransactionClient::operator""_ts;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -118,8 +124,8 @@ public:
     { }
 
     TFuture<TReadFragmentsResponse> ReadFragments(
-        TClientChunkReadOptions options,
-        std::vector<TChunkFragmentRequest> requests) override
+        std::vector<TChunkFragmentRequest> requests,
+        TClientChunkReadOptions options) override
     {
         TReadFragmentsResponse response;
         for (const auto& request : requests) {
@@ -271,7 +277,6 @@ protected:
     IBlockCachePtr SystemBlockCache;
     TKeyComparer KeyComparer;
 
-
     void FillKey(
         TMutableVersionedRow row,
         std::optional<TStringBuf> k1,
@@ -295,16 +300,16 @@ protected:
         FillKey(row, AOpt, std::make_optional(index), std::nullopt);
 
         // v1
-        row.Values()[0] = MakeVersionedInt64Value(8, 11, 3);
-        row.Values()[1] = MakeVersionedInt64Value(7, 3, 3);
+        row.Values()[0] = MakeVersionedInt64Value(8, 11_ts, 3);
+        row.Values()[1] = MakeVersionedInt64Value(7, 3_ts, 3);
         // v2
-        row.Values()[2] = MakeVersionedSentinelValue(EValueType::Null, 5, 4);
+        row.Values()[2] = MakeVersionedSentinelValue(EValueType::Null, 5_ts, 4);
 
-        row.WriteTimestamps()[2] = 3;
-        row.WriteTimestamps()[1] = 5;
-        row.WriteTimestamps()[0] = 11;
+        row.WriteTimestamps()[2] = 3_ts;
+        row.WriteTimestamps()[1] = 5_ts;
+        row.WriteTimestamps()[0] = 11_ts;
 
-        row.DeleteTimestamps()[0] = 9;
+        row.DeleteTimestamps()[0] = 9_ts;
         return row;
     }
 
@@ -349,7 +354,12 @@ protected:
         for (int i = 0; i < 3; ++i) {
             std::vector<TVersionedRow> rows;
             startIndex = CreateManyRows(&memoryPool, &rows, startIndex);
-            EXPECT_TRUE(chunkWriter->Write(rows));
+
+            if (!chunkWriter->Write(rows)) {
+                WaitForFast(chunkWriter->GetReadyEvent())
+                    .ThrowOnError();
+            }
+
             // NB: Check that chunk writers does not refer to rows after Write.
             memoryPool.Clear();
         }
@@ -406,9 +416,9 @@ protected:
 
             auto row = TMutableVersionedRow::Allocate(&pool, 3, 1, 1, 1);
             FillKey(row, AOpt, std::make_optional(0), std::nullopt);
-            row.Values()[0] = MakeVersionedInt64Value(8, 11, 3);
-            row.WriteTimestamps()[0] = 11;
-            row.DeleteTimestamps()[0] = 9;
+            row.Values()[0] = MakeVersionedInt64Value(8, 11_ts, 3);
+            row.WriteTimestamps()[0] = 11_ts;
+            row.DeleteTimestamps()[0] = 9_ts;
             expectedRows.push_back(row);
 
             // Somewhere in the middle.
@@ -419,9 +429,9 @@ protected:
 
             row = TMutableVersionedRow::Allocate(&pool, 3, 1, 1, 1);
             FillKey(row, AOpt, std::make_optional(150000), std::nullopt);
-            row.Values()[0] = MakeVersionedInt64Value(8, 11, 3);
-            row.WriteTimestamps()[0] = 11;
-            row.DeleteTimestamps()[0] = 9;
+            row.Values()[0] = MakeVersionedInt64Value(8, 11_ts, 3);
+            row.WriteTimestamps()[0] = 11_ts;
+            row.DeleteTimestamps()[0] = 9_ts;
             expectedRows.push_back(row);
 
             // After the last key.
@@ -531,7 +541,7 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_P(TVersionedChunkLookupTest, Test)
+TEST_P(TVersionedChunkLookupTest, Lookup)
 {
     DoTest(GetParam());
 }
@@ -558,7 +568,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TVersionedChunkLookupTest, TestIndexedMetadata)
+TEST_F(TVersionedChunkLookupTest, IndexedMetadata)
 {
     WriteManyRows({
         .OptimizeFor = EOptimizeFor::Lookup,
@@ -1152,7 +1162,7 @@ protected:
         std::vector<char> stringValue(100, 'a');
         srand(0);
 
-        std::vector<TTimestamp> timestamps = {10, 20, 30, 40, 50, 60, 70, 80, 90};
+        std::vector<TTimestamp> timestamps = {10_ts, 20_ts, 30_ts, 40_ts, 50_ts, 60_ts, 70_ts, 80_ts, 90_ts};
 
         std::vector<TVersionedRow> rows;
         rows.reserve(rowCount);
@@ -1577,7 +1587,7 @@ protected:
             readSchema,
             lowerKey,
             upperKey,
-            /*timestamp*/ 25,
+            25_ts,
             /*produceAllVersions*/ false);
     }
 
@@ -1821,7 +1831,7 @@ TEST_P(TVersionedChunksHeavyTest, FullScanCompaction)
 
 TEST_P(TVersionedChunksHeavyTest, TimestampFullScanExtraKeyColumn)
 {
-    DoTimestampFullScanExtraKeyColumn(/*timestamp*/ 50);
+    DoTimestampFullScanExtraKeyColumn(50_ts);
 }
 
 TEST_P(TVersionedChunksHeavyTest, TimestampFullScanExtraKeyColumnSyncLastCommitted)
@@ -1928,7 +1938,7 @@ public:
             readSchema,
             lowerKey,
             upperKey,
-            /*timestamp*/ 25,
+            25_ts,
             /*produceAllVersions*/ false);
     }
 
@@ -2065,7 +2075,7 @@ protected:
                 auto lookupHashTable = BuildLookupHashTable(memoryChunkReader, readSchema);
 
                 for (auto generateColumnFilter : {false, true}) {
-                    for (auto timestamp : {TTimestamp(50), AllCommittedTimestamp}) {
+                    for (auto timestamp : {50_ts, AllCommittedTimestamp}) {
                         if (generateColumnFilter && timestamp == AllCommittedTimestamp) {
                             continue;
                         }
@@ -2355,7 +2365,7 @@ private:
         std::vector<TVersionedRow> rows;
         rows.reserve(std::ssize(randomUniqueSequence));
 
-        std::vector<TTimestamp> timestamps{10, 20, 30, 40, 50, 60, 70, 80, 90};
+        std::vector<TTimestamp> timestamps{10_ts, 20_ts, 30_ts, 40_ts, 50_ts, 60_ts, 70_ts, 80_ts, 90_ts};
 
         constexpr int SegmentModeSwitchLimit = 500;
         int rowIndex = 0;
@@ -2595,7 +2605,7 @@ private:
     }
 };
 
-TEST_P(TVersionedChunksStressTest, Test)
+TEST_P(TVersionedChunksStressTest, RunStress)
 {
     DoStressTest();
 }
@@ -2630,6 +2640,93 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 // TODO(akozhikhov): More thorough test for aggregate columns.
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TScanFormatWriterTest, MemoryUtilizationSmallBlocks)
+{
+    constexpr int RowCount = 400'000;
+    constexpr int PayloadSize = 7;
+
+    auto schema = New<TTableSchema>(std::vector{
+        TColumnSchema("k", EValueType::Uint64)
+            .SetSortOrder(ESortOrder::Ascending),
+        TColumnSchema("h1", EValueType::String),
+        TColumnSchema("h2", EValueType::String),
+        TColumnSchema("h3", EValueType::String),
+        TColumnSchema("h4", EValueType::String),
+        TColumnSchema("h5", EValueType::String),
+        TColumnSchema("h6", EValueType::String),
+    });
+
+    auto config = New<TChunkWriterConfig>();
+    config->BlockSize = 32768;
+    config->Postprocess();
+
+    auto options = New<TChunkWriterOptions>();
+    options->OptimizeFor = EOptimizeFor::Scan;
+    options->SingleColumnGroupByDefault = true;
+    options->Postprocess();
+
+    auto memoryWriter = New<TMemoryWriter>();
+
+    auto chunkWriter = CreateVersionedChunkWriter(
+        config,
+        options,
+        schema,
+        memoryWriter,
+        /*writeBlocksOptions*/ {});
+
+    // Resist dictionary compression.
+    constexpr TStringBuf Letters("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    TFastRng64 rng{42};
+
+    TChunkedMemoryPool pool;
+    auto generatePayload = [&] {
+        auto* buffer = pool.AllocateUnaligned(PayloadSize);
+        for (int index = 0; index < PayloadSize; ++index) {
+            buffer[index] = Letters[rng.Uniform(Letters.size())];
+        }
+
+        return TStringBuf(buffer, PayloadSize);
+    };
+
+    auto* tracker = TRefCountedTracker::Get();
+    size_t peakStringBufferUsage = 0;
+
+    for (int batchIndex = 0; batchIndex < RowCount / 1000; ++batchIndex) {
+        std::vector<TVersionedRow> rows;
+        rows.reserve(1000);
+
+        for (int i = 0; i < 1000; ++i) {
+            auto row = TMutableVersionedRow::Allocate(&pool, 1, 6, 1, 0);
+            row.Keys()[0] = MakeUnversionedUint64Value((batchIndex * 1000 + i) * 13, 0);
+            row.Values()[0] = MakeVersionedStringValue(generatePayload(), 1_ts, 1);
+            row.Values()[1] = MakeVersionedStringValue(generatePayload(), 1_ts, 2);
+            row.Values()[2] = MakeVersionedStringValue(generatePayload(), 1_ts, 3);
+            row.Values()[3] = MakeVersionedStringValue(generatePayload(), 1_ts, 4);
+            row.Values()[4] = MakeVersionedStringValue(generatePayload(), 1_ts, 5);
+            row.Values()[5] = MakeVersionedStringValue(generatePayload(), 1_ts, 6);
+            row.WriteTimestamps()[0] = 1_ts;
+            rows.push_back(row);
+        }
+
+        peakStringBufferUsage = std::max(
+            peakStringBufferUsage,
+            tracker->GetBytesAlive(GetRefCountedTypeKey<NTableChunkFormat::TStringColumnWriterBufferTag>()));
+
+        if (!chunkWriter->Write(rows)) {
+            WaitFor(chunkWriter->GetReadyEvent())
+                .ThrowOnError();
+        }
+
+        pool.Clear();
+    }
+
+    EXPECT_TRUE(WaitFor(chunkWriter->Close()).IsOK());
+
+    EXPECT_LT(peakStringBufferUsage, 512_KB);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

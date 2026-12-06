@@ -55,11 +55,10 @@ TError TLockingState::TryLock(TTransactionId transactionId, EObjectLockMode lock
             YT_ABORT();
     };
 
-    YT_LOG_DEBUG_IF(locked,
-        "Object is locked by transaction (ObjectId: %v, TransactionId: %v, LockMode: %v)",
-        ObjectId_,
-        transactionId,
-        lockMode);
+    YT_TLOG_DEBUG_IF(locked, "Object is locked by transaction")
+        .With("ObjectId", ObjectId_)
+        .With("TransactionId", transactionId)
+        .With("LockMode", lockMode);
 
     return {};
 }
@@ -71,6 +70,12 @@ bool TLockingState::Unlock(TTransactionId transactionId, EObjectLockMode lockMod
     bool unlocked = false;
     switch (lockMode) {
         case EObjectLockMode::Exclusive:
+            YT_TLOG_ALERT_IF(ExclusiveLockTransactionId_ && ExclusiveLockTransactionId_ != transactionId,
+                "Attempt to unlock locking state held by another transaction")
+                .With("ObjectId", ObjectId_)
+                .With("TransactionId", transactionId)
+                .With("ExclusiveLockTransactionId", ExclusiveLockTransactionId_);
+
             unlocked = ExclusiveLockTransactionId_ == transactionId;
             ExclusiveLockTransactionId_ = NullTransactionId;
             break;
@@ -82,11 +87,10 @@ bool TLockingState::Unlock(TTransactionId transactionId, EObjectLockMode lockMod
     }
 
     if (unlocked) {
-        YT_LOG_DEBUG(
-            "Object is unlocked by transaction (ObjectId: %v, TransactionId: %v, LockMode: %v)",
-            ObjectId_,
-            transactionId,
-            lockMode);
+        YT_TLOG_DEBUG("Object is unlocked by transaction")
+            .With("ObjectId", ObjectId_)
+            .With("TransactionId", transactionId)
+            .With("LockMode", lockMode);
     }
 
     return unlocked;

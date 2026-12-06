@@ -36,12 +36,13 @@ target_link_libraries(yt-server-job_proxy PUBLIC
   ytserver
   server-lib-controller_agent
   server-lib-exec_node
-  server-lib-rpc_proxy
+  server-lib-api_service
   server-lib-shell
   server-lib-shuffle_server
   server-lib-user_job
   yt-server-tools
   core-rpc-http
+  yt-library-cgroup
   yt-library-containers
   library-containers-cri
   yt-library-orchid

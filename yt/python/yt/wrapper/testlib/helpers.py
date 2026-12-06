@@ -27,7 +27,7 @@ import threading
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from unittest.mock import patch
 try:
     import collections.abc as collections_abc
@@ -35,6 +35,7 @@ except ImportError:
     import collections as collections_abc
 
 TEST_DIR = "//home/wrapper_tests"
+CUSTOM_MEDIUM = "custom_medium"
 
 
 def get_tests_location():
@@ -240,8 +241,14 @@ def get_operation_path(operation_id):
     return "//sys/operations/{:02x}/{}".format(int(operation_id.split("-")[-1], 16) % 256, operation_id)
 
 
+def get_job_events_directory():
+    directory = os.path.abspath(os.path.join(get_tests_sandbox(), "job_events"))
+    os.makedirs(directory, exist_ok=True)
+    return directory
+
+
 def create_job_events():
-    tmpdir = tempfile.mkdtemp(prefix="job_events", dir=get_tests_sandbox())
+    tmpdir = tempfile.mkdtemp(dir=get_job_events_directory())
     os.chmod(tmpdir, stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
     return JobEvents(tmpdir)
 
@@ -314,6 +321,7 @@ def inject_http_error(
     raise_connection_reset: bool = False,
     raise_custom_exception: Optional[requests.exceptions.RequestException] = None,
     response: Optional[requests.Response] = None,
+    response_data: Optional[Dict[str, Any]] = None,
 ):
     """Raises RuntimeError or ConnectionError("Connection aborted.") every N http request.
        NB: Modifies client.config retries, patches client's requests.Session object
@@ -349,7 +357,7 @@ def inject_http_error(
             cnt.filtered_total_calls += 1
             if cnt.filtered_total_calls > interrupt_from \
                     and interrupt_every and not (cnt.filtered_total_calls - interrupt_from - 1) % interrupt_every \
-                    and cnt.filtered_total_calls < interrupt_till:
+                    and cnt.filtered_total_calls <= interrupt_till:
                 cnt.filtered_raises += 1
                 logger.debug("Simulate network error for url \"{}\".".format(args[0].url))
                 if raise_custom_exception:
@@ -360,6 +368,12 @@ def inject_http_error(
                     raise requests.ConnectionError("Connection aborted.")
                 elif response is not None:
                     return response
+                elif response_data is not None:
+                    http_response = requests.Response()
+                    http_response.status_code = 200
+                    http_response.trailers = lambda: None
+                    http_response._content = yt.yson.dumps(response_data, yson_format="binary")
+                    return http_response
                 else:
                     raise RuntimeError()
             else:
@@ -403,7 +417,7 @@ def inject_http_read_error(
             cnt.filtered_total_calls += 1
             if cnt.filtered_total_calls > interrupt_from \
                     and interrupt_every and not (cnt.filtered_total_calls - interrupt_from - 1) % interrupt_every \
-                    and cnt.filtered_total_calls < interrupt_till:
+                    and cnt.filtered_total_calls <= interrupt_till:
                 response = reqeust_session_send_orig(self, request, *args, **kwargs)
                 all_data = response.content
 

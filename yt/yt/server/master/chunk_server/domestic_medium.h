@@ -5,7 +5,7 @@
 #include "config.h"
 #include "medium_base.h"
 
-#include <yt/yt/core/misc/property.h>
+#include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NChunkServer {
 
@@ -23,8 +23,6 @@ public:
 
     DEFINE_BYREF_RW_PROPERTY(std::optional<std::vector<std::string>>, DiskFamilyWhitelist);
 
-    DEFINE_BYVAL_RW_PROPERTY(bool, EnableSequoiaReplicas, true);
-
 public:
     using TMedium::TMedium;
 
@@ -33,8 +31,8 @@ public:
     std::string GetLowercaseObjectName() const override;
     std::string GetCapitalizedObjectName() const override;
 
-    void Save(NCellMaster::TSaveContext& context) const override;
-    void Load(NCellMaster::TLoadContext& context) override;
+private:
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TDomesticMedium, 0x2e81d6a4);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TDomesticMedium)

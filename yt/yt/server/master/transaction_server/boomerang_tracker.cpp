@@ -20,6 +20,8 @@
 #include <yt/yt/core/concurrency/fls.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+
 #include <yt/yt/core/rpc/response_keeper.h>
 
 namespace NYT::NTransactionServer {
@@ -44,23 +46,14 @@ TBoomerangTracker::TBoomerangWaveDescriptor::TBoomerangWaveDescriptor(
     , Size(size)
 { }
 
-void TBoomerangTracker::TBoomerangWaveDescriptor::Save(NCellMaster::TSaveContext& context) const
+void TBoomerangTracker::TBoomerangWaveDescriptor::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-
-    Save(context, FirstEncounterTime);
-    Save(context, Size);
-    Save(context, ReturnedBoomerangCount);
+    PHOENIX_REGISTER_FIELD(1, FirstEncounterTime);
+    PHOENIX_REGISTER_FIELD(2, Size);
+    PHOENIX_REGISTER_FIELD(3, ReturnedBoomerangCount);
 }
 
-void TBoomerangTracker::TBoomerangWaveDescriptor::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-
-    Load(context, FirstEncounterTime);
-    Load(context, Size);
-    Load(context, ReturnedBoomerangCount);
-}
+PHOENIX_DEFINE_TYPE(TBoomerangTracker::TBoomerangWaveDescriptor);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -125,7 +118,7 @@ void TBoomerangTracker::OnCheck()
         return;
     }
 
-    YT_LOG_DEBUG("Starting removal commit for stuck boomerang waves");
+    YT_TLOG_DEBUG("Starting removal commit for stuck boomerang waves");
 
     NProto::TReqRemoveStuckBoomerangWaves request;
     YT_UNUSED_FUTURE(CreateMutation(hydraManager, request)
@@ -135,7 +128,7 @@ void TBoomerangTracker::OnCheck()
 void TBoomerangTracker::RemoveStuckBoomerangWaves(NProto::TReqRemoveStuckBoomerangWaves* /*request*/)
 {
     const auto* mutationContext = GetCurrentMutationContext();
-    auto deadline = mutationContext->GetTimestamp() + GetDynamicConfig()->StuckBoomerangWaveExpirationTime;
+    auto deadline = mutationContext->GetTimestamp() - GetDynamicConfig()->StuckBoomerangWaveExpirationTime;
 
     const auto maxRemovalCount = GetDynamicConfig()->MaxExpiredBoomerangWaveRemovalsPerCheck;
     auto it = BoomerangWavesByTime_.begin();
@@ -166,11 +159,11 @@ void TBoomerangTracker::ProcessReturnedBoomerang(NProto::TReqReturnBoomerang* re
 
     auto mutationId = FromProto<TMutationId>(request->boomerang_mutation_id());
 
-    YT_LOG_DEBUG("Boomerang returned (MutationId: %v, BoomerangWaveId: %v, ReturnedBoomerangCount: %v, BoomerangWaveSize: %v)",
-        mutationId,
-        waveId,
-        returnedBoomerangCount,
-        waveSize);
+    YT_TLOG_DEBUG("Boomerang returned")
+        .With("MutationId", mutationId)
+        .With("BoomerangWaveId", waveId)
+        .With("ReturnedBoomerangCount", returnedBoomerangCount)
+        .With("BoomerangWaveSize", waveSize);
 }
 
 TBoomerangTracker::TBoomerangWaveDescriptor* TBoomerangTracker::GetOrCreateBoomerangWaveDescriptor(TBoomerangWaveId waveId, int waveSize)
@@ -185,11 +178,11 @@ TBoomerangTracker::TBoomerangWaveDescriptor* TBoomerangTracker::GetOrCreateBoome
         return &emplaceResult.first->second;
     } else {
         if (it->second.Size != waveSize) {
-            YT_LOG_ALERT("Two boomerangs from the same wave declare different wave size (BoomerangWaveId: %v, ExpectedBoomerangWaveSize: %v, ActualBoomerangWaveSize: %v, ReturnedBoomerangCount: %v)",
-                waveId,
-                it->second.Size,
-                waveSize,
-                it->second.ReturnedBoomerangCount);
+            YT_TLOG_ALERT("Two boomerangs from the same wave declare different wave size")
+                .With("BoomerangWaveId", waveId)
+                .With("ExpectedBoomerangWaveSize", it->second.Size)
+                .With("ActualBoomerangWaveSize", waveSize)
+                .With("ReturnedBoomerangCount", it->second.ReturnedBoomerangCount);
         }
         return &it->second;
     }

@@ -34,6 +34,8 @@
 
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
+#include <library/cpp/yt/string/stream.h>
+
 #include <util/random/fast.h>
 
 #include <google/protobuf/text_format.h>
@@ -149,9 +151,9 @@ INodePtr ParseYson(TStringBuf data)
     return ConvertToNode(NYson::TYsonString(data));
 }
 
-TString LenvalBytes(const ::google::protobuf::Message& message)
+std::string LenvalBytes(const ::google::protobuf::Message& message)
 {
-    TStringStream out;
+    TStdStringStream out;
     ui32 messageSize = static_cast<ui32>(message.ByteSizeLong());
     out.Write(&messageSize, sizeof(messageSize));
     if (!message.SerializeToArcadiaStream(&out)) {
@@ -182,8 +184,8 @@ TCollectingValueConsumer ParseRows(
     const TTableSchemaPtr& schema = New<TTableSchema>(),
     int count = 1)
 {
-    TString lenvalBytes;
-    TStringOutput out(lenvalBytes);
+    std::string lenvalBytes;
+    TStdStringOutput out(lenvalBytes);
     auto messageSize = static_cast<ui32>(message.ByteSize());
     for (int i = 0; i < count; ++i) {
         out.Write(&messageSize, sizeof(messageSize));
@@ -467,7 +469,7 @@ INodePtr CreateAllFieldsConfig(EProtoFormatType protoFormatType)
 
 struct TLenvalEntry
 {
-    TString RowData;
+    std::string RowData;
     ui32 TableIndex;
     ui64 TabletIndex;
 };
@@ -493,14 +495,14 @@ public:
         if (read == 0) {
             return std::nullopt;
         } else if (read < sizeof(rowSize)) {
-            THROW_ERROR_EXCEPTION("corrupted lenval: can't read row length");
+            THROW_ERROR_EXCEPTION("corrupted lenval: cannot read row length");
         }
         switch (rowSize) {
             case LenvalTableIndexMarker: {
                 ui32 tableIndex;
                 read = Input_->Load(&tableIndex, sizeof(tableIndex));
                 if (read != sizeof(tableIndex)) {
-                    THROW_ERROR_EXCEPTION("corrupted lenval: can't read table index");
+                    THROW_ERROR_EXCEPTION("corrupted lenval: cannot read table index");
                 }
                 CurrentTableIndex_ = tableIndex;
                 return Next();
@@ -509,7 +511,7 @@ public:
                 ui64 tabletIndex;
                 read = Input_->Load(&tabletIndex, sizeof(tabletIndex));
                 if (read != sizeof(tabletIndex)) {
-                    THROW_ERROR_EXCEPTION("corrupted lenval: can't read tablet index");
+                    THROW_ERROR_EXCEPTION("corrupted lenval: cannot read tablet index");
                 }
                 CurrentTabletIndex_ = tabletIndex;
                 return Next();
@@ -526,7 +528,7 @@ public:
                 result.RowData.resize(rowSize);
                 result.TableIndex = CurrentTableIndex_;
                 result.TabletIndex = CurrentTabletIndex_;
-                Input_->Load(result.RowData.Detach(), rowSize);
+                Input_->Load(result.RowData.data(), rowSize);
 
                 return result;
             }
@@ -691,7 +693,7 @@ TTableSchemaPtr BuildEmbeddedSchema()
     return schema;
 }
 
-TEST(TProtobufFormatTest, TestConfigParsingEmbedded) {
+TEST(TProtobufFormatTest, ConfigParsingEmbedded) {
     auto config = BuildEmbeddedConfig(EComplexTypeMode::Positional, EProtoFormatType::Structured);
     auto schema = BuildEmbeddedSchema();
 
@@ -699,7 +701,7 @@ TEST(TProtobufFormatTest, TestConfigParsingEmbedded) {
         ParseAndValidateConfig(config->Attributes().ToMap(), {schema}));
 }
 
-TEST(TProtobufFormatTest, TestConfigParsing)
+TEST(TProtobufFormatTest, ConfigParsing)
 {
     // Empty config.
     EXPECT_THROW_WITH_SUBSTRING(
@@ -797,7 +799,7 @@ TEST(TProtobufFormatTest, TestConfigParsing)
 
     EXPECT_THROW_WITH_SUBSTRING(
         ParseAndValidateConfig(repeatedEmbeddedConfig),
-        R"(type "embedded_message" can not be repeated)");
+        R"(type "embedded_message" cannot be repeated)");
 
     auto multipleOtherColumnsConfig = BuildYsonNodeFluently()
         .BeginMap()
@@ -992,7 +994,7 @@ TEST(TProtobufFormatTest, TestConfigParsing)
         "\"field_number\" is required");
 }
 
-TEST(TProtobufFormatTest, TestParseBigZigZag)
+TEST(TProtobufFormatTest, ParseBigZigZag)
 {
     constexpr i32 value = Min<i32>();
     TMessage message;
@@ -1002,7 +1004,7 @@ TEST(TProtobufFormatTest, TestParseBigZigZag)
     EXPECT_EQ(GetInt64(rowCollector.GetRowValue(0, "Int32")), value);
 }
 
-TEST(TProtobufFormatTest, TestParseEnumerationString)
+TEST(TProtobufFormatTest, ParseEnumerationString)
 {
     auto config = ConvertTo<TProtobufFormatConfigPtr>(CreateAllFieldsConfig(EProtoFormatType::Structured)->Attributes().ToMap());
     {
@@ -1031,7 +1033,7 @@ TEST(TProtobufFormatTest, TestParseEnumerationString)
     }
 }
 
-TEST(TProtobufFormatTest, TestParseWrongEnumeration)
+TEST(TProtobufFormatTest, ParseWrongEnumeration)
 {
     auto config = ConvertTo<TProtobufFormatConfigPtr>(CreateAllFieldsConfig(EProtoFormatType::Structured)->Attributes().ToMap());
     TMessage message;
@@ -1040,7 +1042,7 @@ TEST(TProtobufFormatTest, TestParseWrongEnumeration)
     EXPECT_ANY_THROW(ParseRows(message, config));
 }
 
-TEST(TProtobufFormatTest, TestParseEnumerationInt)
+TEST(TProtobufFormatTest, ParseEnumerationInt)
 {
     TCollectingValueConsumer rowCollector;
 
@@ -1101,7 +1103,7 @@ TEST(TProtobufFormatTest, TestParseEnumerationInt)
     EXPECT_EQ(GetInt64(rowCollector.GetRowValue(4, "Enum")), 100500);
 }
 
-TEST(TProtobufFormatTest, TestParseRandomGarbage)
+TEST(TProtobufFormatTest, ParseRandomGarbage)
 {
     // Check that we never crash.
 
@@ -1122,7 +1124,7 @@ TEST(TProtobufFormatTest, TestParseRandomGarbage)
     }
 }
 
-TEST(TProtobufFormatTest, TestParseZeroColumns)
+TEST(TProtobufFormatTest, ParseZeroColumns)
 {
     auto config = BuildYsonNodeFluently()
         .BeginMap()
@@ -1154,14 +1156,14 @@ TEST(TProtobufFormatTest, TestParseZeroColumns)
     EXPECT_EQ(static_cast<int>(rowCollector.GetRow(1).GetCount()), 0);
 }
 
-TEST(TProtobufFormatTest, TestWriteEnumerationString)
+TEST(TProtobufFormatTest, WriteEnumerationString)
 {
     auto config = CreateAllFieldsConfig(EProtoFormatType::Structured);
 
     auto nameTable = New<TNameTable>();
 
-    TString result;
-    TStringOutput resultStream(result);
+    std::string result;
+    TStdStringOutput resultStream(result);
     auto writer = CreateWriterForProtobuf(
         config->Attributes(),
         {New<TTableSchema>()},
@@ -1185,8 +1187,7 @@ TEST(TProtobufFormatTest, TestWriteEnumerationString)
     WaitForFast(writer->Close())
         .ThrowOnError();
 
-    TStringInput si(result);
-    TLenvalParser parser(&si);
+    TLenvalParser parser(result);
     {
         auto row = parser.Next();
         ASSERT_TRUE(row);
@@ -1207,7 +1208,7 @@ TEST(TProtobufFormatTest, TestWriteEnumerationString)
     }
 }
 
-TEST(TProtobufFormatTest, TestWriteEnumerationInt)
+TEST(TProtobufFormatTest, WriteEnumerationInt)
 {
     auto config = BuildYsonNodeFluently()
         .BeginAttributes()
@@ -1232,8 +1233,8 @@ TEST(TProtobufFormatTest, TestWriteEnumerationInt)
     auto nameTable = New<TNameTable>();
 
     auto writeAndParseRow = [&] (TUnversionedRow row, TMessage* message) {
-        TString result;
-        TStringOutput resultStream(result);
+        std::string result;
+        TStdStringOutput resultStream(result);
         auto writer = CreateWriterForProtobuf(
             config->Attributes(),
             {New<TTableSchema>()},
@@ -1246,8 +1247,7 @@ TEST(TProtobufFormatTest, TestWriteEnumerationInt)
         WaitForFast(writer->Close())
             .ThrowOnError();
 
-        TStringInput si(result);
-        TLenvalParser parser(&si);
+        TLenvalParser parser(result);
         auto protoRow = parser.Next();
         ASSERT_TRUE(protoRow);
 
@@ -1321,7 +1321,7 @@ TEST(TProtobufFormatTest, TestWriteEnumerationInt)
 }
 
 
-TEST(TProtobufFormatTest, TestWriteZeroColumns)
+TEST(TProtobufFormatTest, WriteZeroColumns)
 {
     auto config = BuildYsonNodeFluently()
         .BeginAttributes()
@@ -1339,8 +1339,8 @@ TEST(TProtobufFormatTest, TestWriteZeroColumns)
 
     auto nameTable = New<TNameTable>();
 
-    TString result;
-    TStringOutput resultStream(result);
+    std::string result;
+    TStdStringOutput resultStream(result);
     auto writer = CreateWriterForProtobuf(
         config->Attributes(),
         {New<TTableSchema>()},
@@ -1364,7 +1364,7 @@ TEST(TProtobufFormatTest, TestWriteZeroColumns)
     ASSERT_EQ(result, "\0\0\0\0\0\0\0\0"sv);
 }
 
-TEST(TProtobufFormatTest, TestTabletIndex)
+TEST(TProtobufFormatTest, TabletIndex)
 {
     auto config = ConvertTo<TProtobufFormatConfigPtr>(BuildYsonNodeFluently()
         .BeginMap()
@@ -1387,8 +1387,8 @@ TEST(TProtobufFormatTest, TestTabletIndex)
 
     auto nameTable = New<TNameTable>();
 
-    TString result;
-    TStringOutput resultStream(result);
+    std::string result;
+    TStdStringOutput resultStream(result);
     auto controlAttributesConfig = New<TControlAttributesConfig>();
     controlAttributesConfig->EnableTabletIndex = true;
 
@@ -1415,8 +1415,7 @@ TEST(TProtobufFormatTest, TestTabletIndex)
     WaitForFast(writer->Close())
         .ThrowOnError();
 
-    TStringInput si(result);
-    TLenvalParser parser(&si);
+    TLenvalParser parser(result);
     {
         auto row = parser.Next();
         ASSERT_TRUE(row);
@@ -1439,7 +1438,7 @@ TEST(TProtobufFormatTest, TestTabletIndex)
     }
 }
 
-TEST(TProtobufFormatTest, TestContext)
+TEST(TProtobufFormatTest, Context)
 {
     auto config = BuildYsonNodeFluently()
         .BeginMap()
@@ -1941,13 +1940,13 @@ INodePtr CreateConfigWithStructuredMessage(EComplexTypeMode complexTypeMode, EPr
 
 using TProtobufFormatStructuredMessageParameter = std::tuple<EComplexTypeMode, int, EProtoFormatType>;
 
-class TProtobufFormatStructuredMessage
+class TProtobufFormatStructuredMessageTest
     : public ::testing::TestWithParam<TProtobufFormatStructuredMessageParameter>
 { };
 
 INSTANTIATE_TEST_SUITE_P(
     FileDescriptor,
-    TProtobufFormatStructuredMessage,
+    TProtobufFormatStructuredMessageTest,
     ::testing::Values(TProtobufFormatStructuredMessageParameter{
         EComplexTypeMode::Positional,
         1,
@@ -1955,7 +1954,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 INSTANTIATE_TEST_SUITE_P(
     Positional,
-    TProtobufFormatStructuredMessage,
+    TProtobufFormatStructuredMessageTest,
     ::testing::Values(TProtobufFormatStructuredMessageParameter{
         EComplexTypeMode::Positional,
         1,
@@ -1963,7 +1962,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 INSTANTIATE_TEST_SUITE_P(
     Named,
-    TProtobufFormatStructuredMessage,
+    TProtobufFormatStructuredMessageTest,
     ::testing::Values(TProtobufFormatStructuredMessageParameter{
         EComplexTypeMode::Named,
         1,
@@ -1971,13 +1970,13 @@ INSTANTIATE_TEST_SUITE_P(
 
 INSTANTIATE_TEST_SUITE_P(
     ManyRows,
-    TProtobufFormatStructuredMessage,
+    TProtobufFormatStructuredMessageTest,
     ::testing::Values(TProtobufFormatStructuredMessageParameter{
         EComplexTypeMode::Named,
         30000,
         EProtoFormatType::Structured}));
 
-TEST_P(TProtobufFormatStructuredMessage, EmbeddedWrite)
+TEST_P(TProtobufFormatStructuredMessageTest, EmbeddedWrite)
 {
     auto [complexTypeMode, rowCount, protoFormatType] = GetParam();
 
@@ -2009,8 +2008,8 @@ TEST_P(TProtobufFormatStructuredMessage, EmbeddedWrite)
     auto schema = BuildEmbeddedSchema();
     auto config = BuildEmbeddedConfig(complexTypeMode, protoFormatType);
 
-    TString result;
-    TStringOutput resultStream(result);
+    std::string result;
+    TStdStringOutput resultStream(result);
     auto writer = CreateWriterForProtobuf(
         ConvertTo<TProtobufFormatConfigPtr>(config->Attributes()),
         {schema},
@@ -2058,8 +2057,7 @@ TEST_P(TProtobufFormatStructuredMessage, EmbeddedWrite)
     WaitForFast(writer->Close())
         .ThrowOnError();
 
-    TStringInput input(result);
-    TLenvalParser lenvalParser(&input);
+    TLenvalParser lenvalParser(result);
 
     for (int rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
         auto entry = lenvalParser.Next();
@@ -2112,7 +2110,7 @@ TEST_P(TProtobufFormatStructuredMessage, EmbeddedWrite)
     ASSERT_FALSE(lenvalParser.Next());
 }
 
-TEST_P(TProtobufFormatStructuredMessage, Write)
+TEST_P(TProtobufFormatStructuredMessageTest, Write)
 {
     auto [complexTypeMode, rowCount, protoFormatType] = GetParam();
 
@@ -2142,8 +2140,8 @@ TEST_P(TProtobufFormatStructuredMessage, Write)
     auto schema = CreateSchemaWithStructuredMessage();
     auto config = CreateConfigWithStructuredMessage(complexTypeMode, protoFormatType);
 
-    TString result;
-    TStringOutput resultStream(result);
+    std::string result;
+    TStdStringOutput resultStream(result);
     auto writer = CreateWriterForProtobuf(
         ConvertTo<TProtobufFormatConfigPtr>(config->Attributes()),
         {schema},
@@ -2347,8 +2345,7 @@ TEST_P(TProtobufFormatStructuredMessage, Write)
     WaitForFast(writer->Close())
         .ThrowOnError();
 
-    TStringInput input(result);
-    TLenvalParser lenvalParser(&input);
+    TLenvalParser lenvalParser(result);
 
     for (int rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
         auto entry = lenvalParser.Next();
@@ -2533,7 +2530,7 @@ INodePtr SortMapByKey(const INodePtr& node)
     return ConvertTo<INodePtr>(keyValuePairs);
 }
 
-TEST_P(TProtobufFormatStructuredMessage, EmbeddedParse)
+TEST_P(TProtobufFormatStructuredMessageTest, EmbeddedParse)
 {
     auto [complexTypeMode, rowCount, protoFormatType] = GetParam();
 
@@ -2584,7 +2581,7 @@ TEST_P(TProtobufFormatStructuredMessage, EmbeddedParse)
     }
 }
 
-TEST_P(TProtobufFormatStructuredMessage, Parse)
+TEST_P(TProtobufFormatStructuredMessageTest, Parse)
 {
     auto [complexTypeMode, rowCount, protoFormatType] = GetParam();
 
@@ -3019,23 +3016,23 @@ INodePtr CreateSeveralTablesConfig(EProtoFormatType protoFormatType)
 
 using TProtobufFormatSeveralTablesParam = std::tuple<EProtoFormatType>;
 
-class TProtobufFormatSeveralTables
+class TProtobufFormatSeveralTablesTest
     : public ::testing::TestWithParam<TProtobufFormatSeveralTablesParam>
 { };
 
 INSTANTIATE_TEST_SUITE_P(
     FileDescriptor,
-    TProtobufFormatSeveralTables,
+    TProtobufFormatSeveralTablesTest,
     ::testing::Values(TProtobufFormatSeveralTablesParam{
         EProtoFormatType::FileDescriptor}));
 
 INSTANTIATE_TEST_SUITE_P(
     Structured,
-    TProtobufFormatSeveralTables,
+    TProtobufFormatSeveralTablesTest,
     ::testing::Values(TProtobufFormatSeveralTablesParam{
         EProtoFormatType::Structured}));
 
-TEST_P(TProtobufFormatSeveralTables, Write)
+TEST_P(TProtobufFormatSeveralTablesTest, Write)
 {
     auto [protoFormatType] = GetParam();
 
@@ -3053,8 +3050,8 @@ TEST_P(TProtobufFormatSeveralTables, Write)
     auto stringFieldId = nameTable->RegisterName("string_field");
     auto tableIndexId = nameTable->RegisterName(TableIndexColumnName);
 
-    TString result;
-    TStringOutput resultStream(result);
+    std::string result;
+    TStdStringOutput resultStream(result);
     auto controlAttributesConfig = New<TControlAttributesConfig>();
     controlAttributesConfig->EnableTableIndex = true;
     controlAttributesConfig->EnableEndOfStream = true;
@@ -3100,8 +3097,7 @@ TEST_P(TProtobufFormatSeveralTables, Write)
     WaitForFast(writer->Close())
         .ThrowOnError();
 
-    TStringInput input(result);
-    TLenvalParser lenvalParser(&input);
+    TLenvalParser lenvalParser(result);
 
     {
         auto entry = lenvalParser.Next();
@@ -3145,7 +3141,7 @@ TEST_P(TProtobufFormatSeveralTables, Write)
     ASSERT_FALSE(lenvalParser.Next());
 }
 
-TEST_P(TProtobufFormatSeveralTables, Parse)
+TEST_P(TProtobufFormatSeveralTablesTest, Parse)
 {
     auto [protoFormatType] = GetParam();
 
@@ -3184,9 +3180,9 @@ TEST_P(TProtobufFormatSeveralTables, Parse)
     thirdMessage.set_string_field("blah");
 
     auto parse = [] (auto& parser, const auto& message) {
-        TString lenvalBytes;
+        std::string lenvalBytes;
         {
-            TStringOutput out(lenvalBytes);
+            TStdStringOutput out(lenvalBytes);
             auto messageSize = static_cast<ui32>(message.ByteSizeLong());
             out.Write(&messageSize, sizeof(messageSize));
             ASSERT_TRUE(message.SerializeToArcadiaStream(&out));
@@ -3239,8 +3235,8 @@ TEST(TProtobufFormatTest, SchemaConfigMismatch)
             0);
     };
     auto createSeveralTableWriter = [] (const std::vector<TTableSchemaPtr>& schemas, const INodePtr& configNode) {
-        TString result;
-        TStringOutput resultStream(result);
+        std::string result;
+        TStdStringOutput resultStream(result);
         return CreateWriterForProtobuf(
             ConvertTo<TProtobufFormatConfigPtr>(configNode),
             schemas,
@@ -3611,14 +3607,68 @@ TEST(TProtobufFormatTest, SchemaConfigMismatch)
         "Optional variant field \"variant.a\"");
     EXPECT_NO_THROW(createParser(schema_variant_with_int, config_with_oneof));
     EXPECT_NO_THROW(createWriter(schema_variant_with_int, config_with_oneof));
+
+    auto schema_dict = New<TTableSchema>(std::vector<TColumnSchema>{
+        {"dict_field", DictLogicalType(
+            SimpleLogicalType(ESimpleLogicalValueType::Int64),
+            SimpleLogicalType(ESimpleLogicalValueType::Int64))},
+    });
+
+    auto buildDictConfig = [] (bool repeated) {
+        return BuildYsonNodeFluently()
+            .BeginMap()
+                .Item("tables")
+                .BeginList()
+                    .Item()
+                    .BeginMap()
+                        .Item("columns")
+                        .BeginList()
+                            .Item()
+                            .BeginMap()
+                                .Item("name").Value("dict_field")
+                                .Item("field_number").Value(1)
+                                .Item("proto_type").Value("structured_message")
+                                .Item("repeated").Value(repeated)
+                                .Item("fields")
+                                .BeginList()
+                                    .Item().BeginMap()
+                                        .Item("name").Value("key")
+                                        .Item("field_number").Value(1)
+                                        .Item("proto_type").Value("int64")
+                                    .EndMap()
+                                    .Item().BeginMap()
+                                        .Item("name").Value("value")
+                                        .Item("field_number").Value(2)
+                                        .Item("proto_type").Value("int64")
+                                    .EndMap()
+                                .EndList()
+                            .EndMap()
+                        .EndList()
+                    .EndMap()
+                .EndList()
+            .EndMap();
+    };
+
+    // A dict-typed column requires a repeated protobuf field.
+    EXPECT_NO_THROW(createParser(schema_dict, buildDictConfig(/*repeated*/ true)));
+    EXPECT_NO_THROW(createWriter(schema_dict, buildDictConfig(/*repeated*/ true)));
+
+    // Mapping a dict-typed column to a non-repeated field is invalid user input
+    // and must yield a schema-mismatch error rather than crash the process.
+    EXPECT_THROW_WITH_SUBSTRING(
+        createParser(schema_dict, buildDictConfig(/*repeated*/ false)),
+        "non-repeated protobuf field cannot match \"dict\" type in schema");
+    EXPECT_THROW_WITH_SUBSTRING(
+        createWriter(schema_dict, buildDictConfig(/*repeated*/ false)),
+        "non-repeated protobuf field cannot match \"dict\" type in schema");
 }
 
 TEST(TProtobufFormatTest, MultipleOtherColumns)
 {
     auto nameTable = New<TNameTable>();
 
-    TString data;
-    TStringOutput resultStream(data);
+    std::string data;
+    TStdStringOutput resultStream(data);
 
     auto controlAttributesConfig = New<TControlAttributesConfig>();
     controlAttributesConfig->EnableTableIndex = true;
@@ -3665,12 +3715,12 @@ TEST(TProtobufFormatTest, MultipleOtherColumns)
         }));
 }
 
-TEST(TProtobufFormatTest, TestEmbeddedSecondTableBug)
+TEST(TProtobufFormatTest, EmbeddedSecondTableBug)
 {
     auto nameTable = New<TNameTable>();
 
-    TString data;
-    TStringOutput resultStream(data);
+    std::string data;
+    TStdStringOutput resultStream(data);
 
     auto controlAttributesConfig = New<TControlAttributesConfig>();
     controlAttributesConfig->EnableTableIndex = true;
@@ -3717,7 +3767,7 @@ TEST(TProtobufFormatTest, TestEmbeddedSecondTableBug)
 ////////////////////////////////////////////////////////////////////////////////
 
 using TProtobufFormatAllFieldsParameter = std::tuple<int, EProtoFormatType>;
-class TProtobufFormatAllFields
+class TProtobufFormatAllFieldsTest
     : public ::testing::TestWithParam<TProtobufFormatAllFieldsParameter>
 {
 public:
@@ -3730,25 +3780,25 @@ public:
 
 INSTANTIATE_TEST_SUITE_P(
     Specification,
-    TProtobufFormatAllFields,
+    TProtobufFormatAllFieldsTest,
     ::testing::Values(TProtobufFormatAllFieldsParameter{1, EProtoFormatType::Structured}));
 
 INSTANTIATE_TEST_SUITE_P(
     FileDescriptorLegacy,
-    TProtobufFormatAllFields,
+    TProtobufFormatAllFieldsTest,
     ::testing::Values(TProtobufFormatAllFieldsParameter{1, EProtoFormatType::FileDescriptorLegacy}));
 
 INSTANTIATE_TEST_SUITE_P(
     FileDescriptor,
-    TProtobufFormatAllFields,
+    TProtobufFormatAllFieldsTest,
     ::testing::Values(TProtobufFormatAllFieldsParameter{1, EProtoFormatType::FileDescriptor}));
 
 INSTANTIATE_TEST_SUITE_P(
     ManyRows,
-    TProtobufFormatAllFields,
+    TProtobufFormatAllFieldsTest,
     ::testing::Values(TProtobufFormatAllFieldsParameter{50000, EProtoFormatType::Structured}));
 
-TEST_P(TProtobufFormatAllFields, Writer)
+TEST_P(TProtobufFormatAllFieldsTest, Writer)
 {
     auto [rowCount, protoFormatType] = GetParam();
     auto config = CreateAllFieldsConfig(protoFormatType);
@@ -3795,8 +3845,8 @@ TEST_P(TProtobufFormatAllFields, Writer)
 
     auto missintInt64Id = nameTable->RegisterName("MissingInt64");
 
-    TString result;
-    TStringOutput resultStream(result);
+    std::string result;
+    TStdStringOutput resultStream(result);
     auto writer = CreateWriterForProtobuf(
         config->Attributes(),
         {New<TTableSchema>()},
@@ -3877,8 +3927,7 @@ TEST_P(TProtobufFormatAllFields, Writer)
     WaitForFast(writer->Close())
         .ThrowOnError();
 
-    TStringInput input(result);
-    TLenvalParser lenvalParser(&input);
+    TLenvalParser lenvalParser(result);
 
     for (int rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
         auto entry = lenvalParser.Next();
@@ -3945,7 +3994,7 @@ TEST_P(TProtobufFormatAllFields, Writer)
     ASSERT_FALSE(lenvalParser.Next());
 }
 
-TEST_P(TProtobufFormatAllFields, Parser)
+TEST_P(TProtobufFormatAllFieldsTest, Parser)
 {
     auto [rowCount, protoFormatType] = GetParam();
 
@@ -4059,7 +4108,7 @@ TEST_P(TProtobufFormatAllFields, Parser)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TProtobufFormatCompat
+class TProtobufFormatCompatTest
     : public ::testing::Test
 {
 public:
@@ -4220,8 +4269,8 @@ TMessage WriteRow(
     const TTableSchemaPtr& schema,
     const TNameTablePtr& nameTable)
 {
-    TString result;
-    TStringOutput resultStream(result);
+    std::string result;
+    TStdStringOutput resultStream(result);
 
     auto writer = CreateWriterForProtobuf(
         config,
@@ -4234,8 +4283,7 @@ TMessage WriteRow(
     Y_UNUSED(writer->Write(std::vector<TUnversionedRow>{row}));
     WaitForFast(writer->Close()).ThrowOnError();
 
-    TStringInput input(result);
-    TLenvalParser lenvalParser(&input);
+    TLenvalParser lenvalParser(result);
     auto entry = lenvalParser.Next();
     if (!entry) {
         THROW_ERROR_EXCEPTION("Unexpected end of stream in lenval parser");
@@ -4250,7 +4298,7 @@ TMessage WriteRow(
     return message;
 }
 
-TEST_F(TProtobufFormatCompat, Write)
+TEST_F(TProtobufFormatCompatTest, Write)
 {
     auto nameTable = TNameTable::FromSchema(*GetLateSchema());
     auto config = GetSecondMiddleConfig();
@@ -4325,7 +4373,7 @@ TEST_F(TProtobufFormatCompat, Write)
     }
 }
 
-TEST_F(TProtobufFormatCompat, Parse)
+TEST_F(TProtobufFormatCompatTest, Parse)
 {
     auto config = GetSecondMiddleConfig();
 
@@ -4379,7 +4427,7 @@ TEST_F(TProtobufFormatCompat, Parse)
     }
 }
 
-TEST_F(TProtobufFormatCompat, ParseWrong)
+TEST_F(TProtobufFormatCompatTest, ParseWrong)
 {
     NYT::TCompatMessage message;
     message.set_f1(42);
@@ -4393,7 +4441,7 @@ TEST_F(TProtobufFormatCompat, ParseWrong)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TProtobufFormatEnumCompat
+class TProtobufFormatEnumCompatTest
     : public ::testing::Test
 {
 public:
@@ -4500,7 +4548,7 @@ public:
     }
 };
 
-TEST_F(TProtobufFormatEnumCompat, WriteCanSkipUnknownEnumValues)
+TEST_F(TProtobufFormatEnumCompatTest, WriteCanSkipUnknownEnumValues)
 {
     auto schema = CreateTableSchema();
     auto config = CreateProtobufFormatConfig();
@@ -4537,7 +4585,7 @@ TEST_F(TProtobufFormatEnumCompat, WriteCanSkipUnknownEnumValues)
     EXPECT_EQ(collectRepeated(message.inner().packed_repeated_enum()), std::vector{TEnumCompat::One});
 }
 
-TEST_F(TProtobufFormatEnumCompat, WriteDoesntSkipRequiredFields)
+TEST_F(TProtobufFormatEnumCompatTest, WriteDoesntSkipRequiredFields)
 {
     auto schema = CreateTableSchema();
     auto config = CreateProtobufFormatConfig();
@@ -4556,7 +4604,7 @@ TEST_F(TProtobufFormatEnumCompat, WriteDoesntSkipRequiredFields)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TProtobufFormatRuntimeErrors
+class TProtobufFormatRuntimeErrorsTest
     : public ::testing::Test
 {
 public:
@@ -4632,7 +4680,7 @@ public:
     }
 };
 
-TEST_F(TProtobufFormatRuntimeErrors, ParseVariant)
+TEST_F(TProtobufFormatRuntimeErrorsTest, ParseVariant)
 {
     {
         SCOPED_TRACE("Optional variant, all missing");
@@ -4658,7 +4706,7 @@ TEST_F(TProtobufFormatRuntimeErrors, ParseVariant)
     }
 }
 
-TEST_F(TProtobufFormatRuntimeErrors, ParseStruct)
+TEST_F(TProtobufFormatRuntimeErrorsTest, ParseStruct)
 {
     {
         SCOPED_TRACE("Optional submessage missing");

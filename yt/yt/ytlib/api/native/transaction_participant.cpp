@@ -72,13 +72,16 @@ public:
         return ETransactionParticipantState::Valid;
     }
 
-    TFuture<void> PrepareTransaction(
+    TFuture<TCausalTime> PrepareTransaction(
         TTransactionId transactionId,
         TTimestamp prepareTimestamp,
         TClusterTag prepareTimestampClusterTag,
-        bool stronglyOrdered,
+        const std::vector<std::string>& strongOrderingTags,
         const std::vector<TCellId>& cellIdsToSyncWith,
-        const NRpc::TAuthenticationIdentity& identity) override
+        const NRpc::TAuthenticationIdentity& identity,
+        TTransactionSignature expectedPrepareSignature,
+        int targetCommitApprovalCount,
+        TCausalTime causalTime) override
     {
         auto supportsStronglyOrderedTransactions = SupportsStronglyOrderedTransactions();
         return SendRequest<TTransactionParticipantServiceProxy::TReqPrepareTransaction>(
@@ -90,47 +93,56 @@ public:
                 PrepareRequest(req);
                 NRpc::SetAuthenticationIdentity(req, identity);
                 ToProto(req->mutable_transaction_id(), transactionId);
-                req->set_prepare_timestamp(prepareTimestamp);
+                req->set_prepare_timestamp(ToProto(prepareTimestamp));
                 req->set_prepare_timestamp_cluster_tag(ToProto(prepareTimestampClusterTag));
-                req->set_strongly_ordered(supportsStronglyOrderedTransactions && stronglyOrdered);
+                req->set_expected_prepare_signature(expectedPrepareSignature);
+                req->set_target_commit_approval_count(targetCommitApprovalCount);
                 ToProto(req->mutable_cell_ids_to_sync_with(), cellIdsToSyncWith);
+                if (supportsStronglyOrderedTransactions) {
+                    ToProto(req->mutable_strong_ordering_tags(), strongOrderingTags);
+                }
+
                 return req;
-            });
+            },
+            causalTime);
     }
 
-    TFuture<void> MakeTransactionReadyToCommit(
+    TFuture<TCausalTime> RecordCommitTimestamp(
         TTransactionId transactionId,
         TTimestamp commitTimestamp,
         TClusterTag commitTimestampClusterTag,
-        const NRpc::TAuthenticationIdentity& identity) override
+        const NRpc::TAuthenticationIdentity& identity,
+        TCausalTime causalTime) override
     {
         auto supportsStronglyOrderedTransactions = SupportsStronglyOrderedTransactions();
         if (!supportsStronglyOrderedTransactions) {
-            return OKFuture;
+            return MakeFuture(TCausalTime(0));
         }
 
-        return SendRequest<TTransactionParticipantServiceProxy::TReqMakeTransactionReadyToCommit>(
+        return SendRequest<TTransactionParticipantServiceProxy::TReqRecordCommitTimestamp>(
             [=, this] (TTransactionParticipantServiceProxy* proxy) {
                 YT_ASSERT_THREAD_AFFINITY_ANY();
 
-                auto req = proxy->MakeTransactionReadyToCommit();
+                auto req = proxy->RecordCommitTimestamp();
                 req->SetResponseHeavy(true);
                 PrepareRequest(req);
                 NRpc::SetAuthenticationIdentity(req, identity);
                 ToProto(req->mutable_transaction_id(), transactionId);
-                req->set_commit_timestamp(commitTimestamp);
+                req->set_commit_timestamp(ToProto(commitTimestamp));
                 req->set_commit_timestamp_cluster_tag(ToProto(commitTimestampClusterTag));
 
                 return req;
-            });
+            },
+            causalTime);
     }
 
-    TFuture<void> CommitTransaction(
+    TFuture<TCausalTime> CommitTransaction(
         TTransactionId transactionId,
         TTimestamp commitTimestamp,
         TClusterTag commitTimestampClusterTag,
         bool stronglyOrdered,
-        const NRpc::TAuthenticationIdentity& identity) override
+        const NRpc::TAuthenticationIdentity& identity,
+        TCausalTime causalTime) override
     {
         auto supportsStronglyOrderedTransactions = SupportsStronglyOrderedTransactions();
         return SendRequest<TTransactionParticipantServiceProxy::TReqCommitTransaction>(
@@ -142,18 +154,20 @@ public:
                 PrepareRequest(req);
                 NRpc::SetAuthenticationIdentity(req, identity);
                 ToProto(req->mutable_transaction_id(), transactionId);
-                req->set_commit_timestamp(commitTimestamp);
+                req->set_commit_timestamp(ToProto(commitTimestamp));
                 req->set_commit_timestamp_cluster_tag(ToProto(commitTimestampClusterTag));
                 req->set_strongly_ordered(supportsStronglyOrderedTransactions && stronglyOrdered);
 
                 return req;
-            });
+            },
+            causalTime);
     }
 
-    TFuture<void> AbortTransaction(
+    TFuture<TCausalTime> AbortTransaction(
         TTransactionId transactionId,
         bool stronglyOrdered,
-        const NRpc::TAuthenticationIdentity& identity) override
+        const NRpc::TAuthenticationIdentity& identity,
+        TCausalTime causalTime) override
     {
         auto supportsStronglyOrderedTransactions = SupportsStronglyOrderedTransactions();
         return SendRequest<TTransactionParticipantServiceProxy::TReqAbortTransaction>(
@@ -166,8 +180,10 @@ public:
                 NRpc::SetAuthenticationIdentity(req, identity);
                 ToProto(req->mutable_transaction_id(), transactionId);
                 req->set_strongly_ordered(supportsStronglyOrderedTransactions && stronglyOrdered);
+
                 return req;
-            });
+            },
+            causalTime);
     }
 
     TFuture<void> CheckAvailability() override
@@ -195,7 +211,9 @@ private:
     }
 
     template <class TRequest>
-    TFuture<void> SendRequest(std::function<TIntrusivePtr<TRequest>(TTransactionParticipantServiceProxy*)> builder)
+    TFuture<TCausalTime> SendRequest(
+        std::function<TIntrusivePtr<TRequest>(TTransactionParticipantServiceProxy*)> builder,
+        TCausalTime causalTime)
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
 
@@ -203,7 +221,11 @@ private:
             return GetChannel().Apply(BIND([=] (const NRpc::IChannelPtr& channel) {
                 TTransactionParticipantServiceProxy proxy(channel);
                 auto req = builder(&proxy);
-                return req->Invoke().template As<void>();
+                req->set_causal_time(causalTime.Underlying());
+                using TResponse = typename decltype(req->Invoke())::TValueType;
+                return req->Invoke().Apply(BIND([] (const TResponse& response) {
+                    return TCausalTime(response->causal_time());
+                }));
             }));
         })
             .AsyncVia(NRpc::TDispatcher::Get()->GetHeavyInvoker())

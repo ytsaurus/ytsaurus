@@ -12,6 +12,14 @@ namespace NYT::NTabletClient {
 
 namespace NProto {
 
+class TReqMount;
+class TReqUnmount;
+class TReqRemount;
+class TReqFreeze;
+class TReqUnfreeze;
+class TReqReshard;
+class TReqTwoPhaseAlter;
+
 class TReqRegisterTransactionActions;
 class TRspRegisterTransactionActions;
 class TTableReplicaStatistics;
@@ -34,6 +42,7 @@ DEFINE_ENUM(ETabletBackgroundActivity,
     ((Rotation)             (4))
     ((Pull)                 (5))
     ((DictionaryBuilding)   (6))
+    ((HunkChunkSweep)       (7))
 );
 
 DEFINE_ENUM(ETabletCellLifeStage,
@@ -51,6 +60,13 @@ DEFINE_ENUM(ETabletStoresUpdateReason,
     ((Trim)                 (4))
     ((Sweep)                (5))
     ((DictionaryBuilding)   (6))
+);
+
+DEFINE_ENUM(ETabletServiceFeatures,
+    ((WriteGenerations)         (0))
+    ((SharedWriteLocks)         (1))
+    ((DelayedWrite)             (2))
+    ((ReplicationFences)        (3))
 );
 
 ////////////////////////////////////////////////////////////////////////////////

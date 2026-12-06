@@ -6,9 +6,9 @@
 
 #include <yt/yt/server/master/object_server/object_detail.h>
 
-#include <yt/yt/core/misc/property.h>
-
 #include <library/cpp/yt/memory/ref_tracked.h>
+
+#include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NNodeTrackerServer {
 
@@ -30,8 +30,8 @@ public:
     std::string GetCapitalizedObjectName() const override;
     NYPath::TYPath GetObjectPath() const override;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
+private:
+    PHOENIX_DECLARE_TYPE(TRack, 0x75c4ba4a);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TRack)

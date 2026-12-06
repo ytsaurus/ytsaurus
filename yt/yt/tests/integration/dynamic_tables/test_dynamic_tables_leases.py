@@ -1,11 +1,16 @@
-from yt_env_setup import YTEnvSetup, Restarter, NODES_SERVICE, MASTERS_SERVICE
+from yt_env_setup import YTEnvSetup, Restarter, NODES_SERVICE, MASTERS_SERVICE, with_additional_threads
 
 from yt_commands import (
     authors, ls, issue_lease, revoke_lease, reference_lease, unreference_lease, insert_rows, select_rows,
     create, get, set, exists, wait, remove, sync_mount_table, sync_create_cells, build_snapshot,
     sync_unmount_table, raises_yt_error, start_transaction, commit_transaction, abort_transaction,
     sync_reshard_table, mount_table, wait_for_tablet_state, gc_collect, build_master_snapshots,
+    update_nodes_dynamic_config,
 )
+
+from yt_driver_bindings import Driver
+
+import yt_error_codes
 
 from yt_helpers import master_exit_read_only_sync
 
@@ -13,10 +18,9 @@ from yt.test_helpers import (
     assert_items_equal,
 )
 
-from yt.common import YtError
-
 import pytest
 
+from copy import deepcopy
 import time
 
 ##################################################################
@@ -28,7 +32,25 @@ class TestDynamicTablesLeases(YTEnvSetup):
     NUM_NODES = 3
     USE_DYNAMIC_TABLES = True
 
+    # Failed assertions can leave deliberately held lease references blocking cleanup.
+    FORCE_ABORT_TRANSACTIONS_ON_CLEANUP = True
+
     LEASE_ID = "1-2-3-4"
+
+    DELTA_MASTER_CONFIG = {
+        "rpc_server": {
+            "services": {
+                "CypressTransactionService": {
+                    "methods": {
+                        "AbortTransaction": {
+                            "max_queue_size": 20,
+                            "max_concurrency": 20,
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     def _get_leases(self, cell_id):
         node = get(f"#{cell_id}/@peers/0/address")
@@ -49,6 +71,10 @@ class TestDynamicTablesLeases(YTEnvSetup):
         abort_transaction(tx_id)
         wait(lambda: exists(f"#{cell_id}/@prerequisite_transaction_id"))
         wait(lambda: get(f"#{cell_id}/@peers/0/state") == "leading")
+        # The master flips the peer to "leading" before the node-side tablet slot
+        # has finished rebuilding, so the lease_manager orchid can transiently fail
+        # with "Promise abandoned". Wait until it is queryable before returning.
+        wait(lambda: self._get_leases(cell_id) is not None, ignore_exceptions=True)
 
     def _cold_restart_cell(self, cell_id):
         build_snapshot(cell_id=cell_id)
@@ -91,6 +117,22 @@ class TestDynamicTablesLeases(YTEnvSetup):
         tx = start_transaction(type="tablet", atomicity=atomicity)
         insert_rows("//tmp/t", [{"k": key, "v": "v"}], tx=tx)
         commit_transaction(tx, prerequisite_transaction_ids=[lease_id])
+
+    def _set_lease_removal_config(self, max_leases_per_removal, lease_removal_period):
+        update_nodes_dynamic_config({
+            "cellar_node": {
+                "cellar_manager": {
+                    "cellars": {
+                        "tablet": {
+                            "lease_manager": {
+                                "max_leases_per_removal": max_leases_per_removal,
+                                "lease_removal_period": lease_removal_period,
+                            },
+                        },
+                    },
+                },
+            },
+        })
 
     @authors("gritukan")
     @pytest.mark.parametrize("mode", ["commit", "abort"])
@@ -167,9 +209,9 @@ class TestDynamicTablesLeases(YTEnvSetup):
         revoke_lease(cell_id, self.LEASE_ID)
         self._check_lease(cell_id, "revoking", prc, trc)
 
-        with pytest.raises(YtError):
+        with raises_yt_error("Non-active lease cannot be referenced"):
             reference_lease(cell_id, self.LEASE_ID, persistent=True)
-        with pytest.raises(YtError):
+        with raises_yt_error("Non-active lease cannot be referenced"):
             reference_lease(cell_id, self.LEASE_ID, persistent=False)
         self._check_lease(cell_id, "revoking", prc, trc)
 
@@ -649,3 +691,69 @@ class TestDynamicTablesLeases(YTEnvSetup):
         unreference_lease(cell_id, tx)
 
         wait(lambda: get(f"#{tx}/@leases_state") == "revoked")
+
+    @authors("dave11ar")
+    def test_lease_removal_throttling(self):
+        cell_id = sync_create_cells(1)[0]
+
+        self._set_lease_removal_config(max_leases_per_removal=1, lease_removal_period=1000)
+
+        lease_count = 20
+        lease_ids = [f"1-2-3-{i + 1}" for i in range(lease_count)]
+        for lease_id in lease_ids:
+            issue_lease(cell_id, lease_id)
+
+        assert len(self._get_leases(cell_id)) == lease_count
+
+        remove(f"#{cell_id}")
+
+        time.sleep(8)
+        assert len(self._get_leases(cell_id)) > lease_count // 2
+
+        self._set_lease_removal_config(max_leases_per_removal=lease_count, lease_removal_period=1)
+        wait(lambda: not exists(f"#{cell_id}"))
+
+    @authors("kvk1920")
+    @with_additional_threads
+    def test_lease_revocation_timeout(self):
+        cell_id = sync_create_cells(1)[0]
+        tx = self._create_lease(cell_id)
+
+        reference_lease(cell_id, tx)
+        self._check_lease(cell_id, "active", 1, 0, lease_id=tx)
+
+        driver_config = deepcopy(self.Env.configs["driver"])
+        driver_config["api_version"] = 4
+        driver_config["transaction_manager"].update({
+            "retry_timeout": 1000,
+            "retry_attempts": 1,
+        })
+        driver_config["cypress_proxy"].update({
+            "retry_timeout": 1000,
+            "retry_attempts": 1,
+        })
+        driver = Driver(driver_config)
+
+        def run_abort():
+            with raises_yt_error() as error:
+                abort_transaction(tx, driver=driver, verbose=False)
+            assert error[0].contains_code(yt_error_codes.Timeout) or error[0].contains_code(
+                yt_error_codes.RequestQueueSizeLimitExceeded)
+
+        abort_requests = [
+            self.spawn_additional_thread(target=run_abort)
+            for _ in range(50)
+        ]
+
+        for request in abort_requests:
+            request.join()
+
+        # NB: If all previous requests aren't stuck this request won't get
+        # "RequestQueueSizeLimitExceeded" error.
+        with raises_yt_error(code=yt_error_codes.Timeout):
+            abort_transaction(tx, driver=driver)
+
+        self._check_lease(cell_id, "revoking", 1, 0, lease_id=tx)
+        unreference_lease(cell_id, tx)
+
+        wait(lambda: not exists(f"#{tx}"))

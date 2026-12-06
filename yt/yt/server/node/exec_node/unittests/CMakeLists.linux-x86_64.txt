@@ -31,7 +31,7 @@ target_link_libraries(unittester-exec-node PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
@@ -55,6 +55,10 @@ target_link_options(unittester-exec-node PRIVATE
   -lrt
   -ldl
   -lutil
+)
+
+target_sources(unittester-exec-node PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/node/exec_node/unittests/pending_downloads_tracker_ut.cpp
 )
 
 

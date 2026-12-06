@@ -18,7 +18,11 @@
 
 #include <yt/yt/core/ytree/fluent.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
+
+#include <library/cpp/yt/string/string.h>
+
+#include <algorithm>
 
 namespace NYT::NDataNode {
 
@@ -54,7 +58,7 @@ TLocationManager::TLocationManager(
 }
 
 TFuture<void> TLocationManager::FailDiskByName(
-    const TString& diskName,
+    const std::string& diskName,
     const TError& error)
 {
     if (!DiskInfoProvider_) {
@@ -68,13 +72,13 @@ TFuture<void> TLocationManager::FailDiskByName(
                 {
                     // Try to fail not accessible disk.
                     return DiskInfoProvider_->FailDisk(
-                        diskInfo.DiskId,
+                        diskInfo,
                         error.GetMessage())
                         .Apply(BIND([=] (const TError& result) {
                             if (!result.IsOK()) {
-                                YT_LOG_INFO(result,
-                                    "Error marking the disk as failed (DiskName: %v)",
-                                    diskInfo.DeviceName);
+                                YT_TLOG_INFO("Error marking the disk as failed")
+                                    .With("DiskName", diskInfo.DeviceName)
+                                    .With(result);
                             }
                         }));
                 }
@@ -123,6 +127,10 @@ std::vector<TLocationLivenessInfo> TLocationManager::MapLocationToLivenessInfo(
     THashSet<std::string> failedDisks;
 
     for (const auto& disk : disks) {
+        if (DiskInfoProvider_ && !DiskInfoProvider_->IsDiskInScope(disk)) {
+            continue;
+        }
+
         diskNameToDisk.emplace(disk.DeviceName, disk);
         if (disk.State == NDiskManager::EDiskState::Failed) {
             failedDisks.insert(disk.DeviceName);
@@ -134,10 +142,12 @@ std::vector<TLocationLivenessInfo> TLocationManager::MapLocationToLivenessInfo(
     locationLivenessInfos.reserve(locations.size());
 
     for (const auto& location : locations) {
-        auto it = diskNameToDisk.find(location->GetStaticConfig()->DeviceName);
+        const auto& deviceName = location->GetStaticConfig()->DeviceName;
+        auto it = diskNameToDisk.find(deviceName);
         if (it == diskNameToDisk.end()) {
-            YT_LOG_WARNING("Unknown location disk (DeviceName: %v)",
-                location->GetStaticConfig()->DeviceName);
+            const bool missingFromSnapshot = std::ranges::find(disks, deviceName, &TDiskInfo::DeviceName) == disks.end();
+            YT_TLOG_WARNING_IF(missingFromSnapshot, "Unknown location disk")
+                .With("DeviceName", deviceName);
             continue;
         }
 
@@ -145,12 +155,17 @@ std::vector<TLocationLivenessInfo> TLocationManager::MapLocationToLivenessInfo(
             .Location = location,
             .DiskId = it->second.DiskId,
             .LocationState = location->GetState(),
-            .IsDiskAlive = !failedDisks.contains(location->GetStaticConfig()->DeviceName),
+            .IsDiskAlive = !failedDisks.contains(deviceName),
             .DiskState = it->second.State,
         });
     }
 
     return locationLivenessInfos;
+}
+
+bool TLocationManager::IsDiskInScope(const TDiskInfo& diskInfo) const
+{
+    return DiskInfoProvider_ && DiskInfoProvider_->IsDiskInScope(diskInfo);
 }
 
 TFuture<bool> TLocationManager::GetHotSwapEnabled()
@@ -191,9 +206,9 @@ std::vector<TGuid> TLocationManager::DoDisableLocations(const THashSet<TGuid>& l
         if (locationUuids.contains(location->GetUuid())) {
             // Manual location disable.
             auto result = location->ScheduleDisable(TError("Manual location disabling")
-                << TErrorAttribute("location_uuid", location->GetUuid())
-                << TErrorAttribute("location_path", location->GetPath())
-                << TErrorAttribute("location_disk", location->GetStaticConfig()->DeviceName));
+                .With("location_uuid", location->GetUuid())
+                .With("location_path", location->GetPath())
+                .With("location_disk", location->GetStaticConfig()->DeviceName));
 
             if (result) {
                 locationsForDisable.push_back(location->GetUuid());
@@ -224,7 +239,8 @@ std::vector<TGuid> TLocationManager::DoDestroyLocations(bool recoverUnlinkedDisk
         for (const auto& diskId : unlinkedDiskIds) {
             YT_UNUSED_FUTURE(RecoverDisk(diskId)
                 .Apply(BIND([] (const TError& result) {
-                    YT_LOG_INFO_IF(!result.IsOK(), result);
+                    YT_TLOG_INFO_IF(!result.IsOK(), "Failed to recover unlinked disk")
+                        .With(result);
                 })));
         }
     }
@@ -329,11 +345,8 @@ TLocationHealthChecker::TLocationHealthChecker(
 {
     for (auto diskState : TEnumTraits<EDiskState>::GetDomainValues()) {
         for (auto storageClass : TEnumTraits<EStorageClass>::GetDomainValues()) {
-            auto diskStateName = TString(FormatEnum(diskState));
-            auto diskFamilyName = TString(FormatEnum(storageClass));
-
-            diskStateName.to_upper();
-            diskFamilyName.to_upper();
+            auto diskStateName = AsciiStringToUpper(FormatEnum(diskState));
+            auto diskFamilyName = AsciiStringToUpper(FormatEnum(storageClass));
 
             Gauges_[diskState][storageClass] = Profiler_
                 .WithTags(TTagSet(TTagList{
@@ -388,30 +401,33 @@ void TLocationHealthChecker::OnLocationsHealthCheck()
 
     // Fast path.
     if (!hotSwapEnabled.IsOK()) {
-        YT_LOG_DEBUG(hotSwapEnabled);
+        YT_TLOG_DEBUG("Failed to get hot swap state")
+            .With(hotSwapEnabled);
         return;
     }
 
     if (!hotSwapEnabled.Value()) {
-        YT_LOG_DEBUG(hotSwapEnabled, "Hot swap disabled");
+        YT_TLOG_DEBUG("Hot swap disabled")
+            .With(hotSwapEnabled);
         return;
     }
 
     auto result = WaitFor(LocationManager_->UpdateDiskCache());
 
     if (!result.IsOK()) {
-        YT_LOG_WARNING(result, "Failed to update disk cache");
+        YT_TLOG_WARNING("Failed to update disk cache")
+            .With(result);
     }
 
     auto diskInfosOrError = WaitFor(LocationManager_->GetDiskInfos());
 
     // Fast path.
     if (!diskInfosOrError.IsOK()) {
-        YT_LOG_EVENT(
+        YT_TLOG_EVENT(
             Logger,
             diskInfosOrError.FindMatching(NRpc::EErrorCode::NoSuchService) ? NLogging::ELogLevel::Trace : NLogging::ELogLevel::Info,
-            diskInfosOrError,
-            "Failed to list disk infos");
+            "Failed to list disk infos")
+            .With(diskInfosOrError);
         return;
     }
 
@@ -455,25 +471,31 @@ void TLocationHealthChecker::HandleHotSwap(std::vector<TDiskInfo> diskInfos)
     THashMap<std::string, TError> diskWaitingReplacementAlertsMap;
     std::vector<std::string> unlinkedDiskIds;
 
+    THashSet<std::string> foreignDiskIds;
     for (const auto& diskInfo : diskInfos) {
+        if (!LocationManager_->IsDiskInScope(diskInfo)) {
+            foreignDiskIds.insert(diskInfo.DiskId);
+            continue;
+        }
+
         if (diskInfo.State == NDiskManager::EDiskState::Failed) {
             diskFailedAlertsMap[diskInfo.DiskId] = TError(
                 NChunkClient::EErrorCode::DiskFailed,
                 "Disk failed, need hot swap")
-                << TErrorAttribute("disk_id", diskInfo.DiskId)
-                << TErrorAttribute("disk_model", diskInfo.DiskModel)
-                << TErrorAttribute("disk_state", diskInfo.State)
-                << TErrorAttribute("disk_path", diskInfo.DevicePath)
-                << TErrorAttribute("disk_name", diskInfo.DeviceName);
+                .With("disk_id", diskInfo.DiskId)
+                .With("disk_model", diskInfo.DiskModel)
+                .With("disk_state", diskInfo.State)
+                .With("disk_path", diskInfo.DevicePath)
+                .With("disk_name", diskInfo.DeviceName);
         } else if (diskInfo.State == NDiskManager::EDiskState::RecoverWait) {
             diskWaitingReplacementAlertsMap[diskInfo.DiskId] = TError(
                 NChunkClient::EErrorCode::DiskWaitingReplacement,
                 "Disk is waiting replacement")
-                << TErrorAttribute("disk_id", diskInfo.DiskId)
-                << TErrorAttribute("disk_model", diskInfo.DiskModel)
-                << TErrorAttribute("disk_state", diskInfo.State)
-                << TErrorAttribute("disk_path", diskInfo.DevicePath)
-                << TErrorAttribute("disk_name", diskInfo.DeviceName);
+                .With("disk_id", diskInfo.DiskId)
+                .With("disk_model", diskInfo.DiskModel)
+                .With("disk_state", diskInfo.State)
+                .With("disk_path", diskInfo.DevicePath)
+                .With("disk_name", diskInfo.DeviceName);
         }
     }
 
@@ -495,6 +517,11 @@ void TLocationHealthChecker::HandleHotSwap(std::vector<TDiskInfo> diskInfos)
     LocationManager_->SetFailedDiskAlerts(GetValues(diskFailedAlertsMap));
     LocationManager_->SetWaitingReplacementDiskAlerts(GetValues(diskWaitingReplacementAlertsMap));
     LocationManager_->SetFailedUnlinkedDiskIds(unlinkedDiskIds);
+
+    // Skip location actions for disks outside the scope
+    std::erase_if(livenessInfos, [&] (const auto& livenessInfo) {
+        return foreignDiskIds.contains(livenessInfo.DiskId);
+    });
 
     THashSet<std::string> diskWithLivenessLocations;
     THashSet<std::string> diskWithNotDestroyingLocations;

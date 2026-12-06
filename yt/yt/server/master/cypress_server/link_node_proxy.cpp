@@ -8,6 +8,8 @@
 
 #include <yt/yt/server/master/object_server/object_manager.h>
 
+#include <yt/yt/ytlib/api/native/client.h>
+
 #include <yt/yt/core/ypath/tokenizer.h>
 
 namespace NYT::NCypressServer {
@@ -145,7 +147,12 @@ private:
             const auto& cypressManager = Bootstrap_->GetCypressManager();
             const auto* linkNode = GetThisImpl();
             const auto& client = Bootstrap_->GetRootClient();
-            auto rsp = client->NodeExists(cypressManager->ComputeEffectiveLinkNodeTargetPath(linkNode));
+
+            NApi::TNodeExistsOptions options;
+            if (auto* transaction = GetTransaction()) {
+                options.TransactionId = transaction->GetId();
+            }
+            auto rsp = client->NodeExists(cypressManager->ComputeEffectiveLinkNodeTargetPath(linkNode), options);
             return rsp.Apply(BIND([] (const TErrorOr<bool>& rspOrError) {
                 if (!rspOrError.IsOK()) {
                     return MakeFuture(true);

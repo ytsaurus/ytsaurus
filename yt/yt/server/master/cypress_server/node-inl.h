@@ -4,6 +4,8 @@
 #include "node.h"
 #endif
 
+#include <yt/yt/server/master/cell_master/serialize.h>
+
 namespace NYT::NCypressServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -177,10 +179,9 @@ TClonableBuiltinAttributePtr<T> TVersionedBuiltinAttributeTraits<TClonableBuilti
 ////////////////////////////////////////////////////////////////////////////////
 
 template <class T>
-void TVersionedBuiltinAttribute<T>::Persist(const NCellMaster::TPersistenceContext& context)
+void TVersionedBuiltinAttribute<T>::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, BoxedValue_);
+    PHOENIX_REGISTER_FIELD(1, BoxedValue_);
 }
 
 template <class T>
@@ -400,8 +401,8 @@ TVersionedBuiltinAttribute<T> TVersionedBuiltinAttribute<T>::Clone() const
 
 template <std::copyable TTime>
 TCypressNode::TExpirationProperties<TTime>::TExpirationProperties(
-    NSecurityServer::TUserPtr user, TTime expiration)
-    : ExpirationValue_(std::in_place_index<0>, std::move(user), std::move(expiration))
+    NSecurityServer::TUserPtr user, TTime expiration, TInstant armingTime)
+    : ExpirationValue_(std::in_place_index<0>, std::move(user), std::move(expiration), std::move(armingTime))
 { }
 
 template <std::copyable TTime>
@@ -416,8 +417,8 @@ TCypressNode::TExpirationProperties<TTime> TCypressNode::TExpirationProperties<T
     return Visit(
         ExpirationValue_,
         [] (const TValue& value) {
-            const auto& [user, expiration] = value;
-            return TExpirationProperties(user.Clone(), expiration);
+            const auto& [user, expiration, armingTime] = value;
+            return TExpirationProperties(user.Clone(), expiration, armingTime);
         },
         [] (const TLastResetInstant& lastResetInstant) {
             return TExpirationProperties(lastResetInstant);
@@ -426,17 +427,23 @@ TCypressNode::TExpirationProperties<TTime> TCypressNode::TExpirationProperties<T
 }
 
 template <std::copyable TTime>
-void TCypressNode::TExpirationProperties<TTime>::Save(NCellMaster::TSaveContext& context) const
+void TExpirationValue<TTime>::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-    Save(context, ExpirationValue_);
+    PHOENIX_REGISTER_FIELD(1, User);
+    PHOENIX_REGISTER_FIELD(2, Expiration);
+    // COMPAT(theevilbird)
+    PHOENIX_REGISTER_FIELD(3, ArmingTime,
+        .InVersions([] (NCellMaster::EMasterReign version) {
+            return !(
+                version < NCellMaster::EMasterReign::ExpirationArmingTime_26_1 ||
+                (NCellMaster::EMasterReign::Start_26_2 <= version && version < NCellMaster::EMasterReign::ExpirationArmingTime_26_2));
+        }));
 }
 
 template <std::copyable TTime>
-void TCypressNode::TExpirationProperties<TTime>::Load(NCellMaster::TLoadContext& context)
+void TCypressNode::TExpirationProperties<TTime>::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Load;
-    Load(context, ExpirationValue_);
+    PHOENIX_REGISTER_FIELD(1, ExpirationValue_);
 }
 
 template <std::copyable TTime>
@@ -452,8 +459,8 @@ std::optional<typename TCypressNode::TExpirationProperties<TTime>::TView> TCypre
         return std::nullopt;
     }
 
-    const auto& [user, expiration] = std::get<TValue>(ExpirationValue_);
-    return TView(user.Get(), expiration);
+    const auto& [user, expiration, armingTime] = std::get<TValue>(ExpirationValue_);
+    return TView(user.Get(), expiration, armingTime);
 }
 
 template <std::copyable TTime>
@@ -473,7 +480,7 @@ std::optional<NSecurityServer::TUserRawPtr> TCypressNode::TExpirationProperties<
         return std::nullopt;
     }
 
-    const auto& [user, expiration] = std::get<TValue>(ExpirationValue_);
+    const auto& [user, expiration, armingTime] = std::get<TValue>(ExpirationValue_);
     return user.Get();
 }
 
@@ -484,8 +491,19 @@ std::optional<TTime> TCypressNode::TExpirationProperties<TTime>::GetExpiration()
         return std::nullopt;
     }
 
-    const auto& [user, expiration] = std::get<TValue>(ExpirationValue_);
+    const auto& [user, expiration, armingTime] = std::get<TValue>(ExpirationValue_);
     return expiration;
+}
+
+template <std::copyable TTime>
+std::optional<TInstant> TCypressNode::TExpirationProperties<TTime>::GetArmingTime() const
+{
+    if (!std::holds_alternative<TValue>(ExpirationValue_)) {
+        return std::nullopt;
+    }
+
+    const auto& [user, expiration, armingTime] = std::get<TValue>(ExpirationValue_);
+    return armingTime;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

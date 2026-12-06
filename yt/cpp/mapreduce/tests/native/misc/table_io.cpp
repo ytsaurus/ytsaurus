@@ -24,6 +24,7 @@
 
 #include <util/system/env.h>
 
+#include <thread>
 #include <type_traits>
 
 using namespace NYT;
@@ -106,13 +107,13 @@ void NonEmptyColumns(bool strictSchema)
     EXPECT_TRUE(!reader->IsValid());
 }
 
-TEST(TableIo, NonEmptyColumns_Yson)
+TEST(TTableIOTest, NonEmptyColumns_Yson)
 {
     TConfigSaverGuard configGuard;
     TConfig::Get()->NodeReaderFormat = ENodeReaderFormat::Yson;
     NonEmptyColumns(false);
 }
-// TODO(levysotsky): Add TEST(TableIo, NonEmptyColumns_Skiff) when client Skiff reader is ready.
+// TODO(levysotsky): Add TEST(TTableIOTest, NonEmptyColumns_Skiff) when client Skiff reader is ready.
 // See r3614168
 
 void EmptyColumns(bool strictSchema)
@@ -134,13 +135,13 @@ void EmptyColumns(bool strictSchema)
     EXPECT_TRUE(!reader->IsValid());
 }
 
-TEST(TableIo, EmptyColumns_Yson)
+TEST(TTableIOTest, EmptyColumns_Yson)
 {
     TConfigSaverGuard configGuard;
     TConfig::Get()->NodeReaderFormat = ENodeReaderFormat::Yson;
     EmptyColumns(false);
 }
-// TODO(levysotsky): Add TEST(TableIo, EmptyColumns_Skiff) when client Skiff reader is ready.
+// TODO(levysotsky): Add TEST(TTableIOTest, EmptyColumns_Skiff) when client Skiff reader is ready.
 // See r3614168
 
 void MissingColumns()
@@ -161,14 +162,14 @@ void MissingColumns()
     EXPECT_TRUE(!reader->IsValid());
 }
 
-TEST(TableIo, MissingColumns_Yson)
+TEST(TTableIOTest, MissingColumns_Yson)
 {
     TConfigSaverGuard configGuard;
     TConfig::Get()->NodeReaderFormat = ENodeReaderFormat::Yson;
     MissingColumns();
 }
 
-TEST(TableIo, MissingColumns_Skiff)
+TEST(TTableIOTest, MissingColumns_Skiff)
 {
     TConfigSaverGuard configGuard;
     TConfig::Get()->NodeReaderFormat = ENodeReaderFormat::Skiff;
@@ -501,29 +502,29 @@ void TestNodeReader(ENodeReaderFormat format, bool strictSchema) {
     EXPECT_THROW(reader->GetRow(), yexception);
 }
 
-TEST(TableIo, NodeReader_Skiff_Strict)
+TEST(TTableIOTest, NodeReader_Skiff_Strict)
 {
     TestNodeReader(ENodeReaderFormat::Skiff, true);
 }
-TEST(TableIo, NodeReader_Skiff_NonStrict)
+TEST(TTableIOTest, NodeReader_Skiff_NonStrict)
 {
     // TODO(levysotsky): Assert an exception here when client Skiff reader is ready.
     // See r3614168
     TestNodeReader(ENodeReaderFormat::Skiff, false);
 }
-TEST(TableIo, NodeReader_Auto_Strict)
+TEST(TTableIOTest, NodeReader_Auto_Strict)
 {
     TestNodeReader(ENodeReaderFormat::Auto, true);
 }
-TEST(TableIo, NodeReader_Auto_NonStrict)
+TEST(TTableIOTest, NodeReader_Auto_NonStrict)
 {
     TestNodeReader(ENodeReaderFormat::Auto, false);
 }
-TEST(TableIo, NodeReader_Yson_Strict)
+TEST(TTableIOTest, NodeReader_Yson_Strict)
 {
     TestNodeReader(ENodeReaderFormat::Yson, true);
 }
-TEST(TableIo, NodeReader_Yson_NonStrict)
+TEST(TTableIOTest, NodeReader_Yson_NonStrict)
 {
     TestNodeReader(ENodeReaderFormat::Yson, false);
 }
@@ -591,12 +592,12 @@ void TestTableReaders()
     EXPECT_TRUE(!reader->IsValid());
 }
 
-TEST(TableIo, Protobuf)
+TEST(TTableIOTest, Protobuf)
 {
     TestTableReaders<TUrlRow>();
 }
 
-TEST(TableIo, ErrorInTableWriter)
+TEST(TTableIOTest, ErrorInTableWriter)
 {
     const TNode DATA = TString(1024, 'a');
     TTestFixture fixture;
@@ -622,7 +623,7 @@ TEST(TableIo, ErrorInTableWriter)
     EXPECT_THROW(writeTable(), TErrorResponse);
 }
 
-TEST(TableIo, ErrorInFinish)
+TEST(TTableIOTest, ErrorInFinish)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -645,7 +646,7 @@ TEST(TableIo, ErrorInFinish)
     EXPECT_THROW(writeMore(), TApiUsageError);
 }
 
-TEST(TableIo, CantWriteAfterFinish)
+TEST(TTableIOTest, CantWriteAfterFinish)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -656,7 +657,7 @@ TEST(TableIo, CantWriteAfterFinish)
     EXPECT_THROW(writer->AddRow(TNode()("value", "a")), TApiUsageError);
 }
 
-TEST(TableIo, HostsSlash)
+TEST(TTableIOTest, HostsSlash)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -688,7 +689,7 @@ TEST(TableIo, HostsSlash)
     EXPECT_EQ(actual, tableData);
 }
 
-TEST(TableIo, EmptyHosts)
+TEST(TTableIOTest, EmptyHosts)
 {
     SKIP_IF_RPC();
 
@@ -730,7 +731,7 @@ TEST(TableIo, EmptyHosts)
     }
 }
 
-TEST(TableIo, ReadErrorInTrailers)
+TEST(TTableIOTest, ReadErrorInTrailers)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -762,7 +763,7 @@ TEST(TableIo, ReadErrorInTrailers)
     EXPECT_THROW(readRemaining(), NYT::TErrorResponse);
 }
 
-TEST(TableIo, TableLockedForWriterLifetime)
+TEST(TTableIOTest, TableLockedForWriterLifetime)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -791,7 +792,7 @@ size_t GetLockCount(IClientBasePtr client, const TString& path)
     return client->Get(path + "/@lock_count").AsUint64();
 }
 
-TEST(TableIo, OptionallyCreateChildTransactionForIO)
+TEST(TTableIOTest, OptionallyCreateChildTransactionForIO)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -837,7 +838,7 @@ TEST(TableIo, OptionallyCreateChildTransactionForIO)
     }
 }
 
-TEST(TableIo, ReaderTakesLockOnTableIdNotPath)
+TEST(TTableIOTest, ReaderTakesLockOnTableIdNotPath)
 {
     SKIP_IF_RPC();
 
@@ -848,31 +849,38 @@ TEST(TableIo, ReaderTakesLockOnTableIdNotPath)
     TConfig::Get()->UseAbortableResponse = true;
 
     auto firstPath = TRichYPath(workingDir + "/table1");
-    auto secondPath = TRichYPath(workingDir + "/table2");
-    int numRows = 4e6;
+    // Keep the response body large enough (~100 MB) so it is still streaming
+    // when AbortAll() fires below.
+    constexpr int numRows = 1000;
+    const TString payload(100000, 'x');
     {
         auto writer = client->CreateTableWriter<TNode>(firstPath);
         for (int i = 0; i < numRows; ++i) {
-            writer->AddRow(TNode()("first_key", i));
-        }
-        writer->Finish();
-    }
-    {
-        auto writer = client->CreateTableWriter<TNode>(secondPath);
-        for (int i = 0; i < numRows; ++i) {
-            writer->AddRow(TNode()("second_key", i));
+            writer->AddRow(TNode()("first_key", payload));
         }
         writer->Finish();
     }
     auto reader = client->CreateTableReader<TNode>(firstPath);
-    client->Move(secondPath.Path_, firstPath.Path_, TMoveOptions().Force(true));
+    // Append a few rows after the snapshot lock was taken: the reader must
+    // not see them because its lock pins the original table id/state.
+    {
+        auto writer = client->CreateTableWriter<TNode>(
+            TRichYPath(firstPath).Append(true));
+        for (int i = 0; i < 3; ++i) {
+            writer->AddRow(TNode()("second_key", i));
+        }
+        writer->Finish();
+    }
     EXPECT_TRUE(TAbortableHttpResponse::AbortAll("/read_table") > 0);
+    int rowsRead = 0;
     for (; reader->IsValid(); reader->Next()) {
         EXPECT_TRUE(reader->GetRow().AsMap().contains("first_key"));
+        ++rowsRead;
     }
+    EXPECT_EQ(rowsRead, numRows);
 }
 
-TEST(TableIo, UnsuccessfulRetries)
+TEST(TTableIOTest, UnsuccessfulRetries)
 {
     SKIP_IF_RPC();
 
@@ -907,7 +915,7 @@ TEST(TableIo, UnsuccessfulRetries)
     }
 }
 
-TEST(TableIo, SuccessfulRetries)
+TEST(TTableIOTest, SuccessfulRetries)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -930,7 +938,7 @@ TEST(TableIo, SuccessfulRetries)
     }
 }
 
-TEST(TableIo, SuccessfulRetriesWithCorrectRangeIndex)
+TEST(TTableIOTest, SuccessfulRetriesWithCorrectRangeIndex)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -997,7 +1005,7 @@ TEST(TableIo, SuccessfulRetriesWithCorrectRangeIndex)
     EXPECT_EQ(reader->IsValid(), false);
 }
 
-TEST(TableIo, TableReaderFromInputStream)
+TEST(TTableIOTest, TableReaderFromInputStream)
 {
     TString input = "{ key1 = [1; 2; 3; value0]; };  {key2 = { key21 = value1; key22 = value2 };}";
     TStringInput stream(input);
@@ -1018,7 +1026,7 @@ TEST(TableIo, TableReaderFromInputStream)
     EXPECT_EQ(expected, got);
 }
 
-TEST(TableIo, SimpleRetrylessWriter)
+TEST(TTableIOTest, SimpleRetrylessWriter)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -1040,20 +1048,48 @@ TEST(TableIo, SimpleRetrylessWriter)
     EXPECT_EQ(counter, numRows);
 }
 
-void TestCompressionCodec(EEncoding encoding)
+TVector<TNode> CreateSmallData()
 {
-    TConfigSaverGuard configGuard;
-
-    TConfig::Get()->ContentEncoding = encoding;
-    TTestFixture fixture;
-    auto client = fixture.GetClient();
-    auto workingDir = fixture.GetWorkingDir();
-    auto path = workingDir + "/table";
-
-    const TVector<TNode> expectedData = {
+    return {
         TNode()("foo", "bar"),
         TNode()("foo", "baz"),
     };
+}
+
+TVector<TNode> CreateBigData()
+{
+    constexpr size_t excessive_amount = 3'000;
+    TVector<TNode> data;
+    data.reserve(excessive_amount);
+    for (size_t i = 0; i < excessive_amount; i++) {
+        const TString key = "foo" + std::to_string(i);
+        const TString value = "bar" + std::to_string(i);
+        data.push_back(TNode()(key, value));
+    }
+    return data;
+}
+
+TVector<TNode> CreateData(bool big)
+{
+    if (big) {
+        return CreateBigData();
+    }
+    return CreateSmallData();
+}
+
+void TestCompressionCodec(EEncoding encoding, bool big = false)
+{
+    TConfigSaverGuard configGuard;
+
+    TTestFixture fixture;
+
+    TConfig::Get()->ContentEncoding = encoding;
+    TConfig::Get()->AcceptEncoding = encoding;
+
+    auto client = fixture.GetClient();
+    auto workingDir = fixture.GetWorkingDir();
+    auto path = workingDir + "/table";
+    const TVector<TNode> expectedData = CreateData(big);
 
     {
         auto writer = client->CreateTableWriter<TNode>(path);
@@ -1071,39 +1107,48 @@ void TestCompressionCodec(EEncoding encoding)
     EXPECT_EQ(actual, expectedData);
 }
 
-TEST(TableIo, CompressionCodecIdentity)
+TEST(TTableIOTest, CompressionCodecIdentitySimple)
 {
     TestCompressionCodec(E_IDENTITY);
 }
 
-TEST(TableIo, CompressionCodecGzip)
+TEST(TTableIOTest, CompressionCodecGzipSimple)
 {
-    if (!GetEnv("YT_TESTS_USE_CORE_HTTP_CLIENT").empty()) {
-        // Compression is not supported.
-        return;
-    }
     TestCompressionCodec(E_GZIP);
 }
 
-TEST(TableIo, CompressionCodecBrotli)
+TEST(TTableIOTest, CompressionCodecBrotliSimple)
 {
-    if (!GetEnv("YT_TESTS_USE_CORE_HTTP_CLIENT").empty()) {
-        // Compression is not supported.
-        return;
-    }
     TestCompressionCodec(E_BROTLI);
 }
 
-TEST(TableIo, CompressionCodecZLz4)
+TEST(TTableIOTest, CompressionCodecZLz4Simple)
 {
-    if (!GetEnv("YT_TESTS_USE_CORE_HTTP_CLIENT").empty()) {
-        // Compression is not supported.
-        return;
-    }
     TestCompressionCodec(E_Z_LZ4);
 }
 
-TEST(TableIo, AbortWriter)
+TEST(TTableIOTest, CompressionCodecIdentityLarge)
+{
+    TestCompressionCodec(E_IDENTITY, true);
+}
+
+TEST(TTableIOTest, CompressionCodecGzipLarge)
+{
+    TestCompressionCodec(E_GZIP, true);
+}
+
+TEST(TTableIOTest, CompressionCodecBrotliLarge)
+{
+    TestCompressionCodec(E_BROTLI, true);
+}
+
+TEST(TTableIOTest, CompressionCodecZLz4Large)
+{
+    TestCompressionCodec(E_Z_LZ4, true);
+}
+
+
+TEST(TTableIOTest, AbortWriter)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -1132,7 +1177,7 @@ void TryWriteTable(TTableWriterOptions options)
     writer->Finish();
 }
 
-TEST(TableIo, InvalidWriterOptionsFail)
+TEST(TTableIOTest, InvalidWriterOptionsFail)
 {
     EXPECT_THROW_MESSAGE_HAS_SUBSTR(
         TryWriteTable(TTableWriterOptions().WriterOptions(
@@ -1166,12 +1211,12 @@ void WriteAutoFlush()
     EXPECT_TRUE(client->Get(workingDir + "/table/@row_count").AsInt64() > 0);
 }
 
-TEST(TableIo, ProtobufWriteAutoflush)
+TEST(TTableIOTest, ProtobufWriteAutoflush)
 {
     WriteAutoFlush<TUrlRow>();
 }
 
-TEST(TableIo, TestFormatHint)
+TEST(TTableIOTest, FormatHint)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -1201,7 +1246,7 @@ TEST(TableIo, TestFormatHint)
     }
 }
 
-TEST(TableIo, TestComplexTypeMode)
+TEST(TTableIOTest, ComplexTypeMode)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -1268,7 +1313,7 @@ TEST(TableIo, TestComplexTypeMode)
 // Checks we are able to read the whole table even if the connections
 // are aborted after every row. It emulates reading of a huge table
 // during which the server can drop the connections every now and then.
-TEST(TableIo, OptimisticRetries)
+TEST(TTableIOTest, OptimisticRetries)
 {
     SKIP_IF_RPC();
 
@@ -1312,7 +1357,7 @@ TEST(TableIo, OptimisticRetries)
     EXPECT_GE(abortedRequestCount, 10);
 }
 
-TEST(TableIO, NoFinishWithDisabledAutoFinish)
+TEST(TTableIOTest, NoFinishWithDisabledAutoFinish)
 {
     TConfigSaverGuard configGuard;
     TConfig::Get()->TableWriterVersion = ETableWriterVersion::V1;
@@ -1334,9 +1379,171 @@ TEST(TableIO, NoFinishWithDisabledAutoFinish)
     Sleep(TDuration::Seconds(5));
 }
 
+TEST(TTableIOTest, AbortHaltingRead)
+{
+    SKIP_IF_DEFAULT_HTTP();
+
+    TTestFixture fixture;
+    auto client = fixture.GetClient();
+    auto workingDir = fixture.GetWorkingDir();
+    auto path = TRichYPath(workingDir + "/table");
+    int nRows = 100'000;
+    {
+        auto writer = client->CreateTableWriter<TNode>(path);
+        for (int i = 0; i < nRows; ++i) {
+            writer->AddRow(TNode()("key", i));
+        }
+        writer->Finish();
+    }
+
+    TConfig::Get()->UseHaltingResponse = true;
+    TConfig::Get()->HaltingResponseBytesLimit = 64 * 1024;
+
+    TTableReaderPtr<TNode> reader;
+
+    int rowsRead = 0;
+    auto readTable = [&] () {
+        reader = client->CreateTableReader<TNode>(path);
+        while (reader->IsValid()) {
+            reader->MoveRow();
+            ++rowsRead;
+            reader->Next();
+        }
+    };
+
+    std::thread readerThread([&readTable] () {
+        EXPECT_THROW(readTable(), TInputStreamAbortedError);
+    });
+
+    Sleep(TDuration::Seconds(5));
+    reader->Abort();
+    readerThread.join();
+
+    EXPECT_LT(rowsRead, nRows);
+}
+
+TEST(TTableIOTest, ReadAfterAbort)
+{
+    SKIP_IF_DEFAULT_HTTP();
+
+    TTestFixture fixture;
+    auto client = fixture.GetClient();
+    auto workingDir = fixture.GetWorkingDir();
+    auto path = TRichYPath(workingDir + "/table");
+    int nRows = 100;
+    {
+        auto writer = client->CreateTableWriter<TNode>(path);
+        for (int i = 0; i < nRows; ++i) {
+            writer->AddRow(TNode()("key", i));
+        }
+        writer->Finish();
+    }
+
+    auto reader = client->CreateTableReader<TNode>(path);
+
+    reader->Abort();
+    EXPECT_THROW(reader->MoveRow(), TInputStreamAbortedError);
+}
+
+TEST(TTableIOTest, DoubleAbort)
+{
+    SKIP_IF_DEFAULT_HTTP();
+
+    TTestFixture fixture;
+    auto client = fixture.GetClient();
+    auto workingDir = fixture.GetWorkingDir();
+    auto path = TRichYPath(workingDir + "/table");
+    int nRows = 100;
+    {
+        auto writer = client->CreateTableWriter<TNode>(path);
+        for (int i = 0; i < nRows; ++i) {
+            writer->AddRow(TNode()("key", i));
+        }
+        writer->Finish();
+    }
+
+    auto reader = client->CreateTableReader<TNode>(path);
+
+    reader->Abort();
+    reader->Abort(); // Works just fine
+}
+
+TEST(TTableIOTest, NoRetriesOnAbort)
+{
+    SKIP_IF_DEFAULT_HTTP();
+
+    TTestFixture fixture;
+    auto client = fixture.GetClient();
+    auto workingDir = fixture.GetWorkingDir();
+    auto path = TRichYPath(workingDir + "/table");
+    int nRows = 100'000;
+    {
+        auto writer = client->CreateTableWriter<TNode>(path);
+        for (int i = 0; i < nRows; ++i) {
+            writer->AddRow(TNode()("key", i));
+        }
+        writer->Finish();
+    }
+
+    TConfig::Get()->UseHaltingResponse = true;
+    TConfig::Get()->HaltingResponseBytesLimit = 64 * 1024;
+
+    TConfig::Get()->RetryCount = 10;
+    TConfig::Get()->ReadRetryCount = 10;
+    TConfig::Get()->RetryInterval = TDuration::Seconds(10);
+
+    TTableReaderPtr<TNode> reader;
+
+    auto readTable = [&] () {
+        reader = client->CreateTableReader<TNode>(path);
+        while (reader->IsValid()) {
+            reader->MoveRow();
+            reader->Next();
+        }
+    };
+
+    auto start = TInstant::Now();
+
+    std::thread readerThread([&readTable] () {
+        EXPECT_THROW(readTable(), TInputStreamAbortedError);
+    });
+
+    Sleep(TDuration::Seconds(5));
+    reader->Abort();
+    readerThread.join();
+
+    auto elapsed = TInstant::Now() - start;
+
+    EXPECT_LT(elapsed, TDuration::Seconds(15));
+}
+
+TEST(TTableIOTest, Aborted)
+{
+    SKIP_IF_DEFAULT_HTTP();
+
+    TTestFixture fixture;
+    auto client = fixture.GetClient();
+    auto workingDir = fixture.GetWorkingDir();
+    auto path = TRichYPath(workingDir + "/table");
+    int nRows = 100;
+    {
+        auto writer = client->CreateTableWriter<TNode>(path);
+        for (int i = 0; i < nRows; ++i) {
+            writer->AddRow(TNode()("key", i));
+        }
+        writer->Finish();
+    }
+
+    auto reader = client->CreateTableReader<TNode>(path);
+
+    EXPECT_FALSE(reader->IsAborted());
+    reader->Abort();
+    EXPECT_TRUE(reader->IsAborted());
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(BlobTableIo, Simple)
+TEST(TBlobTableIOTest, Simple)
 {
     const std::vector<TString> testDataParts = {
         TString(1024 * 1024 * 4, 'a'),
@@ -1390,7 +1597,7 @@ TEST(BlobTableIo, Simple)
     }
 }
 
-TEST(BlobTableIo, WithOffset)
+TEST(TBlobTableIOTest, WithOffset)
 {
     const std::vector<TString> testDataParts = {
         TString(1024 * 1024 * 4, 'a'),
@@ -1449,7 +1656,7 @@ TEST(BlobTableIo, WithOffset)
     }
 }
 
-TEST(BlobTableIo, WithAbortableHttpResponse)
+TEST(TBlobTableIOTest, WithAbortableHttpResponse)
 {
     TTestFixture fixture;
     auto client = fixture.GetClient();
@@ -1518,7 +1725,7 @@ TEST(BlobTableIo, WithAbortableHttpResponse)
     }
 }
 
-TEST(BlobTableIo, WrongPartSize)
+TEST(TBlobTableIOTest, WrongPartSize)
 {
     const std::vector<TString> testDataParts = {
         TString(1024 * 1024 * 4, 'a'),
@@ -1556,7 +1763,7 @@ TEST(BlobTableIo, WrongPartSize)
     EXPECT_THROW(readFile(100500), yexception);
 }
 
-TEST(BlobTableIo, TableReaderReadError_YT_12822) {
+TEST(TBlobTableIOTest, TableReaderReadError_YT_12822) {
     SKIP_IF_RPC();
 
     class TRetryConfigProvider : public IRetryConfigProvider {
@@ -1647,7 +1854,7 @@ void WriteRowAndAssertException(
     EXPECT_THROW(writer->Finish(), TErrorResponse);
 }
 
-TEST(TableIoEnableTypeConversion, AllToStringNode)
+TEST(TTableIOEnableTypeConversionTest, AllToStringNode)
 {
     CheckRowAfterWriting(
         TFormatHints().EnableAllToStringConversion(true),
@@ -1659,7 +1866,7 @@ TEST(TableIoEnableTypeConversion, AllToStringNode)
         TNode()("String", 123));
 }
 
-TEST(TableIoEnableTypeConversion, StringToAllNode)
+TEST(TTableIOEnableTypeConversionTest, StringToAllNode)
 {
     CheckRowAfterWriting(
         TFormatHints().EnableStringToAllConversion(true),
@@ -1671,7 +1878,7 @@ TEST(TableIoEnableTypeConversion, StringToAllNode)
         TNode()("Int64", "-123"));
 }
 
-TEST(TableIoEnableTypeConversion, IntegralTypeNode)
+TEST(TTableIOEnableTypeConversionTest, IntegralTypeNode)
 {
     CheckRowAfterWriting(
         TFormatHints().EnableIntegralTypeConversion(true),
@@ -1683,7 +1890,7 @@ TEST(TableIoEnableTypeConversion, IntegralTypeNode)
         TNode()("Int64", 123u));
 }
 
-TEST(TableIoEnableTypeConversion, IntegralToDoubleNode)
+TEST(TTableIOEnableTypeConversionTest, IntegralToDoubleNode)
 {
     CheckRowAfterWriting(
         TFormatHints().EnableIntegralToDoubleConversion(true),
@@ -1696,7 +1903,7 @@ TEST(TableIoEnableTypeConversion, IntegralToDoubleNode)
 
 }
 
-TEST(TableIoEnableTypeConversion, AllNode)
+TEST(TTableIOEnableTypeConversionTest, AllNode)
 {
     CheckRowAfterWriting(
         TFormatHints().EnableTypeConversion(true),
@@ -1720,7 +1927,7 @@ TString SerializeProto(const Message& row)
     return dataWithLen;
 }
 
-TEST(StreamReaders, Protobuf)
+TEST(TStreamReadersTest, Protobuf)
 {
     TUrlRow row;
     row.set_host("http://www.example.com");
@@ -1742,7 +1949,7 @@ TEST(StreamReaders, Protobuf)
     EXPECT_TRUE(!reader->IsValid());
 }
 
-TEST(StreamReaders, ProtobufMultiTableHetero)
+TEST(TStreamReadersTest, ProtobufMultiTableHetero)
 {
     TUrlRow row1;
     row1.set_host("http://www.example.com");
@@ -1814,7 +2021,7 @@ TEST(StreamReaders, ProtobufMultiTableHetero)
     EXPECT_TRUE(!reader->IsValid());
 }
 
-TEST(StreamReaders, ProtobufMultiTableHomo)
+TEST(TStreamReadersTest, ProtobufMultiTableHomo)
 {
     TUrlRow row;
     row.set_host("http://www.example.com");
@@ -1842,7 +2049,7 @@ TEST(StreamReaders, ProtobufMultiTableHomo)
     }
 }
 
-TEST(StreamReaders, Yson)
+TEST(TStreamReadersTest, Yson)
 {
     auto data = "{x=1;y=2};{x=2;y=3}";
 
@@ -1874,17 +2081,13 @@ TEST(StreamReaders, Yson)
 
 class TTablePartitionNodeReaderTest
     : public ::testing::TestWithParam<TNodeReaderParam>
-{ };
-
-void SimplePartition(bool strictSchema)
 {
-    static auto partitionCount = 1;
-    static auto options = TGetTablePartitionsOptions()
-        .PartitionMode(ETablePartitionMode::Ordered)
-        .DataWeightPerPartition(1)
-        .MaxPartitionCount(partitionCount)
-        .EnableCookies(true);
+public:
+    static constexpr int PartitionCount = 1;
+};
 
+void SimplePartition(bool strictSchema, const TGetTablePartitionsOptions& options)
+{
     TTestFixture fixture;
     auto client = fixture.GetClient();
     auto workingDir = fixture.GetWorkingDir();
@@ -1896,7 +2099,7 @@ void SimplePartition(bool strictSchema)
     }
 
     auto cookies = client->GetTablePartitions({path}, options);
-    EXPECT_EQ(std::ssize(cookies.Partitions), partitionCount);
+    EXPECT_EQ(std::ssize(cookies.Partitions), TTablePartitionNodeReaderTest::PartitionCount);
 
     auto cookie = cookies.Partitions[0].Cookie;
     EXPECT_TRUE(cookie);
@@ -1912,11 +2115,16 @@ void SimplePartition(bool strictSchema)
 TEST_P(TTablePartitionNodeReaderTest, SimplePartition)
 {
     const auto& param = GetParam();
+    const static auto options = TGetTablePartitionsOptions()
+        .PartitionMode(ETablePartitionMode::Ordered)
+        .DataWeightPerPartition(1)
+        .MaxPartitionCount(TTablePartitionNodeReaderTest::PartitionCount)
+        .EnableCookies(true);
 
     TConfigSaverGuard configGuard;
     TConfig::Get()->NodeReaderFormat = param.Format;
 
-    SimplePartition(param.StrictSchema);
+    SimplePartition(param.StrictSchema, options);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1926,3 +2134,38 @@ INSTANTIATE_TEST_SUITE_P(
         TNodeReaderParam(ENodeReaderFormat::Yson, /*StrictSchema*/ false),
         TNodeReaderParam(ENodeReaderFormat::Yson, /*StrictSchema*/ true),
         TNodeReaderParam(ENodeReaderFormat::Skiff, /*StrictSchema*/ true)));
+
+TEST(TTablePartitionFetchDescriptorsTest, ReadPartition)
+{
+    static const auto partitionCount = 1;
+
+    TTestFixture fixture;
+    auto client = fixture.GetClient();
+    auto workingDir = fixture.GetWorkingDir();
+    auto path = CreatePath(workingDir, /*strictSchema*/ true);
+    {
+        auto writer = client->CreateTableWriter<TNode>(path);
+        writer->AddRow(TNode()("key1", "value1")("key2", "value2")("key3", "value3"));
+        writer->Finish();
+    }
+
+    static const auto options = TGetTablePartitionsOptions()
+        .PartitionMode(ETablePartitionMode::Ordered)
+        .DataWeightPerPartition(1)
+        .MaxPartitionCount(partitionCount)
+        .EnableCookies(true)
+        .FetchCookieNodeDescriptors(true);
+
+    auto cookies = client->GetTablePartitions({path}, options);
+    EXPECT_EQ(std::ssize(cookies.Partitions), partitionCount);
+
+    auto cookie = cookies.Partitions[0].Cookie;
+    EXPECT_TRUE(cookie);
+
+    auto reader = client->CreateTablePartitionReader<TNode>(*cookie);
+
+    EXPECT_TRUE(reader->IsValid());
+    EXPECT_EQ(reader->GetRow(), TNode()("key1", "value1")("key2", "value2")("key3", "value3"));
+    reader->Next();
+    EXPECT_TRUE(!reader->IsValid());
+}

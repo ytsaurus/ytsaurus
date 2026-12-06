@@ -1,13 +1,14 @@
-from common import TestQueriesYqlBase
+from common import TestQueriesYqlBase, TestUpdateYqlAgentDynamicConfigMixin
 
 import yql.library.langver.python as langver
 
-from yt.environment.helpers import assert_items_equal, wait_for_dynamic_config_update
+from yt.environment.helpers import assert_items_equal
+from yt.environment import YTServerComponentBase
 
-from yt_commands import (authors, create, create_user, sync_mount_table, get_driver,
+from yt_commands import (authors, create, create_user, sync_create_cells, sync_mount_table, get_driver,
                          write_table, insert_rows, alter_table, raises_yt_error,
                          write_file, create_pool, wait, get, set, ls, list_operations,
-                         get_operation, issue_token, create_group)
+                         get_operation, issue_token, create_group, add_member, remove, exists, make_ace)
 
 from yt_helpers import profiler_factory
 
@@ -16,6 +17,8 @@ from yt_queries import get_query_tracker_info, get_query_declared_parameters_inf
 from yt.wrapper import yson, YtError
 
 import yt_error_codes
+
+import os
 
 import pytest
 
@@ -61,6 +64,96 @@ class TestQueriesYqlSimpleBase(TestQueriesYqlBase):
                 if "pending" in stage and stage["pending"] > 0 :
                     return True
         return False
+
+
+@authors("ziganshinmr")
+class TestUserAffiliation(TestQueriesYqlSimpleBase, TestUpdateYqlAgentDynamicConfigMixin):
+    def _configure_activation(self, yql_agent, activation):
+        self._update_dyn_config(yql_agent, {
+            "gateways": {
+                "yt": {
+                    "default_settings": [{
+                        "name": "MaxRowWeight",
+                        "value": "0",
+                        "activation": activation,
+                    }],
+                },
+            },
+        })
+
+    def test_group_activation(self, query_tracker, yql_agent):
+        create_user("query_user")
+        create_group("parent_group")
+        create_group("child_group")
+        add_member("child_group", "parent_group")
+        add_member("query_user", "child_group")
+        self._configure_activation(yql_agent, {"include_groups": ["parent_group"]})
+        query = "select 42 as value"
+        self._test_simple_query_error(query, "MaxRowWeight", authenticated_user="query_user")
+        self._test_simple_query(query, [{"value": 42}])
+
+    @pytest.mark.parametrize("username,is_robot", [("query_user", True), ("some_robot", False)])
+    def test_robot_activation(self, query_tracker, yql_agent, username, is_robot):
+        create_user(username)
+        if is_robot:
+            set("//sys/users/" + username + "/@tags", ["is_robot"])
+        self._configure_activation(yql_agent, {"percentage": 100, "exclude_robots": True})
+        query = "select 42 as value"
+        if is_robot:
+            self._test_simple_query(query, [{"value": 42}], authenticated_user=username)
+        else:
+            self._test_simple_query_error(query, "MaxRowWeight", authenticated_user=username)
+
+
+class TestUserAffiliationWithProcesses(TestUserAffiliation):
+    YQL_SUBPROCESS_COUNT = 1
+
+
+class TestDynamicTokenResolution(TestQueriesYqlSimpleBase):
+    YQL_USE_TOKEN_RESOLVER = True
+
+    DELTA_HTTP_PROXY_CONFIG = {
+        "auth": {"enable_authentication": True},
+    }
+
+    @authors("ziganshinmr")
+    @pytest.mark.timeout(300)
+    def test_dynamic_token_resolution(self, query_tracker, yql_agent):
+        create_user("token_resolution_user")
+        create("table", "//tmp/t", attributes={
+            "schema": [{"name": "a", "type": "int64"}],
+        })
+        write_table("//tmp/t", [{"a": 42}])
+        create("file", "//tmp/another_test_file")
+        write_file("//tmp/another_test_file", b"YtTokenResolver works!")
+
+        self._test_simple_query(
+            """
+PRAGMA File("test_file", "yt://primary/tmp/another_test_file");
+
+$has_cluster_token = Python3::has_cluster_token(
+    Callable<(Bytes)->Bool>,
+    @@#py
+def has_cluster_token(key):
+    return has_cluster_token._yql_secure_param(key).startswith("ytct-")
+    @@
+);
+
+SELECT
+    a + 1 AS value,
+    FileContent("test_file") AS file_content,
+    $has_cluster_token(SecureParam("cluster:default_primary")) AS has_cluster_token
+FROM primary.`//tmp/t`;
+""",
+            [{"value": 43, "file_content": "YtTokenResolver works!", "has_cluster_token": True}],
+            authenticated_user="token_resolution_user",
+        )
+
+        self._test_simple_query_error(
+            'SELECT SecureParam("token:default_yt");',
+            "unknown token id: default_yt, prefix: token",
+            authenticated_user="token_resolution_user",
+        )
 
 
 class TestStackOverflow(TestQueriesYqlSimpleBase):
@@ -109,21 +202,24 @@ class TestNotTableResult(TestQueriesYqlSimpleBase):
     @authors("mpereskokova")
     def test_not_table_result(self, query_tracker, yql_agent):
         error = "Non-table results are not supported in Query Tracker. Expected List<Struct<…>> but found \"List<List<Struct<'a':Int32,'id':Uint32>>>"
+        query = self.start_query("yql", """
+            $data = select * FROM AS_TABLE([
+                <|id: 1u, val: "a"|>,
+                <|id: 2u, val: "b"|>
+            ]);
+
+            $udf = ($key, $_) -> (
+                Just([<|id: $key, a: 1|>])
+            );
+
+            REDUCE $data
+            on id
+            using $udf(TableRow());
+        """)
+        query.track()
+        assert query.get()["result_count"] == 1
         with raises_yt_error(error):
-            self._run_simple_query("""
-                $data = select * FROM AS_TABLE([
-                    <|id: 1u, val: "a"|>,
-                    <|id: 2u, val: "b"|>
-                ]);
-
-                $udf = ($key, $values) -> (
-                    Just([<|id: $key, a: 1|>])
-                );
-
-                REDUCE $data
-                on id
-                using $udf(TableRow())
-            """)
+            query.read_result(0)
 
 
 class TestGetOperationLink(TestQueriesYqlSimpleBase):
@@ -176,8 +272,6 @@ class TestMetrics(TestQueriesYqlSimpleBase):
 
 
 class TestSimpleQueriesYql(TestQueriesYqlSimpleBase):
-    NUM_TEST_PARTITIONS = 4
-
     @authors("max42")
     def test_simple(self, query_tracker, yql_agent):
         create("table", "//tmp/t", attributes={
@@ -200,7 +294,7 @@ class TestSimpleQueriesYql(TestQueriesYqlSimpleBase):
 
     @authors("max42")
     def test_issues(self, query_tracker, yql_agent):
-        with raises_yt_error(30000):
+        with raises_yt_error(code=30000):
             self._run_simple_query("select * from primary.`//tmp/nonexistent`")
 
     @authors("max42")
@@ -253,8 +347,6 @@ class TestLibs(TestQueriesYqlSimpleBase):
 
 
 class TestTypes(TestQueriesYqlSimpleBase):
-    NUM_TEST_PARTITIONS = 4
-
     @authors("a-romanov")
     def test_datetime_types(self, query_tracker, yql_agent):
         self._test_simple_query("""
@@ -341,9 +433,9 @@ class TestTypes(TestQueriesYqlSimpleBase):
             select
                 Just(2) as `SimpleOptional`,
                 Just(Just(2)) as `DoubleOptional`,
-                AsTagged(AsTuple(AsTagged(1, "tag1"), Just(Just(2))), "tag2") as `TaggedTupple`,
+                AsTagged(AsTuple(AsTagged(1, "tag1"), Just(Just(2))), "tag2") as `TaggedTuple`,
                 AsTagged(AsTagged(1, "tag1"), "tag2") as `NestedTagged`\
-            """, [{"SimpleOptional": 2, "DoubleOptional": [2], "TaggedTupple": [1, [2]], "NestedTagged": 1}])
+            """, [{"SimpleOptional": 2, "DoubleOptional": [2], "TaggedTuple": [1, [2]], "NestedTagged": 1}])
 
     @authors("a-romanov")
     def test_double_optional(self, query_tracker, yql_agent):
@@ -360,6 +452,17 @@ class TestTypes(TestQueriesYqlSimpleBase):
 class TestYqlAgentBan(TestQueriesYqlSimpleBase):
     NUM_YQL_AGENTS = 1
     YQL_AGENT_DYNAMIC_CONFIG = {"state_check_period": 2000}
+
+    def _restart_yql_agent(self, yql_agent):
+        component = yql_agent.yql_agent
+        previous_pids = component.pids[:]
+        component.env.kill_service("yql_agent")
+        # Preserve Cypress and the external QtWorker processes.
+        YTServerComponentBase.run(component)
+        assert component.pids and component.pids != previous_pids
+        component.wait()
+        address = component.addresses[0]
+        wait(lambda: get(f"//sys/yql_agent/instances/{address}/orchid/yql_agent/ready"))
 
     def _test_query_fails(self):
         query = self.start_query("yql", 'select 1')
@@ -380,7 +483,7 @@ class TestYqlAgentBan(TestQueriesYqlSimpleBase):
         address = yql_agent.yql_agent.addresses[0]
         set(f"//sys/yql_agent/instances/{address}/@banned", True)
 
-        with raises_yt_error(yt_error_codes.Unavailable) as err:
+        with raises_yt_error(code=yt_error_codes.Unavailable) as err:
             wait(self._test_query_fails)
         assert err[0].contains_text("No alive peers found")
 
@@ -403,24 +506,76 @@ class TestYqlAgentBan(TestQueriesYqlSimpleBase):
         address = yql_agent.yql_agent.addresses[0]
         set(f"//sys/yql_agent/instances/{address}/@banned", True)
 
-        with raises_yt_error(yt_error_codes.Unavailable) as err:
+        with raises_yt_error(code=yt_error_codes.Unavailable) as err:
             wait(self._test_query_fails)
         assert err[0].contains_text("No alive peers found")
 
         set("//sys/pools/small/@resource_limits/user_slots", 1)
         long_query.track()
 
+    @authors("lucius")
+    @pytest.mark.timeout(180)
+    @pytest.mark.parametrize("banned", [True, False, None])
+    @pytest.mark.parametrize("remove_orchid", [False, True])
+    def test_yql_agent_restart_preserves_instance(self, query_tracker, yql_agent, banned, remove_orchid):
+        address = yql_agent.yql_agent.addresses[0]
+        path = f"//sys/yql_agent/instances/{address}"
+        node_id = get(f"{path}/@id")
+        orchid_id = get(f"{path}/orchid/@id")
+        annotations = get(f"{path}/@annotations")
+        previous_acl = get(f"{path}/@acl")
+        acl = [make_ace("allow", "everyone", "read")]
 
-class TestYqlAgentDynConfig(TestQueriesYqlSimpleBase):
-    NUM_TEST_PARTITIONS = 16
+        try:
+            if banned is None:
+                remove(f"{path}/@banned", force=True)
+            else:
+                set(f"{path}/@banned", banned)
+            set(f"{path}/@qt_ban_owner", "restart-test")
+            set(f"{path}/@restart_test", {"preserve": True})
+            set(f"{path}/@acl", acl)
+            child_id = create("map_node", f"{path}/restart_test")
+            wait(lambda: get(f"{path}/orchid/state_checker/banned") == bool(banned))
+
+            set(f"{path}/@annotations", {"stale": True})
+            if remove_orchid:
+                remove(f"{path}/orchid&")
+            self._restart_yql_agent(yql_agent)
+
+            assert get(f"{path}/@id") == node_id
+            assert get(f"{path}/restart_test/@id") == child_id
+            if remove_orchid:
+                assert get(f"{path}/orchid/@id") != orchid_id
+            else:
+                assert get(f"{path}/orchid/@id") == orchid_id
+            if banned is None:
+                assert not exists(f"{path}/@banned")
+            else:
+                assert get(f"{path}/@banned") == banned
+            assert get(f"{path}/@qt_ban_owner") == "restart-test"
+            assert get(f"{path}/@restart_test") == {"preserve": True}
+            assert get(f"{path}/@acl") == acl
+            assert get(f"{path}/@annotations") == annotations
+            assert get(f"{path}/orchid/@remote_addresses") == {"default": address}
+
+            wait(lambda: get(f"{path}/orchid/state_checker/banned") == bool(banned))
+            if banned:
+                with raises_yt_error(code=yt_error_codes.Unavailable) as err:
+                    wait(self._test_query_fails)
+                assert err[0].contains_text("No alive peers found")
+                set(f"{path}/@banned", False)
+            wait(self._test_query_completes)
+        finally:
+            set(f"{path}/@banned", False)
+            set(f"{path}/@acl", previous_acl)
+            remove(f"{path}/@qt_ban_owner", force=True)
+            remove(f"{path}/@restart_test", force=True)
+            remove(f"{path}/restart_test", force=True)
+
+
+class TestYqlAgentDynConfig(TestQueriesYqlSimpleBase, TestUpdateYqlAgentDynamicConfigMixin):
     CLASS_TEST_LIMIT = 30 * 60
     NUM_YQL_AGENTS = 1
-
-    def _update_dyn_config(self, yql_agent, dyn_config):
-        config = get("//sys/yql_agent/config")
-        config["yql_agent"] = dyn_config
-        set("//sys/yql_agent/config", config)
-        wait_for_dynamic_config_update(yql_agent.yql_agent.client, config, "//sys/yql_agent/instances")
 
     @authors("lucius")
     @pytest.mark.timeout(180)
@@ -442,6 +597,35 @@ class TestYqlAgentDynConfig(TestQueriesYqlSimpleBase):
         })
         self._test_simple_query("select * from primary.`//tmp/t`", rows)
 
+    @authors("a-romanov")
+    @pytest.mark.timeout(300)
+    def test_yql_agent_dyn_config_sql_flags(self, query_tracker, yql_agent):
+        create("table", "//tmp/t", attributes={
+            "schema": [{"name": "a", "type": "int64"}]
+        })
+        write_table("//tmp/t", [{"a": 42}])
+
+        sql = "SELECT a + 1 AS a FROM primary.`//tmp/t`"
+
+        def check_query(use_blocks, pragma=""):
+            query = self.start_query("yql", pragma + sql)
+            query.track()
+            assert query.read_result(0) == [{"a": 43}]
+            ast = query.get()["progress"]["yql_ast"]
+            assert ('\'"UseBlocks"' in ast) == use_blocks
+
+        for use_blocks in (False, True, False):
+            self._update_dyn_config(yql_agent, {
+                "gateways": {
+                    "sql_core": {
+                        "translation_flags": ["UseBlocks" if use_blocks else "DisableUseBlocks"],
+                    },
+                },
+            })
+            check_query(use_blocks)
+            override = "DisableUseBlocks" if use_blocks else "UseBlocks"
+            check_query(not use_blocks, f"PRAGMA {override};\n")
+
     @authors("lucius")
     @pytest.mark.timeout(300)
     def test_yql_agent_dyn_config_replace_cluster(self, query_tracker, yql_agent):
@@ -457,8 +641,7 @@ class TestYqlAgentDynConfig(TestQueriesYqlSimpleBase):
         #         'cluster': 'localhost:29782',
         #         'name': 'primary',
         #         'settings': [
-        #             {'name': 'QueryCacheChunkLimit', 'value': '100000'},
-        #             {'name': '_UseKeyBoundApi', 'value': 'true'}
+        #             {'name': 'QueryCacheChunkLimit', 'value': '100000'}
         #         ]
         #     }
         # ]
@@ -579,9 +762,48 @@ class TestYqlAgentDynConfig(TestQueriesYqlSimpleBase):
         )
 
 
-class TestComplexQueriesYql(TestQueriesYqlSimpleBase):
-    NUM_TEST_PARTITIONS = 4
+class TestYqlAgentInitialDynConfig(TestQueriesYqlSimpleBase, TestUpdateYqlAgentDynamicConfigMixin):
+    YQL_AGENT_INITIAL_DYNAMIC_CONFIG = {
+        "gateways": {
+            "yt": {
+                "cluster_mapping": [
+                    {
+                        "name": "primary",
+                        "settings": [
+                            {"name": "ValidatePool", "value": "true"},
+                            {"name": "Pool", "value": "non-existent"}
+                        ],
+                    },
+                ],
+            },
+        },
+    }
 
+    @authors("ziganshinmr")
+    @pytest.mark.timeout(180)
+    def test_yql_agent_initial_dyn_config(self, query_tracker, yql_agent):
+        create("table", "//tmp/t", attributes={
+            "schema": [{"name": "a", "type": "int64"}]
+        })
+        rows = [{"a": 42}]
+        write_table("//tmp/t", rows)
+
+        with raises_yt_error("Pool \"non-existent\" not found"):
+            self._test_simple_query("select * from primary.`//tmp/t` WHERE a = 42", rows)
+
+        # should work after fixing
+        self._update_dyn_config(yql_agent, {
+            "gateways": {
+                "yt": {
+                    "cluster_mapping": [
+                    ],
+                },
+            },
+        })
+        self._test_simple_query("select * from primary.`//tmp/t` WHERE a = 42", rows)
+
+
+class TestComplexQueriesYql(TestQueriesYqlSimpleBase):
     @authors("mpereskokova")
     def test_count(self, query_tracker, yql_agent):
         create("table", "//tmp/t", attributes={
@@ -644,9 +866,8 @@ class TestComplexQueriesYql(TestQueriesYqlSimpleBase):
         self._test_simple_query("select * from `//tmp/t1`", [{"a": 45}], settings={"random_attribute": 0})
 
 
+@pytest.mark.timeout(180)
 class TestExecutionModesYql(TestQueriesYqlSimpleBase):
-    NUM_TEST_PARTITIONS = 16
-
     @authors("aleksandr.gaev")
     def test_validate(self, query_tracker, yql_agent):
         create("table", "//tmp/t1", attributes={
@@ -704,8 +925,6 @@ class TestExecutionModesYql(TestQueriesYqlSimpleBase):
 
 
 class TestYqlPlugin(TestQueriesYqlSimpleBase):
-    NUM_TEST_PARTITIONS = 4
-
     @authors("mpereskokova")
     def test_default_cluster_read(self, query_tracker, yql_agent):
         create("table", "//tmp/t", attributes={
@@ -723,6 +942,7 @@ class TestYqlPlugin(TestQueriesYqlSimpleBase):
             "dynamic": True,
             "enable_dynamic_store_read": True,
         })
+        sync_create_cells(1)
         sync_mount_table("//tmp/t")
 
         rows = [{"a": 42, "b": 43, "c": "test"}]
@@ -740,6 +960,7 @@ class TestYqlPlugin(TestQueriesYqlSimpleBase):
             "dynamic": True,
             "enable_dynamic_store_read": True,
         })
+        sync_create_cells(1)
         sync_mount_table("//tmp/t")
 
         rows = [{"a": 42, "b": 43, "c": "test"}]
@@ -751,33 +972,6 @@ class TestYqlPlugin(TestQueriesYqlSimpleBase):
             select * from `//tmp/t`;
             select c, a from `//tmp/t`
         """, [rows, [{"a": 42, "c": "test"}]])
-
-
-class TestMultipleRefResults(TestQueriesYqlSimpleBase):
-    @authors("mpereskokova")
-    def test_multiple_ref_results(self, query_tracker, yql_agent):
-        create("table", "//tmp/t", attributes={
-            "schema": [{"name": "a", "type": "int64"}]
-        })
-
-        rows = [{"a": 42}, {"a": 43}]
-        write_table("//tmp/t", rows)
-
-        query = self.start_query("yql", """
-            pragma RefSelect;
-            select * from (select * from `//tmp/t` limit 1)
-            union all
-            select * from (select * from `//tmp/t` limit 1)
-        """)
-
-        query.track()
-        query_info = query.get()
-        assert query_info["result_count"] == 1
-
-        assert_items_equal(query.read_result(0), [{"a": 42}, {"a": 42}])
-        result_info = query.get_result(0)
-        assert_full_result(result_info)
-        assert len(result_info["full_result"]) == 2
 
 
 class TestDefaultCluster(TestQueriesYqlSimpleBase):
@@ -800,7 +994,7 @@ class TestDefaultCluster(TestQueriesYqlSimpleBase):
         rows = [{"a": 42}]
         write_table("//tmp/t", rows)
 
-        with raises_yt_error(1):  # Generic error
+        with raises_yt_error(code=1):  # Generic error
             self._run_simple_query("select a + 1 from primary.`//tmp/t`;", settings={"cluster": "unknown_cluster"})
 
 
@@ -850,18 +1044,17 @@ class TestPartialYqlAgentsOverload(TestQueriesYqlSimpleBase):
         q1 = self.start_query("yql", 'pragma yt.StaticPool = "small"; select a+1 as result from primary.`//tmp/t`')
         q2 = self.start_query("yql", 'pragma yt.StaticPool = "small"; select a+1 as result from primary.`//tmp/t`')
 
-        wait(lambda: q1.get()["state"] == "running")
-        wait(lambda: q2.get()["state"] == "running")
+        wait(lambda: "progress" in q1.get())
 
         set("//sys/pools/small/@resource_limits/user_slots", 1)
 
         q1.track()
+
+        wait(lambda: "progress" in q2.get())
         q2.track()
 
 
 class TestYqlAgent(TestQueriesYqlSimpleBase):
-    NUM_TEST_PARTITIONS = 16
-
     @authors("mpereskokova")
     @pytest.mark.timeout(180)
     def test_progress(self, query_tracker, yql_agent):
@@ -906,7 +1099,7 @@ class TestYqlAgent(TestQueriesYqlSimpleBase):
         )
 
     @authors("a-romanov")
-    @pytest.mark.timeout(180)
+    @pytest.mark.timeout(360)
     def test_files_from_folder(self, query_tracker, yql_agent):
         create("file", "//tmp/first_file")
         write_file("//tmp/first_file", b"eerste")
@@ -916,9 +1109,9 @@ class TestYqlAgent(TestQueriesYqlSimpleBase):
         write_file("//tmp/dir/second_file", b"twede")
 
         self._test_simple_query("""
-            pragma folder("tt", "yt://{}/tmp");
+            pragma folder("tt", "yt://primary/tmp");
             select FileContent("tt/first_file") as first, FileContent("tt/dir/second_file") as second;
-        """.format(self.Env.get_http_proxy_address()), [{'first': 'eerste', 'second': 'twede'}])
+        """, [{'first': 'eerste', 'second': 'twede'}])
 
     @authors("apollo1321")
     def test_config_defaults(self, query_tracker, yql_agent):
@@ -932,8 +1125,8 @@ class TestYqlAgent(TestQueriesYqlSimpleBase):
             assert gateway_config["yt_log_level"] == "YL_DEBUG"
             assert not gateway_config["execute_udf_locally_if_possible"]
             assert len(gateway_config["cluster_mapping"]) == 1
-            assert len(gateway_config["cluster_mapping"][0]["settings"]) == 3
-            assert len(gateway_config["default_settings"]) == 61
+            assert len(gateway_config["cluster_mapping"][0]["settings"]) == 2
+            assert len(gateway_config["default_settings"]) == 62
 
             setting_found = False
             for setting in gateway_config["default_settings"]:
@@ -952,12 +1145,11 @@ class TestYqlAgent(TestQueriesYqlSimpleBase):
 def assert_full_result(query_result):
     assert "full_result" in query_result
     full_result = query_result["full_result"]
-    assert isinstance(full_result, yson.YsonList)
-    assert len(full_result) > 0
-    assert "cluster" in full_result[0]
-    assert isinstance(full_result[0]["cluster"], str)
-    assert "table_path" in full_result[0]
-    assert isinstance(full_result[0]["table_path"], str)
+    assert isinstance(full_result, yson.YsonMap)
+    assert "cluster" in full_result
+    assert isinstance(full_result["cluster"], str)
+    assert "table_path" in full_result
+    assert isinstance(full_result["table_path"], str)
 
 
 class TestQueriesYqlLimitedResult(TestQueriesYqlSimpleBase):
@@ -986,7 +1178,6 @@ class TestQueriesYqlLimitedResult(TestQueriesYqlSimpleBase):
 
 
 class TestQueriesYqlResultTruncation(TestQueriesYqlSimpleBase):
-    NUM_TEST_PARTITIONS = 4
     CLASS_TEST_LIMIT = 1800
     QUERY_TRACKER_DYNAMIC_CONFIG = {"yql_engine": {"resulting_rowset_value_length_limit": 20 * 1024**2}}
 
@@ -1013,7 +1204,31 @@ class TestQueriesYqlResultTruncation(TestQueriesYqlSimpleBase):
         # 14 MB
         rows = [{"value": str(i) + ''.join(['a' for _ in range(value_size)])} for i in range(14)]
         write_table("//tmp/t", rows)
-        self._assert_select_result("//tmp/t", rows[:1], True, True)
+        self._assert_select_result("//tmp/t", rows, False, True)
+
+        # 15 MB
+        new_rows = [{"value": str(i) + ''.join(['b' for _ in range(value_size)])} for i in range(14, 15)]
+        rows += new_rows
+        write_table("//tmp/t", rows)
+        self._assert_select_result("//tmp/t", rows, False, True)
+
+        # 16 MB
+        new_rows = [{"value": str(i) + ''.join(['c' for _ in range(value_size)])} for i in range(15, 16)]
+        rows += new_rows
+        write_table("//tmp/t", rows)
+        self._assert_select_result("//tmp/t", rows[:15], True, True)
+
+        # 17 MB
+        new_rows = [{"value": str(i) + ''.join(['d' for _ in range(value_size)])} for i in range(16, 17)]
+        rows += new_rows
+        write_table("//tmp/t", rows)
+        self._assert_select_result("//tmp/t", rows[:15], True, True)
+
+        # 22 MB
+        new_rows = [{"value": str(i) + ''.join(['d' for _ in range(value_size)])} for i in range(17, 22)]
+        rows += new_rows
+        write_table("//tmp/t", rows)
+        self._assert_select_result("//tmp/t", rows[:15], True, True)
 
     @authors("aleksandr.gaev")
     @pytest.mark.timeout(360)
@@ -1113,9 +1328,40 @@ class TestQueriesYqlAuth(TestQueriesYqlAuthBase):
         self._test_simple_query("select a + 1 as b from primary.`//tmp/t`;", [{"b": 43}], authenticated_user="allowed_user")
 
 
-class TestQueriesYqlWithSecrets(TestQueriesYqlAuthBase):
-    NUM_TEST_PARTITIONS = 8
+class TestYqlQlFilterColumnOmission(TestQueriesYqlAuthBase):
+    YQL_AGENT_INITIAL_DYNAMIC_CONFIG = {
+        "gateways": {
+            "yt": {
+                "default_settings": [{"name": "_EnableQLFilter", "value": "true"}],
+            },
+        },
+    }
 
+    @authors("lucius")
+    @pytest.mark.timeout(180)
+    def test_omit_inaccessible_columns(self, query_tracker, yql_agent):
+        create("table", "//tmp/ql_filter_omission", attributes={
+            "schema": [
+                {"name": "id", "type": "int64", "required": True},
+                {"name": "hidden", "type": "int64", "required": False},
+            ],
+            "optimize_for": "scan",
+            "acl": [
+                make_ace("allow", "allowed_user", "read"),
+                make_ace("deny", "allowed_user", "read", columns="hidden"),
+            ],
+        })
+        write_table("//tmp/ql_filter_omission", [{"id": 1, "hidden": 1}])
+
+        self._test_simple_query("""
+            PRAGMA yt.UseQLFilter;
+            PRAGMA yt.OperationSpec = '{omit_inaccessible_columns=%true}';
+
+            SELECT id FROM primary.`//tmp/ql_filter_omission` WHERE hidden IS NULL;
+        """, [{"id": 1}], authenticated_user="allowed_user")
+
+
+class TestQueriesYqlWithSecrets(TestQueriesYqlAuthBase):
     @authors("ngc224")
     @pytest.mark.timeout(180)
     @pytest.mark.parametrize(
@@ -1492,6 +1738,7 @@ class TestYqlColumnOrderParametrize(TestQueriesYqlSimpleBase):
             "enable_dynamic_store_read": True,
         })
         if dynamic:
+            sync_create_cells(1)
             sync_mount_table("//tmp/t")
             insert_rows("//tmp/t", [{"a": 42, "b": "foo", "c": 2.0}])
         else:
@@ -1571,6 +1818,7 @@ class TestYqlColumnOrderDifferentSources(TestQueriesYqlSimpleBase):
             "dynamic": True,
             "enable_dynamic_store_read": True,
         })
+        sync_create_cells(1)
         sync_mount_table("//tmp/t1")
         insert_rows("//tmp/t1", [{"a": 42, "b": "foo", "c": 2.0}])
 
@@ -1604,6 +1852,7 @@ class TestYqlColumnOrderDifferentSources(TestQueriesYqlSimpleBase):
             "dynamic": True,
             "enable_dynamic_store_read": True,
         })
+        sync_create_cells(1)
         sync_mount_table("//tmp/t1")
         insert_rows("//tmp/t1", [{"a": 42, "b": "foo", "c": 2.0}, {"a": 43, "b": "xyz", "c": 3.0}, {"a": 44, "b": "uvw", "c": 4.0}])
 
@@ -1619,12 +1868,6 @@ class TestYqlColumnOrderDifferentSources(TestQueriesYqlSimpleBase):
             select * from primary.`//tmp/t2`
             limit 4
        """, [{"a": 42, "b": "foo", "c": 2.0}, {"a": 43, "b": "xyz", "c": 3.0}, {"a": 44, "b": "uvw", "c": 4.0}, {"a": 45, "b": "bar", "c": -3.0}])
-        self._test_simple_query("""
-            select * from primary.`//tmp/t2`
-            union all
-            select * from primary.`//tmp/t1`
-            limit 4
-        """, [{"a": 45, "b": "bar", "c": -3.0}, {"a": 46, "b": "abc", "c": -4.0}, {"a": 47, "b": "def", "c": -5.0}, {"a": 42, "b": "foo", "c": 2.0}])
 
 
 class TestAssignedEngine(TestQueriesYqlSimpleBase):
@@ -1705,7 +1948,7 @@ class TestYqlVersionChanges(TestQueriesYqlSimpleBase):
         query_old_version.track()
         assert_items_equal(query_old_version.read_result(0), [{"result": "2025.01"}])
 
-        query_old_udfs = self.start_query("yql", "select String::Reverse(\"abc\") as result;", settings=settings)
+        query_old_udfs = self.start_query("yql", "pragma warning('disable', '4524'); select String::Reverse(\"abc\") as result;", settings=settings)
         query_old_udfs.track()
         assert_items_equal(query_old_udfs.read_result(0), [{"result": "cba"}])
 
@@ -1715,7 +1958,7 @@ class TestYqlVersionChanges(TestQueriesYqlSimpleBase):
         assert_items_equal(query_new_version.read_result(0), [{"result": "2025.02"}])
 
         with raises_yt_error() as err:
-            query_new_udfs = self.start_query("yql", "select String::Reverse(\"abc\");", settings=settings)
+            query_new_udfs = self.start_query("yql", "pragma warning('disable', '4524'); select String::Reverse(\"abc\");", settings=settings)
             query_new_udfs.track()
         assert err[0].contains_text("'String.Reverse' is not available")
 
@@ -1844,7 +2087,11 @@ class TestGetQueryTrackerInfoWithMaxYqlVersion(TestGetQueryTrackerInfoBase):
             {
                 "available_yql_versions": ["2025.01",],
                 "default_yql_ui_version": "2025.01",
-                "supported_features": {"declare_params": True, "yql_runner": True, "multiple_full_results": True},
+                "supported_features": {
+                    "declare_params": True,
+                    "yql_runner": True,
+                    "progress_v2": getattr(self, "YQL_QTWORKER", False),
+                },
             }
 
     @authors("kirsiv40")
@@ -1901,7 +2148,11 @@ class TestGetQueryTrackerInfoWithVisibleYqlVersionBase(TestGetQueryTrackerInfoBa
             {
                 "available_yql_versions": expected_yql_versions,
                 "default_yql_ui_version": "2025.03",
-                "supported_features": {"declare_params": True, "yql_runner": True, "multiple_full_results": True},
+                "supported_features": {
+                    "declare_params": True,
+                    "yql_runner": True,
+                    "progress_v2": getattr(self, "YQL_QTWORKER", False),
+                },
             }
 
     def _test_visible_versions(self, all_versions):
@@ -1984,7 +2235,6 @@ class TestDeclare(TestQueriesYqlBase):
 
 
 @authors("kirsiv40")
-@pytest.mark.enabled_multidaemon
 class TestGetQueryTrackerInfoWithMaxYqlVersionRpcProxy(TestGetQueryTrackerInfoWithMaxYqlVersion):
     ENABLE_RPC_PROXY = True
     NUM_RPC_PROXIES = 1
@@ -1994,7 +2244,6 @@ class TestGetQueryTrackerInfoWithMaxYqlVersionRpcProxy(TestGetQueryTrackerInfoWi
 
 
 @authors("kirsiv40")
-@pytest.mark.enabled_multidaemon
 class TestGetQueryTrackerInfoWithoutMaxYqlVersionRpcProxy(TestGetQueryTrackerInfoWithoutMaxYqlVersion):
     ENABLE_RPC_PROXY = True
     NUM_RPC_PROXIES = 1
@@ -2004,7 +2253,6 @@ class TestGetQueryTrackerInfoWithoutMaxYqlVersionRpcProxy(TestGetQueryTrackerInf
 
 
 @authors("kirsiv40")
-@pytest.mark.enabled_multidaemon
 class TestGetQueryTrackerInfoWithInvalidMaxYqlVersionRpcProxy(TestGetQueryTrackerInfoWithInvalidMaxYqlVersion):
     ENABLE_RPC_PROXY = True
     NUM_RPC_PROXIES = 1
@@ -2014,7 +2262,6 @@ class TestGetQueryTrackerInfoWithInvalidMaxYqlVersionRpcProxy(TestGetQueryTracke
 
 
 @authors("lucius")
-@pytest.mark.enabled_multidaemon
 class TestGetQueryTrackerInfoWithVisibleYqlVersionStaticRpcProxy(TestGetQueryTrackerInfoWithVisibleYqlVersionStatic):
     ENABLE_RPC_PROXY = True
     NUM_RPC_PROXIES = 1
@@ -2024,7 +2271,6 @@ class TestGetQueryTrackerInfoWithVisibleYqlVersionStaticRpcProxy(TestGetQueryTra
 
 
 @authors("lucius")
-@pytest.mark.enabled_multidaemon
 class TestGetQueryTrackerInfoWithVisibleYqlVersionDynamicRpcProxy(TestGetQueryTrackerInfoWithVisibleYqlVersionDynamic):
     ENABLE_RPC_PROXY = True
     NUM_RPC_PROXIES = 1
@@ -2034,7 +2280,6 @@ class TestGetQueryTrackerInfoWithVisibleYqlVersionDynamicRpcProxy(TestGetQueryTr
 
 
 @authors("lucius")
-@pytest.mark.enabled_multidaemon
 class TestGetQueryTrackerInfoWithVisibleYqlVersionBothRpcProxy(TestGetQueryTrackerInfoWithVisibleYqlVersionBoth):
     ENABLE_RPC_PROXY = True
     NUM_RPC_PROXIES = 1
@@ -2044,50 +2289,163 @@ class TestGetQueryTrackerInfoWithVisibleYqlVersionBothRpcProxy(TestGetQueryTrack
 
 
 @authors("kirsiv40")
-@pytest.mark.enabled_multidaemon
 class TestDeclareRpcProxy(TestDeclare):
     DRIVER_BACKEND = "rpc"
     ENABLE_MULTIDAEMON = True
 
 
-@authors("staketd")
-class TestYqlAgentWithProcesses(TestYqlAgent):
-    YQL_SUBPROCESSES_COUNT = 8
+class ProcessFileStorageTestMixin:
+    def _get_process_plugin_slots_root(self, yql_agent):
+        return os.path.join(yql_agent.yql_agent.env.path, "yql_agent", "0", "plugin_slots")
+
+    def _get_process_plugin_file_storage_path(self, yql_agent):
+        return os.path.join(self._get_process_plugin_slots_root(yql_agent), "file_storage")
+
+    def _get_slot_config_state(self, yql_agent):
+        slots_root = self._get_process_plugin_slots_root(yql_agent)
+        paths = []
+        modification_times = {}
+
+        for slot_index in range(self.YQL_SUBPROCESS_COUNT):
+            config_path = os.path.join(slots_root, str(slot_index), "config.yson")
+            try:
+                with open(config_path, "rb") as config_file:
+                    stat_before_read = os.fstat(config_file.fileno())
+                    config = yson.load(config_file)
+                    stat_after_read = os.fstat(config_file.fileno())
+                if (stat_before_read.st_mtime_ns, stat_before_read.st_size) != (
+                    stat_after_read.st_mtime_ns,
+                    stat_after_read.st_size,
+                ):
+                    return None
+                modification_times[slot_index] = stat_after_read.st_mtime_ns
+                paths.append(config["plugin_options"]["file_storage"]["path"])
+            except (OSError, yson.YsonError, KeyError, TypeError):
+                return None
+
+        return frozenset(paths), modification_times
+
+    def _wait_for_slot_configs(
+        self, yql_agent, expected_path, previous_modification_times=None, require_all_slots=False
+    ):
+        result = {}
+
+        def ready():
+            state = self._get_slot_config_state(yql_agent)
+            if state is None:
+                return False
+
+            paths, modification_times = state
+            if paths != {expected_path}:
+                return False
+
+            if previous_modification_times is not None:
+                restarted = (
+                    modification_times[slot_index] > previous_modification_times[slot_index]
+                    for slot_index in range(self.YQL_SUBPROCESS_COUNT)
+                )
+                if not (all(restarted) if require_all_slots else any(restarted)):
+                    return False
+
+            result["modification_times"] = modification_times
+            return True
+
+        wait(ready)
+        return result["modification_times"]
 
 
-@authors("staketd")
-class TestYqlAgentDynConfigWithProcesses(TestYqlAgentDynConfig):
-    YQL_SUBPROCESSES_COUNT = 8
+@authors("staketd", "lucius")
+class TestYqlAgentWithProcesses(ProcessFileStorageTestMixin, TestYqlAgent):
+    YQL_SUBPROCESS_COUNT = 8
+
+    @pytest.mark.timeout(180)
+    def test_shared_file_storage_is_reused_after_query(self, query_tracker, yql_agent):
+        expected_path = self._get_process_plugin_file_storage_path(yql_agent)
+        modification_times_before = self._wait_for_slot_configs(yql_agent, expected_path)
+
+        self._test_simple_query("select 1 as value", [{"value": 1}])
+
+        self._wait_for_slot_configs(yql_agent, expected_path, modification_times_before)
+
+
+@authors("ziganshinmr")
+class TestDynamicTokenResolutionWithProcesses(TestDynamicTokenResolution):
+    YQL_SUBPROCESS_COUNT = 8
+
+
+@authors("staketd", "lucius")
+class TestYqlAgentDynConfigWithProcesses(ProcessFileStorageTestMixin, TestYqlAgentDynConfig):
+    YQL_SUBPROCESS_COUNT = 8
+
+    @pytest.mark.timeout(180)
+    def test_shared_file_storage_is_reused_after_dynamic_config_update(self, query_tracker, yql_agent):
+        expected_path = self._get_process_plugin_file_storage_path(yql_agent)
+        modification_times_before = self._wait_for_slot_configs(yql_agent, expected_path)
+
+        self._update_dyn_config(
+            yql_agent,
+            {
+                "gateways": {
+                    "yt": {
+                        "cluster_mapping": [],
+                    },
+                },
+            },
+        )
+
+        self._wait_for_slot_configs(
+            yql_agent,
+            expected_path,
+            modification_times_before,
+            require_all_slots=True,
+        )
+
+
+@authors("lucius")
+@pytest.mark.usefixtures("query_tracker")
+class TestYqlAgentWithExplicitProcessFileStorage(ProcessFileStorageTestMixin, TestQueriesYqlSimpleBase):
+    YQL_SUBPROCESS_COUNT = 2
+
+    @classmethod
+    def modify_yql_agent_config(cls, config):
+        cls.ExplicitFileStoragePath = os.path.join(cls.Env.path, "explicit_process_file_storage")
+        config["yql_agent"]["file_storage_config"]["path"] = cls.ExplicitFileStoragePath
+
+    def test_explicit_file_storage_path_is_preserved(self, yql_agent):
+        self._wait_for_slot_configs(yql_agent, self.ExplicitFileStoragePath)
+
+
+@authors("ziganshinmr")
+class TestYqlAgentInitialDynConfigWithProcesses(TestYqlAgentInitialDynConfig):
+    YQL_SUBPROCESS_COUNT = 8
 
 
 @authors("staketd")
 class TestMaxYqlVersionConfigAttrWithProcesses(TestMaxYqlVersionConfigAttr):
-    YQL_SUBPROCESSES_COUNT = 8
+    YQL_SUBPROCESS_COUNT = 8
 
 
 @authors("a-romanov")
 class TestsDDL(TestQueriesYqlSimpleBase):
-    NUM_TEST_PARTITIONS = 3
-
     def test_simple_create_table(self, query_tracker, yql_agent):
         self._test_simple_query("create table `//tmp/t1` (xyz Text, abc Int32 not null, uvw Date null);", None)
         self._test_simple_query("$p = process `//tmp/t1`; select FormatType(TypeOf($p)) as type;", [{'type': "List<Struct<'abc':Int32,'uvw':Date?,'xyz':Utf8?>>"}])
 
     def test_error_already_exists(self, query_tracker, yql_agent):
         self._test_simple_query("create table `//tmp/t2` (xyz Text);", None)
-        self._test_simple_query_error("create table `//tmp/t2` (xyz Text);", "already exists.")
+        self._test_simple_query_error("create table `//tmp/t2` (xyz Text);", "Table tmp/t2 already exists.")
 
     def test_error_double_create(self, query_tracker, yql_agent):
         self._test_simple_query_error("""
             create table `//tmp/t0` (xyz Text);
             create table `//tmp/t0` (xyz Text);
-        """, "already exists.")
+        """, "Cannot create table tmp/t0 after another modification of the same path in this epoch.")
 
     def test_error_write_and_create(self, query_tracker, yql_agent):
         self._test_simple_query_error("""
             insert into `//tmp/t0` (xyz) values ("one"u),("two"u);
             create table `//tmp/t0` (xyz Text);
-        """, "already exists.")
+        """, "Cannot create table tmp/t0 after another modification of the same path in this epoch.")
 
     def test_error_create_and_drop(self, query_tracker, yql_agent):
         self._test_simple_query_error("""
@@ -2126,6 +2484,7 @@ class TestsDDL(TestQueriesYqlSimpleBase):
             );
         """, None)
         self._test_simple_query("""
+            pragma Warning('disable', '4510');
             $p = process `//tmp/t5`;
             select FormatType(ListItemType(TypeOf($p))) as type, YQL::ConstraintsOf($p) as constraints;
         """, [{'type': "Struct<'key':Utf8?,'subkey':Int32?,'value':Date?>", 'constraints': """{
@@ -2155,6 +2514,7 @@ class TestsDDL(TestQueriesYqlSimpleBase):
         """, "is only supported when YT's native descending sort is enabled")
         self._test_simple_query("""
             pragma yt.UseNativeDescSort;
+            pragma Warning('disable', '4510');
             create table `//tmp/t6` (
                 key Text,
                 subkey Int32,
@@ -2185,7 +2545,7 @@ class TestsDDL(TestQueriesYqlSimpleBase):
         self._test_simple_query("create table `//tmp/t` (xyz Text not null);", None, settings=settings)
         self._test_simple_query("create view `//tmp/v` as do begin select cast(xyz as Float) as num from `//tmp/t` end do;", None, settings=settings)
         self._test_simple_query("$p = process `//tmp/v`; select FormatType(ListItemType(TypeOf($p))) as type;", [{'type': "Struct<'num':Float?>"}], settings=settings)
-        self._test_simple_query_error("create view `//tmp/v` as do begin select cast(xyz as Float) as num from `//tmp/t` end do;", "already exists.", settings=settings)
+        self._test_simple_query_error("create view `//tmp/v` as do begin select cast(xyz as Float) as num from `//tmp/t` end do;", "View tmp/v already exists.", settings=settings)
 
     def test_drop_view(self, query_tracker, yql_agent):
         settings = {"yql_version": "2025.05"}
@@ -2214,13 +2574,12 @@ class TestsDDL(TestQueriesYqlSimpleBase):
 
 @authors("mpereskokova")
 class TestStackOverflowWithProcesses(TestStackOverflow):
-    YQL_SUBPROCESSES_COUNT = 8
+    YQL_SUBPROCESS_COUNT = 8
 
 
 @authors("a-romanov")
 class TestCrossClusterQueriesYql(TestQueriesYqlSimpleBase):
     NUM_REMOTE_CLUSTERS = 1
-    NUM_TEST_PARTITIONS = 3
 
     DELTA_CONTROLLER_AGENT_CONFIG = {
         "controller_agent": {
@@ -2230,6 +2589,7 @@ class TestCrossClusterQueriesYql(TestQueriesYqlSimpleBase):
         }
     }
 
+    @pytest.mark.timeout(300)
     def test_two_clusters_without_intersections(self, query_tracker, yql_agent):
         self._test_simple_query("""
             insert into primary.`//tmp/t_0` select 123 as xyz;
@@ -2246,6 +2606,7 @@ class TestCrossClusterQueriesYql(TestQueriesYqlSimpleBase):
             select * from remote_0.`//tmp/t_1`;
         """, [[{'xyz': 123}], [{'abc': 'BlaBla'}]])
 
+    @pytest.mark.timeout(300)
     def test_two_clusters_intersect(self, query_tracker, yql_agent):
         attributes = {"schema": [{"name": "a", "type": "int64"}, {"name": "b", "type": "string"}]}
         create("table", "//tmp/t", attributes=attributes)
@@ -2268,6 +2629,7 @@ class TestCrossClusterQueriesYql(TestQueriesYqlSimpleBase):
             select * from remote_0.`//tmp/t`
         """, rows)
 
+    @pytest.mark.timeout(300)
     def test_two_clusters_cross_join(self, query_tracker, yql_agent):
         self._test_simple_query("""
             insert into primary.`//tmp/t0` select 456 as uvw;

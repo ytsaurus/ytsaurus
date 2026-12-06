@@ -18,9 +18,10 @@ add_executable(data_node)
 target_link_libraries(data_node PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   yt-yt-core
   ytserver
+  lib-nbd-chunk
   yt-server-node
   yt-library-program
   yt-yt-ytlib

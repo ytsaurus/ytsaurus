@@ -2,11 +2,14 @@ PY3_LIBRARY()
 
 TEST_SRCS(
     test_allocations.py
+    test_artifact_cache.py
+    test_data_node_block_cache.py
     test_disk_quota.py
     test_dynamic_cpu_reclaim.py
     test_gpu_layers.py
     test_heartbeats_to_ca.py
     test_io_engine.py
+    test_io_throughput_meter.py
     test_node_orchid.py
     test_job_proxy.py
     test_job_proxy_log_manager.py
@@ -25,6 +28,7 @@ TEST_SRCS(
 
 PEERDIR(
     contrib/python/httpx
+    yt/yt/library/ytprof/proto
 )
 
 END()

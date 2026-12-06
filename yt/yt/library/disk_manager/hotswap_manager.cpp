@@ -12,7 +12,7 @@
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/ypath_service.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 namespace NYT::NDiskManager {
 
@@ -45,7 +45,9 @@ public:
         , DiskManagerProxy_(CreateDiskManagerProxy(config->DiskManagerProxy))
         , DiskInfoProvider_(CreateDiskInfoProvider(
             DiskManagerProxy_,
-            config->DiskInfoProvider))
+            config->DiskInfoProvider,
+            config->DiskScope))
+        , DiskScope_(config->DiskScope)
     {
         CheckerExecutor_->Start();
     }
@@ -79,8 +81,9 @@ private:
     const NYTree::IYPathServicePtr OrchidService_;
     const IDiskManagerProxyPtr DiskManagerProxy_;
     const IDiskInfoProviderPtr DiskInfoProvider_;
+    const TDiskScopeConfigPtr DiskScope_;
 
-    NThreading::TAtomicObject<TError> DiskIdsMismatchedAlert_;
+    TAtomicObject<TError> DiskIdsMismatchedAlert_;
     THashSet<std::string> OldDiskIds_;
 
     void BuildOrchid(IYsonConsumer* consumer)
@@ -99,55 +102,63 @@ private:
 
         // Fast path.
         if (!diskInfosOrError.IsOK()) {
-            YT_LOG_EVENT(
+            YT_TLOG_EVENT(
                 Logger,
                 diskInfosOrError.FindMatching(NRpc::EErrorCode::NoSuchService) ? NLogging::ELogLevel::Trace : NLogging::ELogLevel::Info,
-                diskInfosOrError,
-                "Failed to list disk infos");
+                "Failed to list disk infos")
+                .With(diskInfosOrError);
             return;
         }
 
         auto oldDiskIds = OldDiskIds_;
 
+        const bool hasDiskScope = static_cast<bool>(DiskScope_);
+
         THashSet<std::string> diskIds;
         THashSet<std::string> aliveDiskIds;
-        THashSet<std::string> configDiskIds;
 
         const auto& diskInfos = diskInfosOrError.Value();
         for (const auto& diskInfo : diskInfos) {
-            if (diskInfo.State == EDiskState::OK) {
+            if (diskInfo.State != EDiskState::OK) {
+                continue;
+            }
+
+            diskIds.insert(diskInfo.DiskId);
+            if (DiskInfoProvider_->IsDiskInScope(diskInfo)) {
                 aliveDiskIds.insert(diskInfo.DiskId);
-                diskIds.insert(diskInfo.DiskId);
             }
         }
 
-        for (const auto& diskId : DiskInfoProvider_->GetConfigDiskIds()) {
-            configDiskIds.insert(diskId);
-        }
+        const auto& configDiskIds = hasDiskScope
+            ? DiskScope_->DiskIds
+            : DiskInfoProvider_->GetConfigDiskIds();
 
-        auto checkDisks = [] (const THashSet<std::string>& oldDiskIds, const THashSet<std::string>& newDiskIds) {
-            for (const auto& newDiskId : newDiskIds) {
-                if (!oldDiskIds.contains(newDiskId)) {
-                    return false;
-                }
-            }
+        // Compare disk sets if a scope is configured or both the configured
+        // and previous runtime snapshots are non-empty.
+        // In scoped mode, report a mismatch if disks appear in the scope
+        // but their IDs are missing from the configured snapshot.
+        const bool shouldCheckDiskSets = hasDiskScope || (!oldDiskIds.empty() && !configDiskIds.empty());
 
-            return true;
-        };
+        // Skip runtime-change detection until a non-empty disk snapshot has been observed.
+        const bool runtimeDiskSetChanged = !oldDiskIds.empty() && oldDiskIds != aliveDiskIds;
 
-        if (!oldDiskIds.empty() && !configDiskIds.empty()) {
-            if (!checkDisks(oldDiskIds, aliveDiskIds) ||
-                !checkDisks(aliveDiskIds, oldDiskIds) ||
-                !checkDisks(configDiskIds, diskIds) ||
-                !checkDisks(diskIds, configDiskIds))
-            {
-                YT_LOG_WARNING("Mismatching disk ids found");
-                DiskIdsMismatchedAlert_.Store(TError(NDiskManager::EErrorCode::DiskIdsMismatched, "Disk ids mismatched")
-                    << TErrorAttribute("config_disk_ids", std::vector(configDiskIds.begin(), configDiskIds.end()))
-                    << TErrorAttribute("disk_ids", std::vector(diskIds.begin(), diskIds.end()))
-                    << TErrorAttribute("previous_alive_disk_ids", std::vector(oldDiskIds.begin(), oldDiskIds.end()))
-                    << TErrorAttribute("alive_disk_ids", std::vector(aliveDiskIds.begin(), aliveDiskIds.end())));
-            }
+        const bool configDiskSetMismatched = configDiskIds != aliveDiskIds;
+
+        if (shouldCheckDiskSets && (runtimeDiskSetChanged || configDiskSetMismatched)) {
+            YT_TLOG_WARNING("Mismatching disk ids found")
+                .With("RuntimeDiskSetChanged", runtimeDiskSetChanged)
+                .With("ConfigDiskSetMismatched", configDiskSetMismatched);
+            DiskIdsMismatchedAlert_.Store(TError(NDiskManager::EErrorCode::DiskIdsMismatched, "Disk ids mismatched")
+                .With("config_disk_ids", std::vector(configDiskIds.begin(), configDiskIds.end()))
+                .With("disk_ids", std::vector(diskIds.begin(), diskIds.end()))
+                .With("previous_alive_disk_ids", std::vector(oldDiskIds.begin(), oldDiskIds.end()))
+                .With("alive_disk_ids", std::vector(aliveDiskIds.begin(), aliveDiskIds.end()))
+                .With("disk_scope_enabled", hasDiskScope)
+                .With("scoped_disk_fs_labels", hasDiskScope
+                    ? std::vector(DiskScope_->FsLabels.begin(), DiskScope_->FsLabels.end())
+                    : std::vector<std::string>())
+                .With("runtime_disk_set_changed", runtimeDiskSetChanged)
+                .With("config_disk_set_mismatched", configDiskSetMismatched));
         }
 
         OldDiskIds_ = std::move(aliveDiskIds);

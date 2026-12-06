@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import datetime
+from datetime import date, datetime, timedelta
 import logging
 import functools
 import itertools
@@ -15,14 +15,16 @@ from sqlglot.optimizer.annotate_types import TypeAnnotator
 from sqlglot.optimizer.scope import find_all_in_scope, walk_in_scope
 from sqlglot.schema import ensure_schema
 
+
 if t.TYPE_CHECKING:
+    from dateutil.relativedelta import relativedelta
     from sqlglot.dialects.dialect import DialectType
+    from typing_extensions import TypeIs
 
-    DateRange = t.Tuple[datetime.date, datetime.date]
+    DateRange = tuple[date, date]
     DateTruncBinaryTransform = t.Callable[
-        [exp.Expression, datetime.date, str, Dialect, exp.DataType], t.Optional[exp.Expression]
+        [exp.Expr, date, str, Dialect, exp.DataType], t.Optional[exp.Expr]
     ]
-
 
 logger = logging.getLogger("sqlglot")
 
@@ -40,7 +42,7 @@ SIMPLIFIABLE = (
 
 
 def simplify(
-    expression: exp.Expression,
+    expression: exp.Expr,
     constant_propagation: bool = False,
     coalesce_simplification: bool = False,
     dialect: DialectType = None,
@@ -61,7 +63,7 @@ def simplify(
             This rule tries to remove coalesce functions, which can be useful in certain analyses but
             can leave the query more verbose.
     Returns:
-        sqlglot.Expression: simplified expression
+        sqlglot.Expr: simplified expression
     """
     return Simplifier(dialect=dialect).simplify(
         expression,
@@ -78,9 +80,9 @@ def catch(*exceptions):
     """Decorator that ignores a simplification function if any of `exceptions` are raised"""
 
     def decorator(func):
-        def wrapped(expression, *args, **kwargs):
+        def wrapped(self, expression, *args, **kwargs):
             try:
-                return func(expression, *args, **kwargs)
+                return func(self, expression, *args, **kwargs)
             except exceptions:
                 return expression
 
@@ -91,8 +93,8 @@ def catch(*exceptions):
 
 def annotate_types_on_change(func):
     @wraps(func)
-    def _func(self, expression: exp.Expression, *args, **kwargs) -> t.Optional[exp.Expression]:
-        new_expression = func(self, expression, *args, **kwargs)
+    def _func(self, expression: exp.Expr, *args, **kwargs) -> exp.Expr | None:
+        new_expression: exp.Expr | None = func(self, expression, *args, **kwargs)
 
         if new_expression is None:
             return new_expression
@@ -115,7 +117,7 @@ def annotate_types_on_change(func):
     return _func
 
 
-def flatten(expression):
+def flatten(expression: exp.Expr) -> exp.Expr:
     """
     A AND (B AND C) -> A AND B AND C
     A OR (B OR C) -> A OR B OR C
@@ -128,7 +130,7 @@ def flatten(expression):
     return expression
 
 
-def simplify_parens(expression: exp.Expression, dialect: DialectType) -> exp.Expression:
+def simplify_parens(expression: exp.Expr, dialect: DialectType) -> exp.Expr:
     if not isinstance(expression, exp.Paren):
         return expression
 
@@ -149,17 +151,20 @@ def simplify_parens(expression: exp.Expression, dialect: DialectType) -> exp.Exp
     ):
         return expression
 
+    if isinstance(this, (exp.Predicate, exp.Not)):
+        if (
+            parent_is_predicate
+            # unary operators that bind tighter than the predicate, unlike NOT
+            or isinstance(parent, (exp.Neg, exp.BitwiseNot))
+            or (isinstance(parent, exp.Binary) and not isinstance(parent, exp.Connector))
+        ):
+            return expression
+        return this
+
     if (
         not isinstance(parent, (exp.Condition, exp.Binary))
         or isinstance(parent, exp.Paren)
-        or (
-            not isinstance(this, exp.Binary)
-            and not (isinstance(this, (exp.Not, exp.Is)) and parent_is_predicate)
-        )
-        or (
-            isinstance(this, exp.Predicate)
-            and not (parent_is_predicate or isinstance(parent, exp.Neg))
-        )
+        or not isinstance(this, exp.Binary)
         or (isinstance(this, exp.Add) and isinstance(parent, exp.Add))
         or (isinstance(this, exp.Mul) and isinstance(parent, exp.Mul))
         or (isinstance(this, exp.Mul) and isinstance(parent, (exp.Add, exp.Sub)))
@@ -191,7 +196,13 @@ def propagate_constants(expression, root=True):
 
                 # TODO: create a helper that can be used to detect nested literal expressions such
                 # as CAST(123456 AS BIGINT), since we usually want to treat those as literals too
-                if isinstance(l, exp.Column) and isinstance(r, exp.Literal):
+                # Substituting the constant is only an identity when the column can't be NULL:
+                # for a NULL x, `x = 1 AND x + 1 = 0` is NULL, not FALSE
+                if (
+                    isinstance(l, exp.Column)
+                    and isinstance(r, exp.Literal)
+                    and l.meta_get("nonnull") is True
+                ):
                     constant_mapping[l] = (id(l), r)
 
         if constant_mapping:
@@ -208,23 +219,24 @@ def propagate_constants(expression, root=True):
     return expression
 
 
-def _is_number(expression: exp.Expression) -> bool:
+def _is_number(expression: exp.Expr) -> bool:
     return expression.is_number
 
 
-def _is_interval(expression: exp.Expression) -> bool:
+def _is_interval(expression: exp.Expr) -> bool:
     return isinstance(expression, exp.Interval) and extract_interval(expression) is not None
 
 
-def _is_nonnull_constant(expression: exp.Expression) -> bool:
+def _is_nonnull_constant(expression: exp.Expr) -> bool:
     return isinstance(expression, exp.NONNULL_CONSTANTS) or _is_date_literal(expression)
 
 
-def _is_constant(expression: exp.Expression) -> bool:
-    return isinstance(expression, exp.CONSTANTS) or _is_date_literal(expression)
+def _is_constant(expression: exp.Expr) -> bool:
+    expr = expression.this if isinstance(expression, exp.Neg) else expression
+    return isinstance(expr, exp.CONSTANTS) or _is_date_literal(expr)
 
 
-def _datetrunc_range(date: datetime.date, unit: str, dialect: Dialect) -> t.Optional[DateRange]:
+def _datetrunc_range(date: date, unit: str, dialect: Dialect) -> DateRange | None:
     """
     Get the date range for a DATE_TRUNC equality comparison:
 
@@ -233,7 +245,7 @@ def _datetrunc_range(date: datetime.date, unit: str, dialect: Dialect) -> t.Opti
     Returns:
         tuple of [min, max) or None if a value can never be equal to `date` for `unit`
     """
-    floor = date_floor(date, unit, dialect)
+    floor = datetime_floor(date, unit, dialect)
 
     if date != floor:
         # This will always be False, except for NULL values.
@@ -243,8 +255,8 @@ def _datetrunc_range(date: datetime.date, unit: str, dialect: Dialect) -> t.Opti
 
 
 def _datetrunc_eq_expression(
-    left: exp.Expression, drange: DateRange, target_type: t.Optional[exp.DataType]
-) -> exp.Expression:
+    left: exp.Expr, drange: DateRange, target_type: exp.DataType | None
+) -> exp.Expr:
     """Get the logical expression for a date range"""
     return exp.and_(
         left >= date_literal(drange[0], target_type),
@@ -254,12 +266,12 @@ def _datetrunc_eq_expression(
 
 
 def _datetrunc_eq(
-    left: exp.Expression,
-    date: datetime.date,
+    left: exp.Expr,
+    date: date,
     unit: str,
     dialect: Dialect,
-    target_type: t.Optional[exp.DataType],
-) -> t.Optional[exp.Expression]:
+    target_type: exp.DataType | None,
+) -> exp.Expr | None:
     drange = _datetrunc_range(date, unit, dialect)
     if not drange:
         return None
@@ -268,51 +280,79 @@ def _datetrunc_eq(
 
 
 def _datetrunc_neq(
-    left: exp.Expression,
-    date: datetime.date,
+    left: exp.Expr,
+    date: date,
     unit: str,
     dialect: Dialect,
-    target_type: t.Optional[exp.DataType],
-) -> t.Optional[exp.Expression]:
+    target_type: exp.DataType | None,
+) -> exp.Expr | None:
     drange = _datetrunc_range(date, unit, dialect)
     if not drange:
         return None
 
-    return exp.and_(
+    return exp.or_(
         left < date_literal(drange[0], target_type),
         left >= date_literal(drange[1], target_type),
         copy=False,
     )
 
 
-def always_true(expression):
+def _parenthesize_nested_connector(expression: exp.Expr, parent: exp.Expr | None) -> exp.Expr:
+    """
+    The generator flattens nested connectors and relies on Paren nodes for grouping.
+    Operator precedence varies across dialects, so wrap unless the parent is the same
+    connector type, in which case flattening is safe by associativity.
+    """
+    if isinstance(expression, exp.Connector) and (
+        isinstance(parent, exp.Not)
+        or (isinstance(parent, exp.Connector) and type(parent) is not type(expression))
+    ):
+        return exp.paren(expression, copy=False)
+
+    return expression
+
+
+def always_true(expression: object) -> bool:
     return (isinstance(expression, exp.Boolean) and expression.this) or (
         isinstance(expression, exp.Literal) and expression.is_number and not is_zero(expression)
     )
 
 
-def always_false(expression):
+def always_false(expression: object) -> bool:
     return is_false(expression) or is_null(expression) or is_zero(expression)
 
 
-def is_zero(expression):
+def is_zero(expression: object) -> bool:
     return isinstance(expression, exp.Literal) and expression.to_py() == 0
 
 
-def is_complement(a, b):
+def is_complement(a: object, b: object) -> bool:
     return isinstance(b, exp.Not) and b.this == a
 
 
-def is_false(a: exp.Expression) -> bool:
+def is_false(a: object) -> bool:
     return type(a) is exp.Boolean and not a.this
 
 
-def is_null(a: exp.Expression) -> bool:
+def is_null(a: object) -> bool:
     return type(a) is exp.Null
 
 
-def eval_boolean(expression, a, b):
+class SupportsComparison(t.Protocol):
+    """Protocol for expressions or values that can be compared using <, <=, >, >=."""
+
+    def __lt__(self, other: t.Any) -> bool: ...
+    def __le__(self, other: t.Any) -> bool: ...
+    def __gt__(self, other: t.Any) -> bool: ...
+    def __ge__(self, other: t.Any) -> bool: ...
+
+
+def eval_boolean(
+    expression: object, a: SupportsComparison, b: SupportsComparison
+) -> exp.Boolean | None:
     if isinstance(expression, (exp.EQ, exp.Is)):
+        if isinstance(expression, exp.Is) and expression.args.get("negate"):
+            return boolean_literal(a != b)
         return boolean_literal(a == b)
     if isinstance(expression, exp.NEQ):
         return boolean_literal(a != b)
@@ -327,43 +367,45 @@ def eval_boolean(expression, a, b):
     return None
 
 
-def cast_as_date(value: t.Any) -> t.Optional[datetime.date]:
-    if isinstance(value, datetime.datetime):
+def cast_as_date(value: datetime | date | str) -> date | None:
+    if isinstance(value, datetime):
         return value.date()
-    if isinstance(value, datetime.date):
+    if isinstance(value, date):
         return value
     try:
-        return datetime.datetime.fromisoformat(value).date()
+        return datetime.fromisoformat(value).date()
     except ValueError:
         return None
 
 
-def cast_as_datetime(value: t.Any) -> t.Optional[datetime.datetime]:
-    if isinstance(value, datetime.datetime):
+def cast_as_datetime(
+    value: datetime | date | str,
+) -> datetime | None:
+    if isinstance(value, datetime):
         return value
-    if isinstance(value, datetime.date):
-        return datetime.datetime(year=value.year, month=value.month, day=value.day)
+    if isinstance(value, date):
+        return datetime(year=value.year, month=value.month, day=value.day)
     try:
-        return datetime.datetime.fromisoformat(value)
+        return datetime.fromisoformat(value)
     except ValueError:
         return None
 
 
-def cast_value(value: t.Any, to: exp.DataType) -> t.Optional[t.Union[datetime.date, datetime.date]]:
+def cast_value(value: datetime | date | str, to: exp.DataType) -> date | None:
     if not value:
         return None
-    if to.is_type(exp.DataType.Type.DATE):
+    if to.is_type(exp.DType.DATE):
         return cast_as_date(value)
     if to.is_type(*exp.DataType.TEMPORAL_TYPES):
         return cast_as_datetime(value)
     return None
 
 
-def extract_date(cast: exp.Expression) -> t.Optional[t.Union[datetime.date, datetime.date]]:
+def extract_date(cast: exp.Expr) -> date | None:
     if isinstance(cast, exp.Cast):
         to = cast.to
     elif isinstance(cast, exp.TsOrDsToDate) and not cast.args.get("format"):
-        to = exp.DataType.build(exp.DataType.Type.DATE)
+        to = exp.DType.DATE.into_expr()
     else:
         return None
 
@@ -376,11 +418,11 @@ def extract_date(cast: exp.Expression) -> t.Optional[t.Union[datetime.date, date
     return cast_value(value, to)
 
 
-def _is_date_literal(expression: exp.Expression) -> bool:
+def _is_date_literal(expression: exp.Expr) -> bool:
     return extract_date(expression) is not None
 
 
-def extract_interval(expression):
+def extract_interval(expression: exp.Expr) -> relativedelta | None:
     try:
         n = int(expression.this.to_py())
         unit = expression.text("unit").lower()
@@ -389,7 +431,27 @@ def extract_interval(expression):
         return None
 
 
-def extract_type(*expressions):
+def _is_exact_interval_move(op: exp.Expr, literal: exp.Expr, interval: exp.Interval) -> bool:
+    delta = extract_interval(interval)
+    value = extract_date(literal)
+
+    if delta is None or value is None:
+        return False
+
+    if not (delta.months or delta.years):
+        return True
+
+    if isinstance(op, (exp.Sub, exp.DateSub, exp.DatetimeSub)):
+        delta = -delta
+
+    moved = value - delta
+
+    # Exact iff `moved` is the only x with x + delta = value: it must map back onto `value`, and the
+    # next day must not, since clamping folds the last days of a longer month onto the same date
+    return moved + delta == value and moved + timedelta(days=1) + delta != value
+
+
+def extract_type(*expressions: exp.Expr):
     target_type = None
     for expression in expressions:
         target_type = expression.to if isinstance(expression, exp.Cast) else expression.type
@@ -399,18 +461,14 @@ def extract_type(*expressions):
     return target_type
 
 
-def date_literal(date, target_type=None):
+def date_literal(date: object, target_type=None) -> exp.Expr:
     if not target_type or not target_type.is_type(*exp.DataType.TEMPORAL_TYPES):
-        target_type = (
-            exp.DataType.Type.DATETIME
-            if isinstance(date, datetime.datetime)
-            else exp.DataType.Type.DATE
-        )
+        target_type = exp.DType.DATETIME if isinstance(date, datetime) else exp.DType.DATE
 
     return exp.cast(exp.Literal.string(date), target_type)
 
 
-def interval(unit: str, n: int = 1):
+def interval(unit: str, n: int = 1) -> relativedelta:
     from dateutil.relativedelta import relativedelta
 
     if unit == "year":
@@ -429,35 +487,69 @@ def interval(unit: str, n: int = 1):
         return relativedelta(minutes=1 * n)
     if unit == "second":
         return relativedelta(seconds=1 * n)
+    if unit == "millisecond":
+        return relativedelta(microseconds=1000 * n)
+    if unit == "microsecond":
+        return relativedelta(microseconds=1 * n)
 
     raise UnsupportedUnit(f"Unsupported unit: {unit}")
 
 
-def date_floor(d: datetime.date, unit: str, dialect: Dialect) -> datetime.date:
+def datetime_floor(d: date, unit: str, dialect: Dialect) -> date:
+    # Truncate sub-day units — only valid for datetime inputs
+    if isinstance(d, datetime):
+        if unit == "hour":
+            return d.replace(minute=0, second=0, microsecond=0)
+        elif unit == "minute":
+            return d.replace(second=0, microsecond=0)
+        elif unit == "second":
+            return d.replace(microsecond=0)
+        elif unit == "millisecond":
+            return d.replace(microsecond=(d.microsecond // 1000) * 1000)
+        elif unit == "microsecond":
+            return d
+
+    # Truncate date-level units, shared for both date and datetime
     if unit == "year":
-        return d.replace(month=1, day=1)
-    if unit == "quarter":
+        result: date = d.replace(month=1, day=1)
+    elif unit == "quarter":
         if d.month <= 3:
-            return d.replace(month=1, day=1)
+            result = d.replace(month=1, day=1)
         elif d.month <= 6:
-            return d.replace(month=4, day=1)
+            result = d.replace(month=4, day=1)
         elif d.month <= 9:
-            return d.replace(month=7, day=1)
+            result = d.replace(month=7, day=1)
         else:
-            return d.replace(month=10, day=1)
-    if unit == "month":
-        return d.replace(month=d.month, day=1)
-    if unit == "week":
-        # Assuming week starts on Monday (0) and ends on Sunday (6)
-        return d - datetime.timedelta(days=d.weekday() - dialect.WEEK_OFFSET)
-    if unit == "day":
-        return d
+            result = d.replace(month=10, day=1)
+    elif unit == "month":
+        result = d.replace(month=d.month, day=1)
+    elif unit == "week":
+        # Week truncation respects dialect.WEEK_OFFSET (0=Monday, -1=Sunday)
+        result = d - timedelta(days=(d.weekday() - dialect.WEEK_OFFSET) % 7)
+    elif unit == "day":
+        result = d
+    else:
+        raise UnsupportedUnit(f"Unsupported unit: {unit}")
 
-    raise UnsupportedUnit(f"Unsupported unit: {unit}")
+    # For datetime inputs, zero out the time component after date-level truncation
+    if isinstance(result, datetime):
+        return result.replace(hour=0, minute=0, second=0, microsecond=0)
+    return result
 
 
-def date_ceil(d: datetime.date, unit: str, dialect: Dialect) -> datetime.date:
-    floor = date_floor(d, unit, dialect)
+def _trunc_unit(unit: exp.Expr, dialect: Dialect) -> str:
+    if isinstance(unit, exp.WeekStart):
+        from sqlglot.dialects.dialect import WEEK_START_DAY_TO_DOW, week_offset_to_dow
+
+        if WEEK_START_DAY_TO_DOW.get(unit.name.upper()) != week_offset_to_dow(dialect.WEEK_OFFSET):
+            raise UnsupportedUnit(f"Unsupported unit: {unit}")
+        return "week"
+
+    return unit.name.lower()
+
+
+def date_ceil(d: date, unit: str, dialect: Dialect) -> date:
+    floor = datetime_floor(d, unit, dialect)
 
     if floor == d:
         return d
@@ -465,7 +557,7 @@ def date_ceil(d: datetime.date, unit: str, dialect: Dialect) -> datetime.date:
     return floor + interval(unit)
 
 
-def boolean_literal(condition):
+def boolean_literal(condition: bool | exp.Predicate) -> exp.Boolean:
     return exp.true() if condition else exp.false()
 
 
@@ -479,12 +571,12 @@ class Simplifier:
         )
 
     # Value ranges for byte-sized signed/unsigned integers
-    TINYINT_MIN = -128
-    TINYINT_MAX = 127
-    UTINYINT_MIN = 0
-    UTINYINT_MAX = 255
+    TINYINT_MIN: t.ClassVar = -128
+    TINYINT_MAX: t.ClassVar = 127
+    UTINYINT_MIN: t.ClassVar = 0
+    UTINYINT_MAX: t.ClassVar = 255
 
-    COMPLEMENT_COMPARISONS = {
+    COMPLEMENT_COMPARISONS: t.ClassVar = {
         exp.LT: exp.GTE,
         exp.GT: exp.LTE,
         exp.LTE: exp.GT,
@@ -493,15 +585,15 @@ class Simplifier:
         exp.NEQ: exp.EQ,
     }
 
-    COMPLEMENT_SUBQUERY_PREDICATES = {
+    COMPLEMENT_SUBQUERY_PREDICATES: t.ClassVar = {
         exp.All: exp.Any,
         exp.Any: exp.All,
     }
 
-    LT_LTE = (exp.LT, exp.LTE)
-    GT_GTE = (exp.GT, exp.GTE)
+    LT_LTE: t.ClassVar = (exp.LT, exp.LTE)
+    GT_GTE: t.ClassVar = (exp.GT, exp.GTE)
 
-    COMPARISONS = (
+    COMPARISONS: t.ClassVar = (
         *LT_LTE,
         *GT_GTE,
         exp.EQ,
@@ -509,71 +601,70 @@ class Simplifier:
         exp.Is,
     )
 
-    INVERSE_COMPARISONS: t.Dict[t.Type[exp.Expression], t.Type[exp.Expression]] = {
+    # Operand types that allow a connector pair to combine in _flat_simplify: constants
+    # (matched by the is_false/is_null/is_zero/always_true checks) and comparisons.
+    CONNECTOR_COMBINABLE: t.ClassVar = (exp.Boolean, exp.Literal, exp.Null, *COMPARISONS)
+
+    INVERSE_COMPARISONS: t.ClassVar[dict[type[exp.Expr], type[exp.Expr]]] = {
         exp.LT: exp.GT,
         exp.GT: exp.LT,
         exp.LTE: exp.GTE,
         exp.GTE: exp.LTE,
     }
 
-    NONDETERMINISTIC = (exp.Rand, exp.Randn)
-    AND_OR = (exp.And, exp.Or)
+    NONDETERMINISTIC: t.ClassVar = (exp.Rand, exp.Randn)
+    AND_OR: t.ClassVar = (exp.And, exp.Or)
 
-    INVERSE_DATE_OPS: t.Dict[t.Type[exp.Expression], t.Type[exp.Expression]] = {
+    INVERSE_DATE_OPS: t.ClassVar[dict[type[exp.Expr], type[exp.Expr]]] = {
         exp.DateAdd: exp.Sub,
         exp.DateSub: exp.Add,
         exp.DatetimeAdd: exp.Sub,
         exp.DatetimeSub: exp.Add,
     }
 
-    INVERSE_OPS: t.Dict[t.Type[exp.Expression], t.Type[exp.Expression]] = {
+    INVERSE_OPS: t.ClassVar[dict[type[exp.Expr], type[exp.Expr]]] = {
         **INVERSE_DATE_OPS,
         exp.Add: exp.Sub,
         exp.Sub: exp.Add,
     }
 
-    NULL_OK = (exp.NullSafeEQ, exp.NullSafeNEQ, exp.PropertyEQ)
+    NULL_OK: t.ClassVar = (exp.NullSafeEQ, exp.NullSafeNEQ, exp.PropertyEQ)
 
-    CONCATS = (exp.Concat, exp.DPipe)
+    CONCATS: t.ClassVar = (exp.Concat, exp.DPipe)
 
-    DATETRUNC_BINARY_COMPARISONS: t.Dict[t.Type[exp.Expression], DateTruncBinaryTransform] = {
-        exp.LT: lambda l, dt, u, d, t: l
-        < date_literal(dt if dt == date_floor(dt, u, d) else date_floor(dt, u, d) + interval(u), t),
-        exp.GT: lambda l, dt, u, d, t: l >= date_literal(date_floor(dt, u, d) + interval(u), t),
-        exp.LTE: lambda l, dt, u, d, t: l < date_literal(date_floor(dt, u, d) + interval(u), t),
+    DATETRUNC_BINARY_COMPARISONS: t.ClassVar[dict[type[exp.Expr], DateTruncBinaryTransform]] = {
+        exp.LT: lambda l, dt, u, d, t: (
+            l
+            < date_literal(
+                dt if dt == datetime_floor(dt, u, d) else datetime_floor(dt, u, d) + interval(u),
+                t,
+            )
+        ),
+        exp.GT: lambda l, dt, u, d, t: l >= date_literal(datetime_floor(dt, u, d) + interval(u), t),
+        exp.LTE: lambda l, dt, u, d, t: l < date_literal(datetime_floor(dt, u, d) + interval(u), t),
         exp.GTE: lambda l, dt, u, d, t: l >= date_literal(date_ceil(dt, u, d), t),
         exp.EQ: _datetrunc_eq,
         exp.NEQ: _datetrunc_neq,
     }
 
-    DATETRUNC_COMPARISONS = {exp.In, *DATETRUNC_BINARY_COMPARISONS}
-    DATETRUNCS = (exp.DateTrunc, exp.TimestampTrunc)
+    DATETRUNC_COMPARISONS: t.ClassVar = {exp.In, *DATETRUNC_BINARY_COMPARISONS}
+    DATETRUNCS: t.ClassVar = (exp.DateTrunc, exp.TimestampTrunc)
 
-    SAFE_CONNECTOR_ELIMINATION_RESULT = (exp.Connector, exp.Boolean)
-
-    # CROSS joins result in an empty table if the right table is empty.
-    # So we can only simplify certain types of joins to CROSS.
-    # Or in other words, LEFT JOIN x ON TRUE != CROSS JOIN x
-    JOINS = {
-        ("", ""),
-        ("", "INNER"),
-        ("RIGHT", ""),
-        ("RIGHT", "OUTER"),
-    }
+    SAFE_CONNECTOR_ELIMINATION_RESULT: t.ClassVar = (exp.Connector, exp.Boolean)
 
     def simplify(
         self,
-        expression: exp.Expression,
+        expression: exp.Expr,
         constant_propagation: bool = False,
         coalesce_simplification: bool = False,
-    ):
-        wheres = []
-        joins = []
+    ) -> exp.Expr:
+        wheres: list[exp.Where] = []
+        joins: list[exp.Join] = []
 
         for node in expression.walk(
-            prune=lambda n: bool(isinstance(n, exp.Condition) or n.meta.get(FINAL))
+            prune=lambda n: bool(isinstance(n, exp.Condition) or n.meta_get(FINAL))
         ):
-            if node.meta.get(FINAL):
+            if node.meta_get(FINAL):
                 continue
 
             # group by expressions cannot be simplified, for example
@@ -601,7 +692,8 @@ class Simplifier:
 
             if isinstance(node, exp.Condition):
                 simplified = while_changing(
-                    node, lambda e: self._simplify(e, constant_propagation, coalesce_simplification)
+                    t.cast(exp.Expr, node),
+                    lambda e: self._simplify(e, constant_propagation, coalesce_simplification),
                 )
 
                 if node is expression:
@@ -616,14 +708,19 @@ class Simplifier:
                 joins.append(node)
 
         for where in wheres:
-            if always_true(where.this):
+            if always_true(where.this) and not isinstance(where.parent, exp.Filter):
                 where.pop()
         for join in joins:
+            # Only an inner join can become a CROSS JOIN: a cross join is empty as soon as either
+            # side is empty, whereas an outer join keeps the rows of its outer side and pads them
+            # with NULLs (`x LEFT JOIN y ON TRUE` returns x's rows when y is empty, `x RIGHT JOIN y
+            # ON TRUE` returns y's rows when x is empty).
             if (
                 always_true(join.args.get("on"))
                 and not join.args.get("using")
                 and not join.args.get("method")
-                and (join.side, join.kind) in self.JOINS
+                and not join.side
+                and join.kind in ("", "INNER")
             ):
                 join.args["on"].pop()
                 join.set("side", None)
@@ -632,7 +729,7 @@ class Simplifier:
         return expression
 
     def _simplify(
-        self, expression: exp.Expression, constant_propagation: bool, coalesce_simplification: bool
+        self, expression: exp.Expr, constant_propagation: bool, coalesce_simplification: bool
     ):
         pre_transformation_stack = [expression]
         post_transformation_stack = []
@@ -661,11 +758,8 @@ class Simplifier:
             if node is not original:
                 original.replace(node)
 
-            for n in node.iter_expressions(reverse=True):
-                if n.meta.get(FINAL):
-                    raise
             pre_transformation_stack.extend(
-                n for n in node.iter_expressions(reverse=True) if not n.meta.get(FINAL)
+                n for n in node.iter_expressions(reverse=True) if not n.meta_get(FINAL)
             )
             post_transformation_stack.append((node, parent))
 
@@ -674,9 +768,16 @@ class Simplifier:
             root = original is expression
 
             # Resets parent, arg_key, index pointers– this is needed because some of the
-            # previous transformations mutate the AST, leading to an inconsistent state
+            # previous transformations mutate the AST, leading to an inconsistent state.
+            # We only fix pointers instead of calling `set` because the values are unchanged:
+            # actual mutations go through `set`/`replace`, which already invalidate cached
+            # hashes, so clearing them again here would force `while_changing` to rehash
+            # entire subtrees after every (mostly no-op) pass.
             for k, v in tuple(original.args.items()):
-                original.set(k, v)
+                if v is None:
+                    original.args.pop(k)
+                else:
+                    original._set_parent(k, v)
 
             # Post-order transformations
             node = self.simplify_not(original)
@@ -701,7 +802,7 @@ class Simplifier:
         return node
 
     @annotate_types_on_change
-    def rewrite_between(self, expression: exp.Expression) -> exp.Expression:
+    def rewrite_between(self, expression: exp.Expr) -> exp.Expr:
         """Rewrite x between y and z to x >= y AND x <= z.
 
         This is done because comparison simplification is only done on lt/lte/gt/gte.
@@ -721,7 +822,7 @@ class Simplifier:
         return expression
 
     @annotate_types_on_change
-    def simplify_not(self, expression: exp.Expression) -> exp.Expression:
+    def simplify_not(self, expression: exp.Expr) -> exp.Expr:
         """
         Demorgan's Law
         NOT (x OR y) -> NOT x AND NOT y
@@ -730,7 +831,9 @@ class Simplifier:
         if isinstance(expression, exp.Not):
             this = expression.this
             if is_null(this):
-                return exp.and_(exp.null(), exp.true(), copy=False)
+                return _parenthesize_nested_connector(
+                    exp.and_(exp.null(), exp.true(), copy=False), expression.parent
+                )
             if this.__class__ in self.COMPLEMENT_COMPARISONS:
                 right = this.expression
                 complement_subquery_predicate = self.COMPLEMENT_SUBQUERY_PREDICATES.get(
@@ -739,7 +842,10 @@ class Simplifier:
                 if complement_subquery_predicate:
                     right = complement_subquery_predicate(this=right.this)
 
-                return self.COMPLEMENT_COMPARISONS[this.__class__](this=this.this, expression=right)
+                return exp.paren(
+                    self.COMPLEMENT_COMPARISONS[this.__class__](this=this.this, expression=right),
+                    copy=False,
+                )
             if isinstance(this, exp.Paren):
                 condition = this.unnest()
                 if isinstance(condition, exp.And):
@@ -761,22 +867,24 @@ class Simplifier:
                         copy=False,
                     )
                 if is_null(condition):
-                    return exp.and_(exp.null(), exp.true(), copy=False)
+                    return _parenthesize_nested_connector(
+                        exp.and_(exp.null(), exp.true(), copy=False), expression.parent
+                    )
             if always_true(this):
                 return exp.false()
             if is_false(this):
                 return exp.true()
             if isinstance(this, exp.Not) and self.dialect.SAFE_TO_ELIMINATE_DOUBLE_NEGATION:
                 inner = this.this
-                if inner.is_type(exp.DataType.Type.BOOLEAN):
+                if inner.is_type(exp.DType.BOOLEAN):
                     # double negation
                     # NOT NOT x -> x, if x is BOOLEAN type
                     return inner
         return expression
 
     @annotate_types_on_change
-    def simplify_connectors(self, expression, root=True):
-        def _simplify_connectors(expression, left, right):
+    def simplify_connectors(self, expression: exp.Expr, root: bool = True) -> exp.Expr:
+        def _simplify_connectors(expression: exp.Expr, left: exp.Expr, right: exp.Expr):
             if isinstance(expression, exp.And):
                 if is_false(left) or is_false(right):
                     return exp.false()
@@ -822,7 +930,7 @@ class Simplifier:
             #          ~ this is safe to keep because it will eventually be part of another connector
             if not isinstance(
                 expression, self.SAFE_CONNECTOR_ELIMINATION_RESULT
-            ) and not expression.is_type(exp.DataType.Type.BOOLEAN):
+            ) and not expression.is_type(exp.DType.BOOLEAN):
                 while True:
                     if isinstance(original_parent, exp.Connector):
                         break
@@ -835,10 +943,15 @@ class Simplifier:
         return expression
 
     @annotate_types_on_change
-    def _simplify_comparison(self, expression, left, right, or_=False):
+    def _simplify_comparison(
+        self, expression: exp.Expr, left: exp.Expr, right: exp.Expr, or_: bool = False
+    ) -> exp.Expr | None:
         if isinstance(left, self.COMPARISONS) and isinstance(right, self.COMPARISONS):
-            ll, lr = left.args.values()
-            rl, rr = right.args.values()
+            if any(isinstance(e, exp.Is) and e.args.get("negate") for e in (left, right)):
+                return None
+
+            ll, lr = left.this, left.expression
+            rl, rr = right.this, right.expression
 
             largs = {ll, lr}
             rargs = {rl, rr}
@@ -871,35 +984,40 @@ class Simplifier:
                     # python won't compare date and datetime, but many engines will upcast
                     l, r = cast_as_datetime(l), cast_as_datetime(r)
 
+                false = (
+                    exp.false()
+                    if left.meta_get("nonnull") is True and right.meta_get("nonnull") is True
+                    else None
+                )
+
                 for (a, av), (b, bv) in itertools.permutations(((left, l), (right, r))):
                     if isinstance(a, self.LT_LTE) and isinstance(b, self.LT_LTE):
                         return left if (av > bv if or_ else av <= bv) else right
                     if isinstance(a, self.GT_GTE) and isinstance(b, self.GT_GTE):
                         return left if (av < bv if or_ else av >= bv) else right
 
-                    # we can't ever shortcut to true because the column could be null
                     if not or_:
                         if isinstance(a, exp.LT) and isinstance(b, self.GT_GTE):
                             if av <= bv:
-                                return exp.false()
+                                return false
                         elif isinstance(a, exp.GT) and isinstance(b, self.LT_LTE):
                             if av >= bv:
-                                return exp.false()
+                                return false
                         elif isinstance(a, exp.EQ):
                             if isinstance(b, exp.LT):
-                                return exp.false() if av >= bv else a
+                                return false if av >= bv else a
                             if isinstance(b, exp.LTE):
-                                return exp.false() if av > bv else a
+                                return false if av > bv else a
                             if isinstance(b, exp.GT):
-                                return exp.false() if av <= bv else a
+                                return false if av <= bv else a
                             if isinstance(b, exp.GTE):
-                                return exp.false() if av < bv else a
+                                return false if av < bv else a
                             if isinstance(b, exp.NEQ):
-                                return exp.false() if av == bv else a
+                                return false if av == bv else a
         return None
 
     @annotate_types_on_change
-    def remove_complements(self, expression, root=True):
+    def remove_complements(self, expression: object, root: bool = True) -> object:
         """
         Removing complements.
 
@@ -910,13 +1028,13 @@ class Simplifier:
             ops = set(expression.flatten())
             for op in ops:
                 if isinstance(op, exp.Not) and op.this in ops:
-                    if expression.meta.get("nonnull") is True:
+                    if expression.meta_get("nonnull") is True:
                         return exp.false() if isinstance(expression, exp.And) else exp.true()
 
         return expression
 
     @annotate_types_on_change
-    def uniq_sort(self, expression, root=True):
+    def uniq_sort(self, expression: object, root: bool = True) -> object:
         """
         Uniq and sort a connector.
 
@@ -953,16 +1071,16 @@ class Simplifier:
         return expression
 
     @annotate_types_on_change
-    def absorb_and_eliminate(self, expression, root=True):
+    def absorb_and_eliminate(self, expression: object, root: bool = True) -> object:
         """
         absorption:
             A AND (A OR B) -> A
             A OR (A AND B) -> A
-            A AND (NOT A OR B) -> A AND B
-            A OR (NOT A AND B) -> A OR B
+            A AND (NOT A OR B) -> A AND B (only for non-NULL A)
+            A OR (NOT A AND B) -> A OR B (only for non-NULL A)
         elimination:
-            (A AND B) OR (A AND NOT B) -> A
-            (A OR B) AND (A OR NOT B) -> A
+            (A AND B) OR (A AND NOT B) -> A (only for non-NULL B)
+            (A OR B) AND (A OR NOT B) -> A (only for non-NULL B)
         """
         if isinstance(expression, self.AND_OR) and (root or not expression.same_parent):
             kind = exp.Or if isinstance(expression, exp.And) else exp.And
@@ -994,9 +1112,10 @@ class Simplifier:
                     subops[i].append(subset)
 
                 a, b = op.unnest_operands()
-                if isinstance(a, exp.Not):
+
+                if isinstance(a, exp.Not) and a.this.meta_get("nonnull") is True:
                     pairs[frozenset((a.this, b))].append((op, b))
-                if isinstance(b, exp.Not):
+                if isinstance(b, exp.Not) and b.this.meta_get("nonnull") is True:
                     pairs[frozenset((a, b.this))].append((op, a))
 
             for op in ops:
@@ -1006,10 +1125,18 @@ class Simplifier:
                 a, b = op.unnest_operands()
 
                 # Absorb
-                if isinstance(a, exp.Not) and a.this in op_set:
+                if (
+                    isinstance(a, exp.Not)
+                    and a.this in op_set
+                    and a.this.meta_get("nonnull") is True
+                ):
                     a.replace(exp.true() if kind == exp.And else exp.false())
                     continue
-                if isinstance(b, exp.Not) and b.this in op_set:
+                if (
+                    isinstance(b, exp.Not)
+                    and b.this in op_set
+                    and b.this.meta_get("nonnull") is True
+                ):
                     b.replace(exp.true() if kind == exp.And else exp.false())
                     continue
                 superset = set(op.flatten())
@@ -1026,7 +1153,7 @@ class Simplifier:
 
     @annotate_types_on_change
     @catch(ModuleNotFoundError, UnsupportedUnit)
-    def simplify_equality(self, expression: exp.Expression) -> exp.Expression:
+    def simplify_equality(self, expression: exp.Expr) -> exp.Expr:
         """
         Use the subtraction and addition properties of equality to simplify expressions:
 
@@ -1038,6 +1165,12 @@ class Simplifier:
             l     r
             x + 1 = 3
             a   b
+
+        Subtraction is not commutative, so when the variable is the subtrahend the operands
+        can't simply be swapped; the comparison is inverted instead:
+
+            5 - x = 2 becomes x = 3
+            5 - x < 2 becomes x > 3
         """
         if isinstance(expression, self.COMPARISONS):
             l, r = expression.left, expression.right
@@ -1056,8 +1189,8 @@ class Simplifier:
 
             if l.__class__ in self.INVERSE_DATE_OPS:
                 l = t.cast(exp.IntervalOp, l)
-                a = l.this
-                b = l.interval()
+                a: exp.Expr = l.this
+                b: exp.Expr = l.interval()
             else:
                 l = t.cast(exp.Binary, l)
                 a, b = l.left, l.right
@@ -1065,8 +1198,15 @@ class Simplifier:
             if not a_predicate(a) and b_predicate(b):
                 pass
             elif not a_predicate(b) and b_predicate(a):
+                if isinstance(l, exp.Sub):
+                    return self.INVERSE_COMPARISONS.get(expression.__class__, expression.__class__)(
+                        this=b, expression=exp.Sub(this=a, expression=r)
+                    )
                 a, b = b, a
             else:
+                return expression
+
+            if isinstance(b, exp.Interval) and not _is_exact_interval_move(l, r, b):
                 return expression
 
             return expression.__class__(
@@ -1074,15 +1214,18 @@ class Simplifier:
             )
         return expression
 
+    def _is_inverse_date_op(self, expression: exp.Expr) -> TypeIs[exp.IntervalOp]:
+        return type(expression) in self.INVERSE_DATE_OPS
+
     @annotate_types_on_change
-    def simplify_literals(self, expression, root=True):
+    def simplify_literals(self, expression: exp.Expr, root: bool = True) -> exp.Expr:
         if isinstance(expression, exp.Binary) and not isinstance(expression, exp.Connector):
             return self._flat_simplify(expression, self._simplify_binary, root)
 
         if isinstance(expression, exp.Neg) and isinstance(expression.this, exp.Neg):
             return expression.this.this
 
-        if type(expression) in self.INVERSE_DATE_OPS:
+        if self._is_inverse_date_op(expression):
             return (
                 self._simplify_binary(expression, expression.this, expression.interval())
                 or expression
@@ -1090,7 +1233,7 @@ class Simplifier:
 
         return expression
 
-    def _simplify_integer_cast(self, expr: exp.Expression) -> exp.Expression:
+    def _simplify_integer_cast(self, expr: t.Any) -> t.Any:
         if isinstance(expr, exp.Cast) and isinstance(expr.this, exp.Cast):
             this = self._simplify_integer_cast(expr.this)
         else:
@@ -1125,6 +1268,9 @@ class Simplifier:
             else:
                 c = b
                 not_ = False
+
+            if expression.args.get("negate"):
+                not_ = not not_
 
             if is_null(c):
                 if isinstance(a, exp.Literal):
@@ -1185,7 +1331,7 @@ class Simplifier:
         return None
 
     @annotate_types_on_change
-    def simplify_coalesce(self, expression: exp.Expression) -> exp.Expression:
+    def simplify_coalesce(self, expression: exp.Expr) -> exp.Expr:
         # COALESCE(x) -> x
         if (
             isinstance(expression, exp.Coalesce)
@@ -1215,9 +1361,9 @@ class Simplifier:
         if not _is_constant(other):
             return expression
 
-        # Find the first constant arg
+        # Find the first non-NULL constant arg
         for arg_index, arg in enumerate(coalesce.expressions):
-            if _is_constant(arg):
+            if _is_nonnull_constant(arg):
                 break
         else:
             return expression
@@ -1226,21 +1372,21 @@ class Simplifier:
 
         # Remove the COALESCE function. This is an optimization, skipping a simplify iteration,
         # since we already remove COALESCE at the top of this function.
-        coalesce = coalesce if coalesce.expressions else coalesce.this
+        this: exp.Expr = coalesce if coalesce.expressions else coalesce.this
+
+        # The constant takes the COALESCE's side of the comparison
+        substituted = expression.copy()
+        substituted.set("this" if coalesce is expression.left else "expression", arg.copy())
 
         # This expression is more complex than when we started, but it will get simplified further
         return exp.paren(
             exp.or_(
                 exp.and_(
-                    coalesce.is_(exp.null()).not_(copy=False),
+                    this.is_(exp.null()).not_(copy=False),
                     expression.copy(),
                     copy=False,
                 ),
-                exp.and_(
-                    coalesce.is_(exp.null()),
-                    type(expression)(this=arg.copy(), expression=other.copy()),
-                    copy=False,
-                ),
+                exp.and_(this.is_(exp.null()), substituted, copy=False),
                 copy=False,
             ),
             copy=False,
@@ -1259,19 +1405,19 @@ class Simplifier:
             sep_expr, *expressions = expression.expressions
             sep = sep_expr.name
             concat_type = exp.ConcatWs
-            args = {}
         else:
             expressions = expression.expressions
             sep = ""
             concat_type = exp.Concat
-            args = {
-                "safe": expression.args.get("safe"),
-                "coalesce": expression.args.get("coalesce"),
-            }
+
+        args = {
+            "safe": expression.args.get("safe"),
+            "coalesce": expression.args.get("coalesce"),
+        }
 
         new_args = []
         for is_string_group, group in itertools.groupby(
-            expressions or expression.flatten(), lambda e: e.is_string
+            expressions or expression.flatten(unnest=False), lambda e: e.is_string
         ):
             if is_string_group:
                 new_args.append(exp.Literal.string(sep.join(string.name for string in group)))
@@ -1284,7 +1430,7 @@ class Simplifier:
         if concat_type is exp.ConcatWs:
             new_args = [sep_expr] + new_args
         elif isinstance(expression, exp.DPipe):
-            return reduce(lambda x, y: exp.DPipe(this=x, expression=y), new_args)
+            return reduce(lambda x, y: exp.DPipe(this=x, expression=y, safe=args["safe"]), new_args)
 
         return concat_type(expressions=new_args, **args)
 
@@ -1300,22 +1446,27 @@ class Simplifier:
                     cond = cond.replace(this.pop().eq(cond))
 
                 if always_true(cond):
-                    return case.args["true"]
+                    if case.index == 0:
+                        return exp.paren(case.args["true"], copy=False)
+
+                    expression.set("default", case.args["true"])
+                    expression.set("ifs", expression.args["ifs"][: case.index])
+                    break
 
                 if always_false(cond):
                     case.pop()
                     if not expression.args["ifs"]:
-                        return expression.args.get("default") or exp.null()
+                        return exp.paren(expression.args.get("default") or exp.null(), copy=False)
         elif isinstance(expression, exp.If) and not isinstance(expression.parent, exp.Case):
             if always_true(expression.this):
-                return expression.args["true"]
+                return exp.paren(expression.args["true"], copy=False)
             if always_false(expression.this):
-                return expression.args.get("false") or exp.null()
+                return exp.paren(expression.args.get("false") or exp.null(), copy=False)
 
         return expression
 
     @annotate_types_on_change
-    def simplify_startswith(self, expression: exp.Expression) -> exp.Expression:
+    def simplify_startswith(self, expression: exp.Expr) -> exp.Expr:
         """
         Reduces a prefix check to either TRUE or FALSE if both the string and the
         prefix are statically known.
@@ -1334,22 +1485,27 @@ class Simplifier:
 
         return expression
 
-    def _is_datetrunc_predicate(self, left: exp.Expression, right: exp.Expression) -> bool:
+    def _is_datetrunc_predicate(self, left: exp.Expr, right: exp.Expr) -> bool:
         return isinstance(left, self.DATETRUNCS) and _is_date_literal(right)
 
     @annotate_types_on_change
     @catch(ModuleNotFoundError, UnsupportedUnit)
-    def simplify_datetrunc(self, expression: exp.Expression) -> exp.Expression:
+    def simplify_datetrunc(self, expression: exp.Expr) -> exp.Expr:
         """Simplify expressions like `DATE_TRUNC('year', x) >= CAST('2021-01-01' AS DATE)`"""
         comparison = expression.__class__
 
         if isinstance(expression, self.DATETRUNCS):
             this = expression.this
-            trunc_type = extract_type(this)
+            trunc_type = (
+                expression.type
+                if expression.is_type(*exp.DataType.TEMPORAL_TYPES)
+                else extract_type(this)
+            )
             date = extract_date(this)
             if date and expression.unit:
                 return date_literal(
-                    date_floor(date, expression.unit.name.lower(), self.dialect), trunc_type
+                    datetime_floor(date, _trunc_unit(expression.unit, self.dialect), self.dialect),
+                    trunc_type,
                 )
         elif comparison not in self.DATETRUNC_COMPARISONS:
             return expression
@@ -1357,31 +1513,36 @@ class Simplifier:
         if isinstance(expression, exp.Binary):
             l, r = expression.left, expression.right
 
-            if not self._is_datetrunc_predicate(l, r):
+            if not self._is_datetrunc_predicate(l, r) or not isinstance(
+                l, (exp.DateTrunc, exp.TimestampTrunc)
+            ):
                 return expression
 
-            l = t.cast(exp.DateTrunc, l)
             trunc_arg = l.this
-            unit = l.unit.name.lower()
+            unit = _trunc_unit(l.args["unit"], self.dialect)
             date = extract_date(r)
 
             if not date:
                 return expression
 
-            return (
-                self.DATETRUNC_BINARY_COMPARISONS[comparison](
-                    trunc_arg, date, unit, self.dialect, extract_type(r)
-                )
-                or expression
+            simplified = self.DATETRUNC_BINARY_COMPARISONS[comparison](
+                trunc_arg, date, unit, self.dialect, extract_type(r)
             )
+            if simplified is None:
+                return expression
+
+            return _parenthesize_nested_connector(simplified, expression.parent)
 
         if isinstance(expression, exp.In):
             l = expression.this
             rs = expression.expressions
 
-            if rs and all(self._is_datetrunc_predicate(l, r) for r in rs):
-                l = t.cast(exp.DateTrunc, l)
-                unit = l.unit.name.lower()
+            if (
+                rs
+                and all(self._is_datetrunc_predicate(l, r) for r in rs)
+                and isinstance(l, (exp.DateTrunc, exp.TimestampTrunc))
+            ):
+                unit = _trunc_unit(l.args["unit"], self.dialect)
 
                 ranges = []
                 for r in rs:
@@ -1398,15 +1559,16 @@ class Simplifier:
                 ranges = merge_ranges(ranges)
                 target_type = extract_type(*rs)
 
-                return exp.or_(
+                simplified = exp.or_(
                     *[_datetrunc_eq_expression(l, drange, target_type) for drange in ranges],
                     copy=False,
                 )
+                return _parenthesize_nested_connector(simplified, expression.parent)
 
         return expression
 
     @annotate_types_on_change
-    def sort_comparison(self, expression: exp.Expression) -> exp.Expression:
+    def sort_comparison(self, expression: exp.Expr) -> exp.Expr:
         if expression.__class__ in self.COMPLEMENT_COMPARISONS:
             l, r = expression.this, expression.expression
             l_column = isinstance(l, exp.Column)
@@ -1426,11 +1588,26 @@ class Simplifier:
                 )
         return expression
 
-    def _flat_simplify(self, expression, simplifier, root=True):
+    def _flat_simplify(
+        self,
+        expression: exp.Expr,
+        simplifier: t.Callable[[exp.Expr, exp.Expr, exp.Expr], exp.Expr | None],
+        root: bool = True,
+    ) -> exp.Expr:
         if root or not expression.same_parent:
             operands = []
             queue = deque(expression.flatten(unnest=False))
             size = len(queue)
+
+            # The pairwise scan below is O(n^2). For connectors, a pair only combines if one side
+            # is a constant or both are comparisons (see _simplify_connectors / _simplify_comparison);
+            # if no operand is combinable the scan is a guaranteed no-op, so return early. This
+            # avoids the quadratic blowup on large connectors of inert operands (e.g. a 1000-way OR
+            # of ANDs). Non-connector callers (simplify_equality) are unaffected by the type guard.
+            if isinstance(expression, exp.Connector) and not any(
+                isinstance(op, self.CONNECTOR_COMBINABLE) for op in queue
+            ):
+                return expression
 
             while queue:
                 a = queue.popleft()
@@ -1452,7 +1629,7 @@ class Simplifier:
         return expression
 
 
-def gen(expression: t.Any, comments: bool = False) -> str:
+def gen(expression: exp.Expr, comments: bool = False) -> str:
     """Simple pseudo sql generator for quickly generating sortable and uniq strings.
 
     Sorting and deduping sql is a necessary step for optimization. Calling the actual
@@ -1470,21 +1647,22 @@ class Gen:
         self.stack = []
         self.sqls = []
 
-    def gen(self, expression: exp.Expression, comments: bool = False) -> str:
+    def gen(self, expression: exp.Expr, comments: bool = False) -> str:
         self.stack = [expression]
         self.sqls.clear()
+        dispatch = GEN_DISPATCH
 
         while self.stack:
             node = self.stack.pop()
 
-            if isinstance(node, exp.Expression):
+            if isinstance(node, exp.Expr):
                 if comments and node.comments:
                     self.stack.append(f" /*{','.join(node.comments)}*/")
 
-                exp_handler_name = f"{node.key}_sql"
+                handler = dispatch.get(node.key)
 
-                if hasattr(self, exp_handler_name):
-                    getattr(self, exp_handler_name)(node)
+                if handler is not None:
+                    handler(self, node)
                 elif isinstance(node, exp.Func):
                     self._function(node)
                 else:
@@ -1523,7 +1701,11 @@ class Gen:
             name = this.upper()
         elif isinstance(this, exp.Identifier):
             name = this.this
-            name = f'"{name}"' if this.quoted else name.upper()
+            if this.quoted:
+                escaped = name.replace('"', '""')
+                name = f'"{escaped}"'
+            else:
+                name = name.upper()
         else:
             raise ValueError(
                 f"Anonymous.this expects a str or an Identifier, got '{this.__class__.__name__}'."
@@ -1553,6 +1735,7 @@ class Gen:
         self.stack.append("TRUE" if e.this else "FALSE")
 
     def bracket_sql(self, e: exp.Bracket) -> None:
+        self._args(e, 2)
         self.stack.extend(
             (
                 "]",
@@ -1590,10 +1773,14 @@ class Gen:
         self._binary(e, " >= ")
 
     def identifier_sql(self, e: exp.Identifier) -> None:
-        self.stack.append(f'"{e.this}"' if e.quoted else e.this)
+        if e.quoted:
+            escaped = e.this.replace('"', '""')
+            self.stack.append(f'"{escaped}"')
+        else:
+            self.stack.append(e.this)
 
     def ilike_sql(self, e: exp.ILike) -> None:
-        self._binary(e, " ILIKE ")
+        self._binary(e, " NOT ILIKE " if e.args.get("negate") else " ILIKE ")
 
     def in_sql(self, e: exp.In) -> None:
         self.stack.append(")")
@@ -1610,13 +1797,17 @@ class Gen:
         self._binary(e, " DIV ")
 
     def is_sql(self, e: exp.Is) -> None:
-        self._binary(e, " IS ")
+        self._binary(e, " IS NOT " if e.args.get("negate") else " IS ")
 
     def like_sql(self, e: exp.Like) -> None:
-        self._binary(e, " Like ")
+        self._binary(e, " NOT Like " if e.args.get("negate") else " Like ")
 
     def literal_sql(self, e: exp.Literal) -> None:
-        self.stack.append(f"'{e.this}'" if e.is_string else e.this)
+        if e.is_string:
+            escaped = e.this.replace("'", "''")
+            self.stack.append(f"'{escaped}'")
+        else:
+            self.stack.append(e.this)
 
     def lt_sql(self, e: exp.LT) -> None:
         self._binary(e, " < ")
@@ -1700,7 +1891,7 @@ class Gen:
             )
         )
 
-    def _args(self, node: exp.Expression, arg_index: int = 0) -> bool:
+    def _args(self, node: exp.Expr, arg_index: int = 0) -> bool:
         kvs = []
         arg_types = list(node.arg_types)[arg_index:] if arg_index else node.arg_types
 
@@ -1708,8 +1899,22 @@ class Gen:
             v = node.args.get(k)
 
             if v is not None:
-                kvs.append([f":{k}", v])
+                # repr() plain strings so their content can't mimic gen's structural text
+                kvs.append([f":{k}", repr(v) if isinstance(v, str) else v])
         if kvs:
             self.stack.append(kvs)
             return True
         return False
+
+
+def _build_gen_dispatch() -> dict[str, t.Callable[..., None]]:
+    # Precompute {expr key -> unbound handler}, mirroring the generator's _build_dispatch, so gen()
+    # avoids the per-node f-string + hasattr/getattr lookup (which mypyc can't devirtualize).
+    dispatch: dict[str, t.Callable[..., None]] = {}
+    for name in dir(Gen):
+        if name.endswith("_sql") and not name.startswith("_"):
+            dispatch[name[:-4]] = getattr(Gen, name)
+    return dispatch
+
+
+GEN_DISPATCH = _build_gen_dispatch()

@@ -117,6 +117,32 @@ DEFINE_ENUM(ESnapshotVersion,
     ((AccessControlRule)                     (302210))
     ((LinkVolumes)                           (302211))
     ((HighThreadCountJobPerTask)             (302212))
+    ((PrepareLayersDuration)                 (302213))
+    ((HunkStatistics)                        (302214))
+    // 26.2 starts here
+    ((BumpTo_26_2)                           (302300))
+    ((PersistVanillaJobCounts)               (302301))
+    ((DropLegacySortedPool)                  (302302))
+    ((HighThreadCountJobThreshold)           (302303))
+    ((SamplingSeed)                          (302304))
+    ((SerializableLoggerTagPayload)          (302305))
+    ((InputChunkSliceUncompressedDataSize)   (302306))
+    // 26.3 starts here
+    ((BumpTo_26_3)                           (302400))
+    ((DropLegacyDataSliceRepresentation)     (302401))
+    ((DropInvalidatedJoblets)                (302402))
+    ((JobPhaseSpacing)                       (302403))
+    ((RlsAuthenticatedUser)                  (302404))
+    ((PushBasedShuffle)                      (302405))
+    ((PersistSkippedInputChunks)             (302406))
+    ((RemoteCopyRangeSeparation)             (302407))
+    ((JournalNbd)                            (302408))
+    // 27.1 starts here
+    ((BumpTo_27_1)                           (302500))
+    ((SharedJobSizeAdjuster)                 (302501))
+    ((SlowStart)                             (302502))
+    ((UseReadLimitInInputChunk)              (302503))
+    ((AutoMergeRemainingInput)               (302504))
 );
 
 ////////////////////////////////////////////////////////////////////////////////

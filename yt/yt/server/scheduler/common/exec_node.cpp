@@ -4,6 +4,8 @@
 
 #include <yt/yt/ytlib/scheduler/job_resources_helpers.h>
 
+#include <yt/yt/core/actions/new_with_offloaded_dtor.h>
+
 namespace NYT::NScheduler {
 
 using namespace NNodeTrackerClient;
@@ -19,6 +21,7 @@ TExecNode::TExecNode(
     : Id_(id)
     , NodeDescriptor_(std::move(nodeDescriptor))
     , MasterState_(NNodeTrackerClient::ENodeState::Offline)
+    , LastReportedMasterState_(NNodeTrackerClient::ENodeState::Offline)
     , SchedulerState_(state)
     , HasOngoingHeartbeat_(false)
     , HasPendingUnregistration_(false)
@@ -41,7 +44,29 @@ bool TExecNode::CanSchedule(const TSchedulingTagFilter& filter) const
 
 TExecNodeDescriptorPtr TExecNode::BuildExecDescriptor() const
 {
-    return New<TExecNodeDescriptor>(
+    return DoBuildExecDescriptor(/*backgroundInvoker*/ nullptr);
+}
+
+TExecNodeDescriptorPtr TExecNode::BuildExecDescriptorWithOffloadedDtor(IInvokerPtr backgroundInvoker) const
+{
+    YT_VERIFY(backgroundInvoker);
+
+    return DoBuildExecDescriptor(std::move(backgroundInvoker));
+}
+
+TExecNodeDescriptorPtr TExecNode::DoBuildExecDescriptor(IInvokerPtr backgroundInvoker) const
+{
+    auto createDescriptor = [&backgroundInvoker] (auto&&... args) {
+        if (backgroundInvoker) {
+            return NewWithOffloadedDtor<TExecNodeDescriptor>(
+                std::move(backgroundInvoker),
+                std::forward<decltype(args)>(args)...);
+        }
+
+        return New<TExecNodeDescriptor>(std::forward<decltype(args)>(args)...);
+    };
+
+    return createDescriptor(
         Id_,
         GetAddresses(),
         NodeDescriptor_.GetDataCenter(),
@@ -81,6 +106,11 @@ void TExecNode::BuildAttributes(TFluentMap fluent)
         .Item("scheduler_state").Value(SchedulerState_)
         .Item("scheduling_heartbeat_complexity").Value(SchedulingHeartbeatComplexity_)
         .Item("master_state").Value(MasterState_)
+        .Item("last_reported_master_state").Value(LastReportedMasterState_)
+        .Item("has_ongoing_heartbeat").Value(HasOngoingHeartbeat_)
+        .Item("has_pending_unregistration").Value(HasPendingUnregistration_)
+        .Item("heartbeat_paused").Value(HeartbeatPaused_)
+        .Item("job_reporter_queue_is_too_large").Value(JobReporterQueueIsTooLarge_)
         .Item("state").Value(oldState)
         .Item("resource_usage").Value(ResourceUsage_)
         .Item("resource_limits").Value(ResourceLimits_)
@@ -93,4 +123,3 @@ void TExecNode::BuildAttributes(TFluentMap fluent)
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NScheduler
-

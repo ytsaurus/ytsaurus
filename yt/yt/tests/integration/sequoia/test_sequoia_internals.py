@@ -3,10 +3,10 @@ from yt_env_setup import (
 
 from yt_commands import (
     authors, create, ls, get, remove, raises_yt_error,
-    exists, set, copy, move, gc_collect, write_table, read_table, create_user,
+    exists, set, copy, move, gc_collect, write_table, read_table, create_user, get_driver,
     start_transaction, abort_transaction, commit_transaction, wait, lock,
     execute_batch, make_batch_request, get_batch_output, print_debug, make_ace,
-    create_account, remove_account,
+    create_cypress_proxy_bypass_driver, create_tablet_cell_bundle, remove_tablet_cell_bundle,
 )
 
 from yt_sequoia_helpers import (
@@ -17,13 +17,15 @@ from yt_sequoia_helpers import (
     mangle_sequoia_path, demangle_sequoia_path, insert_rows_to_ground,
 )
 
+from yt_driver_bindings import Driver
+
 import yt_error_codes
 
 from yt.sequoia_tools import DESCRIPTORS
 
 from yt_helpers import profiler_factory
 
-from yt_driver_bindings import Driver
+from yt.common import YT_DATETIME_FORMAT_STRING
 
 import yt.yson as yson
 
@@ -33,7 +35,7 @@ from flaky import flaky
 import builtins
 from collections import namedtuple
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import itertools
 from random import randint
 from time import sleep
@@ -48,7 +50,6 @@ except ImportError:
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSequoiaEnvSetup(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     USE_SEQUOIA = True
@@ -73,12 +74,12 @@ class TestSequoiaEnvSetup(YTEnvSetup):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSequoiaInternals(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     USE_SEQUOIA = True
     ENABLE_TMP_ROOTSTOCK = True
     VALIDATE_SEQUOIA_TREE_CONSISTENCY = True
+    ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
     NUM_CYPRESS_PROXIES = 2
 
     NUM_SECONDARY_MASTER_CELLS = 3
@@ -102,6 +103,15 @@ class TestSequoiaInternals(YTEnvSetup):
         "select_subtree_rows_limit": 10**6,
     }
 
+    def _set_cypress_proxy_config(self, value, *, path=None):
+        proxies_path = "//sys/cypress_proxies"
+        config_path = f"{proxies_path}/@config"
+        set(f"{config_path}/{path}" if path else config_path, value)
+
+        proxies = ls(proxies_path)
+        assert len(proxies) == self.NUM_CYPRESS_PROXIES
+        self._wait_for_dynamic_config(proxies_path, get(config_path), proxies)
+
     @authors("kvk1920")
     def test_map_node_set_doesnt_cause_detach(self):
         set("//tmp/m1/m2/m3", {"abcde": 4}, recursive=True, force=True)
@@ -112,6 +122,14 @@ class TestSequoiaInternals(YTEnvSetup):
         assert get("//tmp/m1/m2/@id") == m2_id
         # Should not crash.
         remove("//tmp/m1/m2")
+
+    @authors("babenko")
+    def test_cannot_create_non_external_table(self):
+        with raises_yt_error("Sequoia chunk owners cannot be non-external"):
+            create("table", "//tmp/t", attributes={"external": False})
+
+        assert not exists("//tmp/t")
+        assert select_paths_from_ground() == ["//tmp"]
 
     @authors("h0pless")
     def test_create_table(self):
@@ -167,13 +185,11 @@ class TestSequoiaInternals(YTEnvSetup):
         # First off, check that root node cannot appear opaque.
         expected_string = f'<"id"="{root_id}";>{{"level_1"=<"id"="{level_1_id}";>#;}}'
         for limit in range(3):
-            set("//sys/cypress_proxies/@config/default_get_response_size_limit", limit)
-            sleep(0.5)
+            self._set_cypress_proxy_config(limit, path="default_get_response_size_limit")
             assert get(root, attributes=["id", "magic_word"]) == yson.loads(expected_string.encode())
 
         expected_string = f'<"id"="{root_id}";>{{"level_1"=<"id"="{level_1_id}";>{{"level_2"=<"id"="{level_2_id}";"magic_word"="abracadabra";>{{}};}};}}'
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 3)
-        sleep(0.5)
+        self._set_cypress_proxy_config(3, path="default_get_response_size_limit")
         assert get(root, attributes=["id", "magic_word"]) == yson.loads(expected_string.encode())
 
     @authors("danilalexeev")
@@ -181,6 +197,10 @@ class TestSequoiaInternals(YTEnvSetup):
         id = create("document", "//tmp/d")
         tt = get("//tmp", attributes=["id"])
         assert tt["d"].attributes["id"] == id
+        rsp = get(f"#{id}/@", attributes=["id", "effective_acl", "recursive_resource_usage"])
+        assert rsp["id"] == id
+        assert rsp["effective_acl"]
+        assert rsp["recursive_resource_usage"]["node_count"] == 1
 
     @authors("danilalexeev")
     def test_get_recursive_limits(self):
@@ -204,14 +224,12 @@ class TestSequoiaInternals(YTEnvSetup):
             "level_1_map_1": {},
             "level_1_string": "level_1_value"
         }
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 1)
-        sleep(0.5)
+        self._set_cypress_proxy_config(1, path="default_get_response_size_limit")
         assert get(root) == expected_result
 
         # For limits 2-5: level_1_map_0 is still opaque.
         for limit in range(2, 6):
-            set("//sys/cypress_proxies/@config/default_get_response_size_limit", limit)
-            sleep(0.5)
+            self._set_cypress_proxy_config(limit, path="default_get_response_size_limit")
             assert get(root) == expected_result
 
         # limit=6: level_1_map_0's children now fit.
@@ -220,8 +238,7 @@ class TestSequoiaInternals(YTEnvSetup):
             "level_1_map_1": {},
             "level_1_string": "level_1_value"
         }
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 6)
-        sleep(0.5)
+        self._set_cypress_proxy_config(6, path="default_get_response_size_limit")
         assert get(root) == expected_result
 
         # Full tree.
@@ -233,14 +250,12 @@ class TestSequoiaInternals(YTEnvSetup):
             "level_1_map_1": {},
             "level_1_string": "level_1_value"
         }
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 100)
-        sleep(0.5)
+        self._set_cypress_proxy_config(100, path="default_get_response_size_limit")
         assert get(root) == expected_result
 
     @authors("h0pless")
     def test_get_opaques(self):
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 1)
-        sleep(0.5)
+        self._set_cypress_proxy_config(1, path="default_get_response_size_limit")
 
         root = "//tmp/root"
         create("map_node", root)
@@ -266,8 +281,7 @@ class TestSequoiaInternals(YTEnvSetup):
             f'{{"child_1"=<"id"="{child_1_id}";"opaque"=%true;>#;"child_2"=<"id"="{child_2_id}";"opaque"=%false;>{{}};}}'
         assert get(root, attributes=["opaque", "id"]) == yson.loads(expected_string.encode())
 
-        set("//sys/cypress_proxies/@config/default_get_response_size_limit", 100)
-        sleep(0.5)
+        self._set_cypress_proxy_config(100, path="default_get_response_size_limit")
 
         expected_string = '<"opaque"=%false;>{"child_1"=<"opaque"=%false;>{"grandchild_1"=<"opaque"=%false;>{}};"child_2"=<"opaque"=%false;>{};}'
         assert get(root, attributes=["opaque"]) == yson.loads(expected_string.encode())
@@ -276,7 +290,7 @@ class TestSequoiaInternals(YTEnvSetup):
     def test_create_and_remove(self):
         create("map_node", "//tmp/some_node")
         remove("//tmp/some_node")
-        with raises_yt_error("Node //tmp has no child with key \"some_node\""):
+        with raises_yt_error("Node .* has no child with key .*"):
             get("//tmp/some_node")
         assert ls("//tmp") == []
 
@@ -431,6 +445,42 @@ class TestSequoiaInternals(YTEnvSetup):
             "//tmp/dst/d",
         ]
 
+    @authors("aleksandra-zh")
+    @pytest.mark.parametrize("finish_tx", [commit_transaction, abort_transaction])
+    def test_force_move_from_descendant_with_snapshot_lock(self, finish_tx):
+        create("map_node", "//tmp/d/a", recursive=True)
+        source_id = create("table", "//tmp/d/a/c")
+        content = [{"x": 42}]
+        write_table("//tmp/d/a/c", content)
+        create("map_node", "//tmp/d/a-b")
+
+        tx = start_transaction()
+        lock("//tmp/d/a/c", mode="snapshot", tx=tx)
+
+        move("//tmp/d/a/c", "//tmp/d", force=True)
+
+        assert read_table("//tmp/d") == content
+        assert read_table(f"#{source_id}", tx=tx) == content
+        assert select_paths_from_ground() == ["//tmp", "//tmp/d"]
+
+        finish_tx(tx)
+
+        assert read_table("//tmp/d") == content
+
+    @authors("aleksandra-zh")
+    def test_force_move_from_similar_path(self):
+        create("map_node", "//tmp/d/z", recursive=True)
+        source_path = "//tmp/d-x"
+        create("table", source_path)
+        content = [{"x": 42}]
+        write_table(source_path, content)
+
+        move(source_path, "//tmp/d", force=True)
+
+        assert not exists(source_path)
+        assert read_table("//tmp/d") == content
+        assert select_paths_from_ground() == ["//tmp", "//tmp/d"]
+
     @authors("kvk1920")
     @pytest.mark.parametrize("copy_mode", ["copy", "move"])
     def test_copy_force_overlapping_2(self, copy_mode):
@@ -460,7 +510,7 @@ class TestSequoiaInternals(YTEnvSetup):
     @authors("danilalexeev")
     def test_create_recursive_fail(self):
         create("map_node", "//tmp/some_node")
-        with raises_yt_error("Node //tmp has no child with key \"a\""):
+        with raises_yt_error("Node .* has no child with key .*"):
             create("map_node", "//tmp/a/b")
 
     @authors("danilalexeev")
@@ -504,7 +554,7 @@ class TestSequoiaInternals(YTEnvSetup):
     def test_set_map_force(self):
         create("map_node", "//tmp/m/m", recursive=True)
         node_id = get("//tmp/m/@id")
-        with raises_yt_error("\"set\" command without \"force\" flag is forbidden; use \"create\" instead"):
+        with raises_yt_error("\"set\" command without \"force\" flag is forbidden"):
             set("//tmp/m", {"a": 0})
         set("//tmp/m", {"a": 0}, force=True)
         assert ls("//tmp/m") == ["a"]
@@ -515,24 +565,27 @@ class TestSequoiaInternals(YTEnvSetup):
         assert get(f"#{node_id}/m") == {"b": 0}
 
     @authors("danilalexeev")
-    def test_nodes_different_cell_tags(self):
-        cell_tags = builtins.set()
-        key = 0
+    def test_object_id_lookup_across_cells(self):
+        node_ids = {}
+        for index in itertools.count():
+            path = f"//tmp/{index}"
+            node_id = create("map_node", path)
+            node_ids[get(f"{path}/@native_cell_tag")] = node_id
+            if len(node_ids) == 2:
+                break
 
-        def create_and_check():
-            nonlocal key
-            create("map_node", f"//tmp/{key}")
-            cell_tag = get(f"//tmp/{key}/@native_cell_tag")
-            cell_tags.add(cell_tag)
-            key += 1
-            return len(cell_tags) > 1
+        primary_cell_tag = self.master_cell_tag_from_cell_index(0)
+        for cell_tag, node_id in node_ids.items():
+            assert get(f"#{node_id}/@id") == node_id
 
-        while not create_and_check():
-            pass
+            # A leading '&' keeps the lookup on the primary cell.
+            error = "Request involves Sequoia shard" if cell_tag == primary_cell_tag else f"No such object {node_id}"
+            with raises_yt_error(error):
+                get(f"&#{node_id}/@id")
 
     @authors("danilalexeev")
     def test_escaped_symbols(self):
-        with raises_yt_error("Unexpected token \"{\" of type Left-brace"):
+        with raises_yt_error("Unexpected token .*"):
             create("map_node", "//tmp/special@&*[{symbols")
         path = r"//tmp/special\\\/\@\&\*\[\{symbols"
         create("map_node", path + "/m", recursive=True)
@@ -543,17 +596,16 @@ class TestSequoiaInternals(YTEnvSetup):
 
     @authors("kvk1920")
     def test_sequoia_map_node_explicit_creation_is_forbidden(self):
-        with raises_yt_error("is internal type and should not be used directly"):
+        with raises_yt_error(".* is internal type and should not be used directly; use .* instead"):
             create("sequoia_map_node", "//tmp/m")
 
     @authors("danilalexeev")
     def test_mixed_read_write_batch(self):
-        set("//sys/cypress_proxies/@config", {
+        self._set_cypress_proxy_config({
             "object_service": {
                 "alert_on_mixed_read_write_batch": True,
             }
         })
-        sleep(0.5)
 
         results = execute_batch(
             [
@@ -568,7 +620,8 @@ class TestSequoiaInternals(YTEnvSetup):
         with raises_yt_error():
             get_batch_output(results[1])
 
-    @authors("danilalexeev")
+    @authors("h0pless")
+    @pytest.mark.skip("TODO(h0pless): YT-28786")
     @flaky(max_runs=3)
     @with_additional_threads
     def test_request_throttling(self):
@@ -577,7 +630,7 @@ class TestSequoiaInternals(YTEnvSetup):
         create("table", "//tmp/t")
         set(f"//sys/users/{username}/@request_limits/read_request_rate/clusterwide", 100)
 
-        set("//sys/cypress_proxies/@config", {
+        self._set_cypress_proxy_config({
             "object_service": {
                 "enable_per_user_request_weight_throttling": True,
                 "distributed_throttler": {
@@ -591,11 +644,7 @@ class TestSequoiaInternals(YTEnvSetup):
             }
         })
 
-        BASE_REQUEST_COUNT = 10
-        REQUEST_COUNT_FACTOR = 1 + self.NUM_SECONDARY_MASTER_CELLS
-        REQUEST_COUNT = BASE_REQUEST_COUNT * REQUEST_COUNT_FACTOR
-        set("//sys/cypress_proxies/@config/object_service/request_rate_limit_factor", REQUEST_COUNT_FACTOR)
-        sleep(1)
+        REQUEST_COUNT = 10
 
         def measure_read_time():
             start_time = datetime.now()
@@ -622,7 +671,7 @@ class TestSequoiaInternals(YTEnvSetup):
                                                target=wait_for_counter_to_change)
 
         # Last request empties the throttler, but we don't wait for it to be replenished.
-        expected_time = BASE_REQUEST_COUNT - 1
+        expected_time = REQUEST_COUNT - 1
 
         # Since requests are very quick and throttlers take time to synchronize,
         # add the multiplier to the expected time.
@@ -672,7 +721,8 @@ class TestSequoiaInternals(YTEnvSetup):
         write_table("//tmp/a/b/c", [{"x": "hello"}])
         create("table", "//tmp/a/b/d")
         write_table("//tmp/a/b/d", [{"x": "hello2"}])
-        set("//tmp/a/@annotation", "test")
+        annotation = "test"
+        set("//tmp/a/@annotation", annotation)
         for i in range(5):
             set(f"//tmp/a/{i}", i)
 
@@ -743,16 +793,35 @@ class TestSequoiaInternals(YTEnvSetup):
                 assert child.attributes["recursive_resource_usage"]["node_count"] == 3
                 assert child.attributes["resource_usage"]["node_count"] == 1
 
-        # TODO(grphil): Implement ls in attributes
-        # assert "node_count" in ls("//tmp/a/@recursive_resource_usage")
+        assert "node_count" in ls("//tmp/a/@recursive_resource_usage")
+        assert exists("//tmp/a/@recursive_resource_usage/node_count")
+        assert not exists("//tmp/a/@recursive_resource_usage/non_existing")
 
-        # TODO(grphil): Implement attributes in get for non map node
-        # get("//tmp/a/b/c", attributes=["recursive_resource_usage"])
+        c_attr = get("//tmp/a/b/c", attributes=["recursive_resource_usage", "annotation"]).attributes
+        assert c_attr["recursive_resource_usage"]["node_count"] == 1
+        assert c_attr["annotation"] == annotation
+
+    @authors("danilalexeev")
+    def test_list_recursive_resource_usage_with_limit(self):
+        set("//tmp/m", {
+            "a": {"x": 1},
+            "b": {"nested": {"y": 2}},
+            "c": {"nested": {"z": 3, "w": 4}},
+        })
+        expected_node_counts = {"a": 2, "b": 3, "c": 4}
+
+        for max_size in (0, 1, 2, 3):
+            items = ls("//tmp/m", attributes=["resource_usage", "recursive_resource_usage"], max_size=max_size)
+            assert [str(item) for item in items] == ["a", "b", "c"][:max_size]
+            assert items.attributes.get("incomplete", False) == (max_size < 3)
+            for item in items:
+                assert item.attributes["resource_usage"]["node_count"] == 1
+                assert item.attributes["recursive_resource_usage"]["node_count"] == expected_node_counts[str(item)]
 
     @authors("danilalexeev")
     def test_recursive_attributes_heavy(self):
-        set("//sys/cypress_proxies/@config/select_subtree_rows_limit", 100)
-        sleep(0.5)
+        self._set_cypress_proxy_config(100, path="select_subtree_rows_limit")
+        self._set_cypress_proxy_config(50, path="vectorized_subbatch_size_overrides/descendants")
         MAP_SIZE = 123
         yson = {f"{i:03}": 42 for i in range(MAP_SIZE)}
         set("//tmp", {chr(ord('a') + i): yson for i in range(10)}, force=True)
@@ -767,14 +836,25 @@ class TestSequoiaInternals(YTEnvSetup):
         # Should not throw.
         get(f"#{node_id}/tmp")
 
+    @authors("danilalexeev")
+    def test_local_transaction_lookup(self):
+        tx = start_transaction(replicate_to_master_cell_tags=[10, 11])
+        try:
+            for driver in (get_driver(), get_driver(1)):
+                assert get(f"&#{tx}/@id", driver=driver) == tx
+        finally:
+            abort_transaction(tx)
+
     @authors("kvk1920")
     def test_sequoia_barrier_delay(self):
-        set("//sys/@config/transaction_manager/testing/sequoia_transaction_barrier_delay", 2000)
+        set("//sys/@config/transaction_manager/testing/prepared_transactions_barrier_delay", 2000)
 
         start = datetime.now()
         get("//@owner")
         finish = datetime.now()
         assert finish - start >= timedelta(seconds=2)
+        # Remove this option or teardown will take forever.
+        remove("//sys/@config/transaction_manager/testing/prepared_transactions_barrier_delay")
 
     @authors("kvk1920")
     def test_sequoia_tx_start_failure(self):
@@ -787,25 +867,66 @@ class TestSequoiaInternals(YTEnvSetup):
 
     @authors("shakurov")
     def test_transaction_commit_failure_error_stripping_in_sequoia_session(self):
-        create_account("a")
+        create_tablet_cell_bundle("b")
+        create("map_node", "//tmp/p1")
+        create("map_node", "//tmp/p2")
 
-        create("table", "//tmp/t1", attributes={"account": "a"})
-        remove_account("a", sync=False)
+        create("table", "//tmp/p1/t", attributes={"tablet_cell_bundle": "b"})
 
-        with raises_yt_error("Account \"a\" cannot be used") as err:
-            create("table", "//tmp/t2", attributes={"account": "a"})
+        remove_tablet_cell_bundle("b")
+        wait(lambda: get("//sys/tablet_cell_bundles/b/@life_stage") in ["removal_started", "removal_pre_committed"])
+
+        with raises_yt_error("Tablet cell bundle .* cannot be used") as err:
+            copy("//tmp/p1/t", "//tmp/p2/t")
         assert len(err) == 1
         assert err[0].message.find("Received response with error") != -1
         err = err[0]
         assert len(err.inner_errors) == 1
-        print_debug(err.inner_errors[0])
         # Not using contains_code here - we're checking the outermost error.
         assert err.inner_errors[0]["code"] == yt_error_codes.InactiveObjectLifeStage
 
+    @authors("kvk1920")
+    def test_ground_connection_synchronization(self):
+        sequoia_connection_reconfiguration_time_paths = [
+            f"//sys/cypress_proxies/{cp}/orchid/sequoia_connection_reconfiguration_time"
+            for cp in ls("//sys/cypress_proxies")
+        ]
 
-@pytest.mark.enabled_multidaemon
+        driver = None
+        if self.DELTA_CYPRESS_PROXY_DYNAMIC_CONFIG.get("object_service", {}).get("allow_bypass_master_resolve", False):
+            driver = create_cypress_proxy_bypass_driver(self.Env.configs["driver"])
+
+        now = datetime.now(timezone.utc).strftime(YT_DATETIME_FORMAT_STRING)
+
+        clusters = get("//sys/clusters")
+        remove("//sys/clusters/primary_ground")
+
+        for p in sequoia_connection_reconfiguration_time_paths:
+            wait(lambda: get(p, driver=driver) > now)
+
+        with raises_yt_error() as error:
+            create("map_node", "//tmp/m")
+
+        assert 'Cannot find cluster with name "primary_ground"' in str(error) \
+            or error.contains_code(yt_error_codes.UnknownCell)
+
+        now = datetime.now(timezone.utc).strftime(YT_DATETIME_FORMAT_STRING)
+
+        set("//sys/clusters", clusters, driver=driver)
+
+        for p in sequoia_connection_reconfiguration_time_paths:
+            wait(lambda: get(p, driver=driver) > now)
+
+        # Should not fail.
+        create("map_node", "//tmp/m")
+
+        remove("//tmp/*")
+        assert not ls("//tmp")
+
+
 class TestSequoiaResolve(TestSequoiaInternals):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 2
     DELTA_CYPRESS_PROXY_DYNAMIC_CONFIG = {
         "object_service": {
             "allow_bypass_master_resolve": True,
@@ -816,7 +937,6 @@ class TestSequoiaResolve(TestSequoiaInternals):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSequoiaCypressTransactions(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     USE_SEQUOIA = True
@@ -1220,6 +1340,30 @@ class TestSequoiaCypressTransactions(YTEnvSetup):
             else:
                 assert records == []
 
+    @authors("shakurov")
+    @pytest.mark.skip(reason="Enable after Cypress proxy stop retrying SequoiaTransactionService.StartTransaction")
+    def test_prerequisite_transactions_when_tx_coordinator_is_down(self):
+        ptx = start_transaction(timeout=180000)
+
+        create("rootstock", "//tmp/scion")
+        create("map_node", "//tmp/scion/d")
+
+        set("//tmp/scion/d/@foo", "foo", prerequisite_transaction_ids=[ptx])
+
+        no_retry_driver_config = deepcopy(self.Env.configs["driver"])
+        no_retry_driver_config["cypress_proxy"]["retry_backoff"]["invocation_count"] = 1
+        no_retry_driver_config["api_version"] = 4
+        no_retry_driver = Driver(no_retry_driver_config)
+
+        with Restarter(self.Env, MASTERS_SERVICE, cell_indexes=[2]):
+            with raises_yt_error("Failed to issue leases for prerequisite transactions") as err:
+                set("//tmp/scion/d/@bar", "bar", prerequisite_transaction_ids=[ptx],
+                    suppress_transaction_coordinator_sync=True,
+                    suppress_strongly_ordered_transaction_barrier=True,
+                    driver=no_retry_driver)
+        assert len(err) == 1
+        assert not err[0].contains_code(yt_error_codes.PrerequisiteCheckFailed)
+
     @authors("kvk1920")
     def test_timeout(self):
         before = datetime.now()
@@ -1260,7 +1404,7 @@ class TestSequoiaCypressTransactions(YTEnvSetup):
         for table in DESCRIPTORS.get_group("transaction_tables"):
             clear_table_in_ground(table)
 
-        with raises_yt_error("No such transaction"):
+        with raises_yt_error("No such transaction .*"):
             # "transactions" table is empty so there is no active transactions
             # from Sequoia point of view.
             commit_transaction(t4)
@@ -1326,7 +1470,6 @@ class TestSequoiaCypressTransactions(YTEnvSetup):
         assert err[0].message.find("Received response with error") != -1
         err = err[0]
         assert len(err.inner_errors) == 1
-        print_debug(err.inner_errors[0])
         # Not using contains_text here - we're checking the outermost error.
         assert err.inner_errors[0]["message"] == f"Error committing transaction {tx}"
 
@@ -1334,7 +1477,6 @@ class TestSequoiaCypressTransactions(YTEnvSetup):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSequoiaCypressTransactionCompatibility(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     USE_SEQUOIA = True
@@ -1389,7 +1531,6 @@ class TestSequoiaCypressTransactionCompatibility(YTEnvSetup):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class SequoiaNodeVersioningBase(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     USE_SEQUOIA = True
@@ -2340,7 +2481,6 @@ class SequoiaNodeVersioningBase(YTEnvSetup):
 
 
 @authors("kvk1920")
-@pytest.mark.enabled_multidaemon
 class TestSequoiaNodeVersioningSimulation(SequoiaNodeVersioningBase):
     ENABLE_MULTIDAEMON = True
     # We need only the primary master with tx coordinator role.
@@ -2390,7 +2530,6 @@ class TestSequoiaNodeVersioningSimulation(SequoiaNodeVersioningBase):
 
 
 @authors("kvk1920")
-@pytest.mark.enabled_multidaemon
 class TestSequoiaNodeVersioningReal(SequoiaNodeVersioningBase):
     ENABLE_MULTIDAEMON = True
     NUM_SECONDARY_MASTER_CELLS = 3
@@ -2511,22 +2650,22 @@ class TestSequoiaNodeVersioningReal(SequoiaNodeVersioningBase):
         assert read_table("//tmp/s/tab") == a
         assert read_table("//tmp/s/tab", tx=tx1) == a + b + c
 
-        with raises_yt_error("by concurrent"):
+        with raises_yt_error("Cannot take .* lock for node .* since .* lock is taken by concurrent transaction .*"):
             remove("//tmp/s/tab")
 
         remove("//tmp/s/tab", tx=tx1)
 
         assert read_table("//tmp/s/tab") == a
 
-        with raises_yt_error("no child with key \"tab\""):
+        with raises_yt_error("Node .* has no child with key .*"):
             read_table("//tmp/s/tab", tx=tx1)
 
         commit_transaction(tx1)
 
-        with raises_yt_error("no child with key \"tab\""):
+        with raises_yt_error("Node .* has no child with key .*"):
             read_table("//tmp/s/tab")
 
-        with raises_yt_error("No such"):
+        with raises_yt_error("No such object .*"):
             read_table(f"#{tab_id}")
 
     @pytest.mark.parametrize("finish_tx", [commit_transaction, abort_transaction])
@@ -2589,7 +2728,7 @@ class TestSequoiaNodeVersioningReal(SequoiaNodeVersioningBase):
         tx = start_transaction()
 
         set("//tmp/t/@my_attribute", 123, tx=tx)
-        with raises_yt_error("Attribute \"my_attribute\" is not found"):
+        with raises_yt_error("Attribute .* is not found"):
             get("//tmp/t/@my_attribute")
 
         assert get("//tmp/t/@my_attribute", tx=tx) == 123
@@ -2602,7 +2741,7 @@ class TestSequoiaNodeVersioningReal(SequoiaNodeVersioningBase):
         if finish_tx is commit_transaction:
             assert get("//tmp/t/@my_attribute") == 123
         else:
-            with raises_yt_error("Attribute \"my_attribute\" is not found"):
+            with raises_yt_error("Attribute .* is not found"):
                 get("//tmp/t/@my_attribute")
 
     @pytest.mark.parametrize("finish_tx", [commit_transaction, abort_transaction])
@@ -2868,7 +3007,7 @@ class TestSequoiaNodeVersioningReal(SequoiaNodeVersioningBase):
             child_node_source + child_node_destination,
             tx_mapping)
 
-        with raises_yt_error("Node //tmp/scion/e already exists"):
+        with raises_yt_error("Node .* already exists"):
             do_copy("//tmp/scion/a", "//tmp/scion/e", tx=tx2)
 
         do_copy("//tmp/scion/a", "//tmp/scion/e", tx=tx2, force=True)
@@ -3015,7 +3154,6 @@ class TestSequoiaNodeVersioningReal(SequoiaNodeVersioningBase):
 
 
 @authors("kvk1920")
-@pytest.mark.enabled_multidaemon
 class TestSequoiaTmpCleanup(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     USE_SEQUOIA = True
@@ -3102,10 +3240,7 @@ class TestSequoiaClusterDirectoryInitialization(YTEnvSetup):
         # GUQM cannot be unpaused via regular driver since every request to
         # Cypress waits for sync with GUQM on Cypress proxy. Therefore, request
         # has to be sent to master directly.
-        config_without_cypress_proxy = deepcopy(self.Env.configs["driver"])
-        config_without_cypress_proxy["api_version"] = 4
-        del config_without_cypress_proxy["cypress_proxy"]
-        cypress_proxy_bypass_driver = Driver(config=config_without_cypress_proxy)
+        cypress_proxy_bypass_driver = create_cypress_proxy_bypass_driver(self.Env.configs["driver"])
 
         def try_reset_guqm_config():
             print_debug("Trying to remove GUQM config...")
@@ -3118,6 +3253,17 @@ class TestSequoiaClusterDirectoryInitialization(YTEnvSetup):
         # From this point requests to Cypress should work as usual.
 
         self.Env.synchronize()
+
+        def check_path(path):
+            def do_check_path():
+                set(path + "/@my_attr", 1)
+                return True
+
+            return do_check_path
+
+        # Ensure that all of cells are started (they were restarted with sync=False).
+        wait(check_path("/"), ignore_exceptions=True)
+        wait(check_path("//tmp"), ignore_exceptions=True)
 
         # Just check that Sequoia resolve works.
         assert get("//tmp/m/@acl")[0]["subjects"] == ["u-1"]

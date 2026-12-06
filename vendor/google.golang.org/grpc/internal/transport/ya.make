@@ -2,7 +2,7 @@ GO_LIBRARY()
 
 LICENSE(Apache-2.0)
 
-VERSION(v1.79.3)
+VERSION(v1.85.0)
 
 SRCS(
     bdp_estimator.go
@@ -21,10 +21,14 @@ SRCS(
 )
 
 GO_TEST_SRCS(
+    bdp_estimator_test.go
+    controlbuf_test.go
     handler_server_test.go
+    http2_client_header_bench_test.go
     http_util_test.go
     keepalive_test.go
     proxy_test.go
+    throttle_test.go
     transport_test.go
 )
 
@@ -36,5 +40,7 @@ END()
 
 RECURSE(
     gotest
+    internal
     networktype
+    readyreader
 )

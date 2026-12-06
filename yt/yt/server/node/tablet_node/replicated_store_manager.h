@@ -111,8 +111,12 @@ public:
         TPartition* partition,
         const TSharedRange<TLegacyKey>& keys) override;
 
+    std::vector<TUnversionedRow> GetSerializationStateKeysSample() const override;
+
     void AddUnleashedBackingStore(TSortedDynamicStorePtr unleashedBackingStore) override;
-    void ReleaseUnleashedBackingStore(TDynamicStoreId backingStoreId) override;
+    void ReleaseUnleashedBackingStore(
+        TDynamicStoreId backingStoreId,
+        NHydra::TRevision expectedMountRevision) override;
 
 private:
     const TTabletManagerConfigPtr Config_;

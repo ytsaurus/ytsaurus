@@ -12,6 +12,8 @@
 
 #include <yt/yt/core/misc/pool_allocator.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+
 #include <util/system/compiler.h>
 
 namespace NYT::NObjectServer {
@@ -47,13 +49,17 @@ public:
     int GetValue() const;
     int Increment(int delta);
 
-    void Persist(const TStreamPersistenceContext& context);
-
 private:
     int ShardIndex_;
 
     int Value_ = 0;
     TEpoch Epoch_ = 0;
+
+    // NB: Stream contexts make the type persistable via both snapshot and ectoplasm contexts.
+    using TSaveContext = TStreamSaveContext;
+    using TLoadContext = TStreamLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TEpochRefCounter, 0x6c392fa7);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -64,8 +70,8 @@ class TObject
     , public TPoolAllocator::TObjectBase
 {
 public:
-    DEFINE_BYVAL_RW_PROPERTY(NHydra::TRevision, AttributeRevision, NHydra::NullRevision);
-    DEFINE_BYVAL_RW_PROPERTY(NHydra::TRevision, ContentRevision, NHydra::NullRevision);
+    DECLARE_BYVAL_RW_PROPERTY(NHydra::TRevision, AttributeRevision);
+    DECLARE_BYVAL_RW_PROPERTY(NHydra::TRevision, ContentRevision);
 
 public:
     explicit TObject(TObjectId id);
@@ -248,9 +254,6 @@ public:
     template <class TDerived>
     const TDerived* As() const;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
-
     template <class TImpl>
     static void RecreateAsGhost(TImpl* object);
     virtual void SaveEctoplasm(TStreamSaveContext& context) const;
@@ -258,6 +261,9 @@ public:
 
 protected:
     TObjectId Id_;
+
+    NHydra::TRevision AttributeRevision_ = NHydra::NullRevision;
+    NHydra::TRevision ContentRevision_ = NHydra::NullRevision;
 
     int RefCounter_ = 0;
     TEpochRefCounter EphemeralRefCounter_;
@@ -285,6 +291,12 @@ protected:
 #endif
 
     std::unique_ptr<TAttributeSet> Attributes_;
+
+    // Picked up by Phoenix declarations in the whole object hierarchy.
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TObject, 0x5b0e7c21);
 };
 
 using TObjectRawPtr = ::NYT::NObjectServer::TRawObjectPtr<TObject>;
@@ -488,4 +500,3 @@ TObjectId GetObjectId(const TObjectPtr<T, C>& ptr);
 #define OBJECT_INL_H_
 #include "object-inl.h"
 #undef OBJECT_INL_H_
-

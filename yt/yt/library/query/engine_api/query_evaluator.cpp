@@ -4,6 +4,8 @@
 
 namespace NYT::NQueryClient {
 
+using namespace NTableClient;
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TQueryEvaluationContext::~TQueryEvaluationContext()
@@ -18,16 +20,23 @@ TQueryEvaluationContextPtr CreateQueryEvaluationContext(
     const TParsedSource& parsedSource,
     const TTableSchemaPtr& schema)
 {
-    return CreateQueryEvaluationContext(
-        PrepareExpression(
-            parsedSource,
-            *schema),
-        schema);
+    try {
+        return CreateQueryEvaluationContext(
+            PrepareExpression(
+                parsedSource,
+                *schema),
+            schema);
+    } catch (const std::exception& ex) {
+        THROW_ERROR_EXCEPTION("Failed to create query evaluation context")
+            .With("source", parsedSource.Source)
+            .With(ex);
+    }
 }
 
 Y_WEAK TQueryEvaluationContextPtr CreateQueryEvaluationContext(
     TConstExpressionPtr /*expression*/,
-    const TTableSchemaPtr& /*schema*/)
+    const TTableSchemaPtr& /*schema*/,
+    const TConstFunctionProfilerMapPtr& /*functionProfilers*/)
 {
     YT_UNIMPLEMENTED();
 }

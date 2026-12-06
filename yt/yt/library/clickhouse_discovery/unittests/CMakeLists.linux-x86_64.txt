@@ -31,7 +31,7 @@ target_link_libraries(unittester-library-clickhouse-discovery PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
@@ -59,7 +59,6 @@ target_link_options(unittester-library-clickhouse-discovery PRIVATE
 )
 
 target_sources(unittester-library-clickhouse-discovery PRIVATE
-  ${PROJECT_SOURCE_DIR}/yt/yt/library/clickhouse_discovery/unittests/discovery_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/clickhouse_discovery/unittests/helpers_ut.cpp
 )
 

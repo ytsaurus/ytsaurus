@@ -81,8 +81,8 @@ private:
                 break;
             }
             if (!account->GetParent() && account != securityManager->GetRootAccount() && IsObjectAlive(account)) {
-                YT_LOG_ALERT("Unattended account (Id: %v)",
-                    account->GetId());
+                YT_TLOG_ALERT("Unattended account")
+                    .With("Id", account->GetId());
             }
             names.push_back(account->GetName());
         }
@@ -99,8 +99,10 @@ private:
     IYPathServicePtr FindItemService(const std::string& key) const override
     {
         const auto& securityManager = Bootstrap_->GetSecurityManager();
-        auto* account = securityManager->FindAccountByName(key, false /*activeLifeStageOnly*/);
-        if (!account) {
+        auto* account = securityManager->FindAccountByName(key, /*activeLifeStageOnly*/ false);
+
+        // Shouldn't be necessary but makes code more robust.
+        if (!IsObjectAlive(account)) {
             return nullptr;
         }
 
@@ -136,17 +138,31 @@ private:
             }
 
             case EInternedAttributeKey::TotalResourceLimits: {
-                auto resources = rootAccount->ComputeTotalChildrenLimits();
-                SerializeClusterResourceLimits(resources, consumer, Bootstrap_, /*serializeDiskSpace*/ true);
+                SerializeAccountResources(
+                    consumer,
+                    Bootstrap_,
+                    [&] (auto groupId, TFluentMap fluent) {
+                        SerializeClusterResourceLimits(
+                            rootAccount->ComputeTotalChildrenLimits(groupId),
+                            fluent,
+                            Bootstrap_,
+                            /*serializeDiskSpace*/ true);
+                    });
                 return true;
             }
 
             case EInternedAttributeKey::RootAccountResourceLimits:
-                SerializeClusterResourceLimits(
-                    rootAccount->ClusterResourceLimits(),
+                SerializeAccountResources(
                     consumer,
                     Bootstrap_,
-                    /*serializeDiskSpace*/ true);
+                    [&] (auto groupId, TFluentMap fluent) {
+                        SerializeClusterResourceLimits(
+                            rootAccount->GetResourceLimits(groupId),
+                            fluent,
+                            Bootstrap_,
+                            /*serializeDiskSpace*/ true);
+                    },
+                    [&] (auto groupId) { return rootAccount->CellGroupToResourceLimits().contains(groupId); });
                 return true;
 
             default:
@@ -203,7 +219,7 @@ private:
         const auto& securityManager = Bootstrap_->GetSecurityManager();
         auto accountResourceUsageLeaseId = TAccountResourceUsageLeaseId::FromString(key);
         auto* accountResourceUsageLease = securityManager->FindAccountResourceUsageLease(accountResourceUsageLeaseId);
-        if (!accountResourceUsageLease) {
+        if (!IsObjectAlive(accountResourceUsageLease)) {
             return nullptr;
         }
 

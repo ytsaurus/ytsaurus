@@ -5,11 +5,14 @@
 
 #include <yt/yt/server/master/cell_master/automaton.h>
 #include <yt/yt/server/master/cell_master/bootstrap.h>
+#include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/server/master/object_server/helpers.h>
 #include <yt/yt/server/master/object_server/object_manager.h>
 
 #include <yt/yt/server/master/security_server/account.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
 
 namespace NYT::NTableServer {
 
@@ -37,39 +40,36 @@ TMasterTableSchema::TMasterTableSchema(TMasterTableSchemaId id, TCompactTableSch
     SetForeign();
 }
 
-void TMasterTableSchema::Save(NCellMaster::TSaveContext& context) const
+void TMasterTableSchema::RegisterMetadata(auto&& registrar)
 {
-    TBase::Save(context);
+    registrar.template BaseType<TBase>();
 
-    using NYT::Save;
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "CompactTableSchema_",
+        [] (TThis* this_, auto& context) {
+            this_->CompactTableSchema_ = New<TCompactTableSchema>();
+            NYT::Load(context, *this_->CompactTableSchema_);
 
-    Save(context, *CompactTableSchema_);
-    Save(context, CellTagToExportCount_);
-    Save(context, ReferencingAccounts_);
+            if (IsObjectAlive(this_)) {
+                if (this_->IsNative()) {
+                    const auto& tableManager = context.GetBootstrap()->GetTableManager();
+                    this_->SetNativeTableSchemaToObjectMapIterator(tableManager->RegisterNativeSchema(this_, this_->CompactTableSchema_));
+                } else {
+                    // Imported schemas require no registration because reverse
+                    // index for imported schemas is not necessary.
+                }
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, *this_->CompactTableSchema_);
+        })();
+
+    PHOENIX_REGISTER_FIELD(2, CellTagToExportCount_);
+    PHOENIX_REGISTER_FIELD(3, ReferencingAccounts_);
 }
 
-void TMasterTableSchema::Load(NCellMaster::TLoadContext& context)
-{
-    TBase::Load(context);
-
-    using NYT::Load;
-
-    CompactTableSchema_ = New<TCompactTableSchema>();
-    Load(context, *CompactTableSchema_);
-
-    if (IsObjectAlive(this)) {
-        if (IsNative()) {
-            const auto& tableManager = context.GetBootstrap()->GetTableManager();
-            SetNativeTableSchemaToObjectMapIterator(tableManager->RegisterNativeSchema(this, CompactTableSchema_));
-        } else {
-            // Imported schemas require no registration because reverse
-            // index for imported schemas is not necessary.
-        }
-    }
-
-    Load(context, CellTagToExportCount_);
-    Load(context, ReferencingAccounts_);
-}
+PHOENIX_DEFINE_TYPE(TMasterTableSchema);
 
 const TCompactTableSchemaPtr& TMasterTableSchema::AsCompactTableSchema(bool crashOnZombie) const
 {
@@ -95,9 +95,9 @@ bool TMasterTableSchema::UnrefBy(TAccount* account, int delta)
 
     auto it = ReferencingAccounts_.find(account);
     if (it == ReferencingAccounts_.end()) {
-        YT_LOG_ALERT("Attempting to unref schema by account that holds no recorded refs (SchemaId: %v, Account: %v)",
-            Id_,
-            account->GetName());
+        YT_TLOG_ALERT("Attempting to unref schema by account that holds no recorded refs")
+            .With("SchemaId", Id_)
+            .With("Account", account->GetName());
         return false;
     }
 
@@ -107,10 +107,9 @@ bool TMasterTableSchema::UnrefBy(TAccount* account, int delta)
         return true;
     }
 
-    YT_LOG_ALERT_UNLESS(it->second > 0,
-        "Negative account ref count on schema detected (SchemaId: %v, Account: %v)",
-        Id_,
-        account->GetName());
+    YT_TLOG_ALERT_UNLESS(it->second > 0, "Negative account ref count on schema detected")
+        .With("SchemaId", Id_)
+        .With("Account", account->GetName());
     return false;
 }
 
@@ -128,9 +127,9 @@ bool TMasterTableSchema::IsExported(TCellTag cellTag) const
 void TMasterTableSchema::AlertIfNonEmptyExportCount()
 {
     if (!CellTagToExportCount_.empty()) {
-        YT_LOG_ALERT("Table schema being destroyed has non-empty export count (SchemaId: %v, ExportCount: %v)",
-            GetId(),
-            CellTagToExportCount_.size());
+        YT_TLOG_ALERT("Table schema being destroyed has non-empty export count")
+            .With("SchemaId", GetId())
+            .With("ExportCount", CellTagToExportCount_.size());
     }
 }
 
@@ -189,10 +188,10 @@ void TMasterTableSchema::ExportRef(TCellTag cellTag)
         ++it->second;
     }
 
-    YT_LOG_DEBUG("Schema export counter incremented (SchemaId: %v, CellTag: %v, ExportCounter: %v)",
-        GetId(),
-        cellTag,
-        it->second);
+    YT_TLOG_DEBUG("Schema export counter incremented")
+        .With("SchemaId", GetId())
+        .With("CellTag", cellTag)
+        .With("ExportCounter", it->second);
 }
 
 // NB: UnexportRef should be only called on native cells.
@@ -206,11 +205,11 @@ void TMasterTableSchema::UnexportRef(TCellTag cellTag, int decreaseBy)
 
     it->second -= decreaseBy;
 
-    YT_LOG_DEBUG("Schema export counter decremented (SchemaId: %v, CellTag: %v, ExportCounter: %v, DecreaseBy: %v)",
-        GetId(),
-        cellTag,
-        it->second,
-        decreaseBy);
+    YT_TLOG_DEBUG("Schema export counter decremented")
+        .With("SchemaId", GetId())
+        .With("CellTag", cellTag)
+        .With("ExportCounter", it->second)
+        .With("DecreaseBy", decreaseBy);
 
     if (it->second != 0) {
         return;

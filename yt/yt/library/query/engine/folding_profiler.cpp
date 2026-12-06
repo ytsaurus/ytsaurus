@@ -4,13 +4,18 @@
 #include "llvm_folding_set.h"
 #include "functions_cg.h"
 
+#include <yt/yt/library/query/base/ast_visitors.h>
 #include <yt/yt/library/query/base/helpers.h>
+#include <yt/yt/library/query/base/join_profiler.h>
 #include <yt/yt/library/query/base/query.h>
 #include <yt/yt/library/query/base/query_helpers.h>
+#include <yt/yt/library/query/base/query_preparer.h>
 #include <yt/yt/library/query/base/query_visitors.h>
 
 #include <yt/yt/library/query/engine_api/builtin_function_profiler.h>
 #include <yt/yt/library/query/engine_api/position_independent_value_transfer.h>
+
+#include <yt/yt/client/table_client/unversioned_row.h>
 
 #include <yt/yt/core/crypto/crypto.h>
 
@@ -21,6 +26,16 @@ namespace {
 
 using NCodegen::EExecutionBackend;
 using NCodegen::EOptimizationLevel;
+
+using namespace NTableClient;
+
+////////////////////////////////////////////////////////////////////////////////
+
+DEFINE_ENUM(ESubqueryProfileMode,
+    (Normal)
+    (JoiningSubquery)
+    (BuildDomainSubquery)
+);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -35,6 +50,7 @@ DEFINE_ENUM(EFoldingObjectType,
     (OrderOp)
     (ProjectOp)
     (WriteOp)
+    (HierarchicalJoinOp)
 
     (LiteralExpr)
     (ReferenceExpr)
@@ -53,6 +69,7 @@ DEFINE_ENUM(EFoldingObjectType,
     (AggregateItem)
 
     (TableSchema)
+    (TableSchemaColumn)
     (FinalMode)
     (MergeMode)
     (TotalsMode)
@@ -99,7 +116,9 @@ protected:
     void Fold(bool boolean);
     void Fold(int numeric);
     void Fold(size_t numeric);
+    void Fold(const std::optional<int>& optionalNumeric);
     void Fold(const char* str);
+    void Fold(const std::string& str);
     void Fold(const llvm::FoldingSetNodeID& id);
 
     static void AddLogicalType(const TLogicalType& logicalType, llvm::FoldingSetNodeID* id);
@@ -156,10 +175,27 @@ void TSchemaProfiler::Fold(size_t numeric)
     }
 }
 
+void TSchemaProfiler::Fold(const std::optional<int>& optionalNumeric)
+{
+    if (Id_) {
+        Id_->AddBoolean(optionalNumeric.has_value());
+        if (optionalNumeric.has_value()) {
+            Id_->AddInteger(*optionalNumeric);
+        }
+    }
+}
+
 void TSchemaProfiler::Fold(const char* str)
 {
     if (Id_) {
         Id_->AddString(str);
+    }
+}
+
+void TSchemaProfiler::Fold(const std::string& str)
+{
+    if (Id_) {
+        Id_->AddString(ToStringRef(str));
     }
 }
 
@@ -174,14 +210,30 @@ void TSchemaProfiler::Profile(const TTableSchemaPtr& tableSchema)
 {
     const auto& columns = tableSchema->Columns();
     Fold(EFoldingObjectType::TableSchema);
+
     for (int index = 0; index < std::ssize(columns); ++index) {
+        Fold(EFoldingObjectType::TableSchemaColumn);
+
         const auto& column = columns[index];
         Fold(static_cast<ui8>(column.GetWireType()));
+        Fold(column.Expression().has_value());
+        Fold(column.Aggregate().has_value());
+        Fold(column.Required());
 
-        int aux = (column.Expression() ? 1 : 0) | ((column.Aggregate() ? 1 : 0) << 1);
-        Fold(aux);
         if (column.Expression()) {
             Fold(column.Expression()->c_str());
+
+            auto parsedExpression = ParseSource(*column.Expression(), EParseMode::Expression);
+            TColumnSet referencedColumns;
+            NAst::TReferenceHarvester(&referencedColumns).Visit(
+                std::get<NAst::TExpressionPtr>(parsedExpression->AstHead.Ast));
+
+            for (int referencedIndex = 0; referencedIndex < std::ssize(columns); ++referencedIndex) {
+                if (referencedColumns.contains(columns[referencedIndex].Name())) {
+                    Fold(referencedIndex);
+                    Fold(columns[referencedIndex].Name());
+                }
+            }
         }
         if (column.Aggregate()) {
             Fold(column.Aggregate()->c_str());
@@ -235,14 +287,22 @@ void TSchemaProfiler::AddLogicalType(const TLogicalType& logicalType, llvm::Fold
             addFields(logicalType.AsVariantStructTypeRef().GetFields());
             break;
 
-        case ELogicalMetatype::Decimal:
-            break;
         case ELogicalMetatype::Simple:
             id->AddInteger(ToUnderlying(logicalType.AsSimpleTypeRef().GetElement()));
             break;
+
         case ELogicalMetatype::Dict:
             AddLogicalType(*logicalType.AsDictTypeRef().GetKey(), id);
             AddLogicalType(*logicalType.AsDictTypeRef().GetValue(), id);
+            break;
+
+        // NB: Physical layout of the aggregate state depends on both the function and the argument type.
+        case ELogicalMetatype::AggregateState:
+            id->AddInteger(ToUnderlying(logicalType.AsAggregateStateTypeRef().GetFunction()));
+            AddLogicalType(*logicalType.AsAggregateStateTypeRef().GetArgumentType(), id);
+            break;
+
+        case ELogicalMetatype::Decimal:
             break;
     }
 }
@@ -671,13 +731,16 @@ private:
         TExpressionFragments* fragments,
         bool isolated);
 
+protected:
     size_t Profile(
         const TSubqueryExpression* subqueryExpr,
         TReferenceProvider* referenceProvider,
         TExpressionFragments* fragments,
-        bool isolated);
+        bool isolated,
+        ESubqueryProfileMode mode = ESubqueryProfileMode::Normal,
+        int closurePtrOpaqueIndex = -1,
+        int parametersOpaqueIndex = -1);
 
-protected:
     TCGVariables* const Variables_;
     const TConstFunctionProfilerMapPtr FunctionProfilers_;
     const TConstAggregateProfilerMapPtr AggregateProfilers_;
@@ -715,7 +778,8 @@ size_t TExpressionProfiler::Profile(
     id.AddInteger(static_cast<ui8>(literalExpr->GetWireType()));
 
     auto savedId = id;
-    id.AddString(ToString(TValue(literalExpr->Value)).c_str());
+    auto value = TValue(literalExpr->Value);
+    id.AddString(ToStringRef(SerializeToString(TUnversionedValueRange(&value, /*length*/ 1))));
 
     if (const auto* ref = TryGetSubexpressionRef(fragments, id, isolated)) {
         return *ref;
@@ -726,7 +790,7 @@ size_t TExpressionProfiler::Profile(
     int index = Variables_->AddLiteralValue(literalExpr->Value);
     Fold(index);
 
-    bool nullable = TValue(literalExpr->Value).Type == EValueType::Null;
+    bool nullable = value.Type == EValueType::Null;
     Fold(nullable);
 
     fragments->DebugInfos.emplace_back(literalExpr, std::vector<size_t>());
@@ -762,6 +826,7 @@ size_t TExpressionProfiler::Profile(
         MakeCodegenReferenceExpr(
             indexInSchema,
             referenceExpr->GetWireType(),
+            referenceExpr->LogicalType->IsNullable(),
             referenceExpr->ColumnName),
         referenceExpr->GetWireType(),
         referenceExpr->LogicalType->IsNullable(),
@@ -813,6 +878,7 @@ size_t TExpressionProfiler::Profile(
         }
 
         if (ysonType->GetMetatype() == ELogicalMetatype::List &&
+            ysonType->GetElement()->GetMetatype() == ELogicalMetatype::Simple &&
             ysonType->GetElement()->AsSimpleTypeRef().GetElement() == ESimpleLogicalValueType::Int64)
         {
             if (auto ysonPath = functionExpr->Arguments[1]->As<TLiteralExpression>()) {
@@ -848,10 +914,10 @@ size_t TExpressionProfiler::Profile(
             std::move(argumentTypes),
             functionExpr->LogicalType,
             "{" + InferName(functionExpr, TInferNameOptions{.OmitValues = true}) + "}",
-            ExecutionBackend_,
+            {.ExecutionBackend = ExecutionBackend_},
             Id_),
         functionExpr->GetWireType(),
-        function->IsNullable(nullableArgs));
+        functionExpr->GetWireType() == EValueType::Null || function->IsNullable(nullableArgs));
 
     if (ExecutionBackend_ == EExecutionBackend::WebAssembly) {
         if (auto bytecode = function->GetWebAssemblyBytecodeFile(); !bytecode.Data.Empty()) {
@@ -959,7 +1025,7 @@ size_t TExpressionProfiler::Profile(
 
     auto savedId = id;
     for (const auto& value : inExpr->Values) {
-        id.AddString(ToString(value).c_str());
+        id.AddString(ToStringRef(SerializeToString(value)));
     }
 
     if (const auto* ref = TryGetSubexpressionRef(fragments, id, isolated)) {
@@ -1003,8 +1069,8 @@ size_t TExpressionProfiler::Profile(
 
     auto savedId = id;
     for (const auto& range : betweenExpr->Ranges) {
-        id.AddString(ToString(range.first).c_str());
-        id.AddString(ToString(range.second).c_str());
+        id.AddString(ToStringRef(SerializeToString(range.first)));
+        id.AddString(ToStringRef(SerializeToString(range.second)));
     }
 
     if (const auto* ref = TryGetSubexpressionRef(fragments, id, isolated)) {
@@ -1056,7 +1122,7 @@ size_t TExpressionProfiler::Profile(
 
     auto savedId = id;
     for (const auto& value : transformExpr->Values) {
-        id.AddString(ToString(value).c_str());
+        id.AddString(ToStringRef(SerializeToString(value)));
     }
 
     if (const auto* ref = TryGetSubexpressionRef(fragments, id, isolated)) {
@@ -1068,17 +1134,8 @@ size_t TExpressionProfiler::Profile(
         ++fragments->Items[argId].UseCount;
     }
 
-    bool nullable = true;
-
     if (defaultExprId) {
         ++fragments->Items[*defaultExprId].UseCount;
-
-        nullable = false;
-        nullable |= fragments->Items[*defaultExprId].Nullable;
-
-        for (TRow row : transformExpr->Values) {
-            nullable |= row[argIds.size()].Type == EValueType::Null;
-        }
     }
 
     int index = Variables_->AddOpaque<TSharedRange<TRange<TPIValue>>>(
@@ -1089,7 +1146,7 @@ size_t TExpressionProfiler::Profile(
     fragments->Items.emplace_back(
         MakeCodegenTransformExpr(std::move(argIds), defaultExprId, index, hashtableIndex, transformExpr->GetWireType(), ComparerManager_),
         transformExpr->GetWireType(),
-        nullable);
+        /*nullable*/ true);
     return fragments->Items.size() - 1;
 }
 
@@ -1103,6 +1160,7 @@ size_t TExpressionProfiler::Profile(
     id.AddInteger(static_cast<int>(ExecutionBackend_));
     id.AddInteger(static_cast<int>(EFoldingObjectType::CaseExpr));
     id.AddInteger(static_cast<ui8>(caseExpr->GetWireType()));
+    id.AddBoolean(UseCanonicalNullRelations_);
     id.AddBoolean(static_cast<bool>(caseExpr->OptionalOperand));
     if (caseExpr->OptionalOperand) {
         id.AddInteger(static_cast<ui8>(caseExpr->OptionalOperand->GetWireType()));
@@ -1158,6 +1216,8 @@ size_t TExpressionProfiler::Profile(
         ++fragments->Items[*defaultExprId].UseCount;
 
         nullable |= fragments->Items[*defaultExprId].Nullable;
+    } else {
+        nullable = true;
     }
 
     auto argIds = std::vector<size_t>();
@@ -1171,18 +1231,13 @@ size_t TExpressionProfiler::Profile(
     }
     fragments->DebugInfos.emplace_back(caseExpr, argIds, defaultExprId, optionalOperandId);
 
-    std::optional<EValueType> optionalOperandType;
-    if (caseExpr->OptionalOperand) {
-        optionalOperandType = caseExpr->OptionalOperand->GetWireType();
-    }
-
     fragments->Items.emplace_back(
         MakeCodegenCaseExpr(
             optionalOperandId,
-            optionalOperandType,
             std::move(whenThenExpressionIds),
             defaultExprId,
             caseExpr->GetWireType(),
+            nullable,
             ComparerManager_,
             UseCanonicalNullRelations_),
         caseExpr->GetWireType(),
@@ -1361,11 +1416,11 @@ size_t TExpressionProfiler::Profile(
     const TSubqueryExpression* subqueryExpr,
     TReferenceProvider* referenceProvider,
     TExpressionFragments* fragments,
-    bool isolated)
+    bool isolated,
+    ESubqueryProfileMode mode,
+    int closurePtrOpaqueIndex,
+    int parametersOpaqueIndex)
 {
-    THROW_ERROR_EXCEPTION_IF(!subqueryExpr->JoinClauses.empty(),
-        "JOIN clauses in subquery expressions are not implemented");
-
     llvm::FoldingSetNodeID id;
     id.AddInteger(static_cast<int>(ExecutionBackend_));
     id.AddInteger(static_cast<int>(EFoldingObjectType::Subquery));
@@ -1379,7 +1434,20 @@ size_t TExpressionProfiler::Profile(
         id.AddInteger(fromExprId);
         fromExprIds.push_back(fromExprId);
 
-        nestedColumns.emplace_back(name, expr->LogicalType->GetElement());
+
+        auto type = expr->LogicalType;
+        if (type->GetMetatype() == ELogicalMetatype::Optional) {
+            type = type->GetElement();
+        }
+
+        if (type->GetMetatype() != ELogicalMetatype::List) {
+            THROW_ERROR_EXCEPTION("Unexpected type instead of list")
+                .With("column_name", name)
+                .With("actual_type", type->GetMetatype());
+        }
+
+        nestedColumns.emplace_back(name, type->GetElement());
+
         fromTypes.push_back(nestedColumns.back().GetWireType());
     }
 
@@ -1401,12 +1469,54 @@ size_t TExpressionProfiler::Profile(
 
     size_t currentSlot = MakeCodegenSubqueryScanOp(&codegenSource, &slotCount, subqueryParametersIndex);
 
-    if (auto whereClause = subqueryExpr->WhereClause.Get()) {
-        if (!IsTrue(whereClause)) {
+    if (mode == ESubqueryProfileMode::JoiningSubquery) {
+        TExpressionFragments selfKeyFragments;
+        std::vector<size_t> selfKeyExprIds;
+        for (const auto& selfEq : subqueryExpr->JoinClauses[0]->SelfEquations) {
+            size_t selfKeyExprId = TExpressionProfiler::Profile(selfEq, &nestedReferenceProvider, &selfKeyFragments);
+            id.AddInteger(selfKeyExprId);
+            selfKeyExprIds.push_back(selfKeyExprId);
+        }
+        for (size_t selfKeyExprId : selfKeyExprIds) {
+            ++selfKeyFragments.Items[selfKeyExprId].UseCount;
+        }
+        auto selfKeyFragmentInfos = selfKeyFragments.ToFragmentInfos("joiningSubquerySelfKey");
+        selfKeyFragments.DumpArgs(selfKeyExprIds);
+        MakeCodegenFragmentBodies(&codegenSource, selfKeyFragmentInfos);
+
+        id.AddInteger(std::ssize(fromTypes));
+        currentSlot = NHierarchicalJoin::NJoiningSubquery::MakeCodegenHashJoinOp(
+            &codegenSource,
+            &slotCount,
+            currentSlot,
+            closurePtrOpaqueIndex,
+            parametersOpaqueIndex,
+            std::ssize(fromTypes),
+            std::move(selfKeyExprIds),
+            std::move(selfKeyFragmentInfos));
+
+        for (const auto& joinClause : subqueryExpr->JoinClauses) {
+            auto foreignRenamedSchema = joinClause->GetRenamedSchema();
+            for (const auto& column : foreignRenamedSchema->Columns()) {
+                if (joinClause->ForeignJoinedColumns.contains(column.Name())) {
+                    nestedColumns.emplace_back(column.Name(), column.LogicalType());
+                }
+            }
+            id.AddInteger(joinClause->ForeignKeyPrefix);
+            id.AddBoolean(joinClause->IsLeft);
+        }
+        nestedSchema = New<TTableSchema>(nestedColumns);
+        nestedReferenceProvider.Schema = nestedSchema;
+    }
+
+    {
+        auto whereClause = subqueryExpr->WhereClause;
+
+        if (whereClause && !IsTrue(whereClause)) {
             Fold(EFoldingObjectType::FilterOp);
 
             TExpressionFragments filterExprFragments;
-            auto predicateId = TExpressionProfiler::Profile(whereClause, &nestedReferenceProvider, &filterExprFragments);
+            auto predicateId = TExpressionProfiler::Profile(whereClause.Get(), &nestedReferenceProvider, &filterExprFragments);
             id.AddInteger(predicateId);
 
             auto filterExprInfos = filterExprFragments.ToFragmentInfos("nestedFilter");
@@ -1470,7 +1580,7 @@ size_t TExpressionProfiler::Profile(
                 aggregateItem.StateType,
                 aggregateItem.ResultType,
                 aggregateItem.Name,
-                ExecutionBackend_,
+                {.ExecutionBackend = ExecutionBackend_},
                 Id_));
 
             if (ExecutionBackend_ == EExecutionBackend::WebAssembly) {
@@ -1515,6 +1625,57 @@ size_t TExpressionProfiler::Profile(
         MakeCodegenFragmentBodies(&codegenSource, fragmentInfos);
     }
 
+    bool considerLimit = !subqueryExpr->OrderClause &&
+        (subqueryExpr->Offset != 0 || subqueryExpr->Limit.has_value());
+    Fold(considerLimit);
+
+    int offsetId = -1;
+    int limitId = -1;
+    if (considerLimit || subqueryExpr->OrderClause) {
+        offsetId = Variables_->AddOpaque<i64>(subqueryExpr->Offset);
+        limitId = Variables_->AddOpaque<i64>(subqueryExpr->Limit.value_or(std::numeric_limits<i64>::max()));
+    }
+
+    if (auto orderClause = subqueryExpr->OrderClause.Get()) {
+        Fold(EFoldingObjectType::OrderOp);
+
+        auto orderExprIds = std::vector<size_t>();
+        auto orderColumnTypes = std::vector<EValueType>();
+        auto isDesc = std::vector<bool>();
+        auto orderExprFragments = TExpressionFragments();
+        id.AddInteger(orderClause->OrderItems.size());
+        for (const auto& orderItem : orderClause->OrderItems) {
+            orderExprIds.push_back(Profile(orderItem.Expression, &nestedReferenceProvider, &orderExprFragments));
+            orderColumnTypes.push_back(orderItem.Expression->GetWireType());
+            isDesc.push_back(orderItem.Descending);
+            id.AddInteger(orderExprIds.back());
+            id.AddBoolean(orderItem.Descending);
+        }
+
+        auto orderFragmentInfos = orderExprFragments.ToFragmentInfos("nestedOrder");
+        orderExprFragments.DumpArgs(orderExprIds);
+
+        auto schemaTypes = GetTypesFromSchema(*nestedSchema);
+        for (auto type : schemaTypes) {
+            Fold(static_cast<ui8>(type));
+        }
+
+        currentSlot = MakeCodegenNestedOrderOp(
+            &codegenSource,
+            &slotCount,
+            currentSlot,
+            orderFragmentInfos,
+            std::move(orderExprIds),
+            std::move(orderColumnTypes),
+            std::move(schemaTypes),
+            std::move(isDesc),
+            ComparerManager_,
+            offsetId,
+            limitId);
+
+        MakeCodegenFragmentBodies(&codegenSource, orderFragmentInfos);
+    }
+
     if (auto projectClause = subqueryExpr->ProjectClause.Get()) {
         Fold(EFoldingObjectType::ProjectOp);
 
@@ -1541,28 +1702,39 @@ size_t TExpressionProfiler::Profile(
         nestedSchema = projectClause->GetTableSchema();
     }
 
-    MakeCodegenSubqueryWriteOp(
-        &codegenSource,
-        currentSlot,
-        nestedSchema->GetColumnCount());
+    if (considerLimit) {
+        currentSlot = MakeCodegenOffsetLimiterOp(&codegenSource, &slotCount, currentSlot, offsetId, limitId);
+    }
 
-    std::vector<size_t> boundExprIds;
+    auto boundExprIds = std::vector<size_t>();
     for (const auto& [name, type] : nestedReferenceProvider.BoundReferences) {
-        auto referenceExpr = New<TReferenceExpression>(
-            type,
-            name);
+        auto referenceExpr = New<TReferenceExpression>(type, name);
+        boundExprIds.push_back(Profile(referenceExpr, referenceProvider, fragments, isolated));
+    }
 
-        size_t boundExprId = Profile(referenceExpr, referenceProvider, fragments, isolated);
+    for (size_t boundExprId : boundExprIds) {
         id.AddInteger(boundExprId);
-        boundExprIds.push_back(boundExprId);
+    }
+
+    if (mode == ESubqueryProfileMode::BuildDomainSubquery) {
+        id.AddInteger(closurePtrOpaqueIndex);
+        NHierarchicalJoin::NBuildDomainSubquery::MakeCodegenWriteOp(&codegenSource, currentSlot, closurePtrOpaqueIndex);
+    } else {
+        MakeCodegenSubqueryWriteOp(&codegenSource, currentSlot, nestedSchema->GetColumnCount());
     }
 
     Fold(id);
 
+    bool producesValue = mode != ESubqueryProfileMode::BuildDomainSubquery;
     fragments->DebugInfos.emplace_back(subqueryExpr, std::vector{fromExprIds});
     fragments->Items.emplace_back(
-        MakeCodegenSubqueryExpr(codegenSource, fromExprIds, boundExprIds, slotCount),
-        EValueType::Any,
+        MakeCodegenSubqueryExpr(
+            std::move(codegenSource),
+            std::move(fromExprIds),
+            std::move(boundExprIds),
+            slotCount,
+            producesValue),
+        producesValue ? EValueType::Any : EValueType::Null,
         /*nullable*/ false);
 
     return fragments->Items.size() - 1;
@@ -1614,17 +1786,21 @@ public:
         TCGVariables* variables,
         const TConstFunctionProfilerMapPtr& functionProfilers,
         const TConstAggregateProfilerMapPtr& aggregateProfilers,
-        bool useCanonicalNullRelations,
-        EExecutionBackend executionBackend,
-        EOptimizationLevel optimizationLevel,
-        bool allowUnorderedGroupByWithLimit,
-        i64 maxJoinBatchSize,
+        const TQueryFoldingProfilerOptions& options,
         NWebAssembly::TModuleBytecodeHashSet* const usedWebAssemblyFiles,
         const NWebAssembly::TModuleBytecode* const sdk)
-        : TExpressionProfiler(id, variables, functionProfilers, aggregateProfilers, useCanonicalNullRelations, executionBackend, usedWebAssemblyFiles, sdk)
-        , MaxJoinBatchSize_(maxJoinBatchSize)
-        , OptimizationLevel_(optimizationLevel)
-        , AllowUnorderedGroupByWithLimit_(allowUnorderedGroupByWithLimit)
+        : TExpressionProfiler(
+            id,
+            variables,
+            functionProfilers,
+            aggregateProfilers,
+            options.UseCanonicalNullRelations,
+            options.ExecutionBackend,
+            usedWebAssemblyFiles,
+            sdk)
+        , MaxJoinBatchSize_(options.MaxJoinBatchSize)
+        , OptimizationLevel_(options.OptimizationLevel)
+        , MaxJitStackFrameSize_(options.MaxJitStackFrameSize)
     { }
 
     void Profile(
@@ -1633,7 +1809,8 @@ public:
         size_t* slotCount,
         size_t inputSlot,
         TTableSchemaPtr schema,
-        bool mergeMode);
+        bool mergeMode,
+        const TJoinProfilerRegistry& joinProfilerRegistry);
 
     void Profile(
         TCodegenSource* codegenSource,
@@ -1644,23 +1821,43 @@ public:
     void Profile(
         TCodegenSource* codegenSource,
         const TConstFrontQueryPtr& query,
-        size_t* slotCount);
+        size_t* slotCount,
+        const TJoinProfilerRegistry& joinProfilerRegistry);
+
+private:
+    void ProfileHierarchicalJoin(
+        TCodegenSource* codegenSource,
+        size_t* slotCount,
+        size_t* currentSlot,
+        TTableSchemaPtr* schema,
+        const TConstHierarchicalJoinClausePtr& hierarchicalJoin,
+        const TJoinProfilerRegistry& joinProfilerRegistry);
 
 protected:
     const i64 MaxJoinBatchSize_;
     const EOptimizationLevel OptimizationLevel_;
-
-    // COMPAT(sabdenovch)
-    const bool AllowUnorderedGroupByWithLimit_;
+    const std::optional<int> MaxJitStackFrameSize_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+// If the query uses `WITH TOTALS` together with `LIMIT`, but without `ORDER BY`,
+// we should account totals on the query coordinator side,
+// since the coordinator decides which rows will be included into the response.
+// When totals are calculated at the coordinator, the coordinator should also finalize aggregated.
+bool ShouldFinalizeAggregatesAndAccountTotalsAtCoordinator(const TConstBaseQueryPtr& query)
+{
+    return query->GroupClause &&
+        query->GroupClause->TotalsMode != ETotalsMode::None &&
+        query->ScanOrder == EScanOrder::Ordered;
+}
 
 class TGroupByStreamManager
 {
 public:
     TGroupByStreamManager(
         bool finalMode,
+        bool exclusiveGroupKeyView,
         bool mergeMode,
         TCodegenSource* codegenSource,
         const TConstBaseQueryPtr& query,
@@ -1672,9 +1869,9 @@ public:
         const TCodegenFragmentInfosPtr& havingFragmentsInfos,
         size_t havingPredicateId,
         TCGVariables* variables,
-        bool combineGroupOpWithOrderOp,
-        bool allowUnorderedGroupByWithLimit)
+        bool combineGroupOpWithOrderOp)
         : FinalMode_(finalMode)
+        , ExclusiveGroupKeyView_(exclusiveGroupKeyView)
         , MergeMode_(mergeMode)
         , CodegenSource_(codegenSource)
         , Query_(query)
@@ -1689,7 +1886,6 @@ public:
         , HavingPredicateId_(havingPredicateId)
         , Variables_(variables)
         , CombineGroupOpWithOrderOp_(combineGroupOpWithOrderOp)
-        , AllowUnorderedGroupByWithLimit_(allowUnorderedGroupByWithLimit)
     { }
 
     void Process(size_t* intermediate, size_t* aggregated, size_t* delta, size_t* totals)
@@ -1704,6 +1900,7 @@ public:
 
 private:
     const bool FinalMode_;
+    const bool ExclusiveGroupKeyView_;
     const bool MergeMode_;
 
     TCodegenSource* CodegenSource_;
@@ -1727,25 +1924,13 @@ private:
 
     const bool CombineGroupOpWithOrderOp_;
 
-    // COMPAT(sabdenovch)
-    const bool AllowUnorderedGroupByWithLimit_;
-
-    // If the query uses `WITH TOTALS` together with `LIMIT`, but without `ORDER BY`,
-    // we should account totals on the query coordinator side,
-    // since the coordinator decides which rows will be included into the response.
-    // When totals are calculated at the coordinator, the coordinator should also finalize aggregated.
-    bool ShouldFinalizeAggregatesAndAccountTotalsAtCoordinator() const
-    {
-        return Query_->GroupClause->TotalsMode != ETotalsMode::None && Query_->GetScanOrder(AllowUnorderedGroupByWithLimit_) == EScanOrder::Ordered;
-    }
-
     // We should convert intermediates to deltas at the last stage of execution (query is final), since there will be no more groupings.
     // We can also convert intermediate to deltas if the query is disjoint (when the grouping key and the primary key are identical).
     void ConvertIntermediateToDelta(size_t* intermediate, size_t* delta) const
     {
         bool boundarySegmentsAreAlsoFinal = Query_->UseDisjointGroupBy && !CombineGroupOpWithOrderOp_;
 
-        if (boundarySegmentsAreAlsoFinal || FinalMode_) {
+        if (boundarySegmentsAreAlsoFinal || FinalMode_ || ExclusiveGroupKeyView_) {
             *delta = MakeCodegenMergeOp(CodegenSource_, SlotCount_, *intermediate, *delta);
             *intermediate = Dummy_;
         }
@@ -1790,11 +1975,11 @@ private:
 
     void LimitTotalsInput(size_t* totals) const
     {
-        bool considerLimit = (Query_->GetScanOrder(AllowUnorderedGroupByWithLimit_) == EScanOrder::Ordered) && Query_->IsFinal;
+        bool considerLimit = Query_->ScanOrder == EScanOrder::Ordered && Query_->IsFinal;
 
         if (considerLimit) {
             int offsetId = Variables_->AddOpaque<size_t>(Query_->Offset);
-            int limitId = Variables_->AddOpaque<size_t>(Query_->Limit);
+            int limitId = Variables_->AddOpaque<size_t>(Query_->Limit.value_or(std::numeric_limits<i64>::max()));
             *totals = MakeCodegenOffsetLimiterOp(CodegenSource_, SlotCount_, *totals, offsetId, limitId);
         }
     }
@@ -1805,7 +1990,7 @@ private:
             return;
         }
 
-        if (ShouldFinalizeAggregatesAndAccountTotalsAtCoordinator()) {
+        if (ShouldFinalizeAggregatesAndAccountTotalsAtCoordinator(Query_)) {
             if (!FinalMode_) {
                 // Do nothing.
             } else {
@@ -1856,7 +2041,7 @@ private:
 
     void AddDeltaToAggregated(size_t* delta, size_t* aggregated) const
     {
-        if (!ShouldFinalizeAggregatesAndAccountTotalsAtCoordinator()) {
+        if (!ShouldFinalizeAggregatesAndAccountTotalsAtCoordinator(Query_)) {
             *delta = MakeCodegenFinalizeOp(
                 CodegenSource_,
                 SlotCount_,
@@ -1879,7 +2064,7 @@ private:
             return;
         }
 
-        if (ShouldFinalizeAggregatesAndAccountTotalsAtCoordinator()) {
+        if (ShouldFinalizeAggregatesAndAccountTotalsAtCoordinator(Query_)) {
             *aggregated = MakeCodegenFinalizeOp(
                 CodegenSource_,
                 SlotCount_,
@@ -1926,10 +2111,12 @@ void TQueryProfiler::Profile(
     size_t* slotCount,
     size_t inputSlot,
     TTableSchemaPtr schema,
-    bool mergeMode)
+    bool mergeMode,
+    const TJoinProfilerRegistry& joinProfilerRegistry)
 {
     Fold(ExecutionBackend_);
     Fold(OptimizationLevel_);
+    Fold(MaxJitStackFrameSize_);
     size_t dummySlot = (*slotCount)++;
 
     size_t aggregatedSlot = dummySlot;
@@ -1937,13 +2124,16 @@ void TQueryProfiler::Profile(
     size_t totalsSlot = dummySlot;
 
     bool finalMode = query->IsFinal;
+    bool exclusiveGroupKeyView = query->HasExclusiveGroupKeyView;
+    bool finalizeAggregatesAtCoordinator = ShouldFinalizeAggregatesAndAccountTotalsAtCoordinator(query);
 
     Fold(EFoldingObjectType::FinalMode);
     Fold(finalMode);
     Fold(EFoldingObjectType::MergeMode);
     Fold(mergeMode);
+    Fold(exclusiveGroupKeyView);
     Fold(EFoldingObjectType::QueryIsOrdered);
-    Fold(query->GetScanOrder(AllowUnorderedGroupByWithLimit_));
+    Fold(query->ScanOrder);
 
     auto combineGroupOpWithOrderOp = TCodegenOrderOpInfosPtr();
 
@@ -1951,6 +2141,7 @@ void TQueryProfiler::Profile(
         Fold(EFoldingObjectType::GroupOp);
         Fold(groupClause->CommonPrefixWithPrimaryKey);
         Fold(query->UseDisjointGroupBy);
+        Fold(query->EnableCombineGroupOpWithOrderOp);
 
         bool addHaving = query->HavingClause && !IsTrue(query->HavingClause);
 
@@ -2012,7 +2203,7 @@ void TQueryProfiler::Profile(
                 aggregateItem.StateType,
                 aggregateItem.ResultType,
                 aggregateItem.Name,
-                ExecutionBackend_,
+                {.ExecutionBackend = ExecutionBackend_},
                 Id_));
 
             if (ExecutionBackend_ == EExecutionBackend::WebAssembly) {
@@ -2022,7 +2213,9 @@ void TQueryProfiler::Profile(
             }
 
             stateTypes.push_back(GetWireType(aggregateItem.StateType));
-            aggregatedTypes.push_back(GetWireType(aggregateItem.ResultType));
+            aggregatedTypes.push_back(GetWireType(finalizeAggregatesAtCoordinator
+                ? aggregateItem.StateType
+                : aggregateItem.ResultType));
         }
 
         auto fragmentInfos = expressionFragments.ToFragmentInfos("groupExpression");
@@ -2048,10 +2241,14 @@ void TQueryProfiler::Profile(
                     return TExpressionHasAggregatesChecker(groupClause->AggregateItems).Check(item.Expression);
                 });
 
-            if (!addHaving && !orderOpHasAggregates && groupClause->TotalsMode == ETotalsMode::None) {
+            if (query->EnableCombineGroupOpWithOrderOp &&
+                !addHaving &&
+                !orderOpHasAggregates &&
+                groupClause->TotalsMode == ETotalsMode::None)
+            {
                 Fold(EFoldingObjectType::CombineGroupOpWithOrderOp);
 
-                auto afterGroupSchema = groupClause->GetTableSchema(query->IsFinal);
+                auto sourceSchema = groupClause->GetTableSchema(finalMode);
 
                 std::vector<size_t> orderExprIds;
                 std::vector<bool> isDesc;
@@ -2059,7 +2256,8 @@ void TQueryProfiler::Profile(
                 TExpressionFragments orderExprFragments;
                 for (const auto& item : orderClause->OrderItems) {
                     orderExprIds.push_back(
-                        TExpressionProfiler::Profile(item.Expression, afterGroupSchema, &orderExprFragments));
+                        TExpressionProfiler::Profile(item.Expression, sourceSchema, &orderExprFragments));
+                    Fold(orderExprIds.back());
                     Fold(item.Descending);
                     isDesc.push_back(item.Descending);
                     orderColumnTypes.push_back(item.Expression->GetWireType());
@@ -2068,7 +2266,7 @@ void TQueryProfiler::Profile(
                 auto orderFragmentsInfos = orderExprFragments.ToFragmentInfos("orderExpression");
                 orderExprFragments.DumpArgs(orderExprIds);
 
-                auto schemaTypes = GetTypesFromSchema(*afterGroupSchema);
+                auto schemaTypes = GetTypesFromSchema(*sourceSchema);
                 for (auto type : schemaTypes) {
                     Fold(static_cast<ui8>(type));
                 }
@@ -2100,11 +2298,11 @@ void TQueryProfiler::Profile(
             groupClause->TotalsMode != ETotalsMode::None,
             // Input is ordered for ordered queries and bottom fragments if CommonPrefixWithPrimaryKey > 0.
             // Prefix comparer can be used only if input is ordered.
-            (!mergeMode || query->GetScanOrder(AllowUnorderedGroupByWithLimit_) == EScanOrder::Ordered) && (!combineGroupOpWithOrderOp) ? groupClause->CommonPrefixWithPrimaryKey : 0,
+            (!mergeMode || query->ScanOrder == EScanOrder::Ordered) && (!combineGroupOpWithOrderOp) ? groupClause->CommonPrefixWithPrimaryKey : 0,
             combineGroupOpWithOrderOp,
             ComparerManager_);
 
-        schema = groupClause->GetTableSchema(query->IsFinal);
+        schema = groupClause->GetTableSchema(/*isFinal*/ true);
 
         size_t havingPredicateId = 0;
         TCodegenFragmentInfosPtr havingFragmentsInfos;
@@ -2124,6 +2322,7 @@ void TQueryProfiler::Profile(
 
         auto manager = TGroupByStreamManager(
             finalMode,
+            exclusiveGroupKeyView,
             mergeMode,
             codegenSource,
             query,
@@ -2135,8 +2334,7 @@ void TQueryProfiler::Profile(
             havingFragmentsInfos,
             havingPredicateId,
             Variables_,
-            combineGroupOpWithOrderOp != nullptr,
-            AllowUnorderedGroupByWithLimit_);
+            combineGroupOpWithOrderOp != nullptr);
 
         manager.Process(&intermediateSlot, &aggregatedSlot, &deltaSlot, &totalsSlot);
 
@@ -2169,6 +2367,7 @@ void TQueryProfiler::Profile(
         for (int index = 0; index < orderItemCount; ++index) {
             const auto& item = orderClause->OrderItems[index];
             orderExprIds[index] = TExpressionProfiler::Profile(item.Expression, schema, &orderExprFragments);
+            Fold(orderExprIds[index]);
             Fold(item.Descending);
             isDesc[index] = item.Descending;
             orderColumnTypes[index] = item.Expression->GetWireType();
@@ -2195,6 +2394,28 @@ void TQueryProfiler::Profile(
         MakeCodegenFragmentBodies(codegenSource, orderFragmentsInfos);
     }
 
+    if (auto derivedQuery = dynamic_cast<const TQuery*>(query.Get())) {
+        for (const auto& hierarchicalJoin : derivedQuery->HierarchicalJoinsAfterGroupBy) {
+            ProfileHierarchicalJoin(
+                codegenSource,
+                slotCount,
+                &aggregatedSlot,
+                &schema,
+                hierarchicalJoin,
+                joinProfilerRegistry);
+        }
+    } else if (auto derivedQuery = dynamic_cast<const TFrontQuery*>(query.Get())) {
+        for (const auto& hierarchicalJoin : derivedQuery->HierarchicalJoinsAfterGroupBy) {
+            ProfileHierarchicalJoin(
+                codegenSource,
+                slotCount,
+                &aggregatedSlot,
+                &schema,
+                hierarchicalJoin,
+                joinProfilerRegistry);
+        }
+    }
+
     if (auto projectClause = query->ProjectClause.Get()) {
         Fold(EFoldingObjectType::ProjectOp);
 
@@ -2217,7 +2438,7 @@ void TQueryProfiler::Profile(
         schema = projectClause->GetTableSchema();
     }
 
-    bool considerLimit = (query->Limit < std::numeric_limits<i64>::max()) &&
+    bool considerLimit = query->Limit.has_value() &&
         !query->OrderClause &&
         (!query->GroupClause || query->IsFinal);
     Fold(considerLimit);
@@ -2226,7 +2447,7 @@ void TQueryProfiler::Profile(
         // it is safe to apply `limit` to the finalSlot of grouping queries.
 
         int offsetId = Variables_->AddOpaque<size_t>(query->Offset);
-        int limitId = Variables_->AddOpaque<size_t>(query->Limit);
+        int limitId = Variables_->AddOpaque<size_t>(*query->Limit);
 
         aggregatedSlot = MakeCodegenOffsetLimiterOp(codegenSource, slotCount, aggregatedSlot, offsetId, limitId);
     }
@@ -2271,7 +2492,9 @@ void TQueryProfiler::Profile(
                 }
 
                 for (const auto& item : query->GroupClause->AggregateItems) {
-                    aggregatedTypes.emplace_back(GetWireType(item.ResultType));
+                    aggregatedTypes.emplace_back(GetWireType(finalizeAggregatesAtCoordinator
+                        ? item.StateType
+                        : item.ResultType));
                 }
 
                 aggregatedSlot = MakeCodegenAddStreamOp(
@@ -2351,6 +2574,93 @@ i64 InferRowWeightWithNoStrings(const TTableSchemaPtr& schema)
     return result;
 }
 
+void TQueryProfiler::ProfileHierarchicalJoin(
+    TCodegenSource* codegenSource,
+    size_t* slotCount,
+    size_t* currentSlot,
+    TTableSchemaPtr* schema,
+    const TConstHierarchicalJoinClausePtr& hierarchicalJoin,
+    const TJoinProfilerRegistry& joinProfilerRegistry)
+{
+    Fold(EFoldingObjectType::HierarchicalJoinOp);
+    Fold(hierarchicalJoin->IsLeft);
+
+    const auto& buildDomainSubquery = hierarchicalJoin->SelfSideJoinKeys;
+
+    int closurePtrIndex = Variables_->AddOpaque<THierarchicalJoinClosure*>(nullptr);
+
+    auto buildDomainFragments = TExpressionFragments();
+    auto outerSchemaProvider = TReferenceProvider{*schema, {}, nullptr};
+    size_t buildDomainSubqueryExprId = TExpressionProfiler::Profile(
+        buildDomainSubquery.Get(),
+        &outerSchemaProvider,
+        &buildDomainFragments,
+        /*isolated=*/ false,
+        ESubqueryProfileMode::BuildDomainSubquery,
+        closurePtrIndex);
+
+    ++buildDomainFragments.Items[buildDomainSubqueryExprId].UseCount;
+    auto buildDomainFragmentInfos = buildDomainFragments.ToFragmentInfos("buildDomainSubquery");
+    buildDomainFragments.DumpArgs({buildDomainSubqueryExprId});
+    MakeCodegenFragmentBodies(codegenSource, buildDomainFragmentInfos);
+
+    auto selfKeyTypes = std::vector<EValueType>();
+    {
+        for (const auto& item : buildDomainSubquery->ProjectClause->Projections) {
+            selfKeyTypes.push_back(item.Expression->GetWireType());
+        }
+    }
+
+    int paramsIndex = Variables_->AddOpaque<TSingleJoinParameters>(TSingleJoinParameters{
+        .KeySize = hierarchicalJoin->ForeignEquations.size(),
+        .IsLeft = hierarchicalJoin->IsLeft,
+        .IsPartiallySorted = false,
+        .ForeignColumns = hierarchicalJoin->GetForeignColumnIndices(),
+        .JoinRowsProducer = joinProfilerRegistry.CreateHierarchicalJoinRowsProducer(hierarchicalJoin),
+    });
+
+    auto joiningSubqueryFragments = TExpressionFragments();
+    auto outerSchemaProviderForJoiningSubquery = TReferenceProvider{*schema, {}, nullptr};
+    size_t joiningSubqueryExprId = TExpressionProfiler::Profile(
+        hierarchicalJoin->JoiningSubquery.Get(),
+        &outerSchemaProviderForJoiningSubquery,
+        &joiningSubqueryFragments,
+        /*isolated*/ false,
+        ESubqueryProfileMode::JoiningSubquery,
+        closurePtrIndex,
+        paramsIndex);
+
+    ++joiningSubqueryFragments.Items[joiningSubqueryExprId].UseCount;
+    auto joiningSubqueryFragmentInfos = joiningSubqueryFragments.ToFragmentInfos("joiningSubquery");
+    joiningSubqueryFragments.DumpArgs({joiningSubqueryExprId});
+    MakeCodegenFragmentBodies(codegenSource, joiningSubqueryFragmentInfos);
+
+    auto primaryRowTypes = std::vector<EValueType>();
+    {
+        for (const auto& column : (*schema)->Columns()) {
+            primaryRowTypes.push_back(column.GetWireType());
+        }
+    }
+
+    Fold(primaryRowTypes.size());
+    *currentSlot = NHierarchicalJoin::MakeCodegenJoinOp(
+        codegenSource,
+        slotCount,
+        *currentSlot,
+        paramsIndex,
+        buildDomainFragmentInfos,
+        buildDomainSubqueryExprId,
+        std::move(selfKeyTypes),
+        ComparerManager_,
+        primaryRowTypes,
+        closurePtrIndex,
+        joiningSubqueryExprId,
+        joiningSubqueryFragmentInfos);
+
+    *schema = hierarchicalJoin->GetTableSchema(**schema);
+    TSchemaProfiler::Profile(*schema);
+}
+
 void TQueryProfiler::Profile(
     TCodegenSource* codegenSource,
     const TConstQueryPtr& query,
@@ -2387,7 +2697,8 @@ void TQueryProfiler::Profile(
 
     auto joinGroups = GetJoinGroups(query->JoinClauses, schema);
     if (!joinGroups.empty()) {
-        YT_LOG_DEBUG("Join groups: [%v]", JoinToString(joinGroups));
+        YT_TLOG_DEBUG("Grouping joins")
+            .With("JoinGroups", JoinToString(joinGroups));
     }
 
     size_t joinIndex = 0;
@@ -2438,6 +2749,7 @@ void TQueryProfiler::Profile(
                     arrayExpressions[index],
                     schema,
                     &arrayAndPredicateFragments);
+                Fold(arrayIds[index]);
             }
 
             auto fragmentInfos = arrayAndPredicateFragments.ToFragmentInfos("joinedArrays");
@@ -2491,8 +2803,11 @@ void TQueryProfiler::Profile(
 
         size_t joinBatchSize = MaxJoinBatchSize_;
 
-        if ((query->GetScanOrder(AllowUnorderedGroupByWithLimit_) == EScanOrder::Ordered) && query->Offset + query->Limit < static_cast<ssize_t>(joinBatchSize)) {
-            joinBatchSize = query->Offset + query->Limit;
+        if (query->Limit &&
+            query->ScanOrder == EScanOrder::Ordered &&
+            query->Offset + *query->Limit < static_cast<ssize_t>(joinBatchSize))
+        {
+            joinBatchSize = query->Offset + *query->Limit;
         }
 
         std::vector<TSingleJoinCGParameters> parameters;
@@ -2505,6 +2820,7 @@ void TQueryProfiler::Profile(
             const auto& joinClause = query->JoinClauses[joinIndex];
 
             int equationCount = joinClause->SelfEquations.size();
+            Fold(equationCount);
 
             std::vector<size_t> selfKeys(equationCount);
             std::vector<EValueType> lookupKeyTypes(equationCount);
@@ -2513,6 +2829,7 @@ void TQueryProfiler::Profile(
                     joinClause->SelfEquations[index],
                     schema,
                     &equationFragments);
+                Fold(selfKeys[index]);
                 lookupKeyTypes[index] = joinClause->SelfEquations[index]->GetWireType();
             }
 
@@ -2527,10 +2844,11 @@ void TQueryProfiler::Profile(
 
             parameters.push_back(std::move(codegenParameters));
 
+            size_t joinKeySize = joinClause->ForeignEquations.size();
             TSingleJoinParameters singleJoinParameters{
-                .KeySize = joinClause->ForeignEquations.size(),
+                .KeySize = joinKeySize,
                 .IsLeft = joinClause->IsLeft,
-                .IsPartiallySorted = joinClause->ForeignKeyPrefix < singleJoinParameters.KeySize,
+                .IsPartiallySorted = joinClause->ForeignKeyPrefix < joinKeySize,
                 .ForeignColumns = joinClause->GetForeignColumnIndices(),
                 .JoinRowsProducer = joinProfilerRegistry.GetJoinProfilerOrThrow(joinIndex)->Profile(),
             };
@@ -2580,6 +2898,12 @@ void TQueryProfiler::Profile(
         TSchemaProfiler::Profile(schema);
     }
 
+    auto savedSchemaBeforeWhereClause = schema;
+
+    for (const auto& hierarchicalJoin : query->HierarchicalJoinsInWhereClause) {
+        ProfileHierarchicalJoin(codegenSource, slotCount, &currentSlot, &schema, hierarchicalJoin, joinProfilerRegistry);
+    }
+
     if (whereClause && !IsTrue(whereClause)) {
         Fold(EFoldingObjectType::FilterOp);
         TExpressionFragments filterExprFragments;
@@ -2597,16 +2921,24 @@ void TQueryProfiler::Profile(
         MakeCodegenFragmentBodies(codegenSource, fragmentInfos);
     }
 
-    Profile(codegenSource, query, slotCount, currentSlot, schema, /*mergeMode*/ false);
+    schema = savedSchemaBeforeWhereClause;
+
+    for (const auto& hierarchicalJoin : query->HierarchicalJoinsBeforeGroupBy) {
+        ProfileHierarchicalJoin(codegenSource, slotCount, &currentSlot, &schema, hierarchicalJoin, joinProfilerRegistry);
+    }
+
+    Profile(codegenSource, query, slotCount, currentSlot, schema, /*mergeMode*/ false, joinProfilerRegistry);
 }
 
 void TQueryProfiler::Profile(
     TCodegenSource* codegenSource,
     const TConstFrontQueryPtr& query,
-    size_t* slotCount)
+    size_t* slotCount,
+    const TJoinProfilerRegistry& joinProfilerRegistry)
 {
     Fold(ExecutionBackend_);
     Fold(OptimizationLevel_);
+    Fold(MaxJitStackFrameSize_);
     Fold(EFoldingObjectType::ScanOp);
 
     auto schema = query->GetRenamedSchema();
@@ -2630,7 +2962,7 @@ void TQueryProfiler::Profile(
         ExecutionBackend_);
 
     // Front query always perform merge.
-    Profile(codegenSource, query, slotCount, currentSlot, schema, /*mergeMode*/ true);
+    Profile(codegenSource, query, slotCount, currentSlot, schema, /*mergeMode*/ true, joinProfilerRegistry);
 }
 
 } // namespace
@@ -2686,14 +3018,10 @@ TCGQueryGenerator Profile(
     llvm::FoldingSetNodeID* id,
     TCGVariables* variables,
     const TJoinProfilerRegistry& joinProfilerRegistry,
-    bool useCanonicalNullRelations,
-    EExecutionBackend executionBackend,
-    EOptimizationLevel optimizationLevel,
+    const TQueryFoldingProfilerOptions& options,
     const TConstFunctionProfilerMapPtr& functionProfilers,
     const TConstAggregateProfilerMapPtr& aggregateProfilers,
-    const NWebAssembly::TModuleBytecode& sdk,
-    bool allowUnorderedGroupByWithLimit,
-    i64 maxJoinBatchSize)
+    const NWebAssembly::TModuleBytecode& sdk)
 {
     auto usedWebAssemblyFiles = New<NWebAssembly::TModuleBytecodeHashSet>();
 
@@ -2702,11 +3030,7 @@ TCGQueryGenerator Profile(
         variables,
         functionProfilers,
         aggregateProfilers,
-        useCanonicalNullRelations,
-        executionBackend,
-        optimizationLevel,
-        allowUnorderedGroupByWithLimit,
-        maxJoinBatchSize,
+        options,
         usedWebAssemblyFiles.get(),
         &sdk);
 
@@ -2716,7 +3040,7 @@ TCGQueryGenerator Profile(
     if (auto derivedQuery = dynamic_cast<const TQuery*>(query.Get())) {
         profiler.Profile(&codegenSource, derivedQuery, &slotCount, joinProfilerRegistry);
     } else if (auto derivedQuery = dynamic_cast<const TFrontQuery*>(query.Get())) {
-        profiler.Profile(&codegenSource, derivedQuery, &slotCount);
+        profiler.Profile(&codegenSource, derivedQuery, &slotCount, joinProfilerRegistry);
     } else {
         YT_ABORT();
     }
@@ -2725,7 +3049,12 @@ TCGQueryGenerator Profile(
             =,
             codegenSource = std::move(codegenSource)
         ] {
-            return CodegenQuery(&codegenSource, slotCount, executionBackend, optimizationLevel, sdk, *usedWebAssemblyFiles);
+            return CodegenQuery(
+                &codegenSource,
+                slotCount,
+                options,
+                sdk,
+                *usedWebAssemblyFiles);
         };
 }
 

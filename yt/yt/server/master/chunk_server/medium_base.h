@@ -1,14 +1,14 @@
 #pragma once
 
-#include "public.h"
+#include "private.h"
 
 #include <yt/yt/server/master/object_server/object.h>
 
 #include <yt/yt/server/master/security_server/acl.h>
 
-#include <yt/yt/core/misc/property.h>
-
 #include <library/cpp/yt/memory/ref_tracked.h>
+
+#include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NChunkServer {
 
@@ -36,8 +36,8 @@ public:
     TDomesticMedium* AsDomestic();
     const TDomesticMedium* AsDomestic() const;
 
-    virtual void Save(NCellMaster::TSaveContext& context) const;
-    virtual void Load(NCellMaster::TLoadContext& context);
+private:
+    PHOENIX_DECLARE_VIRTUAL_TYPE(TMedium, 0x7c3a5f12);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TMedium)

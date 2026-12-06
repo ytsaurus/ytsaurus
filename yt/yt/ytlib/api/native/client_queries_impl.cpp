@@ -7,6 +7,7 @@
 #include <yt/yt/ytlib/query_tracker_client/helpers.h>
 #include <yt/yt/ytlib/query_tracker_client/query_tracker_service_proxy.h>
 
+#include <yt/yt/core/misc/protobuf_helpers.h>
 #include <yt/yt/core/yson/protobuf_helpers.h>
 
 namespace NYT::NApi::NNative {
@@ -24,7 +25,7 @@ using namespace NChunkClient::NProto;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TQueryId TClient::DoStartQuery(EQueryEngine engine, const TString& query, const TStartQueryOptions& options)
+TQueryId TClient::DoStartQuery(EQueryEngine engine, const std::string& query, const TStartQueryOptions& options)
 {
     TQueryTrackerServiceProxy proxy(
         Connection_->GetQueryTrackerChannelOrThrow(options.QueryTrackerStage));
@@ -57,6 +58,10 @@ TQueryId TClient::DoStartQuery(EQueryEngine engine, const TString& query, const 
         for (const auto& aco : *options.AccessControlObjects) {
             protoAccessControlObjects->add_items(aco);
         }
+    }
+
+    if (options.MutationId) {
+        ToProto(rpcRequest->mutable_mutating_options(), options);
     }
 
     for (const auto& sec : options.Secrets) {
@@ -116,6 +121,7 @@ TQueryResult TClient::DoGetQueryResult(TQueryId queryId, i64 resultIndex, const 
     req->SetUser(*Options_.User);
 
     auto* rpcRequest = req->mutable_rpc_proxy_request();
+    rpcRequest->set_raw_result(options.RawResult);
     rpcRequest->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(rpcRequest->mutable_query_id(), queryId);
     rpcRequest->set_result_index(resultIndex);
@@ -146,6 +152,7 @@ IUnversionedRowsetPtr TClient::DoReadQueryResult(TQueryId queryId, i64 resultInd
     req->SetUser(*Options_.User);
 
     auto* rpcRequest = req->mutable_rpc_proxy_request();
+    rpcRequest->set_raw_result(options.RawResult);
     rpcRequest->set_query_tracker_stage(options.QueryTrackerStage);
     ToProto(rpcRequest->mutable_query_id(), queryId);
     rpcRequest->set_result_index(resultIndex);
@@ -191,6 +198,10 @@ TQuery TClient::DoGetQuery(TQueryId queryId, const TGetQueryOptions& options)
     }
     if (options.Timestamp) {
         rpcRequest->set_timestamp(ToProto(options.Timestamp));
+    }
+
+    if (options.ProgressOptions) {
+        rpcRequest->set_progress_options(ToProto(ConvertToYsonString(options.ProgressOptions)));
     }
 
     auto rsp = WaitFor(req->Invoke()).ValueOrThrow();
@@ -257,7 +268,7 @@ TListQueriesResult TClient::DoListQueries(const TListQueriesOptions& options)
     return TListQueriesResult{
         .Queries = std::move(queries),
         .Incomplete = rpcResponse.incomplete(),
-        .Timestamp = rpcResponse.timestamp(),
+        .Timestamp = FromProto<NTransactionClient::TTimestamp>(rpcResponse.timestamp()),
     };
 }
 
@@ -324,6 +335,7 @@ TGetQueryTrackerInfoResult TClient::DoGetQueryTrackerInfo(const TGetQueryTracker
             supportedFeraturesMap->AddChild("not_indexing_on_proxies", ConvertToNode(true));
             supportedFeraturesMap->AddChild("declare_params_on_proxies", ConvertToNode(true));
             supportedFeraturesMap->AddChild("tutorials_on_proxies", ConvertToNode(true));
+            supportedFeraturesMap->AddChild("progress_v2_on_proxies", ConvertToNode(true));
             mergedSupportedFeatures = ConvertToYsonString(supportedFeraturesMap);
         }
     }

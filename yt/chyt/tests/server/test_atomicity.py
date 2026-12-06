@@ -9,7 +9,7 @@ from yt.common import wait, update as config_update
 
 from yt.test_helpers import assert_items_equal
 
-from base import ClickHouseTestBase, Clique, QueryFailedError, enable_sequoia
+from base import ClickHouseTestBase, Clique, QueryFailedError, enable_sequoia, with_tablet_cell
 
 import yt.yson as yson
 
@@ -35,16 +35,16 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
             },
         }
 
-    @authors("gudqeit", "dakovalkov")
+    @authors("ivanzhukov", "gudqeit", "dakovalkov")
     @pytest.mark.parametrize("table_read_lock_mode", ["none", "sync"])
     def test_read_for_static_table(self, table_read_lock_mode):
-        create("table", "//tmp/t_in", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/t_in", attributes={"schema": [{"name": "a", "type": "int64"}]})
         rows = [{"a": i} for i in range(10)]
-        write_table("//tmp/t_in", rows, verbose=False)
-        with Clique(1) as clique:
+        write_table(f"{self.tmp_path}/t_in", rows, verbose=False)
+        with Clique(1, disable_chunk_spec_cache=True) as clique:
             def remove_table():
                 wait_breakpoint("static")
-                remove("//tmp/t_in")
+                remove(f"{self.tmp_path}/t_in")
                 release_breakpoint("static")
 
             thread = threading.Thread(target=remove_table)
@@ -55,24 +55,24 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                 "chyt.testing.chunk_spec_fetcher_breakpoint": get_breakpoint_node("static"),
             }
 
-            query = "select * from `//tmp/t_in`"
+            query = f"select * from `{self.tmp_path}/t_in`"
 
             if table_read_lock_mode == "sync":
                 result = clique.make_query(query, settings=settings)
                 assert_items_equal(result, rows)
 
             elif table_read_lock_mode == "none":
-                with raises_yt_error(QueryFailedError):
+                with raises_yt_error(code=QueryFailedError):
                     clique.make_query(query, settings=settings)
 
             thread.join()
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_read_and_write_transactions(self):
-        create("table", "//tmp/t_in", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/t_in", attributes={"schema": [{"name": "a", "type": "int64"}]})
         rows = [{"a": i} for i in range(100)]
-        write_table("//tmp/t_in", rows, verbose=False)
-        create("table", "//tmp/t_out", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t_in", rows, verbose=False)
+        create("table", f"{self.tmp_path}/t_out", attributes={"schema": [{"name": "a", "type": "int64"}]})
 
         with Clique(3, config_patch={"clickhouse": {"settings": {"max_threads": 1}},
                                      "yt": {"subquery": {"min_data_weight_per_subquery": 1}}}) as clique:
@@ -81,28 +81,28 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                 "chyt.execution.table_read_lock_mode": "sync",
             }
 
-            with raises_yt_error(QueryFailedError):
-                query = "insert into `//tmp/t_out` select throwIf(a = 50, 'Generate error') from `//tmp/t_in`"
+            with raises_yt_error(code=QueryFailedError):
+                query = f"insert into `{self.tmp_path}/t_out` select throwIf(a = 50, 'Generate error') from `{self.tmp_path}/t_in`"
                 clique.make_query(query, settings=settings)
-            assert read_table("//tmp/t_out", verbose=False) == []
+            assert read_table(f"{self.tmp_path}/t_out", verbose=False) == []
 
-            clique.make_query("insert into `//tmp/t_out` select * from `//tmp/t_in`", settings=settings)
-            assert_items_equal(read_table("//tmp/t_out", verbose=False), rows)
-            assert get("//tmp/t_out/@chunk_count") == 3
+            clique.make_query(f"insert into `{self.tmp_path}/t_out` select * from `{self.tmp_path}/t_in`", settings=settings)
+            assert_items_equal(read_table(f"{self.tmp_path}/t_out", verbose=False), rows)
+            assert get(f"{self.tmp_path}/t_out/@chunk_count") == 3
 
-            clique.make_query("insert into `<append=%false>//tmp/t_in` select * from `//tmp/t_in`",
+            clique.make_query(f"insert into `<append=%false>{self.tmp_path}/t_in` select * from `{self.tmp_path}/t_in`",
                               settings={"parallel_distributed_insert_select": 1})
-            assert_items_equal(read_table("//tmp/t_in", verbose=False), rows)
+            assert_items_equal(read_table(f"{self.tmp_path}/t_in", verbose=False), rows)
 
-            query = 'create table "//tmp/s_out" engine YtTable() as select * from "//tmp/t_in"'
+            query = f'create table "{self.tmp_path}/s_out" engine YtTable() as select * from "{self.tmp_path}/t_in"'
             clique.make_query(query, settings=settings)
-            assert_items_equal(read_table("//tmp/s_out", verbose=False), rows)
+            assert_items_equal(read_table(f"{self.tmp_path}/s_out", verbose=False), rows)
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_join_with_locks(self):
         create(
             "table",
-            "//tmp/t1",
+            f"{self.tmp_path}/t1",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "required": True, "sort_order": "ascending"},
@@ -112,7 +112,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
         )
         create(
             "table",
-            "//tmp/t2",
+            f"{self.tmp_path}/t2",
             attributes={
                 "schema": [
                     {"name": "key", "type": "int64", "required": True, "sort_order": "ascending"},
@@ -131,9 +131,9 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
         ]
 
         for rows in lhs_rows:
-            write_table("<append=%true>//tmp/t1", rows)
+            write_table(f"<append=%true>{self.tmp_path}/t1", rows)
         for rows in rhs_rows:
-            write_table("<append=%true>//tmp/t2", rows)
+            write_table(f"<append=%true>{self.tmp_path}/t2", rows)
 
         with Clique(1) as clique:
             expected = [
@@ -144,7 +144,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
             ]
 
             # Test without any interruption
-            query = ("select key, lhs, rhs from `//tmp/t1` t1 join `//tmp/t2` t2 "
+            query = (f"select key, lhs, rhs from `{self.tmp_path}/t1` t1 join `{self.tmp_path}/t2` t2 "
                      "on t1.key = t2.key order by key")
             settings = {"chyt.execution.table_read_lock_mode": "sync"}
             assert clique.make_query(query, settings=settings) == expected
@@ -153,8 +153,8 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
             def remove_tables():
                 wait_breakpoint("join")
 
-                remove("//tmp/t1")
-                remove("//tmp/t2")
+                remove(f"{self.tmp_path}/t1")
+                remove(f"{self.tmp_path}/t2")
 
                 release_breakpoint("join")
 
@@ -166,29 +166,29 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                 "chyt.testing.chunk_spec_fetcher_breakpoint": get_breakpoint_node("join"),
             }
 
-            query = ("select key, lhs, rhs from `//tmp/t1` t1 join (select * from `//tmp/t2`) t2 "
+            query = (f"select key, lhs, rhs from `{self.tmp_path}/t1` t1 join (select * from `{self.tmp_path}/t2`) t2 "
                      "on t1.key = t2.key order by key")
             assert clique.make_query(query, settings=settings) == expected
 
             thread.join()
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_read_for_link(self):
-        create("table", "//tmp/t_in1", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/t_in1", attributes={"schema": [{"name": "a", "type": "int64"}]})
         rows = [{"a": i} for i in range(10)]
-        write_table("//tmp/t_in1", rows, verbose=False)
+        write_table(f"{self.tmp_path}/t_in1", rows, verbose=False)
 
-        create("table", "//tmp/t_in2", attributes={"schema": [{"name": "a", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/t_in2", attributes={"schema": [{"name": "a", "type": "int64"}]})
 
-        link("//tmp/t_in1", "//tmp/link")
+        link(f"{self.tmp_path}/t_in1", f"{self.tmp_path}/link")
 
         with Clique(1) as clique:
             def change_link():
                 wait_breakpoint("link")
 
-                link("//tmp/t_in2", "//tmp/link", force=True)
-                assert read_table("//tmp/link") == []
-                remove("//tmp/t_in1")
+                link(f"{self.tmp_path}/t_in2", f"{self.tmp_path}/link", force=True)
+                assert read_table(f"{self.tmp_path}/link") == []
+                remove(f"{self.tmp_path}/t_in1")
 
                 release_breakpoint("link")
 
@@ -200,15 +200,15 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                 "chyt.testing.chunk_spec_fetcher_breakpoint": get_breakpoint_node("link"),
             }
 
-            query = "select * from `//tmp/link`"
+            query = f"select * from `{self.tmp_path}/link`"
             result = clique.make_query(query, settings=settings)
             assert_items_equal(result, rows)
 
             thread.join()
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_yt_tables_function(self):
-        create("map_node", "//tmp/dir")
+        create("map_node", f"{self.tmp_path}/dir")
 
         def create_test_table(path, table_num):
             create(
@@ -222,15 +222,15 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
             )
             write_table(path, [{"a": table_num}])
 
-        create_test_table("//tmp/dir/t0", 0)
-        create_test_table("//tmp/dir/t1", 1)
+        create_test_table(f"{self.tmp_path}/dir/t0", 0)
+        create_test_table(f"{self.tmp_path}/dir/t1", 1)
 
         with Clique(1) as clique:
             def remove_tables():
                 wait_breakpoint("yt_tables")
 
-                remove("//tmp/dir/t0")
-                remove("//tmp/dir/t1")
+                remove(f"{self.tmp_path}/dir/t0")
+                remove(f"{self.tmp_path}/dir/t1")
 
                 release_breakpoint("yt_tables")
 
@@ -242,18 +242,19 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                 "chyt.testing.chunk_spec_fetcher_breakpoint": get_breakpoint_node("yt_tables"),
             }
 
-            query = "select * from ytTables('//tmp/dir/t0', '//tmp/dir/t1') order by a"
+            query = f"select * from ytTables('{self.tmp_path}/dir/t0', '{self.tmp_path}/dir/t1') order by a"
             assert clique.make_query(query, settings=settings) == [{"a": 0}, {"a": 1}]
 
             thread.join()
 
-    @authors("gudqeit")
+    @with_tablet_cell
+    @authors("ivanzhukov", "gudqeit")
     @pytest.mark.parametrize("table_read_lock_mode", ["none", "sync"])
     def test_read_for_dynamic_table(self, table_read_lock_mode):
         with Clique(1, config_patch=self.get_config_for_dynamic_table_tests()) as clique:
             create(
                 "table",
-                "//tmp/dt",
+                f"{self.tmp_path}/dt",
                 attributes={
                     "dynamic": True,
                     "schema": [
@@ -264,18 +265,18 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                     "dynamic_store_auto_flush_period": yson.YsonEntity(),
                 },
             )
-            sync_mount_table("//tmp/dt")
+            sync_mount_table(f"{self.tmp_path}/dt")
 
             data = [{"key": i, "value": "foo" + str(i)} for i in range(10)]
 
             for i in range(10):
-                insert_rows("//tmp/dt", [data[i]])
+                insert_rows(f"{self.tmp_path}/dt", [data[i]])
 
             extra_row = {"key": 10, "value": "foo10"}
 
             def edit_table():
                 wait_breakpoint("dynamic")
-                insert_rows("//tmp/dt", [extra_row])
+                insert_rows(f"{self.tmp_path}/dt", [extra_row])
                 release_breakpoint("dynamic")
 
             thread = threading.Thread(target=edit_table)
@@ -286,7 +287,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                 "chyt.testing.chunk_spec_fetcher_breakpoint": get_breakpoint_node("dynamic"),
             }
 
-            query = "select * from `//tmp/dt` order by key"
+            query = f"select * from `{self.tmp_path}/dt` order by key"
             result = clique.make_query(query, settings=settings)
 
             if table_read_lock_mode == "sync":
@@ -298,12 +299,13 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
 
             thread.join()
 
-    @authors("gudqeit")
+    @with_tablet_cell
+    @authors("ivanzhukov", "gudqeit")
     @pytest.mark.parametrize("table_read_lock_mode", ["best_effort", "sync"])
     def test_locks_and_chunk_removing(self, table_read_lock_mode):
         create(
             "table",
-            "//tmp/dt",
+            f"{self.tmp_path}/dt",
             attributes={
                 "dynamic": True,
                 "schema": [
@@ -314,21 +316,21 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                 "dynamic_store_auto_flush_period": yson.YsonEntity(),
             },
         )
-        sync_mount_table("//tmp/dt")
+        sync_mount_table(f"{self.tmp_path}/dt")
 
         data = [{"key": i, "value": "foo" + str(i)} for i in range(10)]
-        insert_rows("//tmp/dt", data)
+        insert_rows(f"{self.tmp_path}/dt", data)
 
-        sync_unmount_table("//tmp/dt")
-        sync_mount_table("//tmp/dt")
+        sync_unmount_table(f"{self.tmp_path}/dt")
+        sync_mount_table(f"{self.tmp_path}/dt")
 
         with Clique(1, config_patch=self.get_config_for_dynamic_table_tests()) as clique:
             def remove_table():
                 wait_breakpoint("stream")
 
-                chunks = get("//tmp/dt/@chunk_ids")
+                chunks = get(f"{self.tmp_path}/dt/@chunk_ids")
                 assert len(chunks) == 1
-                remove("//tmp/dt")
+                remove(f"{self.tmp_path}/dt")
 
                 def chunk_is_removed():
                     try:
@@ -349,31 +351,31 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                 "chyt.testing.input_stream_factory_breakpoint": get_breakpoint_node("stream"),
             }
 
-            query = "select * from `//tmp/dt` order by key"
+            query = f"select * from `{self.tmp_path}/dt` order by key"
 
             assert clique.make_query(query, settings=settings) == data
 
             thread.join()
 
-    @authors("gudqeit", "kvk1920")
+    @authors("ivanzhukov", "gudqeit", "kvk1920")
     @pytest.mark.parametrize("table_read_lock_mode", ["none", "sync"])
     def test_concat_tables_range_function(self, table_read_lock_mode):
-        create("map_node", "//tmp/test_dir")
+        create("map_node", f"{self.tmp_path}/test_dir")
         for table_index in range(1, 4):
             create(
                 "table",
-                "//tmp/test_dir/table_" + str(table_index),
+                f"{self.tmp_path}/test_dir/table_" + str(table_index),
                 attributes={"schema": [{"name": "i", "type": "int64"}]},
             )
-            write_table("//tmp/test_dir/table_" + str(table_index), [{"i": table_index}])
+            write_table(f"{self.tmp_path}/test_dir/table_" + str(table_index), [{"i": table_index}])
 
         with Clique(1) as clique:
             def modify_tables():
                 wait_breakpoint("concat")
 
-                remove("//tmp/test_dir/table_1")
-                write_table("//tmp/test_dir/table_2", [{"i": 4}])
-                write_table("<append=%true>//tmp/test_dir/table_3", [{"i": 5}])
+                remove(f"{self.tmp_path}/test_dir/table_1")
+                write_table(f"{self.tmp_path}/test_dir/table_2", [{"i": 4}])
+                write_table(f"<append=%true>{self.tmp_path}/test_dir/table_3", [{"i": 5}])
 
                 release_breakpoint("concat")
 
@@ -385,7 +387,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                 "chyt.testing.concat_table_range_breakpoint": get_breakpoint_node("concat"),
             }
 
-            query = "select * from concatYtTablesRange('//tmp/test_dir', 'table_1') order by i"
+            query = f"select * from concatYtTablesRange('{self.tmp_path}/test_dir', 'table_1') order by i"
 
             if table_read_lock_mode == "none":
                 # Table contents were [1], [2] and [3] before requests.
@@ -401,14 +403,14 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
 
             thread.join()
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     @pytest.mark.parametrize("table_read_lock_mode", ["none", "sync"])
     def test_yt_list_nodes(self, table_read_lock_mode):
-        create("map_node", "//tmp/test_dir")
+        create("map_node", f"{self.tmp_path}/test_dir")
         for table_index in range(1, 3):
             create(
                 "table",
-                "//tmp/test_dir/table_" + str(table_index),
+                f"{self.tmp_path}/test_dir/table_" + str(table_index),
                 attributes={"schema": [{"name": "i", "type": "int64"}], "annotation": "A"},
             )
 
@@ -416,15 +418,15 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
             def edit_test_dir():
                 wait_breakpoint("list_nodes")
 
-                yt_commands.set("//tmp/test_dir/table_1/@annotation", "B")
+                yt_commands.set(f"{self.tmp_path}/test_dir/table_1/@annotation", "B")
                 # NB: set of "annotation" attribute doesn't change revision so
                 # use write_table here to make ListDir() implementation to
                 # notice node change between list and lock.
-                write_table("//tmp/test_dir/table_1", [{"i": 23}])
-                remove("//tmp/test_dir/table_2")
+                write_table(f"{self.tmp_path}/test_dir/table_1", [{"i": 23}])
+                remove(f"{self.tmp_path}/test_dir/table_2")
                 create(
                     "table",
-                    "//tmp/test_dir/table_3",
+                    f"{self.tmp_path}/test_dir/table_3",
                     attributes={"schema": [{"name": "i", "type": "int64"}]},
                 )
 
@@ -438,12 +440,12 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                 "chyt.testing.list_dirs_breakpoint": get_breakpoint_node("list_nodes"),
             }
 
-            query = "select $path, annotation from ytListNodes('//tmp/test_dir') order by $path"
+            query = f"select $path, annotation from ytListNodes('{self.tmp_path}/test_dir') order by $path"
 
             if table_read_lock_mode == "none":
                 expected = [
-                    {"$path": "//tmp/test_dir/table_1", "annotation": "A"},
-                    {"$path": "//tmp/test_dir/table_2", "annotation": "A"}
+                    {"$path": f"{self.tmp_path}/test_dir/table_1", "annotation": "A"},
+                    {"$path": f"{self.tmp_path}/test_dir/table_2", "annotation": "A"}
                 ]
             elif table_read_lock_mode == "sync":
                 # ytListNodes(D) consists of 3 steps:
@@ -468,7 +470,7 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                     # "table_2" had been removed after it's listed but before
                     # it's locked. Such situations still shouldn't cause resolve
                     # errors during query execution.
-                    expected = [{"$path": "//tmp/test_dir/table_1", "annotation": "B"}]
+                    expected = [{"$path": f"{self.tmp_path}/test_dir/table_1", "annotation": "B"}]
                 else:
                     # Annotation of "table_1" was changed before lock is
                     # acquired but attributes were read before lock acquisition
@@ -478,8 +480,8 @@ class TestClickHouseAtomicity(ClickHouseTestBase):
                     # "table_2" had been removed before it's locked but snapshot
                     # lock of test_dir prolonged its lifetime.
                     expected = [
-                        {"$path": "//tmp/test_dir/table_1", "annotation": "A"},
-                        {"$path": "//tmp/test_dir/table_2", "annotation": "A"},
+                        {"$path": f"{self.tmp_path}/test_dir/table_1", "annotation": "A"},
+                        {"$path": f"{self.tmp_path}/test_dir/table_2", "annotation": "A"},
                     ]
 
             assert clique.make_query(query, settings=settings) == expected
@@ -499,96 +501,103 @@ class TestQueryWithExternalTransaction(ClickHouseTestBase):
         def __exit__(self, type, value, traceback):
             abort_transaction(self.tx)
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_read(self):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "i", "type": "int64"}]})
-        write_table("//tmp/t", [{"i": 1}])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t", [{"i": 1}])
 
         with Clique(2) as clique:
             with self.ChytParentTransaction() as (tx, tx_settings):
-                node_id = lock("//tmp/t", tx=tx, mode="snapshot")['node_id']
-                write_table("<append=%true>//tmp/t", [{"i": 2}])
-                assert clique.make_query("select * from `//tmp/t`", settings=tx_settings) == [{"i": 1}]
+                node_id = lock(f"{self.tmp_path}/t", tx=tx, mode="snapshot")['node_id']
+                write_table(f"<append=%true>{self.tmp_path}/t", [{"i": 2}])
+                assert clique.make_query(f"select * from `{self.tmp_path}/t`", settings=tx_settings) == [{"i": 1}]
                 time.sleep(5)
                 # There are no hanging locks left.
                 assert get(f"#{node_id}/@lock_count") == 1
 
-    @authors("buyval01")
+    @authors("ivanzhukov", "buyval01")
     def test_write(self):
-        create("table", "//tmp/t", attributes={"schema": [{"name": "i", "type": "int64"}]})
-        write_table("//tmp/t", [{"i": 1}])
+        create("table", f"{self.tmp_path}/t", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/t", [{"i": 1}])
 
-        create("table", "//tmp/tt", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        create("table", f"{self.tmp_path}/tt", attributes={"schema": [{"name": "i", "type": "int64"}]})
 
         with Clique(2) as clique:
-            instances = clique.get_active_instances()
+            cached_instances = set()
 
             # Mutating queries within an external transaction should not invalidate clique's cache.
             # After each such query, we need to check the cache on every instance.
-            def check_cache_hit(hit=True):
-                for inst in instances:
-                    cache_hit_counter = clique.get_profiler_counter("clickhouse/yt/object_attribute_cache/hit", instance_id=inst.attributes["job_cookie"])
-                    cache_miss_counter = clique.get_profiler_counter("clickhouse/yt/object_attribute_cache/miss", instance_id=inst.attributes["job_cookie"])
+            def check_cache_hit():
+                clique.wait_instance_count(2)
+                for inst in clique.get_active_instances():
+                    for _ in range(1 if str(inst) in cached_instances else 2):
+                        cache_hit_counter = clique.get_profiler_counter(
+                            "clickhouse/yt/object_attribute_cache/hit",
+                            instance_id=inst.attributes["job_cookie"],
+                        )
+                        cache_miss_counter = clique.get_profiler_counter(
+                            "clickhouse/yt/object_attribute_cache/miss",
+                            instance_id=inst.attributes["job_cookie"],
+                        )
 
-                    clique.make_direct_query(inst, "select * from `//tmp/t`")
+                        clique.make_direct_query(inst, f"select * from `{self.tmp_path}/t`")
 
-                    if hit:
-                        wait(lambda: cache_miss_counter.get_delta() != 0 or cache_hit_counter.get_delta() > 0)
-                        assert cache_miss_counter.get_delta() == 0
-                    else:
-                        wait(lambda: cache_hit_counter.get_delta() != 0 or cache_miss_counter.get_delta() > 0)
-                        assert cache_hit_counter.get_delta() == 0
+                        wait(lambda: cache_miss_counter.get_delta() != 0 or
+                             cache_hit_counter.get_delta() > 0)
+                        if str(inst) in cached_instances:
+                            assert cache_miss_counter.get_delta() == 0
+                        cached_instances.add(str(inst))
 
             # Populate cache.
-            check_cache_hit(hit=False)
+            check_cache_hit()
 
             with self.ChytParentTransaction() as (tx, tx_settings):
-                query = "insert into `//tmp/tt` select * from `//tmp/t`"
+                query = f"insert into `{self.tmp_path}/tt` select * from `{self.tmp_path}/t`"
                 clique.make_query(query, settings=config_update({"parallel_distributed_insert_select": 1}, tx_settings))
-                assert read_table("//tmp/tt", tx=tx) == [{"i": 1}]
-                assert read_table("//tmp/tt") == []
+                assert read_table(f"{self.tmp_path}/tt", tx=tx) == [{"i": 1}]
+                assert read_table(f"{self.tmp_path}/tt") == []
 
             check_cache_hit()
 
             with self.ChytParentTransaction() as (tx, tx_settings):
-                query = 'insert into "//tmp/t" (*) values (3)'
+                query = f'insert into "{self.tmp_path}/t" (*) values (3)'
                 clique.make_query(query, settings=tx_settings)
-                assert read_table("//tmp/t", tx=tx) == [{"i": 1}, {"i": 3}]
-                assert read_table("//tmp/t") == [{"i": 1}]
+                assert read_table(f"{self.tmp_path}/t", tx=tx) == [{"i": 1}, {"i": 3}]
+                assert read_table(f"{self.tmp_path}/t") == [{"i": 1}]
 
             check_cache_hit()
 
             with self.ChytParentTransaction() as (tx, tx_settings):
-                query = 'create table "//tmp/t_copy" engine YtTable() as select * from "//tmp/t"'
+                query = f'create table "{self.tmp_path}/t_copy" engine YtTable() as select * from "{self.tmp_path}/t"'
                 clique.make_query(query, settings=tx_settings)
-                assert exists("//tmp/t_copy", tx=tx)
-                assert not exists("//tmp/t_copy")
+                assert exists(f"{self.tmp_path}/t_copy", tx=tx)
+                assert not exists(f"{self.tmp_path}/t_copy")
 
             check_cache_hit()
 
             with self.ChytParentTransaction() as (tx, tx_settings):
-                query = 'truncate table "//tmp/t"'
+                query = f'truncate table "{self.tmp_path}/t"'
                 clique.make_query(query, settings=tx_settings)
-                assert read_table("//tmp/t", tx=tx) == []
-                assert read_table("//tmp/t") == [{"i": 1}]
+                assert read_table(f"{self.tmp_path}/t", tx=tx) == []
+                assert read_table(f"{self.tmp_path}/t") == [{"i": 1}]
 
             check_cache_hit()
 
             with self.ChytParentTransaction() as (tx, tx_settings):
-                query = 'rename table "//tmp/t" to "//tmp/t_renamed"'
+                query = f'rename table "{self.tmp_path}/t" to "{self.tmp_path}/t_renamed"'
                 clique.make_query(query, settings=tx_settings)
-                assert not exists("//tmp/t", tx=tx)
-                assert exists("//tmp/t_renamed", tx=tx)
-                assert exists("//tmp/t")
-                assert not exists("//tmp/t_renamed")
+                assert not exists(f"{self.tmp_path}/t", tx=tx)
+                assert exists(f"{self.tmp_path}/t_renamed", tx=tx)
+                assert exists(f"{self.tmp_path}/t")
+                assert not exists(f"{self.tmp_path}/t_renamed")
 
             check_cache_hit()
 
             with self.ChytParentTransaction() as (tx, tx_settings):
-                query = 'drop table "//tmp/t"'
+                query = f'drop table "{self.tmp_path}/t"'
                 clique.make_query(query, settings=tx_settings)
-                assert not exists("//tmp/t", tx=tx)
-                assert exists("//tmp/t")
+                assert not exists(f"{self.tmp_path}/t", tx=tx)
+                assert exists(f"{self.tmp_path}/t")
 
             check_cache_hit()
 

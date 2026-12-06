@@ -15,7 +15,17 @@
 
 #include <yt/yt/server/master/transaction_server/proto/transaction_manager.pb.h>
 
+#include <yt/yt/server/lib/hydra/hydra_manager.h>
+
 #include <yt/yt/server/lib/transaction_server/helpers.h>
+
+#include <yt/yt/core/concurrency/periodic_executor.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
+
+#include <yt/yt/core/rpc/service.h>
+
+#include <yt/yt/core/ytree/virtual.h>
 
 namespace NYT::NTransactionServer {
 
@@ -23,36 +33,107 @@ using namespace NCellMaster;
 using namespace NConcurrency;
 using namespace NHydra;
 using namespace NObjectServer;
+using namespace NYTree;
 
 using TEphemeralTransactionPtr = TEphemeralObjectPtr<TTransaction>;
 using TWeakTransactionPtr = TWeakObjectPtr<TTransaction>;
 
-static constinit const auto Logger = TransactionServerLogger;
+namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TTransactionFinishRequestBase::Persist(const TPersistenceContext& context)
+constinit const auto Logger = TransactionServerLogger;
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TTransactionIdHash
 {
-    using NYT::Persist;
-    Persist(context, AuthenticationIdentity.User);
-    Persist(context, AuthenticationIdentity.UserTag);
-    Persist(context, MutationId);
+    template <class C>
+    size_t operator()(const TObjectPtr<TTransaction, C>& ptr) const
+    {
+        return THash<TTransactionId>{}(ptr ? ptr->GetId() : NullTransactionId);
+    }
+
+    size_t operator()(TTransactionId id) const
+    {
+        return THash<TTransactionId>{}(id);
+    }
+
+    size_t operator()(TTransaction* transaction) const
+    {
+        return operator()(transaction ? transaction->GetId() : NullTransactionId);
+    }
+};
+
+struct TTransactionIdIsEqual
+{
+    template <class C>
+    bool operator()(const TObjectPtr<TTransaction, C>& lhs, const TObjectPtr<TTransaction, C>& rhs) const
+    {
+        return lhs == rhs;
+    }
+
+    template <class C>
+    bool operator()(const TObjectPtr<TTransaction, C>& lhs, TTransactionId rhs) const
+    {
+        return (lhs ? lhs->GetId() : NullTransactionId) == rhs;
+    }
+
+    template <class C>
+    bool operator()(TTransactionId lhs, const TObjectPtr<TTransaction, C>& rhs) const
+    {
+        return operator()(rhs, lhs);
+    }
+
+    template <class C>
+    bool operator()(const TObjectPtr<TTransaction, C>& lhs, TTransaction* rhs) const
+    {
+        return lhs.Get() == rhs;
+    }
+
+    template <class C>
+    bool operator()(TTransaction* lhs, const TObjectPtr<TTransaction, C>& rhs) const
+    {
+        return operator()(rhs, lhs);
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TTransactionFinishRequestBase::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, AuthenticationIdentity);
+    PHOENIX_REGISTER_FIELD(2, MutationId);
 }
 
-void TTransactionCommitRequest::Persist(const TPersistenceContext& context)
+PHOENIX_DEFINE_TYPE(TTransactionFinishRequestBase);
+
+void TTransactionCommitRequest::RegisterMetadata(auto&& registrar)
 {
-    TTransactionFinishRequestBase::Persist(context);
-    NYT::Persist(context, PrerequisiteTransactionIds);
+    registrar.template BaseType<TTransactionFinishRequestBase>();
+
+    PHOENIX_REGISTER_FIELD(1, PrerequisiteTransactionIds);
 }
 
-void TTransactionAbortRequest::Persist(const TPersistenceContext& context)
+PHOENIX_DEFINE_TYPE(TTransactionCommitRequest);
+
+void TTransactionAbortRequest::RegisterMetadata(auto&& registrar)
 {
-    TTransactionFinishRequestBase::Persist(context);
-    NYT::Persist(context, Force);
+    registrar.template BaseType<TTransactionFinishRequestBase>();
+
+    PHOENIX_REGISTER_FIELD(1, Force);
 }
 
-void TTransactionExpirationRequest::Persist(const TPersistenceContext& /*context*/)
+PHOENIX_DEFINE_TYPE(TTransactionAbortRequest);
+
+void TTransactionExpirationRequest::RegisterMetadata(auto&& /*registrar*/)
 { }
+
+PHOENIX_DEFINE_TYPE(TTransactionExpirationRequest);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -60,59 +141,57 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-auto MakeFinishRequestFormatter(const TTransactionFinishRequest& request)
+NLogging::TLoggingTagList MakeFinishRequestTags(const TTransactionFinishRequest& request)
 {
-    return MakeFormatterWrapper([request] (TStringBuilderBase* builder) {
-        Visit(request,
-            [&] (const TTransactionCommitRequest& request) {
-                builder->AppendFormat(", RequestKind: Commit, PrerequisiteTransactionIds: %v, MutationId: %v, AuthenticationIdentity: %v",
-                    request.PrerequisiteTransactionIds,
-                    request.MutationId,
-                    request.AuthenticationIdentity);
-            },
-            [&] (const TTransactionAbortRequest& request) {
-                builder->AppendFormat(", RequestKind: Abort, Force: %v, MutationId: %v, AtuthenticationIdentity: %v",
-                    request.Force,
-                    request.MutationId,
-                    request.AuthenticationIdentity);
-            },
-            [&] (const TTransactionExpirationRequest& /*request*/) {
-                builder->AppendString(", RequestKind: Expiration");
-            });
-    });
+    return Visit(request,
+        [] (const TTransactionCommitRequest& request) {
+            return NLogging::TLoggingTagList()
+                .With("RequestKind", "Commit")
+                .With("PrerequisiteTransactionIds", request.PrerequisiteTransactionIds)
+                .With("MutationId", request.MutationId)
+                .With("AuthenticationIdentity", request.AuthenticationIdentity);
+        },
+        [] (const TTransactionAbortRequest& request) {
+            return NLogging::TLoggingTagList()
+                .With("RequestKind", "Abort")
+                .With("Force", request.Force)
+                .With("MutationId", request.MutationId)
+                .With("AuthenticationIdentity", request.AuthenticationIdentity);
+        },
+        [] (const TTransactionExpirationRequest& /*request*/) {
+            return NLogging::TLoggingTagList()
+                .With("RequestKind", "Expiration");
+        });
 }
 
 [[nodiscard]] bool CheckTransaction(
     TTransaction* transaction,
     TStringBuf actionDescription,
-    auto additionalFormatter)
+    const NLogging::TLoggingTagList& tags)
 {
     if (!IsObjectAlive(transaction)) {
-        YT_LOG_ALERT("Attempted to %v non-alive transaction (TransactionId: %v%v)",
-            actionDescription,
-            GetObjectId(transaction),
-            additionalFormatter);
+        YT_TLOG_ALERT("Attempted to act on a non-alive transaction")
+            .With("Action", actionDescription)
+            .With("TransactionId", GetObjectId(transaction))
+            .With(tags);
         return false;
     }
     if (transaction->IsCypressTransaction() && transaction->IsForeign()) {
-        YT_LOG_ALERT("Attempted to %v foreign Cypress transaction (TransactionId: %v%v)",
-            actionDescription,
-            GetObjectId(transaction),
-            additionalFormatter);
+        YT_TLOG_ALERT("Attempted to act on a foreign Cypress transaction")
+            .With("Action", actionDescription)
+            .With("TransactionId", GetObjectId(transaction))
+            .With(tags);
         return false;
     }
 
     return true;
 }
 
-void NoopFormatter(TStringBuilderBase* /*builder*/)
-{ }
-
 [[nodiscard]] bool CheckTransaction(
     TTransaction* transaction,
     TStringBuf actionDescription)
 {
-    return CheckTransaction(transaction, actionDescription, MakeFormatterWrapper(NoopFormatter));
+    return CheckTransaction(transaction, actionDescription, {});
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -137,17 +216,17 @@ public:
 
         auto it = Transactions_.find(transaction);
         if (it == Transactions_.end()) {
-            YT_LOG_ALERT("Attempted to enqueue non-registered transaction %v (TransactionId: %v)",
-                Action_,
-                GetObjectId(transaction));
+            YT_TLOG_ALERT("Attempted to enqueue non-registered transaction")
+                .With("Action", Action_)
+                .With("TransactionId", GetObjectId(transaction));
             return std::nullopt;
         }
 
         auto& transactionInfo = it->second;
         if (transactionInfo.QueueIterator) {
-            YT_LOG_ALERT("Attempted to enqueue already enqueued transaction %v (TransactionId: %v)",
-                Action_,
-                GetObjectId(transaction));
+            YT_TLOG_ALERT("Attempted to enqueue already enqueued transaction")
+                .With("Action", Action_)
+                .With("TransactionId", GetObjectId(transaction));
             return std::nullopt;
         }
 
@@ -166,8 +245,8 @@ public:
     TTransaction* Dequeue()
     {
         if (Queue_.empty()) {
-            YT_LOG_ALERT("Attempted to dequeue transaction %v from empty queue",
-                Action_);
+            YT_TLOG_ALERT("Attempted to dequeue transaction from empty queue")
+                .With("Action", Action_);
             return nullptr;
         }
 
@@ -179,22 +258,22 @@ public:
         YT_ASSERT(transaction);
         auto it = Transactions_.find(transaction);
         if (it == Transactions_.end()) {
-            YT_LOG_ALERT("Transaction %v queue is broken: dequeued transaction does not registered (TransactionId: %v)",
-                Action_,
-                GetObjectId(transaction));
+            YT_TLOG_ALERT("Transaction queue is broken: dequeued transaction is not registered")
+                .With("Action", Action_)
+                .With("TransactionId", GetObjectId(transaction));
             return nullptr;
         }
         auto& queueIterator = it->second.QueueIterator;
         if (!queueIterator) {
-            YT_LOG_ALERT("Transaction %v queue is broken: dequeued transaction has not registered queue iterator (TransactionId: %v)",
-                Action_,
-                GetObjectId(transaction));
+            YT_TLOG_ALERT("Transaction queue is broken: dequeued transaction has not registered queue iterator")
+                .With("Action", Action_)
+                .With("TransactionId", GetObjectId(transaction));
             return nullptr;
         }
         if (*queueIterator != Queue_.begin()) {
-            YT_LOG_ALERT("Transaction %v queue is broken: dequeued transaction has invalid queue iterator (TransactionId: %v)",
-                Action_,
-                GetObjectId(transaction));
+            YT_TLOG_ALERT("Transaction queue is broken: dequeued transaction has invalid queue iterator")
+                .With("Action", Action_)
+                .With("TransactionId", GetObjectId(transaction));
             return nullptr;
         }
 
@@ -218,9 +297,9 @@ public:
             TEphemeralTransactionPtr(transaction),
             TTransactionInfo{.BackoffStrategy = TBackoffStrategy(retryOptions)}).second)
         {
-            YT_LOG_ALERT("Transaction %v registered twice (TransactionId: %v)",
-                Action_,
-                GetObjectId(transaction));
+            YT_TLOG_ALERT("Transaction registered twice")
+                .With("Action", Action_)
+                .With("TransactionId", GetObjectId(transaction));
         }
     }
 
@@ -257,6 +336,28 @@ public:
         Queue_.clear();
     }
 
+    // Used in Orchid implementation.
+
+    void ListKeys(std::vector<std::string>* result, i64 limit) const
+    {
+        for (const auto& [transaction, info] : Transactions_) {
+            if (std::ssize(*result) >= limit) {
+                break;
+            }
+
+            if (!IsObjectAlive(transaction)) {
+                continue;
+            }
+
+            result->push_back(ToString(transaction->GetId()));
+        }
+    }
+
+    bool Contains(TTransactionId transactionId) const
+    {
+        return Transactions_.contains(transactionId);
+    }
+
 private:
     const TStringBuf Action_;
 
@@ -268,7 +369,7 @@ private:
         TBackoffStrategy BackoffStrategy;
         std::optional<TQueueIterator> QueueIterator;
     };
-    THashMap<TEphemeralTransactionPtr, TTransactionInfo> Transactions_;
+    THashMap<TEphemeralTransactionPtr, TTransactionInfo, TTransactionIdHash, TTransactionIdIsEqual> Transactions_;
     TQueue Queue_;
 };
 
@@ -285,6 +386,8 @@ class TTransactionFinisher
 public:
     explicit TTransactionFinisher(TBootstrap* bootstrap)
         : TMasterAutomatonPart(bootstrap, EAutomatonThreadQueue::TransactionFinisher)
+        , OrchidService_(New<TTransactionFinisherOrchidService>(MakeWeak(this))
+            ->Via(Bootstrap_->GetHydraFacade()->GetGuardedAutomatonInvoker(EAutomatonThreadQueue::TransactionFinisher)))
         , LeasesRevocationQueue_("lease revocation")
         , FinishQueue_("finish")
     {
@@ -322,11 +425,10 @@ public:
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
         YT_VERIFY(IsLeader());
 
-        if (!CheckTransaction(transaction, "begin finish request for", MakeFormatterWrapper([&] (TStringBuilderBase* builder) {
-                builder->AppendFormat(", RequestId: %v, Method: %v",
-                    context->GetRequestId(),
-                    context->GetMethod());
-            })) ||
+        auto requestTags = NLogging::TLoggingTagList()
+            .With("RequestId", context->GetRequestId())
+            .With("Method", context->GetMethod());
+        if (!CheckTransaction(transaction, "BeginFinishRequest", requestTags) ||
             transaction->GetPersistentState() != ETransactionState::Active ||
             FinishQueue_.Contains(transaction))
         {
@@ -348,11 +450,11 @@ public:
             OnActiveRequestFinished(requestId, std::move(transaction), {});
         }).Via(EpochAutomatonInvoker_));
 
-        YT_LOG_DEBUG("Active transaction finish request registered (RequestId: %v, TransactionId: %v, Method: %v, ActiveRequestCount: %v)",
-            context->GetRequestId(),
-            transaction->GetId(),
-            context->GetMethod(),
-            requestCount);
+        YT_TLOG_DEBUG("Active transaction finish request registered")
+            .With("RequestId", context->GetRequestId())
+            .With("TransactionId", transaction->GetId())
+            .With("Method", context->GetMethod())
+            .With("ActiveRequestCount", requestCount);
     }
 
     void PersistRequest(
@@ -362,46 +464,46 @@ public:
     {
         YT_VERIFY(HasMutationContext());
 
-        if (!CheckTransaction(transaction, "persist finish request for", MakeFinishRequestFormatter(request))) {
+        if (!CheckTransaction(transaction, "PersistFinishRequest", MakeFinishRequestTags(request))) {
             return;
         }
 
         auto leasesState = transaction->GetTransactionLeasesState();
         if (leasesState == ETransactionLeasesState::Active) {
-            YT_LOG_ALERT("Attempted to persist finish request for foreign Cypress transaction before lease revocation (TransactionId: %v, LeasesState: %v%v)",
-                transaction->GetId(),
-                leasesState,
-                MakeFinishRequestFormatter(request));
+            YT_TLOG_ALERT("Attempted to persist finish request for foreign Cypress transaction before lease revocation")
+                .With("TransactionId", transaction->GetId())
+                .With("LeasesState", leasesState)
+                .With(MakeFinishRequestTags(request));
             return;
         }
 
         auto [it, inserted] = Requests_.emplace(TWeakTransactionPtr(transaction), request);
         if (!inserted) {
             if (!update) {
-                YT_LOG_DEBUG("Transaction finish request was already persisted (TransactionId: %v, LeasesState: %v%v)",
-                    transaction->GetId(),
-                    leasesState,
-                    MakeFinishRequestFormatter(it->second));
+                YT_TLOG_DEBUG("Transaction finish request was already persisted")
+                    .With("TransactionId", transaction->GetId())
+                    .With("LeasesState", leasesState)
+                    .With(MakeFinishRequestTags(it->second));
                 return;
             }
 
             it->second = request;
         }
 
-        YT_LOG_DEBUG("Transaction finish %v (TransactionId: %v, LeasesState: %v%v)",
-            inserted ? "request persisted" : "persisted request updated",
-            transaction->GetId(),
-            leasesState,
-            MakeFinishRequestFormatter(request));
+        YT_TLOG_DEBUG("Transaction finish request stored")
+            .With("Inserted", inserted)
+            .With("TransactionId", transaction->GetId())
+            .With("LeasesState", leasesState)
+            .With(MakeFinishRequestTags(request));
 
         if (inserted && IsLeader()) {
             auto activeRequestCount = GetActiveRequestCount(transaction);
             if (activeRequestCount == 0) {
                 ScheduleFinish(transaction);
             } else {
-                YT_LOG_DEBUG("Transaction still has active request count (TransactionId: %v, ActiveRequestCount: %v)",
-                    transaction->GetId(),
-                    activeRequestCount);
+                YT_TLOG_DEBUG("Transaction still has active request count")
+                    .With("TransactionId", transaction->GetId())
+                    .With("ActiveRequestCount", activeRequestCount);
             }
         }
     }
@@ -411,20 +513,19 @@ public:
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
         YT_VERIFY(IsLeader());
 
-        if (!CheckTransaction(transaction, "schedule expired transaction leases revocation for")) {
+        if (!CheckTransaction(transaction, "ScheduleExpiredTransactionLeasesRevocation")) {
             return;
         }
 
-        if (transaction->GetPersistentState() != ETransactionState::Active ||
-            transaction->GetTransactionLeasesState() != ETransactionLeasesState::Active)
-        {
+        if (transaction->GetPersistentState() != ETransactionState::Active) {
             return;
         }
 
         LeasesRevocationQueue_.Add(transaction, GetDynamicConfig()->Retries);
         RevokeLeasesForExpiredTransaction(transaction);
 
-        YT_LOG_DEBUG("Lease revocation for expired transaction scheduled (TransactionId: %v)", transaction->GetId());
+        YT_TLOG_DEBUG("Lease revocation for expired transaction scheduled")
+            .With("TransactionId", transaction->GetId());
     }
 
     TFuture<void> EndRequestAndGetFailedCommitCompletionFuture(
@@ -452,10 +553,10 @@ public:
             // NB: request may be not registered if lease revocation was already
             // started by someone else.
             if (it->second.erase(requestId) == 1) {
-                YT_LOG_DEBUG("Active transaction finish request unregistered due to commit failure (RequestId: %v, TransactionId: %v, ActiveRequestCount: %v)",
-                    requestId,
-                    transactionId,
-                    it->second.size());
+                YT_TLOG_DEBUG("Active transaction finish request unregistered due to commit failure")
+                    .With("RequestId", requestId)
+                    .With("TransactionId", transactionId)
+                    .With("ActiveRequestCount", it->second.size());
             }
         }
 
@@ -465,10 +566,10 @@ public:
         }
 
         auto activeRequestCount = GetActiveRequestCount(transaction);
-        YT_LOG_DEBUG("Active transaction finish request unregistered because of commit failure (RequestId: %v, TransactionId: %v, ActiveRequestCount: %v)",
-            requestId,
-            transactionId,
-            activeRequestCount);
+        YT_TLOG_DEBUG("Active transaction finish request unregistered because of commit failure")
+            .With("RequestId", requestId)
+            .With("TransactionId", transactionId)
+            .With("ActiveRequestCount", activeRequestCount);
 
         if (activeRequestCount == 0) {
             // Transaction finish may be already scheduled in this case:
@@ -497,8 +598,15 @@ public:
         }
     }
 
+    IYPathServicePtr GetOrchidService() override
+    {
+        return OrchidService_;
+    }
+
 private:
     DECLARE_THREAD_AFFINITY_SLOT(AutomatonThread);
+
+    const IYPathServicePtr OrchidService_;
 
     TPeriodicExecutorPtr Executor_;
 
@@ -511,36 +619,109 @@ private:
     THashMap<TEphemeralTransactionPtr, TPromise<void>> FailedCommitCompletionPromises_;
 
     // Persistent.
-    THashMap<TWeakTransactionPtr, TTransactionFinishRequest> Requests_;
+    THashMap<TWeakTransactionPtr, TTransactionFinishRequest, TTransactionIdHash, TTransactionIdIsEqual> Requests_;
+
+    class TTransactionFinisherOrchidService
+        : public TVirtualMapBase
+    {
+    public:
+        explicit TTransactionFinisherOrchidService(TWeakPtr<TTransactionFinisher> owner)
+            : Owner_(std::move(owner))
+        { }
+
+        std::vector<std::string> GetKeys(i64 limit) const override
+        {
+            auto owner = Owner_.Lock();
+            if (!owner) {
+                return {};
+            }
+
+            std::vector<std::string> keys;
+            keys.reserve(std::min<i64>(limit, owner->Requests_.size()));
+            for (const auto& [transaction, request] : owner->Requests_) {
+                if (std::ssize(keys) >= limit) {
+                    break;
+                }
+                if (IsObjectAlive(transaction)) {
+                    keys.push_back(ToString(transaction->GetId()));
+                }
+            }
+
+            owner->LeasesRevocationQueue_.ListKeys(&keys, limit);
+
+            SortUnique(keys);
+
+            return keys;
+        }
+
+        i64 GetSize() const override
+        {
+            auto owner = Owner_.Lock();
+            return owner ? owner->Requests_.size()  + owner->LeasesRevocationQueue_.Size() : 0;
+        }
+
+        IYPathServicePtr FindItemService(const std::string& key) const override
+        {
+            auto transactionId = TTransactionId::FromString(key);
+
+            auto owner = Owner_.Lock();
+            if (!owner) {
+                return nullptr;
+            }
+
+            bool transactionFound = false;
+            bool requestPersisted = false;
+
+            if (owner->Requests_.contains(transactionId)) {
+                transactionFound = true;
+                requestPersisted = true;
+            } else if (owner->LeasesRevocationQueue_.Contains(transactionId)) {
+                transactionFound = true;
+            }
+
+            if (!transactionFound) {
+                return nullptr;
+            }
+
+            return ConvertToNode(BIND([requestPersisted] (NYson::IYsonConsumer* consumer) {
+                BuildYsonFluently(consumer)
+                    .BeginMap()
+                        .Item("phase")
+                            .Value(requestPersisted ? "finish" : "lease_revocation")
+                    .EndMap();
+            }));
+        }
+
+    private:
+        const TWeakPtr<TTransactionFinisher> Owner_;
+    };
 
     void ScheduleFinish(TTransaction* transaction)
     {
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
         YT_VERIFY(IsLeader());
 
-        if (!CheckTransaction(transaction, "schedule finish of")) {
+        if (!CheckTransaction(transaction, "ScheduleFinish")) {
             return;
         }
 
         auto leasesState = transaction->GetTransactionLeasesState();
         if (leasesState == ETransactionLeasesState::Active) {
-            YT_LOG_ALERT("Attempted to schedule transaction finish with active leases (TransactionId: %v)",
-                transaction->GetId());
+            YT_TLOG_ALERT("Attempted to schedule transaction finish with active leases")
+                .With("TransactionId", transaction->GetId());
             return;
         }
 
         if (!Requests_.contains(transaction)) {
-            YT_LOG_ALERT("Attempted to schedule unregistered transaction finish (TransactionId: %v)",
-                transaction->GetId());
+            YT_TLOG_ALERT("Attempted to schedule unregistered transaction finish")
+                .With("TransactionId", transaction->GetId());
             return;
         }
 
         if (auto activeRequestCount = GetActiveRequestCount(transaction)) {
-            YT_LOG_ALERT(
-                "Attempted to schedule transaction finish until its active requests are finished "
-                "(TransactionId: %v, ActiveRequestCount: %v)",
-                transaction->GetId(),
-                activeRequestCount);
+            YT_TLOG_ALERT("Attempted to schedule transaction finish until its active requests are finished")
+                .With("TransactionId", transaction->GetId())
+                .With("ActiveRequestCount", activeRequestCount);
             return;
         }
 
@@ -549,8 +730,8 @@ private:
         if (transaction->GetTransactionLeasesState() == ETransactionLeasesState::Revoked) {
             EnqueueFinish(transaction);
         } else {
-            YT_LOG_DEBUG("Delaying transaction finish until lease revocation (TransactionId: %v)",
-                transaction->GetId());
+            YT_TLOG_DEBUG("Delaying transaction finish until lease revocation")
+                .With("TransactionId", transaction->GetId());
 
             transaction->LeasesRevokedPromise().ToFuture().ToUncancelable().Subscribe(BIND([
                 this, this_ = MakeStrong(this), transaction = TEphemeralTransactionPtr(transaction)
@@ -585,25 +766,21 @@ private:
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
         YT_VERIFY(IsLeader());
 
-        if (!CheckTransaction(transaction, "qneueue leases revocation for")) {
+        if (!CheckTransaction(transaction, "EnqueueLeasesRevocation")) {
             return;
         }
 
         if (transaction->GetPersistentState() != ETransactionState::Active) {
-            YT_LOG_ALERT(
-                "Attempted to enqueue leases revocation for non-active Cypress transaction "
-                "(TransactionId: %v, PersistentState: %v)",
-                transaction->GetId(),
-                transaction->GetPersistentState());
+            YT_TLOG_ALERT("Attempted to enqueue leases revocation for non-active Cypress transaction")
+                .With("TransactionId", transaction->GetId())
+                .With("PersistentState", transaction->GetPersistentState());
             return;
         }
 
         if (transaction->GetTransactionLeasesState() != ETransactionLeasesState::Active) {
-            YT_LOG_ALERT(
-                "Attempted to enqueue leases revocation after leases revocation is already started "
-                "(TrasactionId: %v, LeasesState: %v)",
-                transaction->GetId(),
-                transaction->GetTransactionLeasesState());
+            YT_TLOG_ALERT("Attempted to enqueue leases revocation after leases revocation is already started")
+                .With("TrasactionId", transaction->GetId())
+                .With("LeasesState", transaction->GetTransactionLeasesState());
             return;
         }
 
@@ -614,17 +791,15 @@ private:
         auto [deadline, invocationIndex] = *enqueueResult;
 
         if (invocationIndex) {
-            YT_LOG_EVENT(
-                Logger,
-                GetLogLevelForTooManyRetries(error),
-                "Too many attempts to revoke transaction leases (TransactionId: %v, RetryCount: %v)",
-                transaction->GetId(),
-                *invocationIndex);
+            YT_TLOG_EVENT(Logger, GetLogLevelForTooManyRetries(error), "Too many attempts to revoke transaction leases")
+                .With("TransactionId", transaction->GetId())
+                .With("RetryCount", *invocationIndex)
+                .With("LastError", error);
         }
 
-        YT_LOG_DEBUG("Transaction leases revocation enqueued (TransactionId: %v, Deadline: %v)",
-            transaction->GetId(),
-            deadline);
+        YT_TLOG_DEBUG("Transaction leases revocation enqueued")
+            .With("TransactionId", transaction->GetId())
+            .With("Deadline", deadline);
     }
 
     void EnqueueFinish(TTransaction* transaction, const TError& error = {})
@@ -632,25 +807,21 @@ private:
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
         YT_VERIFY(IsLeader());
 
-        if (!CheckTransaction(transaction, "enqueue finish of")) {
+        if (!CheckTransaction(transaction, "EnqueueFinish")) {
             return;
         }
 
         if (transaction->GetPersistentState() != ETransactionState::Active) {
-            YT_LOG_ALERT(
-                "Attempted to enqueue transaction finish for non-active transaction "
-                "(TransactionId: %v, PersistentState: %v)",
-                transaction->GetId(),
-                transaction->GetPersistentState());
+            YT_TLOG_DEBUG("Attempted to enqueue transaction finish for non-active transaction")
+                .With("TransactionId", transaction->GetId())
+                .With("PersistentState", transaction->GetPersistentState());
             return;
         }
 
         if (transaction->GetTransactionLeasesState() != ETransactionLeasesState::Revoked) {
-            YT_LOG_ALERT(
-                "Attempted to enqueue transaction finish until its leases are revoked "
-                "(TransactionId: %v, LeasesState: %v)",
-                transaction->GetId(),
-                transaction->GetPersistentState());
+            YT_TLOG_ALERT("Attempted to enqueue transaction finish until its leases are revoked")
+                .With("TransactionId", transaction->GetId())
+                .With("LeasesState", transaction->GetPersistentState());
             return;
         }
 
@@ -661,17 +832,15 @@ private:
         auto [deadline, invocationIndex] = *enqueueResult;
 
         if (invocationIndex) {
-            YT_LOG_EVENT(
-                Logger,
-                GetLogLevelForTooManyRetries(error),
-                "Too many attempts to finish transaction (TransactionId: %v, RetryCount: %v)",
-                transaction->GetId(),
-                *invocationIndex);
+            YT_TLOG_EVENT(Logger, GetLogLevelForTooManyRetries(error), "Too many attempts to finish transaction")
+                .With("TransactionId", transaction->GetId())
+                .With("RetryCount", *invocationIndex)
+                .With("LastError", error);
         }
 
-        YT_LOG_DEBUG("Transaction finish enqueued (TransactionId: %v, Deadline: %v)",
-            transaction->GetId(),
-            deadline);
+        YT_TLOG_DEBUG("Transaction finish enqueued")
+            .With("TransactionId", transaction->GetId())
+            .With("Deadline", deadline);
     }
 
     void OnActiveRequestFinished(NRpc::TRequestId requestId, TEphemeralTransactionPtr transaction, const TError& error)
@@ -681,11 +850,10 @@ private:
         YT_ASSERT(transaction);
 
         if (!IsObjectAlive(transaction) || transaction->GetPersistentState() != ETransactionState::Active) {
-            YT_LOG_DEBUG(
-                error,
-                "Active transaction finish request unregistered; transaction is neither alive nor active (RequestId: %v, TransactionId: %v)",
-                requestId,
-                GetObjectId(transaction));
+            YT_TLOG_DEBUG("Active transaction finish request unregistered; transaction is neither alive nor active")
+                .With("RequestId", requestId)
+                .With("TransactionId", GetObjectId(transaction))
+                .With(error);
             YT_ASSERT(!ActiveRequests_.contains(transaction));
             YT_ASSERT(!FinishQueue_.Contains(transaction.Get()));
             YT_ASSERT(!Requests_.contains(transaction.Get()));
@@ -694,8 +862,8 @@ private:
 
         auto it = ActiveRequests_.find(transaction);
         if (it == ActiveRequests_.end()) {
-            YT_LOG_ALERT("No active request count found for active transaction (TransactionId: %v)",
-                transaction->GetId());
+            YT_TLOG_ALERT("No active request count found for active transaction")
+                .With("TransactionId", transaction->GetId());
             return;
         }
 
@@ -706,10 +874,10 @@ private:
             return;
         }
 
-        YT_LOG_DEBUG("Active transaction finish request unregistered (RequestId: %v, TransactionId: %v, ActiveRequestCount: %v)",
-            requestId,
-            transaction->GetId(),
-            activeRequests.size());
+        YT_TLOG_DEBUG("Active transaction finish request unregistered")
+            .With("RequestId", requestId)
+            .With("TransactionId", transaction->GetId())
+            .With("ActiveRequestCount", activeRequests.size());
 
         if (!activeRequests.empty()) {
             return;
@@ -768,7 +936,9 @@ private:
             return;
         }
 
-        YT_LOG_DEBUG(error, "Retrying transaction leases revocation (TransactionId: %v)", transaction->GetId());
+        YT_TLOG_DEBUG("Retrying transaction leases revocation")
+            .With("TransactionId", transaction->GetId())
+            .With(error);
         EnqueueRevocation(transaction.Get(), error);
     }
 
@@ -797,11 +967,10 @@ private:
             transaction->GetPersistentState() != ETransactionState::Active ||
             transaction->GetTransactionLeasesState() != ETransactionLeasesState::Active)
         {
-            YT_LOG_DEBUG(
-                "Transaction leases revocation is not needed anymore (TransactionId: %v, TransactionState: %v, LeasesState: %v)",
-                transaction->GetId(),
-                transaction->GetPersistentState(),
-                transaction->GetTransactionLeasesState());
+            YT_TLOG_DEBUG("Transaction leases revocation is not needed anymore")
+                .With("TransactionId", transaction->GetId())
+                .With("TransactionState", transaction->GetPersistentState())
+                .With("LeasesState", transaction->GetTransactionLeasesState());
             LeasesRevocationQueue_.Remove(transaction);
         }
 
@@ -815,19 +984,20 @@ private:
 
         NTracing::TTraceContextGuard traceGuard(NTracing::GetOrCreateTraceContext("TransactionFinish"));
 
-        if (!CheckTransaction(transaction, "dequeue finish of")) {
+        if (!CheckTransaction(transaction, "DequeueFinish")) {
             return;
         }
 
         auto it = Requests_.find(transaction);
         if (it == Requests_.end()) {
-            YT_LOG_ALERT("Transaction finish queue contains non-persisted transaction finish request (TransactionId: %v)",
-                transaction->GetId());
+            YT_TLOG_ALERT("Transaction finish queue contains non-persisted transaction finish request")
+                .With("TransactionId", transaction->GetId());
             return;
         }
         const auto& finishRequest = it->second;
 
-        YT_LOG_DEBUG("Trying to finish transaction without leases %v", transaction->GetId());
+        YT_TLOG_DEBUG("Trying to finish transaction without leases")
+            .With("TransactionId", transaction->GetId());
 
         auto* transactionFinisherHost = GetTransactionFinisherHost();
         Visit(finishRequest,
@@ -881,8 +1051,8 @@ private:
             }
         }
 
-        YT_LOG_DEBUG("Transaction finisher finished its iteration (ScannedTransactionCount: %v)",
-            scannedTransactionsCount);
+        YT_TLOG_DEBUG("Transaction finisher finished its iteration")
+            .With("ScannedTransactionCount", scannedTransactionsCount);
     }
 
     void OnTransactionFinishFinished(
@@ -906,7 +1076,9 @@ private:
             return;
         }
 
-        YT_LOG_DEBUG(error, "Retrying transaction finish (TransactionId: %v)", transaction->GetId());
+        YT_TLOG_DEBUG("Retrying transaction finish")
+            .With("TransactionId", transaction->GetId())
+            .With(error);
         EnqueueFinish(transaction.Get(), error);
     }
 
@@ -962,24 +1134,22 @@ private:
 
         for (const auto& [transaction, request] : Requests_) {
             if (!IsObjectAlive(transaction)) {
-                YT_LOG_ALERT("Found persisted finish request for non-alive transaction (TransactionId: %v%v)",
-                    transaction->GetId(),
-                    MakeFinishRequestFormatter(request));
+                YT_TLOG_ALERT("Found persisted finish request for non-alive transaction")
+                    .With("TransactionId", transaction->GetId())
+                    .With(MakeFinishRequestTags(request));
                 continue;
             }
 
-            YT_LOG_DEBUG("Found persisted finish request for alive transation (TransactionId: %v%v)",
-                transaction->GetId(),
-                MakeFinishRequestFormatter(request));
+            YT_TLOG_DEBUG("Found persisted finish request for alive transation")
+                .With("TransactionId", transaction->GetId())
+                .With(MakeFinishRequestTags(request));
 
             switch (transaction->GetTransactionLeasesState()) {
                 case ETransactionLeasesState::Active:
-                    YT_LOG_ALERT(
-                        "Unexpected transaction leases state after persisting transaction finish request "
-                        "(TransactionId: %v, LeasesState: %v%v)",
-                        transaction->GetId(),
-                        transaction->GetTransactionLeasesState(),
-                        MakeFinishRequestFormatter(request));
+                    YT_TLOG_ALERT("Unexpected transaction leases state after persisting transaction finish request")
+                        .With("TransactionId", transaction->GetId())
+                        .With("LeasesState", transaction->GetTransactionLeasesState())
+                        .With(MakeFinishRequestTags(request));
                     break;
                 case ETransactionLeasesState::Revoking:
                 case ETransactionLeasesState::Revoked:
@@ -1029,15 +1199,14 @@ private:
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
 
         for (const auto& [transaction, request] : Requests_) {
-            YT_LOG_FATAL_UNLESS(
-                IsObjectAlive(transaction),
-                "Transaction finisher contains request for non-alive transaction (TransactionId: %v%v)",
-                transaction->GetId(),
-                MakeFinishRequestFormatter(request));
+            YT_TLOG_FATAL_UNLESS(IsObjectAlive(transaction), "Transaction finisher contains request for non-alive transaction")
+                .With("TransactionId", transaction->GetId())
+                .With(MakeFinishRequestTags(request));
 
-            YT_LOG_FATAL_IF(transaction->GetTransactionLeasesState() == ETransactionLeasesState::Active,
-                "Finish request is persisted but transaction leases state is still active (TransactionId: %v)",
-                transaction->GetId());
+            YT_TLOG_FATAL_IF(
+                transaction->GetTransactionLeasesState() == ETransactionLeasesState::Active,
+                "Finish request is persisted but transaction leases state is still active")
+                .With("TransactionId", transaction->GetId());
         }
     }
 };

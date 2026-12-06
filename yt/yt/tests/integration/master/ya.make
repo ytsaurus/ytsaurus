@@ -2,6 +2,7 @@ PY3_LIBRARY()
 
 TEST_SRCS(
     test_access_logs.py
+    test_account_master_cell_groups.py
     test_account_resource_usage_lease.py
     test_accounts.py
     test_chunk_locations.py
@@ -17,6 +18,7 @@ TEST_SRCS(
     test_master_cache.py
     test_master_cell_addition.py
     test_master_cell_chunk_statistics_collector.py
+    test_master_cell_groups.py
     test_master_cells_sync.py
     test_master_hydra.py
     test_master_snapshots.py
@@ -30,6 +32,10 @@ TEST_SRCS(
     test_structured_node_tracker_logs.py
     test_structured_security_logs.py
     test_users.py
+)
+
+PEERDIR(
+    contrib/python/boto3
 )
 
 END()

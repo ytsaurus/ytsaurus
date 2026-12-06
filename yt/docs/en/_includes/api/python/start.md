@@ -18,6 +18,8 @@ What becomes available after installing the package:
 - The binary `yt-fuse` for connecting [Cypress](../../../user-guide/storage/cypress.md) as a file system locally.
 {% endif %}
 
+Current package version requires **Python 3.8+**
+
 ### Installation { #install }
 
 #### YSON libraries
@@ -57,6 +59,20 @@ We do not recommend installing the library and its dependent packages in differe
 
 {% endnote %}
 
+#### Additional dependencies (extras) { #extras }
+
+Some features require the additional dependencies that are not installed by default. They are declared in the extras sets of the `ytsaurus-client` package and are installed by specifying the set in square brackets:
+
+| Set | Dependencies | Purpose |
+| --- | --- | --- |
+| `recommended` | `brotli`, `cryptography` | Recommended optional dependencies |
+| `admin` | `kubernetes`, `docker` | [CLI admin commands](../../../admin-guide/cli-admin.md) (`yt admin logs k8s`, `yt admin metrics replay`) |
+
+```bash
+pip install "ytsaurus-client[recommended]"
+pip install "ytsaurus-client[admin]"
+```
+
 ### User documentation { #userdoc }
 * [General](../../../api/python/userdoc.md#common)
    - [Agreements used in the code](../../../api/python/userdoc.md#agreements)
@@ -71,14 +87,14 @@ We do not recommend installing the library and its dependent packages in differe
    - [Errors](../../../api/python/userdoc.md#errors)
    - [Formats](../../../api/python/userdoc.md#formats)
    - [YPath](../../../api/python/userdoc.md#ypath)
-* [Teams](../../../api/python/userdoc.md#commands)
+* [Commands](../../../api/python/userdoc.md#commands)
    - [Working with Cypress](../../../api/python/userdoc.md#cypress_commands)
    - [Working with files](../../../api/python/userdoc.md#file_commands)
-   - [Working with tables](../../../api/python/userdoc.md#table_commands)
+   - [Working with tables](../../../api/python/userdoc.md#working-with-tables)
       - [Data classes](../../../api/python/userdoc.md#dataclass)
-      - [Schemas] { ../../../api/python/userdoc.md#table_schema }
+      - [Schemas](../../../api/python/userdoc.md#table_schema)
       - [TablePath](../../../api/python/userdoc.md#tablepath_class)
-      - [Teams](../../../api/python/userdoc.md#table_commands)
+      - [Commands](../../../api/python/userdoc.md#table_commands)
       - [Parallel table reading](../../../api/python/userdoc.md#parallel_read)
       - [Parallel table writing](../../../api/python/userdoc.md#parallel_write)
    - [Working with transactions and locks](../../../api/python/userdoc.md#transaction_commands)
@@ -112,8 +128,7 @@ We do not recommend installing the library and its dependent packages in differe
 * [Other](../../../api/python/userdoc.md#other)
    - [gRPC](../../../api/python/userdoc.md#grpc)
    - [YSON bindings](../../../api/python/userdoc.md#yson_bindings)
-* [Deprecated](../../../api/python/userdoc.md#legacy)
-   - [Python3 and byte strings](../../../api/python/userdoc.md#python3_strings)
+* [Python3 and byte strings](../../../api/python/userdoc.md#python3_strings)
 
 ### Help { #pydoc }
 The most up-to-date help on specific functions and their parameters is in the code.
@@ -148,7 +163,7 @@ python
    - [Context and managing writes to output tables](../../../api/python/examples.md#table_switches)
    - [Spec builders](../../../api/python/examples.md#spec_builder)
    - [Using gevent](../../../api/python/examples.md#gevent)
-* [Untyped API](../../../api/python/examples.md#untyped_tutorial)
+<!-- * [Untyped API](../../../api/python/examples.md#untyped_tutorial)
    - [Reading and writing tables](../../../api/python/examples.md#read_write_untyped)
    - [Simple map](../../../api/python/examples.md#simple_map_untyped)
    - [Sorting a table and a simple reduce operation](../../../api/python/examples.md#sort_and_reduce_untyped)
@@ -156,8 +171,7 @@ python
    - [Reduce with multiple input and output tables](../../../api/python/examples.md#reduce_multiple_input_output_untyped)
    - [MapReduce operation](../../../api/python/examples.md#map_reduce_untyped)
    - [Decorators for job classes and functions](../../../api/python/examples.md#job_decorators_untyped)
-   - [Table switches and context](../../../api/python/examples.md#table_switches_untyped)
-   - [Working with strings in Python3](../../../api/python/examples.md#yson_string_proxy)
+   - [Working with strings in Python3](../../../api/python/examples.md#yson_string_proxy) -->
 
 <!-- ### Для разработчика { #fordeveloper }
 

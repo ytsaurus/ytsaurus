@@ -1,4 +1,4 @@
-// Copyright 2018 The Prometheus Authors
+// Copyright The Prometheus Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -12,7 +12,6 @@
 // limitations under the License.
 
 //go:build linux
-// +build linux
 
 package sysfs
 
@@ -54,6 +53,7 @@ type CPUThermalThrottle struct {
 type SystemCPUCpufreqStats struct {
 	Name                     string
 	CpuinfoCurrentFrequency  *uint64
+	CpuinfoAverageFrequency  *uint64
 	CpuinfoMinimumFrequency  *uint64
 	CpuinfoMaximumFrequency  *uint64
 	CpuinfoTransitionLatency *uint64
@@ -172,11 +172,12 @@ func binSearch(elem uint16, elemSlice *[]uint16) bool {
 
 	for start <= end {
 		mid = (start + end) / 2
-		if (*elemSlice)[mid] == elem {
+		switch {
+		case (*elemSlice)[mid] == elem:
 			return true
-		} else if (*elemSlice)[mid] > elem {
+		case (*elemSlice)[mid] > elem:
 			end = mid - 1
-		} else if (*elemSlice)[mid] < elem {
+		case (*elemSlice)[mid] < elem:
 			start = mid + 1
 		}
 	}
@@ -254,7 +255,8 @@ func (fs FS) SystemCpufreq() ([]SystemCPUCpufreqStats, error) {
 		})
 	}
 
-	if err = g.Wait(); err != nil {
+	err = g.Wait()
+	if err != nil {
 		return nil, err
 	}
 
@@ -268,6 +270,7 @@ func (fs FS) SystemCpufreq() ([]SystemCPUCpufreqStats, error) {
 func parseCpufreqCpuinfo(cpuPath string) (*SystemCPUCpufreqStats, error) {
 	uintFiles := []string{
 		"cpuinfo_cur_freq",
+		"cpuinfo_avg_freq",
 		"cpuinfo_max_freq",
 		"cpuinfo_min_freq",
 		"cpuinfo_transition_latency",
@@ -310,7 +313,7 @@ func parseCpufreqCpuinfo(cpuPath string) (*SystemCPUCpufreqStats, error) {
 	var cpuinfoFrequencyTransitionsTotal *uint64
 	cpuinfoFrequencyTransitionsTotalUint, err := util.ReadUintFromFile(filepath.Join(cpuPath, "stats", "total_trans"))
 	if err != nil {
-		if !(os.IsNotExist(err) || os.IsPermission(err)) {
+		if !os.IsNotExist(err) && !os.IsPermission(err) {
 			return &SystemCPUCpufreqStats{}, err
 		}
 	} else {
@@ -321,12 +324,12 @@ func parseCpufreqCpuinfo(cpuPath string) (*SystemCPUCpufreqStats, error) {
 	var cpuinfoFrequencyDuration *map[uint64]uint64
 	cpuinfoFrequencyDurationString, err := util.ReadFileNoStat(filepath.Join(cpuPath, "stats", "time_in_state"))
 	if err != nil {
-		if !(os.IsNotExist(err) || os.IsPermission(err)) {
+		if !os.IsNotExist(err) && !os.IsPermission(err) {
 			return &SystemCPUCpufreqStats{}, err
 		}
 	} else {
 		cpuinfoFrequencyDuration = &map[uint64]uint64{}
-		for _, line := range strings.Split(string(cpuinfoFrequencyDurationString), "\n") {
+		for line := range strings.SplitSeq(string(cpuinfoFrequencyDurationString), "\n") {
 			if line == "" {
 				continue
 			}
@@ -350,7 +353,7 @@ func parseCpufreqCpuinfo(cpuPath string) (*SystemCPUCpufreqStats, error) {
 	var cpuinfoTransitionTable *[][]uint64
 	cpuinfoTransitionTableString, err := util.ReadFileNoStat(filepath.Join(cpuPath, "stats", "trans_table"))
 	if err != nil {
-		if !(os.IsNotExist(err) || os.IsPermission(err)) {
+		if !os.IsNotExist(err) && !os.IsPermission(err) {
 			return &SystemCPUCpufreqStats{}, err
 		}
 	} else {
@@ -364,7 +367,7 @@ func parseCpufreqCpuinfo(cpuPath string) (*SystemCPUCpufreqStats, error) {
 			fields[0] = strings.TrimSuffix(fields[0], ":")
 			cpuinfoTransitionTableRow := make([]uint64, len(fields))
 			for i := range fields {
-				if len(fields[i]) == 0 {
+				if fields[i] == "" {
 					continue
 				}
 				f, err := strconv.ParseUint(fields[i], 10, 64)
@@ -379,12 +382,13 @@ func parseCpufreqCpuinfo(cpuPath string) (*SystemCPUCpufreqStats, error) {
 
 	return &SystemCPUCpufreqStats{
 		CpuinfoCurrentFrequency:          uintOut[0],
-		CpuinfoMaximumFrequency:          uintOut[1],
-		CpuinfoMinimumFrequency:          uintOut[2],
-		CpuinfoTransitionLatency:         uintOut[3],
-		ScalingCurrentFrequency:          uintOut[4],
-		ScalingMaximumFrequency:          uintOut[5],
-		ScalingMinimumFrequency:          uintOut[6],
+		CpuinfoAverageFrequency:          uintOut[1],
+		CpuinfoMaximumFrequency:          uintOut[2],
+		CpuinfoMinimumFrequency:          uintOut[3],
+		CpuinfoTransitionLatency:         uintOut[4],
+		ScalingCurrentFrequency:          uintOut[5],
+		ScalingMaximumFrequency:          uintOut[6],
+		ScalingMinimumFrequency:          uintOut[7],
 		AvailableGovernors:               stringOut[0],
 		Driver:                           stringOut[1],
 		Governor:                         stringOut[2],
@@ -409,7 +413,7 @@ func parseCPURange(data []byte) ([]uint16, error) {
 
 	var cpusInt = []uint16{}
 
-	for _, cpu := range strings.Split(strings.TrimSuffix(string(data), "\n"), ",") {
+	for cpu := range strings.SplitSeq(strings.TrimSuffix(string(data), "\n"), ",") {
 		if cpu == "" {
 			continue
 		}

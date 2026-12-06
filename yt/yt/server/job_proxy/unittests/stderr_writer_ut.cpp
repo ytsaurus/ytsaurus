@@ -2,12 +2,14 @@
 
 #include <yt/yt/server/job_proxy/stderr_writer.h>
 
+#include <yt/yt/client/api/operation_client.h>
+
 namespace NYT::NJobProxy {
 namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TStderrWriterTest, TestPagedLog)
+TEST(TStderrWriterTest, PagedLog)
 {
     TStderrWriter writer(1000);
     TStringStream reference;
@@ -162,7 +164,7 @@ TEST(TStderrWriterTest, TestPagedLog)
     }
 }
 
-TEST(TStderrWriterTest, TestPagedLogOneBuffer)
+TEST(TStderrWriterTest, PagedLogOneBuffer)
 {
     TStringStream reference;
 

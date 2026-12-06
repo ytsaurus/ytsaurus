@@ -31,9 +31,10 @@ target_link_libraries(cpp-integration-test-chunk-sealing PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
+  library-profiling-solomon
   library-query-engine
   tests-cpp-test_base
   yt-yt-ytlib

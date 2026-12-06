@@ -40,8 +40,10 @@ extern "C" {
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <yql/essentials/core/issue/yql_issue.h>
+#include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/public/issue/yql_warning.h>
 #include <yql/essentials/core/sql_types/yql_callable_names.h>
+#include <yql/essentials/core/sql_types/normalize_name.h>
 #include <yql/essentials/utils/log/log_level.h>
 #include <yql/essentials/utils/log/log.h>
 #include <util/string/builder.h>
@@ -293,6 +295,39 @@ TMaybe<TPgConst> GetValueNType(const A_Const* value) {
     }
 }
 
+enum class ESettingKind { Unknown,
+                          SearchPath,
+                          UseBlocks,
+                          EmitAggApply,
+                          UnorderedResult,
+                          DqEngine,
+                          BlockEngine,
+                          TablePathPrefix,
+                          CostBasedOptimizer,
+                          ApplicationName,
+                          Warning };
+
+struct TSettingDescr {
+    ESettingKind Kind = ESettingKind::Unknown;
+    bool IsAllowedForProject = false;
+};
+
+TSettingDescr SettingDescr(const TString& name) {
+    static const THashMap<TString, TSettingDescr> Settings = {
+        {"searchpath", {.Kind = ESettingKind::SearchPath, .IsAllowedForProject = false}},
+        {"useblocks", {.Kind = ESettingKind::UseBlocks, .IsAllowedForProject = false}},
+        {"emitaggapply", {.Kind = ESettingKind::EmitAggApply, .IsAllowedForProject = false}},
+        {"unorderedresult", {.Kind = ESettingKind::UnorderedResult, .IsAllowedForProject = false}},
+        {"dqengine", {.Kind = ESettingKind::DqEngine, .IsAllowedForProject = true}},
+        {"blockengine", {.Kind = ESettingKind::BlockEngine, .IsAllowedForProject = false}},
+        {"tablepathprefix", {.Kind = ESettingKind::TablePathPrefix, .IsAllowedForProject = true}},
+        {"costbasedoptimizer", {.Kind = ESettingKind::CostBasedOptimizer, .IsAllowedForProject = true}},
+        {"applicationname", {.Kind = ESettingKind::ApplicationName, .IsAllowedForProject = false}},
+        {"warning", {.Kind = ESettingKind::Warning, .IsAllowedForProject = true}},
+    };
+    return Settings.Value(name, TSettingDescr{});
+}
+
 class TConverter: public IPGParseEvents {
     friend class TLocationGuard;
 
@@ -346,8 +381,6 @@ public:
     using TViews = THashMap<TString, TView>;
 
     struct TState {
-        TMaybe<TString> ApplicationName;
-        TString CostBasedOptimizer;
         TVector<TAstNode*> Statements;
         ui32 ReadIndex = 0;
         TViews Views;
@@ -364,6 +397,7 @@ public:
         : AstParseResults_(astParseResults)
         , Settings_(settings)
         , WarningPolicy_(settings.IsReplay)
+        , ApplicationName_(settings.ApplicationName)
         , DqEngineEnabled_(Settings_.DqDefaultAuto->Allow())
         , BlockEngineEnabled_(Settings_.BlockDefaultAuto->Allow())
         , StmtParseInfo_(stmtParseInfo)
@@ -372,7 +406,6 @@ public:
     {
         Y_ENSURE(settings.Mode == NSQLTranslation::ESqlMode::QUERY || settings.Mode == NSQLTranslation::ESqlMode::LIMITED_VIEW);
         Y_ENSURE(settings.Mode != NSQLTranslation::ESqlMode::LIMITED_VIEW || !perStatementResult);
-        State_.ApplicationName = Settings_.ApplicationName;
         AstParseResults_.push_back({});
         if (StmtParseInfo_) {
             StmtParseInfo_->push_back({});
@@ -444,10 +477,59 @@ public:
         auto configSource = L(A("DataSource"), QA(NYql::ConfigProviderName));
         State_.Statements.push_back(L(A("let"), A("world"), L(A(NYql::ConfigureName), A("world"), configSource,
                                                               QA("OrderedColumns"))));
+        if (UseBlocks_) {
+            AddExecutionFlag("UseBlocks", *UseBlocks_);
+        }
+        if (EmitAggApply_) {
+            AddExecutionFlag("PgEmitAggApply", *EmitAggApply_);
+        }
+    }
+
+    void AddExecutionFlag(TStringBuf name, bool enabled) {
+        auto configSource = L(A("DataSource"), QA(NYql::ConfigProviderName));
+        State_.Statements.push_back(L(A("let"), A("world"), L(A(NYql::ConfigureName), A("world"), configSource,
+                                                              QA(TString(enabled ? "" : "Disable") + name))));
+    }
+
+    bool ApplyProjectSettings() {
+        bool success = true;
+        for (const auto& pragma : Settings_.ProjectSettings.Pragmas) {
+            if (!NSQLTranslation::IsTranslatorLevelPragma(pragma.Name)) {
+                continue;
+            }
+            TString name = pragma.Name;
+            if (NYql::NormalizeName({}, name)) {
+                continue;
+            }
+            const auto descr = SettingDescr(name);
+            if (descr.Kind == ESettingKind::Unknown || !descr.IsAllowedForProject) {
+                continue;
+            }
+            VariableSetStmt statement{};
+            statement.kind = VAR_SET_VALUE;
+            statement.name = const_cast<char*>(pragma.Name.c_str());
+            TVector<A_Const> values(pragma.Value.size());
+            Y_DEFER {
+                list_free(statement.args);
+            };
+            for (size_t index = 0; index < values.size(); ++index) {
+                values[index].type = T_A_Const;
+                values[index].val.sval.type = T_String;
+                values[index].val.sval.sval = const_cast<char*>(pragma.Value[index].c_str());
+                statement.args = lappend(statement.args, &values[index]);
+            }
+            if (!ParseVariableSetStmt(&statement, /*isSetConfig=*/false, Settings_.StrictConfigValidation)) {
+                success = false;
+            }
+        }
+        return success;
     }
 
     TAstNode* ParseResult(const List* raw, const TMaybe<ui32> statementId = Nothing()) {
         PrepareStatements();
+        if (StatementId_ == 0 && !ApplyProjectSettings()) {
+            return nullptr;
+        }
 
         auto configSource = L(A("DataSource"), QA(NYql::ConfigProviderName));
         ui32 blockEnginePgmPos = State_.Statements.size();
@@ -492,9 +574,9 @@ public:
             State_.Statements.erase(State_.Statements.begin() + dqEnginePgmPos);
         }
 
-        if (State_.CostBasedOptimizer) {
+        if (CostBasedOptimizer_) {
             State_.Statements[costBasedOptimizerPos] = L(A("let"), A("world"), L(A(NYql::ConfigureName), A("world"), configSource,
-                                                                                 QA("CostBasedOptimizer"), QA(State_.CostBasedOptimizer)));
+                                                                                 QA("CostBasedOptimizer"), QA(CostBasedOptimizer_)));
         } else {
             State_.Statements.erase(State_.Statements.begin() + costBasedOptimizerPos);
         }
@@ -513,10 +595,34 @@ public:
         return VL(State_.Statements.data(), State_.Statements.size());
     }
 
+    static TMaybe<EStatementKind> GetStatementKind(const Node* node) {
+        switch (NodeTag(node)) {
+            case T_SelectStmt:
+            case T_VariableSetStmt:
+            case T_VariableShowStmt:
+                return Nothing();
+            case T_InsertStmt:
+            case T_UpdateStmt:
+            case T_DeleteStmt:
+            case T_TruncateStmt:
+                return EStatementKind::DML;
+            case T_TransactionStmt:
+                return EStatementKind::TxControl;
+            default:
+                return EStatementKind::DDL;
+        }
+    }
+
     [[nodiscard]]
     bool ParseRawStmt(const RawStmt* value) {
         AT_LOCATION_EX(value, stmt_location);
         auto node = value->stmt;
+        const auto statementKind = GetStatementKind(node);
+        if (statementKind && Settings_.AllowedStatementKinds && !Settings_.AllowedStatementKinds->contains(*statementKind)) {
+            AddError(TStringBuilder() << GetCommandName(node)
+                                      << " statement belongs to disallowed kind " << *statementKind);
+            return false;
+        }
         if (Settings_.Mode == NSQLTranslation::ESqlMode::LIMITED_VIEW) {
             if (NodeTag(node) != T_SelectStmt && NodeTag(node) != T_VariableSetStmt) {
                 AddError("Unsupported statement in LIMITED_VIEW mode");
@@ -842,7 +948,7 @@ public:
         }
         config.name = (char*)StrVal(name);
         config.args = list_make1((void*)arg1);
-        return ParseVariableSetStmt(&config, true);
+        return ParseVariableSetStmt(&config, /*isSetConfig=*/true);
     }
 
     using TTraverseSelectStack = TStack<std::pair<const SelectStmt*, bool>>;
@@ -949,7 +1055,7 @@ public:
                     return nullptr;
                 }
 
-                auto sort = ParseSortBy(CAST_NODE_EXT(PG_SortBy, T_SortBy, node), !hasCombiningQueries, true);
+                auto sort = ParseSortBy(CAST_NODE_EXT(PG_SortBy, T_SortBy, node), !hasCombiningQueries, /*useProjectionRefs=*/true);
                 if (!sort) {
                     return nullptr;
                 }
@@ -1535,7 +1641,7 @@ public:
                     }
                 } else if (NodeTag(r->val) == T_FuncCall) {
                     auto func = CAST_NODE(FuncCall, r->val);
-                    if (!ExtractFuncName(func, name, nullptr)) {
+                    if (!ExtractFuncName(func, name, /*schemaName=*/nullptr)) {
                         return nullptr;
                     }
                 }
@@ -1964,7 +2070,7 @@ private:
             return false;
         }
 
-        ctx.ColumnOrder.push_back(node->colname);
+        ctx.ColumnOrder.emplace_back(node->colname);
         return true;
     }
 
@@ -2130,7 +2236,7 @@ public:
                 break;
         }
 
-        auto [sink, key] = ParseWriteRangeVar(value->relation, true);
+        auto [sink, key] = ParseWriteRangeVar(value->relation, /*isScheme=*/true);
 
         if (!sink || !key) {
             return nullptr;
@@ -2338,14 +2444,16 @@ public:
     }
 
     [[nodiscard]]
-    TAstNode* ParseVariableSetStmt(const VariableSetStmt* value, bool isSetConfig = false) {
+    TAstNode* ParseVariableSetStmt(const VariableSetStmt* value, bool isSetConfig = false, bool failOnUnknownPragma = true) {
         if (value->kind != VAR_SET_VALUE) {
             AddError(TStringBuilder() << "VariableSetStmt, not supported kind: " << (int)value->kind);
             return nullptr;
         }
 
         auto name = to_lower(TString(value->name));
-        if (name == "search_path") {
+        auto normalizedName = name;
+        const auto kind = NYql::NormalizeName({}, normalizedName) ? ESettingKind::Unknown : SettingDescr(normalizedName).Kind;
+        if (kind == ESettingKind::SearchPath) {
             THashSet<TString> visitedValues;
             TVector<TString> values;
             for (int i = 0; i < ListLength(value->args); ++i) {
@@ -2370,7 +2478,7 @@ public:
                 return nullptr;
             }
             if (Settings_.GUCSettings) {
-                Settings_.GUCSettings->Set(name, rawStr, value->is_local);
+                Settings_.GUCSettings->Set("search_path", rawStr, value->is_local);
                 if (StmtParseInfo_) {
                     (*StmtParseInfo_)[StatementId_].KeepInCache = false;
                 }
@@ -2385,7 +2493,7 @@ public:
             }
         }
 
-        if (name == "useblocks" || name == "emitaggapply" || name == "unorderedresult") {
+        if (kind == ESettingKind::UseBlocks || kind == ESettingKind::EmitAggApply || kind == ESettingKind::UnorderedResult) {
             if (ListLength(value->args) != 1) {
                 AddError(TStringBuilder() << "VariableSetStmt, expected 1 arg, but got: " << ListLength(value->args));
                 return nullptr;
@@ -2394,18 +2502,18 @@ public:
             auto arg = ListNodeNth(value->args, 0);
             if (NodeTag(arg) == T_A_Const && (NodeTag(CAST_NODE(A_Const, arg)->val) == T_String)) {
                 TString rawStr = StrVal(CAST_NODE(A_Const, arg)->val);
-                if (name == "unorderedresult") {
+                if (kind == ESettingKind::UnorderedResult) {
                     UnorderedResult_ = (rawStr == "true");
                 } else {
-                    auto configSource = L(A("DataSource"), QA(NYql::ConfigProviderName));
-                    State_.Statements.push_back(L(A("let"), A("world"), L(A(NYql::ConfigureName), A("world"), configSource,
-                                                                          QA(TString(rawStr == "true" ? "" : "Disable") + TString((name == "useblocks") ? "UseBlocks" : "PgEmitAggApply")))));
+                    const bool enabled = rawStr == "true";
+                    (kind == ESettingKind::UseBlocks ? UseBlocks_ : EmitAggApply_) = enabled;
+                    AddExecutionFlag(kind == ESettingKind::UseBlocks ? "UseBlocks" : "PgEmitAggApply", enabled);
                 }
             } else {
                 AddError(TStringBuilder() << "VariableSetStmt, expected string literal for " << value->name << " option");
                 return nullptr;
             }
-        } else if (name == "dqengine" || name == "blockengine") {
+        } else if (kind == ESettingKind::DqEngine || kind == ESettingKind::BlockEngine) {
             if (ListLength(value->args) != 1) {
                 AddError(TStringBuilder() << "VariableSetStmt, expected 1 arg, but got: " << ListLength(value->args));
                 return nullptr;
@@ -2415,7 +2523,7 @@ public:
             if (NodeTag(arg) == T_A_Const && (NodeTag(CAST_NODE(A_Const, arg)->val) == T_String)) {
                 auto rawStr = StrVal(CAST_NODE(A_Const, arg)->val);
                 auto str = to_lower(TString(rawStr));
-                const bool isDqEngine = name == "dqengine";
+                const bool isDqEngine = kind == ESettingKind::DqEngine;
                 auto& enable = isDqEngine ? DqEngineEnabled_ : BlockEngineEnabled_;
                 auto& force = isDqEngine ? DqEngineForce_ : BlockEngineForce_;
                 if (str == "auto") {
@@ -2468,7 +2576,7 @@ public:
                 AddError(TStringBuilder() << "VariableSetStmt, expected string literal for " << value->name << " option");
                 return nullptr;
             }
-        } else if (name == "tablepathprefix") {
+        } else if (kind == ESettingKind::TablePathPrefix) {
             if (ListLength(value->args) != 1) {
                 AddError(TStringBuilder() << "VariableSetStmt, expected 1 arg, but got: " << ListLength(value->args));
                 return nullptr;
@@ -2482,7 +2590,7 @@ public:
                 AddError(TStringBuilder() << "VariableSetStmt, expected string literal for " << value->name << " option");
                 return nullptr;
             }
-        } else if (name == "costbasedoptimizer") {
+        } else if (kind == ESettingKind::CostBasedOptimizer) {
             if (ListLength(value->args) != 1) {
                 AddError(TStringBuilder() << "VariableSetStmt, expected 1 arg, but got: " << ListLength(value->args));
                 return nullptr;
@@ -2497,12 +2605,12 @@ public:
                     return nullptr;
                 }
 
-                State_.CostBasedOptimizer = str;
+                CostBasedOptimizer_ = str;
             } else {
                 AddError(TStringBuilder() << "VariableSetStmt, expected string literal for " << value->name << " option");
                 return nullptr;
             }
-        } else if (name == "applicationname") {
+        } else if (kind == ESettingKind::ApplicationName) {
             if (ListLength(value->args) != 1) {
                 AddError(TStringBuilder() << "VariableSetStmt, expected 1 arg, but got: " << ListLength(value->args));
                 return nullptr;
@@ -2511,20 +2619,14 @@ public:
             auto arg = ListNodeNth(value->args, 0);
             if (NodeTag(arg) == T_A_Const && (NodeTag(CAST_NODE(A_Const, arg)->val) == T_String)) {
                 auto rawStr = StrVal(CAST_NODE(A_Const, arg)->val);
-                State_.ApplicationName = rawStr;
+                ApplicationName_ = rawStr;
             } else {
                 AddError(TStringBuilder() << "VariableSetStmt, expected string literal for " << value->name << " option");
                 return nullptr;
             }
-        } else if (name == "warning") {
-            if (auto langver = NYql::MakeLangVersion(2026, 01);
-                !NYql::IsBackwardCompatibleFeatureAvailable(
-                    Settings_.LangVer, langver, Settings_.BackportMode))
-            {
-                AddError(
-                    TStringBuilder()
-                    << "VariableSetStmt, Warning pragma is not available "
-                    << "before language version " << NYql::FormatLangVersion(langver));
+        } else if (kind == ESettingKind::Warning) {
+            if (auto x = EnsureIsAvailableOn(Settings_.LangVer, Settings_.BackportMode, NYql::NFeature::PgPragmaWarning); !x) {
+                AddError(TString::Join("VariableSetStmt, ", x.error()));
                 return nullptr;
             }
 
@@ -2574,8 +2676,10 @@ public:
                 WarningPolicy_.AddRule(defaultRule);
             }
         } else {
-            AddError(TStringBuilder() << "VariableSetStmt, not supported name: " << value->name);
-            return nullptr;
+            if (failOnUnknownPragma) {
+                AddError(TStringBuilder() << "VariableSetStmt, not supported name: " << value->name);
+                return nullptr;
+            }
         }
 
         return State_.Statements.back();
@@ -2812,7 +2916,7 @@ public:
             return nullptr;
         }
 
-        const auto [sink, key] = ParseWriteRangeVar(value->relation, true);
+        const auto [sink, key] = ParseWriteRangeVar(value->relation, /*isScheme=*/true);
         if (!sink || !key) {
             return nullptr;
         }
@@ -3016,7 +3120,7 @@ public:
 
         options.push_back(QL(QA("mode"), QA(mode)));
 
-        const auto [sink, key] = ParseWriteRangeVar(value->relation, true);
+        const auto [sink, key] = ParseWriteRangeVar(value->relation, /*isScheme=*/true);
         if (!sink || !key) {
             return nullptr;
         }
@@ -3197,7 +3301,7 @@ public:
         bool noPrefix = (lowerCluster == "pg_catalog" || lowerCluster == "information_schema");
         TString tableName = noPrefix ? to_lower(TString(relname)) : TablePathPrefix_ + relname;
         return L(A("Key"), QL(QA(isScheme ? "tablescheme" : "table"),
-                              L(A("String"), QAX(std::move(tableName)))));
+                              L(A("String"), QAX(tableName))));
     }
 
     TReadWriteKeyExprs ParseQualifiedRelationName(const TStringBuf catalogname,
@@ -3223,7 +3327,7 @@ public:
         bool noPrefix = (objectType == "pgIndex");
         TString name = noPrefix ? TString(objectName) : TablePathPrefix_ + TString(objectName);
         return L(A("Key"), QL(QA("pgObject"),
-                              L(A("String"), QAX(std::move(name))),
+                              L(A("String"), QAX(name)),
                               L(A("String"), QA(objectType))));
     }
 
@@ -3241,7 +3345,7 @@ public:
         }
 
         const auto cluster = ResolveCluster(schemaname, TString(objectName));
-        const auto sinkOrSource = BuildClusterSinkOrSourceExpression(true, cluster);
+        const auto sinkOrSource = BuildClusterSinkOrSourceExpression(/*isSink=*/true, cluster);
         const auto key = BuildPgObjectExpression(objectName, pgObjectType);
         return {.SinkOrSource = sinkOrSource, .Key = key};
     }
@@ -3459,7 +3563,7 @@ public:
         }
 
         bool injectRead = false;
-        auto func = ParseFuncCall(CAST_NODE(FuncCall, node), settings, true, injectRead);
+        auto func = ParseFuncCall(CAST_NODE(FuncCall, node), settings, /*rangeFunction=*/true, injectRead);
         if (!func) {
             return {};
         }
@@ -3725,6 +3829,33 @@ public:
         return result;
     }
 
+    bool ExtractCollationName(const CollateClause* value, TString& name) {
+        auto len = ListLength(value->collname);
+        if (len == 0) {
+            AddError("CollateClause: missing collation name");
+            return false;
+        }
+
+        auto x = ListNodeNth(value->collname, len - 1);
+        if (NodeTag(x) != T_String) {
+            NodeNotImplemented(value, x);
+            return false;
+        }
+
+        name = StrVal(x);
+        return true;
+    }
+
+    TAstNode* ParseCollateClause(const CollateClause* value, const TExprSettings& settings) {
+        AT_LOCATION(value);
+        // Collation propagation through arbitrary expressions (COALESCE, CASE, plain
+        // projections, ...) is not implemented - only ParseFuncCall picks up an explicit
+        // COLLATE that directly wraps one of its arguments (see there). Elsewhere COLLATE
+        // only affects collation-sensitive semantics (comparison, case mapping), not the
+        // expression's runtime value, so we just parse through to the wrapped expression.
+        return ParseExpr(value->arg, settings);
+    }
+
     TAstNode* ParseExpr(const Node* node, const TExprSettings& settings) {
         switch (NodeTag(node)) {
             case T_A_Const: {
@@ -3742,6 +3873,9 @@ public:
             case T_TypeCast: {
                 return ParseTypeCast(CAST_NODE(TypeCast, node), settings);
             }
+            case T_CollateClause: {
+                return ParseCollateClause(CAST_NODE(CollateClause, node), settings);
+            }
             case T_BoolExpr: {
                 return ParseBoolExpr(CAST_NODE(BoolExpr, node), settings);
             }
@@ -3750,7 +3884,7 @@ public:
             }
             case T_FuncCall: {
                 bool injectRead;
-                return ParseFuncCall(CAST_NODE(FuncCall, node), settings, false, injectRead);
+                return ParseFuncCall(CAST_NODE(FuncCall, node), settings, /*rangeFunction=*/false, injectRead);
             }
             case T_A_ArrayExpr: {
                 return ParseAArrayExpr(CAST_NODE(A_ArrayExpr, node), settings);
@@ -4024,7 +4158,7 @@ public:
     }
 
     TAstNode* ParseTableRangeFunction(const TString& name, const TString& schema, List* args) {
-        auto source = BuildClusterSinkOrSourceExpression(false, schema);
+        auto source = BuildClusterSinkOrSourceExpression(/*isSink=*/false, schema);
         if (!source) {
             return nullptr;
         }
@@ -4267,6 +4401,32 @@ public:
             callSettings.push_back(QL(QA("range")));
         }
 
+        if (!value->agg_star) {
+            TMaybe<TString> collation;
+            for (int i = 0; i < ListLength(value->args); ++i) {
+                auto x = ListNodeNth(value->args, i);
+                if (NodeTag(x) != T_CollateClause) {
+                    continue;
+                }
+
+                TString collationName;
+                if (!ExtractCollationName(CAST_NODE(CollateClause, x), collationName)) {
+                    return nullptr;
+                }
+
+                if (collation && *collation != collationName) {
+                    AddError(TStringBuilder() << "FuncCall: conflicting explicit collations: " << *collation << " and " << collationName);
+                    return nullptr;
+                }
+
+                collation = collationName;
+            }
+
+            if (collation) {
+                callSettings.push_back(QL(QA("collation"), QAX(*collation)));
+            }
+        }
+
         args.push_back(QVL(callSettings.data(), callSettings.size()));
         if (value->agg_star) {
             if (name != "count") {
@@ -4507,7 +4667,7 @@ public:
                 return nullptr;
             }
 
-            auto sort = ParseSortBy(CAST_NODE_EXT(PG_SortBy, T_SortBy, node), true, false);
+            auto sort = ParseSortBy(CAST_NODE_EXT(PG_SortBy, T_SortBy, node), /*allowAggregates=*/true, /*useProjectionRefs=*/false);
             if (!sort) {
                 return nullptr;
             }
@@ -4910,7 +5070,7 @@ public:
             auto sublink = CAST_NODE(SubLink, value->rexpr);
             auto subselect = CAST_NODE(SelectStmt, sublink->subselect);
             if (subselect->withClause && subselect->withClause->recursive) {
-                if (State_.ApplicationName && State_.ApplicationName->StartsWith("pgAdmin")) {
+                if (ApplicationName_ && ApplicationName_->StartsWith("pgAdmin")) {
                     if (!AddWarning(TIssuesIds::PG_COMPAT, "AEXPR_OP_ANY forced to false")) {
                         return nullptr;
                     }
@@ -5219,7 +5379,6 @@ public:
         return VL(nodes_vec.data(), nodes_vec.size());
     }
 
-public:
     TWarningRules GetWarningRules() const {
         return WarningPolicy_.GetRules();
     }
@@ -5316,7 +5475,7 @@ private:
         QuerySize_ = query.size();
         RowStarts_.push_back(0);
         TPosition position(0, 1);
-        TTextWalker walker(position, true);
+        TTextWalker walker(position, /*utf8Aware=*/true);
         auto prevRow = position.Row;
         for (ui32 i = 0; i < query.size(); ++i) {
             walker.Advance(query[i]);
@@ -5340,10 +5499,13 @@ private:
         return L(A("PgProjectionRef"), QA(ToString(num - 1)));
     }
 
-private:
     TVector<TAstParseResult>& AstParseResults_;
     NSQLTranslation::TTranslationSettings Settings_;
     NYql::TWarningPolicy WarningPolicy_;
+    TMaybe<TString> ApplicationName_;
+    TString CostBasedOptimizer_;
+    TMaybe<bool> UseBlocks_;
+    TMaybe<bool> EmitAggApply_;
     bool DqEngineEnabled_ = false;
     bool DqEngineForce_ = false;
     bool BlockEngineEnabled_ = false;
@@ -5370,7 +5532,7 @@ const THashMap<TStringBuf, TString> TConverter::ProviderToInsertModeMap = {
 NYql::TAstParseResult PGToYql(const NYql::TPGParseResult& parseResult, const TString& query, const NSQLTranslation::TTranslationSettings& settings, TStmtParseInfo* stmtParseInfo, NYql::TWarningRules* warningRules) {
     TVector<NYql::TAstParseResult> results;
     TVector<TStmtParseInfo> stmtParseInfos;
-    TConverter converter(results, settings, query, &stmtParseInfos, false, Nothing());
+    TConverter converter(results, settings, query, &stmtParseInfos, /*perStatementResult=*/false, Nothing());
     parseResult.Visit(converter);
     if (stmtParseInfo) {
         Y_ENSURE(!stmtParseInfos.empty());
@@ -5393,7 +5555,7 @@ NYql::TAstParseResult PGToYql(const TString& query, const NSQLTranslation::TTran
 
 TVector<NYql::TAstParseResult> PGToYqlStatements(const TString& query, const NSQLTranslation::TTranslationSettings& settings, TVector<TStmtParseInfo>* stmtParseInfo, NYql::TWarningRules* warningRules) {
     TVector<NYql::TAstParseResult> results;
-    TConverter converter(results, settings, query, stmtParseInfo, true, Nothing());
+    TConverter converter(results, settings, query, stmtParseInfo, /*perStatementResult=*/true, Nothing());
     NYql::PGParse(query, converter);
     if (warningRules) {
         *warningRules = converter.GetWarningRules();
@@ -6351,7 +6513,7 @@ public:
     [[nodiscard]]
     bool ParseCreateFunctionStmt(const CreateFunctionStmt* value) {
         NYql::NPg::TProcDesc desc;
-        if (!ParseCreateFunctionStmtImpl(value, 0, nullptr, desc)) {
+        if (!ParseCreateFunctionStmtImpl(value, 0, /*builder=*/nullptr, desc)) {
             return false;
         }
 
@@ -6396,7 +6558,7 @@ public:
         TVector<NYql::TAstParseResult> results(1);
         results[0].Pool = std::make_unique<TMemoryPool>(4096);
         TVector<TStmtParseInfo> stmtParseInfos(1);
-        TConverter converter(results, Settings_, "", &stmtParseInfos, false, proc.ArgTypes.size());
+        TConverter converter(results, Settings_, "", &stmtParseInfos, /*perStatementResult=*/false, proc.ArgTypes.size());
         converter.PrepareStatements();
         TAstNode* root = nullptr;
         switch (NodeTag(stmt)) {
@@ -6429,7 +6591,7 @@ public:
         auto program = converter.L(converter.L(converter.A("return"), root));
         TExprNode::TPtr graph;
         Ctx_.IssueManager.Reset();
-        if (!CompileExpr(*program, graph, Ctx_, nullptr, nullptr, false, Max<ui32>(), 1)) {
+        if (!CompileExpr(*program, graph, Ctx_, /*resolver=*/nullptr, /*urlListerManager=*/nullptr, /*hasAnnotations=*/false, Max<ui32>(), 1)) {
             Cerr << "Can't compile  SQL for function: " << proc.Name << ", " << Ctx_.IssueManager.GetIssues().ToString();
             return;
         }
@@ -6480,6 +6642,11 @@ std::unique_ptr<NYql::NPg::ISqlLanguageParser> CreateSqlLanguageParser() {
 
 class TTranslator: public NSQLTranslation::ITranslator {
 public:
+    bool AcceptsProjectSetting(const TProjectSettings::TPragma& pragma) const override {
+        TString name = pragma.Name;
+        return !NYql::NormalizeName({}, name) && SettingDescr(name).IsAllowedForProject;
+    }
+
     NSQLTranslation::ILexer::TPtr MakeLexer(const NSQLTranslation::TTranslationSettings& settings) final {
         Y_UNUSED(settings);
         ythrow yexception() << "Unsupported method";
@@ -6501,10 +6668,10 @@ public:
     }
 
     NYql::TAstParseResult TextAndMessageToAst(const TString& query, const google::protobuf::Message& protoAst,
-                                              const NSQLTranslation::TSQLHints& hints, const NSQLTranslation::TTranslationSettings& settings) final {
+                                              const NSQLTranslation::TParsedTokenList& tokens, const NSQLTranslation::TTranslationSettings& settings) final {
         Y_UNUSED(query);
         Y_UNUSED(protoAst);
-        Y_UNUSED(hints);
+        Y_UNUSED(tokens);
         Y_UNUSED(settings);
         ythrow yexception() << "Unsupported method";
     }

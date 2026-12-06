@@ -109,7 +109,7 @@ public:
         AddHandler({TYtReduce::CallableName()}, RequireForTransientOp(), Hndl(&TYtDataSinkExecTransformer::HandleReduce));
         AddHandler({TYtOutput::CallableName()}, RequireFirst(), Pass());
         AddHandler({TYtPublish::CallableName()}, RequireAllOf({TYtPublish::idx_World, TYtPublish::idx_Input}), Hndl(&TYtDataSinkExecTransformer::HandlePublish));
-        AddHandler({TYtCreateView::CallableName(), TYtDropTable::CallableName(), TYtDropView::CallableName()}, RequireFirst(),
+        AddHandler({TYtCreateSymlink::CallableName(), TYtCreateView::CallableName(), TYtDropTable::CallableName(), TYtDropSymlink::CallableName(), TYtDropView::CallableName()}, RequireFirst(),
             Hndl(&TYtDataSinkExecTransformer::HandleIsolatedOp));
         AddHandler({TCoCommit::CallableName()}, RequireFirst(), Hndl(&TYtDataSinkExecTransformer::HandleCommit));
         AddHandler({TYtEquiJoin::CallableName()}, RequireSequenceOf({TYtEquiJoin::idx_World, TYtEquiJoin::idx_Input}),
@@ -119,10 +119,12 @@ public:
         AddHandler({TYtDqProcessWrite::CallableName()}, RequireFirst(),
             Hndl(&TYtDataSinkExecTransformer::HandleYtDqProcessWrite));
         AddHandler({TYtTryFirst::CallableName()}, RequireFirst(), Hndl(&TYtDataSinkExecTransformer::HandleTryFirst));
+        AddHandler({TYtPersist::CallableName()}, RequireAllOf({TYtPersist::idx_World, TYtPersist::idx_Input}), Hndl(&TYtDataSinkExecTransformer::HandleOutputOp<true>));
     }
 
     void Rewind() override {
         Delegated_->clear();
+        FmrFallbackOperations_.clear();
         TExecTransformerBase::Rewind();
     }
 
@@ -360,6 +362,7 @@ private:
 
         return State_->Gateway->Run(optimizedNode, ctx,
             IYtGateway::TRunOptions(State_->SessionId)
+                .SkipFmr(FmrFallbackOperations_.contains(input->UniqueId()))
                 .UserDataBlocks(files)
                 .UdfModules(State_->Types->UdfModules)
                 .UdfResolver(State_->Types->UdfResolver)
@@ -372,6 +375,9 @@ private:
                 .SecureParams(secureParams)
                 .RuntimeLogLevel(State_->Types->RuntimeLogLevel)
                 .LangVer(State_->Types->LangVer)
+                .RuntimeSettings(State_->Types->RuntimeSettings)
+                .BridgeMode(State_->Types->BridgeMode)
+                .BridgeBinaryPath(State_->Types->UdfBridgeBinaryPath)
                 .AdditionalSecurityTags(addSecTags)
                 .LayersPaths(std::move(finalCypressPaths))
             );
@@ -404,12 +410,18 @@ private:
                 return pair;
             },
             [&](TFuture<IYtGateway::TRunResult>& future) {
-                return WrapModifyFuture(future, [operationHash, state = State_](const IYtGateway::TRunResult& res,
-                                                                                const TExprNode::TPtr& input,
-                                                                                TExprNode::TPtr& output,
-                                                                                TExprContext& ctx)
+                return WrapFutureCallback(future, [this, operationHash, state = State_](const IYtGateway::TRunResult& res,
+                                                                                    const TExprNode::TPtr& input,
+                                                                                    TExprNode::TPtr& output,
+                                                                                    TExprContext& ctx)
                 {
-                    return FinalizeOutputOp(state, operationHash, res, input, output, ctx, MarkFinished);
+                    if (RepeatOperation(res, input)) {
+                        return TStatus(TStatus::Repeat, false);
+                    }
+                    auto resultNode = FinalizeOutputOp(state, operationHash, res, input, output, ctx, MarkFinished);
+                    input->SetState(TExprNode::EState::ExecutionComplete);
+                    output->SetResult(std::move(resultNode));
+                    return input != output ? TStatus(TStatus::Repeat, true) : TStatus(TStatus::Ok);
                 });
             }
         }, callbackPairOrFuture);
@@ -462,11 +474,14 @@ private:
 
         auto future = std::get<TFuture<IYtGateway::TRunResult>>(callbackPairOrFuture);
         return std::make_pair(IGraphTransformer::TStatus::Async, future.Apply(
-            [operationHash, state = State_](const TFuture<IYtGateway::TRunResult>& completedFuture) {
+            [this, operationHash, state = State_](const TFuture<IYtGateway::TRunResult>& completedFuture) {
                 return TAsyncTransformCallback(
-                    [completedFuture, operationHash, state](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+                    [this, completedFuture, operationHash, state](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
                         output = input;
                         const auto& res = completedFuture.GetValue();
+                        if (RepeatOperation(res, input)) {
+                            return TStatus(TStatus::Repeat, false);
+                        }
                         if (!res.Success()) {
                             YQL_ENSURE(!res.Issues().Empty());
                             if (res.Issues().begin()->IssueCode == TIssuesIds::YT_MAX_DATAWEIGHT_PER_JOB_EXCEEDED) {
@@ -510,6 +525,18 @@ private:
             }));
     }
 
+    template <class TResult>
+    bool RepeatOperation(const TResult& result, const TExprNode::TPtr& input) {
+        if (!result.Success() || (!result.FmrFallback && !result.Repeat())) {
+            return false;
+        }
+        if (result.FmrFallback) {
+            FmrFallbackOperations_.insert(input->UniqueId());
+        }
+        input->SetState(TExprNode::EState::ExecutionRequired);
+        return true;
+    }
+
     TStatusCallbackPair HandleIsolatedOp(const TExprNode::TPtr& input, TExprContext& ctx) {
         input->SetState(TExprNode::EState::ExecutionInProgress);
 
@@ -546,6 +573,12 @@ private:
         TYtTableDescription& nextDescription = State_->TablesData->GetModifTable(cluster, path, commitEpoch);
 
         auto config = State_->Configuration->GetSettingsForNode(*input);
+
+        TExprNode::TListType needCalc = GetNodesToCalculate(input);
+        if (!needCalc.empty()) {
+            YQL_CLOG(DEBUG, ProviderYt) << "Calculating nodes for " << input->Content() << " (UniqueId=" << input->UniqueId() << ")";
+            return CalculateNodes(State_, input, cluster, needCalc, ctx);
+        }
 
         const auto mode = NYql::GetSetting(publish.Settings().Ref(), EYtSettingType::Mode);
         const bool initial = NYql::HasSetting(publish.Settings().Ref(), EYtSettingType::Initial);
@@ -597,6 +630,7 @@ private:
 
         auto future = State_->Gateway->Publish(clonedNode, ctx,
             IYtGateway::TPublishOptions(State_->SessionId)
+                .SkipFmr(FmrFallbackOperations_.contains(input->UniqueId()))
                 .PublicId(State_->Types->TranslateOperationId(input->UniqueId()))
                 .DestinationRowSpec(nextDescription.RowSpec)
                 .Config(std::move(config))
@@ -604,8 +638,13 @@ private:
                 .OperationHash(nextDescription.Hash.GetOrElse(""))
             );
 
-        return WrapFuture(future, [](const IYtGateway::TPublishResult& /*res*/, const TExprNode::TPtr& input, TExprContext& ctx) {
-            return ctx.NewWorld(input->Pos());
+        return WrapFutureCallback(future, [this](const IYtGateway::TPublishResult& res, const TExprNode::TPtr& input, TExprNode::TPtr&, TExprContext& ctx) {
+            if (RepeatOperation(res, input)) {
+                return TStatus(TStatus::Repeat, false);
+            }
+            input->SetState(TExprNode::EState::ExecutionComplete);
+            input->SetResult(ctx.NewWorld(input->Pos()));
+            return TStatus(TStatus::Ok);
         });
     }
 
@@ -667,7 +706,7 @@ private:
     TStatusCallbackPair HandleYtDqProcessWrite(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
         const TYtDqProcessWrite op(input);
         const auto section = op.Output().Cast<TYtOutSection>();
-        Y_ENSURE(section.Size() == 1, "TYtDqProcessWrite expects 1 output table but got " << section.Size());
+        YQL_ENSURE(section.Size() == 1, "YtDqProcessWrite expects 1 output table but got " << section.Size());
         const TYtOutTable tmpTable = section.Item(0);
 
         if (AssignRuntimeCluster(op, output, ctx)) {
@@ -717,7 +756,7 @@ private:
         }
         else {
             // Fourth iteration: everything is done, return ok status.
-            Y_ENSURE(input->GetResult().Type() == TExprNode::World, "Unexpected result type: " << input->GetResult().Type());
+            YQL_ENSURE(input->GetResult().Type() == TExprNode::World, "Unexpected result type: " << input->GetResult().Type());
             return SyncOk();
         }
     }
@@ -819,7 +858,6 @@ private:
             const auto clusterStr = op.DataSink().Cluster().StringValue();
             const auto config = State_->Configuration->GetSettingsForNode(*input);
             const auto tmpFolder = GetTablesTmpFolder(*config, clusterStr, State_->UseSecureTmp, State_->Types->OperationOptions);
-            const ui64 nativeTypeCompat = config->NativeYtTypeCompatibility.Get(clusterStr).GetOrElse(NTCF_LEGACY);
 
             delegatedNode = input->ChildPtr(TYtDqProcessWrite::idx_Input);
 
@@ -841,7 +879,6 @@ private:
                 auto rowSpec = TYqlRowSpecInfo(tmpTable.RowSpec());
                 NYT::TNode spec;
                 rowSpec.FillCodecNode(spec[YqlRowSpecAttribute]);
-                UpdateNativeYtTypeFlags(spec, nativeTypeCompat);
                 outSpec = NYT::TNode::CreateMap()(TString{YqlIOSpecTables}, NYT::TNode::CreateList().Add(spec));
                 type = NCommon::TypeToYsonNode(rowSpec.GetExtendedType(ctx));
             }
@@ -881,6 +918,22 @@ private:
                     .Value<TCoAtom>().Value(GetGuidAsString(*realTable.TransactionId_), TNodeFlags::Default).Build()
                 .Build()
                 .Done().Ptr();
+
+            // The YtTryFirst builder supplies FallbackOnError with a native alternative.
+            // Assert recovery only for this delegated Pull's main execution.
+            if (const auto flags = op.Flags(); flags && State_->Configuration->HybridDqExecutionFallback.Get().GetOrElse(true)) {
+                for (const auto& flag : flags.Cast()) {
+                    if (flag.Value() == "FallbackOnError") {
+                        auto children = settings->ChildrenList();
+                        children.push_back(Build<TCoNameValueTuple>(ctx, delegatedNode->Pos())
+                            .Name().Value("dq_can_fallback_locally", TNodeFlags::Default).Build()
+                            .Value<TCoAtom>().Value("true").Build()
+                            .Done().Ptr());
+                        settings = ctx.ChangeChildren(*settings, std::move(children));
+                        break;
+                    }
+                }
+            }
 
             auto atomType = ctx.MakeType<TUnitExprType>();
 
@@ -1072,6 +1125,7 @@ private:
     }
 
     const TYtState::TPtr State_;
+    THashSet<ui64> FmrFallbackOperations_;
 
     struct TDelegatedInfo {
         IDataProvider* DelegatedProvider;

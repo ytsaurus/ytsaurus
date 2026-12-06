@@ -6,6 +6,8 @@
 
 #include <yt/yt/core/logging/log.h>
 
+#include <yt/yt/core/ytree/fluent.h>
+
 namespace NYT::NTransactionClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -17,6 +19,8 @@ struct IClockManager
     virtual void ValidateDefaultClock(TStringBuf message) = 0;
     virtual NObjectClient::TCellTag GetCurrentClockTag() = 0;
     virtual void Reconfigure(TClockManagerConfigPtr newConfig) = 0;
+
+    virtual void BuildOrchid(NYTree::TFluentAny fluent) = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IClockManager)

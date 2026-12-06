@@ -33,9 +33,9 @@ TReplicatedStoreManager::TReplicatedStoreManager(
     , HydraManager_(std::move(hydraManager))
     , InMemoryManager_(std::move(inMemoryManager))
     , Client_(std::move(client))
-    , Logger(TabletNodeLogger().WithTag("%v, CellId: %v",
-        Tablet_->GetLoggingTag(),
-        TabletContext_->GetCellId()))
+    , Logger(TabletNodeLogger()
+        .WithTags(Tablet_->GetLoggingTags())
+        .WithTag("CellId", TabletContext_->GetCellId()))
     , LogStoreManager_(New<TOrderedStoreManager>(
         Config_,
         Tablet_,
@@ -336,6 +336,11 @@ void TReplicatedStoreManager::UpdatePartitionSampleKeys(
     YT_ABORT();
 }
 
+std::vector<TUnversionedRow> TReplicatedStoreManager::GetSerializationStateKeysSample() const
+{
+    YT_ABORT();
+}
+
 void TReplicatedStoreManager::AddUnleashedBackingStore(
     TSortedDynamicStorePtr /*unleashedBackingStore*/)
 {
@@ -343,7 +348,8 @@ void TReplicatedStoreManager::AddUnleashedBackingStore(
 }
 
 void TReplicatedStoreManager::ReleaseUnleashedBackingStore(
-    TDynamicStoreId /*backingStoreId*/)
+    TDynamicStoreId /*backingStoreId*/,
+    TRevision /*expectedMountRevision*/)
 {
     YT_ABORT();
 }

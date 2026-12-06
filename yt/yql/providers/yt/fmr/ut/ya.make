@@ -4,6 +4,8 @@ SRCS(
     yql_fmr_ut.cpp
 )
 
+GENERATE_ENUM_SERIALIZATION(execution_mode.h)
+
 SIZE(MEDIUM)
 
 PEERDIR(
@@ -15,6 +17,7 @@ PEERDIR(
     yql/essentials/core/services
     yql/essentials/core/services/mounts
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/providers/common/udf_resolve
     yql/essentials/public/udf
     yql/essentials/public/udf/service/exception_policy
@@ -32,8 +35,10 @@ PEERDIR(
     yt/yql/providers/yt/fmr/coordinator/yt_coordinator_service/file
     yt/yql/providers/yt/fmr/fmr_tool_lib
     yt/yql/providers/yt/fmr/job_factory/impl
+    yt/yql/providers/yt/fmr/job_preparer/impl
     yt/yql/providers/yt/fmr/request_options/proto_helpers
     yt/yql/providers/yt/fmr/test_tools/table_data_service
+    yt/yql/providers/yt/fmr/test_utils
     yt/yql/providers/yt/fmr/worker/impl
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/minikql/invoke_builtins/llvm16

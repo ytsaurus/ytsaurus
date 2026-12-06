@@ -1,3 +1,5 @@
+EXPLICIT_DATA()
+
 TAG(
     ya:fat
     ya:full_logs
@@ -9,14 +11,23 @@ TAG(
     ya:relwithdebinfo
     ya:dump_test_env
     ya:large_tests_on_single_slots
+    ya:strip_global_resources
 )
+
+IF (YT_SIZE_BUNDLED_TESTS AND NOT SANITIZER_TYPE)
+    TAG(ya:not_autocheck)
+ENDIF()
+
+IF (YT_SIZE_TESTS_BUNDLE AND SANITIZER_TYPE)
+    TAG(ya:not_autocheck)
+ENDIF()
 
 ENV(YT_DEBUG_TAKEN_PORT=1)
 
 SET(NO_STRIP yes)
 
 IF (NOT OPENSOURCE)
-    YT_SPEC(yt/yt/tests/integration/spec.yson)
+    INCLUDE(${ARCADIA_ROOT}/yt/yt/tests/integration/yt_spec.inc)
 ELSE()
     YT_SPEC(yt/yt/tests/integration/spec_os.yson)
 ENDIF()
@@ -69,8 +80,8 @@ DEPENDS(
 IF (NOT OPENSOURCE)
     # Containers images for porto tests.
     DATA(
-        sbr://7033278227 # Layers.
-        sbr://7834385089 # Rootfs.
+        sbr://14047308898 # Layers.
+        sbr://14047309096 # Rootfs.
     )
 ENDIF()
 

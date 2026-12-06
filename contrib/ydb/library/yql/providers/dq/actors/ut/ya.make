@@ -7,6 +7,9 @@ PEERDIR(
     contrib/ydb/library/yql/dq/actors
     contrib/ydb/library/yql/dq/actors/compute
     contrib/ydb/library/yql/providers/dq/actors
+    contrib/ydb/library/yql/providers/dq/provider
+    contrib/ydb/library/yql/providers/dq/provider/exec
+    yql/essentials/providers/common/dq
     yql/essentials/public/udf/service/stub
     yql/essentials/sql/pg_dummy
 )
@@ -14,6 +17,7 @@ PEERDIR(
 SRCS(
     grouped_issues_ut.cpp
     actors_ut.cpp
+    hybrid_timeout_ut.cpp
 )
 
 YQL_LAST_ABI_VERSION()

@@ -4,6 +4,8 @@
 
 #include <yt/yt/server/master/cell_master/public.h>
 
+#include <yt/yt/core/phoenix/type_decl.h>
+
 namespace NYT::NTableServer {
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -34,6 +36,7 @@ public:
     bool IsSorted() const;
 
     bool HasHunkColumns() const;
+    bool HasAggregateStateColumns() const;
     bool HasNontrivialSchemaModification() const;
 
     int GetKeyColumnCount() const;
@@ -44,15 +47,13 @@ public:
 
     NTableClient::TComparator ToComparator(TCallback<NTableClient::TUUComparerSignature> cgComparator = {}) const;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
-
     friend void ToProto(NTableClient::NProto::TTableSchemaExt* protoSchema, const TCompactTableSchema& schema);
 
 private:
     std::string TableSchema_;
 
     bool HasHunkColumns_ = false;
+    bool HasAggregateStateColumns_ = false;
     bool HasNontrivialSchemaModification_ = false;
     NTableClient::TKeyColumns KeyColumns_;
     std::vector<NTableClient::ESortOrder> SortOrders_;
@@ -66,6 +67,11 @@ private:
     void InitializeFromProto(const NTableClient::NProto::TTableSchemaExt& protoSchema);
 
     void SerializeToProto(NTableClient::NProto::TTableSchemaExt* protoSchema) const;
+
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TCompactTableSchema, 0xaaf86c61);
 };
 
 DEFINE_REFCOUNTED_TYPE(TCompactTableSchema)

@@ -1,10 +1,13 @@
 #include "lock.h"
+#include "node.h"
 
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/server/master/transaction_server/transaction.h>
 
 #include <yt/yt/core/misc/serialize.h>
+
+#include <yt/yt/core/phoenix/type_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -13,12 +16,13 @@ using namespace NTransactionServer;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TLockKey::Persist(const TPersistenceContext& context)
+void TLockKey::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, Kind);
-    Persist(context, Name);
+    PHOENIX_REGISTER_FIELD(1, Kind);
+    PHOENIX_REGISTER_FIELD(2, Name);
 }
+
+PHOENIX_DEFINE_TYPE(TLockKey);
 
 void FormatValue(TStringBuilderBase* builder, const TLockKey& key, TStringBuf /*format*/)
 {
@@ -51,17 +55,28 @@ TLockRequest TLockRequest::MakeSharedAttribute(TStringBuf key)
     return result;
 }
 
-void TLockRequest::Persist(const TPersistenceContext& context)
+void TLockRequest::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, Mode);
-    Persist(context, Key);
-    Persist(context, Timestamp);
+    PHOENIX_REGISTER_FIELD(1, Mode);
+    PHOENIX_REGISTER_FIELD(2, Key);
+    PHOENIX_REGISTER_FIELD(3, Timestamp);
 }
+
+PHOENIX_DEFINE_TYPE(TLockRequest);
 
 bool TLockRequest::operator==(const TLockRequest& other) const
 {
     return Mode == other.Mode && Key == other.Key;
+}
+
+std::strong_ordering TLockRequest::operator<=>(const TLockRequest& other) const
+{
+    return std::tie(Mode, Key) <=> std::tie(other.Mode, other.Key);
+}
+
+void FormatValue(TStringBuilderBase* builder, const TLockRequest& lockRequest, TStringBuf /*spec*/)
+{
+    builder->AppendFormat("{Mode: %v, Key: %v}", lockRequest.Mode, lockRequest.Key);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -74,6 +89,10 @@ bool TCypressNodeLockingState::TTransactionLockPairComparator::operator()(
     YT_ASSERT(lhs.second);
     YT_ASSERT(rhs.first);
     YT_ASSERT(rhs.second);
+
+    if (lhs.first->GetDepth() != rhs.first->GetDepth()) {
+        return lhs.first->GetDepth() > rhs.first->GetDepth();
+    }
 
     if (lhs.first->GetId() != rhs.first->GetId()) {
         return lhs.first->GetId() < rhs.first->GetId();
@@ -90,6 +109,10 @@ bool TCypressNodeLockingState::TTransactionLockPairComparator::operator()(
     YT_ASSERT(rhs.first);
     YT_ASSERT(rhs.second);
 
+    if (lhs->GetDepth() != rhs.first->GetDepth()) {
+        return lhs->GetDepth() > rhs.first->GetDepth();
+    }
+
     if (lhs->GetId() != rhs.first->GetId()) {
         return lhs->GetId() < rhs.first->GetId();
     }
@@ -104,6 +127,10 @@ bool TCypressNodeLockingState::TTransactionLockPairComparator::operator()(
     YT_ASSERT(lhs.first);
     YT_ASSERT(lhs.second);
     YT_ASSERT(rhs);
+
+    if (lhs.first->GetDepth() != rhs->GetDepth()) {
+        return lhs.first->GetDepth() > rhs->GetDepth();
+    }
 
     if (lhs.first->GetId() != rhs->GetId()) {
         return lhs.first->GetId() < rhs->GetId();
@@ -125,6 +152,10 @@ bool TCypressNodeLockingState::TTransactionKeyLockTupleComparator::operator()(
 
     const auto* lhsTransaction = get<TTransaction*>(lhs);
     const auto* rhsTransaction = get<TTransaction*>(rhs);
+    if (lhsTransaction->GetDepth() != rhsTransaction->GetDepth()) {
+        return lhsTransaction->GetDepth() > rhsTransaction->GetDepth();
+    }
+
     if (lhsTransaction->GetId() != rhsTransaction->GetId()) {
         return lhsTransaction->GetId() < rhsTransaction->GetId();
     }
@@ -150,6 +181,10 @@ bool TCypressNodeLockingState::TTransactionKeyLockTupleComparator::operator()(
 
     const auto* lhsTransaction = lhs.first;
     const auto* rhsTransaction = get<TTransaction*>(rhs);
+    if (lhsTransaction->GetDepth() != rhsTransaction->GetDepth()) {
+        return lhsTransaction->GetDepth() > rhsTransaction->GetDepth();
+    }
+
     if (lhsTransaction->GetId() != rhsTransaction->GetId()) {
         return lhsTransaction->GetId() < rhsTransaction->GetId();
     }
@@ -173,6 +208,10 @@ bool TCypressNodeLockingState::TTransactionKeyLockTupleComparator::operator()(
 
     const auto* lhsTransaction = get<TTransaction*>(lhs);
     const auto* rhsTransaction = rhs.first;
+    if (lhsTransaction->GetDepth() != rhsTransaction->GetDepth()) {
+        return lhsTransaction->GetDepth() > rhsTransaction->GetDepth();
+    }
+
     if (lhsTransaction->GetId() != rhsTransaction->GetId()) {
         return lhsTransaction->GetId() < rhsTransaction->GetId();
     }
@@ -195,6 +234,10 @@ bool TCypressNodeLockingState::TTransactionKeyLockTupleComparator::operator()(
     YT_ASSERT(get<TLock*>(rhs));
 
     const auto* rhsTransaction = get<TTransaction*>(rhs);
+    if (lhs->GetDepth() != rhsTransaction->GetDepth()) {
+        return lhs->GetDepth() > rhsTransaction->GetDepth();
+    }
+
     if (lhs->GetId() != rhsTransaction->GetId()) {
         return lhs->GetId() < rhsTransaction->GetId();
     }
@@ -211,6 +254,10 @@ bool TCypressNodeLockingState::TTransactionKeyLockTupleComparator::operator()(
     YT_ASSERT(rhs);
 
     const auto* lhsTransaction = get<TTransaction*>(lhs);
+    if (lhsTransaction->GetDepth() != rhs->GetDepth()) {
+        return lhsTransaction->GetDepth() > rhs->GetDepth();
+    }
+
     if (lhsTransaction->GetId() != rhs->GetId()) {
         return lhsTransaction->GetId() < rhs->GetId();
     }
@@ -302,12 +349,13 @@ bool TCypressNodeLockingState::IsEmpty() const
         TransactionToSnapshotLocks.empty();
 }
 
-void TCypressNodeLockingState::Persist(const TPersistenceContext& context)
+void TCypressNodeLockingState::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, AcquiredLocks);
-    Persist(context, PendingLocks);
+    PHOENIX_REGISTER_FIELD(1, AcquiredLocks);
+    PHOENIX_REGISTER_FIELD(2, PendingLocks);
 }
+
+PHOENIX_DEFINE_TYPE(TCypressNodeLockingState);
 
 const TCypressNodeLockingState TCypressNodeLockingState::Empty = TCypressNodeLockingState();
 
@@ -323,35 +371,22 @@ std::string TLock::GetCapitalizedObjectName() const
     return Format("Lock %v", GetId());
 }
 
-void TLock::Save(TSaveContext& context) const
+void TLock::RegisterMetadata(auto&& registrar)
 {
-    TObject::Save(context);
+    registrar.template BaseType<TObject>();
 
-    using NYT::Save;
-    Save(context, Implicit_);
-    Save(context, State_);
-    Save(context, CreationTime_);
-    Save(context, AcquisitionTime_);
-    Save(context, Request_);
-    SaveWith<TRawNonversionedObjectPtrSerializer>(context, TrunkNode_);
-    Save(context, Transaction_);
+    PHOENIX_REGISTER_FIELD(1, Implicit_);
+    PHOENIX_REGISTER_FIELD(2, State_);
+    PHOENIX_REGISTER_FIELD(3, CreationTime_);
+    PHOENIX_REGISTER_FIELD(4, AcquisitionTime_);
+    PHOENIX_REGISTER_FIELD(5, Request_);
+    PHOENIX_REGISTER_FIELD(6, TrunkNode_,
+        .template Serializer<TRawNonversionedObjectPtrSerializer>());
+    PHOENIX_REGISTER_FIELD(7, Transaction_);
 }
 
-void TLock::Load(NCellMaster::TLoadContext& context)
-{
-    TObject::Load(context);
-
-    using NYT::Load;
-    Load(context, Implicit_);
-    Load(context, State_);
-    Load(context, CreationTime_);
-    Load(context, AcquisitionTime_);
-    Load(context, Request_);
-    LoadWith<TRawNonversionedObjectPtrSerializer>(context, TrunkNode_);
-    Load(context, Transaction_);
-}
+PHOENIX_DEFINE_TYPE(TLock);
 
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NCypressServer
-

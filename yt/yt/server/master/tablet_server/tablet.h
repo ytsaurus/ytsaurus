@@ -29,9 +29,11 @@
 #include <yt/yt/client/table_client/unversioned_row.h>
 
 #include <yt/yt/core/misc/aggregate_property.h>
-#include <yt/yt/core/misc/property.h>
+
+#include <yt/yt/core/phoenix/type_decl.h>
 
 #include <library/cpp/yt/misc/enum.h>
+#include <library/cpp/yt/misc/property.h>
 
 #include <library/cpp/yt/memory/ref_tracked.h>
 
@@ -50,11 +52,14 @@ public:
     DEFINE_BYVAL_RW_PROPERTY(bool, HasError);
 
 public:
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
-
     void Populate(NTabletClient::NProto::TTableReplicaStatistics* statistics) const;
     void MergeFrom(const NTabletClient::NProto::TTableReplicaStatistics& statistics);
+
+private:
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TTableReplicaInfo, 0x67ef0fd7);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -68,7 +73,10 @@ struct TBackupCutoffDescriptor
     // Sorted tables.
     THashSet<NTabletClient::TDynamicStoreId> DynamicStoreIdsToKeep;
 
-    void Persist(const NCellMaster::TPersistenceContext& context);
+    using TSaveContext = NCellMaster::TSaveContext;
+    using TLoadContext = NCellMaster::TLoadContext;
+
+    PHOENIX_DECLARE_TYPE(TBackupCutoffDescriptor, 0x62f44159);
 };
 
 void FormatValue(TStringBuilderBase* builder, const TBackupCutoffDescriptor& descriptor, TStringBuf spec);
@@ -97,7 +105,10 @@ public:
     using TReplicaMap = THashMap<NObjectServer::TWeakObjectPtr<TTableReplica>, TTableReplicaInfo>;
     DEFINE_BYREF_RW_PROPERTY(TReplicaMap, Replicas);
 
-    DEFINE_BYVAL_RW_PROPERTY(NTransactionClient::TTimestamp, RetainedTimestamp);
+    DEFINE_BYVAL_RW_PROPERTY(
+        NTransactionClient::TTimestamp,
+        RetainedTimestamp,
+        NTransactionClient::MinTimestamp);
 
     // Timestamp used on tablet node to check conflicts with versions from removed stores.
     // More in NTabletNode::TTablet.
@@ -122,6 +133,9 @@ public:
 
     DEFINE_BYREF_RW_PROPERTY(NChaosClient::TReplicationProgress, ReplicationProgress);
 
+    using TProlongedChunks = THashSet<NChunkClient::TChunkId>;
+    DEFINE_BYREF_RW_PROPERTY(TProlongedChunks, ProlongedChunks);
+
 public:
     using TTabletBase::TTabletBase;
 
@@ -130,9 +144,6 @@ public:
     std::string GetLowercaseObjectName() const override;
     std::string GetCapitalizedObjectName() const override;
     NYPath::TYPath GetObjectPath() const override;
-
-    void Save(NCellMaster::TSaveContext& context) const override;
-    void Load(NCellMaster::TLoadContext& context) override;
 
     NTableServer::TTableNode* GetTable() const;
 
@@ -144,14 +155,15 @@ public:
     TTableReplicaInfo* GetReplicaInfo(const TTableReplica* replica);
     TDuration ComputeReplicationLagTime(
         NTransactionClient::TTimestamp latestTimestamp,
-        const TTableReplicaInfo& replicaInfo) const;
+        const TTableReplicaInfo& replicaInfo,
+        NTransactionClient::TTimestamp startReplicationTimestamp) const;
 
     TTabletStatistics GetTabletStatistics(bool fromAuxiliaryCell = false) const override;
 
     i64 GetTabletMasterMemoryUsage() const override;
 
-    i64 GetHunkUncompressedDataSize() const;
-    i64 GetHunkCompressedDataSize() const;
+    i64 GetHunkDataWeight() const;
+    i64 GetHunkDataSize() const;
 
     void CheckedSetBackupState(ETabletBackupState previous, ETabletBackupState next);
 
@@ -162,6 +174,8 @@ public:
 
 private:
     ETabletBackupState BackupState_ = ETabletBackupState::None;
+
+    PHOENIX_DECLARE_POLYMORPHIC_TYPE(TTablet, 0x4148f61b);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTablet)

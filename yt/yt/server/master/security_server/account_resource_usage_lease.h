@@ -11,9 +11,9 @@
 
 #include <yt/yt/server/master/transaction_server/public.h>
 
-#include <yt/yt/core/misc/property.h>
-
 #include <library/cpp/yt/memory/ref_tracked.h>
+
+#include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NSecurityServer {
 
@@ -42,8 +42,8 @@ public:
     std::string GetCapitalizedObjectName() const override;
     NYPath::TYPath GetObjectPath() const override;
 
-    void Save(NCellMaster::TSaveContext& context) const;
-    void Load(NCellMaster::TLoadContext& context);
+private:
+    PHOENIX_DECLARE_TYPE(TAccountResourceUsageLease, 0xdfce7522);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TAccountResourceUsageLease)

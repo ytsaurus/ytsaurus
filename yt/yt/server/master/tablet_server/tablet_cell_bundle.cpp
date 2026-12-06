@@ -15,6 +15,8 @@
 
 #include <yt/yt/core/misc/maybe_inf.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+
 namespace NYT::NTabletServer {
 
 using namespace NCellMaster;
@@ -44,11 +46,9 @@ void TTabletCellBundle::IncreaseActiveTabletActionCount()
 
 void TTabletCellBundle::DecreaseActiveTabletActionCount()
 {
-    YT_LOG_ERROR_UNLESS(ActiveTabletActionCount_ > 0,
-        "Attempting to decrease non-positive ActiveTabletActionCount "
-        "(ActiveTabletActionCount: %v, Bundle: %v)",
-        ActiveTabletActionCount_,
-        GetName());
+    YT_TLOG_ERROR_UNLESS(ActiveTabletActionCount_ > 0, "Attempting to decrease non-positive ActiveTabletActionCount")
+        .With("ActiveTabletActionCount", ActiveTabletActionCount_)
+        .With("Bundle", GetName());
     --ActiveTabletActionCount_;
 }
 
@@ -77,9 +77,9 @@ void TTabletCellBundle::ValidateResourceUsageIncrease(const TTabletResources& de
                 "Tablet cell bundle %Qv is over %v limit",
                 GetName(),
                 resourceName)
-                << TErrorAttribute("increase", (delta.*resource)())
-                << TErrorAttribute("usage", (usage.*resource)())
-                << TErrorAttribute("limit", (limits.*resource)());
+                .With("increase", (delta.*resource)())
+                .With("usage", (usage.*resource)())
+                .With("limit", (limits.*resource)());
         }
     };
 
@@ -155,14 +155,14 @@ void TTabletCellBundle::ValidateResourceLimitsChange(
         THROW_ERROR_EXCEPTION("Failed to change resource limits of tablet cell bundle %Qv "
             "since it does not have enough resources",
             GetName())
-            << TErrorAttribute("violated_resources", violatedResources);
+            .With("violated_resources", violatedResources);
     }
 
     if (!violatedInfinityChecks.empty()) {
         THROW_ERROR_EXCEPTION("Failed to change resource limits of tablet cell bundle %Qv: "
             "either invalid infinity-related operation or just an integer overflow occurred",
             GetName())
-            << TErrorAttribute("violated_resources", violatedResources);
+            .With("violated_resources", violatedResources);
     }
 }
 
@@ -181,38 +181,23 @@ TYPath TTabletCellBundle::GetObjectPath() const
     return Format("//sys/tablet_cell_bundles/%v", NYPath::ToYPathLiteral(GetName()));
 }
 
-void TTabletCellBundle::Save(NCellMaster::TSaveContext& context) const
+void TTabletCellBundle::RegisterMetadata(auto&& registrar)
 {
-    TCellBundle::Save(context);
+    registrar.template BaseType<TCellBundle>();
 
-    using NYT::Save;
-    Save(context, *TabletBalancerConfig_);
-    Save(context, ResourceLimits_);
-    Save(context, ResourceUsage_);
-    Save(context, AbcConfig_.operator bool());
-    if (AbcConfig_) {
-        Save(context, *AbcConfig_);
-    }
-    Save(context, FolderId_);
-    Save(context, BundleControllerTargetConfig_);
+    PHOENIX_REGISTER_FIELD(1, TabletBalancerConfig_,
+        .template Serializer<TDerefSerializer<>>());
+    PHOENIX_REGISTER_FIELD(2, ResourceLimits_);
+    PHOENIX_REGISTER_FIELD(3, ResourceUsage_);
+
+    PHOENIX_REGISTER_FIELD(4, AbcConfig_,
+        .template Serializer<TNullableIntrusivePtrSerializer<>>());
+
+    PHOENIX_REGISTER_FIELD(5, FolderId_);
+    PHOENIX_REGISTER_FIELD(6, BundleControllerTargetConfig_);
 }
 
-void TTabletCellBundle::Load(NCellMaster::TLoadContext& context)
-{
-    TCellBundle::Load(context);
-
-    using NYT::Load;
-
-    Load(context, *TabletBalancerConfig_);
-    Load(context, ResourceLimits_);
-    Load(context, ResourceUsage_);
-    if (Load<bool>(context)) {
-        AbcConfig_ = New<NObjectClient::TAbcConfig>();
-        Load(context, *AbcConfig_);
-    }
-    Load(context, FolderId_);
-    Load(context, BundleControllerTargetConfig_);
-}
+PHOENIX_DEFINE_TYPE(TTabletCellBundle);
 
 void TTabletCellBundle::OnProfiling(TTabletCellBundleProfilingCounters* counters)
 {

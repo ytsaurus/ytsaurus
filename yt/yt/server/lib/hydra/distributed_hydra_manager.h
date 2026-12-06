@@ -22,6 +22,9 @@ struct TDistributedHydraManagerOptions
     bool EnableLocalHostSanitizing = true;
     // If true, special mutation will be committed on each reign change.
     bool ReportReignChange = false;
+    bool Testing = false;
+    // Enables retention of causal states for consistent-state queries.
+    bool EnableCausalStateTracking = false;
 };
 
 struct TDistributedHydraManagerDynamicOptions
@@ -59,6 +62,7 @@ IDistributedHydraManagerPtr CreateDistributedHydraManager(
     NRpc::IServerPtr rpcServer,
     NElection::IElectionManagerPtr electionManager,
     NElection::TCellId cellId,
+    int totalPeerCount,
     IChangelogStoreFactoryPtr changelogStoreFactory,
     ISnapshotStorePtr snapshotStore,
     NRpc::IAuthenticatorPtr authenticator,

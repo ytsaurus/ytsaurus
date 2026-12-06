@@ -26,16 +26,16 @@ ELSE()
 
         contrib/python/Brotli
         contrib/python/argcomplete
-        contrib/python/cryptography
         contrib/python/decorator
         contrib/python/distro
-        contrib/python/six
         contrib/python/typing-extensions
     )
 
     IF (OPENSOURCE)
         PEERDIR(
             contrib/python/charset-normalizer
+            # COMPAT(epsilond1): https://ytsaurus.tech/internal/JLM4um8v7gahbo
+            contrib/python/cryptography/py3
         )
     ELSE()
         PEERDIR(
@@ -43,6 +43,8 @@ ELSE()
             yt/python/contrib/python-chardet
             library/python/svn_version
             library/python/oauth
+            # COMPAT(epsilond1): https://ytsaurus.tech/internal/JLM4um8v7gahbo
+            contrib/python/cryptography
         )
     ENDIF()
 
@@ -82,12 +84,14 @@ ELSE()
         constants.py
         cypress_commands.py
         cypress_fuse.py
+        devtools.py
         default_config.py
         dirtable_commands.py
         distributed_commands.py
         download_core_dump.py
         driver.py
         dynamic_table_commands.py
+        encryption.py
         errors.py
         etc_commands.py
         exceptions_catcher.py
@@ -119,6 +123,7 @@ ELSE()
         random_sample.py
         response_stream.py
         retries.py
+        runtime_helpers.py
         run_command_with_lock.py
         run_compression_benchmarks.py
         run_operation_commands.py

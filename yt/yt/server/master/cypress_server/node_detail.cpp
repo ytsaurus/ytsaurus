@@ -15,10 +15,13 @@
 
 #include <yt/yt/server/master/maintenance_tracker_server/cluster_proxy_node.h>
 
+#include <yt/yt/server/master/object_server/helpers.h>
+#include <yt/yt/server/master/object_server/yson_intern_registry.h>
+
 #include <yt/yt/server/master/security_server/account.h>
 #include <yt/yt/server/master/security_server/user.h>
 
-#include <yt/yt/server/master/object_server/yson_intern_registry.h>
+#include <yt/yt/server/master/sequoia_server/revision.h>
 
 #include <yt/yt/client/object_client/helpers.h>
 
@@ -30,6 +33,7 @@ using namespace NChunkServer;
 using namespace NObjectClient;
 using namespace NObjectServer;
 using namespace NSecurityServer;
+using namespace NSequoiaServer;
 using namespace NTabletServer;
 using namespace NTransactionServer;
 using namespace NYson;
@@ -305,9 +309,16 @@ void TNontemplateCypressNodeTypeHandlerBase::BranchCorePrologue(
     }
 
     // Copy sequoia properties.
-    if (originatingNode->IsSequoia() && originatingNode->IsNative() && originatingNode->MutableSequoiaProperties()) {
-        YT_VERIFY(!originatingNode->MutableSequoiaProperties()->Tombstone);
-        YT_VERIFY(!originatingNode->MutableSequoiaProperties()->BeingCreated);
+    if (IsNativeSequoiaNode(originatingNode) && originatingNode->MutableSequoiaProperties()) {
+        YT_TLOG_ALERT_IF(originatingNode->MutableSequoiaProperties()->Tombstone,
+            "A tombstoned Sequoia node has been branched")
+            .With("NodeId", GetObjectId(originatingNode))
+            .With("TransactionId", GetObjectId(transaction));
+
+        YT_TLOG_ALERT_IF(originatingNode->MutableSequoiaProperties()->BeingCreated,
+            "A Sequoia node that is being created has been branched")
+            .With("NodeId", GetObjectId(originatingNode))
+            .With("TransactionId", GetObjectId(transaction));
 
         branchedNode->ImmutableSequoiaProperties() =
             std::make_unique<TCypressNode::TImmutableSequoiaProperties>(*originatingNode->ImmutableSequoiaProperties());
@@ -377,18 +388,43 @@ void TNontemplateCypressNodeTypeHandlerBase::MergeCorePrologue(
     // Merge modification time.
     const auto* mutationContext = NHydra::GetCurrentMutationContext();
     originatingNode->SetModificationTime(std::max(originatingNode->GetModificationTime(), branchedNode->GetModificationTime()));
-    originatingNode->SetAttributeRevision(mutationContext->GetVersion().ToRevision());
-    originatingNode->SetContentRevision(mutationContext->GetVersion().ToRevision());
+
+    auto currentRevision = mutationContext->GetVersion().ToRevision();
+    if (IsNativeSequoiaNode(originatingNode)) {
+        if (auto sequoiaRevision = GetCurrentSequoiaRevision()) {
+            Visit(*sequoiaRevision,
+                [&] (const TSequoiaRevisionPrepare& prepareRevision) {
+                    YT_TLOG_ALERT("Merging Sequoia node during Sequoia transaction prepare")
+                        .With("OriginatingNodeId", originatingNode->GetVersionedId())
+                        .With("BranchedNodeId", branchedNode->GetVersionedId());
+                    // NB: it's better set wrong revision than crash master server.
+                    currentRevision = prepareRevision.NonMonotonicRevision;
+                },
+                [&] (const TSequoiaRevisionCommit& commitRevision) {
+                    currentRevision = commitRevision.Revision;
+                },
+                [] (TSequoiaRevisionDisabled /*disabled*/) { });
+        } else {
+            YT_TLOG_ALERT("Merging Sequoia node outside of Sequoia revision context")
+                .With("OriginatingNodeId", originatingNode->GetVersionedId())
+                .With("BranchedNodeId", branchedNode->GetVersionedId());
+        }
+    }
+
+    originatingNode->SetAttributeRevision(currentRevision);
+    originatingNode->SetContentRevision(currentRevision);
     if (originatingNode->IsForeign()) {
         auto* transaction = branchedNode->GetTransaction();
-        auto nativeContentRevision = transaction->GetNativeCommitMutationRevision();
+        auto nativeContentRevision = originatingNode->IsSequoia()
+            ? transaction->NativeCommitRevision().Sequoia
+            : transaction->NativeCommitRevision().Mutation;
         if (branchedNode->GetNativeContentRevision() <= nativeContentRevision) {
             originatingNode->SetNativeContentRevision(nativeContentRevision);
         } else {
-            YT_LOG_ALERT("Received non-monotonic native content revision update; ignored (NodeId: %v, OldNativeContentRevision: %x, NewNativeContentRevision: %x)",
-                branchedNode->GetVersionedId(),
-                branchedNode->GetNativeContentRevision(),
-                nativeContentRevision);
+            YT_TLOG_ALERT("Received non-monotonic native content revision update; ignored")
+                .With("NodeId", branchedNode->GetVersionedId())
+                .WithFormat("OldNativeContentRevision", "%x", branchedNode->GetNativeContentRevision())
+                .WithFormat("NewNativeContentRevision", "%x", nativeContentRevision);
         }
     }
 
@@ -451,9 +487,11 @@ void TNontemplateCypressNodeTypeHandlerBase::CloneCoreEpilogue(
     }
 
     // Copy ACD.
+    // NB: ACD is only present on the trunk version of the node.
     if (factory->ShouldPreserveAcl(mode)) {
-        clonedTrunkNode->Acd().SetInherit(sourceNode->Acd().Inherit());
-        clonedTrunkNode->Acd().SetEntries(sourceNode->Acd().Acl());
+        const auto& sourceAcd = sourceNode->GetTrunkNode()->Acd();
+        clonedTrunkNode->Acd().SetInherit(sourceAcd.Inherit());
+        clonedTrunkNode->Acd().SetEntries(sourceAcd.Acl());
     }
 
     // Copy builtin attributes.
@@ -787,27 +825,6 @@ ENodeType TMapNodeImpl<TChild>::GetNodeType() const
 }
 
 template <class TChild>
-void TMapNodeImpl<TChild>::Save(NCellMaster::TSaveContext& context) const
-{
-    TCompositeCypressNode::Save(context);
-
-    using NYT::Save;
-    Save(context, ChildCountDelta_);
-    Save(context, Children_);
-}
-
-template <class TChild>
-void TMapNodeImpl<TChild>::Load(NCellMaster::TLoadContext& context)
-{
-    TCompositeCypressNode::Load(context);
-
-    using NYT::Load;
-
-    Load(context, ChildCountDelta_);
-    Load(context, Children_);
-}
-
-template <class TChild>
 int TMapNodeImpl<TChild>::GetGCWeight() const
 {
     if constexpr (TChildren::ChildIsPointer) {
@@ -832,6 +849,12 @@ void TMapNodeImpl<TChild>::AssignChildren(const TObjectPartCoWPtr<TChildren>& ch
 }
 
 template <class TChild>
+const typename TMapNodeImpl<TChild>::TChildren* TMapNodeImpl<TChild>::GetChildren() const
+{
+    return &Children_.Get();
+}
+
+template <class TChild>
 uintptr_t TMapNodeImpl<TChild>::GetMapNodeChildrenAddress() const
 {
     return reinterpret_cast<uintptr_t>(&Children_.Get());
@@ -846,6 +869,12 @@ bool TMapNodeImpl<TChild>::IsNull(TChild child) noexcept
 // Explicit instantiations.
 template class TMapNodeImpl<TCypressNodeRawPtr>;
 template class TMapNodeImpl<TNodeId>;
+
+PHOENIX_DEFINE_TEMPLATE_TYPE(TMapNodeImpl, (TCypressNodeRawPtr));
+
+////////////////////////////////////////////////////////////////////////////////
+
+PHOENIX_DEFINE_TEMPLATE_TYPE(TScalarNode, (i64));
 
 ////////////////////////////////////////////////////////////////////////////////
 

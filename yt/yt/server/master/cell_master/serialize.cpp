@@ -38,11 +38,9 @@ bool ValidateSnapshotReign(TReign reign)
 EFinalRecoveryAction GetActionToRecoverFromReign(TReign reign)
 {
     // In Master we do it the hard way.
-    YT_LOG_FATAL_UNLESS(reign == GetCurrentReign(),
-        "Attempted to recover master from invalid reign "
-        "(RecoverReign: %v, CurrentReign: %v)",
-        reign,
-        GetCurrentReign());
+    YT_TLOG_FATAL_UNLESS(reign == GetCurrentReign(), "Attempted to recover master from invalid reign")
+        .With("RecoverReign", reign)
+        .With("CurrentReign", GetCurrentReign());
 
     return EFinalRecoveryAction::None;
 }
@@ -81,11 +79,6 @@ TEntitySerializationKey TSaveContext::RegisterInternedYsonString(NYson::TYsonStr
     auto key = std::ssize(InternedYsonStrings_);
     InternedYsonStrings_.emplace_direct(context, str, key);
     return InlineKey;
-}
-
-EMasterReign TSaveContext::GetVersion()
-{
-    return static_cast<EMasterReign>(NHydra::TSaveContext::GetVersion());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -130,11 +123,6 @@ NYson::TYsonString TLoadContext::GetInternedYsonString(TEntitySerializationKey k
     YT_ASSERT(index >= 0);
     YT_ASSERT(index < std::ssize(InternedYsonStrings_));
     return InternedYsonStrings_[index];
-}
-
-EMasterReign TLoadContext::GetVersion()
-{
-    return static_cast<EMasterReign>(NHydra::TLoadContext::GetVersion());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

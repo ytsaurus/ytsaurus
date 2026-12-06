@@ -40,13 +40,10 @@ static NLogging::TLogger Logger("SearchIndex");
 static const TYsonString EmptyMap = TYsonString(TString("{}"));
 static const ui64 ShrunkFormattableViewLimit = 20;
 
-const TString FinishedQueriesByAcoAndStartTimeTable = "finished_queries_by_aco_and_start_time";
-const TString FinishedQueriesByUserAndStartTimeTable = "finished_queries_by_user_and_start_time";
+const std::string FinishedQueriesByAcoAndStartTimeTable = "finished_queries_by_aco_and_start_time";
+const std::string FinishedQueriesByUserAndStartTimeTable = "finished_queries_by_user_and_start_time";
 const std::string SearchIndexTable = "search_inverted_index";
 const std::string SearchMetaTable = "search_meta";
-
-// Path to access control object namespace for QT.
-const TYPath QueriesAcoNamespacePath = "//sys/access_control_object_namespaces/queries";
 
 // Rows in SearchTable and SearchMetaTable are duplicated:
 // one with the actual engine value, and one with NoEngineFilterString in the 'engine' column.
@@ -58,9 +55,10 @@ const std::string NoEngineFilterString = "";
 // and is necessary to perform a quick search both with and without a user filter.
 const std::string NoUserFilterString = "";
 // Each row in SearchTable and SearchMetaTable which AccessScope starts with UserPrefix
-// has a duplicate with AccessScope = SuperuserSearchAccessScope.
-// This enables superusers to search across all queries when no user filter is applied.
-const std::string SuperuserSearchAccessScope = "su";
+// has a duplicate with AccessScope = AdminSearchAccessScope.
+// This enables Query Tracker administrators to search across all queries when no user filter is applied.
+// The literal is persisted as a key in the index tables, so it is kept as is.
+const std::string AdminSearchAccessScope = "su";
 
 // This ACO is the same as all others, but does not affect ListQueries. This is needed to enable link sharing.
 constexpr TStringBuf EveryoneShareAccessControlObject = "everyone-share";
@@ -78,8 +76,8 @@ struct TQueryIndexSearchOptions
 {
     std::string User;
     std::vector<std::string> AcosForUser;
-    ui64 Timestamp;
-    bool IsSuperuser;
+    TTimestamp Timestamp;
+    bool HasAdminAccess = false;
     TAttributeFilter Attributes;
 };
 
@@ -242,7 +240,7 @@ std::vector<std::string> GetAccessScopes(
         accessScope = AcoPrefix + accessScope;
     }
     accessScopes.push_back(UserPrefix + userName);
-    accessScopes.push_back(SuperuserSearchAccessScope);
+    accessScopes.push_back(AdminSearchAccessScope);
     return accessScopes;
 }
 
@@ -258,14 +256,19 @@ class TSearchIndexBase
     : public ISearchIndex
 {
 public:
-    TSearchIndexBase(IClientPtr stateClient, TYPath stateRoot)
+    TSearchIndexBase(
+        IClientPtr stateClient,
+        TYPath stateRoot,
+        std::optional<std::string> adminsGroup)
         : StateClient_(std::move(stateClient))
         , StateRoot_(std::move(stateRoot))
+        , AdminsGroup_(std::move(adminsGroup))
     { }
 
 protected:
     const IClientPtr StateClient_;
     const TYPath StateRoot_;
+    const std::optional<std::string> AdminsGroup_;
 
     TQueryIndexSearchOptions MakeQueryIndexSearchOptions(const TListQueriesOptions& options, const std::string& user)
     {
@@ -282,23 +285,23 @@ protected:
             attributes = TAttributeFilter(std::move(keys));
         }
 
-        auto userSubjects = GetUserSubjects(user, StateClient_);
-        userSubjects.insert(user);
-
-        YT_LOG_DEBUG(
-            "Fetched user subjects (User: %v, Subjects: %v)",
-            user,
-            MakeShrunkFormattableView(userSubjects, TDefaultFormatter(), ShrunkFormattableViewLimit));
-
-        bool isSuperuser = userSubjects.contains(SuperusersGroupName);
+        auto userSubjects = TryGetUserSubjects(user, StateClient_);
+        bool hasAdminAccess = userSubjects && HasQueryTrackerAdminAccess(*userSubjects, AdminsGroup_);
         std::vector<std::string> acosForUser;
 
-        if (!isSuperuser) {
-            acosForUser = GetAcosForSubjects(userSubjects, /*filterEveryoneShareAco*/ true);
-            YT_LOG_DEBUG(
-                "Fetched suitable access control objects for user (User: %v, Acos: %v)",
-                user,
-                MakeShrunkFormattableView(acosForUser, TDefaultFormatter(), ShrunkFormattableViewLimit));
+        if (userSubjects) {
+            userSubjects->insert(user);
+
+            YT_TLOG_DEBUG("Fetched user subjects")
+                .With("User", user)
+                .With("Subjects", MakeShrunkFormattableView(*userSubjects, TDefaultFormatter(), ShrunkFormattableViewLimit));
+        }
+
+        if (userSubjects && !hasAdminAccess) {
+            acosForUser = GetAcosForSubjects(*userSubjects, /*filterEveryoneShareAco*/ true);
+            YT_TLOG_DEBUG("Fetched suitable access control objects for user")
+                .With("User", user)
+                .With("Acos", MakeShrunkFormattableView(acosForUser, TDefaultFormatter(), ShrunkFormattableViewLimit));
         }
 
         return TQueryIndexSearchOptions{
@@ -306,7 +309,7 @@ protected:
             .AcosForUser = std::move(acosForUser),
             .Timestamp = WaitFor(StateClient_->GetTimestampProvider()->GenerateTimestamps())
                 .ValueOrThrow(),
-            .IsSuperuser = isSuperuser,
+            .HasAdminAccess = hasAdminAccess,
             .Attributes = std::move(attributes),
         };
     }
@@ -337,7 +340,8 @@ protected:
         builder.SetSource(StateRoot_ + "/finished_queries");
         auto query = builder.Build();
         callbacks.push_back(BIND([query, selectOptions, this]() {
-            YT_LOG_DEBUG("Selecting admitted queries (Query: %v)", query);
+            YT_TLOG_DEBUG("Selecting admitted queries")
+                .With("Query", query);
             auto selectResult = WaitFor(StateClient_->SelectRows(query, selectOptions))
                 .ValueOrThrow();
             auto records = ToRecords<TFinishedQueryPartial>(selectResult.Rowset);
@@ -347,7 +351,8 @@ protected:
         builder.SetSource(StateRoot_ + "/active_queries");
         query = builder.Build();
         callbacks.push_back(BIND([query, selectOptions, this]() {
-            YT_LOG_DEBUG("Selecting admitted queries (Query: %v)", query);
+            YT_TLOG_DEBUG("Selecting admitted queries")
+                .With("Query", query);
             auto selectResult = WaitFor(StateClient_->SelectRows(query, selectOptions))
                 .ValueOrThrow();
             auto records = ToRecords<TActiveQueryPartial>(selectResult.Rowset);
@@ -393,7 +398,7 @@ private:
             THROW_ERROR_EXCEPTION(
                 "Error while fetching all access control objects in the namespace \"queries\"; "
                 "please make sure that the namespace exists")
-                << allAcosOrError;
+                .With(allAcosOrError);
         }
 
         auto allAcos = ConvertToNode(allAcosOrError.Value())->AsList()->GetChildren();
@@ -452,8 +457,14 @@ class TTimeBasedIndex
     : public TSearchIndexBase
 {
 public:
-    TTimeBasedIndex(IClientPtr stateClient, TYPath stateRoot)
-        : TSearchIndexBase(std::move(stateClient), std::move(stateRoot))
+    TTimeBasedIndex(
+        IClientPtr stateClient,
+        TYPath stateRoot,
+        std::optional<std::string> adminsGroup)
+        : TSearchIndexBase(
+            std::move(stateClient),
+            std::move(stateRoot),
+            std::move(adminsGroup))
     { }
 
     void AddQuery(const TQuery& query, ITransactionPtr transaction) override
@@ -462,12 +473,13 @@ public:
 
         // TimeBasedIndex contains only finished queries.
         if (!IsFinishedState(query.State.value())) {
-            YT_LOG_DEBUG("Active query passed to the time-based index will not be stored (QueryId: %v)", query.Id);
+            YT_TLOG_DEBUG("Active query passed to the time-based index will not be stored")
+                .With("QueryId", query.Id);
             return;
         }
         auto rowBuffer = New<TRowBuffer>();
 
-        auto filterFactors = TString(GetFilterFactors(query));
+        auto filterFactors = GetFilterFactors(query);
         auto isTutorial = query.OtherAttributes ? query.OtherAttributes->Get("is_tutorial", false) : false;
 
         auto accessControlObjects = query.AccessControlObjects ? ConvertTo<std::vector<std::string>>(query.AccessControlObjects) : std::vector<std::string>{};
@@ -538,12 +550,13 @@ public:
 
         // TimeBasedIndex contains only finished queries.
         if (!IsFinishedState(query.State.value())) {
-            YT_LOG_DEBUG("Active query passed to the time-based index will not be deleted (QueryId: %v)", query.Id);
+            YT_TLOG_DEBUG("Active query passed to the time-based index will not be deleted")
+                .With("QueryId", query.Id);
             return;
         }
         auto rowBuffer = New<TRowBuffer>();
 
-        auto filterFactors = TString(GetFilterFactors(query));
+        auto filterFactors = GetFilterFactors(query);
         auto isTutorial = query.OtherAttributes ? query.OtherAttributes->Get("is_tutorial", false) : false;
 
         auto accessControlObjects = query.AccessControlObjects ? ConvertTo<std::vector<std::string>>(query.AccessControlObjects) : std::vector<std::string>{};
@@ -554,7 +567,7 @@ public:
             TFinishedQueryByStartTimeKey removeKey{
                 .IsTutorial = isTutorial,
                 .MinusStartTime = -TMinusTimestamp(query.StartTime->MicroSeconds()),
-                .QueryId = query.Id
+                .QueryId = query.Id,
             };
             auto keys = FromRecordKeys(TRange(std::array{removeKey}));
 
@@ -570,7 +583,7 @@ public:
                 .IsTutorial = isTutorial,
                 .User = query.User.value(),
                 .MinusStartTime = -TMinusTimestamp(query.StartTime->MicroSeconds()),
-                .QueryId = query.Id
+                .QueryId = query.Id,
             };
             auto keys = FromRecordKeys(TRange(std::array{removeKey}));
 
@@ -590,7 +603,7 @@ public:
                         .IsTutorial = isTutorial,
                         .AccessControlObject = aco,
                         .MinusStartTime = -TMinusTimestamp(query.StartTime->MicroSeconds()),
-                        .QueryId = query.Id
+                        .QueryId = query.Id,
                     };
                     keys.push_back(removeKey);
                 }
@@ -608,15 +621,16 @@ public:
 
         // TimeBasedIndex contains only finished queries.
         if (!IsFinishedState(query.State.value())) {
-            YT_LOG_DEBUG("Active query passed to the time-based index will not be updated (QueryId: %v)", query.Id);
+            YT_TLOG_DEBUG("Active query passed to the time-based index will not be updated")
+                .With("QueryId", query.Id);
             return;
         }
 
         auto rowBuffer = New<TRowBuffer>();
-        auto filterFactors = TString(BuildFilterFactors(
+        auto filterFactors = BuildFilterFactors(
             query.Query.value(),
             options.NewAnnotations ? ConvertToYsonString(options.NewAnnotations, EYsonFormat::Text) : TYsonString(),
-            options.NewAccessControlObjects ? ConvertToYsonString(options.NewAccessControlObjects) : TYsonString()));
+            options.NewAccessControlObjects ? ConvertToYsonString(options.NewAccessControlObjects) : TYsonString());
         auto isTutorial = query.OtherAttributes ? query.OtherAttributes->Get("is_tutorial", false) : false;
 
         {
@@ -751,8 +765,8 @@ private:
         const TListQueriesOptions& options,
         const std::string& user,
         const std::vector<std::string>& acosForUser,
-        const TString& table,
-        bool isSuperuser)
+        const std::string& table,
+        bool hasAdminAccess)
     {
         auto fromTime = options.FromTime ? std::make_optional<i64>(options.FromTime->MicroSeconds()) : std::nullopt;
         if (options.CursorDirection == EOperationSortDirection::Future && options.CursorTime) {
@@ -794,7 +808,7 @@ private:
 
             builder.AddWhereConjunct("[is_indexed] = TRUE");
 
-            if (!isSuperuser) {
+            if (!hasAdminAccess) {
                 placeholdersFluentMap.Item("User").Value(user);
 
                 TStringBuilder conditionBuilder;
@@ -815,7 +829,7 @@ private:
                 builder.AddWhereConjunct("-[minus_start_time] <= " + ToString(toTime));
             }
 
-            if (!isSuperuser) {
+            if (!hasAdminAccess) {
                 if (table == FinishedQueriesByUserAndStartTimeTable) {
                     placeholdersFluentMap.Item("User").Value(user);
                     builder.AddWhereConjunct("user = {User}");
@@ -835,14 +849,14 @@ private:
         const TTimestamp timestamp,
         const std::string& user,
         const std::vector<std::string>& acosForUser,
-        const TString& tableName,
+        const std::string& tableName,
         std::vector<std::pair<TTimestamp, TQueryId>>& results,
-        bool isSuperuser = false)
+        bool hasAdminAccess = false)
     {
         TQueryBuilder builder;
         TYsonString placeholderValues;
         builder.SetSource(StateRoot_ + "/" + tableName);
-        AddFilterConditions(builder, placeholderValues, requestOptions, user, acosForUser, tableName, isSuperuser);
+        AddFilterConditions(builder, placeholderValues, requestOptions, user, acosForUser, tableName, hasAdminAccess);
         builder.AddSelectExpression("[minus_start_time]");
         builder.AddSelectExpression("[query_id]");
         // We request for one more in order to understand whether the whole result fits into the limit.
@@ -862,12 +876,14 @@ private:
         options.Timestamp = timestamp;
         options.PlaceholderValues = placeholderValues;
         auto query = builder.Build();
-        YT_LOG_DEBUG("Selecting finished queries by start time (Query: %v, Table: %v)", query, tableName);
+        YT_TLOG_DEBUG("Selecting finished queries by start time")
+            .With("Query", query)
+            .With("Table", tableName);
         auto selectResult = WaitFor(StateClient_->SelectRows(query, options))
             .ValueOrThrow();
 
         for (const auto& record : ToRecords<TRecord>(selectResult.Rowset)) {
-            results.push_back({-record.Key.MinusStartTime, record.Key.QueryId});
+            results.push_back({NTransactionClient::TTimestamp(-record.Key.MinusStartTime), record.Key.QueryId});
         }
     }
 
@@ -883,38 +899,38 @@ private:
                 options,
                 indexSearchOptions.User,
                 indexSearchOptions.AcosForUser,
-                TString("active_queries"),
-                indexSearchOptions.IsSuperuser);
+                "active_queries",
+                indexSearchOptions.HasAdminAccess);
             AddSelectExpressionsFromAttributes(builder, TActiveQueryDescriptor::Get()->GetNameTable(), indexSearchOptions.Attributes);
             AddSelectExpressionsForMerging(builder, indexSearchOptions.Attributes);
             TSelectRowsOptions selectOptions;
             selectOptions.Timestamp = indexSearchOptions.Timestamp;
             selectOptions.PlaceholderValues = placeholderValues;
             auto query = builder.Build();
-            YT_LOG_DEBUG("Selecting active queries (Query: %v)", query);
+            YT_TLOG_DEBUG("Selecting active queries")
+                .With("Query", query);
             auto selectResult = WaitFor(StateClient_->SelectRows(query, selectOptions))
                 .ValueOrThrow();
             auto records = ToRecords<TActiveQueryPartial>(selectResult.Rowset);
             return PartialRecordsToQueries(records);
         } catch (const std::exception& ex) {
             THROW_ERROR_EXCEPTION("Error while selecting active queries")
-                << ex;
+                .With(ex);
         }
     }
 
     std::vector<TQuery> SelectFinishedQueries(const TListQueriesOptions& options, const TQueryIndexSearchOptions& indexSearchOptions, bool* incomplete)
     {
         if (options.SubstrFilter) {
-            YT_LOG_DEBUG(
-                "Starting search for the exact occurrence of a substring in finished_queries; this can work slowly (SubstringFilter: %v, UseFullTextSearch: %v)",
-                options.SubstrFilter,
-                options.UseFullTextSearch);
+            YT_TLOG_DEBUG("Starting search for the exact occurrence of a substring in finished_queries; this can work slowly")
+                .With("SubstringFilter", options.SubstrFilter)
+                .With("UseFullTextSearch", options.UseFullTextSearch);
         }
         try {
             std::vector<TQueryId> admittedQueryIds;
             {
                 std::vector<std::pair<TTimestamp, TQueryId>> results;
-                if (indexSearchOptions.IsSuperuser && !options.UserFilter) {
+                if (indexSearchOptions.HasAdminAccess && !options.UserFilter) {
                     GetQueriesByStartTime<TFinishedQueryByStartTime>(
                         options,
                         indexSearchOptions.Timestamp,
@@ -922,7 +938,7 @@ private:
                         indexSearchOptions.AcosForUser,
                         "finished_queries_by_start_time",
                         results,
-                        indexSearchOptions.IsSuperuser);
+                        indexSearchOptions.HasAdminAccess);
                 } else {
                     GetQueriesByStartTime<TFinishedQueryByUserAndStartTime>(
                         options,
@@ -931,7 +947,7 @@ private:
                         indexSearchOptions.AcosForUser,
                         FinishedQueriesByUserAndStartTimeTable,
                         results,
-                        indexSearchOptions.IsSuperuser);
+                        indexSearchOptions.HasAdminAccess);
                     if (!indexSearchOptions.AcosForUser.empty()) {
                         GetQueriesByStartTime<TFinishedQueryByAcoAndStartTime>(
                             options,
@@ -940,7 +956,7 @@ private:
                             indexSearchOptions.AcosForUser,
                             FinishedQueriesByAcoAndStartTimeTable,
                             results,
-                            indexSearchOptions.IsSuperuser);
+                            indexSearchOptions.HasAdminAccess);
                     }
                     if (options.CursorDirection != EOperationSortDirection::None) {
                         auto compare = [&] (const std::pair<TTimestamp, TQueryId>& lhs, const std::pair<TTimestamp, TQueryId>& rhs) {
@@ -970,14 +986,20 @@ private:
             return FetchQueriesByIds(admittedQueryIds, options, indexSearchOptions);
         } catch (const std::exception& ex) {
             THROW_ERROR_EXCEPTION("Error while selecting finished queries")
-                << ex;
+                .With(ex);
         }
     }
 };
 
-ISearchIndexPtr CreateTimeBasedIndex(IClientPtr stateClient, TYPath stateRoot)
+ISearchIndexPtr CreateTimeBasedIndex(
+    IClientPtr stateClient,
+    TYPath stateRoot,
+    std::optional<std::string> adminsGroup)
 {
-    return New<TTimeBasedIndex>(std::move(stateClient), std::move(stateRoot));
+    return New<TTimeBasedIndex>(
+        std::move(stateClient),
+        std::move(stateRoot),
+        std::move(adminsGroup));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -986,8 +1008,14 @@ class TTokenBasedIndex
     : public TSearchIndexBase
 {
 public:
-    TTokenBasedIndex(IClientPtr stateClient, TYPath stateRoot)
-        : TSearchIndexBase(std::move(stateClient), std::move(stateRoot))
+    TTokenBasedIndex(
+        IClientPtr stateClient,
+        TYPath stateRoot,
+        std::optional<std::string> adminsGroup)
+        : TSearchIndexBase(
+            std::move(stateClient),
+            std::move(stateRoot),
+            std::move(adminsGroup))
         , Tokenizer_(CreateRegexTokenizer())
     { }
 
@@ -1065,11 +1093,9 @@ public:
         try {
             bool incomplete = false;
             auto [tokens, accessScopes] = GetTokensAndAccessScopesForSearch(options, indexSearchOptions);
-            YT_LOG_DEBUG(
-                "Search request parsed (Tokens: %v, AccessScopes: %v)",
-                MakeShrunkFormattableView(tokens, TDefaultFormatter(), ShrunkFormattableViewLimit),
-                MakeShrunkFormattableView(accessScopes, TDefaultFormatter(), ShrunkFormattableViewLimit)
-            );
+            YT_TLOG_DEBUG("Search request parsed")
+                .With("Tokens", MakeShrunkFormattableView(tokens, TDefaultFormatter(), ShrunkFormattableViewLimit))
+                .With("AccessScopes", MakeShrunkFormattableView(accessScopes, TDefaultFormatter(), ShrunkFormattableViewLimit));
 
             auto rarestKeys = GetRarestKeys(options, indexSearchOptions, tokens, accessScopes);
             auto selectedIndexRecords = SelectAndSortRecordsFromInvertedIndex(rarestKeys, options, indexSearchOptions);
@@ -1093,7 +1119,7 @@ public:
             };
         } catch (const std::exception& ex) {
             THROW_ERROR_EXCEPTION("Error while selecting queries using token-based index")
-                << ex;
+                .With(ex);
         }
     }
 
@@ -1432,11 +1458,11 @@ private:
         std::vector<std::string> tokens;
         std::vector<std::string> accessScopes;
         {
-            if (indexSearchOptions.IsSuperuser) {
+            if (indexSearchOptions.HasAdminAccess) {
                 if (options.UserFilter) {
                     accessScopes.push_back(UserPrefix + options.UserFilter.value());
                 } else {
-                    accessScopes.push_back(SuperuserSearchAccessScope);
+                    accessScopes.push_back(AdminSearchAccessScope);
                 }
             } else {
                 if (!options.UserFilter || options.UserFilter.value() != indexSearchOptions.User) {
@@ -1499,7 +1525,7 @@ private:
             : NoEngineFilterString);
 
         builder.AddWhereConjunct("[user] = {User}");
-        placeholderValuesMap.Item("User").Value(options.UserFilter && options.UserFilter.value() != indexSearchOptions.User && !indexSearchOptions.IsSuperuser
+        placeholderValuesMap.Item("User").Value(options.UserFilter && options.UserFilter.value() != indexSearchOptions.User && !indexSearchOptions.HasAdminAccess
             ? options.UserFilter.value()
             : NoUserFilterString);
 
@@ -1514,7 +1540,9 @@ private:
         selectOptions.Timestamp = indexSearchOptions.Timestamp;
         selectOptions.PlaceholderValues = placeholderValuesMap.EndMap();
 
-        YT_LOG_DEBUG("Selecting top rarest tokens from meta table (Query: %v, User: %v)", query, indexSearchOptions.User);
+        YT_TLOG_DEBUG("Selecting top rarest tokens from meta table")
+            .With("Query", query)
+            .With("User", indexSearchOptions.User);
 
         auto selectResult = WaitFor(StateClient_->SelectRows(query, selectOptions))
             .ValueOrThrow();
@@ -1563,7 +1591,7 @@ private:
             : NoEngineFilterString);
 
         builder.AddWhereConjunct("[user] = {User}");
-        placeholderValuesMap.Item("User").Value(options.UserFilter && options.UserFilter.value() != indexSearchOptions.User && !indexSearchOptions.IsSuperuser
+        placeholderValuesMap.Item("User").Value(options.UserFilter && options.UserFilter.value() != indexSearchOptions.User && !indexSearchOptions.HasAdminAccess
             ? options.UserFilter.value()
             : NoUserFilterString);
 
@@ -1582,7 +1610,11 @@ private:
         builder.SetLimit(options.Limit + 1);
 
         auto query = builder.Build();
-        YT_LOG_DEBUG("Selecting queries with rare token and access_scope (Query: %v, Limit: %v, Token: %v, AccessScope: %v)", options.Limit, query, key.Token, key.AccessScope);
+        YT_TLOG_DEBUG("Selecting queries with rare token and access_scope")
+            .With("Query", query)
+            .With("Limit", options.Limit)
+            .With("Token", key.Token)
+            .With("AccessScope", key.AccessScope);
 
         TSelectRowsOptions selectOptions;
         selectOptions.Timestamp = indexSearchOptions.Timestamp;
@@ -1624,9 +1656,15 @@ private:
     }
 };
 
-ISearchIndexPtr CreateTokenBasedIndex(IClientPtr stateClient, TYPath stateRoot)
+ISearchIndexPtr CreateTokenBasedIndex(
+    IClientPtr stateClient,
+    TYPath stateRoot,
+    std::optional<std::string> adminsGroup)
 {
-    return New<TTokenBasedIndex>(std::move(stateClient), std::move(stateRoot));
+    return New<TTokenBasedIndex>(
+        std::move(stateClient),
+        std::move(stateRoot),
+        std::move(adminsGroup));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

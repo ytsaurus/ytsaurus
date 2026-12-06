@@ -21,9 +21,11 @@ import tech.ytsaurus.client.request.AdvanceConsumer;
 import tech.ytsaurus.client.request.AlterQuery;
 import tech.ytsaurus.client.request.AlterTable;
 import tech.ytsaurus.client.request.AlterTableReplica;
+import tech.ytsaurus.client.request.AttachTransaction;
 import tech.ytsaurus.client.request.BuildSnapshot;
 import tech.ytsaurus.client.request.CheckClusterLiveness;
 import tech.ytsaurus.client.request.CheckPermission;
+import tech.ytsaurus.client.request.ColumnarStatistics;
 import tech.ytsaurus.client.request.CommitTransaction;
 import tech.ytsaurus.client.request.CompleteOperation;
 import tech.ytsaurus.client.request.ConcatenateNodes;
@@ -40,6 +42,7 @@ import tech.ytsaurus.client.request.FlowExecuteResult;
 import tech.ytsaurus.client.request.FreezeTable;
 import tech.ytsaurus.client.request.GcCollect;
 import tech.ytsaurus.client.request.GenerateTimestamps;
+import tech.ytsaurus.client.request.GetColumnarStatistics;
 import tech.ytsaurus.client.request.GetCurrentUser;
 import tech.ytsaurus.client.request.GetFileFromCache;
 import tech.ytsaurus.client.request.GetFileFromCacheResult;
@@ -119,6 +122,7 @@ import tech.ytsaurus.client.request.TabletInfo;
 import tech.ytsaurus.client.request.TrimTable;
 import tech.ytsaurus.client.request.UnfreezeTable;
 import tech.ytsaurus.client.request.UnmountTable;
+import tech.ytsaurus.client.request.UnregisterQueueConsumer;
 import tech.ytsaurus.client.request.UpdateOperationParameters;
 import tech.ytsaurus.client.request.VanillaOperation;
 import tech.ytsaurus.client.request.WriteFile;
@@ -327,6 +331,11 @@ public class MockYTsaurusClient implements BaseYTsaurusClient {
     }
 
     @Override
+    public CompletableFuture<List<ColumnarStatistics>> getColumnarStatistics(GetColumnarStatistics req) {
+        return (CompletableFuture<List<ColumnarStatistics>>) callMethod("getColumnarStatistics");
+    }
+
+    @Override
     public CompletableFuture<QueueRowset> pullConsumer(PullConsumer req) {
         return (CompletableFuture<QueueRowset>) callMethod("pullConsumer");
     }
@@ -344,6 +353,11 @@ public class MockYTsaurusClient implements BaseYTsaurusClient {
     @Override
     public CompletableFuture<Void> registerQueueConsumer(RegisterQueueConsumer req) {
         return (CompletableFuture<Void>) callMethod("registerQueueConsumer");
+    }
+
+    @Override
+    public CompletableFuture<Void> unregisterQueueConsumer(UnregisterQueueConsumer req) {
+        return (CompletableFuture<Void>) callMethod("unregisterQueueConsumer");
     }
 
     @Override
@@ -391,6 +405,11 @@ public class MockYTsaurusClient implements BaseYTsaurusClient {
 
     @Override
     public CompletableFuture<ApiServiceTransaction> startTransaction(StartTransaction startTransaction) {
+        return null;
+    }
+
+    @Override
+    public CompletableFuture<ApiServiceTransaction> attachTransaction(AttachTransaction req) {
         return null;
     }
 

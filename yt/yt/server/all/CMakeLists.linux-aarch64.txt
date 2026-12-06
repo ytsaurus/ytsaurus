@@ -33,7 +33,7 @@ target_link_libraries(ytserver-all PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-query-engine
   library-query-row_comparer
   yt-server-cell_balancer
@@ -61,6 +61,7 @@ target_link_libraries(ytserver-all PUBLIC
   yt-server-tools
   yt-server-replicated_table_tracker
   yt-server-multidaemon
+  yt-server-offshore_data_gateway
   yt-library-oom
 )
 

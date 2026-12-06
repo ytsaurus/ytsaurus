@@ -1,17 +1,22 @@
-from yt_dynamic_tables_base import DynamicTablesBase
+from yt_dynamic_tables_base import DynamicTablesBase, map_in_parallel
 
-from yt.common import wait
+from yt.common import YtError, wait
 
 from yt_commands import (
     create, create_secondary_index, create_table_replica, create_table_collocation, create_user,
-    authors, make_ace, set, get, exists, remove, copy, get_driver, alter_table,
+    authors, make_ace, set, get, exists, remove, copy, move, get_driver, alter_table,
     sync_create_cells, sync_mount_table, sync_unmount_table, sync_enable_table_replica,
     select_rows, explain_query, insert_rows, delete_rows,
-    commit_transaction, start_transaction,
+    commit_transaction, start_transaction, abort_transaction,
+    alter_replication_card, migrate_replication_cards, get_in_sync_replicas, MaxTimestamp,
     sorted_dicts, raises_yt_error,
 )
 
+from yt_sequoia_helpers import not_implemented_in_sequoia
+
 from yt.test_helpers import assert_items_equal
+
+from yt_chaos_test_base import ChaosTestBase
 
 import yt.yson as yson
 
@@ -96,10 +101,23 @@ def prepend_hash(schema):
 
     return [hash_column] + schema
 
+
+class TAny:
+    def __eq__(self, other):
+        return True
+
+
+class Multi:
+    def __init__(self, *args):
+        self.multi = args
+
+    def __eq__(self, other):
+        return any(other == x for x in self.multi)
+
+
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSecondaryIndexBase(DynamicTablesBase):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 3
@@ -108,6 +126,42 @@ class TestSecondaryIndexBase(DynamicTablesBase):
     MASTER_CELL_DESCRIPTORS = {
         "11": {"roles": ["chunk_host"]},
         "12": {"roles": ["chunk_host"]},
+    }
+
+    DELTA_NODE_CONFIG = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_MASTER_CONFIG = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_RPC_PROXY_CONFIG = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_HTTP_PROXY_CONFIG = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_DRIVER_CONFIG = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_CYPRESS_PROXY_CONFIG = {
+        "solomon_exporter": {
+            "enable": False
+        }
     }
 
     def setup_method(self, method):
@@ -134,9 +188,6 @@ class TestSecondaryIndexBase(DynamicTablesBase):
 
     def _create_map_node(self, path):
         create("map_node", path)
-
-    def _get_index_path(self, table_path="//tmp/table", index_name="secondary"):
-        return f"//tmp/{index_name}"
 
     def _create_secondary_index(
         self,
@@ -169,13 +220,13 @@ class TestSecondaryIndexBase(DynamicTablesBase):
         self,
         table_path="//tmp/table",
         table_schema=PRIMARY_SCHEMA,
-        index_name="secondary",
+        index_path="//tmp/secondary",
         index_schema=INDEX_ON_VALUE_SCHEMA,
         kind="full_sync",
         mount=False,
         **kwargs
     ):
-        index_table_path = self._get_index_path(table_path, index_name)
+        index_table_path = index_path
         table_id = self._create_table(table_path, table_schema)
         index_table_id = self._create_table(index_table_path, index_schema)
         index_id, _ = self._create_secondary_index(table_path, index_table_path, kind, **kwargs)
@@ -188,7 +239,7 @@ class TestSecondaryIndexBase(DynamicTablesBase):
 
     def _add_index(
         self,
-        index_name="secondary",
+        index_path="//tmp/secondary",
         table_path="//tmp/table",
         schema=INDEX_ON_VALUE_SCHEMA,
         kind="full_sync",
@@ -196,7 +247,6 @@ class TestSecondaryIndexBase(DynamicTablesBase):
         mount=True,
         **kwargs
     ):
-        index_path = self._get_index_path(table_path, index_name)
         self._create_table(index_path, schema)
         if self.NUM_REMOTE_CLUSTERS:
             collocation_id = get(table_path + "/@replication_collocation_id")
@@ -216,7 +266,6 @@ class TestSecondaryIndexBase(DynamicTablesBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSecondaryIndexReplicatedBase(TestSecondaryIndexBase):
     ENABLE_MULTIDAEMON = True
     NUM_REMOTE_CLUSTERS = 1
@@ -226,6 +275,42 @@ class TestSecondaryIndexReplicatedBase(TestSecondaryIndexBase):
         "20": {"roles": ["transaction_coordinator"]},
         "21": {"roles": ["chunk_host", "cypress_node_host"]},
         "22": {"roles": ["chunk_host", "cypress_node_host"]},
+    }
+
+    DELTA_NODE_CONFIG_REMOTE_0 = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_MASTER_CONFIG_REMOTE_0 = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_RPC_PROXY_CONFIG_REMOTE_0 = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_HTTP_PROXY_CONFIG_REMOTE_0 = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_DRIVER_CONFIG_REMOTE_0 = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_CYPRESS_PROXY_CONFIG_REMOTE_0 = {
+        "solomon_exporter": {
+            "enable": False
+        }
     }
 
     def setup_method(self, method):
@@ -280,32 +365,10 @@ class TestSecondaryIndexReplicatedBase(TestSecondaryIndexBase):
         create("map_node", path)
         create("map_node", path, driver=self.REPLICA_DRIVER)
 
-    def _create_basic_tables(
-        self,
-        table_path="//tmp/table",
-        table_schema=PRIMARY_SCHEMA,
-        index_name="secondary",
-        index_schema=INDEX_ON_VALUE_SCHEMA,
-        kind="full_sync",
-        mount=False,
-        **kwargs
-    ):
-        index_table_path = self._get_index_path(table_path, index_name)
-        table_id = self._create_table(table_path, table_schema)
-        index_table_id = self._create_table(index_table_path, index_schema)
-        index_id, collocation_id = self._create_secondary_index(table_path, index_table_path, kind, **kwargs)
-
-        if mount:
-            self._sync_create_cells()
-            self._mount(table_path, index_table_path)
-
-        return table_id, index_table_id, index_id, collocation_id
-
 
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSecondaryIndexMaster(TestSecondaryIndexBase):
     ENABLE_MULTIDAEMON = True
 
@@ -332,7 +395,7 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
         if self.NUM_REMOTE_CLUSTERS:
             create_table_collocation(table_paths=["//tmp/table", "//tmp/secondary"])
         id = create_secondary_index("//tmp/table", "//tmp/secondary", "full_sync", authenticated_user="index_user")
-        with raises_yt_error(yt_error_codes.AuthorizationErrorCode):
+        with raises_yt_error(code=yt_error_codes.AuthorizationErrorCode):
             set(f"#{id}/@table_to_index_correspondence", "bijective", authenticated_user="index_user")
         set("//tmp/table/@acl", [make_ace("allow", "index_user", ["write"])])
         set(f"#{id}/@table_to_index_correspondence", "bijective", authenticated_user="index_user")
@@ -351,11 +414,11 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
         assert get(f"#{index_id}/@table_id") == table_id
         assert get(f"#{index_id}/@table_path") == "//tmp/table"
         assert get(f"#{index_id}/@index_table_id") == index_table_id
-        assert get(f"#{index_id}/@index_table_path") == "//tmp/secondary"
+        assert get(f"#{index_id}/@index_table_path") == Multi("//tmp/secondary", f"#{index_table_id}")
 
         assert get("//tmp/table/@secondary_indices") == {
             index_id: {
-                "index_path": "//tmp/secondary",
+                "index_path": Multi("//tmp/secondary", f"#{index_table_id}"),
                 "kind": "full_sync",
                 "table_to_index_correspondence": "bijective"
             }
@@ -363,7 +426,7 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
 
         assert get("//tmp/secondary/@index_to") == {
             "index_id": index_id,
-            "table_path": "//tmp/table",
+            "table_path": Multi("//tmp/table", f"#{table_id}"),
             "kind": "full_sync",
             "table_to_index_correspondence": "bijective",
         }
@@ -380,7 +443,8 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
         remove(f"#{index_id}")
 
         assert not exists("//tmp/table/@secondary_indices")
-        assert not exists("//tmp/secondary/@index_to")
+        # In Sequoia the deletion arrives to index table cell via Hive.
+        wait(lambda: not exists("//tmp/secondary/@index_to"))
         wait(lambda: not exists(f"#{index_id}", driver=get_driver(1)))
 
     @authors("sabdenovch")
@@ -388,10 +452,10 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
         _, _, index_id, _ = self._create_basic_tables()
 
         remove("//tmp/table")
+        assert not exists(f"#{index_id}")
+        for i in range(self.NUM_SECONDARY_MASTER_CELLS):
+            wait(lambda: not exists(f"#{index_id}", driver=get_driver(1 + i)))
         assert not exists("//tmp/secondary/@index_to")
-        wait(lambda: not exists(f"#{index_id}"))
-        if self.NUM_SECONDARY_MASTER_CELLS:
-            wait(lambda: not exists(f"#{index_id}", driver=get_driver(1)))
 
     @authors("sabdenovch")
     def test_delete_index_table(self):
@@ -399,9 +463,9 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
 
         remove("//tmp/secondary")
         assert not exists("//tmp/table/@secondary_indices")
-        wait(lambda: not exists(f"#{index_id}"))
-        if self.NUM_SECONDARY_MASTER_CELLS:
-            wait(lambda: not exists(f"#{index_id}", driver=get_driver(1)))
+        assert not exists(f"#{index_id}")
+        for i in range(self.NUM_SECONDARY_MASTER_CELLS):
+            wait(lambda: not exists(f"#{index_id}", driver=get_driver(1 + i)))
 
     @authors("sabdenovch")
     def test_illegal_create_on_mounted(self):
@@ -416,7 +480,7 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
     @authors("sabdenovch")
     def test_predicate_and_locks(self):
         schema = deepcopy(PRIMARY_SCHEMA + [{"name": "predicatedValue", "type": "int64", "lock": "someLock"}])
-        self._create_table("//tmp/table", schema)
+        table_id = self._create_table("//tmp/table", schema)
         self._create_table("//tmp/index", INDEX_ON_VALUE_SCHEMA)
 
         with raises_yt_error():
@@ -424,10 +488,24 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
 
         schema[2]["lock"] = "someLock"
         schema[3]["lock"] = "someLock"
+        prev_schema_id = get("//tmp/table/@schema_id")
         alter_table("//tmp/table", schema=schema)
-        index_id, _ = self._create_secondary_index("//tmp/table", "//tmp/index", "full_sync", predicate="predicatedValue >= 0")
 
-        assert get(f"#{index_id}/@predicate") == "predicatedValue >= 0"
+        # Hive so slow.
+        external_drivers = []
+        for i in range(self.NUM_SECONDARY_MASTER_CELLS):
+            # Workaround for cypress proxy miss when using cell-specific driver.
+            try:
+                does_exist = exists(f"#{table_id}", driver=get_driver(i + 1))
+            except YtError:
+                does_exist = False
+            if does_exist:
+                external_drivers.append(i + 1)
+        for index in external_drivers:
+            wait(lambda: prev_schema_id != get(f"#{table_id}/@schema_id", driver=get_driver(index)))
+
+        self._create_secondary_index("//tmp/table", "//tmp/index", "full_sync", predicate="predicatedValue >= 0")
+        assert get("//tmp/index/@index_to/predicate") == "predicatedValue >= 0"
 
     @authors("sabdenovch")
     @pytest.mark.parametrize("kind_and_schemas", (
@@ -453,6 +531,7 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
             UNIQUE_VALUE_INDEX_SCHEMA + [{"name": "keyC", "type": "int64"}],
         ),
     ))
+    @not_implemented_in_sequoia
     def test_alter_extra_key_order(self, kind_and_schemas):
         self._create_basic_tables(
             table_schema=kind_and_schemas[1],
@@ -467,6 +546,7 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
         alter_table("//tmp/table", schema=kind_and_schemas[2])
 
     @authors("sabdenovch")
+    @not_implemented_in_sequoia
     def test_alter_extra_value_order(self):
         self._create_basic_tables()
 
@@ -480,15 +560,50 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
     def test_copy_with_abandonment(self):
         self._create_basic_tables()
 
-        with raises_yt_error("Cannot copy table"):
+        with raises_yt_error("Cannot copy table .*"):
             copy("//tmp/table", "//tmp/table_copy")
-        with raises_yt_error("Cannot copy table"):
+        with raises_yt_error("Cannot copy table .*"):
             copy("//tmp/secondary", "//tmp/secondary_copy")
 
         copy("//tmp/table", "//tmp/table_copy", allow_secondary_index_abandonment=True)
         assert not exists("//tmp/table_copy/@secondary_indices")
         copy("//tmp/secondary", "//tmp/secondary_copy", allow_secondary_index_abandonment=True)
-        assert not exists("//tmp/secondary_copy/@index_to")
+        wait(lambda: not exists("//tmp/secondary_copy/@index_to"))
+
+    @authors("sabdenovch")
+    @not_implemented_in_sequoia
+    def test_move_within_cypress_cell(self):
+        if self.NUM_REMOTE_CLUSTERS:
+            pytest.skip("Replicated tables are not movable")
+        self._create_map_node("//tmp/folder")
+        self._create_map_node("//tmp/to")
+        _, _, index_id, _ = self._create_basic_tables(
+            table_path="//tmp/folder/table",
+            index_path="//tmp/folder/index")
+
+        set(f"#{index_id}/@labubu", 67)
+
+        def check_invariants_and_get_new_index_id(old_index_id, table_path, index_path):
+            assert not exists(f"#{old_index_id}")
+            moved_secondary_indices = get(f"{table_path}/@secondary_indices")
+            assert len(moved_secondary_indices) == 1
+            index_id = next(iter(moved_secondary_indices))
+            assert index_id == get(f"{index_path}/@index_to/index_id")
+            return index_id
+
+        move("//tmp/folder", "//tmp/to/folder")
+        index_id = check_invariants_and_get_new_index_id(index_id, "//tmp/to/folder/table", "//tmp/to/folder/index")
+        move("//tmp/to/folder/table", "//tmp/table")
+        index_id = check_invariants_and_get_new_index_id(index_id, "//tmp/table", "//tmp/to/folder/index")
+        move("//tmp/to/folder/index", "//tmp/index")
+        index_id = check_invariants_and_get_new_index_id(index_id, "//tmp/table", "//tmp/index")
+
+        assert get(f"#{index_id}/@labubu") == 67
+
+        tx = start_transaction()
+        with raises_yt_error("Cannot move table"):
+            move("//tmp/table", "//tmp/fable", tx=tx)
+        abort_transaction(tx)
 
     @authors("sabdenovch")
     def test_evaluated(self):
@@ -515,15 +630,15 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
         assert get("//tmp/table/@secondary_indices")[secondary_index_id]["evaluated_columns_schema"][0]["expression"] \
             == evaluated_columns_schema[0]["expression"]
 
-        with raises_yt_error("Columns collision"):
-            self._add_index("secondary_2", schema=index_schema, evaluated_columns_schema=[{
+        with raises_yt_error("Columns collision on .*"):
+            self._add_index("//tmp/secondary_2", schema=index_schema, evaluated_columns_schema=[{
                 "name": "eva01",
                 "type": "int64", "expression":
                 "try_get_int64(value, \"/inner_field_other\")",
             }])
 
         self._add_index(
-            "secondary_3",
+            "//tmp/secondary_3",
             schema=index_schema,
             evaluated_columns_schema=[
                 {"name": "eva01", "type": "int64", "expression": "try_get_int64(value, \"/inner_field\")"}
@@ -538,7 +653,6 @@ class TestSecondaryIndexMaster(TestSecondaryIndexBase):
 # This test suite is not iterated over with replicated tables, because:
 # 1) Collocations beyond portals are not supported yet;
 # 2) Replicated tables cannot be moved.
-@pytest.mark.enabled_multidaemon
 class TestSecondaryIndexPortal(TestSecondaryIndexBase):
     ENABLE_MULTIDAEMON = True
 
@@ -551,44 +665,44 @@ class TestSecondaryIndexPortal(TestSecondaryIndexBase):
         self,
         table_path="//tmp/table",
         table_schema=PRIMARY_SCHEMA,
-        index_name="secondary",
+        index_path="//tmp/secondary",
         index_schema=INDEX_ON_VALUE_SCHEMA,
         kind="full_sync",
         mount=False,
         **kwargs
     ):
-        index_table_path = self._get_index_path(table_path, index_name)
+        index_table_path = index_path
         table_id = self._create_table(table_path, table_schema)
         index_table_id = self._create_table(index_table_path, index_schema)
         wait(lambda: exists(f"#{table_id}"))
         wait(lambda: exists(f"#{index_table_id}"))
-        index_id, _ = self._create_secondary_index(table_path, index_table_path, kind, **kwargs)
+        index_id, collocation_id = self._create_secondary_index(table_path, index_table_path, kind, **kwargs)
 
         if mount:
             self._sync_create_cells()
             self._mount(table_path, index_table_path)
 
-        return table_id, index_table_id, index_id, None
+        return table_id, index_table_id, index_id, collocation_id
 
     @authors("sabdenovch")
     def test_forbid_create_beyond_portal(self):
         create("portal_entrance", "//tmp/p", attributes={"exit_cell_tag": 12})
         with raises_yt_error("Table and index table native cell tags differ"):
-            self._create_basic_tables(index_name="p/secondary")
+            self._create_basic_tables(index_path="//tmp/p/secondary")
 
     @authors("sabdenovch")
     def test_forbid_move_beyond_portal(self):
         self._create_basic_tables()
         create("portal_entrance", "//tmp/p", attributes={"exit_cell_tag": 12})
-        with raises_yt_error("Cannot cross-cell copy neither a table with a secondary index nor an index table itself"):
+        with raises_yt_error("Cannot cross-cell copy"):
             copy("//tmp/table", "//tmp/p/table")
-        with raises_yt_error("Cannot cross-cell copy neither a table with a secondary index nor an index table itself"):
+        with raises_yt_error("Cannot cross-cell copy"):
             copy("//tmp/secondary", "//tmp/p/secondary")
 
     @authors("sabdenovch")
     def test_mount_info_reaches_beyond_portal(self):
         create("portal_entrance", "//tmp/p", attributes={"exit_cell_tag": 12})
-        self._create_basic_tables(table_path="//tmp/p/table", index_name="p/index_table", mount=True)
+        self._create_basic_tables(table_path="//tmp/p/table", index_path="//tmp/p/index_table", mount=True)
 
         rows = []
         for i in range(10):
@@ -602,7 +716,6 @@ class TestSecondaryIndexPortal(TestSecondaryIndexBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSecondaryIndexSelect(TestSecondaryIndexBase):
     ENABLE_MULTIDAEMON = True
 
@@ -619,17 +732,24 @@ class TestSecondaryIndexSelect(TestSecondaryIndexBase):
             "Alias.valueA": 100,
             "Alias.valueB": False,
         }]
-        rows = select_rows(f"""Alias.keyA, Alias.keyB, Alias.valueA, Alias.valueB
-            from [//tmp/table] Alias with index [{self._get_index_path()}] I""")
+        rows = select_rows("""Alias.keyA, Alias.keyB, Alias.valueA, Alias.valueB
+            from [//tmp/table] Alias with index [//tmp/secondary] I""")
         assert_items_equal(sorted_dicts(rows), sorted_dicts(aliased_table_rows))
 
     @authors("sabdenovch")
     def test_join_on_all_shared_columns(self):
         _, _, index_id, _ = self._create_basic_tables()
-        index_table_path = self._get_index_path()
-        remove(f"#{index_id}")
+        index_table_path = "//tmp/secondary"
+        if isinstance(self, TestSecondaryIndexChaosBase):
+            wait(lambda: self._get_replication_card("//tmp/table")["state"] == "normal")
+            alter_replication_card(
+                self.table_to_replication_card["//tmp/table"],
+                destroy_secondary_index=self.table_to_replication_card["//tmp/secondary"])
+            wait(lambda: self._get_replication_card("//tmp/table")["state"] == "normal")
+        else:
+            remove(f"#{index_id}")
         self._sync_create_cells()
-        self._mount("//tmp/table", self._get_index_path())
+        self._mount("//tmp/table", "//tmp/secondary")
 
         table_rows = [{"keyA": 0, "keyB": "alpha", "valueA": 100}]
         insert_rows("//tmp/table", table_rows)
@@ -658,12 +778,17 @@ class TestSecondaryIndexSelect(TestSecondaryIndexBase):
             unfolded_index_column="value",
         )
 
-        index_table_path = self._get_index_path()
+        index_table_path = "//tmp/secondary"
 
-        assert get("//tmp/table/@secondary_indices")[secondary_index_id]["unfolded_columns"] == {
+        expected = {
             "table_column": "value",
             "index_column": "value",
         }
+        if isinstance(self, TestSecondaryIndexChaosBase):
+            index_card_id = self.table_to_replication_card[index_table_path]
+            assert self._get_replication_card("//tmp/table")["secondary_indices"][index_card_id]["unfolded_columns"] == expected
+        else:
+            assert get("//tmp/table/@secondary_indices")[secondary_index_id]["unfolded_columns"] == expected
 
         # Avoid "twin nulls" problem.
         format = yson.YsonString(b"yson")
@@ -723,15 +848,27 @@ class TestSecondaryIndexSelect(TestSecondaryIndexBase):
 
         assert_items_equal(
             sorted_dicts(select_rows("keyA, keyB from [//tmp/table]")),
-            sorted_dicts(select_rows(f"keyA, keyB from [//tmp/table] with index [{self._get_index_path()}] I")),
+            sorted_dicts(select_rows("keyA, keyB from [//tmp/table] with index [//tmp/secondary] I")),
         )
 
     @authors("sabdenovch")
     def test_correspondence(self):
         _, _, index_id, _ = self._create_basic_tables(table_to_index_correspondence=None, mount=True)
-        index_table_path = self._get_index_path()
+        index_table_path = "//tmp/secondary"
 
-        assert get(f"#{index_id}/@table_to_index_correspondence") == "invalid"
+        def correspondence_is_ready(correspondence):
+            card = self._get_replication_card("//tmp/table")
+            return (
+                card["state"] == "normal"
+                and card.get("secondary_indices", {}).get(index_card_id, {}).get("correspondence") == correspondence
+                and "granted" in card.get("coordinators", {}).values()
+            )
+
+        if isinstance(self, TestSecondaryIndexChaosBase):
+            index_card_id = self.table_to_replication_card[index_table_path]
+            assert self._get_replication_card("//tmp/table")["secondary_indices"][index_card_id]["correspondence"] == "invalid"
+        else:
+            assert get(f"#{index_id}/@table_to_index_correspondence") == "invalid"
 
         table_rows = [{"keyA": 0, "keyB": "alpha", "valueA": 100}]
         insert_rows(index_table_path, [{"keyA": 0, "keyB": "alpha", "valueA": 200}])
@@ -739,17 +876,33 @@ class TestSecondaryIndexSelect(TestSecondaryIndexBase):
         with raises_yt_error("Cannot use index"):
             select_rows(f"* from [//tmp/table] WITH INDEX [{index_table_path}] I")
 
-        sync_unmount_table("//tmp/table")
-        set(f"#{index_id}/@table_to_index_correspondence", "bijective")
-        sync_mount_table("//tmp/table")
+        if isinstance(self, TestSecondaryIndexChaosBase):
+            table_card_id = self.table_to_replication_card["//tmp/table"]
+            alter_replication_card(table_card_id, progress_secondary_index_correspondence={
+                "index_replication_card_id": index_card_id,
+                "new_correspondence": "bijective",
+            })
+            wait(lambda: correspondence_is_ready("bijective"))
+        else:
+            sync_unmount_table("//tmp/table")
+            set(f"#{index_id}/@table_to_index_correspondence", "bijective")
+            sync_mount_table("//tmp/table")
         insert_rows("//tmp/table", table_rows)
         assert len(select_rows(f"* from [//tmp/table] WITH INDEX [{index_table_path}] I")) == 2
         plan = explain_query(f"* from [//tmp/table] WITH INDEX [{index_table_path}] I where valueA = 100")
         assert plan["query"]["constraints"] == "Constraints:\n100: <universe>"
 
-        sync_unmount_table("//tmp/table")
-        set(f"#{index_id}/@table_to_index_correspondence", "injective")
-        sync_mount_table("//tmp/table")
+        if isinstance(self, TestSecondaryIndexChaosBase):
+            alter_replication_card(table_card_id, progress_secondary_index_correspondence={
+                "index_replication_card_id": index_card_id,
+                "new_correspondence": "injective",
+            })
+            wait(lambda: correspondence_is_ready("injective"))
+        else:
+            sync_unmount_table("//tmp/table")
+            set(f"#{index_id}/@table_to_index_correspondence", "injective")
+            sync_mount_table("//tmp/table")
+
         assert len(select_rows(f"* from [//tmp/table] WITH INDEX [{index_table_path}] I")) == 1
         plan = explain_query(f"* from [//tmp/table] WITH INDEX [{index_table_path}] I where valueA = 100")
         assert plan["query"]["constraints"] == "Constraints:\n100: <universe>"
@@ -797,7 +950,7 @@ class TestSecondaryIndexSelect(TestSecondaryIndexBase):
             make_row(9, " ".join(itertools.repeat("АБЫР", 15))),
         ])
 
-        index_table_path = self._get_index_path()
+        index_table_path = "//tmp/secondary"
 
         print("FDDAFDS", select_rows("* from [//tmp/table]"))
         print("DFAFDSF", select_rows(f"* from [{index_table_path}]"))
@@ -836,10 +989,15 @@ class TestSecondaryIndexSelect(TestSecondaryIndexBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSecondaryIndexModifications(TestSecondaryIndexBase):
     ENABLE_MULTIDAEMON = True
     NUM_TEST_PARTITIONS = 2
+
+    DELTA_NODE_CONFIG = {
+        "solomon_exporter": {
+            "enable": True
+        }
+    }
 
     def _insert_rows(self, rows, table="//tmp/table", **kwargs):
         insert_rows(table, rows, **kwargs)
@@ -847,8 +1005,8 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
     def _delete_rows(self, rows, table="//tmp/table"):
         delete_rows(table, rows)
 
-    def _expect_from_index(self, expected, index_name="secondary", table_path="//tmp/table"):
-        actual = select_rows(f"* from [{self._get_index_path(table_path, index_name)}]")
+    def _expect_from_index(self, expected, index_path="//tmp/secondary", table_path="//tmp/table"):
+        actual = select_rows(f"* from [{index_path}]")
         for row in actual:
             if "__hash__" in row:
                 del row["__hash__"]
@@ -984,7 +1142,14 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
 
         N = 8
 
-        assert self._get_table_profiling("//tmp/lookupless").get_counter("lookup/row_count") == 0
+        if isinstance(self, TestSecondaryIndexChaosBase):
+            table_profiling = self._get_table_profiling("//tmp/lookupless_data_sync", driver=self.REPLICA_DRIVER)
+        elif isinstance(self, TestSecondaryIndexReplicatedBase):
+            table_profiling = self._get_table_profiling("//tmp/lookupless_replica", driver=self.REPLICA_DRIVER)
+        else:
+            table_profiling = self._get_table_profiling("//tmp/lookupless")
+
+        assert table_profiling.get_counter("lookup/row_count") == 0
 
         def row(i, a):
             return {"keyA": i, "keyB": f"b{(N - i) % 3}", "valueA": a, "valueB": None}
@@ -997,14 +1162,14 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
         self._insert_rows([row(i, 22) for i in range(N // 2, N + N // 2)], table="//tmp/lookupless")
         self._expect_from_index([index_row(i, 11) for i in range(N // 2)] + [index_row(i, 22) for i in range(N // 2, N + N // 2)])
 
-        assert self._get_table_profiling("//tmp/lookupless").get_counter("lookup/row_count") == 0
+        assert table_profiling.get_counter("lookup/row_count") == 0
 
     @authors("sabdenovch")
     def test_multiple_indices(self):
         self._sync_create_cells(1)
         self._create_basic_tables()
-        self._add_index(index_name="auxiliary", schema=INDEX_ON_KEY_SCHEMA, mount=False)
-        self._mount("//tmp/table", self._get_index_path(), self._get_index_path(index_name="auxiliary"))
+        self._add_index(index_path="//tmp/auxiliary", schema=INDEX_ON_KEY_SCHEMA, mount=False)
+        self._mount("//tmp/table", "//tmp/secondary", "//tmp/auxiliary")
 
         N = 8
 
@@ -1014,7 +1179,7 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
         self._insert_rows([row(i) for i in range(N)])
 
         self._expect_from_index([row(i) for i in range(N - 1, -1, -1)])
-        self._expect_from_index([row(i) for i in range(N)], index_name="auxiliary")
+        self._expect_from_index([row(i) for i in range(N)], index_path="//tmp/auxiliary")
 
     @pytest.mark.parametrize("strong_typing", [False, True])
     @authors("sabdenovch")
@@ -1189,7 +1354,7 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
         )
 
         # Conflict within write itself.
-        with raises_yt_error(yt_error_codes.UniqueIndexConflict):
+        with raises_yt_error(code=yt_error_codes.UniqueIndexConflict):
             self._insert_rows([
                 {"keyA": 1, "keyB": "yyy", "valueB": True},
                 {"keyA": 2, "keyB": "yyy", "valueB": True},
@@ -1206,7 +1371,7 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
             {"valueB": True, "keyA": 0, "keyB": "xxx"},
         ])
         # Existing True has different key - conflict.
-        with raises_yt_error(yt_error_codes.UniqueIndexConflict):
+        with raises_yt_error(code=yt_error_codes.UniqueIndexConflict):
             self._insert_rows([
                 {"keyA": 2, "keyB": "yyy", "valueB": True},
             ])
@@ -1251,7 +1416,7 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
             {"valueA": 222, "keyB": "yyy", "keyA": 0},
         ])
         # Conflict with existing row.
-        with raises_yt_error(yt_error_codes.UniqueIndexConflict):
+        with raises_yt_error(code=yt_error_codes.UniqueIndexConflict):
             self._insert_rows([
                 {"keyA": 3, "keyB": "yyy", "valueA": 111},
             ])
@@ -1309,7 +1474,7 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
         )
 
         # Both rows satisfy predicate, but there is a conflict.
-        with raises_yt_error(yt_error_codes.UniqueIndexConflict):
+        with raises_yt_error(code=yt_error_codes.UniqueIndexConflict):
             self._insert_rows([
                 {"keyA": 1, "valueA": 200, "valueB": True},
                 {"keyA": 2, "valueA": 200, "valueB": True},
@@ -1343,25 +1508,24 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
         ]
         duplicated_evaluated_column = {"name": "eva01", "type": "int64", "expression": 'try_get_int64(value, "/field")'}
 
-        index_name = "secondary"
+        index_table_path = "//tmp/secondary"
         index_schema = [
             {"name": "eva01", "type": "int64", "sort_order": "ascending"},
             {"name": "key", "type": "int64", "sort_order": "ascending"},
             {"name": EMPTY_COLUMN_NAME, "type": "int64"},
         ]
         self._create_basic_tables(
-            index_name=index_name,
+            index_path=index_table_path,
             table_schema=table_schema,
             index_schema=index_schema,
             evaluated_columns_schema=[duplicated_evaluated_column],
             mount=False,
         )
-        index_table_path = self._get_index_path(index_name=index_name)
 
-        another_index_name = "seconary_2"
+        another_index_table_path = "//tmp/seconary_2"
         another_index_schema = [{"name": "eva00", "type": "string", "sort_order": "ascending"}] + index_schema
         self._add_index(
-            index_name=another_index_name,
+            index_path=another_index_table_path,
             schema=another_index_schema,
             evaluated_columns_schema=[
                 {"name": "eva00", "type": "string", "expression": 'try_get_string(value, "/name")'},
@@ -1369,7 +1533,6 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
             ],
             mount=False,
         )
-        another_index_table_path = self._get_index_path(index_name=another_index_name)
 
         self._sync_create_cells()
         self._mount("//tmp/table", index_table_path, another_index_table_path)
@@ -1439,7 +1602,6 @@ class TestSecondaryIndexModifications(TestSecondaryIndexBase):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSecondaryIndexReplicatedMaster(TestSecondaryIndexReplicatedBase, TestSecondaryIndexMaster):
     ENABLE_MULTIDAEMON = True
 
@@ -1449,9 +1611,9 @@ class TestSecondaryIndexReplicatedMaster(TestSecondaryIndexReplicatedBase, TestS
         _ = self._create_table("//tmp/secondary", INDEX_ON_VALUE_SCHEMA)
         index_id, collocation_id = self._create_secondary_index()
 
-        with raises_yt_error("Cannot remove table //tmp/table from collocation"):
+        with raises_yt_error("Cannot remove table .* from collocation"):
             remove("//tmp/table/@replication_collocation_id")
-        with raises_yt_error("Cannot remove table //tmp/secondary from collocation"):
+        with raises_yt_error("Cannot remove table .* from collocation"):
             remove("//tmp/secondary/@replication_collocation_id")
         with raises_yt_error("Cannot remove collocation"):
             remove(f"#{collocation_id}")
@@ -1467,7 +1629,6 @@ class TestSecondaryIndexReplicatedMaster(TestSecondaryIndexReplicatedBase, TestS
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSecondaryIndexReplicatedSelect(TestSecondaryIndexReplicatedBase, TestSecondaryIndexSelect):
     ENABLE_MULTIDAEMON = True
 
@@ -1543,31 +1704,10 @@ class TestSecondaryIndexReplicatedSelect(TestSecondaryIndexReplicatedBase, TestS
             sorted_dicts([{"keyA": i, "keyB": f"key{i}", "valueA": i, "valueB": i % 2 == 0} for i in range(5)])
         )
 
-    @authors("sabdenovch")
-    def test_postpone_index_resolve(self):
-        self._create_table("//tmp/table", PRIMARY_SCHEMA)
-
-        create("table", "//tmp/index_table", driver=self.REPLICA_DRIVER, attributes={
-            "dynamic": True,
-            "schema": INDEX_ON_VALUE_SCHEMA,
-        })
-
-        self._sync_create_cells()
-        self._mount("//tmp/table")
-        sync_mount_table("//tmp/index_table", driver=self.REPLICA_DRIVER)
-
-        select_rows("* from [//tmp/table] with index [//tmp/index_table] I")
-
-        remove("//tmp/index_table", driver=self.REPLICA_DRIVER)
-
-        with raises_yt_error(yt_error_codes.ResolveErrorCode):
-            select_rows("* from [//tmp/table] with index [//tmp/index_table] I")
-
 
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSecondaryIndexReplicatedModifications(TestSecondaryIndexReplicatedBase, TestSecondaryIndexModifications):
     ENABLE_MULTIDAEMON = True
 
@@ -1575,8 +1715,360 @@ class TestSecondaryIndexReplicatedModifications(TestSecondaryIndexReplicatedBase
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSecondaryIndexModificationsOverRpc(TestSecondaryIndexModifications):
     ENABLE_MULTIDAEMON = True
     DRIVER_BACKEND = "rpc"
     ENABLE_RPC_PROXY = True
+
+
+##################################################################
+
+
+class TestSecondaryIndexChaosBase(ChaosTestBase, TestSecondaryIndexReplicatedBase):
+    BUNDLE_NAME = "chaos_bundle"
+
+    DELTA_CHAOS_NODE_CONFIG = {
+        "solomon_exporter": {
+            "enable": False
+        },
+        "chaos_node": {
+            "hydra_manager": {
+                "control_rpc_timeout": 60000
+            }
+        }
+    }
+
+    DELTA_MASTER_CACHE_CONFIG = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    DELTA_CHAOS_NODE_CONFIG = {
+        "solomon_exporter": {
+            "enable": False
+        }
+    }
+
+    def setup_method(self, method):
+        super(TestSecondaryIndexChaosBase, self).setup_method(method)
+
+        self.cell_id = self._sync_create_chaos_bundle_and_cell(name=self.BUNDLE_NAME)
+        set(f"//sys/chaos_cell_bundles/{self.BUNDLE_NAME}/@metadata_cell_id", self.cell_id)
+        self.table_to_replication_card = {}
+
+    def _mount(self, *tables):
+        paths = [
+            f"{table}_{kind}_{mode}"
+            for table in tables
+            for kind in ("data", "queue")
+            for mode in ("sync", "async")
+        ]
+
+        def mount_one(path):
+            sync_mount_table(path, driver=self.REPLICA_DRIVER)
+
+        map_in_parallel(mount_one, paths)
+
+        for table in tables:
+            self._sync_replication_era(self.table_to_replication_card[table])
+            wait(lambda: get_in_sync_replicas(table, None, timestamp=MaxTimestamp))
+
+    def _unmount(self, *tables):
+        paths = [
+            f"{table}_{kind}_{mode}"
+            for table in tables
+            for kind in ("data", "queue")
+            for mode in ("sync", "async")
+        ]
+
+        def unmount_one(path):
+            sync_unmount_table(path, driver=self.REPLICA_DRIVER)
+
+        map_in_parallel(unmount_one, paths)
+
+    def _create_table(self, table_path, table_schema):
+        attributes = {
+            "schema": table_schema,
+            "chaos_cell_bundle": self.BUNDLE_NAME,
+        }
+
+        table_id = create("chaos_replicated_table", table_path, attributes=attributes)
+        self.table_to_replication_card[table_path] = get(f"{table_path}/@replication_card_id")
+
+        replicas = []
+        for kind in ("data", "queue"):
+            for mode in ("sync", "async"):
+                replicas.append({
+                    "cluster_name": "remote_0",
+                    "content_type": kind,
+                    "mode": mode,
+                    "enabled": True,
+                    "replica_path": f"{table_path}_{kind}_{mode}",
+                })
+
+        replica_ids = map_in_parallel(
+            lambda replica: self._create_chaos_table_replica(replica, table_path=table_path),
+            replicas)
+        self._create_replica_tables(
+            replicas,
+            replica_ids,
+            schema=table_schema,
+            mount_tables=False)
+
+        return table_id
+
+    def _create_secondary_index(
+        self,
+        table_path="//tmp/table",
+        index_table_path="//tmp/index_table",
+        kind="full_sync",
+        table_to_index_correspondence="bijective",
+        **kwargs
+    ):
+        collocation_id = create("replication_card_collocation", None, attributes={
+            "type": "replication",
+            "table_paths": [table_path, index_table_path]
+        })
+        kwargs["kind"] = kind
+        if table_to_index_correspondence is not None:
+            kwargs["correspondence"] = table_to_index_correspondence
+        kwargs["index_replication_card_id"] = self.table_to_replication_card[index_table_path]
+        if "unfolded_index_column" in kwargs:
+            kwargs["unfolded_columns"] = {
+                "table_column": kwargs.pop("unfolded_table_column"),
+                "index_column": kwargs.pop("unfolded_index_column"),
+            }
+        table_card_id = self.table_to_replication_card[table_path]
+        alter_replication_card(table_card_id, create_secondary_index=kwargs)
+
+        return None, collocation_id
+
+    def _add_index(
+        self,
+        index_path="//tmp/secondary",
+        table_path="//tmp/table",
+        schema=INDEX_ON_VALUE_SCHEMA,
+        kind="full_sync",
+        table_to_index_correspondence="bijective",
+        mount=True,
+        **kwargs
+    ):
+        self._create_table(index_path, schema)
+
+        table_card_id = self.table_to_replication_card[table_path]
+        collocation_id = get(f"#{table_card_id}/@replication_card_collocation_id")
+        index_card_id = self.table_to_replication_card[index_path]
+        alter_replication_card(index_card_id, replication_card_collocation_id=collocation_id)
+
+        create_kwargs = dict(kwargs)
+        create_kwargs["kind"] = kind
+        create_kwargs["correspondence"] = table_to_index_correspondence
+        create_kwargs["index_replication_card_id"] = index_card_id
+        alter_replication_card(table_card_id, create_secondary_index=create_kwargs)
+
+        if mount:
+            self._mount(index_path)
+
+    def _get_replication_card(self, table_path):
+        card_id = self.table_to_replication_card[table_path]
+        peer = get(f"//sys/chaos_cells/{self.cell_id}/@peers/0/address")
+        return get(
+            f"//sys/cluster_nodes/{peer}/orchid/chaos_cells/{self.cell_id}/chaos_manager/replication_cards/{card_id}")
+
+
+##################################################################
+
+
+class TestChaosMetadata(TestSecondaryIndexChaosBase):
+    ENABLE_MULTIDAEMON = True
+
+    @authors("sabdenovch")
+    def test_create_and_delete_index(self):
+        table_path = "//tmp/table"
+        self._create_table(table_path, PRIMARY_SCHEMA)
+        table_card_id = self.table_to_replication_card[table_path]
+
+        with raises_yt_error("Cannot create index to itself"):
+            attributes = {
+                "kind": "full_sync",
+                "correspondence": "invalid",
+                "index_replication_card_id": table_card_id
+            }
+            alter_replication_card(table_card_id, create_secondary_index=attributes)
+
+        index_path = "//tmp/index_table"
+        self._create_table(index_path, INDEX_ON_VALUE_SCHEMA)
+        index_table_card_id = self.table_to_replication_card[index_path]
+
+        with raises_yt_error("\"unfolded_columns\" option is mutually dependent with"):
+            attributes = {
+                "kind": "unfolding",
+                "index_replication_card_id": index_table_card_id
+            }
+            alter_replication_card(table_card_id, create_secondary_index=attributes)
+
+        with raises_yt_error("Cannot create index with correspondence"):
+            attributes = {
+                "kind": "full_sync",
+                "correspondence": "unknown",
+                "index_replication_card_id": index_table_card_id
+            }
+            alter_replication_card(table_card_id, create_secondary_index=attributes)
+
+        attributes = {
+            "kind": "full_sync",
+            "correspondence": "bijective",
+            "index_replication_card_id": index_table_card_id
+        }
+
+        with raises_yt_error("Table and index table must belong to the same non-null collocation"):
+            alter_replication_card(table_card_id, create_secondary_index=attributes)
+
+        create("replication_card_collocation", None, attributes={
+            "type": "replication",
+            "table_paths": [table_path, index_path]
+        })
+
+        alter_replication_card(table_card_id, create_secondary_index=attributes)
+        wait(lambda: self._get_replication_card(table_path)["state"] == "normal")
+
+        rc = self._get_replication_card(table_path)
+        assert rc["secondary_indices"] == {
+            index_table_card_id : {
+                "kind": "full_sync",
+                "correspondence": "bijective",
+                "index_object_id": index_table_card_id,
+                "backfill_timestamp": TAny()
+            }
+        }
+        assert "secondary_index_pending_transition" not in rc
+
+        with raises_yt_error("Cannot update replication card collocation, because replication card has present or pending secondary indices"):
+            alter_replication_card(table_card_id, replication_card_collocation_id="0-0-0-0")
+
+        with raises_yt_error("Cannot update replication card collocation, because replication card has present or pending secondary indices"):
+            alter_replication_card(index_table_card_id, replication_card_collocation_id="0-0-0-0")
+
+        alter_replication_card(
+            table_card_id,
+            destroy_secondary_index=index_table_card_id)
+        wait(lambda: self._get_replication_card(table_path)["state"] == "normal")
+
+        assert "secondary_indices" not in self._get_replication_card(table_path)
+
+        alter_replication_card(index_table_card_id, replication_card_collocation_id="0-0-0-0")
+        alter_replication_card(table_card_id, replication_card_collocation_id="0-0-0-0")
+
+    @authors("sabdenovch")
+    def test_migration(self):
+        self._create_basic_tables()
+        dst_cell_id = self._sync_create_chaos_cell(self.BUNDLE_NAME)
+
+        card_ids = [
+            self.table_to_replication_card["//tmp/table"],
+            self.table_to_replication_card["//tmp/secondary"],
+        ]
+
+        migrate_replication_cards(
+            self.cell_id,
+            card_ids,
+            destination_cell_id=dst_cell_id)
+
+        def _check_migrated():
+            primary_peer_address = get(f"#{dst_cell_id}/@peers/0/address")
+            orchid_path = f"//sys/cluster_nodes/{primary_peer_address}/orchid/chaos_cells/{dst_cell_id}"
+
+            for card_id in card_ids:
+                migration_path = f"{orchid_path}/chaos_manager/replication_cards/{card_id}"
+                if not exists(migration_path):
+                    return False
+
+            return True
+
+        # Here we check that either migration is in progress and alter RPC throws
+        # or migration is done and does not throw (migration).
+        with raises_yt_error() as err:
+            alter_replication_card(
+                self.table_to_replication_card["//tmp/table"],
+                destroy_secondary_index=self.table_to_replication_card["//tmp/secondary"])
+            assert _check_migrated()
+            # Silence the check.
+            err.append(YtError("Migrated before alter"))
+
+        # Alter might fail due to encountered migrating collocation or chaos channel misdirection.
+        assert err[0].contains_text("Migrated before alter") or \
+            err[0].contains_text("migrating") or \
+            err[0].contains_text("Replication card is not in \"normal\" state") or \
+            err[0].contains_text("Replication card has been migrated")
+
+
+##################################################################
+
+
+class TestSecondaryIndexSequoiaBase(TestSecondaryIndexBase):
+    ENABLE_MULTIDAEMON = True
+    USE_SEQUOIA = True
+    ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
+    ENABLE_TMP_ROOTSTOCK = True
+    NUM_SECONDARY_MASTER_CELLS = 3
+
+    MASTER_CELL_DESCRIPTORS = {
+        "10": {"roles": ["cypress_node_host"]},
+        "11": {"roles": ["sequoia_node_host", "chunk_host"]},
+        "12": {"roles": ["sequoia_node_host", "chunk_host"]},
+    }
+
+
+##################################################################
+
+
+class TestSecondaryIndexMasterSequoia(TestSecondaryIndexSequoiaBase, TestSecondaryIndexMaster):
+    ENABLE_MULTIDAEMON = True
+
+    @authors("sabdenovch")
+    def test_delete_index_table(self):
+        _, _, index_id, _ = self._create_basic_tables()
+        same_cell = get("//tmp/table/@native_cell_tag") == get("//tmp/secondary/@native_cell_tag")
+
+        remove("//tmp/secondary")
+        if same_cell:
+            assert not exists(f"#{index_id}")
+        else:
+            # Secondary index object survives the removal of index table.
+            assert exists(f"#{index_id}")
+            # Should not crash.
+            remove(f"#{index_id}")
+
+
+##################################################################
+
+
+class TestSecondaryIndexModificationsSequoia(TestSecondaryIndexSequoiaBase, TestSecondaryIndexModifications):
+    ENABLE_MULTIDAEMON = True
+
+
+##################################################################
+
+
+class TestSecondaryIndexSelectSequoia(TestSecondaryIndexSequoiaBase, TestSecondaryIndexSelect):
+    ENABLE_MULTIDAEMON = True
+
+
+##################################################################
+
+
+class TestSecondaryIndexChaosModifications(TestSecondaryIndexChaosBase, TestSecondaryIndexModifications):
+    ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 3
+
+
+##################################################################
+
+
+class TestSecondaryIndexChaosSelect(TestSecondaryIndexChaosBase, TestSecondaryIndexSelect):
+    ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 2
+
+
+##################################################################

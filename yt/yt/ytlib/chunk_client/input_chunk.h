@@ -1,25 +1,26 @@
 #pragma once
 
-#include "public.h"
 #include "chunk_spec.h"
 #include "data_source.h"
+#include "public.h"
 
-#include <yt/yt_proto/yt/client/chunk_client/proto/chunk_meta.pb.h>
-#include <yt/yt_proto/yt/client/chunk_client/proto/chunk_spec.pb.h>
+#include <yt/yt/ytlib/table_client/chunk_meta_extensions.h>
 
 #include <yt/yt/client/chunk_client/chunk_replica.h>
 #include <yt/yt/client/chunk_client/read_limit.h>
 
-#include <yt/yt/ytlib/table_client/chunk_meta_extensions.h>
-
 #include <yt/yt/client/tablet_client/public.h>
+
+#include <yt/yt_proto/yt/client/chunk_client/proto/chunk_meta.pb.h>
+#include <yt/yt_proto/yt/client/chunk_client/proto/chunk_spec.pb.h>
 
 #include <yt/yt/library/erasure/public.h>
 
-#include <yt/yt/core/misc/property.h>
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+
+#include <library/cpp/yt/misc/property.h>
 
 #include <array>
 
@@ -44,7 +45,7 @@ public:
     DEFINE_BYVAL_RO_PROPERTY(NErasure::ECodec, ErasureCodec, NErasure::ECodec::None);
     DEFINE_BYVAL_RW_PROPERTY(i64, TableRowIndex);
     DEFINE_BYVAL_RW_PROPERTY(int, RangeIndex, 0);
-    DEFINE_BYVAL_RO_PROPERTY(EChunkFormat, ChunkFormat);
+    DEFINE_BYVAL_RW_PROPERTY(EChunkFormat, ChunkFormat);
     DEFINE_BYVAL_RW_PROPERTY(i64, ChunkIndex, -1);
     DEFINE_BYVAL_RW_PROPERTY(i64, TabletIndex, -1);
     DEFINE_BYVAL_RW_PROPERTY(NTabletClient::TTabletId, TabletId);
@@ -107,7 +108,7 @@ class TInputChunk
 {
 public:
     // Here are read limits. They are not read-only because of chunk pool unittests.
-    using TReadLimitHolder = std::unique_ptr<TLegacyReadLimit>;
+    using TReadLimitHolder = std::unique_ptr<TReadLimit>;
     DEFINE_BYREF_RW_PROPERTY(TReadLimitHolder, LowerLimit);
     DEFINE_BYREF_RW_PROPERTY(TReadLimitHolder, UpperLimit);
 
@@ -136,6 +137,8 @@ public:
 public:
     TInputChunk() = default;
     TInputChunk(TInputChunk&& other) = default;
+
+    //! #keyColumnCount enables decoding legacy-only key limits and adjusts boundary keys to that length.
     explicit TInputChunk(
         const NProto::TChunkSpec& chunkSpec,
         std::optional<int> keyColumnCount = std::nullopt);
@@ -190,6 +193,8 @@ DEFINE_REFCOUNTED_TYPE(TInputChunk)
 ////////////////////////////////////////////////////////////////////////////////
 
 void ToProto(NProto::TChunkSpec* chunkSpec, const TInputChunkPtr& inputChunk);
+//! Keyed read limits must contain `key_bound_prefix`; use the constructor with
+//! `keyColumnCount` for legacy-key-only chunk specs.
 void FromProto(TInputChunkPtr* inputChunk, const NProto::TChunkSpec& chunkSpec);
 void FormatValue(TStringBuilderBase* builder, const TInputChunkPtr& inputChunk, TStringBuf spec);
 

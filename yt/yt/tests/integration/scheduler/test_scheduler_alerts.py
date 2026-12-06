@@ -1,13 +1,16 @@
-from yt_env_setup import YTEnvSetup
+from yt_env_setup import YTEnvSetup, Restarter, SCHEDULERS_SERVICE
 
 from yt_commands import (
     alter_table, authors, print_debug, wait, create, ls, get, set, sync_create_cells,
-    remove, create_pool, update_scheduler_config,
+    remove, create_pool, create_pool_tree, update_scheduler_config,
     read_table, write_table, map, map_reduce, run_test_vanilla, run_sleeping_vanilla,
     abort_job, get_singular_chunk_id, update_controller_agent_config, set_nodes_banned,
-    create_test_tables, update_pool_tree_config)
+    create_test_tables, update_pool_tree_config, create_domestic_medium)
+
+from yt_scheduler_helpers import scheduler_orchid_default_pool_tree_config_path
 
 from yt_type_helpers import make_schema
+from yt_scheduler_helpers import scheduler_new_orchid_pool_tree_path
 
 import yt.yson as yson
 
@@ -27,12 +30,25 @@ def wait_single_scheduler_alert(alert_type):
     return alert
 
 
+def get_node_resource_limit_violations(alert):
+    tree_alert = alert["inner_errors"][0]
+    assert tree_alert["attributes"]["tree_id"] == "default"
+    violations = {}
+    for node_error in tree_alert["inner_errors"]:
+        address = node_error["attributes"]["node_address"]
+        assert address not in violations
+        violations[address] = {
+            error["attributes"]["resource"]: error["attributes"]
+            for error in node_error["inner_errors"]
+        }
+    assert sorted(violations) == sorted(tree_alert["attributes"]["violating_nodes"])
+    return violations
+
+
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
-class TestSchedulerAlerts(YTEnvSetup):
-    ENABLE_MULTIDAEMON = True
+class TestSchedulerAlertsBase(YTEnvSetup):
     NUM_MASTERS = 1
     NUM_NODES = 3
     NUM_SCHEDULERS = 1
@@ -48,6 +64,10 @@ class TestSchedulerAlerts(YTEnvSetup):
             "validate_node_tags_period": 100,
         }
     }
+
+
+class TestSchedulerAlerts(TestSchedulerAlertsBase):
+    ENABLE_MULTIDAEMON = True
 
     @authors("ignat", "eshcherbin")
     def test_pools(self):
@@ -81,18 +101,6 @@ class TestSchedulerAlerts(YTEnvSetup):
         wait(lambda: get("//sys/scheduler/@alerts") == [])
 
     @authors("ignat")
-    def test_cluster_directory(self):
-        assert get("//sys/scheduler/@alerts") == []
-
-        set("//sys/clusters/banach", {})
-
-        wait(lambda: len(get("//sys/scheduler/@alerts")) == 1)
-
-        set("//sys/clusters", {})
-
-        wait(lambda: get("//sys/scheduler/@alerts") == [])
-
-    @authors("ignat")
     def test_snapshot_loading_alert(self):
         controller_agent = ls("//sys/controller_agents/instances")[0]
         assert len(get("//sys/controller_agents/instances/{0}/@alerts".format(controller_agent))) == 0
@@ -113,11 +121,18 @@ class TestSchedulerAlerts(YTEnvSetup):
         set("//sys/cluster_nodes/{}/@user_tags".format(nodes[0]), ["my_tag"])
         set("//sys/pool_trees/default/@config/node_tag_filter", "my_tag")
 
-        alert = wait_single_scheduler_alert("nodes_without_pool_tree")
-        attributes = alert["attributes"]
+        # The scheduler may apply the new tag filter before the tagged node's user tags
+        # reach it, so the first alert can transiently list all nodes.
+        def alert_converged():
+            alerts = get("//sys/scheduler/@alerts")
+            if len(alerts) != 1:
+                return False
+            attributes = alerts[0]["attributes"]
+            return attributes.get("alert_type") == "nodes_without_pool_tree" and len(attributes.get("node_addresses", [])) == 2
 
-        assert len(attributes["node_addresses"]) == 2
-        assert attributes["node_count"] == 2
+        wait(alert_converged)
+
+        assert get("//sys/scheduler/@alerts")[0]["attributes"]["node_count"] == 2
 
         set("//sys/pool_trees/default/@config/node_tag_filter", "")
         wait(lambda: len(get("//sys/scheduler/@alerts")) == 0)
@@ -138,24 +153,395 @@ class TestSchedulerAlerts(YTEnvSetup):
 
         wait_single_scheduler_alert("unrecognized_pool_tree_config_options")
 
+
+class TestSchedulerStaticPoolTreeConfig(TestSchedulerAlertsBase):
+    ENABLE_MULTIDAEMON = False  # This class includes scheduler restarts.
+
     @authors("renadeen")
-    def test_min_node_resource_limits(self):
+    def test_static_pool_tree_config_mismatch(self):
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 0)
+        assert get("//sys/scheduler/@alerts") == []
+
+        config_path = scheduler_orchid_default_pool_tree_config_path()
+        runtime_config = get(config_path)
+        config = get("//sys/pool_trees/default/@config")
+        config.update({
+            "gpu_scheduling_policy": {
+                "mode": "allocating",
+                "full_host_allocation_gpu_demand": 4,
+            },
+            "policy_kind": "gpu",
+            "fair_share_starvation_timeout": 1234,
+        })
+        set("//sys/pool_trees/default/@config", config)
+
+        alert = wait_single_scheduler_alert("static_pool_tree_config_mismatch")
+        tree_error = alert["inner_errors"][0]
+        assert tree_error["attributes"]["tree_id"] == "default"
+
+        option_errors = tree_error["inner_errors"]
+        assert {error["attributes"]["option"] for error in option_errors} == {
+            "policy_kind",
+            "gpu_scheduling_policy/mode",
+            "gpu_scheduling_policy/full_host_allocation_gpu_demand",
+        }
+
+        wait(lambda: get(config_path + "/fair_share_starvation_timeout") == 1234)
+        runtime_config["fair_share_starvation_timeout"] = 1234
+        assert get(config_path) == runtime_config
+        wait(lambda: get(config_path + "/policy_kind") == "classic")
+        assert get(config_path + "/gpu_scheduling_policy/mode") == "noop"
+        assert get(config_path + "/gpu_scheduling_policy/full_host_allocation_gpu_demand") == 8
+
+        config.update({
+            "policy_kind": "classic",
+            "gpu_scheduling_policy": {
+                "mode": "noop",
+                "full_host_allocation_gpu_demand": 8,
+            },
+        })
+        set("//sys/pool_trees/default/@config", config)
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+        wait(lambda: get(config_path + "/fair_share_starvation_timeout") == 1234)
+
+    @authors("renadeen")
+    @pytest.mark.parametrize("create_destination_tree", [False, True])
+    def test_static_pool_tree_config_mismatch_preserves_node_filter(self, create_destination_tree):
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 0)
+        node = ls("//sys/cluster_nodes")[0]
+        node_orchid_path = "//sys/scheduler/orchid/scheduler/nodes/" + node
+        set("//sys/cluster_nodes/{}/@user_tags".format(node), ["migrating"])
+        wait(lambda: "migrating" in get(node_orchid_path + "/tags"))
+
+        if not create_destination_tree:
+            create_pool_tree("other", config={"node_tag_filter": "unused"})
+
+        set("//sys/pool_trees/default/@config/gpu_scheduling_policy", {
+            "full_host_allocation_gpu_demand": 4,
+        })
+        wait_single_scheduler_alert("static_pool_tree_config_mismatch")
+
+        # Validation reads Cypress filters; runtime filters must follow them even while a
+        # static change is pending, or assigning the node to the other tree would crash.
+        set("//sys/pool_trees/default/@config/node_tag_filter", "!migrating")
+        if create_destination_tree:
+            create_pool_tree("other", config={"node_tag_filter": "migrating"})
+        else:
+            set("//sys/pool_trees/other/@config/node_tag_filter", "migrating")
+
+        wait(lambda: get(node_orchid_path + "/tree") == "other")
+        config_path = scheduler_orchid_default_pool_tree_config_path()
+        assert get(config_path + "/node_tag_filter") == "!migrating"
+        # A scheduler restart would apply 4 and hide the stale-filter crash.
+        assert get(config_path + "/gpu_scheduling_policy/full_host_allocation_gpu_demand") == 8
+        wait_single_scheduler_alert("static_pool_tree_config_mismatch")
+
+        set(
+            "//sys/pool_trees/default/@config/gpu_scheduling_policy/"
+            "full_host_allocation_gpu_demand",
+            8,
+        )
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+
+    def _set_full_host_demand(self, demand, starvation_timeout):
+        config_path = scheduler_orchid_default_pool_tree_config_path()
+        config = get("//sys/pool_trees/default/@config")
+        gpu_config = config.setdefault("gpu_scheduling_policy", {})
+        gpu_config["full_host_allocation_gpu_demand"] = demand
+        config["fair_share_starvation_timeout"] = starvation_timeout
+        set("//sys/pool_trees/default/@config", config)
+        # A dynamic option acknowledges processing even though the static demand stays pinned.
+        wait(lambda: get(config_path + "/fair_share_starvation_timeout") == starvation_timeout)
+
+    @authors("renadeen")
+    @pytest.mark.parametrize("refresh_config", [False, True])
+    def test_static_pool_tree_config_mismatch_grace_period(self, refresh_config):
+        update_scheduler_config("scheduler_tree_alerts_update_period", 100)
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 5000)
+        self._set_full_host_demand(4, 1234)
+
+        config_path = scheduler_orchid_default_pool_tree_config_path()
+        assert get(config_path + "/gpu_scheduling_policy/full_host_allocation_gpu_demand") == 8
+        assert get("//sys/scheduler/@alerts") == []
+        time.sleep(1)
+        assert get("//sys/scheduler/@alerts") == []
+
+        starvation_timeout = 2000
+
+        def alert_raised():
+            nonlocal starvation_timeout
+            if refresh_config:
+                starvation_timeout += 1
+                update_pool_tree_config("default", {
+                    "fair_share_starvation_timeout": starvation_timeout,
+                })
+            return len(get("//sys/scheduler/@alerts")) == 1
+
+        # False checks expiry without another tree update; True keeps updating throughout
+        # the wait, so resetting the timer on every update would prevent the alert entirely.
+        wait(alert_raised, timeout=15)
+        alert = wait_single_scheduler_alert("static_pool_tree_config_mismatch")
+        option_error = alert["inner_errors"][0]["inner_errors"][0]
+        assert option_error["attributes"]["runtime_value"] == 8
+        assert option_error["attributes"]["configured_value"] == 4
+        self._set_full_host_demand(8, 3000)
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+
+    @authors("renadeen")
+    def test_static_pool_tree_config_mismatch_grace_reset(self):
+        update_scheduler_config("scheduler_tree_alerts_update_period", 100)
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 5000)
+        self._set_full_host_demand(4, 1234)
+        assert get("//sys/scheduler/@alerts") == []
+
+        self._set_full_host_demand(8, 1235)
+        time.sleep(5.5)
+        assert get("//sys/scheduler/@alerts") == []
+
+        # A new mismatch gets a fresh grace period after the old one was reverted.
+        self._set_full_host_demand(4, 1236)
+        time.sleep(0.5)
+        assert get("//sys/scheduler/@alerts") == []
+
+        # Updating the grace itself must take effect without another tree update.
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 0)
+        wait_single_scheduler_alert("static_pool_tree_config_mismatch")
+        self._set_full_host_demand(8, 1237)
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+
+    @authors("renadeen")
+    def test_static_pool_tree_config_applies_after_restart(self):
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 300000)
+        config_path = scheduler_orchid_default_pool_tree_config_path()
+        demand_path = config_path + "/gpu_scheduling_policy/full_host_allocation_gpu_demand"
+        self._set_full_host_demand(4, 1234)
+        try:
+            assert get(demand_path) == 8
+            assert get("//sys/scheduler/@alerts") == []
+            with Restarter(self.Env, SCHEDULERS_SERVICE):
+                pass
+            wait(lambda: get(demand_path) == 4)
+            # Controller agents may still be reconnecting after the scheduler becomes ready.
+            wait(lambda: get("//sys/scheduler/@alerts") == [])
+        finally:
+            # Restore the static runtime value for the other tests using this environment.
+            set(
+                "//sys/pool_trees/default/@config/gpu_scheduling_policy/"
+                "full_host_allocation_gpu_demand",
+                8,
+            )
+            with Restarter(self.Env, SCHEDULERS_SERVICE):
+                pass
+            wait(lambda: get(demand_path) == 8)
+            wait(lambda: get("//sys/scheduler/@alerts") == [])
+
+
+class TestSchedulerMinNodeResourceLimits(TestSchedulerAlertsBase):
+    ENABLE_MULTIDAEMON = True
+
+    @authors("renadeen")
+    @pytest.mark.parametrize("resource, limit, reset_limit", [
+        ("cpu", 100.0, 0.0),
+        ("memory", 1 << 60, 0),
+        ("gpu", 100, 0),
+        ("disk_space", 1 << 60, 0),
+    ])
+    def test_min_node_resource_limits(self, resource, limit, reset_limit):
         wait(lambda: len(get("//sys/scheduler/@alerts")) == 0)
         update_pool_tree_config("default", {
             "min_node_resource_limits": {
-                "cpu": 100.0,
+                resource: limit,
             },
             "min_node_resource_limits_check_period": 100,
+            "min_node_resource_limits_violation_grace_period": 0,
         })
 
+        alert = wait_single_scheduler_alert("nodes_with_insufficient_resource_limits")
+        violations = get_node_resource_limit_violations(alert)
+        assert sorted(violations) == sorted(ls("//sys/cluster_nodes"))
+        for resources in violations.values():
+            assert resources.keys() == {resource}
+            assert resources[resource]["min_resource_limit"] == limit
+            assert 0 <= resources[resource]["resource_limit"] < limit
+
+        update_pool_tree_config("default", {
+            "min_node_resource_limits": {
+                resource: reset_limit,
+            },
+        })
+        wait(lambda: len(get("//sys/scheduler/@alerts")) == 0)
+
+    @authors("renadeen")
+    @pytest.mark.parametrize("resource, limit, reset_limit", [
+        ("cpu", 100.0, 0.0),
+        ("disk_space", 1 << 60, 0),
+    ])
+    def test_min_node_resource_limits_grace_period(self, resource, limit, reset_limit):
+        wait(lambda: len(get("//sys/scheduler/@alerts")) == 0)
+        update_pool_tree_config("default", {
+            "min_node_resource_limits": {
+                resource: limit,
+            },
+            "min_node_resource_limits_check_period": 100,
+            "min_node_resource_limits_violation_grace_period": 5000,
+        })
+
+        # Alert must not fire during the grace period.
+        time.sleep(2)
+        assert len(get("//sys/scheduler/@alerts")) == 0
+
+        # Alert must fire after grace period expires.
         wait_single_scheduler_alert("nodes_with_insufficient_resource_limits")
 
         update_pool_tree_config("default", {
             "min_node_resource_limits": {
-                "cpu": 0.0,
+                resource: reset_limit,
             },
         })
         wait(lambda: len(get("//sys/scheduler/@alerts")) == 0)
+
+
+class TestSchedulerDiskSpaceAlerts(TestSchedulerAlertsBase):
+    ENABLE_MULTIDAEMON = True
+    NUM_NODES = 1
+
+    @classmethod
+    def modify_node_config(cls, config, cluster_index):
+        location = config["exec_node"]["slot_manager"]["locations"][0]
+        config["exec_node"]["slot_manager"]["locations"] = [
+            dict(location, path=location["path"] + str(index), medium_name=medium,
+                 disk_quota=quota, disk_usage_watermark=0)
+            for index, (medium, quota) in enumerate([
+                ("default", 1 << 30),
+                ("ssd", 2 << 30),
+                ("default", 1 << 30),
+            ])
+        ]
+
+    @classmethod
+    def on_masters_started(cls):
+        create_domestic_medium("ssd")
+
+    @authors("renadeen")
+    @pytest.mark.parametrize("limit", [2 << 30, (2 << 30) - 1])
+    def test_min_node_resource_limits_max_disk_location(self, limit):
+        # Total capacity is 4 GiB, but no individual location can satisfy this limit.
+        update_pool_tree_config("default", {
+            "min_node_resource_limits": {"disk_space": (2 << 30) + 1},
+            "min_node_resource_limits_check_period": 100,
+            "min_node_resource_limits_violation_grace_period": 0,
+        })
+        alert = wait_single_scheduler_alert("nodes_with_insufficient_resource_limits")
+        violations = get_node_resource_limit_violations(alert)
+        assert len(violations) == 1
+        resources = next(iter(violations.values()))
+        assert resources.keys() == {"disk_space"}
+        assert resources["disk_space"]["resource_limit"] == 2 << 30
+        assert resources["disk_space"]["min_resource_limit"] == (2 << 30) + 1
+
+        # The largest location satisfies the limit, even though the others do not.
+        update_pool_tree_config("default", {
+            "min_node_resource_limits": {"disk_space": limit},
+        })
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+
+    @authors("renadeen")
+    def test_min_node_resource_limits_multiple_violations(self):
+        update_pool_tree_config("default", {
+            "min_node_resource_limits": {"cpu": 100.0, "disk_space": (2 << 30) + 1},
+            "min_node_resource_limits_check_period": 100,
+            "min_node_resource_limits_violation_grace_period": 0,
+        })
+        alert = wait_single_scheduler_alert("nodes_with_insufficient_resource_limits")
+        violations = get_node_resource_limit_violations(alert)
+        assert len(violations) == 1
+        resources = next(iter(violations.values()))
+        assert resources.keys() == {"cpu", "disk_space"}
+        assert resources["cpu"]["min_resource_limit"] == 100.0
+        assert resources["cpu"]["resource_limit"] < 100.0
+        assert resources["disk_space"]["resource_limit"] == 2 << 30
+        assert resources["disk_space"]["min_resource_limit"] == (2 << 30) + 1
+
+        # Refresh the details while this node remains in violation.
+        update_pool_tree_config("default", {
+            "min_node_resource_limits": {"cpu": 0.0, "disk_space": (2 << 30) + 1},
+        })
+
+        def only_disk_violates():
+            alert = get("//sys/scheduler/@alerts")[0]
+            violations = get_node_resource_limit_violations(alert)
+            return next(iter(violations.values())).keys() == {"disk_space"}
+
+        wait(only_disk_violates)
+
+        update_pool_tree_config("default", {
+            "min_node_resource_limits": {"disk_space": 2 << 30},
+        })
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+
+
+class GpuPolicyResourceLimitsMixin:
+    DELTA_NODE_CONFIG = {
+        "exec_node": {
+            "gpu_manager": {
+                "testing": {
+                    "test_resource": True,
+                    "test_gpu_count": 8,
+                },
+            },
+        },
+    }
+
+    @classmethod
+    def modify_scheduler_config(cls, config, cluster_index):
+        super().modify_scheduler_config(config, cluster_index)
+        config["scheduler"]["template_pool_tree_config_map"] = {
+            "gpu": {
+                "priority": 1,
+                "filter": "default",
+                "config": {
+                    "policy_kind": "gpu",
+                    "main_resource": "gpu",
+                    "gpu_scheduling_policy": {"mode": "allocating"},
+                },
+            },
+        }
+
+    def setup_method(self, method):
+        super().setup_method(method)
+        nodes_path = scheduler_new_orchid_pool_tree_path("default") + "/gpu_assignment_plan/nodes"
+        wait(lambda: len(get(nodes_path, default={})) == self.NUM_NODES)
+
+
+@pytest.mark.ignore_in_opensource_ci
+class TestSchedulerMinNodeResourceLimitsGpu(GpuPolicyResourceLimitsMixin, TestSchedulerMinNodeResourceLimits):
+    pass
+
+
+@pytest.mark.ignore_in_opensource_ci
+class TestSchedulerDiskSpaceAlertsGpu(GpuPolicyResourceLimitsMixin, TestSchedulerDiskSpaceAlerts):
+    pass
+
+
+class TestSchedulerClusterDirectoryAlerts(TestSchedulerAlertsBase):
+    ENABLE_MULTIDAEMON = True
+
+    DELTA_LOCAL_YT_CONFIG = {
+        "default_abort_on_alert": False,
+    }
+
+    @authors("ignat")
+    def test_cluster_directory(self):
+        assert get("//sys/scheduler/@alerts") == []
+
+        set("//sys/clusters/banach", {})
+
+        wait(lambda: len(get("//sys/scheduler/@alerts")) == 1)
+
+        set("//sys/clusters", {})
+
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+
 
 ##################################################################
 
@@ -190,7 +576,6 @@ class LowCpuUsageSchedulerAlertBase(YTEnvSetup):
     }
 
 
-@pytest.mark.enabled_multidaemon
 class TestLowCpuUsageSchedulerAlertPresence(LowCpuUsageSchedulerAlertBase):
     ENABLE_MULTIDAEMON = True
     DELTA_CONTROLLER_AGENT_CONFIG = {
@@ -213,7 +598,6 @@ class TestLowCpuUsageSchedulerAlertPresence(LowCpuUsageSchedulerAlertBase):
         assert "low_cpu_usage" in op.get_alerts()
 
 
-@pytest.mark.enabled_multidaemon
 class TestLowCpuUsageSchedulerAlertAbsence(LowCpuUsageSchedulerAlertBase):
     ENABLE_MULTIDAEMON = True
     DELTA_CONTROLLER_AGENT_CONFIG = {
@@ -646,7 +1030,6 @@ class TestSchedulerOperationAlerts(YTEnvSetup):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestSchedulerJobSpecThrottlerOperationAlert(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1
@@ -693,7 +1076,6 @@ class TestSchedulerJobSpecThrottlerOperationAlert(YTEnvSetup):
 ##################################################################
 
 
-@pytest.mark.enabled_multidaemon
 class TestControllerAgentAlerts(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 1

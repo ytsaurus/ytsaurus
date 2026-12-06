@@ -35,7 +35,7 @@ protected:
         TWriteContext context;
         context.Phase = EWritePhase::Commit;
         context.CommitTimestamp = GenerateTimestamp();
-        EXPECT_NE(TOrderedDynamicRow(), Store_->WriteRow(row, &context));
+        Store_->WriteRow(row, &context);
         return context.CommitTimestamp;
     }
 
@@ -51,7 +51,7 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TOrderedTabletTest, TestValidateTrimmedRowCountPrecedeTimestamp)
+TEST_F(TOrderedTabletTest, ValidateTrimmedRowCountPrecedeTimestamp)
 {
     auto doValidate = [this] (i64 trimmedRowCount, TTimestamp timestamp) {
         ValidateTrimmedRowCountPrecedesTimestamp(Tablet_.get(), trimmedRowCount, timestamp);
@@ -80,7 +80,7 @@ TEST_F(TOrderedTabletTest, TestValidateTrimmedRowCountPrecedeTimestamp)
     ASSERT_EQ(Store_->GetStartingRowIndex(), 3);
     ASSERT_ANY_THROW(doValidate(3, ts01));
     ASSERT_NO_THROW(doValidate(3, ts02));
-    ASSERT_ANY_THROW(doValidate(4, ts02)); //Overtrim of empty store.
+    ASSERT_ANY_THROW(doValidate(4, ts02)); // Overtrim of empty store.
 
     auto ts10 = WriteRow(BuildRow(row));
     auto ts11 = WriteRow(BuildRow(row));
@@ -90,7 +90,6 @@ TEST_F(TOrderedTabletTest, TestValidateTrimmedRowCountPrecedeTimestamp)
     ASSERT_NO_THROW(doValidate(0, ts01));
     ASSERT_NO_THROW(doValidate(0, ts02));
 
-    ASSERT_ANY_THROW(doValidate(0, ts00 - 1));
     ASSERT_ANY_THROW(doValidate(1, ts00));
     ASSERT_ANY_THROW(doValidate(2, ts01));
     ASSERT_NO_THROW(doValidate(2, ts02));
@@ -106,7 +105,8 @@ TEST_F(TOrderedTabletTest, TestValidateTrimmedRowCountPrecedeTimestamp)
     ASSERT_NO_THROW(doValidate(5, ts12));
     ASSERT_NO_THROW(doValidate(6, ts12));
 
-    ASSERT_ANY_THROW(doValidate(3, ts10 - 1));
+    ASSERT_ANY_THROW(doValidate(3, TTimestamp(ts02.Underlying() - 1)));
+    ASSERT_NO_THROW(doValidate(3, ts02));
     ASSERT_ANY_THROW(doValidate(4, ts10));
     ASSERT_ANY_THROW(doValidate(5, ts11));
     ASSERT_ANY_THROW(doValidate(7, ts12)); // Overtrim.

@@ -27,6 +27,8 @@
 
 #include <yt/yt/core/ytree/fluent.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+
 namespace NYT::NTabletServer {
 
 using namespace NCellMaster;
@@ -48,31 +50,21 @@ constinit const auto Logger = TabletServerLogger;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TTableReplicaInfo::Save(NCellMaster::TSaveContext& context) const
+void TTableReplicaInfo::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Save;
-
-    Save(context, State_);
-    Save(context, CommittedReplicationRowIndex_);
-    Save(context, CurrentReplicationTimestamp_);
-    Save(context, HasError_);
+    PHOENIX_REGISTER_FIELD(1, State_);
+    PHOENIX_REGISTER_FIELD(2, CommittedReplicationRowIndex_);
+    PHOENIX_REGISTER_FIELD(3, CurrentReplicationTimestamp_);
+    PHOENIX_REGISTER_FIELD(4, HasError_);
 }
 
-void TTableReplicaInfo::Load(NCellMaster::TLoadContext& context)
-{
-    using NYT::Load;
-
-    Load(context, State_);
-    Load(context, CommittedReplicationRowIndex_);
-    Load(context, CurrentReplicationTimestamp_);
-    Load(context, HasError_);
-}
+PHOENIX_DEFINE_TYPE(TTableReplicaInfo);
 
 void TTableReplicaInfo::Populate(
     NTabletClient::NProto::TTableReplicaStatistics* statistics) const
 {
     statistics->set_committed_replication_row_index(GetCommittedReplicationRowIndex());
-    statistics->set_current_replication_timestamp(GetCurrentReplicationTimestamp());
+    statistics->set_current_replication_timestamp(ToProto(GetCurrentReplicationTimestamp()));
 }
 
 void TTableReplicaInfo::MergeFrom(
@@ -84,19 +76,19 @@ void TTableReplicaInfo::MergeFrom(
         statistics.committed_replication_row_index()));
     SetCurrentReplicationTimestamp(std::max(
         GetCurrentReplicationTimestamp(),
-        statistics.current_replication_timestamp()));
+        FromProto<NTransactionClient::TTimestamp>(statistics.current_replication_timestamp())));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TBackupCutoffDescriptor::Persist(const NCellMaster::TPersistenceContext& context)
+void TBackupCutoffDescriptor::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-
-    Persist(context, CutoffRowIndex);
-    Persist(context, NextDynamicStoreId);
-    Persist(context, DynamicStoreIdsToKeep);
+    PHOENIX_REGISTER_FIELD(1, CutoffRowIndex);
+    PHOENIX_REGISTER_FIELD(2, NextDynamicStoreId);
+    PHOENIX_REGISTER_FIELD(3, DynamicStoreIdsToKeep);
 }
+
+PHOENIX_DEFINE_TYPE(TBackupCutoffDescriptor);
 
 void FormatValue(TStringBuilderBase* builder, const TBackupCutoffDescriptor& descriptor, TStringBuf spec)
 {
@@ -135,7 +127,6 @@ void FromProto(
 
 TTablet::TTablet(TTabletId id)
     : TTabletBase(id)
-    , RetainedTimestamp_(MinTimestamp)
 { }
 
 std::string TTablet::GetLowercaseObjectName() const
@@ -153,58 +144,37 @@ TYPath TTablet::GetObjectPath() const
     return Format("//sys/tablets/%v", GetId());
 }
 
-void TTablet::Save(NCellMaster::TSaveContext& context) const
+void TTablet::RegisterMetadata(auto&& registrar)
 {
-    TTabletBase::Save(context);
+    registrar.template BaseType<TTabletBase>();
 
-    using NYT::Save;
-    Save(context, PivotKey_);
-    Save(context, NodeStatistics_);
-    Save(context, AuxiliaryNodeStatistics_);
-    Save(context, OriginatorTablets_);
-    Save(context, TrimmedRowCount_);
-    Save(context, Replicas_);
-    Save(context, RetainedTimestamp_);
-    Save(context, ConflictHorizonTimestamp_);
-    Save(context, ReplicationErrorCount_);
-    Save(context, UnconfirmedDynamicTableLocks_);
-    Save(context, EdenStoreIds_);
-    Save(context, BackupState_);
-    Save(context, BackupCutoffDescriptor_);
-    Save(context, BackedUpReplicaInfos_);
-    Save(context, DynamicStores_);
-    Save(context, ReplicationProgress_);
-}
-
-void TTablet::Load(NCellMaster::TLoadContext& context)
-{
-    TTabletBase::Load(context);
-
-    using NYT::Load;
-    Load(context, PivotKey_);
-    Load(context, NodeStatistics_);
-    Load(context, AuxiliaryNodeStatistics_);
-
+    PHOENIX_REGISTER_FIELD(1, PivotKey_);
+    PHOENIX_REGISTER_FIELD(2, NodeStatistics_);
+    PHOENIX_REGISTER_FIELD(3, AuxiliaryNodeStatistics_);
     // COMPAT(atalmenev)
-    if (context.GetVersion() >= EMasterReign::SaveOriginatorTabletsAfterReshard) {
-        Load(context, OriginatorTablets_);
-    }
-
-    Load(context, TrimmedRowCount_);
-    Load(context, Replicas_);
-    Load(context, RetainedTimestamp_);
-    if (context.GetVersion() >= EMasterReign::AddPerTabletConflictHorizonTimestamp) {
-        Load(context, ConflictHorizonTimestamp_);
-    }
-    Load(context, ReplicationErrorCount_);
-    Load(context, UnconfirmedDynamicTableLocks_);
-    Load(context, EdenStoreIds_);
-    Load(context, BackupState_);
-    Load(context, BackupCutoffDescriptor_);
-    Load(context, BackedUpReplicaInfos_);
-    Load(context, DynamicStores_);
-    Load(context, ReplicationProgress_);
+    PHOENIX_REGISTER_FIELD(4, OriginatorTablets_,
+        .SinceVersion(EMasterReign::SaveOriginatorTabletsAfterReshard));
+    PHOENIX_REGISTER_FIELD(5, TrimmedRowCount_);
+    PHOENIX_REGISTER_FIELD(6, Replicas_);
+    PHOENIX_REGISTER_FIELD(7, RetainedTimestamp_);
+    PHOENIX_REGISTER_FIELD(8, ConflictHorizonTimestamp_,
+        .SinceVersion(EMasterReign::AddPerTabletConflictHorizonTimestamp)
+        .WhenMissing([] (TThis* this_, auto& /*context*/) {
+            this_->ConflictHorizonTimestamp_ = MinTimestamp;
+        }));
+    PHOENIX_REGISTER_FIELD(9, ReplicationErrorCount_);
+    PHOENIX_REGISTER_FIELD(10, UnconfirmedDynamicTableLocks_);
+    PHOENIX_REGISTER_FIELD(11, EdenStoreIds_);
+    PHOENIX_REGISTER_FIELD(12, BackupState_);
+    PHOENIX_REGISTER_FIELD(13, BackupCutoffDescriptor_);
+    PHOENIX_REGISTER_FIELD(14, BackedUpReplicaInfos_);
+    PHOENIX_REGISTER_FIELD(15, DynamicStores_);
+    PHOENIX_REGISTER_FIELD(16, ReplicationProgress_);
+    PHOENIX_REGISTER_FIELD(17, ProlongedChunks_,
+        .SinceVersion(EMasterReign::DynamicTableChunkProlongation));
 }
+
+PHOENIX_DEFINE_TYPE(TTablet);
 
 TTableNode* TTablet::GetTable() const
 {
@@ -262,16 +232,29 @@ TTableReplicaInfo* TTablet::GetReplicaInfo(const TTableReplica* replica)
     return replicaInfo;
 }
 
-TDuration TTablet::ComputeReplicationLagTime(TTimestamp latestTimestamp, const TTableReplicaInfo& replicaInfo) const
+TDuration TTablet::ComputeReplicationLagTime(
+    TTimestamp latestTimestamp,
+    const TTableReplicaInfo& replicaInfo,
+    TTimestamp startReplicationTimestamp) const
 {
-    auto lastWriteTimestamp = NodeStatistics_.last_write_timestamp();
+    auto lastWriteTimestamp = FromProto<NTransactionClient::TTimestamp>(NodeStatistics_.last_write_timestamp());
     if (lastWriteTimestamp == NullTimestamp) {
         return TDuration::Zero();
     }
+
     auto replicationTimestamp = replicaInfo.GetCurrentReplicationTimestamp();
+    // NB: Newly initialized replica with yet no rows in it shall display zero lag.
+    if (replicationTimestamp == NullTimestamp &&
+        (startReplicationTimestamp >= lastWriteTimestamp ||
+         replicaInfo.GetCommittedReplicationRowIndex() >= NodeStatistics_.total_row_count()))
+    {
+        return TDuration::Zero();
+    }
+
     if (replicationTimestamp >= lastWriteTimestamp || replicationTimestamp >= latestTimestamp) {
         return TDuration::Zero();
     }
+
     return TimestampToInstant(latestTimestamp).second - TimestampToInstant(replicationTimestamp).first;
 }
 
@@ -292,29 +275,53 @@ TTabletStatistics TTablet::GetTabletStatistics(bool fromAuxiliaryCell) const
     tabletStatistics.PreloadFailedStoreCount = nodeStatistics.preload_failed_store_count();
     tabletStatistics.OverlappingStoreCount = nodeStatistics.overlapping_store_count();
     tabletStatistics.DynamicMemoryPoolSize = nodeStatistics.dynamic_memory_pool_size();
-    tabletStatistics.HunkUncompressedDataSize = GetHunkUncompressedDataSize();
-    tabletStatistics.HunkCompressedDataSize = GetHunkCompressedDataSize();
+    // TODO(akozhikhov): Get rid of HunkCompressedDataSize?
+    tabletStatistics.HunkUncompressedDataSize = GetHunkDataSize();
+    tabletStatistics.HunkCompressedDataSize = GetHunkDataSize();
     tabletStatistics.MemorySize = GetTabletStaticMemorySize();
     tabletStatistics.TabletCount = 1;
     tabletStatistics.TabletCountPerMemoryMode[GetInMemoryMode()] = 1;
 
-    for (auto contentType : TEnumTraits<EChunkListContentType>::GetDomainValues()) {
-        if (const auto* chunkList = GetChunkList(contentType)) {
-            const auto& treeStatistics = chunkList->Statistics();
+    auto& chunkTreeStatistics = GetChunkList()->Statistics();
 
-            tabletStatistics.UnmergedRowCount += treeStatistics.RowCount;
-            tabletStatistics.UncompressedDataSize += treeStatistics.UncompressedDataSize;
-            tabletStatistics.CompressedDataSize += treeStatistics.CompressedDataSize;
+    tabletStatistics.UnmergedRowCount += chunkTreeStatistics.RowCount;
+    tabletStatistics.UncompressedDataSize += chunkTreeStatistics.UncompressedDataSize;
+    tabletStatistics.UncompressedDataSize += chunkTreeStatistics.HunkDataSize;
+    tabletStatistics.CompressedDataSize += chunkTreeStatistics.CompressedDataSize;
+    tabletStatistics.CompressedDataSize += chunkTreeStatistics.HunkDataSize;
+    tabletStatistics.ChunkCount += chunkTreeStatistics.ChunkCount;
 
-            for (const auto& entry : table->Replication()) {
-                tabletStatistics.DiskSpacePerMedium[entry.GetMediumIndex()] += CalculateDiskSpaceUsage(
-                    entry.Policy().GetReplicationFactor(),
-                    treeStatistics.RegularDiskSpace,
-                    treeStatistics.ErasureDiskSpace);
-            }
-            tabletStatistics.ChunkCount += treeStatistics.ChunkCount;
+    auto accumulateDiskSpaceStatistics = [&] (const auto& replication, auto regularDiskSpace, auto erasureDiskSpace) {
+        for (const auto& entry : replication) {
+            tabletStatistics.DiskSpacePerMedium[entry.GetMediumIndex()] += CalculateDiskSpaceUsage(
+                entry.Policy().GetReplicationFactor(),
+                regularDiskSpace,
+                erasureDiskSpace);
+        }
+    };
+
+    accumulateDiskSpaceStatistics(
+        table->Replication(),
+        chunkTreeStatistics.RegularDiskSpace,
+        chunkTreeStatistics.ErasureDiskSpace);
+
+    if (chunkTreeStatistics.HunkRegularDiskSpace != 0 || chunkTreeStatistics.HunkErasureDiskSpace > 0) {
+        if (table->HunkReplication().GetSize() == 0) {
+            accumulateDiskSpaceStatistics(
+                table->Replication(),
+                chunkTreeStatistics.HunkRegularDiskSpace,
+                chunkTreeStatistics.HunkErasureDiskSpace);
+        } else {
+            accumulateDiskSpaceStatistics(
+                table->HunkReplication(),
+                chunkTreeStatistics.HunkRegularDiskSpace,
+                chunkTreeStatistics.HunkErasureDiskSpace);
         }
     }
+
+    // NB: Hunk chunks are not unique to a tablet so when accumulating over tablets this field will account duplicates.
+    auto& hunkChunkTreeStatistics = GetHunkChunkList()->HunkStatistics();
+    tabletStatistics.ChunkCount += hunkChunkTreeStatistics.ChunkCount;
 
     return tabletStatistics;
 }
@@ -324,14 +331,14 @@ i64 TTablet::GetTabletMasterMemoryUsage() const
     return sizeof(TTablet) + GetDataWeight(GetPivotKey()) + EdenStoreIds_.size() * sizeof(TStoreId);
 }
 
-i64 TTablet::GetHunkUncompressedDataSize() const
+i64 TTablet::GetHunkDataWeight() const
 {
-    return GetHunkChunkList()->Statistics().UncompressedDataSize;
+    return GetChunkList()->Statistics().HunkDataWeight;
 }
 
-i64 TTablet::GetHunkCompressedDataSize() const
+i64 TTablet::GetHunkDataSize() const
 {
-    return GetHunkChunkList()->Statistics().CompressedDataSize;
+    return GetChunkList()->Statistics().HunkDataSize;
 }
 
 ETabletBackupState TTablet::GetBackupState() const
@@ -364,9 +371,9 @@ void TTablet::ValidateUnmount()
     for (auto it : GetIteratorsSortedByKey(Replicas())) {
         const auto& [weakReplica, replicaInfo] = *it;
         if (!IsObjectAlive(weakReplica)) {
-            YT_LOG_ALERT("Found zombie replica during tablet unmount validation (TabletId: %v, ReplicaId: %v)",
-                GetId(),
-                weakReplica->GetId());
+            YT_TLOG_ALERT("Found zombie replica during tablet unmount validation")
+                .With("TabletId", GetId())
+                .With("ReplicaId", weakReplica->GetId());
             continue;
         }
         auto* replica = weakReplica.Get();

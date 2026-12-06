@@ -32,22 +32,18 @@ func GetReadinessHandler() ytmsvc.HTTPHandlerE {
 	}
 }
 
+// @Produce json
+// @Success 200 {object} bac_lib.InfoResponse
+// @Router /info [post]
 func GetInfoHandler() ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
-		type ClusterInfo struct {
-			Version       string `json:"version"`
-			CheckACLLocal bool   `json:"check_acl_local"`
-		}
-		type Response struct {
-			Clusters map[string]ClusterInfo `json:"clusters"`
-		}
-		response := Response{
-			Clusters: make(map[string]ClusterInfo),
+		response := bac_lib.InfoResponse{
+			Clusters: make(map[string]bac_lib.ClusterInfo),
 		}
 		Cache.Mutex.Lock()
 		defer Cache.Mutex.Unlock()
 		for cluster := range Cache.KnownClusters {
-			clusterInfo := ClusterInfo{
+			clusterInfo := bac_lib.ClusterInfo{
 				CheckACLLocal: false,
 			}
 			cacheItem, ok := Cache.Clusters[cluster]
@@ -67,16 +63,20 @@ func GetInfoHandler() ytmsvc.HTTPHandlerE {
 	}
 }
 
+// @Produce json
+// @Success 200 {object} bac_lib.ServedClustersResponse
+// @Router /served-clusters [post]
 func GetServedClustersHandler() ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
-		type Response struct {
-			Clusters []string `json:"clusters"`
+		response := bac_lib.ServedClustersResponse{
+			Clusters: []string{},
 		}
-		response := Response{}
 		Cache.Mutex.Lock()
 		defer Cache.Mutex.Unlock()
-		for cluster := range Cache.Clusters {
-			response.Clusters = append(response.Clusters, cluster)
+		for cluster, cacheItem := range Cache.Clusters {
+			if cacheItem != nil {
+				response.Clusters = append(response.Clusters, cluster)
+			}
 		}
 		return response, nil
 	}
@@ -109,7 +109,9 @@ func ReadClickhouseDictRequest(input io.Reader) (result []bac_lib.ClickHouseDict
 
 func GetDropCacheHandler() ytmsvc.HTTPHandlerE {
 	return func(w http.ResponseWriter, req *http.Request) (result any, err error) {
-		Cache.LRU.Purge()
+		Cache.ACLLRU.Purge()
+		Cache.BannedLRU.Purge()
+		Cache.ACOLRU.Purge()
 		return ytmsvc.ResponseStatusOK, nil
 	}
 }

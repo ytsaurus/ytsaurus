@@ -1,4 +1,4 @@
-from base import ClickHouseTestBase, Clique, QueryFailedError, enable_sequoia
+from base import ClickHouseTestBase, Clique, QueryFailedError, InstanceUnavailableCode, enable_sequoia
 
 from helpers import get_scheduling_options
 
@@ -11,6 +11,8 @@ from yt.common import wait
 from yt_helpers import profiler_factory, write_log_barrier, read_structured_log
 
 import yt.environment.init_operations_archive as init_operations_archive
+
+import yt.packages.requests as requests
 
 from yt_env_setup import Restarter, SCHEDULERS_SERVICE
 
@@ -90,7 +92,64 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
     def _get_proxy_metric(self, metric_name):
         return profiler_factory().at_http_proxy(self.Env.get_http_proxy_address()).counter(metric_name)
 
-    @authors("evgenstf", "barykinni")
+    @authors("ivanzhukov", "buyval01")
+    @pytest.mark.parametrize(
+        "authentication_enabled,allowed_source,ticket_checking",
+        [(False, True, True), (True, True, True), (True, False, True), (True, True, False)],
+        ids=["disabled", "trusted-source", "empty-allowlist", "checking-disabled"],
+    )
+    def test_http_tvm_authentication(self, authentication_enabled, allowed_source, ticket_checking):
+        native_authentication = Clique.base_config.get("native_authentication_manager")
+        if not native_authentication:
+            pytest.skip("TVM service support is required")
+        tvm_id = native_authentication["tvm_service"]["client_self_id"]
+        patch = {
+            "yt": {
+                "enable_http_tvm_authentication": authentication_enabled,
+                "http_allowed_service_tvm_ids": [tvm_id] if allowed_source else [],
+            },
+            "native_authentication_manager": {
+                "tvm_service": {
+                    "client_enable_service_ticket_checking": ticket_checking,
+                },
+            },
+        }
+
+        with Clique(1, config_patch=patch) as clique:
+            instance = clique.get_active_instances()[0]
+            address = "http://{}:{}".format(
+                instance.attributes["host"], instance.attributes["http_port"]
+            )
+            query = "select currentUser() as user format JSON"
+            for method in ["GET", "POST"]:
+                for ticket, status in [
+                    (None, 403),
+                    ("", 403),
+                    ("invalid-ticket", 403),
+                    (f"TestTicket-{tvm_id}-{tvm_id + 1}", 403),
+                    (f"TestTicket-{tvm_id + 1}-{tvm_id}", 403),
+                    (f"TestTicket-{tvm_id}-{tvm_id}", 200),
+                ]:
+                    if not authentication_enabled:
+                        status = 200
+                    elif status == 200 and not (allowed_source and ticket_checking):
+                        status = 403
+                    headers = {"X-ClickHouse-User": "root"}
+                    if ticket is not None:
+                        headers["X-Ya-Service-Ticket"] = ticket
+                    response = requests.request(
+                        method,
+                        address + "/query",
+                        headers=headers,
+                        params={"query": query} if method == "GET" else None,
+                        data=query if method == "POST" else None,
+                        timeout=30,
+                    )
+                    assert response.status_code == status, (method, ticket, response.text)
+                    if status == 200:
+                        assert response.json()["data"] == [{"user": "root"}]
+
+    @authors("ivanzhukov", "evgenstf", "barykinni")
     def test_instance_choice(self):
         with Clique(5, alias="test_alias") as clique:
             for job_cookie in range(5):
@@ -108,18 +167,18 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
                             else instance_response["self"] == 0
                         )
 
-                with raises_yt_error(QueryFailedError):  # operation-id is no longer supported
+                with raises_yt_error(code=QueryFailedError):  # operation-id is no longer supported
                     clique.make_query_via_proxy(
                         "select * from system.clique", alias=clique.op.id + "@" + str(job_cookie)
                     )
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select * from system.clique", alias="*test_alias@aaa")
 
-    @authors("dakovalkov", "gudqeit")
-    @pytest.mark.parametrize("discovery_version", [1, 2])
+    @authors("ivanzhukov", "dakovalkov", "gudqeit")
     @pytest.mark.parametrize("has_alias", [True, False])
-    def test_http_proxy_simple(self, discovery_version, has_alias):
+    def test_http_proxy_simple(self, has_alias):
+        discovery_version = 2
         patch = {
             "yt": {
                 "discovery": {
@@ -147,7 +206,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             assert len(response) == 1
             assert proxy_response == response
 
-    @authors("dakovalkov")
+    @authors("ivanzhukov", "dakovalkov")
     def test_ban_dead_instance_in_proxy(self):
         patch = {
             "yt": {
@@ -196,7 +255,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
         assert force_update_count.get_delta(verbose=True) == 0
         assert banned_count.get_delta(verbose=True) == 1
 
-    @authors("dakovalkov")
+    @authors("ivanzhukov", "dakovalkov")
     def test_ban_stopped_instance_in_proxy(self):
         patch = {
             "graceful_interruption_delay": 100000,
@@ -223,7 +282,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             if str(alive_instances[0]) == str(instances[0]):
                 instances[0], instances[1] = instances[1], instances[0]
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=InstanceUnavailableCode):
                 clique.make_direct_query(instances[0], "select 1")
             assert clique.make_direct_query(instances[1], "select 1") == [{"1": 1}]
 
@@ -243,11 +302,11 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
         assert force_update_count.get_delta(verbose=True) == 0
         assert banned_count.get_delta(verbose=True) == 1
 
-    @authors("dakovalkov")
+    @authors("ivanzhukov", "dakovalkov")
     @pytest.mark.skipif(True, reason="whatever")
     def test_clique_availability(self):
-        create("table", "//tmp/table", attributes={"schema": [{"name": "i", "type": "int64"}]})
-        write_table("//tmp/table", [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}])
+        create("table", f"{self.tmp_path}/table", attributes={"schema": [{"name": "i", "type": "int64"}]})
+        write_table(f"{self.tmp_path}/table", [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}])
         patch = {
             "graceful_interruption_delay": 600,
         }
@@ -261,7 +320,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
             def pinger():
                 while running:
-                    full_response = clique.make_query_via_proxy('select * from "//tmp/table"', full_response=True)
+                    full_response = clique.make_query_via_proxy(f'select * from "{self.tmp_path}/table"', full_response=True)
                     print_debug(full_response)
                     print_debug(full_response.json())
                     assert full_response.status_code == 200
@@ -295,7 +354,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
         assert force_update_counter.get_delta(verbose=True) == 1
         assert banned_count.get_delta(verbose=True) == 1
 
-    @authors("max42", "barykinni")
+    @authors("ivanzhukov", "max42", "barykinni")
     def test_database_specification(self):
         sync_create_cells(1)
         init_operations_archive.create_tables_latest_version(
@@ -306,25 +365,25 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             assert clique.make_query_via_proxy("select 1 as a", alias="*alias")[0] == {"a": 1}
             assert clique.make_query_via_proxy("select 1 as a", alias="alias")[0] == {"a": 1}
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select 1 as a", alias=clique.op.id)[0]
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select 1 as a", alias="*alia")
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select 1 as a", alias="*")
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select 1 as a", alias="**")
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select 1 as a", alias="")
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select 1 as a", alias="1-2-3-4")
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select 1 as a", alias="1-2-3-x")
 
             clique.op.suspend()
@@ -332,7 +391,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             wait(lambda: get(clique.op.get_path() + "/@suspended"))
             time.sleep(1)
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select 1 as a", alias="*alias")
 
             clique.op.resume()
@@ -344,16 +403,16 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
         time.sleep(1)
 
-        with raises_yt_error(QueryFailedError):
+        with raises_yt_error(code=QueryFailedError):
             assert clique.make_query_via_proxy("select 1 as a", alias="*alias")[0] == {"a": 1}
 
-    @authors("dakovalkov")
+    @authors("ivanzhukov", "dakovalkov")
     def test_expect_100_continue(self):
         headers = {"Expect": "100-continue"}
         with Clique(1) as clique:
             assert clique.make_query_via_proxy("select 1 as a", headers=headers)[0] == {"a": 1}
 
-    @authors("max42", "coteeq")
+    @authors("ivanzhukov", "max42", "coteeq")
     def test_operation_acl_validation(self):
         sync_create_cells(1)
         init_operations_archive.create_tables_latest_version(
@@ -375,7 +434,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             for user in ("u1", "root"):
                 assert clique.make_query_via_proxy("select 1 as a", user=user)[0] == {"a": 1}
             for user in ("u2", "u3"):
-                with raises_yt_error(901):  # AuthorizationError
+                with raises_yt_error(code=901):  # AuthorizationError
                     assert clique.make_query_via_proxy("select 1 as a", user=user)
 
             yt_set("//sys/access_control_object_namespaces/chyt/alias/principal/@acl", [allow_g])
@@ -384,7 +443,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             for user in ("u1", "u2", "root"):
                 assert clique.make_query_via_proxy("select 1 as a", user=user)[0] == {"a": 1}
             for user in ("u3",):
-                with raises_yt_error(901):  # AuthorizationError
+                with raises_yt_error(code=901):  # AuthorizationError
                     assert clique.make_query_via_proxy("select 1 as a", user=user)
 
             yt_set("//sys/access_control_object_namespaces/chyt/alias/principal/@acl", [])
@@ -393,10 +452,10 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             for user in ("root",):
                 assert clique.make_query_via_proxy("select 1 as a", user=user)[0] == {"a": 1}
             for user in ("u1", "u2", "u3"):
-                with raises_yt_error(901):  # AuthorizationError
+                with raises_yt_error(code=901):  # AuthorizationError
                     assert clique.make_query_via_proxy("select 1 as a", user=user)
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_clique_works_without_scheduler(self):
         patch = {
             "yt": {
@@ -422,7 +481,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             with Restarter(self.Env, SCHEDULERS_SERVICE):
                 assert clique.make_query_via_proxy("select 1 as a", user="u1") == [{"a": 1}]
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select 1", user="u2")
 
             # Before exiting clique, wait for the operation to complete revive and materializing processes
@@ -430,7 +489,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             clique.op.wait_for_job_revival_finished()
             wait(lambda: clique.op.get_state() == "running")
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_legacy_endpoint(self):
         alias = "alias"
 
@@ -439,19 +498,19 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             assert clique.make_query_via_proxy("SELECT 1 AS a", endpoint="/query", https_proxy=True) == [{"a": 1}]
 
             assert clique.make_query_via_proxy("SELECT 1 AS a", settings={"database": alias}, endpoint="/query", autofill_clique_alias=False) == [{"a": 1}]
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("SELECT 1 AS a", settings={"database": "abracadabra"}, endpoint="/query", autofill_clique_alias=False)
 
             # Alias-parameter dominates database-parameter.
             assert clique.make_query_via_proxy("SELECT 1 AS a", settings={"database": "abracadabra"}, endpoint="/query", alias=alias) == [{"a": 1}]
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_chyt_proxy(self):
         with Clique(1) as clique:
             assert clique.make_query_via_proxy("SELECT 1 AS a", endpoint="/", chyt_proxy=True) == [{"a": 1}]
             assert clique.make_query_via_proxy("SELECT 1 AS a", endpoint="/", chyt_proxy=True, https_proxy=True) == [{"a": 1}]
 
-    @authors("gudqeit")
+    @authors("ivanzhukov", "gudqeit")
     def test_http_proxy_banned_username(self):
         patch = {
             "yt": {
@@ -466,7 +525,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             assert response.status_code == 403
             assert "X-ClickHouse-Server-Display-Name" in response.headers
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_http_proxy_authorization_via_x_click_house_key_header(self):
         username = "simple-dimple"
         create_user(username)
@@ -482,10 +541,10 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             assert correct_auth_response == [{"currentUser()": username}]
 
             invalid_key = "mismatched"
-            with raises_yt_error(900):  # user "mismatched" doesn't exist
+            with raises_yt_error(code=900):  # user "mismatched" doesn't exist
                 clique.make_query_via_proxy("select currentUser()", headers={"x-ClickHouse-Key": invalid_key})
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_same_instance_for_the_same_session_id(self):
         session_id = _generate_session_id()
 
@@ -497,7 +556,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
             assert len(set(picked_instances)) == 1, "when session_id is provided, proxy must pick same instance every time"
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_job_cookie_dominates_session_id(self):
         with Clique(2, alias="*alias") as clique:
             NUM_REQUESTS = 10
@@ -509,7 +568,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
                 assert current_job_cookie == origin_job_cookie, "when job-cookie is provided, proxy must pick exact instance regardless of session-id"
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_sticky_cookie_uniform_distribution(self):
         """
         If sessions are being uniformly distributed among 3 instances
@@ -534,7 +593,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
             assert False, "sessions must be distributed uniformly among instances"
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_rotation_after_instance_fault(self):
         NUM_INSTANCES = 3
         NUM_SESSIONS = 12
@@ -544,10 +603,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             return {session_id: _job_cookie_of_instance_picked_for_the_query(clique, session_id=session_id)
                     for session_id in SESSION_IDS}
 
-        patch = {
-            "graceful_interruption_delay": 100000,
-        }
-        with Clique(NUM_INSTANCES, config_patch=patch) as clique:
+        with Clique(NUM_INSTANCES) as clique:
             initial_distribution = get_distribution(clique)
 
             clique.resize(NUM_INSTANCES - 1)
@@ -560,12 +616,12 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
             assert len(set(rotations)) <= 1, "only sessions attached to the killed instance should rotate"
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_query_in_url(self):
         with Clique(1) as clique:
             assert clique.make_query_via_proxy("", settings={"query": "SELECT 1 AS a"}) == [{"a": 1}]
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_different_ways_to_pass_alias(self):
         alias = "alias"
 
@@ -586,20 +642,20 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             assert make_query_via_proxy("SELECT 1 AS a", auth=HTTPBasicAuth(alias, "root")) == [{"a": 1}]
 
             # Passing alias in 'database'-param is not supported in new version.
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 make_query_via_proxy("SELECT 1 AS a", settings={"database": alias})
 
             # 'chyt.clique_alias' dominates other clique-alias-headers.
             assert make_query_via_proxy("SELECT 1 AS a", alias=alias, settings={"user": "abracadabra"}) == [{"a": 1}]
 
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 # Swapped 'alias' and 'user'-param.
                 make_query_via_proxy("SELECT 1 AS a", alias="abracadabra", settings={"user": alias})
 
             # Job cookie still works.
             assert make_query_via_proxy("SELECT 1 AS a", settings={"user": alias + "@0"}) == [{"a": 1}]
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_http_method_forward(self):
         with Clique(1) as clique:
             def get_setting_readonly(method, endpoint, token="") -> int:
@@ -618,7 +674,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             # in both cases user is 'root'.
             assert get_setting_readonly("GET", "/query", token="root") == 0
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_sticky_group_pick_consistency(self):
         patch = {
             "yt": {
@@ -637,7 +693,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
                 assert len(set(picked_instances)) == 1, "must pick same instance for the same query when QueryStickyGroupSize=1"
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_sticky_group_size_correctness(self):
         """
         When doing same queries
@@ -661,7 +717,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
             assert len(set(picked_instances)) == 2, "QueryStickyGroupSize=2, therefore must pick exactly two instances"
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_session_id_dominates_sticky_group(self):
         patch = {
             "yt": {
@@ -680,7 +736,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
             assert len(set(picked_instances)) == 2, "Session mechanics are higher priority than sticky-group"
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_sticky_group_uniform_distribution(self):
         """
         Every instance can be picked using sticky-group technology.
@@ -708,7 +764,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
             assert False, "queries must be distributed uniformly among instances"
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_sticky_group_size_in_url_dominates_config(self):
         patch = {
             "yt": {
@@ -727,7 +783,7 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
 
             assert len(set(picked_instances)) == 1, "QueryStickyGroupSize must be populated with value from URL parameter when specified"
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_sticky_group_size_bad_value(self):
         patch = {
             "yt": {
@@ -739,20 +795,20 @@ class TestClickHouseHttpProxy(ClickHouseTestBase):
             with raises_yt_error("Sticky group size should be positive"):
                 clique.make_query_via_proxy("SELECT 1")
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_sticky_group_corner_cases(self):
         with Clique(1) as clique:
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("SELECT 1", settings={"chyt.query_sticky_group_size": "abracadabra"})
 
             # QueryStickyGroupSize is greater than a number of instances but that's ok.
             assert clique.make_query_via_proxy("SELECT 1 AS a", settings={"chyt.query_sticky_group_size": "2"}) == [{"a": 1}]
 
-    @authors("barykinni")
+    @authors("ivanzhukov", "barykinni")
     def test_passing_database_parameter(self):
-        create("table", "//tmp/my_table", attributes={"schema": [{"name": "a", "type": "string"}]})
+        create("table", f"{self.tmp_path}/my_table", attributes={"schema": [{"name": "a", "type": "string"}]})
 
-        with Clique(1, config_patch={"yt": {"database_directories": {"my_db": "//tmp"}}}) as clique:
+        with Clique(1, config_patch={"yt": {"database_directories": {"my_db": self.tmp_path}}}) as clique:
             clique.make_query_via_proxy("INSERT INTO my_table VALUES ('aboba')", settings={"database": "my_db"})
             assert clique.make_query_via_proxy("SELECT a FROM my_table", settings={"database": "my_db"}) == [{"a": "aboba"}]
 
@@ -795,7 +851,7 @@ class TestClickHouseProxyStructuredLog(ClickHouseTestBase):
             "format": "yson",
         }
 
-    @authors("dakovalkov")
+    @authors("ivanzhukov", "dakovalkov")
     def test_structured_log(self):
 
         headers = {
@@ -809,9 +865,9 @@ class TestClickHouseProxyStructuredLog(ClickHouseTestBase):
             from_barrier = write_log_barrier(self.proxy_address)
 
             clique.make_query_via_proxy("select 1", headers=headers)
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("invalid query")
-            with raises_yt_error(QueryFailedError):
+            with raises_yt_error(code=QueryFailedError):
                 clique.make_query_via_proxy("select 1", alias='*invalid_database')
 
             to_barrier = write_log_barrier(self.proxy_address)

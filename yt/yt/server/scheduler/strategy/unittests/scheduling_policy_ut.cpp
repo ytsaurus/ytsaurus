@@ -1,3 +1,5 @@
+#include "mocks.h"
+
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/server/scheduler/strategy/operation.h>
@@ -11,19 +13,17 @@
 
 #include <yt/yt/server/scheduler/strategy/policy/scheduling_policy_detail.h>
 #include <yt/yt/server/scheduler/strategy/policy/pool_tree_snapshot_state.h>
+#include <yt/yt/server/scheduler/strategy/policy/scheduling_segment_manager.h>
 
 #include <yt/yt/server/scheduler/common/public.h>
 #include <yt/yt/server/scheduler/common/exec_node.h>
 #include <yt/yt/server/scheduler/common/allocation.h>
 
-#include <yt/yt/ytlib/chunk_client/proto/medium_directory.pb.h>
-
 #include <yt/yt/client/scheduler/private.h>
 
-#include <yt/yt/core/concurrency/action_queue.h>
-#include <yt/yt/core/concurrency/scheduler_api.h>
+#include <yt/yt/core/actions/invoker_util.h>
 
-#include <yt/yt/core/yson/null_consumer.h>
+#include <yt/yt/core/concurrency/action_queue.h>
 
 #include <library/cpp/iterator/enumerate.h>
 
@@ -34,242 +34,15 @@ namespace {
 
 using namespace NControllerAgent;
 using namespace NConcurrency;
+using namespace NTestMocks;
 
 ////////////////////////////////////////////////////////////////////////////////
 
 // NB(eshcherbin): Set to true, when in pain.
 static constexpr bool EnableDebugLogging = false;
-static YT_DEFINE_GLOBAL(const NLogging::TLogger, Logger, EnableDebugLogging
+static YT_DEFINE_LEAKY_GLOBAL(const NLogging::TLogger, Logger, EnableDebugLogging
     ? NLogging::TLogger("TestDebug")
     : NLogging::TLogger());
-
-////////////////////////////////////////////////////////////////////////////////
-
-class TSchedulerStrategyHostMock
-    : public TRefCounted
-    , public IStrategyHost
-    , public TEventLogHostBase
-{
-public:
-    TSchedulerStrategyHostMock(std::vector<IInvokerPtr> nodeShardInvokers, std::vector<TExecNodePtr> execNodes)
-        : NodeShardInvokers_(std::move(nodeShardInvokers))
-        , ExecNodes_(std::move(execNodes))
-        , MediumDirectory_(New<NChunkClient::TMediumDirectory>())
-    {
-        NChunkClient::NProto::TMediumDirectory protoDirectory;
-        auto* protoMediumDescriptor = protoDirectory.add_medium_descriptors();
-        protoMediumDescriptor->set_name(NChunkClient::DefaultSlotsMediumName);
-        protoMediumDescriptor->set_index(NChunkClient::DefaultSlotsMediumIndex);
-        protoMediumDescriptor->set_priority(0);
-        MediumDirectory_->LoadFrom(protoDirectory);
-
-        for (const auto& node : ExecNodes_) {
-            NodeToState_.emplace(node, New<TNodeState>());
-        }
-    }
-
-    IInvokerPtr GetControlInvoker(EControlQueue /*queue*/) const override
-    {
-        return GetCurrentInvoker();
-    }
-
-    IInvokerPtr GetFairShareLoggingInvoker() const override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    IInvokerPtr GetFairShareProfilingInvoker() const override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    IInvokerPtr GetFairShareUpdateInvoker() const override
-    {
-        return GetCurrentInvoker();
-    }
-
-    IInvokerPtr GetBackgroundInvoker() const override
-    {
-        return GetCurrentInvoker();
-    }
-
-    IInvokerPtr GetOrchidWorkerInvoker() const override
-    {
-        return GetCurrentInvoker();
-    }
-
-    int GetNodeShardId(NNodeTrackerClient::TNodeId /*nodeId*/) const override
-    {
-        return 0;
-    }
-
-    const std::vector<IInvokerPtr>& GetNodeShardInvokers() const override
-    {
-        return NodeShardInvokers_;
-    }
-
-    NEventLog::TFluentLogEvent LogFairShareEventFluently(TInstant /*now*/) override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    NEventLog::TFluentLogEvent LogAccumulatedUsageEventFluently(TInstant /*now*/) override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    TJobResources GetResourceLimits(const TSchedulingTagFilter& filter) const override
-    {
-        TJobResources result;
-        for (const auto& execNode : ExecNodes_) {
-            if (execNode->CanSchedule(filter)) {
-                result += execNode->ResourceLimits();
-            }
-        }
-        return result;
-    }
-
-    TJobResources GetResourceUsage(const TSchedulingTagFilter& /*filter*/) const override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    void Disconnect(const TError& /*error*/) override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    TInstant GetConnectionTime() const override
-    {
-        return TInstant();
-    }
-
-    void MarkOperationAsRunningInStrategy(TOperationId /*operationId*/) override
-    { }
-
-    void AbortOperation(TOperationId /*operationId*/, const TError& /*error*/) override
-    { }
-
-    void FlushOperationNode(TOperationId /*operationId*/) override
-    { }
-
-    TMemoryDistribution GetExecNodeMemoryDistribution(const TSchedulingTagFilter& filter) const override
-    {
-        TMemoryDistribution result;
-        for (const auto& execNode : ExecNodes_)
-            if (execNode->CanSchedule(filter)) {
-                ++result[execNode->ResourceLimits().GetMemory()];
-            }
-        return result;
-    }
-
-    void AbortAllocationsAtNode(NNodeTrackerClient::TNodeId /*nodeId*/, EAbortReason /*reason*/) override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    std::optional<int> FindMediumIndexByName(const std::string& /*mediumName*/) const override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    const std::string& GetMediumNameByIndex(int /*mediumIndex*/) const override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    void ValidatePoolPermission(
-        const std::string& /*treeId*/,
-        NObjectClient::TObjectId /*poolObjectId*/,
-        const TString& /*poolName*/,
-        const std::string& /*user*/,
-        NYTree::EPermission /*permission*/) const override
-    { }
-
-    void SetSchedulerAlert(ESchedulerAlertType /*alertType*/, const TError& /*alert*/) override
-    { }
-
-    TFuture<void> SetOperationAlert(
-        TOperationId /*operationId*/,
-        EOperationAlertType /*alertType*/,
-        const TError& /*alert*/,
-        std::optional<TDuration> /*timeout*/) override
-    {
-        return OKFuture;
-    }
-
-    NYson::IYsonConsumer* GetEventLogConsumer() override
-    {
-        return NYson::GetNullYsonConsumer();
-    }
-
-    const NLogging::TLogger* GetEventLogger() override
-    {
-        return nullptr;
-    }
-
-    TString FormatResources(const TJobResourcesWithQuota& resources) const override
-    {
-        YT_VERIFY(MediumDirectory_);
-        return NScheduler::FormatResources(resources);
-    }
-
-    void SerializeResources(const TJobResourcesWithQuota& /*resources*/, NYson::IYsonConsumer* /*consumer*/) const override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    void SerializeDiskQuota(const TDiskQuota& /*diskQuota*/, NYson::IYsonConsumer* /*consumer*/) const override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-    void LogResourceMetering(
-        const TMeteringKey& /*key*/,
-        const TMeteringStatistics& /*statistics*/,
-        const THashMap<TString, TString>& /*otherTags*/,
-        TInstant /*connectionTime*/,
-        TInstant /*previousLogTime*/,
-        TInstant /*currentTime*/) override
-    { }
-
-    int GetDefaultAbcId() const override
-    {
-        return -1;
-    }
-
-    const NChunkClient::TMediumDirectoryPtr& GetMediumDirectory() const
-    {
-        return MediumDirectory_;
-    }
-
-    void InvokeStoringStrategyState(TPersistentStrategyStatePtr /*persistentStrategyState*/) override
-    { }
-
-    TFuture<void> UpdateLastMeteringLogTime(TInstant /*time*/) override
-    {
-        return OKFuture;
-    }
-
-    const THashMap<std::string, TString>& GetUserDefaultParentPoolMap() const override
-    {
-        static const THashMap<std::string, TString> stub;
-        return stub;
-    }
-
-    const TNodeStatePtr& GetNodeState(const TExecNodePtr node)
-    {
-        return GetOrCrash(NodeToState_, node);
-    }
-
-private:
-    std::vector<IInvokerPtr> NodeShardInvokers_;
-    std::vector<TExecNodePtr> ExecNodes_;
-    THashMap<TExecNodePtr, TNodeStatePtr> NodeToState_;
-    NChunkClient::TMediumDirectoryPtr MediumDirectory_;
-};
-
-using TSchedulerStrategyHostMockPtr = TIntrusivePtr<TSchedulerStrategyHostMock>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -342,8 +115,10 @@ public:
         const TJobResources& allocationLimits,
         const TDiskResources& diskResourceLimits,
         const std::string& treeId,
-        const TString& poolPath,
-        std::optional<TDuration> waitingForResourcesOnNodeTimeout), (override));
+        const NYPath::TYPath& poolPath,
+        std::optional<TDuration> waitingForResourcesOnNodeTimeout,
+        std::optional<std::string> allocationGroupName,
+        TAllocationId allocationId), (override));
 
     MOCK_METHOD(void, OnNonscheduledAllocationAborted, (TAllocationId, EAbortReason, TControllerEpoch), (override));
 
@@ -527,35 +302,6 @@ using TOperationStrategyHostMockPtr = TIntrusivePtr<TOperationStrategyHostMock>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TPoolTreeElementHostMock
-    : public IPoolTreeElementHost
-{
-public:
-    explicit TPoolTreeElementHostMock(const TStrategyTreeConfigPtr& treeConfig)
-        : ResourceTree_(New<TResourceTree>(treeConfig, std::vector<IInvokerPtr>({GetCurrentInvoker()})))
-    { }
-
-    TResourceTree* GetResourceTree() override
-    {
-        return ResourceTree_.Get();
-    }
-
-    void BuildElementLoggingStringAttributes(
-        const TPoolTreeSnapshotPtr& /*treeSnapshot*/,
-        const TPoolTreeElement* /*element*/,
-        TDelimitedStringBuilderWrapper& /*delimitedBuilder*/) const override
-    {
-        YT_UNIMPLEMENTED();
-    }
-
-private:
-    TResourceTreePtr ResourceTree_;
-};
-
-using TPoolTreeElementHostMockPtr = TIntrusivePtr<TPoolTreeElementHostMock>;
-
-////////////////////////////////////////////////////////////////////////////////
-
 class TSchedulingPolicyTest
     : public testing::Test
 {
@@ -633,7 +379,7 @@ protected:
             SchedulerLogger());
     }
 
-    TPoolTreePoolElementPtr CreateTestPool(IStrategyHost* strategyHost, const TString& name, TPoolConfigPtr config = New<TPoolConfig>())
+    TPoolTreePoolElementPtr CreateTestPool(IStrategyHost* strategyHost, const std::string& name, TPoolConfigPtr config = New<TPoolConfig>())
     {
         return New<TPoolTreePoolElement>(
             strategyHost,
@@ -800,7 +546,7 @@ protected:
         return New<TAllocation>(
             allocationId,
             operationId,
-            /*incarnationId*/ TWrapperTraits<TIncarnationId>::RecursiveWrap(TGuid::Create()),
+            /*incarnationId*/ NMpl::TWrapperTraits<TIncarnationId>::RecursiveWrap(TGuid::Create()),
             /*controllerEpoch*/ TControllerEpoch(0),
             execNode,
             startTime,
@@ -892,6 +638,7 @@ protected:
             /*nodeShardId*/ 0,
             SchedulerConfig_,
             execNode,
+            GetSyncInvoker(),
             /*runningAllocations*/ {},
             strategyHost->GetMediumDirectory(),
             DefaultMinSpareResources_);
@@ -955,9 +702,114 @@ MATCHER_P2(ResourceVectorNear, vec, absError, "") {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TDefaultGpuFullHostTest
+    : public TSchedulingPolicyTest
+    , public testing::WithParamInterface<std::pair<std::optional<ESchedulingSegment>, int>>
+{ };
+
+TEST_P(TDefaultGpuFullHostTest, UsesEffectiveSchedulingSegment)
+{
+    const auto [specifiedSegment, gpuDemand] = GetParam();
+    TreeConfig_->GpuSchedulingPolicy->FullHostAllocationGpuDemand = 4;
+    TreeConfig_->SchedulingSegments->Mode = ESegmentedSchedulingMode::LargeGpu;
+
+    TJobResourcesWithQuota resources;
+    resources.SetUserSlots(1);
+    resources.SetCpu(1);
+    resources.SetMemory(1);
+    resources.SetGpu(gpuDemand);
+    auto strategyHost = CreateTestStrategyHost(CreateTestExecNodeList(1, resources));
+    InitializeTestSchedulingPolicy(strategyHost);
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList{resources});
+    auto spec = New<TStrategyOperationSpec>();
+    spec->IsGang = true;
+    spec->SchedulingSegment = specifiedSegment;
+    auto element = CreateTestOperationElement(strategyHost.Get(), operation, rootElement.Get(), nullptr, spec);
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+    SchedulingPolicy_->OnOperationMaterialized(element.Get(), /*revivedFromSnapshot*/ false)
+        .ThrowOnError();
+    auto treeSnapshot = DoFairShareUpdate(strategyHost.Get(), rootElement);
+    const auto& state = GetPoolTreeSnapshotState(treeSnapshot)->GetEnabledOperationState(element.Get());
+
+    auto expectedSegment = specifiedSegment.value_or(
+        gpuDemand == 4 ? ESchedulingSegment::LargeGpu : ESchedulingSegment::Default);
+    EXPECT_EQ(state->SchedulingSegment, expectedSegment);
+    EXPECT_EQ(
+        TSchedulingPolicy::IsDefaultGpuFullHostOperation(element.Get(), *state),
+        expectedSegment == ESchedulingSegment::Default && gpuDemand == 4);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DefaultGpuFullHost,
+    TDefaultGpuFullHostTest,
+    testing::Values(
+        std::pair{std::optional<ESchedulingSegment>{}, 4},
+        std::pair{std::optional{ESchedulingSegment::Default}, 4},
+        std::pair{std::optional<ESchedulingSegment>{}, 8}));
+
+////////////////////////////////////////////////////////////////////////////////
+
 // Schedule allocations tests.
 
-TEST_F(TSchedulingPolicyTest, TestUpdatePreemptibleAllocationsList)
+class TFullHostDiskAccountingTest
+    : public TSchedulingPolicyTest
+    , public testing::WithParamInterface<std::pair<int, i64>>
+{ };
+
+TEST_P(TFullHostDiskAccountingTest, UsesAllocationDemandForDiskAccounting)
+{
+    const auto [allocationGpuCount, diskRequest] = GetParam();
+    TreeConfig_->GpuSchedulingPolicy->FullHostAllocationGpuDemand = 4;
+
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetUserSlots(10);
+    nodeResources.SetCpu(10);
+    nodeResources.SetMemory(100_MB);
+    nodeResources.SetGpu(4);
+    nodeResources.DiskQuota() = CreateDiskQuota(100_MB);
+
+    auto nodes = CreateTestExecNodeList(1, nodeResources);
+    const auto& node = nodes.front();
+    node->DiskResources().DiskLocationResources.front().Usage = 80_MB;
+    auto strategyHost = CreateTestStrategyHost(nodes);
+    InitializeTestSchedulingPolicy(strategyHost);
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetUserSlots(1);
+    allocationResources.SetCpu(1);
+    allocationResources.SetMemory(10_MB);
+    allocationResources.SetGpu(allocationGpuCount);
+    allocationResources.DiskQuota() = CreateDiskQuota(diskRequest);
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList{allocationResources});
+    auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, rootElement.Get());
+    auto treeSnapshot = DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    // Whole-host allocations ignore stale disk usage; smaller allocations must fit the free space.
+    bool fullHost = allocationGpuCount == 4;
+    bool canSchedule = fullHost || diskRequest <= static_cast<i64>(20_MB);
+    auto& controller = operation->GetSchedulingOperationController();
+    if (canSchedule) {
+        EXPECT_CALL(controller, ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+            .WillOnce(testing::WithArg<2>([&] (const TDiskResources& diskResources) {
+                EXPECT_EQ(diskResources.DiskLocationResources.front().Usage, fullHost ? 0 : 80_MB);
+                return MakeFuture(New<TControllerScheduleAllocationResult>());
+            }));
+    } else {
+        EXPECT_CALL(controller, ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+            .Times(0);
+    }
+
+    DoTestSchedule(strategyHost.Get(), treeSnapshot, node, operationElement);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FullHostDiskAccounting,
+    TFullHostDiskAccountingTest,
+    testing::Values(std::pair{4, 50_MB}, std::pair{1, 50_MB}, std::pair{1, 10_MB}));
+
+TEST_F(TSchedulingPolicyTest, UpdatePreemptibleAllocationsList)
 {
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetUserSlots(10);
@@ -1116,14 +968,14 @@ TEST_F(TSchedulingPolicyTest, DontSuggestMoreResourcesThanOperationNeeds)
     std::atomic<int> heartbeatsInScheduling(0);
     EXPECT_CALL(
         operationControllerStrategyHost,
-        ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+        ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
         .Times(2)
-        .WillRepeatedly(testing::Invoke([&] (auto /*context*/, auto /*allocationLimits*/, auto /*diskResourceLimits*/, auto /*treeId*/, auto /*poolPath*/, auto /*waitingForResourcesOnNodeTimeout*/) {
+        .WillRepeatedly([&] (auto /*context*/, auto /*allocationLimits*/, auto /*diskResourceLimits*/, auto /*treeId*/, auto /*poolPath*/, auto /*waitingForResourcesOnNodeTimeout*/, auto /*allocationGroupName*/, auto /*allocationId*/) {
             heartbeatsInScheduling.fetch_add(1);
             EXPECT_TRUE(NConcurrency::WaitFor(readyToGo.ToFuture()).IsOK());
             return MakeFuture<TControllerScheduleAllocationResultPtr>(
                 TErrorOr<TControllerScheduleAllocationResultPtr>(New<TControllerScheduleAllocationResult>()));
-        }));
+        });
 
     std::vector<TFuture<void>> futures;
     auto actionQueue = New<NConcurrency::TActionQueue>();
@@ -1204,7 +1056,7 @@ TEST_F(TSchedulingPolicyTest, DoNotPreemptAllocationsIfFairShareEqualsDemandShar
     }
 }
 
-TEST_F(TSchedulingPolicyTest, TestSchedulableOperationsOrder)
+TEST_F(TSchedulingPolicyTest, SchedulableOperationsOrder)
 {
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetUserSlots(100);
@@ -1261,10 +1113,10 @@ TEST_F(TSchedulingPolicyTest, TestSchedulableOperationsOrder)
         for (int opIndex = 0; opIndex < OperationCount; ++opIndex) {
             const auto& element = operationElements[opIndex];
 
-            YT_LOG_INFO("Checking operation index (ExpectedIndex: %v, ActualIndex: %v, Weight: %v)",
-                expectedOperationIndices[opIndex],
-                GetPoolTreeSnapshotState(treeSnapshot)->StaticAttributesList().AttributesOf(element.Get()).SchedulingIndex,
-                element->GetWeight());
+            YT_TLOG_INFO("Checking operation index")
+                .With("ExpectedIndex", expectedOperationIndices[opIndex])
+                .With("ActualIndex", GetPoolTreeSnapshotState(treeSnapshot)->StaticAttributesList().AttributesOf(element.Get()).SchedulingIndex)
+                .With("Weight", element->GetWeight());
 
             EXPECT_EQ(
                 expectedOperationIndices[opIndex],
@@ -1298,11 +1150,11 @@ TEST_F(TSchedulingPolicyTest, TestSchedulableOperationsOrder)
             for (int opIndex = 0; opIndex < OperationCount; ++opIndex) {
                 const auto& element = operationElements[opIndex];
 
-                YT_LOG_INFO("Checking operation index (ExpectedIndex: %v, ActualIndex: %v, Weight: %v, Satisfaction: %v)",
-                    expectedOperationIndices[opIndex],
-                    operationToIndex[element.Get()],
-                    element->GetWeight(),
-                    context->DynamicAttributesOf(element.Get()).LocalSatisfactionRatio);
+                YT_TLOG_INFO("Checking operation index")
+                    .With("ExpectedIndex", expectedOperationIndices[opIndex])
+                    .With("ActualIndex", operationToIndex[element.Get()])
+                    .With("Weight", element->GetWeight())
+                    .With("Satisfaction", context->DynamicAttributesOf(element.Get()).LocalSatisfactionRatio);
 
                 EXPECT_EQ(expectedOperationIndices[opIndex], operationToIndex[element.Get()]);
             }
@@ -1310,7 +1162,7 @@ TEST_F(TSchedulingPolicyTest, TestSchedulableOperationsOrder)
 
         // Second, we check the order given by getting the best leaf descendant and deactivating it
         // until no active operation remains.
-        YT_LOG_INFO("Best leaf descendant");
+        YT_TLOG_INFO("Best leaf descendant");
 
         doCheckOrderDuringSchedulingStage([] (const TDynamicAttributes& attributes) {
             return attributes.BestLeafDescendant;
@@ -1318,7 +1170,7 @@ TEST_F(TSchedulingPolicyTest, TestSchedulableOperationsOrder)
 
         // Third, we check the order inside schedulable children set.
         if (consideredOperations) {
-            YT_LOG_INFO("Schedulable children set");
+            YT_TLOG_INFO("Schedulable children set");
 
             doCheckOrderDuringSchedulingStage([] (const TDynamicAttributes& attributes) {
                 auto& childSet = attributes.SchedulableChildSet;
@@ -1338,12 +1190,10 @@ TEST_F(TSchedulingPolicyTest, TestSchedulableOperationsOrder)
             TreeConfig_->MinChildHeapSize = minChildHeapSize;
 
             for (const auto& consideredOperations : {{}, std::optional(nonOwningOperationElements)}) {
-                YT_LOG_INFO(
-                    "Testing schedulable operations order "
-                    "(PoolMode: %v, MinChildHeapSize: %v, UseConsideredOperations: %v)",
-                    pool->GetConfig()->Mode,
-                    TreeConfig_->MinChildHeapSize,
-                    consideredOperations.has_value());
+                YT_TLOG_INFO("Testing schedulable operations order")
+                    .With("PoolMode", pool->GetConfig()->Mode)
+                    .With("MinChildHeapSize", TreeConfig_->MinChildHeapSize)
+                    .With("UseConsideredOperations", consideredOperations.has_value());
 
                 checkOrder(consideredOperations, ExpectedOperationIndices);
             }
@@ -1351,7 +1201,7 @@ TEST_F(TSchedulingPolicyTest, TestSchedulableOperationsOrder)
     }
 }
 
-TEST_F(TSchedulingPolicyTest, TestSchedulableChildSetWithBatchScheduling)
+TEST_F(TSchedulingPolicyTest, SchedulableChildSetWithBatchScheduling)
 {
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetUserSlots(100);
@@ -1390,14 +1240,14 @@ TEST_F(TSchedulingPolicyTest, TestSchedulableChildSetWithBatchScheduling)
         auto& operationControllerStrategyHost = operation->GetSchedulingOperationController();
         EXPECT_CALL(
             operationControllerStrategyHost,
-            ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+            ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
             .Times(2)
-            .WillRepeatedly(testing::Invoke([&] (auto /*context*/, auto /*allocationLimits*/, auto /*diskResourceLimits*/, auto /*treeId*/, auto /*poolPath*/, auto /*waitingForResourcesOnNodeTimeout*/) {
+            .WillRepeatedly([&] (auto /*context*/, auto /*allocationLimits*/, auto /*diskResourceLimits*/, auto /*treeId*/, auto /*poolPath*/, auto /*waitingForResourcesOnNodeTimeout*/, auto /*allocationGroupName*/, auto /*allocationId*/) {
                 auto result = New<TControllerScheduleAllocationResult>();
                 result->StartDescriptor.emplace(TAllocationStartDescriptor{TAllocationId(TGuid::Create()), operationAllocationResources, TAllocationAttributes{}});
                 return MakeFuture<TControllerScheduleAllocationResultPtr>(
                     TErrorOr<TControllerScheduleAllocationResultPtr>(result));
-            }));
+            });
     }
 
     auto checkRootChildSet = [rootElement = rootElement.Get()] (
@@ -1557,7 +1407,7 @@ TEST_F(TSchedulingPolicyTest, TestSchedulableChildSetWithBatchScheduling)
     }
 }
 
-TEST_F(TSchedulingPolicyTest, TestSchedulableChildSetWithoutBatchScheduling)
+TEST_F(TSchedulingPolicyTest, SchedulableChildSetWithoutBatchScheduling)
 {
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetUserSlots(100);
@@ -1596,14 +1446,14 @@ TEST_F(TSchedulingPolicyTest, TestSchedulableChildSetWithoutBatchScheduling)
         auto& operationControllerStrategyHost = operation->GetSchedulingOperationController();
         EXPECT_CALL(
             operationControllerStrategyHost,
-            ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+            ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
             .Times(2)
-            .WillRepeatedly(testing::Invoke([&] (auto /*context*/, auto /*allocationLimits*/, auto /*diskResourceLimits*/, auto /*treeId*/, auto /*poolPath*/, auto /*waitingForResourcesOnNodeTimeout*/) {
+            .WillRepeatedly([&] (auto /*context*/, auto /*allocationLimits*/, auto /*diskResourceLimits*/, auto /*treeId*/, auto /*poolPath*/, auto /*waitingForResourcesOnNodeTimeout*/, auto /*allocationGroupName*/, auto /*allocationId*/) {
                 auto result = New<TControllerScheduleAllocationResult>();
                 result->StartDescriptor.emplace(TAllocationStartDescriptor{TAllocationId(TGuid::Create()), operationAllocationResources, TAllocationAttributes{}});
                 return MakeFuture<TControllerScheduleAllocationResultPtr>(
                     TErrorOr<TControllerScheduleAllocationResultPtr>(result));
-            }));
+            });
     }
 
     // With heap.
@@ -1692,7 +1542,7 @@ TEST_F(TSchedulingPolicyTest, TestSchedulableChildSetWithoutBatchScheduling)
     }
 }
 
-TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
+TEST_F(TSchedulingPolicyTest, CollectConsideredSchedulableChildrenPerPool)
 {
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetCpu(100);
@@ -1767,17 +1617,17 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
         context->PrescheduleAllocation(consideredOperationsList);
 
         for (auto* element : treeElements) {
-            YT_LOG_INFO("Testing element activeness (ElementId: %v, ExpectedActive: %v, ActualActive: %v)",
-                element->GetId(),
-                expectedActiveElements.contains(element),
-                context->DynamicAttributesOf(element).Active);
+            YT_TLOG_INFO("Testing element activeness")
+                .With("ElementId", element->GetId())
+                .With("ExpectedActive", expectedActiveElements.contains(element))
+                .With("ActualActive", context->DynamicAttributesOf(element).Active);
 
             EXPECT_EQ(expectedActiveElements.contains(element), context->DynamicAttributesOf(element).Active);
 
             if (auto* pool = dynamic_cast<TPoolTreeCompositeElement*>(element)) {
-                YT_LOG_INFO("Testing pool's child set presence: (ExpectedPresent: %v, ActualPresent: %v)",
-                    expectedActiveElements.contains(pool),
-                    context->DynamicAttributesOf(pool).SchedulableChildSet.has_value());
+                YT_TLOG_INFO("Testing pool's child set presence")
+                    .With("ExpectedPresent", expectedActiveElements.contains(pool))
+                    .With("ActualPresent", context->DynamicAttributesOf(pool).SchedulableChildSet.has_value());
 
                 ASSERT_EQ(
                     expectedActiveElements.contains(pool),
@@ -1798,7 +1648,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
         }
     };
 
-    YT_LOG_INFO("All operations");
+    YT_TLOG_INFO("All operations");
     doTestCase(
         /*consideredOperations*/ {
             operationElementRoot.Get(),
@@ -1815,7 +1665,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
             poolBY.Get(),
         });
 
-    YT_LOG_INFO("== Root operation");
+    YT_TLOG_INFO("== Root operation");
     doTestCase(
         /*consideredOperations*/ {
             operationElementRoot.Get(),
@@ -1824,7 +1674,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
             rootElement.Get(),
         });
 
-    YT_LOG_INFO("== Operation A");
+    YT_TLOG_INFO("== Operation A");
     doTestCase(
         /*consideredOperations*/ {
             operationElementA.Get(),
@@ -1834,7 +1684,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
             poolA.Get(),
         });
 
-    YT_LOG_INFO("== OperationB");
+    YT_TLOG_INFO("== OperationB");
     doTestCase(
         /*consideredOperations*/ {
             operationElementB.Get(),
@@ -1844,7 +1694,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
             poolB.Get(),
         });
 
-    YT_LOG_INFO("== OperationBX");
+    YT_TLOG_INFO("== OperationBX");
     doTestCase(
         /*consideredOperations*/ {
             operationElementBX.Get(),
@@ -1855,7 +1705,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
             poolBX.Get(),
         });
 
-    YT_LOG_INFO("== Operations A, B");
+    YT_TLOG_INFO("== Operations A, B");
     doTestCase(
         /*consideredOperations*/ {
             operationElementA.Get(),
@@ -1867,7 +1717,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
             poolB.Get(),
         });
 
-    YT_LOG_INFO("== Operations A, BX");
+    YT_TLOG_INFO("== Operations A, BX");
     doTestCase(
         /*consideredOperations*/ {
             operationElementA.Get(),
@@ -1880,7 +1730,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
             poolBX.Get(),
         });
 
-    YT_LOG_INFO("== Operations BX, BY");
+    YT_TLOG_INFO("== Operations BX, BY");
     doTestCase(
         /*consideredOperations*/ {
             operationElementBX.Get(),
@@ -1893,7 +1743,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
             poolBY.Get(),
         });
 
-    YT_LOG_INFO("== Operations B, BY");
+    YT_TLOG_INFO("== Operations B, BY");
     doTestCase(
         /*consideredOperations*/ {
             operationElementB.Get(),
@@ -1905,7 +1755,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
             poolBY.Get(),
         });
 
-    YT_LOG_INFO("== Operations A, B, BY");
+    YT_TLOG_INFO("== Operations A, B, BY");
     doTestCase(
         /*consideredOperations*/ {
             operationElementA.Get(),
@@ -1921,7 +1771,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
 
     // Corner cases.
     {
-        YT_LOG_INFO("== No operations");
+        YT_TLOG_INFO("== No operations");
 
         auto treeSnapshot = DoFairShareUpdate(strategyHost.Get(), rootElement);
         auto scheduleAllocationsContextWithDependencies = PrepareScheduleAllocationsContext(strategyHost.Get(), treeSnapshot, execNode);
@@ -1944,7 +1794,7 @@ TEST_F(TSchedulingPolicyTest, TestCollectConsideredSchedulableChildrenPerPool)
     }
 }
 
-TEST_F(TSchedulingPolicyTest, TestGuaranteePriorityScheduling)
+TEST_F(TSchedulingPolicyTest, GuaranteePriorityScheduling)
 {
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetCpu(100);
@@ -2047,7 +1897,94 @@ TEST_F(TSchedulingPolicyTest, TestGuaranteePriorityScheduling)
         /*expectedMediumPriorityOperations*/ {operationElementA1, operationElementA2, operationElementB1, operationElementB2});
 }
 
-TEST_F(TSchedulingPolicyTest, TestBuildDynamicAttributesListFromSnapshot)
+TEST_F(TSchedulingPolicyTest, PromisedGuaranteeDeficitShare)
+{
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetCpu(100);
+    nodeResources.SetMemory(100);
+    nodeResources.DiskQuota() = CreateDiskQuota(100);
+    auto execNode = CreateTestExecNode(nodeResources);
+
+    auto strategyHost = CreateTestStrategyHost({execNode});
+    InitializeTestSchedulingPolicy(strategyHost);
+
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+    auto poolA = CreateTestPool(strategyHost.Get(), "poolA");
+    poolA->AttachParent(rootElement.Get());
+
+    auto poolBGuaranteeConfig = New<TJobResourcesConfig>();
+    poolBGuaranteeConfig->Cpu = 70;
+
+    auto parentPoolConfig = New<TPoolConfig>();
+    parentPoolConfig->StrongGuaranteeResources = poolBGuaranteeConfig;
+    auto parentPool = CreateTestPool(strategyHost.Get(), "parentPool", parentPoolConfig);
+    parentPool->AttachParent(rootElement.Get());
+
+    auto poolBConfig = New<TPoolConfig>();
+    poolBConfig->ComputePromisedGuaranteeFairShare = true;
+    poolBConfig->StrongGuaranteeResources = poolBGuaranteeConfig;
+    auto poolB = CreateTestPool(strategyHost.Get(), "poolB", poolBConfig);
+    poolB->AttachParent(parentPool.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetCpu(10);
+    allocationResources.SetMemory(10);
+    allocationResources.DiskQuota() = CreateDiskQuota(0);
+
+    // Operation in an uncovered pool: the promised guarantee fair share is zero, so is the deficit.
+    auto operationA1 = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(2, allocationResources));
+    auto operationElementA1 = CreateTestOperationElement(strategyHost.Get(), operationA1, poolA.Get());
+
+    // Demand 40 CPU, usage 10 CPU, promised guarantee 35 CPU: deficit is 25 CPU.
+    auto operationB1 = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(3, allocationResources));
+    auto operationElementB1 = CreateTestOperationElement(strategyHost.Get(), operationB1, poolB.Get());
+    // Demand 60 CPU, usage 50 CPU, promised guarantee 35 CPU: the deficit is clamped to zero.
+    auto operationB2 = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(1, allocationResources));
+    auto operationElementB2 = CreateTestOperationElement(strategyHost.Get(), operationB2, poolB.Get());
+
+    auto startAllocations = [&] (const TPoolTreeOperationElementPtr& operationElement, int allocationCount) {
+        for (int allocationIndex = 0; allocationIndex < allocationCount; ++allocationIndex) {
+            SchedulingPolicy_->OnAllocationStartedInTest(operationElement.Get(), TAllocationId(TGuid::Create()), allocationResources);
+        }
+    };
+    startAllocations(operationElementA1, /*allocationCount*/ 1);
+    startAllocations(operationElementB1, /*allocationCount*/ 1);
+    startAllocations(operationElementB2, /*allocationCount*/ 5);
+
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    auto getCpuDeficit = [] (const TPoolTreeElementPtr& element) {
+        return element->PostUpdateAttributes().PromisedGuaranteeDeficitShare[EJobResourceType::Cpu];
+    };
+
+    EXPECT_NEAR(0.0, getCpuDeficit(operationElementA1), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(poolA), 1e-7);
+
+    EXPECT_NEAR(0.25, getCpuDeficit(operationElementB1), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(operationElementB2), 1e-7);
+    // Clamp-then-sum: the pool aggregates per-operation deficits, so B2's overshoot
+    // does not cancel B1's deficit (the pool-level gap would only be 0.1).
+    EXPECT_NEAR(0.25, getCpuDeficit(poolB), 1e-7);
+    EXPECT_NEAR(0.0, parentPool->Attributes().PromisedGuaranteeFairShare.Total[EJobResourceType::Cpu], 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(parentPool), 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(rootElement), 1e-7);
+
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    EXPECT_NEAR(0.25, getCpuDeficit(poolB), 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(parentPool), 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(rootElement), 1e-7);
+
+    startAllocations(operationElementB1, /*allocationCount*/ 3);
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    EXPECT_NEAR(0.0, getCpuDeficit(operationElementB1), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(poolB), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(parentPool), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(rootElement), 1e-7);
+}
+
+TEST_F(TSchedulingPolicyTest, BuildDynamicAttributesListFromSnapshot)
 {
     TJobResourcesWithQuota nodeResources;
     nodeResources.SetCpu(100);
@@ -2191,6 +2128,30 @@ TEST_F(TSchedulingPolicyTest, TestBuildDynamicAttributesListFromSnapshot)
         },
         treeSnapshot,
         resourceUsageSnapshot);
+}
+
+TEST(TSchedulingSegmentManagerTest, ConfigurableFullHostAllocationGpuDemand)
+{
+    auto config = New<TStrategySchedulingSegmentsConfig>();
+    config->Mode = ESegmentedSchedulingMode::LargeGpu;
+    config->AllowOnlyGangOperationsInLargeSegment = true;
+
+    TSchedulingSegmentManager manager(
+        "default",
+        config,
+        SchedulerLogger(),
+        NProfiling::TProfiler());
+
+    auto operationState = New<TOperationState>(New<TStrategyOperationSpec>(), /*isGang*/ true);
+    TJobResources resources;
+    resources.SetGpu(4);
+    operationState->AggregatedInitialMinNeededResources = resources;
+
+    EXPECT_TRUE(manager.InitOrUpdateOperationSchedulingSegment(
+        TOperationId(TGuid::Create()),
+        operationState,
+        /*fullHostAllocationGpuDemand*/ 4).IsOK());
+    EXPECT_EQ(operationState->SchedulingSegment, ESchedulingSegment::LargeGpu);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

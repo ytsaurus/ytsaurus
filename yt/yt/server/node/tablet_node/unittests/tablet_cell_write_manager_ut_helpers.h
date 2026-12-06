@@ -14,6 +14,7 @@
 #include <yt/yt/server/node/tablet_node/serialize.h>
 #include <yt/yt/server/node/tablet_node/tablet.h>
 #include <yt/yt/server/node/tablet_node/tablet_slot.h>
+#include <yt/yt/server/node/tablet_node/tablet_write_manager.h>
 #include <yt/yt/server/node/tablet_node/transaction.h>
 #include <yt/yt/server/node/tablet_node/transaction_manager.h>
 
@@ -33,6 +34,8 @@
 
 #include <yt/yt/client/table_client/helpers.h>
 
+#include <yt/yt/client/transaction_client/ts_literal.h>
+
 namespace NYT::NTabletNode {
 namespace {
 
@@ -49,9 +52,11 @@ using namespace NHiveServer;
 using namespace NRpc;
 using namespace NLogging;
 
+using NTransactionClient::operator""_ts;
+
 ////////////////////////////////////////////////////////////////////////////////
 
-YT_DEFINE_GLOBAL(const NLogging::TLogger, Logger, "Test");
+YT_DEFINE_LEAKY_GLOBAL(const NLogging::TLogger, Logger, "Test");
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -108,6 +113,12 @@ public:
     const NHydra::TCompositeAutomatonPtr& GetAutomaton() override
     {
         return Automaton_;
+    }
+
+    const INodeMemoryTrackerPtr& GetNodeMemoryUsageTracker() override
+    {
+        static const INodeMemoryTrackerPtr result;
+        return result;
     }
 
     IInvokerPtr GetAutomatonInvoker(EAutomatonThreadQueue /*queue*/ = EAutomatonThreadQueue::Default) override
@@ -188,6 +199,11 @@ public:
         LatestTimestamp_ = timestamp;
     }
 
+    TTablet* FindTablet(TTabletId tabletId) override
+    {
+        return TabletManager_->FindTablet(tabletId);
+    }
+
     const TSimpleTabletManagerPtr& TabletManager()
     {
         return TabletManager_;
@@ -232,7 +248,7 @@ private:
 
     std::atomic<i64> TotalMutationWaitTime_;
 
-    TTimestamp LatestTimestamp_ = 4242;
+    TTimestamp LatestTimestamp_ = 4242_ts;
 };
 
 DECLARE_REFCOUNTED_CLASS(TSimpleTabletSlot)
@@ -309,9 +325,10 @@ protected:
     TFuture<void> WriteUnversionedRows(
         TTransactionId transactionId,
         std::vector<TUnversionedOwningRow> rows,
-        TTransactionSignature prepareSignature,
-        TTransactionSignature commitSignature,
-        TTransactionGeneration generation)
+        TTransactionSignature prepareSignature = -1,
+        TTransactionGeneration generation = 0,
+        bool lock = false,
+        TReplicationStreamId replicationStreamId = {})
     {
         auto* tablet = TabletSlot_->TabletManager()->GetTablet();
         auto tabletSnapshot = tablet->BuildSnapshot(nullptr);
@@ -319,16 +336,25 @@ protected:
             transactionId,
             rows = std::move(rows),
             prepareSignature,
-            commitSignature,
             generation,
+            replicationStreamId,
             tabletCellWriteManager = TabletCellWriteManager(),
-            tabletSnapshot
+            tabletSnapshot,
+            lock
         ] {
             auto writer = CreateWireProtocolWriter();
             i64 dataWeight = 0;
             for (const auto& row : rows) {
-                writer->WriteCommand(EWireProtocolCommand::WriteRow);
+                writer->WriteCommand(
+                    lock
+                        ? EWireProtocolCommand::WriteAndLockRow
+                        : EWireProtocolCommand::WriteRow);
                 writer->WriteUnversionedRow(row);
+                if (lock) {
+                    TLockMask lockMask;
+                    lockMask.Set(PrimaryLockIndex, ELockType::Exclusive);
+                    writer->WriteLockMask(lockMask);
+                }
                 dataWeight += GetDataWeight(row);
             }
             auto wireData = writer->Finish();
@@ -340,6 +366,11 @@ protected:
                 CreateWireProtocolReader(data),
                 tabletSnapshot->TableSchemaData);
 
+            auto identity = replicationStreamId
+                ? TAuthenticationIdentity(ReplicatorUserName)
+                : GetCurrentAuthenticationIdentity();
+            TCurrentAuthenticationIdentityGuard guard(&identity);
+
             auto future = tabletCellWriteManager->Write(
                 tabletSnapshot,
                 &reader,
@@ -348,10 +379,10 @@ protected:
                     .TransactionStartTimestamp = TimestampFromTransactionId(transactionId),
                     .TransactionTimeout = TDuration::Max(),
                     .PrepareSignature = prepareSignature,
-                    .CommitSignature = commitSignature,
                     .Generation = generation,
                     .RowCount = static_cast<int>(std::ssize(rows)),
                     .DataWeight = dataWeight,
+                    .ReplicationStreamId = replicationStreamId,
                 });
 
             // NB: We are not going to return future since it will be set only when
@@ -370,29 +401,34 @@ protected:
     TFuture<void> WriteUnversionedRows(
         TTransactionId transactionId,
         std::vector<TUnversionedOwningRow> rows,
-        TTransactionSignature signature = -1,
-        TTransactionGeneration generation = 0)
+        TTransactionSignature signature,
+        TTransactionGeneration generation,
+        TReplicationStreamId replicationStreamId)
     {
         return WriteUnversionedRows(
             transactionId,
             rows,
-            /*prepareSignature*/ signature,
-            /*commitSignature*/ signature,
-            generation);
+            signature,
+            generation,
+            /*lock*/ false,
+            replicationStreamId);
     }
 
     void WriteDelayedUnversionedRows(
         TTransactionId transactionId,
         std::vector<TUnversionedOwningRow> rows,
-        TTransactionSignature commitSignature)
+        bool approveCommit)
     {
         auto* tablet = TabletSlot_->TabletManager()->GetTablet();
         RunInAutomaton([&] {
             auto writer = CreateWireProtocolWriter();
             i64 dataWeight = 0;
             for (const auto& row : rows) {
-                writer->WriteCommand(EWireProtocolCommand::WriteRow);
+                writer->WriteCommand(EWireProtocolCommand::WriteAndLockRow);
                 writer->WriteUnversionedRow(row);
+                TLockMask lockMask;
+                lockMask.Set(PrimaryLockIndex, ELockType::Exclusive);
+                writer->WriteLockMask(lockMask);
                 dataWeight += GetDataWeight(row);
             }
 
@@ -401,8 +437,7 @@ protected:
             ToProto(request.mutable_tablet_id(), tablet->GetId());
             struct TTag {};
             request.set_compressed_data(ToString(MergeRefsToRef<TTag>(writer->Finish())));
-            request.set_commit_signature(commitSignature);
-            request.set_lockless(true);
+            request.set_approve_commit(approveCommit);
             request.set_row_count(rows.size());
             request.set_data_weight(dataWeight);
 
@@ -414,11 +449,19 @@ protected:
     TFuture<void> WriteVersionedRows(
         TTransactionId transactionId,
         std::vector<TVersionedOwningRow> rows,
-        TTransactionSignature signature = -1)
+        TTransactionSignature signature = -1,
+        TReplicationStreamId replicationStreamId = {})
     {
         auto* tablet = TabletSlot_->TabletManager()->GetTablet();
         auto tabletSnapshot = tablet->BuildSnapshot(nullptr);
-        return BIND([transactionId, rows = std::move(rows), signature, tabletWriteManager = TabletCellWriteManager(), tabletSnapshot] {
+        return BIND([
+            transactionId,
+            rows = std::move(rows),
+            signature,
+            replicationStreamId,
+            tabletWriteManager = TabletCellWriteManager(),
+            tabletSnapshot
+        ] {
             auto writer = CreateWireProtocolWriter();
             i64 dataWeight = 0;
             for (const auto& row : rows) {
@@ -446,10 +489,10 @@ protected:
                     .TransactionStartTimestamp = TimestampFromTransactionId(transactionId),
                     .TransactionTimeout = TDuration::Max(),
                     .PrepareSignature = signature,
-                    .CommitSignature = signature,
                     .RowCount = static_cast<int>(std::ssize(rows)),
                     .DataWeight = dataWeight,
                     .Versioned = true,
+                    .ReplicationStreamId = replicationStreamId,
                 });
 
             // NB: We are not going to return the future since it will be set only when
@@ -465,12 +508,25 @@ protected:
             .Run();
     }
 
-    TFuture<void> PrepareTransactionCommit(TTransactionId transactionId, bool persistent, TTimestamp prepareTimestamp)
+    TTransactionId FindReplicationStreamFence(TReplicationStreamId replicationStreamId)
+    {
+        auto* tablet = TabletSlot_->TabletManager()->GetTablet();
+        return RunInAutomaton([&] {
+            return tablet->GetTabletWriteManager()->FindReplicationStreamFence(replicationStreamId);
+        });
+    }
+
+    TFuture<void> PrepareTransactionCommit(
+        TTransactionId transactionId,
+        bool persistent,
+        TTimestamp prepareTimestamp,
+        int targetCommitApprovalCount = 0)
     {
         return TransactionSupervisor()->PrepareTransactionCommit(
             transactionId,
             persistent,
-            prepareTimestamp);
+            prepareTimestamp,
+            targetCommitApprovalCount);
     }
 
     TFuture<void> CommitTransaction(TTransactionId transactionId, TTimestamp commitTimestamp)

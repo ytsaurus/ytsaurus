@@ -33,11 +33,55 @@ using namespace NConcurrency;
 struct TExplainQueryRangeInferrerTag
 { };
 
+struct TInferredQuery
+{
+    TDataSource InferredDataSource;
+    TConstQueryPtr CoordinatedQuery;
+    TRowBufferPtr RowBuffer;
+};
+
+TInferredQuery InferQueryRanges(
+    const NApi::NNative::IConnectionPtr& connection,
+    const TConstQueryPtr& query,
+    const TDataSource& dataSource,
+    const NApi::TExplainQueryOptions& options,
+    const IMemoryChunkProviderPtr& memoryChunkProvider,
+    bool allowReverseScanForOrderBy)
+{
+    auto rowBuffer = New<TRowBuffer>(TExplainQueryRangeInferrerTag(), memoryChunkProvider);
+
+    TQueryOptions queryOptions;
+    queryOptions.RangeExpansionLimit = options.RangeExpansionLimit;
+    queryOptions.VerboseLogging = options.VerboseLogging;
+    queryOptions.NewRangeInference = options.NewRangeInference;
+    queryOptions.MaxSubqueries = options.MaxSubqueries;
+    queryOptions.MinRowCountPerSubquery = options.MinRowCountPerSubquery;
+    queryOptions.AllowReverseScanForOrderBy = allowReverseScanForOrderBy;
+
+    auto Logger = MakeQueryLogger(query);
+
+    auto [inferredDataSource, coordinatedQuery] = InferRanges(
+        connection->GetColumnEvaluatorCache(),
+        query,
+        dataSource,
+        queryOptions,
+        rowBuffer,
+        memoryChunkProvider,
+        Logger);
+
+    return TInferredQuery{
+        .InferredDataSource = std::move(inferredDataSource),
+        .CoordinatedQuery = std::move(coordinatedQuery),
+        .RowBuffer = std::move(rowBuffer),
+    };
+}
+
 void GetReadRangesInfo(
     TFluentMap fluent,
     NApi::NNative::IConnectionPtr connection,
     const TConstQueryPtr query,
-    const TDataSource& dataSource,
+    const TDataSource& originalDataSource,
+    const TInferredQuery& inferred,
     const NApi::TExplainQueryOptions& options,
     const IMemoryChunkProviderPtr& memoryChunkProvider)
 {
@@ -58,25 +102,8 @@ void GetReadRangesInfo(
         GetBuiltinConstraintExtractors());
     fluent.Item("constraints").Value(ToString(constraints, constraintRef));
 
-    TQueryOptions queryOptions;
-    queryOptions.RangeExpansionLimit = options.RangeExpansionLimit;
-    queryOptions.VerboseLogging = options.VerboseLogging;
-    queryOptions.NewRangeInference = options.NewRangeInference;
-    queryOptions.MaxSubqueries = options.MaxSubqueries;
-    queryOptions.MinRowCountPerSubquery = options.MinRowCountPerSubquery;
-
-    auto Logger = MakeQueryLogger(query);
-
-    auto [inferredDataSource, coordinatedQuery] = InferRanges(
-        connection->GetColumnEvaluatorCache(),
-        query,
-        dataSource,
-        queryOptions,
-        rowBuffer,
-        memoryChunkProvider,
-        Logger);
-
-    auto tableId = dataSource.ObjectId;
+    const auto& inferredDataSource = inferred.InferredDataSource;
+    auto tableId = originalDataSource.ObjectId;
 
     auto tableInfo = WaitFor(connection->GetTableMountCache()->GetTableInfo(NObjectClient::FromObjectId(tableId)))
         .ValueOrThrow();
@@ -101,7 +128,7 @@ void GetReadRangesInfo(
             connection->GetNetworks(),
             tableInfo,
             inferredDataSource,
-            rowBuffer,
+            inferred.RowBuffer,
             options.ReadFrom);
 
         THashMap<std::string, std::vector<TDataSource>> groupsByAddress;
@@ -133,20 +160,36 @@ void GetReadRangesInfo(
     }
 }
 
+void EmitHierarchicalJoinInfo(
+    TFluentMap fluent,
+    const std::vector<TConstHierarchicalJoinClausePtr>& hierarchicalJoins,
+    TStringBuf key)
+{
+    fluent.Item(key).DoListFor(hierarchicalJoins, [] (auto fluent, const auto& hierarchicalJoin) {
+        fluent.Item().BeginMap()
+            .Item("is_left").Value(hierarchicalJoin->IsLeft)
+            .Item("result_column").Value(hierarchicalJoin->ResultColumnName)
+        .EndMap();
+    });
+}
+
 void GetFrontQueryInfo(
     TFluentMap fluent,
-    const TConstBaseQueryPtr query,
-    bool allowUnorderedGroupByWithLimit)
+    const TConstBaseQueryPtr query)
 {
     fluent
-        .Item("is_ordered_scan").Value(query->GetScanOrder(allowUnorderedGroupByWithLimit) == EScanOrder::Ordered)
-        .Item("scan_order").Value(FormatEnum(query->GetScanOrder(allowUnorderedGroupByWithLimit)))
+        .Item("is_ordered_scan").Value(query->ScanOrder == EScanOrder::Ordered)
+        .Item("scan_order").Value(FormatEnum(query->ScanOrder))
         .DoIf(query->UseDisjointGroupBy, [&] (auto fluent) {
             fluent.Item("common_prefix_with_primary_key").Value(query->GroupClause->CommonPrefixWithPrimaryKey);
         });
+
+    if (auto derivedQuery = dynamic_cast<const TFrontQuery*>(query.Get())) {
+        EmitHierarchicalJoinInfo(fluent, derivedQuery->HierarchicalJoinsAfterGroupBy, "hierarchical_joins_after_group_by");
+    }
 }
 
-void GetQueryInfo(TFluentMap fluent, const TConstQueryPtr query, bool allowUnorderedGroupByWithLimit)
+void GetQueryInfo(TFluentMap fluent, const TConstQueryPtr query)
 {
     const auto& predicate = query->WhereClause;
 
@@ -187,7 +230,11 @@ void GetQueryInfo(TFluentMap fluent, const TConstQueryPtr query, bool allowUnord
             })
         .EndList();
 
-    GetFrontQueryInfo(fluent, query, allowUnorderedGroupByWithLimit);
+    EmitHierarchicalJoinInfo(fluent, query->HierarchicalJoinsInWhereClause, "hierarchical_joins_in_where_clause");
+    EmitHierarchicalJoinInfo(fluent, query->HierarchicalJoinsBeforeGroupBy, "hierarchical_joins_before_group_by");
+    EmitHierarchicalJoinInfo(fluent, query->HierarchicalJoinsAfterGroupBy, "hierarchical_joins_after_group_by");
+
+    GetFrontQueryInfo(fluent, query);
 }
 
 void BuildQueryDescriptor(
@@ -196,35 +243,64 @@ void BuildQueryDescriptor(
     const TPlanFragmentPtr& fragment,
     const NApi::TExplainQueryOptions& options,
     const IMemoryChunkProviderPtr& memoryChunkProvider,
-    bool allowUnorderedGroupByWithLimit,
+    bool allowReverseScanForOrderBy,
     bool subquery = false)
 {
     const auto& query = fragment->Query;
 
     fluent
         .Item(subquery ? "subquery" : "query").DoMap([&] (auto fluent) {
-            GetQueryInfo(fluent, query, allowUnorderedGroupByWithLimit);
             if (fragment->SubqueryFragment) {
+                GetQueryInfo(fluent, query);
                 BuildQueryDescriptor(
                     fluent,
                     connection,
                     fragment->SubqueryFragment,
                     options,
                     memoryChunkProvider,
-                    allowUnorderedGroupByWithLimit,
+                    allowReverseScanForOrderBy,
                     /*subquery*/ true);
-            } else {
-                GetReadRangesInfo(fluent, connection, query, fragment->DataSource, options, memoryChunkProvider);
+            } else if (fragment->UnionAllQuery) {
+                GetQueryInfo(fluent, query);
 
-                auto [frontQuery, bottomQuery] = GetDistributedQueryPattern(query);
+                fluent
+                    .Item("union_all_subqueries").DoListFor(
+                        fragment->UnionAllQuery->SubqueryFragments,
+                        [&] (auto fluent, const TPlanFragmentPtr& subqueryPlanFragment) {
+                            fluent.Item().DoMap([&] (auto fluent) {
+                                BuildQueryDescriptor(
+                                    fluent,
+                                    connection,
+                                    subqueryPlanFragment,
+                                    options,
+                                    memoryChunkProvider,
+                                    allowReverseScanForOrderBy,
+                                    /*subquery*/ true);
+                            });
+                        });
+            } else {
+                auto inferred = InferQueryRanges(
+                    connection,
+                    query,
+                    fragment->DataSource,
+                    options,
+                    memoryChunkProvider,
+                    allowReverseScanForOrderBy);
+
+                const auto& coordinatedQuery = inferred.CoordinatedQuery;
+
+                GetQueryInfo(fluent, coordinatedQuery);
+                GetReadRangesInfo(fluent, connection, query, fragment->DataSource, inferred, options, memoryChunkProvider);
+
+                auto [frontQuery, bottomQuery] = GetDistributedQueryPattern(coordinatedQuery);
                 fluent
                     .Item("bottom_query")
                     .DoMap([&, bottomQuery = bottomQuery] (auto fluent) {
-                        GetQueryInfo(fluent, bottomQuery, allowUnorderedGroupByWithLimit);
+                        GetQueryInfo(fluent, bottomQuery);
                     });
                 fluent.Item("front_query")
                     .DoMap([&, frontQuery = frontQuery] (auto fluent) {
-                        GetFrontQueryInfo(fluent, frontQuery, allowUnorderedGroupByWithLimit);
+                        GetFrontQueryInfo(fluent, frontQuery);
                     });
             }
         });
@@ -236,7 +312,7 @@ NYson::TYsonString BuildExplainQueryYson(
     TStringBuf udfRegistryPath,
     const NApi::TExplainQueryOptions& options,
     const IMemoryChunkProviderPtr& memoryChunkProvider,
-    bool allowUnorderedGroupByWithLimit)
+    bool allowReverseScanForOrderBy)
 {
     return BuildYsonStringFluently()
         .DoMap([&] (auto fluent) {
@@ -249,7 +325,7 @@ NYson::TYsonString BuildExplainQueryYson(
                 fragment,
                 options,
                 memoryChunkProvider,
-                allowUnorderedGroupByWithLimit);
+                allowReverseScanForOrderBy);
         });
 }
 

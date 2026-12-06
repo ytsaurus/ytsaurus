@@ -78,6 +78,7 @@ private:
 TProgram::TProgram()
 {
     Opts_.AddHelpOption();
+    Opts_.AddHelpOption('h');
     Opts_.AddLongOption("yt-version", "Prints YT version")
         .NoArgument()
         .StoreValue(&PrintYTVersion_, true);
@@ -129,7 +130,7 @@ int TProgram::Run(int argc, const char** argv)
 {
     ::srand(time(nullptr));
 
-    Argv0_ = TString(argv[0]);
+    Argv0_ = argv[0];
     OptsParseResult_ = std::make_unique<TOptsParseResult>(this, argc, argv);
 
     auto run = [&] {
@@ -181,7 +182,7 @@ bool TProgram::ShouldAbortOnHungShutdown() noexcept
     return true;
 }
 
-void TProgram::OnError(const TString& message) noexcept
+void TProgram::OnError(const std::string& message) noexcept
 {
     try {
         Cerr << message << Endl;
@@ -203,8 +204,9 @@ void TProgram::PrintYTVersionAndExit()
 void TProgram::PrintBuildAndExit()
 {
     if (UseYson_) {
-        TYsonWriter writer(&Cout, EYsonFormat::Pretty);
+        TBufferedYsonWriter writer(&Cout, EYsonFormat::Pretty);
         Serialize(BuildBuildAttributes(), &writer);
+        writer.Flush();
         Cout << Endl;
     } else {
         Cout << "Build Time: " << GetBuildTime() << Endl;
@@ -225,7 +227,7 @@ const NLastGetopt::TOptsParseResult& TProgram::GetOptsParseResult() const
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TProgramException::TProgramException(TString what)
+TProgramException::TProgramException(std::string what)
     : What_(std::move(what))
 { }
 
@@ -236,7 +238,7 @@ const char* TProgramException::what() const noexcept
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TString CheckPathExistsArgMapper(const TString& arg)
+std::string CheckPathExistsArgMapper(const std::string& arg)
 {
     if (!NFS::Exists(arg)) {
         throw TProgramException(Format("File %v does not exist", arg));
@@ -244,7 +246,7 @@ TString CheckPathExistsArgMapper(const TString& arg)
     return arg;
 }
 
-NYson::TYsonString CheckYsonArgMapper(const TString& arg)
+NYson::TYsonString CheckYsonArgMapper(const std::string& arg)
 {
     ParseYsonStringBuffer(arg, EYsonType::Node, GetNullYsonConsumer());
     return NYson::TYsonString(arg);

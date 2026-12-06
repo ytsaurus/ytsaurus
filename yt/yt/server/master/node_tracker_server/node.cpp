@@ -42,6 +42,8 @@
 
 #include <yt/yt/core/ypath/token.h>
 
+#include <yt/yt/core/phoenix/type_def.h>
+
 #include <atomic>
 
 namespace NYT::NNodeTrackerServer {
@@ -82,16 +84,17 @@ TIncrementalHeartbeatCounters::TIncrementalHeartbeatCounters(const TProfiler& pr
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TNode::TCellSlot::Persist(const NCellMaster::TPersistenceContext& context)
+void TCellSlot::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-    Persist(context, Cell);
-    Persist(context, PeerState);
-    Persist(context, PeerId);
-    Persist(context, PreloadPendingStoreCount);
-    Persist(context, PreloadCompletedStoreCount);
-    Persist(context, PreloadFailedStoreCount);
+    PHOENIX_REGISTER_FIELD(1, Cell);
+    PHOENIX_REGISTER_FIELD(2, PeerState);
+    PHOENIX_REGISTER_FIELD(3, PeerId);
+    PHOENIX_REGISTER_FIELD(4, PreloadPendingStoreCount);
+    PHOENIX_REGISTER_FIELD(5, PreloadCompletedStoreCount);
+    PHOENIX_REGISTER_FIELD(6, PreloadFailedStoreCount);
 }
+
+PHOENIX_DEFINE_TYPE(TCellSlot);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -101,14 +104,14 @@ bool TNode::TCellNodeDescriptor::IsReliable() const
         CellReliability == ECellAggregatedStateReliability::DynamicallyDiscovered;
 }
 
-void TNode::TCellNodeDescriptor::Persist(const NCellMaster::TPersistenceContext& context)
+void TNode::TCellNodeDescriptor::RegisterMetadata(auto&& registrar)
 {
-    using NYT::Persist;
-
-    Persist(context, State);
-    Persist(context, RegistrationPending);
-    Persist(context, CellReliability);
+    PHOENIX_REGISTER_FIELD(1, State);
+    PHOENIX_REGISTER_FIELD(2, RegistrationPending);
+    PHOENIX_REGISTER_FIELD(3, CellReliability);
 }
+
+PHOENIX_DEFINE_TYPE(TNode::TCellNodeDescriptor);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -320,7 +323,7 @@ void TNode::ValidateRegistered() const
     }
 
     THROW_ERROR_EXCEPTION(NNodeTrackerClient::EErrorCode::InvalidState, "Node is not registered")
-        << TErrorAttribute("local_node_state", state);
+        .With("local_node_state", state);
 }
 
 void TNode::SetClusterNodeStatistics(NNodeTrackerClient::NProto::TClusterNodeStatistics&& statistics)
@@ -438,8 +441,8 @@ TNodeDescriptor TNode::GetDescriptor(EAddressType addressType) const
 
 void TNode::InitializeStates(
     TCellTag selfCellTag,
-    const std::set<TCellTag>& secondaryCellTags,
-    const THashSet<TCellTag>& dynamicallyPropagatedMastersCellTags,
+    const TCellTagSet& secondaryCellTags,
+    const TCellTagSet& dynamicallyPropagatedMastersCellTags,
     bool allowMasterCellRemoval)
 {
     // MulticellDescriptors_ are only needed for primary, do something with it.
@@ -562,10 +565,10 @@ void TNode::SetRegistrationPending(TCellTag selfCellTag)
         }
 
         if (descriptor.State != ENodeState::Offline) {
-            YT_LOG_ALERT("Node is pending registration in unexpected state (NodeId: %v, CellTag: %v, State: %v)",
-                GetId(),
-                cellTag,
-                descriptor.State);
+            YT_TLOG_ALERT("Node is pending registration in unexpected state")
+                .With("NodeId", GetId())
+                .With("CellTag", cellTag)
+                .With("State", descriptor.State);
             continue;
         }
         descriptor.RegistrationPending = true;
@@ -587,11 +590,11 @@ void TNode::SetState(
     }
 
     if (descriptor.RegistrationPending && descriptor.State != ENodeState::Offline) {
-        YT_LOG_ALERT("Registration pending flag was not discarded (NodeId: %v, CellTag: %v, OldState: %v, NewState: %v)",
-            GetId(),
-            cellTag,
-            descriptor.State,
-            state);
+        YT_TLOG_ALERT("Registration pending flag was not discarded")
+            .With("NodeId", GetId())
+            .With("CellTag", cellTag)
+            .With("OldState", descriptor.State)
+            .With("NewState", state);
         descriptor.RegistrationPending = false;
     }
 
@@ -625,11 +628,11 @@ void TNode::SetCellAggregatedStateReliability(
     YT_VERIFY(HasMutationContext());
 
     auto& descriptor = GetOrCrash(MulticellDescriptors_, cellTag);
-    YT_LOG_DEBUG("Setting node cell aggregated state reliability (NodeId: %v, OldReliability: %v, NewReliability: %v, CellTag: %v)",
-        GetId(),
-        descriptor.CellReliability,
-        reliability,
-        cellTag);
+    YT_TLOG_DEBUG("Setting node cell aggregated state reliability")
+        .With("NodeId", GetId())
+        .With("OldReliability", descriptor.CellReliability)
+        .With("NewReliability", reliability)
+        .With("CellTag", cellTag);
 
     if (descriptor.CellReliability != reliability) {
         ValidateReliabilityTransition(descriptor.CellReliability, reliability);
@@ -664,50 +667,16 @@ TYPath TNode::GetObjectPath() const
     return Format("//sys/cluster_nodes/%v", NYPath::ToYPathLiteral(GetDefaultAddress()));
 }
 
-void TNode::Save(NCellMaster::TSaveContext& context) const
-{
-    TObject::Save(context);
-    TMaintenanceTarget::Save(context);
-
-    using NYT::Save;
-
-    Save(context, NodeAddresses_);
-    Save(context, MulticellDescriptors_);
-    Save(context, UserTags_);
-    Save(context, NodeTags_);
-    Save(context, ChunkLocations_);
-    Save(context, RegisterTime_);
-    Save(context, LastSeenTime_);
-    Save(context, ClusterNodeStatistics_);
-    Save(context, DataNodeStatistics_);
-    Save(context, ExecNodeStatistics_);
-    Save(context, JobProxyVersion_);
-    Save(context, CellarNodeStatistics_);
-    Save(context, Alerts_);
-    Save(context, ResourceLimits_);
-    Save(context, ResourceUsage_);
-    Save(context, ResourceLimitsOverrides_);
-    Save(context, Host_);
-    Save(context, LeaseTransaction_);
-    Save(context, LastSeenLeaseTransactionTimeout_);
-    Save(context, Cellars_);
-    Save(context, Annotations_);
-    Save(context, Version_);
-    Save(context, Flavors_);
-    Save(context, ReportedHeartbeats_);
-    Save(context, ExecNodeIsNotDataNode_);
-    Save(context, ConsistentReplicaPlacementTokenCount_);
-    Save(context, NextDisposedLocationIndex_);
-    Save(context, LastGossipState_);
-    Save(context, NextValidationFullHeartbeatTime_);
-    Save(context, LastCellAggregatedStateReliability_);
-}
-
 namespace {
 
 // COMPAT(kvk1920): remove after 24.2.
 struct TRealChunkLocationPtrSerializer
 {
+    static void Save(NCellMaster::TSaveContext& context, TChunkLocationRawPtr location)
+    {
+        NYT::Save(context, location);
+    }
+
     static void Load(NCellMaster::TLoadContext& context, TChunkLocationRawPtr& location)
     {
         LoadWith<NCellMaster::TRawNonversionedObjectPtrSerializer>(context, location);
@@ -716,61 +685,80 @@ struct TRealChunkLocationPtrSerializer
 
 } // namespace
 
-void TNode::Load(NCellMaster::TLoadContext& context)
+void TNode::RegisterMetadata(auto&& registrar)
 {
-    TObject::Load(context);
-    TMaintenanceTarget::Load(context);
+    registrar.template BaseType<TObject>();
+    registrar.template BaseType<TNontemplateMaintenanceTargetBase>();
 
-    using NYT::Load;
-    Load(context, NodeAddresses_);
-    Load(context, MulticellDescriptors_);
-    Load(context, UserTags_);
-    Load(context, NodeTags_);
-
-    // COMPAT(kvk1920): should be replaced with |Load(context, ChunkLocations_)|
-    // after 24.2.
+    PHOENIX_REGISTER_FIELD(1, NodeAddresses_);
+    PHOENIX_REGISTER_FIELD(2, MulticellDescriptors_);
+    PHOENIX_REGISTER_FIELD(3, UserTags_);
+    PHOENIX_REGISTER_FIELD(4, NodeTags_);
+    // COMPAT(kvk1920): should be replaced with plain field registration after 24.2.
     // NB: In most places |Load<TChunkLocationRawPtr>| means loading of either real or
     // imaginary location. But not here. This is the only place where we are
     // loading |TRealChunkLocationRawptr|.
-    TVectorSerializer<TRealChunkLocationPtrSerializer>::Load(context, ChunkLocations_);
+    PHOENIX_REGISTER_FIELD(5, ChunkLocations_,
+        .template Serializer<TVectorSerializer<TRealChunkLocationPtrSerializer>>());
+    PHOENIX_REGISTER_FIELD(6, RegisterTime_);
+    PHOENIX_REGISTER_FIELD(7, LastSeenTime_);
+    PHOENIX_REGISTER_FIELD(8, ClusterNodeStatistics_);
+    PHOENIX_REGISTER_FIELD(9, DataNodeStatistics_);
+    PHOENIX_REGISTER_FIELD(10, ExecNodeStatistics_);
+    PHOENIX_REGISTER_FIELD(11, JobProxyVersion_);
+    PHOENIX_REGISTER_FIELD(12, CellarNodeStatistics_);
+    PHOENIX_REGISTER_FIELD(13, Alerts_);
+    PHOENIX_REGISTER_FIELD(14, ResourceLimits_);
+    PHOENIX_REGISTER_FIELD(15, ResourceUsage_);
+    PHOENIX_REGISTER_FIELD(16, ResourceLimitsOverrides_);
+    PHOENIX_REGISTER_FIELD(17, Host_);
+    PHOENIX_REGISTER_FIELD(18, LeaseTransaction_);
 
-    Load(context, RegisterTime_);
-    Load(context, LastSeenTime_);
-    Load(context, ClusterNodeStatistics_);
-    Load(context, DataNodeStatistics_);
-    Load(context, ExecNodeStatistics_);
-    Load(context, JobProxyVersion_);
-    Load(context, CellarNodeStatistics_);
-    Load(context, Alerts_);
-    Load(context, ResourceLimits_);
-    Load(context, ResourceUsage_);
-    Load(context, ResourceLimitsOverrides_);
-    Load(context, Host_);
-    Load(context, LeaseTransaction_);
-    Load(context, LastSeenLeaseTransactionTimeout_);
-    Load(context, Cellars_);
-    Load(context, Annotations_);
-    Load(context, Version_);
-    Load(context, Flavors_);
-    Load(context, ReportedHeartbeats_);
-    Load(context, ExecNodeIsNotDataNode_);
-    Load(context, ConsistentReplicaPlacementTokenCount_);
-    Load(context, NextDisposedLocationIndex_);
-    Load(context, LastGossipState_);
+    registrar.VirtualField(
+        /*tag*/ 19,
+        "LeaseTransactionTimeoutBeforeExtension_",
+        [] (TThis* this_, auto& context) {
+            NYT::Load(context, this_->LeaseTransactionTimeoutBeforeExtension_);
+            // COMPAT(danilalexeev)
+            if (context.GetVersion() < EMasterReign::PersistNodeLeaseTimeoutBeforeExtension &&
+                !this_->IsPendingRestart())
+            {
+                this_->LeaseTransactionTimeoutBeforeExtension_.reset();
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->LeaseTransactionTimeoutBeforeExtension_);
+        })();
+
+    PHOENIX_REGISTER_FIELD(20, Cellars_);
+    PHOENIX_REGISTER_FIELD(21, Annotations_);
+    PHOENIX_REGISTER_FIELD(22, Version_);
+    PHOENIX_REGISTER_FIELD(23, Flavors_);
+    PHOENIX_REGISTER_FIELD(24, ReportedHeartbeats_);
+    PHOENIX_REGISTER_FIELD(25, ExecNodeIsNotDataNode_);
+    PHOENIX_REGISTER_FIELD(26, ConsistentReplicaPlacementTokenCount_);
+    PHOENIX_REGISTER_FIELD(27, NextDisposedLocationIndex_);
+    PHOENIX_REGISTER_FIELD(28, LastGossipState_);
     // COMPAT(danilalexeev)
-    if (context.GetVersion() >= EMasterReign::DataNodeValidationFullHeartbeats) {
-        Load(context, NextValidationFullHeartbeatTime_);
-    }
-    if (context.GetVersion() >= EMasterReign::PersistLastCellAggregatedStateReliability ||
-        (context.GetVersion() < EMasterReign::Start_26_1 &&
-        context.GetVersion() >= EMasterReign::PersistLastCellAggregatedStateReliability_25_4))
-    {
-        Load(context, LastCellAggregatedStateReliability_);
-    }
+    PHOENIX_REGISTER_FIELD(29, NextValidationFullHeartbeatTime_,
+        .SinceVersion(EMasterReign::DataNodeValidationFullHeartbeats));
+    PHOENIX_REGISTER_FIELD(30, LastCellAggregatedStateReliability_,
+        .InVersions([] (EMasterReign version) {
+            return
+                version >= EMasterReign::PersistLastCellAggregatedStateReliability ||
+                (version < EMasterReign::Start_26_1 &&
+                version >= EMasterReign::PersistLastCellAggregatedStateReliability_25_4);
+        }));
+    PHOENIX_REGISTER_FIELD(31, RegistrationRevision_,
+        .SinceVersion(EMasterReign::NodeRegistrationRevision));
 
-    ComputeDefaultAddress();
-    ComputeFillFactorsAndTotalSpace();
+    registrar.AfterLoad([] (TThis* this_, auto& /*context*/) {
+        this_->ComputeDefaultAddress();
+        this_->ComputeFillFactorsAndTotalSpace();
+    });
 }
+
+PHOENIX_DEFINE_TYPE(TNode);
 
 TChunkPtrWithReplicaInfo TNode::PickRandomReplica(int mediumIndex)
 {
@@ -825,10 +813,10 @@ void TNode::AddTargetReplicationNodeId(TChunkId chunkId, int targetMediumIndex, 
 {
     YT_ASSERT(ReportedDataNodeHeartbeat());
     if (!PushReplicationTargetNodeIds_[chunkId].emplace(targetMediumIndex, node->GetId()).second) {
-        YT_LOG_ALERT("Pull replication is already planned for this chunk to another destination (ChunkId: %v, SourceNodeId: %v, TargetNodeId: %v)",
-            chunkId,
-            GetId(),
-            node->GetId());
+        YT_TLOG_ALERT("Pull replication is already planned for this chunk to another destination")
+            .With("ChunkId", chunkId)
+            .With("SourceNodeId", GetId())
+            .With("TargetNodeId", node->GetId());
     }
 }
 
@@ -863,9 +851,9 @@ void TNode::UnrefChunkBeingPulled(TChunkId chunkId, int targetMediumIndex)
 {
     auto chunkIt = ChunksBeingPulled_.find(chunkId);
     if (chunkIt == ChunksBeingPulled_.end()) {
-        YT_LOG_ALERT("Trying to remove a chunk from pull replication queue that was already removed (ChunkId: %v, NodeId: %v)",
-            chunkId,
-            GetId());
+        YT_TLOG_ALERT("Trying to remove a chunk from pull replication queue that was already removed")
+            .With("ChunkId", chunkId)
+            .With("NodeId", GetId());
         return;
     }
 
@@ -873,10 +861,10 @@ void TNode::UnrefChunkBeingPulled(TChunkId chunkId, int targetMediumIndex)
 
     auto mediumIt = chunkIt->second.find(targetMediumIndex);
     if (mediumIt == chunkIt->second.end()) {
-        YT_LOG_ALERT("Trying to remove a chunk from pull replication queue that was already removed for that medium (ChunkId: %v, NodeId: %v, Medium: %v)",
-            chunkId,
-            GetId(),
-            targetMediumIndex);
+        YT_TLOG_ALERT("Trying to remove a chunk from pull replication queue that was already removed for that medium")
+            .With("ChunkId", chunkId)
+            .With("NodeId", GetId())
+            .With("Medium", targetMediumIndex);
         return;
     }
 
@@ -942,10 +930,8 @@ void TNode::ValidateReliabilityTransition(
                 return;
             }
 
-            YT_LOG_ALERT(
-                "Invalid cell aggregated state reliability transition (Reliability: %v -> %v)",
-                oldReliability,
-                newReliability);
+            YT_TLOG_ALERT("Invalid cell aggregated state reliability transition")
+                .WithFormat("Reliability", "%v -> %v", oldReliability, newReliability);
         };
 
     switch (oldReliability) {
@@ -1006,7 +992,7 @@ int TNode::GetTotalHintedSessionCount(int chunkHostMasterCellCount) const
             TotalHintedReplicationSessionCount_);
 }
 
-TNode::TCellSlot* TNode::FindCellSlot(const TCellBase* cell)
+TCellSlot* TNode::FindCellSlot(const TCellBase* cell)
 {
     if (auto* cellar = FindCellar(cell->GetCellarType())) {
         auto predicate = [cell] (const auto& slot) {
@@ -1022,7 +1008,7 @@ TNode::TCellSlot* TNode::FindCellSlot(const TCellBase* cell)
     return nullptr;
 }
 
-TNode::TCellSlot* TNode::GetCellSlot(const TCellBase* cell)
+TCellSlot* TNode::GetCellSlot(const TCellBase* cell)
 {
     auto* slot = FindCellSlot(cell);
     YT_VERIFY(slot);
@@ -1143,7 +1129,7 @@ std::optional<double> TNode::GetLoadFactor(int mediumIndex, int chunkHostMasterC
     // NB: Avoid division by zero.
     return GetOrDefault(SessionCount_, mediumIndex)
         ? std::optional(
-            static_cast<double>(GetHintedSessionCount(mediumIndex, chunkHostMasterCellCount)) /
+            (static_cast<double>(GetHintedSessionCount(mediumIndex, chunkHostMasterCellCount)) + 1.0) /
             std::max(GetOrDefault(IOWeights_, mediumIndex), 1e-9))
         : std::nullopt;
 }
@@ -1174,6 +1160,11 @@ void TNode::SetHost(THost* host)
     if (Host_) {
         Host_->AddNode(this);
     }
+}
+
+void TNode::SetHost(TTestingTag, THost* host)
+{
+    SetHost(host);
 }
 
 bool TNode::GetEffectiveDisableWriteSessions() const
@@ -1428,7 +1419,7 @@ i64 TNode::ComputeTotalReplicaCount(int mediumIndex) const
         });
 }
 
-bool TNode::TCellSlot::IsWarmedUp() const
+bool TCellSlot::IsWarmedUp() const
 {
     return
         PreloadPendingStoreCount == 0 &&

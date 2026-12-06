@@ -31,7 +31,7 @@ target_link_libraries(unittester-tablet-balancer-lib PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
@@ -59,6 +59,7 @@ target_link_options(unittester-tablet-balancer-lib PRIVATE
 target_sources(unittester-tablet-balancer-lib PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/tablet_balancer/unittests/balancing_helpers_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/tablet_balancer/unittests/bounded_priority_queue_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/tablet_balancer/unittests/metric_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/tablet_balancer/unittests/replica_balancing_helpers_ut.cpp
 )
 
@@ -75,7 +76,7 @@ set_property(
   unittester-tablet-balancer-lib
   PROPERTY
   LABELS
-  SMALL
+  MEDIUM
 )
 
 set_property(

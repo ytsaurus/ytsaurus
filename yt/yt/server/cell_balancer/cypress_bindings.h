@@ -128,7 +128,7 @@ void ConvertToInstanceResources(NBundleControllerClient::TInstanceResources& res
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TBundleConfig
+struct TBundleConfigBase
     : public NYTree::TYsonStruct
 {
     int TabletNodeCount;
@@ -138,12 +138,29 @@ struct TBundleConfig
     NBundleControllerClient::TCpuLimitsPtr CpuLimits;
     NBundleControllerClient::TMemoryLimitsPtr MemoryLimits;
     THashMap<std::string, TMediumThroughputLimitsPtr> MediumThroughputLimits;
+    THashMap<std::string, double> FairSharePoolWeights;
     bool InitChaosBundles;
     int AdditionalChaosCellCount;
     bool EnableDrillsMode;
     std::optional<int> RedundantRpcProxyDataCenterCount;
 
     THashSet<std::string> ForbiddenDataCenters;
+    THashSet<std::string> NodesForbiddenDataCenters;
+    THashSet<std::string> RpcProxiesForbiddenDataCenters;
+
+    REGISTER_YSON_STRUCT(TBundleConfigBase);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TBundleConfigBase)
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TBundleConfig
+    : public TBundleConfigBase
+{
+    THashMap<std::string, TBundleConfigBasePtr> AdditionalZones;
 
     REGISTER_YSON_STRUCT(TBundleConfig);
 
@@ -278,6 +295,7 @@ struct TBundleInfo
 
     TBundleSystemOptionsPtr Options;
     TResourceQuotaPtr ResourceQuota;
+    THashMap<std::string, TResourceQuotaPtr> AdditionalZoneResourceQuotas;
     TResourceLimitsPtr ResourceLimits;
 
     double SystemAccountQuotaMultiplier;
@@ -285,6 +303,9 @@ struct TBundleInfo
     std::string FolderId;
     TAbcInfoPtr Abc;
     bool BundleHotfix;
+
+    // Not registered as YSON struct field.
+    bool Spare = false;
 
     REGISTER_YSON_STRUCT(TBundleInfo);
 
@@ -337,6 +358,8 @@ struct TDataCenterInfo
     std::string RpcProxyNannyService;
 
     bool Forbidden;
+    bool NodesForbidden;
+    bool RpcProxiesForbidden;
 
     REGISTER_YSON_STRUCT(TDataCenterInfo);
 
@@ -356,11 +379,13 @@ struct TZoneInfo
 
     std::optional<std::string> ShortName;
 
-    int MaxTabletNodeCount;
-    int MaxRpcProxyCount;
+    std::optional<int> MaxTabletNodeCount;
+    std::optional<int> MaxRpcProxyCount;
 
     THashMap<std::string, NBundleControllerClient::TInstanceSizePtr> TabletNodeSizes;
     THashMap<std::string, NBundleControllerClient::TInstanceSizePtr> RpcProxySizes;
+
+    NBundleControllerClient::TMemoryLimitBoundsPtr TabletNodeMemoryLimitBounds;
 
     TBundleConfigPtr SpareTargetConfig;
     std::string SpareBundleName;
@@ -368,6 +393,7 @@ struct TZoneInfo
 
     bool RequiresMinusOneRackGuarantee;
     int RedundantDataCenterCount;
+    std::optional<int> QuotaDataCenterCount;
 
     THashMap<std::string, TDataCenterInfoPtr> DataCenters;
 
@@ -403,6 +429,7 @@ struct TAllocationRequestStatus
     : public NYTree::TYsonStruct
 {
     std::string State;
+    std::string YPCluster;
     std::string NodeId;
     std::string PodId;
 
@@ -482,6 +509,7 @@ struct TAllocationRequestState
 {
     TInstant CreationTime;
     std::string PodIdTemplate;
+    std::optional<std::string> Zone;
     std::optional<std::string> DataCenter;
 
     REGISTER_YSON_STRUCT(TAllocationRequestState);
@@ -493,12 +521,29 @@ DEFINE_REFCOUNTED_TYPE(TAllocationRequestState)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TStuckAllocation
+    : public NYTree::TYsonStruct
+{
+    std::string BundleName;
+    std::string InstanceType;
+    TAllocationRequestStatePtr AllocationState;
+
+    REGISTER_YSON_STRUCT(TStuckAllocation);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TStuckAllocation)
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TDeallocationRequestState
     : public NYTree::TYsonStruct
 {
     TInstant CreationTime;
     std::string InstanceName;
     std::string Strategy;
+    std::optional<std::string> Zone;
     std::optional<std::string> DataCenter;
 
     bool HulkRequestCreated;
@@ -609,6 +654,7 @@ struct TBundleControllerInstanceAnnotations
     std::optional<TInstant> DeallocatedAt;
     std::string DeallocationStrategy;
 
+    std::optional<std::string> Zone;
     std::optional<std::string> DataCenter;
 
     REGISTER_YSON_STRUCT(TBundleControllerInstanceAnnotations);
@@ -743,7 +789,8 @@ struct TTabletNodeInfo
     TTabletNodeStatisticsPtr Statistics;
     std::string Rack;
 
-    ELocalNodeState LocalState; // Not registered as yson struct field.
+    // Not registered as YSON struct field.
+    ELocalNodeState LocalState = ELocalNodeState::Unknown;
 
     bool IsOnline() const override;
 
@@ -753,6 +800,25 @@ struct TTabletNodeInfo
 };
 
 DEFINE_REFCOUNTED_TYPE(TTabletNodeInfo)
+
+////////////////////////////////////////////////////////////////////////////////
+
+DECLARE_REFCOUNTED_STRUCT(TDataNodeInfo)
+
+struct TDataNodeInfo
+    : public NYTree::TYsonStruct
+{
+    std::string Host;
+    std::string Switch;
+    std::string State;
+    TInstant LastSeenTime;
+
+    REGISTER_YSON_STRUCT(TDataNodeInfo);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TDataNodeInfo)
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -809,6 +875,7 @@ struct TBundleDynamicConfig
     NBundleControllerClient::TCpuLimitsPtr CpuLimits;
     NBundleControllerClient::TMemoryLimitsPtr MemoryLimits;
     THashMap<std::string, TMediumThroughputLimitsPtr> MediumThroughputLimits;
+    THashMap<std::string, double> FairSharePoolWeights;
 
     REGISTER_YSON_STRUCT(TBundleDynamicConfig);
 

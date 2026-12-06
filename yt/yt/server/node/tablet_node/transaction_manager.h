@@ -61,6 +61,7 @@ struct ITransactionManagerHost
     virtual const TRuntimeTabletCellDataPtr& GetRuntimeData() = 0;
     virtual NTransactionClient::TTimestamp GetLatestTimestamp() = 0;
     virtual NObjectClient::TCellTag GetNativeCellTag() = 0;
+    virtual TTablet* FindTablet(TTabletId tabletId) = 0;
     virtual const NApi::NNative::IConnectionPtr& GetNativeConnection() = 0;
     virtual NHydra::TCellId GetCellId() = 0;
     virtual TTransactionManagerDynamicConfigPtr GetTransactionManagerDynamicConfig() = 0;
@@ -125,7 +126,9 @@ struct ITransactionManager
     //! If a persistent instance is found, just returns it.
     //! If a transient instance is found or no transaction is found
     //! returns |nullptr|.
-    virtual TTransaction* FindPersistentTransaction(TTransactionId transactionId) = 0;
+    virtual TTransaction* FindPersistentTransaction(
+        TTransactionId transactionId,
+        TTransactionExternalizationToken token = {}) = 0;
 
     //! Finds a transaction by id.
     //! If a persistent instance is found, just returns it.
@@ -159,7 +162,7 @@ struct ITransactionManager
         TTransactionId transactionId,
         TTimestamp transactionStartTimestamp,
         TDuration transactionTimeout,
-        TTransactionSignature signature,
+        TTransactionSignature prepareSignature,
         ::google::protobuf::RepeatedPtrField<NTransactionClient::NProto::TTransactionActionData>&& actions) = 0;
 
     virtual void RegisterTransactionActionHandlers(
@@ -168,9 +171,9 @@ struct ITransactionManager
     void RegisterTransactionActionHandlers(
         TTypedTransactionActionDescriptor<TProto, TState> descriptor);
 
-    //! Increases transaction commit signature.
-    // NB: After incrementing transaction may become committed and destroyed.
-    virtual void IncrementCommitSignature(TTransaction* transaction, TTransactionSignature delta) = 0;
+    //! Decreases pending commit approval count for transaction.
+    // NB: After this transaction may become committed and destroyed.
+    virtual void DecrementPendingCommitApprovalCount(TTransaction* transaction) = 0;
 
     virtual TTimestamp GetMinPrepareTimestamp() const = 0;
     virtual TTimestamp GetMinCommitTimestamp() const = 0;

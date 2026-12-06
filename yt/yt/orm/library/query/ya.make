@@ -3,11 +3,12 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/orm/ya_cpp.make.inc)
 
 SRCS(
-    computed_fields_filter.cpp
     continuation.cpp
     enforce_aggregate.cpp
     filter_introspection.cpp
+    filter_splitter.cpp
     helpers.cpp
+    implication_checker.cpp
     misc.cpp
     query_optimizer.cpp
     query_rewriter.cpp
@@ -19,6 +20,7 @@ PEERDIR(
     yt/yt/orm/client/misc
 
     yt/yt/orm/library/attributes
+    yt/yt/orm/library/mpl
 
     yt/yt/library/query/base
 

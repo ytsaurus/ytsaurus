@@ -14,6 +14,7 @@
 
 #include <yt/yt/ytlib/table_client/cached_versioned_chunk_meta.h>
 #include <yt/yt/ytlib/table_client/chunk_state.h>
+#include <yt/yt/ytlib/table_client/hunks.h>
 #include <yt/yt/ytlib/table_client/performance_counters.h>
 #include <yt/yt/ytlib/table_client/schemaless_chunk_writer.h>
 #include <yt/yt/ytlib/table_client/schemaful_chunk_reader.h>
@@ -42,6 +43,8 @@
 
 #include <util/generic/cast.h>
 
+#include <algorithm>
+
 namespace NYT::NTabletNode {
 
 using namespace NYTree;
@@ -57,10 +60,26 @@ using NChunkClient::NProto::TDataStatistics;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-static const size_t ReaderPoolSize = 16_KB;
-
 struct TOrderedDynamicStoreReaderPoolTag
 { };
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+TUnversionedValue* FindValueById(TMutableUnversionedValueRange row, ui16 id)
+{
+    auto it = std::lower_bound(
+        row.Begin(),
+        row.End(),
+        id,
+        [] (const TUnversionedValue& value, ui16 id) {
+            return value.Id < id;
+        });
+    return it != row.End() && it->Id == id ? &*it : nullptr;
+}
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -75,13 +94,15 @@ public:
         i64 upperRowIndex,
         TTimestamp timestamp,
         const std::optional<TColumnFilter>& optionalColumnFilter,
-        EInitialQueryKind initialQueryKind)
+        EInitialQueryKind initialQueryKind,
+        IMemoryUsageTrackerPtr memoryUsageTracker)
         : Store_(std::move(store))
         , TabletIndex_(tabletIndex)
         , LowerRowIndex_(lowerRowIndex)
         , UpperRowIndex_(upperRowIndex)
         , Timestamp_(timestamp)
         , InitialQueryKind_(initialQueryKind)
+        , MemoryUsageTracker_(std::move(memoryUsageTracker))
         , Logger(Store_->Logger)
         , OptionalColumnFilter_(optionalColumnFilter)
         , CurrentRowIndex_(std::max(lowerRowIndex, Store_->GetStartingRowIndex()))
@@ -100,8 +121,6 @@ public:
             OptionalColumnFilter_.emplace(std::move(columnFilterIndexes));
         }
 
-        Pool_ = std::make_unique<TChunkedMemoryPool>(TOrderedDynamicStoreReaderPoolTag(), ReaderPoolSize);
-
         PrepareBarrierFuture();
     }
 
@@ -111,7 +130,7 @@ public:
             case EState::Created:
                 if (BarrierFuture_) {
                     State_ = EState::WaitingForBarrier;
-                    YT_LOG_DEBUG("Started waiting for prepared transactions to commit");
+                    YT_TLOG_DEBUG("Started waiting for prepared transactions to commit");
                     return CreateEmptyUnversionedRowBatch();
                 }
                 State_ = EState::Reading;
@@ -120,8 +139,8 @@ public:
             case EState::WaitingForBarrier:
                 YT_VERIFY(BarrierFuture_.GetOrCrash().IsOK());
                 AdjustUpperRowIndex();
-                YT_LOG_DEBUG("Finished waiting for prepared transactions to commit (UpperRowIndex: %v)",
-                    UpperRowIndex_);
+                YT_TLOG_DEBUG("Finished waiting for prepared transactions to commit")
+                    .With("UpperRowIndex", UpperRowIndex_);
                 BarrierFuture_.Reset();
                 State_ = EState::Reading;
                 break;
@@ -133,6 +152,11 @@ public:
                 YT_ABORT();
         }
 
+        auto rowBuffer = New<TRowBuffer>(
+            TOrderedDynamicStoreReaderPoolTag(),
+            TChunkedMemoryPool::DefaultStartChunkSize,
+            MemoryUsageTracker_);
+
         std::vector<TUnversionedRow> rows;
         rows.reserve(options.MaxRowsPerRead);
 
@@ -141,9 +165,9 @@ public:
            std::ssize(rows) < options.MaxRowsPerRead &&
            dataWeight < options.MaxDataWeightPerRead)
         {
-            auto row = CaptureRow(Store_->GetRow(CurrentRowIndex_));
+            auto row = CaptureRow(Store_->GetRow(CurrentRowIndex_), rowBuffer);
             rows.push_back(row);
-            dataWeight += NTableClient::GetDataWeight(row);
+            dataWeight += NTableClient::GetDataWeightAfterHunkDecoding(row, Store_->Schema_);
             ++CurrentRowIndex_;
         }
         if (rows.empty()) {
@@ -152,7 +176,7 @@ public:
         RowCount_ += rows.size();
         DataWeight_ += dataWeight;
 
-        return CreateBatchFromUnversionedRows(MakeSharedRange(std::move(rows), MakeStrong(this)));
+        return CreateBatchFromUnversionedRows(MakeSharedRange(std::move(rows), std::move(rowBuffer), Store_));
     }
 
     TFuture<void> GetReadyEvent() const override
@@ -191,11 +215,11 @@ private:
     i64 UpperRowIndex_;
     const TTimestamp Timestamp_;
     const EInitialQueryKind InitialQueryKind_;
+    const IMemoryUsageTrackerPtr MemoryUsageTracker_;
 
     const NLogging::TLogger& Logger;
 
     std::optional<TColumnFilter> OptionalColumnFilter_;
-    std::unique_ptr<TChunkedMemoryPool> Pool_;
 
     enum class EState
     {
@@ -243,10 +267,10 @@ private:
             return;
         }
 
-        YT_LOG_DEBUG("Will wait for prepared transactions to commit (LowerRowIndex: %v, UpperRowIndex: %v, MaxUpperRowIndex: %v)",
-            LowerRowIndex_,
-            UpperRowIndex_,
-            maxUpperRowIndex);
+        YT_TLOG_DEBUG("Will wait for prepared transactions to commit")
+            .With("LowerRowIndex", LowerRowIndex_)
+            .With("UpperRowIndex", UpperRowIndex_)
+            .With("MaxUpperRowIndex", maxUpperRowIndex);
 
         auto tableProfiler = Store_->GetTablet()->GetTableProfiler();
         auto start = GetCpuInstant();
@@ -254,6 +278,7 @@ private:
         auto waitOnBlockedRowTimer = GetWaitOnBlockedRowTimer(tableProfiler, InitialQueryKind_);
 
         BarrierFuture_ = barrierFuture
+            .ToImmediatelyCancelable()
             .WithTimeout(Store_->Context_->GetTabletManagerConfig()->MaxBlockedRowWaitTime)
             .Apply(BIND([waitOnBlockedRowTimer, start] (const TError& error) {
                 if (error.GetCode() == NYT::EErrorCode::Timeout) {
@@ -266,18 +291,29 @@ private:
 
                 waitOnBlockedRowTimer.Record(CpuDurationToDuration(GetCpuInstant() - start));
             }));
-
     }
 
-    TUnversionedRow CaptureRow(TOrderedDynamicRow dynamicRow)
+    TUnversionedRow CaptureRow(TOrderedDynamicRow dynamicRow, const TRowBufferPtr& rowBuffer)
     {
         if (!OptionalColumnFilter_) {
             // For flushes and snapshots only.
-            return dynamicRow;
+            auto columnCount = Store_->Schema_->GetColumnCount();
+            if (static_cast<int>(dynamicRow.GetCount()) == columnCount) {
+                // Fast path, dense row is same as sparse.
+                return dynamicRow;
+            }
+            auto row = rowBuffer->AllocateUnversioned(columnCount);
+            for (int index = 0; index < columnCount; ++index) {
+                row[index] = MakeUnversionedSentinelValue(EValueType::Null, index);
+            }
+            for (const auto& srcValue : dynamicRow) {
+                row[srcValue.Id] = srcValue;
+            }
+            return row;
         }
 
         auto columnCount = std::ssize(OptionalColumnFilter_->GetIndexes());
-        auto row = TMutableUnversionedRow::Allocate(Pool_.get(), columnCount);
+        auto row = rowBuffer->AllocateUnversioned(columnCount);
         for (int index = 0; index < columnCount; ++index) {
             ui16 id = static_cast<ui16>(OptionalColumnFilter_->GetIndexes()[index]);
             auto& dstValue = row[index];
@@ -285,9 +321,11 @@ private:
                 dstValue = MakeUnversionedInt64Value(TabletIndex_, id);
             } else if (id == 1) {
                 dstValue = MakeUnversionedInt64Value(CurrentRowIndex_, id);
-            } else {
-                dstValue = dynamicRow[id - 2];
+            } else if (const auto* srcValue = FindValueById(dynamicRow.Elements(), id - 2)) {
+                dstValue = *srcValue;
                 dstValue.Id = id;
+            } else {
+                dstValue = MakeUnversionedSentinelValue(EValueType::Null, id);
             }
         }
         return row;
@@ -328,69 +366,107 @@ TOrderedDynamicStore::TOrderedDynamicStore(
 {
     AllocateCurrentSegment(InitialOrderedDynamicSegmentIndex);
 
-    YT_LOG_DEBUG("Ordered dynamic store created");
+    YT_TLOG_DEBUG("Ordered dynamic store created");
 }
 
 ISchemafulUnversionedReaderPtr TOrderedDynamicStore::CreateFlushReader()
 {
     YT_VERIFY(FlushRowCount_ != -1);
+
+    auto nodeMemoryUsageTracker = Tablet_->TryGetNodeMemoryUsageTracker();
+
     return DoCreateReader(
         -1,
         StartingRowIndex_,
         StartingRowIndex_ + FlushRowCount_,
         AsyncLastCommittedTimestamp,
         std::nullopt,
-        EInitialQueryKind::TabletBackground);
+        EInitialQueryKind::TabletBackground,
+        nodeMemoryUsageTracker
+            ? nodeMemoryUsageTracker->WithCategory(EMemoryCategory::TabletBackground)
+            : nullptr);
 }
 
 ISchemafulUnversionedReaderPtr TOrderedDynamicStore::CreateSnapshotReader()
 {
+    auto nodeMemoryUsageTracker = Tablet_->TryGetNodeMemoryUsageTracker();
+
     return DoCreateReader(
         -1,
         StartingRowIndex_,
         StartingRowIndex_ + GetRowCount(),
         AsyncLastCommittedTimestamp,
         std::nullopt,
-        EInitialQueryKind::TabletBackground);
+        EInitialQueryKind::TabletBackground,
+        nodeMemoryUsageTracker
+            ? nodeMemoryUsageTracker->WithCategory(EMemoryCategory::TabletBackground)
+            : nullptr);
 }
 
-TOrderedDynamicRow TOrderedDynamicStore::WriteRow(
+void TOrderedDynamicStore::WriteRow(
     TUnversionedRow row,
     TWriteContext* context)
 {
     YT_ASSERT(context->Phase == EWritePhase::Commit);
 
-    int columnCount = Schema_->GetColumnCount();
-    auto dynamicRow = RowBuffer_->AllocateUnversioned(columnCount);
-
-    for (int index = 0; index < columnCount; ++index) {
-        dynamicRow[index] = MakeUnversionedSentinelValue(EValueType::Null, index);
-    }
-
+    bool hasTimestampColumn = false;
+    bool hasCumulativeDataWeightColumn = false;
+    int sparseRowSize = 0;
     for (const auto& srcValue : row) {
-        auto& dstValue = dynamicRow[srcValue.Id];
-        dstValue = RowBuffer_->CaptureValue(srcValue);
+        if (srcValue.Type != EValueType::Null) {
+            ++sparseRowSize;
+            if (srcValue.Id == TimestampColumnId_) {
+                hasTimestampColumn = true;
+            }
+            if (srcValue.Id == CumulativeDataWeightColumnId_) {
+                hasCumulativeDataWeightColumn = true;
+            }
+        }
     }
 
-    bool versionedWrite = TimestampColumnId_ && dynamicRow[*TimestampColumnId_].Type != EValueType::Null;
+    sparseRowSize += (!hasTimestampColumn && TimestampColumnId_) ? 1 : 0;
+    sparseRowSize += (!hasCumulativeDataWeightColumn && CumulativeDataWeightColumnId_) ? 1 : 0;
 
-    if (TimestampColumnId_ && !versionedWrite) {
-        dynamicRow[*TimestampColumnId_] = MakeUnversionedUint64Value(context->CommitTimestamp, *TimestampColumnId_);
+    auto dynamicRow = RowBuffer_->AllocateUnversioned(sparseRowSize);
+    int index = 0;
+    for (const auto& srcValue : row) {
+        if (srcValue.Type != EValueType::Null) {
+            dynamicRow[index++] = RowBuffer_->CaptureValue(srcValue);
+        }
+    }
+
+    if (TimestampColumnId_ && !hasTimestampColumn) {
+        dynamicRow[index++] = MakeUnversionedUint64Value(context->CommitTimestamp.Underlying(), *TimestampColumnId_);
+    }
+    if (CumulativeDataWeightColumnId_ && !hasCumulativeDataWeightColumn) {
+        dynamicRow[index++] = MakeUnversionedInt64Value(0, *CumulativeDataWeightColumnId_);
+    }
+
+    std::sort(
+        dynamicRow.begin(),
+        dynamicRow.end(),
+        [] (const TUnversionedValue& lhs, const TUnversionedValue& rhs) {
+            return lhs.Id < rhs.Id;
+        });
+
+    i64 dataWeight;
+    // COMPAT(akozhikhov)
+    if (auto context = TryGetCurrentMutationContext();
+        context && static_cast<ETabletReign>(context->Request().Reign) < ETabletReign::NewHunkDataWeightComputation)
+    {
+        dataWeight = static_cast<i64>(NTableClient::GetDataWeight(dynamicRow));
+    } else {
+        dataWeight = NTableClient::GetDataWeightAfterHunkDecoding(dynamicRow, Schema_);
     }
 
     // NB: Includes the weight of the $timestamp column if it exists.
     // NB: Be sure to place writes of all additional columns before this line.
-    auto dataWeight = static_cast<i64>(NTableClient::GetDataWeight(dynamicRow));
     if (CumulativeDataWeightColumnId_) {
-        if (dynamicRow[*CumulativeDataWeightColumnId_].Type == EValueType::Null) {
-            // Account for the $cumulative_data_weight column we are adding.
-            dataWeight +=
-                static_cast<i64>(NTableClient::GetDataWeight(EValueType::Uint64)) -
-                static_cast<i64>(NTableClient::GetDataWeight(EValueType::Null));
-        }
+        auto* cumulativeDataWeightValue = FindValueById(dynamicRow.Elements(), *CumulativeDataWeightColumnId_);
+        YT_ASSERT(cumulativeDataWeightValue);
 
         GetTablet()->IncreaseCumulativeDataWeight(dataWeight);
-        dynamicRow[*CumulativeDataWeightColumnId_] = MakeUnversionedInt64Value(
+        *cumulativeDataWeightValue = MakeUnversionedInt64Value(
             GetTablet()->GetCumulativeDataWeight(),
             *CumulativeDataWeightColumnId_);
     }
@@ -403,17 +479,15 @@ TOrderedDynamicRow TOrderedDynamicStore::WriteRow(
     PerformanceCounters_->DynamicRowWriteDataWeight.Counter.fetch_add(dataWeight, std::memory_order::relaxed);
     ++context->RowCount;
     context->DataWeight += dataWeight;
-
-    return dynamicRow;
 }
 
 void TOrderedDynamicStore::LockHunkStores(const THunkChunksInfo& hunkChunksInfo)
 {
     const auto& hunkLockManager = Tablet_->GetHunkLockManager();
     for (const auto& [hunkStoreId, hunkStoreRef] : hunkChunksInfo.HunkChunkRefs) {
-        YT_LOG_DEBUG("Referencing hunk store during write row (HunkStoreId: %v, RefCount: %v)",
-            hunkStoreId,
-            hunkStoreRef.HunkCount);
+        YT_TLOG_DEBUG("Referencing hunk store during write row")
+            .With("HunkStoreId", hunkStoreId)
+            .With("RefCount", hunkStoreRef.HunkCount);
         YT_VERIFY(hunkLockManager->GetPersistentLockCount(hunkStoreId) > 0);
         auto [it, inserted] = HunkStoreRefs_.emplace(hunkStoreId, hunkStoreRef);
         if (!inserted) {
@@ -514,7 +588,7 @@ TCallback<void(TSaveContext&)> TOrderedDynamicStore::AsyncSave()
     auto nodeMemoryUsageTracker = Tablet_->TryGetNodeMemoryUsageTracker();
 
     return BIND([=, this, this_ = MakeStrong(this)] (TSaveContext& context) {
-        YT_LOG_DEBUG("Store snapshot serialization started");
+        YT_TLOG_DEBUG("Store snapshot serialization started");
 
         auto chunkWriter = New<TMemoryWriter>();
 
@@ -542,12 +616,12 @@ TCallback<void(TSaveContext&)> TOrderedDynamicStore::AsyncSave()
             /*writeBlocksOptions*/ {},
             /*dataSink*/ std::nullopt);
 
-        YT_LOG_DEBUG("Serializing store snapshot");
+        YT_TLOG_DEBUG("Serializing store snapshot");
 
         i64 rowCount = 0;
         while (auto batch = tableReader->Read()) {
             if (batch->IsEmpty()) {
-                YT_LOG_DEBUG("Waiting for table reader");
+                YT_TLOG_DEBUG("Waiting for table reader");
                 WaitFor(tableReader->GetReadyEvent())
                     .ThrowOnError();
                 continue;
@@ -556,7 +630,7 @@ TCallback<void(TSaveContext&)> TOrderedDynamicStore::AsyncSave()
             auto rows = batch->MaterializeRows();
             rowCount += rows.size();
             if (!tableWriter->Write(rows)) {
-                YT_LOG_DEBUG("Waiting for table writer");
+                YT_TLOG_DEBUG("Waiting for table writer");
                 WaitFor(tableWriter->GetReadyEvent())
                     .ThrowOnError();
             }
@@ -571,20 +645,20 @@ TCallback<void(TSaveContext&)> TOrderedDynamicStore::AsyncSave()
         Save(context, true);
 
         // NB: This also closes chunkWriter.
-        YT_LOG_DEBUG("Closing table writer");
+        YT_TLOG_DEBUG("Closing table writer");
         WaitFor(tableWriter->Close())
             .ThrowOnError();
 
         Save(context, *chunkWriter->GetChunkMeta());
 
         auto blocks = TBlock::Unwrap(chunkWriter->GetBlocks());
-        YT_LOG_DEBUG("Writing store blocks (RowCount: %v, BlockCount: %v)",
-            rowCount,
-            blocks.size());
+        YT_TLOG_DEBUG("Writing store blocks")
+            .With("RowCount", rowCount)
+            .With("BlockCount", blocks.size());
 
         Save(context, blocks);
 
-        YT_LOG_DEBUG("Store snapshot serialization complete");
+        YT_TLOG_DEBUG("Store snapshot serialization complete");
     });
 }
 
@@ -674,7 +748,8 @@ ISchemafulUnversionedReaderPtr TOrderedDynamicStore::CreateReader(
             upperRowIndex,
             timestamp,
             columnFilter,
-            chunkReadOptions.InitialQueryKind),
+            chunkReadOptions.InitialQueryKind,
+            chunkReadOptions.MemoryUsageTracker),
         PerformanceCounters_,
         NTableClient::EDataSource::DynamicStore,
         chunkReadOptions.InitialQueryKind);
@@ -694,12 +769,10 @@ void TOrderedDynamicStore::OnSetRemoved()
     for (const auto& [hunkStoreId, hunkStoreRef] : HunkStoreRefs_) {
         hunkLockManager->IncrementPersistentLockCount(hunkStoreId, -1);
 
-        YT_LOG_DEBUG(
-            "Unreferencing hunk store before death "
-            "(HunkStoreId: %v, PersistentLockCount: %v, TotalLockCount: %v)",
-            hunkStoreId,
-            hunkLockManager->GetPersistentLockCount(hunkStoreId),
-            hunkLockManager->GetTotalLockCount(hunkStoreId));
+        YT_TLOG_DEBUG("Unreferencing hunk store before death")
+            .With("HunkStoreId", hunkStoreId)
+            .With("PersistentLockCount", hunkLockManager->GetPersistentLockCount(hunkStoreId))
+            .With("TotalLockCount", hunkLockManager->GetTotalLockCount(hunkStoreId));
     }
 
     HunkStoreRefs_.clear();
@@ -731,7 +804,25 @@ void TOrderedDynamicStore::CommitRow(TOrderedDynamicRow row)
 
 void TOrderedDynamicStore::LoadRow(TUnversionedRow row)
 {
-    CommitRow(RowBuffer_->CaptureRow(row, true));
+    std::vector<TUnversionedValue> values;
+    values.reserve(row.GetCount());
+    for (const auto& srcValue : row) {
+        if (srcValue.Type != EValueType::Null) {
+            values.push_back(srcValue);
+        }
+    }
+    std::sort(
+        values.begin(),
+        values.end(),
+        [] (const TUnversionedValue& lhs, const TUnversionedValue& rhs) {
+            return lhs.Id < rhs.Id;
+        });
+
+    auto dynamicRow = RowBuffer_->AllocateUnversioned(values.size());
+    for (int index = 0; index < std::ssize(values); ++index) {
+        dynamicRow[index] = RowBuffer_->CaptureValue(values[index]);
+    }
+    CommitRow(dynamicRow);
 }
 
 ISchemafulUnversionedReaderPtr TOrderedDynamicStore::DoCreateReader(
@@ -740,7 +831,8 @@ ISchemafulUnversionedReaderPtr TOrderedDynamicStore::DoCreateReader(
     i64 upperRowIndex,
     TTimestamp timestamp,
     const std::optional<TColumnFilter>& optionalColumnFilter,
-    EInitialQueryKind initialQueryKind)
+    EInitialQueryKind initialQueryKind,
+    IMemoryUsageTrackerPtr memoryUsageTracker)
 {
     return New<TReader>(
         this,
@@ -749,7 +841,8 @@ ISchemafulUnversionedReaderPtr TOrderedDynamicStore::DoCreateReader(
         upperRowIndex,
         timestamp,
         optionalColumnFilter,
-        initialQueryKind);
+        initialQueryKind,
+        std::move(memoryUsageTracker));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

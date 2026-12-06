@@ -31,6 +31,7 @@
 
 #include <yt/yt/core/logging/log.h>
 
+#include <yt/yt/core/rpc/response_keeper.h>
 #include <yt/yt/core/rpc/roaming_channel.h>
 
 #include <yt/yt/core/ytree/convert.h>
@@ -64,19 +65,15 @@ namespace NDetail {
 
 constexpr int MaxAccessControlObjectsPerQuery = 10;
 
-// Path to access control object namespace for QT.
-const NYPath::TYPath QueriesAcoNamespacePath = "//sys/access_control_object_namespaces/queries";
-
 static const TYsonString EmptyMap = TYsonString(TString("{}"));
-static const TString CompressedEmptyMap = Compress(EmptyMap.ToString(), MaxDyntableStringSize);
 
 //! Lookup one of query tracker state tables by query id.
 template <class TRecordDescriptor>
 TFuture<typename TRecordDescriptor::TRecordPartial> LookupQueryTrackerRecord(
     TQueryId queryId,
     const IClientPtr& client,
-    const TString& tablePath,
-    const TString& tableKind,
+    const NYPath::TYPath& tablePath,
+    const std::string& tableKind,
     const std::optional<std::vector<std::string>>& lookupKeys,
     TTimestamp timestamp)
 {
@@ -114,46 +111,24 @@ TFuture<typename TRecordDescriptor::TRecordPartial> LookupQueryTrackerRecord(
     return asyncRecord;
 };
 
-ESecurityAction CheckAccessControl(
+ESecurityAction CheckQueryAccessControl(
     const std::string& user,
     const std::optional<TYsonString>& accessControlObjects,
     const std::string& queryAuthor,
     const IClientPtr& client,
-    EPermission permission)
+    EPermission permission,
+    const std::optional<std::string>& adminsGroup)
 {
     if (user == queryAuthor) {
         return ESecurityAction::Allow;
     }
 
-    auto userSubjects = GetUserSubjects(user, client);
-    if (userSubjects.contains(NSecurityClient::SuperusersGroupName)) {
-        return NSecurityClient::ESecurityAction::Allow;
-    }
-
-    auto accessControlObjectList = ConvertTo<std::optional<std::vector<TString>>>(accessControlObjects);
-    if (!accessControlObjectList) {
-        return NSecurityClient::ESecurityAction::Deny;
-    }
-
-    TCheckPermissionOptions checkPermissionOptions;
-    checkPermissionOptions.ReadFrom = EMasterChannelKind::Cache;
-    checkPermissionOptions.SuccessStalenessBound = TDuration::Minutes(1);
-    for (const auto& accessControlObject : *accessControlObjectList) {
-        auto path = Format(
-            "%v/%v/principal",
-            QueriesAcoNamespacePath,
-            NYPath::ToYPathLiteral(accessControlObject));
-
-        auto securityAction = WaitFor(client->CheckPermission(user, path, permission, checkPermissionOptions))
-            .ValueOrThrow()
-            .Action;
-
-        if (securityAction == NSecurityClient::ESecurityAction::Allow) {
-            return NSecurityClient::ESecurityAction::Allow;
-        }
-    }
-
-    return NSecurityClient::ESecurityAction::Deny;
+    return CheckAccessControl(
+        user,
+        accessControlObjects,
+        client,
+        permission,
+        adminsGroup);
 }
 
 void ThrowAccessDeniedException(
@@ -167,20 +142,33 @@ void ThrowAccessDeniedException(
         "Access denied to query %v due to missing %Qv permission",
         queryId,
         permission)
-        << TErrorAttribute("user", user)
-        << TErrorAttribute("access_control_objects", accessControlObjects)
-        << TErrorAttribute("query_author", queryAuthor);
+        .With("user", user)
+        .With("access_control_objects", accessControlObjects)
+        .With("query_author", queryAuthor);
 }
 
 //! Lookup a query in active_queries and finished_queries tables by query id.
 TQuery LookupQuery(
     TQueryId queryId,
     const IClientPtr& client,
-    const TString& root,
-    const std::optional<std::vector<std::string>>& lookupKeys,
+    const NYPath::TYPath& root,
+    std::optional<std::vector<std::string>> lookupKeys,
     TTimestamp timestamp,
-    const TLogger& logger)
+    const TLogger& logger,
+    const IMapNodePtr& progressOptions = nullptr)
 {
+    bool progressRequested = !lookupKeys ||
+        std::find(lookupKeys->begin(), lookupKeys->end(), "progress") != lookupKeys->end();
+    bool clearEngine = false;
+
+    if (progressRequested &&
+        lookupKeys &&
+        std::find(lookupKeys->begin(), lookupKeys->end(), "engine") == lookupKeys->end())
+    {
+        lookupKeys->emplace_back("engine");
+        clearEngine = true;
+    }
+
     auto asyncActiveRecord = LookupQueryTrackerRecord<TActiveQueryDescriptor>(
         queryId,
         client,
@@ -201,33 +189,61 @@ TQuery LookupQuery(
         THROW_ERROR_EXCEPTION(NQueryTrackerClient::EErrorCode::QueryNotFound,
             "Query %v is not found neither in active nor in finished query tables",
             queryId)
-            << error;
+            .With(error);
     }
     bool isActive = asyncActiveRecord.IsSet() && asyncActiveRecord.GetOrCrash().IsOK();
     bool isFinished = asyncFinishedRecord.IsSet() && asyncFinishedRecord.GetOrCrash().IsOK();
     YT_VERIFY(isActive || isFinished);
     if (isActive && isFinished) {
         const auto& Logger = logger;
-        YT_LOG_ALERT(
-            "Query is found in both active and finished query tables "
-            "(QueryId: %v, Timestamp: %v)",
-            queryId,
-            timestamp);
+        YT_TLOG_ALERT("Query is found in both active and finished query tables")
+            .With("QueryId", queryId)
+            .With("Timestamp", timestamp);
     }
+
+    TQuery query;
     if (isActive) {
-        return PartialRecordToQuery(asyncActiveRecord.GetOrCrash().Value());
+        query = PartialRecordToQuery(asyncActiveRecord.GetOrCrash().Value());
     } else {
-        return PartialRecordToQuery(asyncFinishedRecord.GetOrCrash().Value());
+        query = PartialRecordToQuery(asyncFinishedRecord.GetOrCrash().Value());
     }
+
+    {
+        if (progressRequested &&
+            query.Progress == EmptyMap &&
+            query.Engine && *query.Engine == EQueryEngine::Yql)
+        {
+            auto getYqlProgressFromParts = isActive
+                ? GetYqlProgressFromParts<true>
+                : GetYqlProgressFromParts<false>;
+            query.Progress = getYqlProgressFromParts(
+                queryId,
+                client,
+                root,
+                timestamp,
+                progressOptions);
+        } else if (progressRequested && progressOptions && progressOptions->GetChildCount() > 0) {
+            THROW_ERROR_EXCEPTION(
+                "Query %v stores progress in compact form; progress_options are not supported for it",
+                queryId);
+        }
+    }
+
+    if (clearEngine) {
+        query.Engine.reset();
+    }
+
+    return query;
 }
 
 void ValidateQueryPermissions(
     TQueryId queryId,
-    const TString& root,
+    const NYPath::TYPath& root,
     TTimestamp timestamp,
     const std::string& user,
     const IClientPtr& client,
     EPermission permission,
+    const std::optional<std::string>& adminsGroup,
     const TLogger& logger)
 {
     static const std::vector<std::string> lookupKeys{
@@ -235,7 +251,15 @@ void ValidateQueryPermissions(
         "access_control_objects",
     };
     auto query = LookupQuery(queryId, client, root, lookupKeys, timestamp, logger);
-    if (CheckAccessControl(user, query.AccessControlObjects, *query.User, client, permission) == ESecurityAction::Deny) {
+    auto securityAction = CheckQueryAccessControl(
+        user,
+        query.AccessControlObjects,
+        *query.User,
+        client,
+        permission,
+        adminsGroup);
+
+    if (securityAction == ESecurityAction::Deny) {
         ThrowAccessDeniedException(queryId, permission, user, query.AccessControlObjects, *query.User);
     }
 }
@@ -252,7 +276,7 @@ void VerifyAllAccessControlObjectsExist(const std::vector<std::string>& accessCo
             .Apply(BIND([accessControlObject] (const TErrorOr<bool>& rspOrError) {
                 if (!rspOrError.IsOK()) {
                     THROW_ERROR_EXCEPTION("Failed to check whether access control object %Qv exists", accessControlObject)
-                        << rspOrError;
+                        .With(rspOrError);
                 }
 
                 if (!rspOrError.Value()) {
@@ -267,6 +291,65 @@ void VerifyAllAccessControlObjectsExist(const std::vector<std::string>& accessCo
 
     WaitFor(AllSucceeded(futures))
         .ThrowOnError();
+}
+
+TColumnFilter GetQueryResultColumnFilter(bool rawResult)
+{
+    const auto& idMapping = TFinishedQueryResultDescriptor::Get()->GetIdMapping();
+    if (rawResult) {
+        return {
+            idMapping.QueryId,
+            idMapping.Index,
+            idMapping.IsRawTruncated,
+        };
+    }
+
+    return {
+        idMapping.QueryId,
+        idMapping.Index,
+        idMapping.Schema,
+        idMapping.Error,
+        idMapping.IsTruncated,
+        idMapping.FullResult,
+        idMapping.DataStatistics,
+    };
+}
+
+TColumnFilter ReadQueryResultColumnFilter(bool rawResult)
+{
+    const auto& idMapping = TFinishedQueryResultDescriptor::Get()->GetIdMapping();
+    if (rawResult) {
+        return {
+            idMapping.QueryId,
+            idMapping.Index,
+            idMapping.RawResult,
+        };
+    }
+
+    return {
+        idMapping.QueryId,
+        idMapping.Index,
+        idMapping.Error,
+        idMapping.Schema,
+        idMapping.Rowset,
+    };
+}
+
+TTableSchemaPtr CreateRawResultSchema()
+{
+    return New<TTableSchema>(std::vector{
+        TColumnSchema("raw_result", OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::Any))),
+    });
+}
+
+IUnversionedRowsetPtr CreateRawResultRowset(const std::string& rawResult)
+{
+    auto rowBuffer = New<TRowBuffer>();
+    auto row = rowBuffer->AllocateUnversioned(1);
+    row[0] = rowBuffer->CaptureValue(MakeUnversionedAnyValue(rawResult));
+    return CreateRowset(
+        CreateRawResultSchema(),
+        MakeSharedRange(std::vector<TUnversionedRow>{row}, rowBuffer));
 }
 
 IUnversionedRowsetPtr FilterRowsetColumns(IUnversionedRowsetPtr rowset, std::vector<std::string> columns)
@@ -326,6 +409,38 @@ std::optional<std::vector<std::string>> ValidateAccessControlObjects(
     return accessControlObjects;
 }
 
+TQueryId FindQueryStartedByMutation(
+    const IClientPtr& client,
+    const TYPath& root,
+    const std::string& user,
+    const TStartQueryOptions& options,
+    TTimestamp timestamp)
+{
+    auto rowBuffer = New<TRowBuffer>();
+    TLookupRowsOptions lookupOptions;
+    lookupOptions.Timestamp = timestamp;
+    lookupOptions.KeepMissingRows = true;
+    std::vector keys{
+        TQueryByUserAndMutationIdKey{.User = user, .MutationId = options.MutationId}.ToKey(rowBuffer),
+    };
+    auto asyncLookupResult = client->LookupRows(
+        root + "/queries_by_user_and_mutation_id",
+        TQueryByUserAndMutationIdDescriptor::Get()->GetNameTable(),
+        MakeSharedRange(std::move(keys), rowBuffer),
+        lookupOptions);
+    auto rowset = WaitFor(asyncLookupResult)
+        .ValueOrThrow()
+        .Rowset;
+    auto optionalRecords = ToOptionalRecords<TQueryByUserAndMutationId>(rowset);
+    YT_VERIFY(optionalRecords.size() == 1);
+    if (!optionalRecords[0]) {
+        return {};
+    }
+
+    NRpc::ValidateRetry(options.MutationId, options.Retry);
+    return optionalRecords[0]->QueryId;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NDetail
@@ -337,65 +452,95 @@ using namespace NDetail;
 TQueryTrackerProxy::TQueryTrackerProxy(
     IClientPtr stateClient,
     TYPath stateRoot,
-    TQueryTrackerProxyConfigPtr config,
+    TQueryTrackerDynamicConfigPtr config,
     std::unordered_map<EQueryEngine, IProxyEngineProviderPtr> engineProviders,
-    int expectedTablesVersion)
+    int expectedTablesVersion,
+    std::optional<std::string> adminsGroup)
     : StateClient_(std::move(stateClient))
     , StateRoot_(std::move(stateRoot))
-    , ProxyConfig_(std::move(config))
+    , AdminsGroup_(std::move(adminsGroup))
+    , DynamicConfig_(std::move(config))
     , EngineProviders_(std::move(engineProviders))
     , ExpectedTablesVersion_(expectedTablesVersion)
-    , TimeBasedIndex_(CreateTimeBasedIndex(StateClient_, StateRoot_))
-    , TokenBasedIndex_(CreateTokenBasedIndex(StateClient_, StateRoot_))
+    , TimeBasedIndex_(CreateTimeBasedIndex(StateClient_, StateRoot_, AdminsGroup_))
+    , TokenBasedIndex_(CreateTokenBasedIndex(StateClient_, StateRoot_, AdminsGroup_))
 { }
 
-void TQueryTrackerProxy::Reconfigure(
-    const TQueryTrackerProxyConfigPtr& config,
-    const TDuration notIndexedQueriesTTL)
+void TQueryTrackerProxy::Reconfigure(const TQueryTrackerDynamicConfigPtr& config)
 {
-    ProxyConfig_ = config;
-    NotIndexedQueriesTTL_ = notIndexedQueriesTTL;
+    DynamicConfig_ = config;
 }
 
-void TQueryTrackerProxy::StartQuery(
+TQueryId TQueryTrackerProxy::StartQuery(
     const TQueryId queryId,
     const EQueryEngine engine,
-    const TString& query,
+    const std::string& query,
     const TStartQueryOptions& options,
     const std::string& user)
 {
-    if (ssize(options.Files) > ProxyConfig_->MaxQueryFileCount) {
+    if (ssize(options.Files) > DynamicConfig_->ProxyConfig->MaxQueryFileCount) {
         THROW_ERROR_EXCEPTION("Too many files: limit is %v, actual count is %v",
-            ProxyConfig_->MaxQueryFileCount,
+            DynamicConfig_->ProxyConfig->MaxQueryFileCount,
             options.Files.size());
     }
     for (const auto& file : options.Files) {
-        if (ssize(file->Name) > ProxyConfig_->MaxQueryFileNameSizeBytes) {
+        if (ssize(file->Name) > DynamicConfig_->ProxyConfig->MaxQueryFileNameSizeBytes) {
             THROW_ERROR_EXCEPTION("Too large file %v name: limit is %v, actual size is %v",
                 file->Name,
-                ProxyConfig_->MaxQueryFileNameSizeBytes,
+                DynamicConfig_->ProxyConfig->MaxQueryFileNameSizeBytes,
                 file->Name.size());
         }
-        if (ssize(file->Content) > ProxyConfig_->MaxQueryFileContentSizeBytes) {
+        if (ssize(file->Content) > DynamicConfig_->ProxyConfig->MaxQueryFileContentSizeBytes) {
             THROW_ERROR_EXCEPTION("Too large file %v content: limit is %v, actual size is %v",
                 file->Name,
-                ProxyConfig_->MaxQueryFileContentSizeBytes,
+                DynamicConfig_->ProxyConfig->MaxQueryFileContentSizeBytes,
                 file->Content.size());
         }
     }
 
-    auto isIndexed = options.Settings ? options.Settings->AsMap()->GetChildValueOrDefault("is_indexed", true) : true;
+    bool isIndexed = true;
+    if (options.Settings) {
+        isIndexed = options.Settings->AsMap()->GetChildValueOrDefault("is_indexed", true);
+        options.Settings->AsMap()->RemoveChild("is_indexed");
+    }
 
-    YT_LOG_DEBUG("Starting query (QueryId: %v, Draft: %v, IsIndexed: %v)",
-        queryId,
-        options.Draft,
-        isIndexed);
+    YT_TLOG_DEBUG("Starting query")
+        .With("QueryId", queryId)
+        .With("MutationId", options.MutationId)
+        .With("Draft", options.Draft)
+        .With("IsIndexed", isIndexed);
 
     auto rowBuffer = New<TRowBuffer>();
     auto transaction = WaitFor(StateClient_->StartTransaction(ETransactionType::Tablet, {}))
         .ValueOrThrow();
 
+    if (options.MutationId) {
+        if (auto startedQueryId = FindQueryStartedByMutation(StateClient_, StateRoot_, user, options, transaction->GetStartTimestamp())) {
+            YT_TLOG_DEBUG("Query is already started by this mutation")
+                .With("QueryId", startedQueryId)
+                .With("MutationId", options.MutationId);
+            return startedQueryId;
+        }
+
+        TQueryByUserAndMutationIdPartial mutationRecord{
+            .Key = {.User = user, .MutationId = options.MutationId},
+            .QueryId = queryId,
+            .Ttl = DynamicConfig_->ProxyConfig->QueriesByMutationIdTtl.MilliSeconds(),
+        };
+        std::vector mutationRows{
+            mutationRecord.ToUnversionedRow(rowBuffer, TQueryByUserAndMutationIdDescriptor::Get()->GetPartialIdMapping()),
+        };
+        transaction->WriteRows(
+            StateRoot_ + "/queries_by_user_and_mutation_id",
+            TQueryByUserAndMutationIdDescriptor::Get()->GetNameTable(),
+            MakeSharedRange(std::move(mutationRows), rowBuffer));
+    }
+
     auto accessControlObjects = ValidateAccessControlObjects(options.AccessControlObject, options.AccessControlObjects).value_or(std::vector<std::string>{});
+    std::optional<THashSet<std::string>> userSubjects;
+    if (!accessControlObjects.empty()) {
+        userSubjects = GetUserSubjectsOrThrow(user, StateClient_);
+    }
     VerifyAllAccessControlObjectsExist(accessControlObjects, StateClient_);
 
     auto annotations = options.Annotations ? ConvertToYsonString(options.Annotations) : EmptyMap;
@@ -409,12 +554,16 @@ void TQueryTrackerProxy::StartQuery(
     if (options.Annotations) {
         auto annotationsMap = options.Annotations->AsMap();
         if (annotationsMap->GetChildValueOrDefault("is_tutorial", false)) {
-            if (!GetUserSubjects(user, StateClient_).contains(SuperusersGroupName)) {
-                YT_LOG_DEBUG("Attempt to create a tutorial failed. User is not a superuser (User: %v)", user);
-                THROW_ERROR_EXCEPTION("Non-superusers can't create tutorial queries. To create one contact your cluster administrator.");
+            if (!userSubjects) {
+                userSubjects = TryGetUserSubjects(user, StateClient_);
+            }
+            if (!userSubjects || !HasQueryTrackerAdminAccess(*userSubjects, AdminsGroup_)) {
+                YT_TLOG_DEBUG("Attempt to create a tutorial failed; user has no Query Tracker admin access")
+                    .With("User", user);
+                THROW_ERROR_EXCEPTION("Users without Query Tracker admin access cannot create tutorial queries. To create one contact your cluster administrator");
             }
             if (!options.Draft) {
-                THROW_ERROR_EXCEPTION("Tutorials should be in draft state.");
+                THROW_ERROR_EXCEPTION("Tutorials should be in draft state");
             }
 
             isTutorial = true;
@@ -422,7 +571,7 @@ void TQueryTrackerProxy::StartQuery(
     }
 
     if (options.Draft) {
-        TString filterFactors;
+        std::string filterFactors;
         {
             static_assert(TFinishedQueryDescriptor::FieldCount == 19);
             TFinishedQueryPartial newRecord{
@@ -442,7 +591,9 @@ void TQueryTrackerProxy::StartQuery(
                 .IsTutorial = isTutorial,
             };
             if (!isIndexed) {
-                newRecord.TTL = NotIndexedQueriesTTL_.MilliSeconds();
+                if (auto ttl = GetConfigByEngine(DynamicConfig_, engine)->NotIndexedQueriesTtl) {
+                    newRecord.Ttl = ttl->MilliSeconds();
+                }
             }
 
             filterFactors = GetFilterFactors(newRecord);
@@ -505,8 +656,15 @@ void TQueryTrackerProxy::StartQuery(
         .Force2PC = true,
     };
 
-    WaitFor(transaction->Commit(commitOptions))
-        .ThrowOnError();
+    auto commitError = WaitFor(transaction->Commit(commitOptions));
+    if (options.MutationId && commitError.FindMatching(NTabletClient::EErrorCode::TransactionLockConflict)) {
+        if (auto startedQueryId = FindQueryStartedByMutation(StateClient_, StateRoot_, user, options, SyncLastCommittedTimestamp)) {
+            return startedQueryId;
+        }
+    }
+    commitError.ThrowOnError();
+
+    return queryId;
 }
 
 void TQueryTrackerProxy::AbortQuery(
@@ -532,9 +690,19 @@ void TQueryTrackerProxy::AbortQuery(
     auto transaction = WaitFor(StateClient_->StartTransaction(ETransactionType::Tablet, {}))
         .ValueOrThrow();
 
-    ValidateQueryPermissions(queryId, StateRoot_, transaction->GetStartTimestamp(), user, StateClient_, EPermission::Administer, Logger);
+    ValidateQueryPermissions(
+        queryId,
+        StateRoot_,
+        transaction->GetStartTimestamp(),
+        user,
+        StateClient_,
+        EPermission::Administer,
+        AdminsGroup_,
+        Logger);
 
-    YT_LOG_DEBUG("Aborting query (QueryId: %v, AbortMessage: %v)", queryId, options.AbortMessage);
+    YT_TLOG_DEBUG("Aborting query")
+        .With("QueryId", queryId)
+        .With("AbortMessage", options.AbortMessage);
 
     TActiveQuery record;
     {
@@ -581,7 +749,7 @@ void TQueryTrackerProxy::AbortQuery(
         if (error.FindMatching(NTabletClient::EErrorCode::TransactionLockConflict)) {
             // TODO(max42): retry such errors automatically?
             THROW_ERROR_EXCEPTION("Cannot abort query because its state is being changed at the moment; please try again")
-                << error;
+                .With(error);
         }
         THROW_ERROR error;
     }
@@ -604,20 +772,33 @@ void TQueryTrackerProxy::AbortQuery(
 TQueryResult TQueryTrackerProxy::GetQueryResult(
     const TQueryId queryId,
     const i64 resultIndex,
+    const TGetQueryResultOptions& options,
     const std::string& user)
 {
     auto timestamp = WaitFor(StateClient_->GetTimestampProvider()->GenerateTimestamps())
         .ValueOrThrow();
 
-    YT_LOG_DEBUG("Getting query result (QueryId: %v, ResultIndex: %v)", queryId, resultIndex);
+    YT_TLOG_DEBUG("Getting query result")
+        .With("QueryId", queryId)
+        .With("ResultIndex", resultIndex)
+        .With("RawResult", options.RawResult);
 
     TQueryResult queryResult;
     {
         auto rowBuffer = New<TRowBuffer>();
-        TLookupRowsOptions options;
-        options.KeepMissingRows = true;
+        TLookupRowsOptions lookupOptions;
+        lookupOptions.KeepMissingRows = true;
+        lookupOptions.ColumnFilter = GetQueryResultColumnFilter(options.RawResult);
 
-        ValidateQueryPermissions(queryId, StateRoot_, timestamp, user, StateClient_, EPermission::Read, Logger);
+        ValidateQueryPermissions(
+            queryId,
+            StateRoot_,
+            timestamp,
+            user,
+            StateClient_,
+            EPermission::Read,
+            AdminsGroup_,
+            Logger);
 
         TFinishedQueryResultKey key{.QueryId = queryId, .Index = resultIndex};
         std::vector keys{
@@ -627,7 +808,7 @@ TQueryResult TQueryTrackerProxy::GetQueryResult(
             StateRoot_ + "/finished_query_results",
             TFinishedQueryResultDescriptor::Get()->GetNameTable(),
             MakeSharedRange(std::move(keys), rowBuffer),
-            options);
+            lookupOptions);
         auto rowset = WaitFor(asyncLookupResult)
             .ValueOrThrow()
             .Rowset;
@@ -644,6 +825,11 @@ TQueryResult TQueryTrackerProxy::GetQueryResult(
 
         queryResult.Id = queryId;
         queryResult.ResultIndex = resultIndex;
+        if (options.RawResult) {
+            queryResult.IsTruncated = record.IsRawTruncated;
+            queryResult.Schema = CreateRawResultSchema();
+            return queryResult;
+        }
         auto schemaNode = record.Schema ? ConvertToNode(*record.Schema) : nullptr;
         queryResult.Schema = schemaNode && schemaNode->GetType() == ENodeType::List ? ConvertTo<TTableSchemaPtr>(schemaNode) : nullptr;
         queryResult.Error = record.Error;
@@ -661,24 +847,33 @@ IUnversionedRowsetPtr TQueryTrackerProxy::ReadQueryResult(
     const TReadQueryResultOptions& options,
     const std::string& user)
 {
-    YT_LOG_DEBUG(
-        "Reading query result (QueryId: %v, ResultIndex: %v, LowerRowIndex: %v, UpperRowIndex: %v)",
-        queryId,
-        resultIndex,
-        options.LowerRowIndex,
-        options.UpperRowIndex);
+    YT_TLOG_DEBUG("Reading query result")
+        .With("QueryId", queryId)
+        .With("ResultIndex", resultIndex)
+        .With("RawResult", options.RawResult)
+        .With("LowerRowIndex", options.LowerRowIndex)
+        .With("UpperRowIndex", options.UpperRowIndex);
 
     auto timestamp = WaitFor(StateClient_->GetTimestampProvider()->GenerateTimestamps())
         .ValueOrThrow();
 
-    TString wireRowset;
     TTableSchemaPtr schema;
+    TSharedRange<TUnversionedRow> rows;
     {
         auto rowBuffer = New<TRowBuffer>();
-        TLookupRowsOptions options;
-        options.KeepMissingRows = true;
+        TLookupRowsOptions lookupOptions;
+        lookupOptions.KeepMissingRows = true;
+        lookupOptions.ColumnFilter = ReadQueryResultColumnFilter(options.RawResult);
 
-        ValidateQueryPermissions(queryId, StateRoot_, timestamp, user, StateClient_, EPermission::Read, Logger);
+        ValidateQueryPermissions(
+            queryId,
+            StateRoot_,
+            timestamp,
+            user,
+            StateClient_,
+            EPermission::Read,
+            AdminsGroup_,
+            Logger);
 
         TFinishedQueryResultKey key{.QueryId = queryId, .Index = resultIndex};
         std::vector keys{
@@ -688,7 +883,7 @@ IUnversionedRowsetPtr TQueryTrackerProxy::ReadQueryResult(
             StateRoot_ + "/finished_query_results",
             TFinishedQueryResultDescriptor::Get()->GetNameTable(),
             MakeSharedRange(std::move(keys), rowBuffer),
-            options);
+            lookupOptions);
         auto rowset = WaitFor(asyncLookupResult)
             .ValueOrThrow()
             .Rowset;
@@ -702,24 +897,35 @@ IUnversionedRowsetPtr TQueryTrackerProxy::ReadQueryResult(
                 resultIndex);
         }
         const auto& record = *optionalRecords[0];
-        if (!record.Error.IsOK()) {
-            THROW_ERROR record.Error;
+        if (options.RawResult) {
+            if (!record.RawResult) {
+                THROW_ERROR_EXCEPTION(
+                    NQueryTrackerClient::EErrorCode::QueryResultNotFound,
+                    "Query %v result %v raw result is missing",
+                    queryId,
+                    resultIndex);
+            }
+            auto rawRowset = CreateRawResultRowset(*record.RawResult);
+            schema = rawRowset->GetSchema();
+            rows = rawRowset->GetRows();
+        } else {
+            if (!record.Error.IsOK()) {
+                THROW_ERROR record.Error;
+            }
+            if (!record.Rowset) {
+                // This should not normally happen, but better this than abort.
+                THROW_ERROR_EXCEPTION(
+                    NQueryTrackerClient::EErrorCode::QueryResultNotFound,
+                    "Query %v result %v rowset is missing",
+                    queryId,
+                    resultIndex);
+            }
+            schema = ConvertTo<TTableSchemaPtr>(record.Schema);
+            auto wireReader = CreateWireProtocolReader(TSharedRef::FromString(*record.Rowset));
+            auto schemaData = IWireProtocolReader::GetSchemaData(*schema);
+            rows = wireReader->ReadSchemafulRowset(schemaData, /*captureValues*/ true);
         }
-        if (!record.Rowset) {
-            // This should not normally happen, but better this than abort.
-            THROW_ERROR_EXCEPTION(
-                NQueryTrackerClient::EErrorCode::QueryResultNotFound,
-                "Query %v result %v rowset is missing",
-                queryId,
-                resultIndex);
-        }
-        wireRowset = *record.Rowset;
-        schema = ConvertTo<TTableSchemaPtr>(record.Schema);
     }
-
-    auto wireReader = CreateWireProtocolReader(TSharedRef::FromString(std::move(wireRowset)));
-    auto schemaData = IWireProtocolReader::GetSchemaData(*schema);
-    auto rows = wireReader->ReadSchemafulRowset(schemaData, /*captureValues*/ true);
 
     {
         auto lowerRowIndex = options.LowerRowIndex.value_or(0);
@@ -746,18 +952,40 @@ TQuery TQueryTrackerProxy::GetQuery(
         : WaitFor(StateClient_->GetTimestampProvider()->GenerateTimestamps())
             .ValueOrThrow();
 
-    YT_LOG_DEBUG("Getting query (QueryId: %v, Timestamp: %v, Attributes: %v)",
-        queryId,
-        timestamp,
-        options.Attributes);
+    YT_TLOG_DEBUG("Getting query")
+        .With("QueryId", queryId)
+        .With("Timestamp", timestamp)
+        .With("Attributes", options.Attributes)
+        .With("ProgressOptions", ConvertToYsonString(options.ProgressOptions));
 
     options.Attributes.ValidateKeysOnly();
 
-    ValidateQueryPermissions(queryId, StateRoot_, timestamp, user, StateClient_, EPermission::Use, Logger);
+    ValidateQueryPermissions(
+        queryId,
+        StateRoot_,
+        timestamp,
+        user,
+        StateClient_,
+        EPermission::Use,
+        AdminsGroup_,
+        Logger);
 
     auto lookupKeys = options.Attributes ? std::make_optional(options.Attributes.Keys()) : std::nullopt;
+    bool hasProgressOptions = options.ProgressOptions && options.ProgressOptions->GetChildCount() > 0;
+    if (hasProgressOptions && !options.Attributes.AdmitsKeySlow("progress")) {
+        THROW_ERROR_EXCEPTION(
+            "Non-empty progress_options require the %Qv attribute to be requested",
+            "progress");
+    }
 
-    auto query = LookupQuery(queryId, StateClient_, StateRoot_, lookupKeys, timestamp, Logger);
+    auto query = LookupQuery(
+        queryId,
+        StateClient_,
+        StateRoot_,
+        lookupKeys,
+        timestamp,
+        Logger,
+        options.ProgressOptions);
 
     if (!lookupKeys || std::find(lookupKeys->begin(), lookupKeys->end(), "access_control_object") != lookupKeys->end()) {
         ConvertAcoToOldFormat(query);
@@ -770,22 +998,20 @@ TListQueriesResult TQueryTrackerProxy::ListQueries(
     const TListQueriesOptions& options,
     const std::string& user)
 {
-    YT_LOG_DEBUG(
-        "Listing queries (State: %v, CursorDirection: %v, FromTime: %v, ToTime: %v, CursorTime: %v,"
-        "Substr: %v, User: %v, Engine: %v, Limit: %v, Attributes: %v, TutorialFilter: %v, SearchByTokenPrefix: %v, UseFullTextSearch: %v)",
-        options.StateFilter,
-        options.CursorDirection,
-        options.FromTime,
-        options.ToTime,
-        options.CursorTime,
-        options.SubstrFilter,
-        options.UserFilter,
-        options.EngineFilter,
-        options.Limit,
-        options.Attributes,
-        options.TutorialFilter,
-        options.SearchByTokenPrefix,
-        options.UseFullTextSearch);
+    YT_TLOG_DEBUG("Listing queries")
+        .With("State", options.StateFilter)
+        .With("CursorDirection", options.CursorDirection)
+        .With("FromTime", options.FromTime)
+        .With("ToTime", options.ToTime)
+        .With("CursorTime", options.CursorTime)
+        .With("Substr", options.SubstrFilter)
+        .With("User", options.UserFilter)
+        .With("Engine", options.EngineFilter)
+        .With("Limit", options.Limit)
+        .With("Attributes", options.Attributes)
+        .With("TutorialFilter", options.TutorialFilter)
+        .With("SearchByTokenPrefix", options.SearchByTokenPrefix)
+        .With("UseFullTextSearch", options.UseFullTextSearch);
 
     if (options.SubstrFilter && !options.SubstrFilter->empty() && options.UseFullTextSearch) {
         return TokenBasedIndex_->ListQueries(options, user);
@@ -804,7 +1030,15 @@ void TQueryTrackerProxy::AlterQuery(
 
     auto timestamp = transaction->GetStartTimestamp();
 
-    ValidateQueryPermissions(queryId, StateRoot_, timestamp, user, StateClient_, EPermission::Administer, Logger);
+    ValidateQueryPermissions(
+        queryId,
+        StateRoot_,
+        timestamp,
+        user,
+        StateClient_,
+        EPermission::Administer,
+        AdminsGroup_,
+        Logger);
 
     static const std::vector<std::string> lookupKeys{
         "query_id",
@@ -827,15 +1061,22 @@ void TQueryTrackerProxy::AlterQuery(
     auto isTutorialChanged = false;
 
     auto accessControlObjects = ValidateAccessControlObjects(options.AccessControlObject, options.AccessControlObjects);
+    std::optional<THashSet<std::string>> userSubjects;
+    if (accessControlObjects && !accessControlObjects->empty()) {
+        userSubjects = GetUserSubjectsOrThrow(user, StateClient_);
+    }
 
     if (options.Annotations) {
         auto annotationsMap = options.Annotations->AsMap();
         if (annotationsMap->GetChildValueOrDefault("is_tutorial", false) != isTutorial) {
-            if (!GetUserSubjects(user, StateClient_).contains(SuperusersGroupName)) {
-                THROW_ERROR_EXCEPTION("Non-superusers can't change tutorial flag. To change one contact your cluster administrator.");
+            if (!userSubjects) {
+                userSubjects = TryGetUserSubjects(user, StateClient_);
+            }
+            if (!userSubjects || !HasQueryTrackerAdminAccess(*userSubjects, AdminsGroup_)) {
+                THROW_ERROR_EXCEPTION("Users without Query Tracker admin access cannot change tutorial flag. To change one contact your cluster administrator");
             }
             if (*query.State != EQueryState::Draft) {
-                THROW_ERROR_EXCEPTION("Tutorials should be in draft state.");
+                THROW_ERROR_EXCEPTION("Tutorials should be in draft state");
             }
 
             isTutorialChanged = true;
@@ -843,12 +1084,11 @@ void TQueryTrackerProxy::AlterQuery(
         }
     }
 
-    YT_LOG_DEBUG(
-        "Altering query (QueryId: %v, State: %v, HasAnnotations: %v, HasAccessControlObjects: %v)",
-        queryId,
-        *query.State,
-        static_cast<bool>(options.Annotations),
-        static_cast<bool>(accessControlObjects));
+    YT_TLOG_DEBUG("Altering query")
+        .With("QueryId", queryId)
+        .With("State", *query.State)
+        .With("HasAnnotations", static_cast<bool>(options.Annotations))
+        .With("HasAccessControlObjects", static_cast<bool>(accessControlObjects));
 
     if (!options.Annotations && !accessControlObjects) {
         WaitFor(transaction->Commit())
@@ -989,9 +1229,8 @@ void TQueryTrackerProxy::AlterQuery(
 TGetQueryTrackerInfoResult TQueryTrackerProxy::GetQueryTrackerInfo(
     const TGetQueryTrackerInfoOptions& options)
 {
-    YT_LOG_DEBUG(
-        "Getting query tracker information (Attributes: %v)",
-        options.Attributes);
+    YT_TLOG_DEBUG("Getting query tracker information")
+        .With("Attributes", options.Attributes);
 
     auto settingsMap = options.Settings ? options.Settings->AsMap() : ConvertToNode(EmptyMap)->AsMap();
 
@@ -1002,7 +1241,7 @@ TGetQueryTrackerInfoResult TQueryTrackerProxy::GetQueryTrackerInfo(
     std::string clusterName = "";
 
     if (attributes.AdmitsKeySlow("cluster_name")) {
-        YT_LOG_DEBUG("Getting cluster name");
+        YT_TLOG_DEBUG("Getting cluster name");
         clusterName = WaitFor(StateClient_->GetClusterName())
             .ValueOrDefault("")
             .value_or("");
@@ -1023,12 +1262,13 @@ TGetQueryTrackerInfoResult TQueryTrackerProxy::GetQueryTrackerInfo(
                 .Item("not_indexing").Value(true)
                 .Item("declare_params").Value(true)
                 .Item("tutorials").Value(true)
+                .Item("progress_v2").Value(true)
             .EndMap();
     }
 
     std::vector<std::string> accessControlObjects;
     if (attributes.AdmitsKeySlow("access_control_objects")) {
-        YT_LOG_DEBUG("Getting access control objects");
+        YT_TLOG_DEBUG("Getting access control objects");
         TListNodeOptions listOptions;
         listOptions.ReadFrom = EMasterChannelKind::Cache;
         listOptions.SuccessStalenessBound = TDuration::Minutes(1);
@@ -1039,7 +1279,7 @@ TGetQueryTrackerInfoResult TQueryTrackerProxy::GetQueryTrackerInfo(
 
     std::vector<std::string> clusters;
     if (attributes.AdmitsKeySlow("clusters")) {
-        YT_LOG_DEBUG("Getting list of available clusters");
+        YT_TLOG_DEBUG("Getting list of available clusters");
         TListNodeOptions listOptions;
         listOptions.ReadFrom = EMasterChannelKind::Cache;
         listOptions.SuccessStalenessBound = TDuration::Minutes(1);
@@ -1058,7 +1298,9 @@ TGetQueryTrackerInfoResult TQueryTrackerProxy::GetQueryTrackerInfo(
                     enginesInfoMap->AddChild(engineName, ConvertToNode(engineInfo));
                 }
             } catch (const std::exception& ex) {
-                YT_LOG_ERROR(ex, "Failed to get engine info (Engine: %v)", engineName);
+                YT_TLOG_ERROR("Failed to get engine info")
+                    .With("Engine", engineName)
+                    .With(ex);
             }
         }
     }
@@ -1100,16 +1342,18 @@ TGetQueryDeclaredParametersInfoResult TQueryTrackerProxy::GetQueryDeclaredParame
 TQueryTrackerProxyPtr CreateQueryTrackerProxy(
     IClientPtr stateClient,
     TYPath stateRoot,
-    TQueryTrackerProxyConfigPtr config,
+    TQueryTrackerDynamicConfigPtr config,
     std::unordered_map<EQueryEngine, IProxyEngineProviderPtr> engineProviders,
-    int expectedTablesVersion)
+    int expectedTablesVersion,
+    std::optional<std::string> adminsGroup)
 {
     return New<TQueryTrackerProxy>(
         std::move(stateClient),
         std::move(stateRoot),
         std::move(config),
         std::move(engineProviders),
-        expectedTablesVersion);
+        expectedTablesVersion,
+        std::move(adminsGroup));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -35,6 +35,33 @@ using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace NDetail {
+
+void SetTableSampleKeyBound(
+    NChunkClient::NProto::TReqGetTableSamples::TSampleRequest* request,
+    const TOwningKeyBound& keyBound)
+{
+    // COMPAT(pogorelov): Remove in 27.1.
+    // Older data nodes read only lower_key and upper_key.
+    auto legacyKey = KeyBoundToLegacyRow(keyBound);
+
+    NChunkClient::NProto::TReadLimit* protoReadLimit;
+    if (keyBound.IsUpper) {
+        ToProto(request->mutable_upper_key(), legacyKey);
+        protoReadLimit = request->mutable_upper_limit();
+    } else {
+        ToProto(request->mutable_lower_key(), legacyKey);
+        protoReadLimit = request->mutable_lower_limit();
+    }
+
+    ToProto(protoReadLimit->mutable_key_bound_prefix(), keyBound.Prefix);
+    protoReadLimit->set_key_bound_is_inclusive(keyBound.IsInclusive);
+}
+
+} // namespace NDetail
+
+////////////////////////////////////////////////////////////////////////////////
+
 TSamplesFetcher::TSamplesFetcher(
     TFetcherConfigPtr config,
     ESamplingPolicy samplingPolicy,
@@ -72,10 +99,9 @@ void TSamplesFetcher::AddChunk(TInputChunkPtr chunk)
 
 TFuture<void> TSamplesFetcher::Fetch()
 {
-    YT_LOG_DEBUG(
-        "Started fetching chunk samples (ChunkCount: %v, DesiredSampleCount: %v)",
-        Chunks_.size(),
-        DesiredSampleCount_);
+    YT_TLOG_DEBUG("Started fetching chunk samples")
+        .With("ChunkCount", Chunks_.size())
+        .With("DesiredSampleCount", DesiredSampleCount_);
 
     if (TotalDataSize_ < DesiredSampleCount_) {
         SizeBetweenSamples_ = 1;
@@ -136,11 +162,11 @@ TFuture<void> TSamplesFetcher::DoFetchFromNode(TNodeId nodeId, const std::vector
             auto* sampleRequest = req->add_sample_requests();
             ToProto(sampleRequest->mutable_chunk_id(), chunkId);
             sampleRequest->set_sample_count(sampleCount - currentSampleCount);
-            if (chunk->LowerLimit() && chunk->LowerLimit()->HasLegacyKey()) {
-                ToProto(sampleRequest->mutable_lower_key(), chunk->LowerLimit()->GetLegacyKey());
+            if (chunk->LowerLimit() && chunk->LowerLimit()->KeyBound()) {
+                NDetail::SetTableSampleKeyBound(sampleRequest, chunk->LowerLimit()->KeyBound());
             }
-            if (chunk->UpperLimit() && chunk->UpperLimit()->HasLegacyKey()) {
-                ToProto(sampleRequest->mutable_upper_key(), chunk->UpperLimit()->GetLegacyKey());
+            if (chunk->UpperLimit() && chunk->UpperLimit()->KeyBound()) {
+                NDetail::SetTableSampleKeyBound(sampleRequest, chunk->UpperLimit()->KeyBound());
             }
             currentSampleCount = sampleCount;
         }
@@ -161,11 +187,10 @@ void TSamplesFetcher::OnResponse(
     const TDataNodeServiceProxy::TErrorOrRspGetTableSamplesPtr& rspOrError)
 {
     if (!rspOrError.IsOK()) {
-        YT_LOG_INFO(
-            rspOrError,
-            "Failed to get samples from node (Address: %v, NodeId: %v)",
-            NodeDirectory_->GetDescriptor(nodeId).GetDefaultAddress(),
-            nodeId);
+        YT_TLOG_INFO("Failed to get samples from node")
+            .With("Address", NodeDirectory_->GetDescriptor(nodeId).GetDefaultAddress())
+            .With("NodeId", nodeId)
+            .With(rspOrError);
         OnNodeFailed(nodeId, requestedChunkIndexes);
         return;
     }
@@ -185,10 +210,9 @@ void TSamplesFetcher::OnResponse(
             continue;
         }
 
-        YT_LOG_TRACE(
-            "Received %v samples for chunk #%v",
-            sampleResponse.samples_size(),
-            requestedChunkIndexes[index]);
+        YT_TLOG_TRACE("Received samples for chunk")
+            .With("SampleCount", sampleResponse.samples_size())
+            .With("ChunkIndex", requestedChunkIndexes[index]);
 
         for (const auto& protoSample : sampleResponse.samples()) {
             auto key = RowBuffer_->CaptureRow(keys[protoSample.key_index()]);
@@ -208,4 +232,3 @@ void TSamplesFetcher::OnResponse(
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NTableClient
-

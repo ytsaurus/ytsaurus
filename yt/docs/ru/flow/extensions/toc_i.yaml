@@ -1,0 +1,16 @@
+items:
+  - name: Обзор
+    href: about.md
+  - name: HTTP
+    href: http.md
+  - name: ClickHouse
+    href: clickhouse.md
+  - name: Kafka
+    href: kafka.md
+  - name: Экспорт в статические таблицы
+    href: static-table-export.md
+  - name: YDB
+    href: ydb.md
+    when: audience == "public"
+  - name: Framing
+    href: framing.md

@@ -22,6 +22,7 @@ DECLARE_REFCOUNTED_STRUCT(IPoolTree)
 DECLARE_REFCOUNTED_STRUCT(IPoolTreeElementHost)
 
 struct IPoolTreeHost;
+class TPoolPermissionValidationFilter;
 
 DECLARE_REFCOUNTED_CLASS(TPoolTreeElement)
 DECLARE_REFCOUNTED_CLASS(TPoolTreeOperationElement)
@@ -49,8 +50,8 @@ using TNonOwningOperationElementMap = THashMap<TOperationId, TPoolTreeOperationE
 using TOperationElementMap = THashMap<TOperationId, TPoolTreeOperationElementPtr>;
 using TOperationIdToJobResources = THashMap<TOperationId, TJobResources>;
 
-using TNonOwningPoolElementMap = THashMap<TString, TPoolTreePoolElement*>;
-using TPoolElementMap = THashMap<TString, TPoolTreePoolElementPtr>;
+using TNonOwningPoolElementMap = THashMap<std::string, TPoolTreePoolElement*>;
+using TPoolElementMap = THashMap<std::string, TPoolTreePoolElementPtr>;
 
 ////////////////////////////////////////////////////////////////////////////////
 

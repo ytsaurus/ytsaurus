@@ -10,7 +10,7 @@
 
 #include <library/cpp/yt/compact_containers/compact_heap.h>
 
-#include <library/cpp/containers/absl_flat_hash/flat_hash_map.h>
+#include <library/cpp/containers/absl/flat_hash_map.h>
 
 namespace NYT::NTabletNode {
 
@@ -118,8 +118,10 @@ public:
     bool IsOverflowRotationNeeded() const override;
     TError CheckOverflow() const override;
 
+    std::vector<TUnversionedRow> GetSerializationStateKeysSample() const override;
+
     void AddUnleashedBackingStore(TSortedDynamicStorePtr unleashedBackingStore) override;
-    void ReleaseUnleashedBackingStore(TStoreId backingStoreId) override;
+    void ReleaseUnleashedBackingStore(TStoreId backingStoreId, NHydra::TRevision expectedMountRevision) override;
 
 private:
     struct TBoundaryDescriptor
@@ -237,7 +239,6 @@ private:
         TLockSerializationState* lockSerializationState);
 
     TSerializationStateByLockMap* FindKeySerializationState(TSortedDynamicRow row);
-    TSerializationStateByLockMap& GetKeySerializationState(TSortedDynamicRow row);
     TSerializationStateByLockMap& GetOrCreateKeySerializationState(TSortedDynamicRow row);
 
     bool SortedStoreSerializationStateProbabilisticVerificationNeeded() const;

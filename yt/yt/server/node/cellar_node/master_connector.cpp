@@ -61,7 +61,8 @@ public:
         : TMasterHeartbeatReporterBase(
             bootstrap,
             /*reportHeartbeatsToAllSecondaryMasters*/ true,
-            CellarNodeLogger().WithTag("HeartbeatType: %v", ENodeHeartbeatType::Cellar))
+            ENodeHeartbeatType::Cellar,
+            CellarNodeLogger().WithTag("HeartbeatType", ENodeHeartbeatType::Cellar))
         , Bootstrap_(bootstrap)
         , Config_(bootstrap->GetConfig()->CellarNode->MasterConnector)
     {
@@ -141,6 +142,16 @@ public:
             if (response->cellars().size() == 1) {
                 singleCellarType = cellarType;
             }
+        }
+
+        const auto& dynamicConfig = Bootstrap_->GetDynamicConfigManager()->GetConfig();
+        bool deduceProfilingTagFromBundleName = dynamicConfig->CellarNode->DeduceProfilingTagFromBundleName.value_or(
+            Bootstrap_->GetConfig()->CellarNode->DeduceProfilingTagFromBundleName);
+        if (!deduceProfilingTagFromBundleName || response->cellars().empty()) {
+            NProfiling::TSolomonRegistry::Get()->SetDynamicTags({});
+
+            SolomonTagAlert_ = {};
+            return;
         }
 
         if (singleCellarType) {
@@ -223,7 +234,7 @@ private:
 
         Reconfigure(newNodeConfig->CellarNode->MasterConnector->HeartbeatExecutor.value_or(Config_->HeartbeatExecutor));
 
-        YT_LOG_INFO("Dynamic config changed");
+        YT_TLOG_INFO("Dynamic config changed");
     }
 
     TMasterConnectorDynamicConfigPtr GetDynamicConfig() const

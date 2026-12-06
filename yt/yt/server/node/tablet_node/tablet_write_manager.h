@@ -3,7 +3,6 @@
 #include "public.h"
 
 #include "dynamic_store_bits.h"
-#include "serialize.h"
 #include "transaction.h"
 #include "write_log.h"
 
@@ -48,6 +47,7 @@ struct ITabletWriteManager
         IWireWriteCommandsReader* reader,
         NTransactionClient::EAtomicity atomicity,
         bool versioned,
+        NTabletClient::TReplicationStreamId replicationStreamId,
         int rowCount,
         i64 dataWeight) = 0;
 
@@ -55,11 +55,13 @@ struct ITabletWriteManager
         TTransaction* transaction,
         TTransactionGeneration generation,
         const TTransactionWriteRecord& record,
+        NTabletClient::TReplicationStreamId replicationStreamId,
         bool lockless) = 0;
 
     virtual void AtomicFollowerWriteRows(
         TTransaction* transaction,
         const TTransactionWriteRecord& record,
+        NTabletClient::TReplicationStreamId replicationStreamId,
         bool lockless) = 0;
 
     virtual void NonAtomicWriteRows(
@@ -69,8 +71,7 @@ struct ITabletWriteManager
 
     virtual void WriteDelayedRows(
         TTransaction* transaction,
-        const TTransactionWriteRecord& record,
-        bool lockless) = 0;
+        const TTransactionWriteRecord& record) = 0;
 
     virtual void OnTransactionPrepared(TTransaction* transaction, bool persistent) = 0;
     virtual void OnTransactionCommitted(TTransaction* transaction) = 0;
@@ -104,6 +105,9 @@ struct ITabletWriteManager
     virtual THashSet<TTransactionId> GetAffectingTransactionIds() const = 0;
 
     virtual bool HasWriteState(TTransaction* transaction) const = 0;
+
+    virtual TTransactionId FindReplicationStreamFence(
+        NTabletClient::TReplicationStreamId replicationStreamId) const = 0;
 
     virtual void StartEpoch() = 0;
     virtual void StopEpoch() = 0;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <yt/yt/core/misc/error_code.h>
+#include <library/cpp/yt/error/error_code.h>
 
 #include <library/cpp/yt/memory/ref_counted.h>
 
@@ -79,6 +79,7 @@ DECLARE_REFCOUNTED_STRUCT(TDiskManagerProxyConfig)
 DECLARE_REFCOUNTED_STRUCT(TDiskManagerProxyDynamicConfig)
 
 DECLARE_REFCOUNTED_STRUCT(TDiskInfoProviderConfig)
+DECLARE_REFCOUNTED_STRUCT(TDiskScopeConfig)
 
 DECLARE_REFCOUNTED_STRUCT(THotswapManagerConfig)
 DECLARE_REFCOUNTED_STRUCT(THotswapManagerDynamicConfig)

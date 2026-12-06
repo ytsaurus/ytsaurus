@@ -3,6 +3,7 @@
 #include "config.h"
 #include "in_memory_manager.h"
 #include "private.h"
+#include "serialize.h"
 #include "sorted_chunk_store.h"
 #include "sorted_dynamic_store.h"
 #include "store_flusher.h"
@@ -52,10 +53,16 @@
 
 #include <yt/yt/client/object_client/helpers.h>
 
+#include <yt/yt/core/concurrency/periodic_yielder.h>
+
 #include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/finally.h>
 
+#include <library/cpp/yt/misc/range_helpers.h>
+
 #include <util/generic/cast.h>
+
+#include <ranges>
 
 namespace NYT::NTabletNode {
 
@@ -180,7 +187,7 @@ TSortedDynamicRowRef TSortedStoreManager::ModifyRow(
     switch (modificationType) {
         case ERowModificationType::Write:
         case ERowModificationType::WriteAndLock: {
-            if (Tablet_->GetAtomicity() == EAtomicity::None) {
+            if (!atomic) {
                 break;
             }
             const auto& columnIndexToLockIndex = Tablet_->ColumnIndexToLockIndex();
@@ -271,12 +278,16 @@ void TSortedStoreManager::PrepareRow(TTransaction* transaction, const TSortedDyn
         auto prepareTimestamp = transaction->GetPrepareTimestamp();
         YT_ASSERT(prepareTimestamp != NullTimestamp);
 
-        auto& keySerializationState = GetOrCreateKeySerializationState(rowRef.Row);
+        TSerializationStateByLockMap* keySerializationState = nullptr;
 
         auto* lock = rowRef.Row.BeginLocks(KeyColumnCount_);
         for (int lockIndex = 0; lockIndex < Tablet_->GetColumnLockCount(); ++lockIndex, ++lock) {
             if (lock->HasUnpreparedSharedWriteTransaction(transaction)) {
-                keySerializationState[lockIndex].PreparedTransactions.insert(
+                if (!keySerializationState) {
+                    keySerializationState = &GetOrCreateKeySerializationState(rowRef.Row);
+                }
+
+                (*keySerializationState)[lockIndex].PreparedTransactions.insert(
                     TLockSerializationState::TPreparedSharedWriteTransaction{
                         transaction->GetPrepareTimestamp(),
                         transaction});
@@ -436,7 +447,7 @@ void TSortedStoreManager::StartSerializingRow(
     }
 
     {
-        auto& keySerializationState = GetKeySerializationState(aliveRow);
+        auto* keySerializationState = FindKeySerializationState(aliveRow);
 
         for (int lockIndex = 0; lockIndex < Tablet_->GetColumnLockCount(); ++lockIndex) {
             auto lockType = rowRef.LockMask.Get(lockIndex);
@@ -444,8 +455,9 @@ void TSortedStoreManager::StartSerializingRow(
             if (lockType == ELockType::SharedWrite) {
                 YT_ASSERT(transaction->GetPrepareTimestamp() != NullTimestamp);
                 YT_ASSERT(transaction->GetCommitTimestamp() != NullTimestamp);
+                YT_VERIFY(keySerializationState);
 
-                auto& lockSerializationState = keySerializationState[lockIndex];
+                auto& lockSerializationState = (*keySerializationState)[lockIndex];
                 EraseOrCrash(
                     lockSerializationState.PreparedTransactions,
                     TLockSerializationState::TPreparedSharedWriteTransaction{
@@ -468,7 +480,7 @@ void TSortedStoreManager::StartSerializingRow(
                 DrainSerializationHeap(&lockSerializationState, lockIndex, onAfterSnapshotLoaded);
                 MaybeCleanupSerializationState(
                     aliveRow,
-                    &keySerializationState,
+                    keySerializationState,
                     lockIndex,
                     &lockSerializationState);
             }
@@ -489,8 +501,7 @@ void TSortedStoreManager::AbortRow(TTransaction* transaction, const TSortedDynam
         {
             auto lockType = rowRef.LockMask.Get(lockIndex);
 
-            if (lockType == ELockType::SharedWrite)
-            {
+            if (lockType == ELockType::SharedWrite) {
                 auto& lockSerializationState = (*keySerializationState)[lockIndex];
                 EraseOrCrash(
                     lockSerializationState.PreparedTransactions,
@@ -527,12 +538,11 @@ bool TSortedStoreManager::CheckInactiveStoresLocks(
 
     for (const auto& store : LockedStores_) {
         if (!store->AsSortedDynamic()->CheckRowLocks(row, lockMask, context)) {
-            YT_LOG_DEBUG("Transaction failed conflict check with locked store "
-                "(TransactionId: %v, TransactionStartTimestamp: %v, StoreId: %v, IsErrorOK: %v)",
-                transaction->GetId(),
-                transaction->GetStartTimestamp(),
-                store->GetId(),
-                context->Error.IsOK());
+            YT_TLOG_DEBUG("Transaction failed conflict check with locked store")
+                .With("TransactionId", transaction->GetId())
+                .With("TransactionStartTimestamp", transaction->GetStartTimestamp())
+                .With("StoreId", store->GetId())
+                .With("IsErrorOK", context->Error.IsOK());
 
             return false;
         }
@@ -541,29 +551,27 @@ bool TSortedStoreManager::CheckInactiveStoresLocks(
     if (mountConfig->CheckConflictHorizon &&
         transaction->GetStartTimestamp() < Tablet_->GetTransientConflictHorizonTimestamp())
     {
-        YT_LOG_DEBUG("Transaction failed conflict check with transient conflict horizon timestamp "
-            "(TransactionId: %v, TransactionStartTimestamp: %v, "
-            "TransientConflictHorizonTimestamp: %v, PersistentConflictHorizonTimestamp: %v, IsErrorOK: %v)",
-            transaction->GetId(),
-            transaction->GetStartTimestamp(),
-            Tablet_->GetTransientConflictHorizonTimestamp(),
-            Tablet_->GetPersistentConflictHorizonTimestamp(),
-            false);
+        YT_TLOG_DEBUG("Transaction failed conflict check with transient conflict horizon timestamp")
+            .With("TransactionId", transaction->GetId())
+            .With("TransactionStartTimestamp", transaction->GetStartTimestamp())
+            .With("TransientConflictHorizonTimestamp", Tablet_->GetTransientConflictHorizonTimestamp())
+            .With("PersistentConflictHorizonTimestamp", Tablet_->GetPersistentConflictHorizonTimestamp())
+            .With("IsErrorOK", false);
 
         // NB: Reused error code. However, the actions expected from the user are the same.
         context->Error = TError(
             NTabletClient::EErrorCode::CannotCheckConflictsAgainstChunkStore,
             "Checking for transaction conflicts against versions behind conflict horizon is not supported; "
             "consider reducing transaction duration or increasing store retention time")
-            << TErrorAttribute("transaction_id", transaction->GetId())
-            << TErrorAttribute("transaction_start_time", transaction->GetStartTime())
-            << TErrorAttribute("tablet_id", Tablet_->GetId())
-            << TErrorAttribute("table_path", Tablet_->GetTablePath())
-            << TErrorAttribute("row", row)
-            << TErrorAttribute(
+            .With("transaction_id", transaction->GetId())
+            .With("transaction_start_time", transaction->GetStartTime())
+            .With("tablet_id", Tablet_->GetId())
+            .With("table_path", Tablet_->GetTablePath())
+            .With("row", row)
+            .With(
                 "transient_conflict_horizon_timestamp",
                 Tablet_->GetTransientConflictHorizonTimestamp())
-            << TErrorAttribute(
+            .With(
                 "persistent_conflict_horizon_timestamp",
                 Tablet_->GetPersistentConflictHorizonTimestamp());
 
@@ -583,12 +591,11 @@ bool TSortedStoreManager::CheckInactiveStoresLocks(
         }
 
         if (!store->CheckRowLocks(row, lockMask, context)) {
-            YT_LOG_DEBUG("Transaction failed conflict check with backing, passive or chunk store "
-                "(TransactionId: %v, TransactionStartTimestamp: %v, StoreId: %v, IsErrorOK: %v)",
-                transaction->GetId(),
-                transaction->GetStartTimestamp(),
-                store->GetId(),
-                context->Error.IsOK());
+            YT_TLOG_DEBUG("Transaction failed conflict check with backing, passive or chunk store")
+                .With("TransactionId", transaction->GetId())
+                .With("TransactionStartTimestamp", transaction->GetStartTimestamp())
+                .With("StoreId", store->GetId())
+                .With("IsErrorOK", context->Error.IsOK());
 
             return false;
         }
@@ -615,12 +622,11 @@ bool TSortedStoreManager::CheckInactiveStoresLocks(
         }
 
         if (!store->CheckRowLocks(row, lockMask, context)) {
-            YT_LOG_DEBUG("Transaction failed conflict check with unleashed backing store "
-                "(TransactionId: %v, TransactionStartTimestamp: %v, StoreId: %v, IsErrorOK: %v)",
-                transaction->GetId(),
-                transaction->GetStartTimestamp(),
-                store->GetId(),
-                context->Error.IsOK());
+            YT_TLOG_DEBUG("Transaction failed conflict check with unleashed backing store")
+                .With("TransactionId", transaction->GetId())
+                .With("TransactionStartTimestamp", transaction->GetStartTimestamp())
+                .With("StoreId", store->GetId())
+                .With("IsErrorOK", context->Error.IsOK());
 
             return false;
         }
@@ -735,14 +741,14 @@ void TSortedStoreManager::Mount(
 
         const auto& mountConfig = Tablet_->GetSettings().MountConfig;
         if (mountConfig->EnableLsmVerboseLogging) {
-            YT_LOG_DEBUG("Considering store boundaries during table mount (BoundaryCount: %v)",
-                chunkBoundaries.size());
+            YT_TLOG_DEBUG("Considering store boundaries during table mount")
+                .With("BoundaryCount", chunkBoundaries.size());
             for (const auto& boundary : chunkBoundaries) {
-                YT_LOG_DEBUG("Next chunk boundary (Key: %v, Type: %v, DescriptorIndex: %v, DataSize: %v)",
-                    boundary.Key,
-                    boundary.Type,
-                    boundary.DescriptorIndex,
-                    boundary.DataSize);
+                YT_TLOG_DEBUG("Next chunk boundary")
+                    .With("Key", boundary.Key)
+                    .With("Type", boundary.Type)
+                    .With("DescriptorIndex", boundary.DescriptorIndex)
+                    .With("DataSize", boundary.DataSize);
             }
         }
 
@@ -849,10 +855,9 @@ void TSortedStoreManager::BulkAddStores(TRange<IStorePtr> stores)
         }
 
         auto* partition = Tablet_->GetPartition(partitionId);
-        YT_LOG_DEBUG_IF(mountConfig->EnableLsmVerboseLogging,
-            "Added stores to partition (PartitionId: %v, StoreCount: %v)",
-            partition->GetId(),
-            addedStores.size());
+        YT_TLOG_DEBUG_IF(mountConfig->EnableLsmVerboseLogging, "Added stores to partition")
+            .With("PartitionId", partition->GetId())
+            .With("StoreCount", addedStores.size());
 
         TrySplitPartitionByAddedStores(partition, std::move(addedStores));
     }
@@ -910,14 +915,12 @@ void TSortedStoreManager::CreateActiveStore(TDynamicStoreId hintId)
         Tablet_->GetState() == ETabletState::FreezeFlushing)
     {
         ActiveStore_->SetStoreState(EStoreState::PassiveDynamic);
-        YT_LOG_INFO(
-            "Rotation request received while tablet is in flushing state, "
-            "active store created as passive (StoreId: %v, TabletState: %v)",
-            storeId,
-            Tablet_->GetState());
+        YT_TLOG_INFO("Rotation request received while tablet is in flushing state, active store created as passive")
+            .With("StoreId", storeId)
+            .With("TabletState", Tablet_->GetState());
     } else {
-        YT_LOG_INFO("Active store created (StoreId: %v)",
-            storeId);
+        YT_TLOG_INFO("Active store created")
+            .With("StoreId", storeId);
     }
 
     Tablet_->AddStore(ActiveStore_, /*onFlush*/ false);
@@ -934,9 +937,9 @@ void TSortedStoreManager::OnActiveStoreRotated()
     auto storeFlushIndex = Tablet_->GetStoreFlushIndex();
     ++storeFlushIndex;
 
-    YT_LOG_INFO("Active sorted store rotated (StoreId: %v, StoreFlushIndex: %v)",
-        ActiveStore_->GetId(),
-        storeFlushIndex);
+    YT_TLOG_INFO("Active sorted store rotated")
+        .With("StoreId", ActiveStore_->GetId())
+        .With("StoreFlushIndex", storeFlushIndex);
 
     Tablet_->SetStoreFlushIndex(storeFlushIndex);
     ActiveStore_->SetFlushIndex(storeFlushIndex);
@@ -1080,6 +1083,7 @@ TStoreFlushCallback TSortedStoreManager::MakeStoreFlushCallback(
                 .HunkChunkReaderStatistics = CreateHunkChunkReaderStatistics(
                     tabletSnapshot->Settings.MountConfig->EnableHunkColumnarProfiling,
                     tabletSnapshot->PhysicalSchema),
+                .MemoryUsageTracker = memoryUsageTracker,
             });
 
         if (mountConfig->InsertMetaUponStoreUpdate) {
@@ -1107,11 +1111,10 @@ TStoreFlushCallback TSortedStoreManager::MakeStoreFlushCallback(
                         New<TRefCountedChunkMeta>(*finalizedMeta));
                 }
 
-                YT_LOG_DEBUG("Propagating versioned chunk meta cache upon chunk finalization "
-                    "(Success: %v, ChunkId: %v, Activity: %v)",
-                    result,
-                    storeWriter->GetChunkId(),
-                    ETabletBackgroundActivity::Flush);
+                YT_TLOG_DEBUG("Propagating versioned chunk meta cache upon chunk finalization")
+                    .With("Success", result)
+                    .With("ChunkId", storeWriter->GetChunkId())
+                    .With("Activity", ETabletBackgroundActivity::Flush);
             }));
         }
 
@@ -1151,7 +1154,7 @@ TStoreFlushCallback TSortedStoreManager::MakeStoreFlushCallback(
             TColumnFilter(),
             mountConfig,
             currentTimestamp,
-            majorTimestamp,
+            mountConfig->ForceZeroMajorTimestamp ? MinTimestamp : majorTimestamp,
             tabletSnapshot->ColumnEvaluator,
             tabletSnapshot->CustomRuntimeData,
             /*mergeRowsOnFlush*/ false,
@@ -1169,20 +1172,18 @@ TStoreFlushCallback TSortedStoreManager::MakeStoreFlushCallback(
             sortedDynamicStore->IsMergeRowsOnFlushAllowed();
 
         if (mountConfig->MergeRowsOnFlush && !sortedDynamicStore->IsMergeRowsOnFlushAllowed()) {
-            YT_LOG_DEBUG("Merge rows on flush is disabled since backup is in progress");
+            YT_TLOG_DEBUG("Merge rows on flush is disabled since backup is in progress");
         }
 
-        YT_LOG_DEBUG("Sorted store flush started (StoreId: %v, MergeRowsOnFlush: %v, "
-            "MergeDeletionsOnFlush: %v, RetentionConfig: %v, HaveRowCache: %v, "
-            "CurrentRetainedTimestamp: %v, NewRetainedTimestamp: %v, StoreFlushIndex: %v)",
-            store->GetId(),
-            mergeRowsOnFlush,
-            mountConfig->MergeDeletionsOnFlush,
-            ConvertTo<TRetentionConfigPtr>(mountConfig),
-            static_cast<bool>(rowCache),
-            tabletSnapshot->RetainedTimestamp,
-            newRetainedTimestamp,
-            storeFlushIndex);
+        YT_TLOG_DEBUG("Sorted store flush started")
+            .With("StoreId", store->GetId())
+            .With("MergeRowsOnFlush", mergeRowsOnFlush)
+            .With("MergeDeletionsOnFlush", mountConfig->MergeDeletionsOnFlush)
+            .With("RetentionConfig", ConvertTo<TRetentionConfigPtr>(mountConfig))
+            .With("HaveRowCache", static_cast<bool>(rowCache))
+            .With("CurrentRetainedTimestamp", tabletSnapshot->RetainedTimestamp)
+            .With("NewRetainedTimestamp", newRetainedTimestamp)
+            .With("StoreFlushIndex", storeFlushIndex);
 
         // If storeFlushIndex is zero then store is passive dynamic store loaded from snapshot.
         if (rowCache && storeFlushIndex > 0) {
@@ -1192,9 +1193,11 @@ TStoreFlushCallback TSortedStoreManager::MakeStoreFlushCallback(
         auto rowsInStore = 0;
         TUpdateCacheStatistics cacheUpdateStatistics;
 
+        // TODO(akozhikhov): Add hunk statistics too?
         auto updateWriterStatistics = [&] {
             auto guard = Guard(task->RuntimeData.SpinLock);
-            task->RuntimeData.ProcessedWriterStatistics = TBackgroundActivityTaskInfoBase::TWriterStatistics(storeWriter->GetDataStatistics());
+            task->RuntimeData.ProcessedWriterStatistics =
+                TBackgroundActivityTaskInfoBase::TWriterStatistics(storeWriter->GetDataStatistics());
         };
 
         THazardPtrReclaimOnContextSwitchGuard reclaimGuard;
@@ -1203,7 +1206,11 @@ TStoreFlushCallback TSortedStoreManager::MakeStoreFlushCallback(
             .MaxRowsPerRead = MaxRowsPerFlushRead
         };
 
+        auto periodicYielder = CreatePeriodicYielder(TDuration::MilliSeconds(30));
+
         while (true) {
+            periodicYielder.TryYield();
+
             // NB: Memory store reader is always synchronous.
             auto batch = reader->Read(readOptions);
             if (!batch || batch->IsEmpty()) {
@@ -1257,8 +1264,8 @@ TStoreFlushCallback TSortedStoreManager::MakeStoreFlushCallback(
         }
 
         if (storeWriter->GetRowCount() == 0) {
-            YT_LOG_DEBUG("Sorted store is empty, nothing to flush (StoreId: %v)",
-                store->GetId());
+            YT_TLOG_DEBUG("Sorted store is empty, nothing to flush")
+                .With("StoreId", store->GetId());
             return TStoreFlushResult();
         }
 
@@ -1303,27 +1310,29 @@ TStoreFlushCallback TSortedStoreManager::MakeStoreFlushCallback(
             TabletContext_->GetDynamicConfig(),
             tabletSnapshot);
 
-        YT_LOG_DEBUG("Throttling blobs media write in sorted store flush (DiskSpace: %v)",
-            totalDiskSpace);
+        YT_TLOG_DEBUG("Throttling blobs media write in sorted store flush")
+            .With("DiskSpace", totalDiskSpace);
 
         WaitFor(mediumThrottler->Throttle(totalDiskSpace))
             .ThrowOnError();
 
-        YT_LOG_DEBUG("Sorted store flushed (StoreId: %v, StoreChunkId: %v, StoreChunkDiskSpace: %v%v, RowsInStore %v, FoundCacheRows: %v, DiscardedCacheRows: %v, FailedByMemoryCacheRows: %v)",
-            store->GetId(),
-            storeChunkWriter->GetChunkId(),
-            getDiskSpace(storeWriter, tabletSnapshot->Settings.StoreWriterOptions),
-            MakeFormatterWrapper([&] (auto* builder) {
-                if (hunkChunkPayloadWriter->HasHunks()) {
-                    builder->AppendFormat(", HunkChunkId: %v, HunkChunkDiskSpace: %v",
-                        hunkChunkPayloadWriter->GetChunkId(),
-                        getDiskSpace(hunkChunkWriter, tabletSnapshot->Settings.HunkWriterOptions));
-                }
-            }),
-            rowsInStore,
-            cacheUpdateStatistics.FoundRows,
-            cacheUpdateStatistics.DiscardedRows,
-            cacheUpdateStatistics.FailedByMemoryRows);
+        std::optional<TChunkId> hunkChunkId;
+        std::optional<i64> hunkChunkDiskSpace;
+        if (hunkChunkPayloadWriter->HasHunks()) {
+            hunkChunkId = hunkChunkPayloadWriter->GetChunkId();
+            hunkChunkDiskSpace = getDiskSpace(hunkChunkWriter, tabletSnapshot->Settings.HunkWriterOptions);
+        }
+
+        YT_TLOG_DEBUG("Sorted store flushed")
+            .With("StoreId", store->GetId())
+            .With("StoreChunkId", storeChunkWriter->GetChunkId())
+            .With("StoreChunkDiskSpace", getDiskSpace(storeWriter, tabletSnapshot->Settings.StoreWriterOptions))
+            .WithIf(hunkChunkId.has_value(), "HunkChunkId", hunkChunkId)
+            .WithIf(hunkChunkDiskSpace.has_value(), "HunkChunkDiskSpace", hunkChunkDiskSpace)
+            .With("RowsInStore", rowsInStore)
+            .With("FoundCacheRows", cacheUpdateStatistics.FoundRows)
+            .With("DiscardedCacheRows", cacheUpdateStatistics.DiscardedRows)
+            .With("FailedByMemoryCacheRows", cacheUpdateStatistics.FailedByMemoryRows);
 
         TStoreFlushResult result;
 
@@ -1544,9 +1553,9 @@ void TSortedStoreManager::TrySplitPartitionByAddedStores(
     }
 
     if (proposedPivots.size() > 1) {
-        YT_LOG_DEBUG("Requesting partition split while adding stores (PartitionId: %v, SplitFactor: %v)",
-            partition->GetId(),
-            proposedPivots.size());
+        YT_TLOG_DEBUG("Requesting partition split while adding stores")
+            .With("PartitionId", partition->GetId())
+            .With("SplitFactor", proposedPivots.size());
 
         partition->RequestImmediateSplit(std::move(proposedPivots));
 
@@ -1635,18 +1644,18 @@ TSortedDynamicStore::TRowBlockedHandler TSortedStoreManager::CreateRowBlockedHan
 }
 
 void TSortedStoreManager::DrainSerializationHeap(
-    TLockSerializationState* serializationStuff,
+    TLockSerializationState* serializationState,
     int lockIndex,
     bool onAfterSnapshotLoaded)
 {
-    auto barrierTimestamp = serializationStuff->PreparedTransactions.empty()
+    auto barrierTimestamp = serializationState->PreparedTransactions.empty()
         ? MaxTimestamp
-        : serializationStuff->PreparedTransactions.begin()->PrepareTimestamp;
+        : serializationState->PreparedTransactions.begin()->PrepareTimestamp;
 
-    while (!serializationStuff->SerializingTransactions.empty() &&
-        serializationStuff->CommitTimestampOfTopSerializingTransaction() < barrierTimestamp)
+    while (!serializationState->SerializingTransactions.empty() &&
+        serializationState->CommitTimestampOfTopSerializingTransaction() < barrierTimestamp)
     {
-        auto transactionToSerialize = serializationStuff->SerializingTransactions.extract_min();
+        auto transactionToSerialize = serializationState->SerializingTransactions.extract_min();
         auto* transaction = transactionToSerialize.SharedWriteTransaction.Transaction;
         Tablet_->GetTabletWriteManager()->OnTransactionPartCommitted(
             transaction,
@@ -1793,12 +1802,19 @@ TSortedDynamicStore::TRowBlockedWaitingResult TSortedStoreManager::WaitOnBlocked
     }
 
     auto transactionId = transaction->GetId();
-    YT_LOG_DEBUG("Waiting on blocked row (Key: %v, LockIndex: %v, TransactionId: %v, ReadTimestamp: %v, Timeout: %v)",
-        RowToKey(*Tablet_->GetPhysicalSchema(), row),
-        conflictInfo.LockIndex,
-        transactionId,
-        conflictInfo.ReadTimestamp,
-        timeout);
+    YT_TLOG_DEBUG("Waiting on blocked row")
+        .With("Key", RowToKey(*Tablet_->GetPhysicalSchema(), row))
+        .With("LockIndex", conflictInfo.LockIndex)
+        .With("TransactionId", transactionId)
+        .With("ReadTimestamp", conflictInfo.ReadTimestamp)
+        .With("Timeout", timeout);
+
+    // When waiting for a per-row serializing transaction row can become ready to read
+    // even if transaction is not totally finished.
+    if (Tablet_->GetSerializationType() == ETabletTransactionSerializationType::PerRow) {
+        const auto& mountConfig = Tablet_->GetSettings().MountConfig;
+        timeout = std::min(timeout, mountConfig->PerRowSerializationBlockedRowWaitQuantum);
+    }
 
     auto waitResult = WaitFor(transaction->GetFinished().WithTimeout(timeout));
     if (!waitResult.IsOK() && waitResult.GetCode() != NYT::EErrorCode::Timeout) {
@@ -1829,13 +1845,23 @@ TError TSortedStoreManager::CheckOverflow() const
     const auto& mountConfig = Tablet_->GetSettings().MountConfig;
     if (ActiveStore_ && ActiveStore_->GetMaxDataWeight() >= mountConfig->MaxDynamicStoreRowDataWeight) {
         return TError("Maximum row data weight limit reached")
-            << TErrorAttribute("store_id", ActiveStore_->GetId())
-            << TErrorAttribute("key", RowToKey(*Tablet_->GetPhysicalSchema(), ActiveStore_->GetMaxDataWeightWitnessKey()))
-            << TErrorAttribute("data_weight", ActiveStore_->GetMaxDataWeight())
-            << TErrorAttribute("data_weight_limit", mountConfig->MaxDynamicStoreRowDataWeight);
+            .With("store_id", ActiveStore_->GetId())
+            .With("key", RowToKey(*Tablet_->GetPhysicalSchema(), ActiveStore_->GetMaxDataWeightWitnessKey()))
+            .With("data_weight", ActiveStore_->GetMaxDataWeight())
+            .With("data_weight_limit", mountConfig->MaxDynamicStoreRowDataWeight);
     }
 
     return TStoreManagerBase::CheckOverflow();
+}
+
+std::vector<TUnversionedRow> TSortedStoreManager::GetSerializationStateKeysSample() const
+{
+    static_assert(std::ranges::sized_range<decltype(SerializationStateByKey_)>);
+
+    auto range = std::ranges::views::keys(SerializationStateByKey_)
+        | std::views::take(100);
+
+    return RangeTo<std::vector<TUnversionedRow>>(std::move(range));
 }
 
 void TSortedStoreManager::AddUnleashedBackingStore(TSortedDynamicStorePtr unleashedBackingStore)
@@ -1844,17 +1870,18 @@ void TSortedStoreManager::AddUnleashedBackingStore(TSortedDynamicStorePtr unleas
         UnleashedBackingStores_,
         std::pair{unleashedBackingStore->GetId(), unleashedBackingStore});
 
-    YT_LOG_DEBUG("Added unleashed backing store (StoreId: %v, UnleashedBackingStoreCount: %v)",
-        unleashedBackingStore->GetId(),
-        UnleashedBackingStores_.size());
+    YT_TLOG_DEBUG("Added unleashed backing store")
+        .With("StoreId", unleashedBackingStore->GetId())
+        .With("UnleashedBackingStoreCount", UnleashedBackingStores_.size());
 
-    YT_LOG_ALERT_IF(UnleashedBackingStores_.size() >= CriticalUnleashedStoreCount,
-        "Too many unleashed backing stores (UnleashedBackingStoreCount: %v, CriticalUnleashedStoreCount: %v)",
-        UnleashedBackingStores_.size(),
-        CriticalUnleashedStoreCount);
+    YT_TLOG_ALERT_IF(UnleashedBackingStores_.size() >= CriticalUnleashedStoreCount, "Too many unleashed backing stores")
+        .With("UnleashedBackingStoreCount", UnleashedBackingStores_.size())
+        .With("CriticalUnleashedStoreCount", CriticalUnleashedStoreCount);
 }
 
-void TSortedStoreManager::ReleaseUnleashedBackingStore(TDynamicStoreId unleashedBackingStoreId)
+void TSortedStoreManager::ReleaseUnleashedBackingStore(
+    TDynamicStoreId unleashedBackingStoreId,
+    TRevision expectedMountRevision)
 {
     auto it = UnleashedBackingStores_.find(unleashedBackingStoreId);
 
@@ -1863,20 +1890,20 @@ void TSortedStoreManager::ReleaseUnleashedBackingStore(TDynamicStoreId unleashed
         // It is known to be used if while ReleaseUnleashedBackingStoreWeak callback was waiting to execute
         // tablet was unmounted and mounted back to the same cell.
 
-        YT_LOG_DEBUG("Could not find unleashed backing store by its id (StoreId: %v, UnleashedBackingStoreCount: %v)",
-            unleashedBackingStoreId,
-            UnleashedBackingStores_.size());
+        YT_TLOG_DEBUG("Could not find unleashed backing store by its id")
+            .With("StoreId", unleashedBackingStoreId)
+            .With("UnleashedBackingStoreCount", UnleashedBackingStores_.size());
 
         return;
     }
 
-    Tablet_->AdvanceTransientConflictHorizonTimestamp(it->second->GetMaxTimestamp());
+    Tablet_->AdvanceTransientConflictHorizonTimestamp(it->second->GetMaxTimestamp(), expectedMountRevision);
 
     UnleashedBackingStores_.erase(it);
 
-    YT_LOG_DEBUG("Removed unleashed backing store (StoreId: %v, UnleashedBackingStoreCount: %v)",
-        unleashedBackingStoreId,
-        UnleashedBackingStores_.size());
+    YT_TLOG_DEBUG("Removed unleashed backing store")
+        .With("StoreId", unleashedBackingStoreId)
+        .With("UnleashedBackingStoreCount", UnleashedBackingStores_.size());
 }
 
 TSortedStoreManager::TSerializationStateByLockMap* TSortedStoreManager::FindKeySerializationState(TSortedDynamicRow row)
@@ -1893,20 +1920,6 @@ TSortedStoreManager::TSerializationStateByLockMap* TSortedStoreManager::FindKeyS
     } else {
         return nullptr;
     }
-}
-
-TSortedStoreManager::TSerializationStateByLockMap& TSortedStoreManager::GetKeySerializationState(TSortedDynamicRow row)
-{
-    auto schema = Tablet_->GetPhysicalSchema();
-
-    auto it = SerializationStateByKey_.find(TSchemafulSortedDynamicRow{row, *schema});
-    YT_VERIFY(it != SerializationStateByKey_.end());
-
-    if (SortedStoreSerializationStateProbabilisticVerificationNeeded()) {
-        YT_VERIFY(RowToKey(*schema, row) == it->first);
-    }
-
-    return it->second;
 }
 
 TSortedStoreManager::TSerializationStateByLockMap& TSortedStoreManager::GetOrCreateKeySerializationState(TSortedDynamicRow row)

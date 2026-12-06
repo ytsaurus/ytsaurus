@@ -5,35 +5,19 @@
 #include "private.h"
 #include "queue_export_manager.h"
 
-#include <yt/yt/ytlib/chunk_client/chunk_spec_fetcher.h>
-#include <yt/yt/ytlib/chunk_client/chunk_teleporter.h>
-#include <yt/yt/ytlib/chunk_client/chunk_meta_extensions.h>
-#include <yt/yt/ytlib/chunk_client/input_chunk.h>
+#include <yt/yt/ytlib/api/internal_proxy/config.h>
+#include <yt/yt/ytlib/api/internal_proxy/export_queue.h>
 
 #include <yt/yt/ytlib/cypress_client/rpc_helpers.h>
 
-#include <yt/yt/ytlib/hive/cluster_directory.h>
+#include <yt/yt/ytlib/object_client/object_service_proxy.h>
 
-#include <yt/yt/ytlib/table_client/chunk_meta_extensions.h>
-#include <yt/yt/ytlib/table_client/table_ypath_proxy.h>
-
-#include <yt/yt/ytlib/transaction_client/helpers.h>
-#include <yt/yt/ytlib/transaction_client/transaction_manager.h>
-
-#include <yt/yt/client/chunk_client/data_statistics.h>
-#include <yt/yt/client/chunk_client/helpers.h>
-
-#include <yt/yt/client/table_client/helpers.h>
+#include <yt/yt/client/queue_client/config.h>
+#include <yt/yt/client/queue_client/queue_export.h>
 
 #include <yt/yt/client/transaction_client/helpers.h>
 
-#include <yt/yt/client/queue_client/config.h>
-
-#include <library/cpp/yt/containers/enum_indexed_array.h>
-
-#include <library/cpp/cron_expression/cron_expression.h>
-
-#include <util/generic/map.h>
+#include <yt/yt/core/ytree/ypath_proxy.h>
 
 namespace NYT::NQueueAgent {
 
@@ -43,6 +27,7 @@ using namespace NConcurrency;
 using namespace NChunkClient;
 using namespace NCypressClient;
 using namespace NHiveClient;
+using namespace NInternalProxy;
 using namespace NProfiling;
 using namespace NObjectClient;
 using namespace NQueueClient;
@@ -55,8 +40,6 @@ using namespace NLogging;
 using namespace NYPath;
 using namespace NYson;
 using namespace NYTree;
-using namespace NChunkClient::NProto;
-using namespace NTableClient::NProto;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -87,69 +70,16 @@ namespace {
 // Unix timestamp T corresponds to TInstant::Seconds(T).
 // Most of calculations are done with unix time, since we chose our granularity to be in seconds.
 
-//! Find export unix ts range containing #now for a given #exportConfig.
-//!
-//! Returns [#beginTs; endTs), where endTs is also export unix ts describing the range.
-//! Alternatively, beginTs is export unix ts that comes before endTs.
-std::pair<ui64, ui64> GetExportUnixTsRange(
-    TInstant now,
-    const TQueueStaticExportConfigPtr exportConfig)
+//! Export schedule described by #exportConfig.
+TQueueExportSchedule GetExportSchedule(const TQueueStaticExportConfigPtr& exportConfig)
 {
     if (exportConfig->ExportPeriod) {
-        auto period = exportConfig->ExportPeriod->Seconds();
-        YT_VERIFY(period > 0);
-
-        std::pair<ui64, ui64> result;
-        result.first = (now.Seconds() / period) * period;
-        result.second = result.first + period;
-        return result;
+        return TQueueExportSchedule(*exportConfig->ExportPeriod);
     }
 
-    static const auto UTCTimezone = NDatetime::TTimeZone{};
-
-    TCronExpression cronExpression{*exportConfig->ExportCronSchedule};
-    auto nowCivilSecond = NDatetime::Convert(now, UTCTimezone);
-    auto endCivilSecond = cronExpression.CronNext(nowCivilSecond);
-    return std::pair<ui64, ui64>{
-        NDatetime::Convert(cronExpression.CronPrev(endCivilSecond), UTCTimezone).Seconds(),
-        NDatetime::Convert(endCivilSecond, UTCTimezone).Seconds()};
+    return TQueueExportSchedule(TQueueExportCronExpression(*exportConfig->ExportCronSchedule));
 }
 
-std::pair<ui64, ui64> GetExportUnixTsRange(
-    ui64 unixTs,
-    const TQueueStaticExportConfigPtr exportConfig)
-{
-    return GetExportUnixTsRange(TInstant::Seconds(unixTs), exportConfig);
-}
-
-//! The greatest export unix ts lower than #now according to #exportPeriod.
-ui64 GetExportUnixTsUpperBound(
-    TInstant now,
-    const TQueueStaticExportConfigPtr exportConfig)
-{
-    return GetExportUnixTsRange(now, exportConfig).first;
-}
-
-//! Calculate how long the export period before timestamp #exportUnixTs was, according to the provided #exportConfig.
-//!
-//! \note Function throws if #exportUnixTs is not a valid export timestamp.
-ui64 GetLastExportPeriod(ui64 exportUnixTs, const TQueueStaticExportConfigPtr exportConfig)
-{
-    if (exportConfig->ExportPeriod) {
-        return exportConfig->ExportPeriod->Seconds();
-    }
-
-    static const auto UTCTimezone = NDatetime::TTimeZone{};
-
-    TCronExpression cronExpression{*exportConfig->ExportCronSchedule};
-    auto exportUnixTsCivilSecond = NDatetime::Convert(TInstant::Seconds(exportUnixTs), UTCTimezone);
-    if (cronExpression.CronPrev(cronExpression.CronNext(exportUnixTsCivilSecond)) != exportUnixTsCivilSecond) {
-        THROW_ERROR_EXCEPTION("Value of exportUnixTs is not a valid export timestamp")
-            << TErrorAttribute("exportUnixTs", exportUnixTs)
-            << TErrorAttribute("cronExpression", *exportConfig->ExportCronSchedule);
-    }
-    return exportUnixTs - NDatetime::Convert(cronExpression.CronPrev(exportUnixTsCivilSecond), UTCTimezone).Seconds();
-}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -171,7 +101,7 @@ void TQueueTabletExportProgress::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TQueueExportProgress::Update(i64 tabletIndex, TChunkId chunkId, TTimestamp maxTimestamp, i64 rowCount)
+void TQueueExportProgress::Update(i64 tabletIndex, TChunkId chunkId, TTimestamp maxTimestamp, i64 chunkCount, i64 rowCount)
 {
     auto tabletProgressIt = Tablets.find(tabletIndex);
     if (tabletProgressIt == Tablets.end()) {
@@ -179,7 +109,7 @@ void TQueueExportProgress::Update(i64 tabletIndex, TChunkId chunkId, TTimestamp 
     }
 
     tabletProgressIt->second->LastChunk = chunkId;
-    ++tabletProgressIt->second->ChunkCount;
+    tabletProgressIt->second->ChunkCount += chunkCount;
     tabletProgressIt->second->MaxTimestamp = std::max(tabletProgressIt->second->MaxTimestamp, maxTimestamp);
     tabletProgressIt->second->RowCount = rowCount;
 }
@@ -235,18 +165,16 @@ public:
         const TLogger& logger)
         : Client_(std::move(client))
         , Invoker_(std::move(invoker))
-        , Connection_(std::move(Client_->GetNativeConnection()))
         , ProfilingCounters_(std::move(profilingCounters))
         , Queue_(std::move(queue))
         , ExportConfig_(std::move(exportConfig))
         , DynamicConfig_(std::move(dynamicConfig))
         , IsInitialInvocation_(isInitialInvocation)
-        , Logger(logger.WithTag(
-            "ExportDirectory: %v, ExportPeriod: %v, ExportCronSchedule: %v, IsInitialInvocation: %v",
-            ExportConfig_->ExportDirectory,
-            ExportConfig_->ExportPeriod,
-            ExportConfig_->ExportCronSchedule,
-            IsInitialInvocation_))
+        , Logger(logger
+            .WithTag("ExportDirectory", ExportConfig_->ExportDirectory)
+            .WithTag("ExportPeriod", ExportConfig_->ExportPeriod)
+            .WithTag("ExportCronSchedule", ExportConfig_->ExportCronSchedule)
+            .WithTag("IsInitialInvocation", IsInitialInvocation_))
     { }
 
     TFuture<void> Run()
@@ -269,7 +197,6 @@ public:
 private:
     const NNative::IClientPtr Client_;
     const IInvokerPtr Invoker_;
-    const NNative::IConnectionPtr Connection_;
     const TQueueExportProfilingCountersPtr ProfilingCounters_;
 
     const TYPath Queue_;
@@ -290,16 +217,8 @@ private:
     //! NB: We use the instant above to compute this value, i.e. it corresponds to the host's physical time.
     //! This is fine, see the comment for Run above.
     ui64 ExportUnixTsUpperBound_;
-    //! Corresponds to the queue being exported.
-    TUserObject QueueObject_;
-    TTableSchemaPtr QueueSchema_;
-    TMasterTableSchemaId QueueSchemaId_;
-    //! Original chunk specs fetched from master.
-    std::vector<TChunkSpec> ChunkSpecs_;
-    //! Grouping of chunk specs by their corresponding export unix ts.
-    TMap<ui64, std::vector<const TChunkSpec*>> ChunkSpecsToExportByUnixTs_;
-    //! Ids of hunk chunks referenced by corresponding group of chunk specs scheduled for export.
-    THashMap<ui64, std::vector<TChunkId>> HunkChunkIdsToExportByUnixTs_;
+    //! Id of the queue being exported.
+    TObjectId QueueObjectId_;
     // Export task part error.
     TError ExportError_;
     //! Most recent export progress.
@@ -310,41 +229,16 @@ private:
     static constexpr TStringBuf ExportDestinationAttributeName_ = "queue_static_export_destination";
     static constexpr TStringBuf ExporterAttributeName_ = "queue_static_exporter";
 
-    struct TTaskPart final
-    {
-        //! Export unix ts of exported table to be created.
-        const ui64 ExportUnixTs;
-
-        //! Chunk specs corresponding to exported table to be created.
-        const std::vector<const TChunkSpec*>& ChunkSpecsToExport;
-
-        //! Ids of hunk chunks referenced by chunks corresponding to this task part.
-        const std::vector<TChunkId>* HunkChunkIdsToExport = nullptr;
-
-        //! Options used for Cypress requests.
-        TTransactionalOptions TransactionOptions;
-        //! Corresponds to the actual output table created.
-        TUserObject DestinationObject;
-        TTransactionPtr UploadTransaction;
-
-        //! Data statistics collected from attaching chunks.
-        TDataStatistics DataStatistics;
-
-        bool ShouldExportHunkChunks() const
-        {
-            return HunkChunkIdsToExport && !HunkChunkIdsToExport->empty();
-        }
-    };
-
-    std::vector<TTaskPart> TaskParts_;
-
     //! Performs the following steps:
     //!   1) Starts transaction, obtain locks on input queue (snapshot) and <export_directory>/@queue_static_exporter attribute (shared).
     //!   2) Determines export unix ts upper bound as the most recent exported table that can be created according to the current physical time.
     //!   3) Fetches chunk specs, skipping dynamic stores, already exported chunks and chunks with timestamp larger than
     //!      the export unix timestamp upper bound.
     //!   4) Groups together chunk specs by export unix ts corresponding to their export unix ts.
-    //!   5) Creates exported table for each chunk spec group in nested transaction, stopping at the first failed, creating at most MaxExportedTableCountPerTask tables.
+    //!   5) For tables with hunk chunks drops groups starting with the first one that has a reference to an unsealed hunk chunk.
+    //!   6) Creates at most MaxExportedTableCountPerTask exported tables, stopping at the first failure.
+    //!
+    //! NB: Steps 3-6 are performed by #TQueueExportRunner.
     //!
     //! NB: We use the host's physical time to compute the unix ts of the next table to export.
     //! We rely on this time being mostly monotonous and not too different from the cluster time obtained via timestamp generation.
@@ -353,98 +247,108 @@ private:
     //! exported into later tables, which is perfectly fine.
     void DoRun()
     {
-        YT_LOG_INFO("Started export task");
+        YT_TLOG_INFO("Started export task");
         auto logFinally = Finally([&] {
-            YT_LOG_INFO("Finished export task");
+            YT_TLOG_INFO("Finished export task");
         });
 
         auto transaction = WaitFor(Client_->StartTransaction(ETransactionType::Master))
             .ValueOrThrow();
 
         auto transactionId = transaction->GetId();
-        auto queueObjectId = WaitFor(transaction->LockNode(Queue_, ELockMode::Snapshot))
-            .ValueOrThrow()
-            .NodeId;
 
-        // We take a shared lock with some fixed fictional attribute key (#ExporterAttributeName_),
-        // which acts as exclusive lock for this export directory across all queue agent instances.
-        WaitFor(transaction->LockNode(
-            ExportConfig_->ExportDirectory,
-            ELockMode::Shared,
-            TLockNodeOptions{
-                .AttributeKey = TString(ExporterAttributeName_),
-            }))
-            .ThrowOnError();
-
-        Options_.TransactionId = transactionId;
-
-        YT_LOG_INFO("Started export transaction and locked nodes (TransactionId: %v)",
-            transactionId);
-
-        TaskInstant_ = TInstant::Now();
-        ExportUnixTsUpperBound_ = GetExportUnixTsUpperBound(TaskInstant_, ExportConfig_);
-
-        QueueObject_ = TUserObject(FromObjectId(queueObjectId), transactionId);
-
-        PrepareQueueForExport();
-        auto currentExportProgress = ValidateDestinationAndFetchProgress();
-        YT_VERIFY(currentExportProgress);
-        QueueExportProgress_ = currentExportProgress;
-        if (currentExportProgress->LastExportUnixTs >= ExportUnixTsUpperBound_) {
-            if (IsInitialInvocation_) {
-                YT_LOG_WARNING(
-                    "Rows corresponding to this export unix ts have already been exported according to the last export unix ts (ExportUnixTsUpperBound: %v, LastExportUnixTs: %v)",
-                    ExportUnixTsUpperBound_,
-                    currentExportProgress->LastExportUnixTs);
-                return;
-            } else {
-                THROW_ERROR_EXCEPTION(
-                    "Rows corresponding to export unix ts %v have already been exported as last export unix ts is %v",
-                    ExportUnixTsUpperBound_,
-                    currentExportProgress->LastExportUnixTs);
-            }
-        }
-
-        FetchChunkSpecs();
-        SelectChunkSpecsToExport(currentExportProgress);
-        PrepareTaskParts();
-
+        // NB: These are only filled in the try block below, but are needed after the transaction is committed.
+        TQueueExportProgressPtr newExportProgress;
+        i64 preparedTableCount = 0;
         int exportedTableCount = 0;
-        auto newExportProgress = CloneYsonStruct(currentExportProgress);
-        newExportProgress->QueueObjectId = QueueObject_.ObjectId;
+        int skippedTableCount = 0;
+        std::optional<TProgressDiff> diff;
+        try {
+            auto queueObjectId = WaitFor(transaction->LockNode(Queue_, ELockMode::Snapshot))
+                .ValueOrThrow()
+                .NodeId;
 
-        if (TaskParts_.empty()) {
-            // NB(apachee): New export progress is taking into account if there are chunks
-            // to export, meaning in this case only last successful export task instant would
-            // be changed.
-            YT_LOG_DEBUG("No chunks to export, committing export transaction prematurely (TransactionId: %v)",
-                transactionId);
-        } else {
-            for (auto& taskPart : TaskParts_) {
-                auto taskPartError = RunTaskPart(taskPart, transaction);
-                if (!taskPartError.IsOK()) {
-                    YT_LOG_ERROR(taskPartError);
-                    ExportError_ = taskPartError;
-                    break;
+            // We take a shared lock with some fixed fictional attribute key (#ExporterAttributeName_),
+            // which acts as exclusive lock for this export directory across all queue agent instances.
+            WaitFor(transaction->LockNode(
+                ExportConfig_->ExportDirectory,
+                ELockMode::Shared,
+                TLockNodeOptions{
+                    .AttributeKey = std::string(ExporterAttributeName_),
+                }))
+                .ThrowOnError();
+
+            Options_.TransactionId = transactionId;
+
+            YT_TLOG_INFO("Started export transaction and locked nodes")
+                .With("TransactionId", transactionId);
+
+            TaskInstant_ = TInstant::Now();
+            ExportUnixTsUpperBound_ = GetExportUnixTsUpperBound(TaskInstant_, GetExportSchedule(ExportConfig_));
+
+            QueueObjectId_ = queueObjectId;
+
+            auto currentExportProgress = ValidateDestinationAndFetchProgress();
+            YT_VERIFY(currentExportProgress);
+            QueueExportProgress_ = currentExportProgress;
+            if (currentExportProgress->LastExportUnixTs >= ExportUnixTsUpperBound_) {
+                if (IsInitialInvocation_) {
+                    YT_TLOG_WARNING("Rows corresponding to this export unix ts have already been exported according to the last export unix ts")
+                        .With("ExportUnixTsUpperBound", ExportUnixTsUpperBound_)
+                        .With("LastExportUnixTs", currentExportProgress->LastExportUnixTs);
+                    return;
+                } else {
+                    THROW_ERROR_EXCEPTION(
+                        "Rows corresponding to export unix ts %v have already been exported as last export unix ts is %v",
+                        ExportUnixTsUpperBound_,
+                        currentExportProgress->LastExportUnixTs);
                 }
-
-                AdvanceExportProgress(taskPart, newExportProgress);
-
-                ++exportedTableCount;
             }
+
+            auto exportResult = ExportQueue(currentExportProgress);
+
+            CheckStartOffsets(exportResult);
+
+            preparedTableCount = exportResult.PreparedTableCount;
+            newExportProgress = CloneYsonStruct(currentExportProgress);
+            newExportProgress->QueueObjectId = QueueObjectId_;
+
+            if (exportResult.Tables.empty()) {
+                // NB(apachee): New export progress is taking into account if there are chunks
+                // to export, meaning in this case only last successful export task instant would
+                // be changed.
+                YT_TLOG_DEBUG("No chunks to export, committing export transaction prematurely")
+                    .With("TransactionId", transactionId);
+            } else {
+                for (const auto& exportedTable : exportResult.Tables) {
+                    if (!exportedTable.Error.IsOK()) {
+                        YT_TLOG_ERROR("Queue export task part failed")
+                            .With(exportedTable.Error);
+                        ExportError_ = exportedTable.Error;
+                        break;
+                    }
+
+                    AdvanceExportProgress(exportedTable, newExportProgress);
+
+                    ++exportedTableCount;
+                }
+            }
+
+            skippedTableCount = preparedTableCount - exportedTableCount;
+
+            newExportProgress->LastExportTaskInstant = TaskInstant_;
+            if (skippedTableCount == 0) {
+                newExportProgress->LastSuccessfulExportTaskInstant = TaskInstant_;
+                newExportProgress->LastSuccessfulExportIterationInstant = TaskInstant_;
+            } else {
+                YT_VERIFY(!ExportError_.IsOK());
+            }
+
+            diff = UpdateCypressExportProgress(currentExportProgress, newExportProgress);
+        } catch (const std::exception&) {
+            YT_UNUSED_FUTURE(transaction->Abort());
+            throw;
         }
-
-        int skippedTableCount = std::ssize(TaskParts_) - exportedTableCount;
-
-        newExportProgress->LastExportTaskInstant = TaskInstant_;
-        if (skippedTableCount == 0) {
-            newExportProgress->LastSuccessfulExportTaskInstant = TaskInstant_;
-            newExportProgress->LastSuccessfulExportIterationInstant = TaskInstant_;
-        } else {
-            YT_VERIFY(!ExportError_.IsOK());
-        }
-
-        auto diff = UpdateCypressExportProgress(currentExportProgress, newExportProgress);
 
         auto commitResultOrError = WaitFor(transaction->Commit());
         THROW_ERROR_EXCEPTION_IF_FAILED(
@@ -454,152 +358,22 @@ private:
 
         QueueExportProgress_ = newExportProgress;
 
-        YT_LOG_DEBUG("Finished creating exported tables (PreparedTableCount: %v, ExportedTableCount: %v, SkippedTableCount: %v)",
-            TaskParts_.size(),
-            exportedTableCount,
-            skippedTableCount);
+        YT_TLOG_DEBUG("Finished creating exported tables")
+            .With("PreparedTableCount", preparedTableCount)
+            .With("ExportedTableCount", exportedTableCount)
+            .With("SkippedTableCount", skippedTableCount);
 
-        ProfilingCounters_->ExportedRows.Increment(diff.RowCount);
-        ProfilingCounters_->ExportedChunks.Increment(diff.ChunkCount);
+        ProfilingCounters_->ExportedRows.Increment(diff->RowCount);
+        ProfilingCounters_->ExportedChunks.Increment(diff->ChunkCount);
         ProfilingCounters_->ExportedTables.Increment(exportedTableCount);
         ProfilingCounters_->SkippedTables.Increment(skippedTableCount);
     }
 
-    void PrepareTaskParts()
-    {
-        TaskParts_.reserve(ChunkSpecsToExportByUnixTs_.size());
-
-        int preparedTableCount = 0;
-
-        for (const auto& [exportUnixTs, chunkSpecs] : ChunkSpecsToExportByUnixTs_) {
-            if (preparedTableCount >= DynamicConfig_.MaxExportedTableCountPerTask) {
-                break;
-            }
-
-            TaskParts_.push_back(TTaskPart{
-                .ExportUnixTs = exportUnixTs,
-                .ChunkSpecsToExport = chunkSpecs,
-            });
-
-            auto hunkChunkIdsIt = HunkChunkIdsToExportByUnixTs_.find(exportUnixTs);
-            if (hunkChunkIdsIt != HunkChunkIdsToExportByUnixTs_.end()) {
-                TaskParts_.back().HunkChunkIdsToExport = &hunkChunkIdsIt->second;
-            }
-
-            ++preparedTableCount;
-        }
-
-        YT_LOG_DEBUG("Prepared for creating exported tables (TableCount: %v, AvailableTableCount: %v, MaxExportedTableCountPerTask: %v)",
-            preparedTableCount,
-            ChunkSpecsToExportByUnixTs_.size(),
-            DynamicConfig_.MaxExportedTableCountPerTask);
-    }
-
-    TError RunTaskPart(TTaskPart& taskPart, const ITransactionPtr& parentTransaction)
-    {
-        if (taskPart.ChunkSpecsToExport.empty()) {
-            return TError();
-        }
-
-        try {
-            GuardedRunTaskPart(taskPart, parentTransaction);
-        } catch (const std::exception& ex) {
-            return TError("Queue export task part failed")
-                << ex
-                << TErrorAttribute("export_unix_ts", taskPart.ExportUnixTs);
-        }
-        return TError();
-    }
-
-    void GuardedRunTaskPart(TTaskPart& taskPart, const ITransactionPtr& parentTransaction)
-    {
-        auto taskPartTransaction = WaitFor(parentTransaction->StartTransaction(ETransactionType::Master))
-            .ValueOrThrow();
-        taskPart.TransactionOptions.TransactionId = taskPartTransaction->GetId();
-
-        CreateOutputTable(taskPart);
-        BeginUpload(taskPart);
-        TeleportChunkMeta(taskPart);
-        AttachChunks(taskPart);
-        EndUpload(taskPart);
-
-        WaitFor(taskPartTransaction->Commit())
-            .ThrowOnError();
-    }
-
-    //! Advances #progress in-place by taking into account chunks from task part.
-    void AdvanceExportProgress(const TTaskPart& taskPart, TQueueExportProgressPtr& progress) const
-    {
-        for (const auto chunkSpec : taskPart.ChunkSpecsToExport) {
-            TInputChunkPtr chunk = New<TInputChunk>(*chunkSpec);
-            // NB: This is guaranteed by setting omit_dynamic_stores(true) while fetching.
-            YT_VERIFY(!chunk->IsDynamicStore());
-
-            auto chunkFormat = FromProto<EChunkFormat>(chunkSpec->chunk_meta().format());
-            ValidateTableChunkFormatVersioned(chunkFormat, /*versioned*/ false);
-
-            auto miscExt = GetProtoExtension<TMiscExt>(chunkSpec->chunk_meta().extensions());
-            auto maxTimestamp = FromProto<TTimestamp>(miscExt.max_timestamp());
-
-            progress->Update(
-                chunkSpec->tablet_index(),
-                chunk->GetChunkId(),
-                maxTimestamp,
-                chunkSpec->table_row_index() + miscExt.row_count());
-        }
-
-        progress->LastExportUnixTs = taskPart.ExportUnixTs;
-    }
-
-    ui64 GetMinExportUnixTs(TTimestamp timestamp)
-    {
-        // NB: The timestamp is in range [unixTs, unixTs + 1). Since our granularity is in seconds, we can compute the
-        // next export unix ts as the strict next tick for the lower bound.
-        return GetExportUnixTsRange(UnixTimeFromTimestamp(timestamp), ExportConfig_).second;
-    }
-
-    static void GetAndFillBasicAttributes(
-        const TLogger& logger,
-        const NNative::IClientPtr& client,
-        TUserObject& object,
-        bool populateSecurityTags)
-    {
-        const auto& Logger = logger;
-
-        YT_LOG_DEBUG("Started collecting basic attributes");
-
-        auto proxy = CreateObjectServiceReadProxy(client, TMasterReadOptions().ReadFrom);
-        auto req = TObjectYPathProxy::GetBasicAttributes(object.GetPath());
-        req->set_populate_security_tags(populateSecurityTags);
-        SetTransactionId(req, *object.TransactionId);
-
-        auto rspOrError = WaitFor(proxy.Execute(req));
-        THROW_ERROR_EXCEPTION_IF_FAILED(
-            rspOrError,
-            "Error getting basic attributes of queue %v", object.GetPath());
-
-        const auto& rsp = rspOrError.Value();
-
-        object.ObjectId = FromProto<TObjectId>(rsp->object_id());
-        object.Type = TypeFromId(object.ObjectId);
-        object.ExternalCellTag = FromProto<TCellTag>(rsp->external_cell_tag());
-        object.ExternalTransactionId = rsp->has_external_transaction_id()
-            ? FromProto<TTransactionId>(rsp->external_transaction_id())
-            : *object.TransactionId;
-        if (populateSecurityTags) {
-            object.SecurityTags =
-                FromProto<std::vector<TSecurityTag>>(rsp->security_tags().items());
-        }
-
-        YT_LOG_DEBUG("Finished collecting basic attributes");
-    }
-
     IAttributeDictionaryPtr FetchNodeAttributes(const TYPath& path, const std::vector<TStringBuf>& attributeKeys) const
     {
-        YT_LOG_DEBUG(
-            "Started fetching attributes (Path: %v, PathRequestedAttributes: %v)",
-            path,
-            attributeKeys);
+        YT_TLOG_DEBUG("Started fetching attributes")
+            .With("Path", path)
+            .With("PathRequestedAttributes", attributeKeys);
 
         // TODO(achulkov2): Change to simple Client_->GetNode with attributes.
         auto proxy = CreateObjectServiceReadProxy(Client_, TMasterReadOptions().ReadFrom);
@@ -614,44 +388,10 @@ private:
             attributeKeys,
             path);
 
-        YT_LOG_DEBUG(
-            "Finished fetching attributes (Path: %v, PathRequestedAttributes: %v)",
-            path,
-            attributeKeys);
+        YT_TLOG_DEBUG("Finished fetching attributes")
+            .With("Path", path)
+            .With("PathRequestedAttributes", attributeKeys);
         return ConvertToAttributes(TYsonString(rspOrError.Value()->value()));
-    }
-
-    void PrepareQueueForExport()
-    {
-        GetAndFillBasicAttributes(Logger, Client_, QueueObject_, /*populateSecurityTags*/ true);
-        YT_VERIFY(QueueObject_.GetObjectIdPath() == QueueObject_.GetPath());
-
-        if (QueueObject_.Type != EObjectType::Table) {
-            THROW_ERROR_EXCEPTION(
-                "Invalid type of %v: expected %Qlv, %Qlv found",
-                Queue_,
-                EObjectType::Table,
-                QueueObject_.Type);
-        }
-
-        auto attributes = FetchNodeAttributes(
-            QueueObject_.GetPath(), {"chunk_count", "dynamic", "schema", "schema_id"});
-
-        if (!attributes->Get<bool>("dynamic")) {
-            THROW_ERROR_EXCEPTION("Queue %v should be a dynamic table", Queue_);
-        }
-
-        QueueSchema_ = attributes->Get<TTableSchemaPtr>("schema");
-        QueueSchemaId_ = attributes->Get<TMasterTableSchemaId>("schema_id");
-        if (QueueSchema_->IsSorted()) {
-            THROW_ERROR_EXCEPTION("Queue %v should be an ordered dynamic table", Queue_);
-        }
-
-        if (!ExportConfig_->EnableExportFromQueueWithHunks && QueueSchema_->HasHunkColumns()) {
-            THROW_ERROR_EXCEPTION("Exporting queue %v that contains hunk columns is disabled", Queue_);
-        }
-
-        QueueObject_.ChunkCount = attributes->Get<i64>("chunk_count");
     }
 
     TQueueExportProgressPtr ValidateDestinationAndFetchProgress()
@@ -661,439 +401,107 @@ private:
             {ExportDestinationAttributeName_, ExportProgressAttributeName_});
 
         auto destinationConfig = exportDirectoryAttributes->Get<TQueueStaticExportDestinationConfig>(ExportDestinationAttributeName_);
-        if (destinationConfig.OriginatingQueueId != QueueObject_.ObjectId) {
+        if (destinationConfig.OriginatingQueueId != QueueObjectId_) {
             THROW_ERROR_EXCEPTION(
                 "Destination config is not configured to accept exports from queue %v, configured id %v does not match queue id %v",
                 Queue_,
                 destinationConfig.OriginatingQueueId,
-                QueueObject_.ObjectId);
+                QueueObjectId_);
         }
 
         auto currentExportProgress = exportDirectoryAttributes->Find<TQueueExportProgressPtr>(ExportProgressAttributeName_);
 
         // COMPAT(apachee): There are exports without "queue_object_id" field set. We do not want to ignore export progress in this case.
         if (currentExportProgress && !currentExportProgress->QueueObjectId) {
-            currentExportProgress->QueueObjectId = QueueObject_.ObjectId;
+            currentExportProgress->QueueObjectId = QueueObjectId_;
         }
 
         // NB(apachee): If export progress corresponds to different queue, then assume it's the first export in this directory.
-        if (currentExportProgress && currentExportProgress->QueueObjectId == QueueObject_.ObjectId) {
+        if (currentExportProgress && currentExportProgress->QueueObjectId == QueueObjectId_) {
             return currentExportProgress;
         }
 
         return New<TQueueExportProgress>();
     }
 
-    void SelectChunkSpecsToExport(const TQueueExportProgressPtr& currentExportProgress)
+    TExportQueueIntoStaticTableResult ExportQueue(const TQueueExportProgressPtr& currentExportProgress)
     {
-        std::map<i64, std::vector<const TChunkSpec*>> tabletToChunkSpecs;
-        for (const auto& chunkSpec : ChunkSpecs_) {
-            tabletToChunkSpecs[chunkSpec.tablet_index()].push_back(&chunkSpec);
+        THashMap<i64, TChunkId> lastExportedChunkIds;
+        THashMap<i64, i64> startOffsets;
+        for (const auto& [tabletIndex, tabletProgress] : currentExportProgress->Tablets) {
+            lastExportedChunkIds[tabletIndex] = tabletProgress->LastChunk;
+            startOffsets[tabletIndex] = tabletProgress->RowCount;
         }
 
-        // NB(apachee): It is possible that rows corresponding to the last exported table were flushed late, in which case we export those rows to the next exported table.
-        auto initialAccumulatedMinExportUnixTs = GetExportUnixTsRange(
-            currentExportProgress->LastExportUnixTs,
-            ExportConfig_).second;
+        TExportQueueIntoStaticTableOptions options;
+        options.TransactionId = Options_.TransactionId;
+        options.TableCountLimit = DynamicConfig_.MaxExportedTableCountPerTask;
+        options.ExportTtl = ExportConfig_->ExportTtl;
+        options.OutputTableNamePattern = ExportConfig_->OutputTableNamePattern;
+        options.UseUpperBoundForTableNames = ExportConfig_->UseUpperBoundForTableNames;
+        options.EnableExportFromQueueWithHunks = ExportConfig_->EnableExportFromQueueWithHunks;
 
-        for (const auto& [tabletIndex, chunkSpecs] : tabletToChunkSpecs) {
-            auto lastExportedSpecIt = std::find_if(chunkSpecs.begin(), chunkSpecs.end(), [&, tabletIndex = tabletIndex] (auto* chunkSpec) {
-                auto tabletProgressIt = currentExportProgress->Tablets.find(tabletIndex);
-                return tabletProgressIt != currentExportProgress->Tablets.end() && tabletProgressIt->second->LastChunk == FromProto<TChunkId>(chunkSpec->chunk_id());
-            });
+        auto startTimestamp = TimestampFromUnixTime(currentExportProgress->LastExportUnixTs);
 
-            // NB(apachee): Monotonically increasing export unix ts to provide intra-tablet chunk order.
-            // It is required in case of weak commit ordering, as in this case latter chunks might have smaller max timestamps.
-            ui64 accumulatedMinExportUnixTs = initialAccumulatedMinExportUnixTs;
+        auto exporterConfig = New<TQueueExportRunnerConfig>();
+        exporterConfig->MaxTableCountPerCall = DynamicConfig_.MaxExportedTableCountPerTask;
+        exporterConfig->MaxHunkChunkCountPerFetch = DynamicConfig_.MaxHunkChunkCountPerFetch;
+        TQueueExportRunner exporter(std::move(exporterConfig));
 
-            auto specToExportIt = (lastExportedSpecIt == chunkSpecs.end() ? chunkSpecs.begin() : (lastExportedSpecIt + 1));
-            for (; specToExportIt != chunkSpecs.end(); ++specToExportIt) {
-                auto* chunkSpec = *specToExportIt;
-                // TODO(achulkov2): Get rid of this allocation?
-                TInputChunkPtr chunk = New<TInputChunk>(*chunkSpec);
-                // NB: This is guaranteed by setting omit_dynamic_stores(true) while fetching.
-                YT_VERIFY(!chunk->IsDynamicStore());
-
-                auto chunkFormat = FromProto<EChunkFormat>(chunkSpec->chunk_meta().format());
-                ValidateTableChunkFormatVersioned(chunkFormat, /*versioned*/ false);
-
-                auto miscExt = GetProtoExtension<TMiscExt>(chunkSpec->chunk_meta().extensions());
-                auto maxTimestamp = FromProto<TTimestamp>(miscExt.max_timestamp());
-                accumulatedMinExportUnixTs = std::max(accumulatedMinExportUnixTs, GetMinExportUnixTs(maxTimestamp));
-                // We only export chunks which are compatible with the export unix ts upper bound.
-                if (accumulatedMinExportUnixTs > ExportUnixTsUpperBound_) {
-                    // NB: Latter chunks might have smaller max timestamps in case of weak commit ordering, but we do
-                    // not export any of them to maintain intra-tablet chunk order within the exported tables.
-                    break;
-                }
-
-                ChunkSpecsToExportByUnixTs_[accumulatedMinExportUnixTs].push_back(chunkSpec);
-            }
-        }
-
-        if (QueueSchema_->HasHunkColumns()) {
-            for (const auto& [exportUnixTs, chunkSpecs] : ChunkSpecsToExportByUnixTs_) {
-                std::vector<TChunkId> hunkChunkIds;
-                for (const auto& chunkSpec : chunkSpecs) {
-                    if (auto hunkChunkRefsExt = FindProtoExtension<THunkChunkRefsExt>(chunkSpec->chunk_meta().extensions())) {
-                        for (const auto& ref : hunkChunkRefsExt->refs()) {
-                            hunkChunkIds.push_back(FromProto<TChunkId>(ref.chunk_id()));
-                        }
-                    }
-                }
-
-                if (!hunkChunkIds.empty()) {
-                    SortUnique(hunkChunkIds);
-                    EmplaceOrCrash(HunkChunkIdsToExportByUnixTs_, exportUnixTs, std::move(hunkChunkIds));
-                }
-            }
-        }
-    }
-
-    void FetchChunkSpecs()
-    {
-        YT_LOG_DEBUG("Started fetching chunk specs (Count: %v)", QueueObject_.ChunkCount);
-
-        auto prepareFetchRequest = [&] (const TChunkOwnerYPathProxy::TReqFetchPtr& request, int /*index*/) {
-            request->add_extension_tags(TProtoExtensionTag<TMiscExt>::Value);
-            request->add_extension_tags(TProtoExtensionTag<THunkChunkRefsExt>::Value);
-            request->set_omit_dynamic_stores(true);
-            SetTransactionId(request, *QueueObject_.TransactionId);
-        };
-
-        auto chunkSpecFetcher = New<TMasterChunkSpecFetcher>(
+        // NB: The queue is addressed by its id, since the path may have changed after it has been locked.
+        return WaitFor(exporter.ExportQueueIntoStaticTable(
             Client_,
-            TMasterReadOptions{},
-            Connection_->GetNodeDirectory(),
-            Connection_->GetInvoker(),
-            Connection_->GetConfig()->MaxChunksPerFetch,
-            Connection_->GetConfig()->MaxChunksPerLocateRequest,
-            prepareFetchRequest,
-            Logger);
-
-        chunkSpecFetcher->Add(
-            QueueObject_.ObjectId,
-            QueueObject_.ExternalCellTag,
-            // XXX(achulkov2, gritukan): YT-11825
-            /*chunkCount*/ -1);
-
-        WaitFor(chunkSpecFetcher->Fetch())
-            .ThrowOnError();
-
-        ChunkSpecs_ = chunkSpecFetcher->GetChunkSpecsOrderedNaturally();
-        YT_LOG_DEBUG("Finished fetching chunk specs (Count: %v)", ChunkSpecs_.size());
-    }
-
-    TString GetOutputTableName(ui64 unixTs)
-    {
-        auto periodInSeconds = GetLastExportPeriod(unixTs, ExportConfig_);
-
-        if (!ExportConfig_->UseUpperBoundForTableNames) {
-            unixTs -= periodInSeconds;
-        }
-
-        auto instant = TInstant::Seconds(unixTs);
-
-        auto outputTableName = ExportConfig_->OutputTableNamePattern;
-
-        std::vector<std::pair<TString, TString>> variables = {
-            {"%UNIX_TS", ToString(unixTs)},
-            {"%PERIOD", ToString(periodInSeconds)},
-            {"%ISO", instant.ToStringUpToSeconds()},
-        };
-
-        // Replace all occurrences of variables with their values.
-        for (const auto& [variable, value] : variables) {
-            for (size_t position = 0; (position = outputTableName.find(variable, position)) != TString::npos; ) {
-                outputTableName.replace(position, variable.length(), value);
-            }
-        }
-
-        return instant.FormatGmTime(outputTableName.c_str());
-    }
-
-    void CreateOutputTable(TTaskPart& taskPart)
-    {
-        auto destinationPath = Format(
-            "%s/%v",
+            FromObjectId(QueueObjectId_),
             ExportConfig_->ExportDirectory,
-            GetOutputTableName(taskPart.ExportUnixTs));
-        taskPart.DestinationObject = TUserObject(destinationPath, taskPart.TransactionOptions.TransactionId);
-
-        TCreateNodeOptions createOptions;
-        createOptions.TransactionId = taskPart.TransactionOptions.TransactionId;
-        createOptions.Attributes = CreateEphemeralAttributes();
-        if (ExportConfig_->ExportTtl) {
-            // NB(apachee): We use task part export ts to calculate expiration time for easier #ExportTtl logic. This may potentially
-            // lead to exported table being deleted right away leading to some overhead for queue agent and master, but this should
-            // rarely be the case, so we ignore it at this moment.
-            // NB(apachee): For TInstant <-> Unix Time conversion clarification see the comment at the top.
-            // TODO(apachee): Implement exported table skipping mechanics to further reduce queue agent and master load.
-            createOptions.Attributes->Set("expiration_time", TInstant::Seconds(taskPart.ExportUnixTs) + ExportConfig_->ExportTtl);
-        }
-        if (QueueSchema_->HasHunkColumns()) {
-            // NB: Teleportation of (journal) hunk chunks is not allowed.
-            createOptions.Attributes->Set("external_cell_tag", QueueObject_.ExternalCellTag);
-            createOptions.Attributes->Set("has_hunk_chunk_list", true);
-        }
-        WaitFor(Client_->CreateNode(taskPart.DestinationObject.GetPath(), EObjectType::Table, createOptions))
-            .ThrowOnError();
-
-        YT_LOG_DEBUG(
-            "Created output node for export (DestinationPath: %v, OutputTableNamePattern: %v, UseUpperBoundForTableNames: %v, ExportTtl: %v, ExportUnixTs: %v)",
-            taskPart.DestinationObject.GetPath(),
-            ExportConfig_->OutputTableNamePattern,
-            ExportConfig_->UseUpperBoundForTableNames,
-            ExportConfig_->ExportTtl,
-            taskPart.ExportUnixTs);
-
-        GetAndFillBasicAttributes(Logger, Client_, taskPart.DestinationObject, /*populateSecurityTags*/ false);
+            std::move(lastExportedChunkIds),
+            std::move(startOffsets),
+            startTimestamp,
+            GetExportSchedule(ExportConfig_),
+            std::move(options),
+            Logger))
+            .ValueOrThrow();
     }
 
-    TCellTagList GetAffectedCellTags(
-        const TTaskPart& taskPart,
-        const std::optional<TCellTag> cellTagToExclude)
+    //! Checks that the last exported chunk of each tablet ends exactly at the row count recorded for it,
+    //! which the export reports back to us.
+    //!
+    //! \note Throws if the check is enabled and the two disagree. Throwing here aborts the task transaction,
+    //! so none of the exported tables that have already been created within it survives.
+    void CheckStartOffsets(const TExportQueueIntoStaticTableResult& exportResult)
     {
-        THashSet<TCellTag> cellTags;
-
-        auto populateCellTags = [&] (TChunkId chunkId) {
-            auto cellTag = CellTagFromId(chunkId);
-            cellTags.insert(cellTag);
-        };
-
-        for (const auto& chunkSpec : taskPart.ChunkSpecsToExport) {
-            auto chunkId = FromProto<TChunkId>(chunkSpec->chunk_id());
-            populateCellTags(chunkId);
-        }
-        // NB: This is done just to ensure later on that all the chunks (including hunk ones) actually reside
-        // on the destitaion cell as we are not allowing teleporation in case of presence of (journal) hunk chunks.
-        if (taskPart.HunkChunkIdsToExport) {
-            for (const auto& hunkChunkId : *taskPart.HunkChunkIdsToExport) {
-                populateCellTags(hunkChunkId);
-            }
+        const auto& errors = exportResult.TabletOffsetMismatchErrors;
+        if (errors.empty()) {
+            return;
         }
 
-        cellTags.insert(taskPart.DestinationObject.ExternalCellTag);
+        ProfilingCounters_->RowCountMismatches.Increment(std::ssize(errors));
 
-        if (cellTagToExclude) {
-            cellTags.erase(*cellTagToExclude);
+        if (DynamicConfig_.EnableRowCountCheck) {
+            YT_TLOG_ALERT_AND_THROW("Mismatch between last chunk from tablet progress and row count from progress")
+                .With("TabletOffsetMismatchErrors", errors);
         }
-
-        return {cellTags.begin(), cellTags.end()};
     }
 
-    void BeginUpload(TTaskPart& taskPart)
+    //! Advances #progress in-place by taking into account the tablets of an exported table.
+    void AdvanceExportProgress(const TQueueExportStaticTable& exportedTable, const TQueueExportProgressPtr& progress) const
     {
-        auto destinationObjectCellTag = CellTagFromId(taskPart.DestinationObject.ObjectId);
-
-        auto cellTags = GetAffectedCellTags(
-            taskPart,
-            /*cellTagToExclude*/ destinationObjectCellTag);
-
-        if (QueueSchema_->HasHunkColumns() &&
-            !cellTags.empty() &&
-            (cellTags.size() != 1 || cellTags[0] != taskPart.DestinationObject.ExternalCellTag))
-        {
-            THROW_ERROR_EXCEPTION("Cannot perform cross-cell export of a queue that contains hunks")
-                << TErrorAttribute("queue_object_cell_tag", QueueObject_.ExternalCellTag)
-                << TErrorAttribute("destination_object_cell_tag", destinationObjectCellTag)
-                << TErrorAttribute("destination_object_external_cell_tag", taskPart.DestinationObject.ExternalCellTag)
-                << TErrorAttribute("affected_cell_tags", ToString(cellTags));
+        for (const auto& [tabletIndex, tabletExport] : exportedTable.Tablets) {
+            progress->Update(
+                tabletIndex,
+                tabletExport.LastChunk,
+                tabletExport.MaxTimestamp,
+                tabletExport.ChunkCount,
+                tabletExport.FinishOffset);
         }
 
-        auto proxy = CreateObjectServiceWriteProxy(Client_, destinationObjectCellTag);
-
-        auto req = TChunkOwnerYPathProxy::BeginUpload(taskPart.DestinationObject.GetObjectIdPath());
-        req->set_update_mode(ToProto(EUpdateMode::Overwrite));
-        req->set_lock_mode(ToProto(ELockMode::Exclusive));
-        if (CanUseSchemaId(taskPart)) {
-            ToProto(req->mutable_table_schema_id(), QueueSchemaId_);
-        } else {
-            ToProto(req->mutable_table_schema(), QueueSchema_);
-        }
-        req->set_schema_mode(ToProto(ETableSchemaMode::Strong));
-
-        req->set_upload_transaction_title(Format(
-            "Exporting queue %v to static table %v",
-            Queue_,
-            taskPart.DestinationObject.GetPath()));
-
-        ToProto(req->mutable_upload_transaction_secondary_cell_tags(), cellTags);
-        req->set_upload_transaction_timeout(
-            ToProto(Connection_->GetConfig()->UploadTransactionTimeout));
-        GenerateMutationId(req);
-
-        SetTransactionId(req, taskPart.TransactionOptions.TransactionId);
-
-        auto rspOrError = WaitFor(proxy.Execute(req));
-        THROW_ERROR_EXCEPTION_IF_FAILED(
-            rspOrError, "Error starting upload to %v", Queue_);
-
-        const auto& rsp = rspOrError.Value();
-
-        auto uploadTransactionId = FromProto<TTransactionId>(rsp->upload_transaction_id());
-
-        TTransactionAttachOptions attachOptions = {};
-        attachOptions.AutoAbort = true;
-        attachOptions.Ping = true;
-        attachOptions.PingAncestors = true;
-        attachOptions.PingPeriod = Connection_->GetConfig()->UploadTransactionPingPeriod;
-        taskPart.UploadTransaction = Client_->GetTransactionManager()->Attach(
-            uploadTransactionId,
-            attachOptions);
-
-        YT_LOG_DEBUG(
-            "Started upload transaction for queue export (Destination: %v, UploadTransactionId: %v, OutputTableSchemaId: %v)",
-            taskPart.DestinationObject.GetPath(),
-            taskPart.UploadTransaction->GetId(),
-            QueueSchemaId_);
-    }
-
-    void TeleportChunkMeta(const TTaskPart& taskPart)
-    {
-        YT_VERIFY(taskPart.UploadTransaction);
-
-        auto teleporter = New<TChunkTeleporter>(
-            Client_->GetNativeConnection()->GetConfig(),
-            Client_,
-            Client_->GetNativeConnection()->GetInvoker(),
-            taskPart.UploadTransaction->GetId(),
-            Logger);
-
-        for (const auto* chunkSpec : taskPart.ChunkSpecsToExport) {
-            teleporter->RegisterChunk(FromProto<TChunkId>(chunkSpec->chunk_id()), taskPart.DestinationObject.ExternalCellTag);
-        }
-        WaitFor(teleporter->Run())
-            .ThrowOnError();
-    }
-
-    TEnumIndexedArray<EChunkListContentType, TChunkListId> GetChunkListIds(const TTaskPart& taskPart)
-    {
-        YT_VERIFY(taskPart.UploadTransaction);
-
-        auto proxy = CreateObjectServiceWriteProxy(Client_, taskPart.DestinationObject.ExternalCellTag);
-        auto req = TChunkOwnerYPathProxy::GetUploadParams(taskPart.DestinationObject.GetObjectIdPath());
-        SetTransactionId(req, taskPart.UploadTransaction->GetId());
-        if (taskPart.ShouldExportHunkChunks()) {
-            req->set_fetch_hunk_chunk_list_id(true);
-        }
-
-        auto rspOrError = WaitFor(proxy.Execute(req));
-        THROW_ERROR_EXCEPTION_IF_FAILED(
-            rspOrError, "Error requesting upload parameters for %v", taskPart.DestinationObject.GetPath());
-
-        const auto& rsp = rspOrError.Value();
-        TEnumIndexedArray<EChunkListContentType, TChunkListId> result;
-        result[EChunkListContentType::Main] = FromProto<TChunkListId>(rsp->chunk_list_id());
-        if (taskPart.ShouldExportHunkChunks()) {
-            if (!rsp->has_hunk_chunk_list_id()) {
-                THROW_ERROR_EXCEPTION("Hunk chunk list id was not received");
-            }
-
-            result[EChunkListContentType::Hunk] = FromProto<TChunkListId>(rsp->hunk_chunk_list_id());
-        }
-
-        YT_LOG_DEBUG("Fetched chunk list ids (FetchResult: %v)",
-            result);
-
-        return result;
-    }
-
-    void AttachChunks(TTaskPart& taskPart)
-    {
-        YT_VERIFY(taskPart.UploadTransaction);
-
-        YT_LOG_DEBUG(
-            "Started chunk upload (Destination: %v, UploadTransactionId: %v, ChunkCount: %v)",
-            taskPart.DestinationObject.GetPath(),
-            taskPart.UploadTransaction->GetId(),
-            taskPart.ChunkSpecsToExport.size());
-
-        TChunkServiceProxy proxy(Client_->GetMasterChannelOrThrow(
-            EMasterChannelKind::Leader,
-            taskPart.DestinationObject.ExternalCellTag));
-
-        auto batchReq = proxy.ExecuteBatch();
-        GenerateMutationId(batchReq);
-        SetTransactionId(batchReq, taskPart.UploadTransaction->GetId());
-        SetSuppressUpstreamSync(&batchReq->Header(), true);
-
-        auto chunkListIds = GetChunkListIds(taskPart);
-
-        auto mainReq = batchReq->add_attach_chunk_trees_subrequests();
-        ToProto(mainReq->mutable_parent_id(), chunkListIds[EChunkListContentType::Main]);
-        for (const auto* chunkSpec : taskPart.ChunkSpecsToExport) {
-            *mainReq->add_child_ids() = chunkSpec->chunk_id();
-        }
-        mainReq->set_request_statistics(true);
-
-        if (taskPart.ShouldExportHunkChunks()) {
-            auto hunkReq = batchReq->add_attach_chunk_trees_subrequests();
-
-            ToProto(hunkReq->mutable_parent_id(), chunkListIds[EChunkListContentType::Hunk]);
-            for (auto hunkChunkId : *taskPart.HunkChunkIdsToExport) {
-                ToProto(hunkReq->add_child_ids(), hunkChunkId);
-            }
-            hunkReq->set_request_statistics(true);
-        }
-
-        auto batchRspOrError = WaitFor(batchReq->Invoke());
-        THROW_ERROR_EXCEPTION_IF_FAILED(
-            GetCumulativeError(batchRspOrError),
-            "Error attaching chunks to %v",
-            taskPart.DestinationObject.GetPath());
-
-        const auto& batchRsp = batchRspOrError.Value();
-
-        const auto& mainRsp = batchRsp->attach_chunk_trees_subresponses(0);
-        taskPart.DataStatistics = mainRsp.statistics();
-        if (taskPart.ShouldExportHunkChunks()) {
-            YT_VERIFY(batchRsp->attach_chunk_trees_subresponses_size() == 2);
-            const auto& hunkRsp = batchRsp->attach_chunk_trees_subresponses(1);
-            taskPart.DataStatistics += hunkRsp.statistics();
-        }
-
-        YT_LOG_DEBUG(
-            "Finished chunk upload (Destination: %v, UploadTransactionId: %v, ChunkCount: %v)",
-            taskPart.DestinationObject.GetPath(),
-            taskPart.UploadTransaction->GetId(),
-            taskPart.ChunkSpecsToExport.size());
-    }
-
-    void EndUpload(const TTaskPart& taskPart)
-    {
-        YT_VERIFY(taskPart.UploadTransaction);
-
-        auto proxy = CreateObjectServiceWriteProxy(Client_, CellTagFromId(taskPart.DestinationObject.ObjectId));
-
-        auto req = TChunkOwnerYPathProxy::EndUpload(taskPart.DestinationObject.GetObjectIdPath());
-        *req->mutable_statistics() = taskPart.DataStatistics;
-
-        std::vector<TSecurityTag> inferredSecurityTags;
-        inferredSecurityTags.insert(
-            inferredSecurityTags.end(),
-            QueueObject_.SecurityTags.begin(),
-            QueueObject_.SecurityTags.end());
-        SortUnique(inferredSecurityTags);
-
-        auto securityTags = taskPart.DestinationObject.Path.GetSecurityTags().value_or(inferredSecurityTags);
-
-        ToProto(req->mutable_security_tags()->mutable_items(), securityTags);
-        SetTransactionId(req, taskPart.UploadTransaction->GetId());
-        GenerateMutationId(req);
-
-        auto rspOrError = WaitFor(proxy.Execute(req));
-        THROW_ERROR_EXCEPTION_IF_FAILED(
-            rspOrError, "Error ending upload to %v", taskPart.DestinationObject.GetPath());
-
-        taskPart.UploadTransaction->Detach();
+        progress->LastExportUnixTs = UnixTimeFromTimestamp(exportedTable.FinishTimestamp);
     }
 
     TProgressDiff UpdateCypressExportProgress(
         const TQueueExportProgressPtr& currentExportProgress,
         const TQueueExportProgressPtr& newExportProgress)
     {
-        YT_VERIFY(newExportProgress->QueueObjectId == QueueObject_.ObjectId);
+        YT_VERIFY(newExportProgress->QueueObjectId == QueueObjectId_);
 
         TSetNodeOptions options;
         options.TransactionId = Options_.TransactionId;
@@ -1105,13 +513,10 @@ private:
 
 
         TProgressDiff diff{currentExportProgress, newExportProgress};
-        YT_LOG_DEBUG("Updated export progress (ExportedRows: %v, ExportedChunks: %v)", diff.RowCount, diff.ChunkCount);
+        YT_TLOG_DEBUG("Updated export progress")
+            .With("ExportedRows", diff.RowCount)
+            .With("ExportedChunks", diff.ChunkCount);
         return diff;
-    }
-
-    bool CanUseSchemaId(const TTaskPart& taskPart) const
-    {
-        return CellTagFromId(QueueObject_.ObjectId) == CellTagFromId(taskPart.DestinationObject.ObjectId);
     }
 };
 
@@ -1120,14 +525,17 @@ DEFINE_REFCOUNTED_TYPE(TQueueExportTask)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TQueueExportProfilingCounters::TQueueExportProfilingCounters(const TProfiler& profiler)
-    : ExportedRows(profiler.Counter("/exported_rows"))
-    , ExportedChunks(profiler.Counter("/exported_chunks"))
-    , ExportedTables(profiler.Counter("/exported_tables"))
-    , SkippedTables(profiler.Counter("/skipped_tables"))
-    , ExportTaskErrors(profiler.Counter("/export_task_errors"))
-    , TimeLag(profiler.TimeGauge("/time_lag"))
-    , TableLag(profiler.Gauge("/table_lag"))
+TQueueExportProfilingCounters::TQueueExportProfilingCounters(
+    const TProfiler& queueProfiler,
+    const TProfiler& queuePassProfiler)
+    : ExportedRows(queueProfiler.Counter("/exported_rows"))
+    , ExportedChunks(queueProfiler.Counter("/exported_chunks"))
+    , ExportedTables(queueProfiler.Counter("/exported_tables"))
+    , SkippedTables(queueProfiler.Counter("/skipped_tables"))
+    , ExportTaskErrors(queueProfiler.Counter("/export_task_errors"))
+    , TimeLag(queueProfiler.TimeGauge("/time_lag"))
+    , TableLag(queueProfiler.Gauge("/table_lag"))
+    , RowCountMismatches(queuePassProfiler.Counter("/row_count_mismatches"))
 { }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1137,11 +545,10 @@ class TQueueExporter
 {
 public:
     TQueueExporter(
-        TString exportName,
+        std::string exportName,
         TTablePath queue,
         TQueueStaticExportConfigPtr exportConfig,
         TQueueExporterDynamicConfig dynamicConfig,
-        TClientDirectoryPtr clientDirectory,
         IInvokerPtr invoker,
         IQueueExportManagerPtr queueExportManager,
         IAlertCollectorPtr alertCollector,
@@ -1153,11 +560,10 @@ public:
         , RetryBackoff_(DynamicConfig_.RetryBackoff)
         , ExportName_(std::move(exportName))
         , Queue_(std::move(queue))
-        , ClientDirectory_(std::move(clientDirectory))
         , Invoker_(std::move(invoker))
         , QueueExportManager_(std::move(queueExportManager))
         , AlertCollector_(std::move(alertCollector))
-        , ProfilingCounters_(New<TQueueExportProfilingCounters>(queueProfiler))
+        , ProfilingCounters_(New<TQueueExportProfilingCounters>(queueProfiler, queuePassProfiler))
         , PassProfiler_(queuePassProfiler)
         , Executor_(New<TPeriodicExecutor>(
             Invoker_,
@@ -1165,16 +571,16 @@ public:
                 &TQueueExporter::Pass,
                 MakeWeak(this)),
             DynamicConfig_.GetPeriodicExecutorOptions()))
-        , Logger(QueueExporterLogger().WithTag("%v, ExportName: %v",
-            logger.GetTag(),
-            ExportName_))
+        , Logger(QueueExporterLogger()
+            .WithTags(logger.GetTags())
+            .WithTag("ExportName", ExportName_))
     { }
 
     void Initialize() const
     {
         Executor_->Start();
 
-        YT_LOG_INFO("Queue exporter started");
+        YT_TLOG_INFO("Queue exporter started");
     }
 
     TQueueExportProgressPtr GetExportProgress() const override
@@ -1262,9 +668,8 @@ private:
 
     std::atomic<ui64> LastSuccessfulExportUnixTs_ = 0;
 
-    const TString ExportName_;
+    const std::string ExportName_;
     const TTablePath Queue_;
-    const TClientDirectoryPtr ClientDirectory_;
     const IInvokerPtr Invoker_;
     const IQueueExportManagerPtr QueueExportManager_;
     const IAlertCollectorPtr AlertCollector_;
@@ -1291,7 +696,7 @@ private:
         auto startTime = TInstant::Now();
 
         auto exportConfig = GetExportConfig();
-        auto exportUnixTs = GetExportUnixTsRange(startTime, exportConfig).first;
+        auto exportUnixTs = GetExportUnixTsUpperBound(startTime, GetExportSchedule(exportConfig));
 
         if (exportUnixTs <= LastSuccessfulExportUnixTs_.load()) {
             // Too early to run new export task.
@@ -1335,9 +740,9 @@ private:
             retryIndex = RetryBackoff_.GetInvocationIndex();
         }
 
-        YT_LOG_INFO("Doing retry backoff (BackoffDuration: %v, RetryIndex: %v)",
-            backoffDuration,
-            retryIndex);
+        YT_TLOG_INFO("Doing retry backoff")
+            .With("BackoffDuration", backoffDuration)
+            .With("RetryIndex", retryIndex);
 
         // TODO(apachee): Think of a way to ignore misconfigured exports completely
         // instead of artificially increasing pass period using retry backoff.
@@ -1366,7 +771,7 @@ private:
         }
 
         TQueueExportTaskPtr exportTask = New<TQueueExportTask>(
-            ClientDirectory_->GetClientOrThrow(Queue_.GetCluster().value()),
+            QueueExportManager_->GetQueueExportClientDirectory()->GetClientOrThrow(Queue_.GetCluster().value()),
             Invoker_,
             Queue_.GetPath(),
             exportConfig,
@@ -1393,8 +798,8 @@ private:
             }
             if (!exportTaskError.IsOK() || !exportTask->GetExportError().IsOK()) {
                 THROW_ERROR_EXCEPTION("Export task has errors")
-                    << TErrorAttribute("task_error", exportTaskError)
-                    << TErrorAttribute("export_error", exportTask->GetExportError());
+                    .With("task_error", exportTaskError)
+                    .With("export_error", exportTask->GetExportError());
             }
             if (!newExportProgressNonNull) {
                 THROW_ERROR_EXCEPTION("Export task result is missing new export progress without any errors");
@@ -1406,7 +811,7 @@ private:
     void ProfileExport(const TQueueStaticExportConfigPtr& exportConfig, bool hasError)
     {
         auto now = TInstant::Now();
-        auto exportUnixTsUpperBound = GetExportUnixTsUpperBound(now, exportConfig);
+        auto exportUnixTsUpperBound = GetExportUnixTsUpperBound(now, GetExportSchedule(exportConfig));
 
         ui64 timeLagSeconds = 0;
         auto exportProgress = GetExportProgress();
@@ -1418,7 +823,7 @@ private:
 
         // NB(apachee): Table lag is rounded up, since export period could've changed after the last successful export task.
         // In general case, for CRON schedules the table lag is an approximation.
-        auto exportPeriodSeconds = GetLastExportPeriod(exportUnixTsUpperBound, exportConfig);
+        auto exportPeriodSeconds = GetLastExportPeriod(exportUnixTsUpperBound, GetExportSchedule(exportConfig));
         ui64 tableLag = (timeLagSeconds + exportPeriodSeconds - 1) / exportPeriodSeconds;
 
         if (hasError) {
@@ -1446,11 +851,10 @@ DEFINE_REFCOUNTED_TYPE(TQueueExporter)
 ////////////////////////////////////////////////////////////////////////////////
 
 IQueueExporterPtr CreateQueueExporter(
-    TString exportName,
+    std::string exportName,
     TTablePath queue,
     TQueueStaticExportConfigPtr exportConfig,
     TQueueExporterDynamicConfig dynamicConfig,
-    TClientDirectoryPtr clientDirectory,
     IInvokerPtr invoker,
     IQueueExportManagerPtr queueExportManager,
     IAlertCollectorPtr alertCollector,
@@ -1462,7 +866,6 @@ IQueueExporterPtr CreateQueueExporter(
         std::move(queue),
         std::move(exportConfig),
         std::move(dynamicConfig),
-        std::move(clientDirectory),
         std::move(invoker),
         std::move(queueExportManager),
         std::move(alertCollector),

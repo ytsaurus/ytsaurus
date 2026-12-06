@@ -21,11 +21,12 @@ target_link_libraries(unittester-query-v2 PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
   library-query-unittests
+  library-query-proto
 )
 
 target_allocator(unittester-query-v2
@@ -47,7 +48,9 @@ target_link_options(unittester-query-v2 PRIVATE
 target_sources(unittester-query-v2 PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/library/query/unittests/v2/init.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/query/unittests/v2/ql_cast_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/library/query/unittests/v2/ql_hierarchical_join_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/query/unittests/v2/ql_nested_subqueries_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/library/query/unittests/v2/ql_union_all_ut.cpp
 )
 
 

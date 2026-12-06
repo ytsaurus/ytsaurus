@@ -6,7 +6,11 @@
 package ypath
 
 import (
+	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 
 	"go.ytsaurus.tech/yt/go/yson"
 )
@@ -66,9 +70,216 @@ func (p Path) JoinChild(names ...string) Path {
 	return p
 }
 
+func needsEscaping(ch byte) bool {
+	return isSpecialCharacter(ch) || ch < 32 || ch >= 128
+}
+
+// EscapeLiteral escapes a literal component of a YPath.
+// Path.Child appends its argument without escaping.
+func EscapeLiteral(value string) string {
+	const hexDigits = "0123456789abcdef"
+
+	i := 0
+	for i < len(value) && !needsEscaping(value[i]) {
+		i++
+	}
+	if i == len(value) {
+		return value
+	}
+
+	var result strings.Builder
+	result.Grow(i + 4*(len(value)-i))
+	result.WriteString(value[:i])
+	for ; i < len(value); i++ {
+		ch := value[i]
+		switch {
+		case isSpecialCharacter(ch):
+			result.WriteByte('\\')
+			result.WriteByte(ch)
+		case needsEscaping(ch):
+			result.WriteString(`\x`)
+			result.WriteByte(hexDigits[ch>>4])
+			result.WriteByte(hexDigits[ch&15])
+		default:
+			result.WriteByte(ch)
+		}
+	}
+	return result.String()
+}
+
+// UnescapeLiteral decodes escape sequences in a literal component of a YPath.
+// It returns an error for invalid or incomplete escape sequences.
+func UnescapeLiteral(value string) (string, error) {
+	i := strings.IndexByte(value, '\\')
+	if i == -1 {
+		return value, nil
+	}
+
+	var result strings.Builder
+	result.Grow(len(value))
+	result.WriteString(value[:i])
+	for ; i < len(value); i++ {
+		if value[i] != '\\' {
+			result.WriteByte(value[i])
+			continue
+		}
+
+		i++
+		if i == len(value) {
+			return "", fmt.Errorf("ypath: unterminated escape sequence")
+		}
+
+		switch {
+		case isSpecialCharacter(value[i]):
+			result.WriteByte(value[i])
+		case value[i] == 'x':
+			if i+2 >= len(value) {
+				return "", fmt.Errorf("ypath: unterminated escape sequence")
+			}
+			ch, err := strconv.ParseUint(value[i+1:i+3], 16, 8)
+			if err != nil {
+				return "", fmt.Errorf("ypath: invalid escape sequence")
+			}
+			result.WriteByte(byte(ch))
+			i += 2
+		default:
+			return "", fmt.Errorf("ypath: invalid escape sequence")
+		}
+	}
+	return result.String(), nil
+}
+
 func (p Path) Child(name string) Path {
 	p += Path("/" + name)
 	return p
+}
+
+// SetMapValue sets a value in nested map[string]any and []any values using a path relative to root.
+// The path must contain one or more literal keys or list indices, each prefixed with a slash.
+// A negative list index counts from the end of the list.
+// Values wrapped in *yson.ValueWithAttrs are traversed through their Value field.
+// If force is true, missing intermediate maps are created.
+func SetMapValue(root map[string]any, path Path, value any, force bool) error {
+	keys, err := mapPathKeys(path)
+	if err != nil {
+		return err
+	}
+	_, err = editValue(root, keys, value, force, false)
+	return err
+}
+
+// RemoveMapValue removes a value from nested map[string]any and []any values using a path relative to root.
+// The path has the same form as in SetMapValue.
+// It reports whether the value existed; a missing key or list index is not an error.
+func RemoveMapValue(root map[string]any, path Path) (bool, error) {
+	keys, err := mapPathKeys(path)
+	if err != nil {
+		return false, err
+	}
+	if _, err = editValue(root, keys, nil, false, true); errors.Is(err, errNoSuchChild) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func mapPathKeys(path Path) ([]string, error) {
+	if len(path) == 0 || path[0] != '/' {
+		return nil, fmt.Errorf("ypath: expected a relative path starting with '/'")
+	}
+	var keys []string
+	start := 1
+	for i := 1; i < len(path); i++ {
+		switch {
+		case path[i] == '\\':
+			i++
+		case path[i] == '/':
+			keys = append(keys, string(path[start:i]))
+			start = i + 1
+		case isSpecialCharacter(path[i]):
+			return nil, fmt.Errorf("ypath: unexpected %q in map key", path[i])
+		}
+	}
+	keys = append(keys, string(path[start:]))
+
+	for i, key := range keys {
+		if key == "" {
+			return nil, fmt.Errorf("ypath: empty map key")
+		}
+		var err error
+		if keys[i], err = UnescapeLiteral(key); err != nil {
+			return nil, err
+		}
+	}
+	return keys, nil
+}
+
+var errNoSuchChild = errors.New("ypath: no such child")
+
+// editValue returns the value to store in place of node, since removing a list element shortens the slice.
+func editValue(node any, keys []string, value any, force, remove bool) (any, error) {
+	key, last := keys[0], len(keys) == 1
+	switch node := node.(type) {
+	case *yson.ValueWithAttrs:
+		if node == nil {
+			break
+		}
+		child, err := editValue(node.Value, keys, value, force, remove)
+		if err != nil {
+			return nil, err
+		}
+		node.Value = child
+		return node, nil
+	case map[string]any:
+		if node == nil {
+			break
+		}
+		if last && !remove {
+			node[key] = value
+			return node, nil
+		}
+		child, ok := node[key]
+		if !ok && (remove || !force) {
+			return nil, fmt.Errorf("%w %q", errNoSuchChild, key)
+		}
+		if last {
+			delete(node, key)
+			return node, nil
+		}
+		if !ok {
+			child = make(map[string]any)
+		}
+		child, err := editValue(child, keys[1:], value, force, remove)
+		if err != nil {
+			return nil, err
+		}
+		node[key] = child
+		return node, nil
+	case []any:
+		index, err := strconv.Atoi(key)
+		if err != nil {
+			return nil, fmt.Errorf("ypath: invalid list index %q", key)
+		}
+		if index < 0 {
+			index += len(node)
+		}
+		if index < 0 || index >= len(node) {
+			return nil, fmt.Errorf("%w %q", errNoSuchChild, key)
+		}
+		if last && remove {
+			return slices.Delete(node, index, index+1), nil
+		}
+		if last {
+			node[index] = value
+			return node, nil
+		}
+		child, err := editValue(node[index], keys[1:], value, force, remove)
+		if err != nil {
+			return nil, err
+		}
+		node[index] = child
+		return node, nil
+	}
+	return nil, fmt.Errorf("ypath: expected a non-nil map or list to look up %q, got %T", key, node)
 }
 
 // ListIndex returns path referencing n-th element of p, given that p references a list.

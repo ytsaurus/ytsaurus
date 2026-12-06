@@ -6,16 +6,16 @@ namespace NYT {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TSkeletonTest, TestSimple)
+TEST(TSkeletonTest, Simple)
 {
     auto error =
         TError(TErrorCode(1), "foo")
-            << TError(TErrorCode(2), "bar")
-            << TError(TErrorCode(3), "baz")
-            << TError(TErrorCode(2), "bar")
-            << (TError(TErrorCode(4), "qux")
-                << TError(TErrorCode(5), "quux"))
-            << TError(TErrorCode(3), "baz");
+            .With(TError(TErrorCode(2), "bar"))
+            .With(TError(TErrorCode(3), "baz"))
+            .With(TError(TErrorCode(2), "bar"))
+            .With(TError(TErrorCode(4), "qux")
+                .With(TError(TErrorCode(5), "quux")))
+            .With(TError(TErrorCode(3), "baz"));
 
     TStringBuf expectedSkeleton = "#1: foo @ [#2: bar; #3: baz; #4: qux @ [#5: quux]]";
     EXPECT_EQ(
@@ -26,11 +26,11 @@ TEST(TSkeletonTest, TestSimple)
         error.GetSkeleton());
 }
 
-class TTestReplacement
+class TReplacementTest
     : public testing::TestWithParam<std::tuple<std::string, std::string>>
 { };
 
-TEST_P(TTestReplacement, TestReplacement)
+TEST_P(TReplacementTest, Replacement)
 {
     auto error = TError(TErrorCode(42), std::get<0>(GetParam()), TError::TDisableFormat{});
     auto expectedSkeleton = std::string("#42: ") + std::get<1>(GetParam());
@@ -41,8 +41,8 @@ TEST_P(TTestReplacement, TestReplacement)
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    TTestReplacement,
-    TTestReplacement,
+    TReplacementTest,
+    TReplacementTest,
     ::testing::Values(
         std::tuple{
             "foo; bar 123-abc-987654-fed //home some-node.yp-c.yandex.net:1234 0-0-0-0",
@@ -71,6 +71,10 @@ INSTANTIATE_TEST_SUITE_P(
         std::tuple{
             "Access denied for user \"robot-yt\"",
             "Access denied for user <user>",
+        },
+        std::tuple{
+            "Replication era mismatch: expected 1201, got 1300",
+            "Replication era mismatch: expected <era>, got <era>",
         }
     )
 );

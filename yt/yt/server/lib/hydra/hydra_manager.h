@@ -19,6 +19,15 @@ namespace NYT::NHydra {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TCausalState
+{
+    TCausalTime CausalTime;
+    i64 SequenceNumber = 0;
+    int SegmentId = 0;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 // Hydra interface is divided into two parts. ISimpleHydraManager is a subset of interface as seen from the
 // composite automaton (in particular, from tablet write code), while IHydraManager is a full-fledged interface.
 // The first one is extracted in order to simplify unit-testing.
@@ -84,7 +93,7 @@ struct ISimpleHydraManager
     /*!
      *  \note Thread affinity: AutomatonThread
      */
-    virtual TFuture<void> Reconfigure(TDynamicDistributedHydraManagerConfigPtr config) = 0;
+    virtual void Reconfigure(TDynamicDistributedHydraManagerConfigPtr config) = 0;
 
     //! Returns |true| if Hydra is entering read only move.
     /*!
@@ -97,6 +106,12 @@ struct ISimpleHydraManager
      *  \note Thread affinity: AutomatonThread
      */
     virtual NLogging::ELogLevel GetMutationHandlerFailureLogLevel(TStringBuf mutationType) const = 0;
+
+    //! Returns log level at which unknown automaton parts on snapshot load are reported.
+    /*!
+     *  \note Thread affinity: any
+     */
+    virtual NLogging::ELogLevel GetUnknownAutomatonPartsLogLevel() const = 0;
 
     //! Raised within the automaton thread when the peer has started leading
     //! and enters recovery.
@@ -233,9 +248,17 @@ struct IHydraManager
      */
     virtual TLogicalTime GetLogicalTime() const = 0;
 
+    //! Returns the latest completed state, or the latest causal state at #causalTime.
+    /*!
+     *  \note Thread affinity: AutomatonThread
+     */
+    virtual TCausalState GetCausalStateOrThrow(std::optional<TCausalTime> causalTime) const = 0;
+
     virtual bool IsDiscombobulated() const = 0;
 
     virtual i64 GetSequenceNumber() const = 0;
+
+    virtual TError GetLastRestartError() const = 0;
 
     //! Raised during periodic leader lease checks.
     //! A subscriber must start an appropriate check and return a future

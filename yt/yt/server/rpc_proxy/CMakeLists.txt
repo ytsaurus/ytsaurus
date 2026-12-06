@@ -33,10 +33,11 @@ target_link_libraries(yt-server-rpc_proxy PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
+  yt-core-https
   ytserver
   server-lib-chunk_pools
   server-lib-cypress_registrar
-  server-lib-rpc_proxy
+  server-lib-api_service
   server-lib-shuffle_server
   yt-yt-ytlib
   yt-client-arrow

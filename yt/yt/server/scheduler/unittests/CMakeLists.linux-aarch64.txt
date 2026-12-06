@@ -31,7 +31,7 @@ target_link_libraries(unittester-scheduler PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   cpp-testing-gtest
   cpp-testing-gtest_main
   yt-server-scheduler
@@ -55,6 +55,7 @@ target_link_options(unittester-scheduler PRIVATE
 )
 
 target_sources(unittester-scheduler PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/scheduler/unittests/allocation_update_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/server/scheduler/unittests/helpers_ut.cpp
 )
 

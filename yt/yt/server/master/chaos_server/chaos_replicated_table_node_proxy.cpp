@@ -22,8 +22,6 @@
 #include <yt/yt/ytlib/api/native/connection.h>
 #include <yt/yt/ytlib/api/native/client.h>
 
-#include <yt/yt/ytlib/chaos_client/chaos_node_service_proxy.h>
-
 #include <yt/yt/ytlib/table_client/table_ypath_proxy.h>
 
 #include <yt/yt/ytlib/hive/cluster_directory.h>
@@ -186,9 +184,9 @@ private:
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::ChaosCellBundle)
             .SetWritable(true)
             .SetReplicated(true)
-            .SetPresent(IsObjectAlive(impl->ChaosCellBundle())));
+            .SetPresent(IsObjectAlive(impl->GetChaosCellBundle())));
         descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::ChaosCellBundleId)
-            .SetPresent(IsObjectAlive(impl->ChaosCellBundle())));
+            .SetPresent(IsObjectAlive(impl->GetChaosCellBundle())));
         descriptors->push_back(EInternedAttributeKey::Dynamic);
         descriptors->push_back(EInternedAttributeKey::ReplicationCardId);
         descriptors->push_back(EInternedAttributeKey::OwnsReplicationCard);
@@ -245,11 +243,10 @@ private:
     {
         const auto* node = GetThisImpl();
         bool hasNonEmptySchema = node->HasNonEmptySchema();
-        const auto* trunkNode = node->GetTrunkNode();
 
         switch (key) {
             case EInternedAttributeKey::ChaosCellBundle:
-                if (const auto& bundle = trunkNode->ChaosCellBundle()) {
+                if (auto bundle = node->GetChaosCellBundle()) {
                     BuildYsonFluently(consumer)
                         .Value(bundle->GetName());
                     return true;
@@ -258,7 +255,7 @@ private:
                 }
 
             case EInternedAttributeKey::ChaosCellBundleId:
-                if (const auto& bundle = trunkNode->ChaosCellBundle()) {
+                if (auto bundle = node->GetChaosCellBundle()) {
                     BuildYsonFluently(consumer)
                         .Value(bundle->GetId());
                     return true;
@@ -440,56 +437,15 @@ private:
 
         switch (key) {
             case EInternedAttributeKey::Era:
-                return GetReplicationCard()
-                    .Apply(BIND([] (const TReplicationCardPtr& card) {
-                        return BuildYsonStringFluently()
-                            .Value(card->Era);
-                    }));
-
             case EInternedAttributeKey::CoordinatorCellIds:
-                return GetReplicationCard({.IncludeCoordinators = true})
-                    .Apply(BIND([] (const TReplicationCardPtr& card) {
-                        return BuildYsonStringFluently()
-                            .Value(card->CoordinatorCellIds);
-                    }));
-
-            case EInternedAttributeKey::Replicas: {
-                auto options = TReplicationCardFetchOptions{
-                    .IncludeProgress = true,
-                    .IncludeHistory = true,
-                    .IncludeReplicatedTableOptions = true,
-                };
-
-                return GetReplicationCard(options)
-                    .Apply(BIND([=] (const TReplicationCardPtr& card) {
-                        auto replicasLags = ComputeReplicasLag(card->Replicas);
-                        auto lastEraTimestamp = GetLastEraTimestamp(card);
-                        return BuildYsonStringFluently()
-                            .DoMapFor(replicasLags, [&] (TFluentMap fluent, const auto& lagPair) {
-                                const auto& [replicaId, replicaLag] = lagPair;
-                                const auto& replicas = card->Replicas;
-                                const auto& replica = replicas.find(replicaId)->second;
-                                const auto& replicaHistory = replica.History;
-                                auto minTimestamp = GetReplicationProgressMinTimestamp(replica.ReplicationProgress);
-                                bool replicaReachedLastOwnEra =
-                                    (!replicaHistory.empty() && minTimestamp >= replicaHistory.back().Timestamp);
-                                fluent
-                                    .Item(ToString(replicaId))
-                                    .BeginMap()
-                                        .Item("cluster_name").Value(replica.ClusterName)
-                                        .Item("replica_path").Value(replica.ReplicaPath)
-                                        .Item("state").Value(replica.State)
-                                        .Item("mode").Value(replica.Mode)
-                                        .Item("content_type").Value(replica.ContentType)
-                                        .Item("replication_lag_timestamp").Value(minTimestamp)
-                                        .Item("replication_lag_time").Value(replicaLag)
-                                        .Item("replicated_table_tracker_enabled").Value(replica.EnableReplicatedTableTracker)
-                                        .Item("replica_reached_last_own_era").Value(replicaReachedLastOwnEra)
-                                        .Item("replica_reached_last_global_era").Value(minTimestamp >= lastEraTimestamp)
-                                    .EndMap();
-                            });
-                    }));
-            }
+            case EInternedAttributeKey::Replicas:
+            case EInternedAttributeKey::ReplicatedTableOptions:
+            case EInternedAttributeKey::ReplicationCollocationId:
+            case EInternedAttributeKey::CollocatedReplicationCardIds:
+                return GetReplicationCardAttribute(
+                    Bootstrap_->GetClusterConnection(),
+                    table->GetReplicationCardId(),
+                    key);
 
             case EInternedAttributeKey::Schema: {
                 if (!table->GetSchema()) {
@@ -499,46 +455,9 @@ private:
                 return tableManager->GetYsonTableSchemaAsync(table->GetSchema());
             }
 
-            case EInternedAttributeKey::ReplicatedTableOptions:
-                return GetReplicationCard({.IncludeReplicatedTableOptions = true})
-                    .Apply(BIND([] (const TReplicationCardPtr& card) {
-                        return BuildYsonStringFluently()
-                            .Value(card->ReplicatedTableOptions);
-                    }));
-
-            case EInternedAttributeKey::ReplicationCollocationId:
-                return GetReplicationCard()
-                    .Apply(BIND([] (const TReplicationCardPtr& card) {
-                        return BuildYsonStringFluently()
-                            .Value(card->ReplicationCardCollocationId);
-                    }));
-
-            case EInternedAttributeKey::CollocatedReplicationCardIds: {
-                auto id = GetThisImpl()->GetReplicationCardId();
-                auto connection = Bootstrap_->GetClusterConnection();
-                return GetReplicationCard()
-                    .AsUnique().Apply(BIND([connection = std::move(connection), id] (TReplicationCardPtr&& card) {
-                        if (card->ReplicationCardCollocationId.IsEmpty()) {
-                            return MakeFuture(
-                                BuildYsonStringFluently()
-                                    .BeginList()
-                                    .EndList());
-                        }
-
-                        return GetCollocatedReplicationCards(
-                            card->ReplicationCardCollocationId,
-                            id,
-                            std::move(connection))
-                            .AsUnique().Apply(BIND([] (std::vector<TReplicationCardId>&& ids) {
-                                return BuildYsonStringFluently()
-                                    .Value(ids);
-                            }));
-                    }));
-            }
-
             case EInternedAttributeKey::AllReplicasReachedLastGlobalEra:
-                return GetReplicationCard(MinimalFetchOptions)
-                    .Apply(BIND([=] (const TReplicationCardPtr& card) {
+                return GetReplicationCard(FetchOptionsWithProgress, /*bypassCache*/ false)
+                    .Apply(BIND([] (const TReplicationCardPtr& card) {
                         auto lastEraTimestamp = GetLastEraTimestamp(card);
 
                         bool allReplicasReachedLastGlobalEra = true;
@@ -561,7 +480,7 @@ private:
 
                 // TODO(osidorkin): Write better implementation after replication card progress format is changed (YT-17817)
                 return TChaosReplicatedTableTabletsCountGetter::GetTabletsCountYson(
-                    GetReplicationCard({.IncludeHistory = true}),
+                    GetReplicationCard({.IncludeHistory = true}, /*bypassCache*/ false),
                     Bootstrap_->GetClusterConnection());
             }
 
@@ -603,45 +522,15 @@ private:
         return TBase::DoInvoke(context);
     }
 
-    TFuture<TReplicationCardPtr> GetReplicationCard(const TReplicationCardFetchOptions& options = {})
+    TFuture<TReplicationCardPtr> GetReplicationCard(
+        const TReplicationCardFetchOptions& options = {},
+        bool bypassCache = true)
     {
         return ::NYT::NChaosServer::GetReplicationCard(
             Bootstrap_->GetClusterConnection(),
             GetThisImpl()->GetReplicationCardId(),
-            options);
-    }
-
-    static TFuture<std::vector<TReplicationCardId>> GetCollocatedReplicationCards(
-        TReplicationCardCollocationId collocationId,
-        TReplicationCardId replicationCardId,
-        NNative::IConnectionPtr connection)
-    {
-        auto proxy = TChaosNodeServiceProxy(connection->GetChaosChannelByObjectIdOrThrow(replicationCardId));
-        proxy.SetDefaultTimeout(connection->GetConfig()->DefaultChaosNodeServiceTimeout);
-        auto req = proxy.GetReplicationCardCollocation();
-        ToProto(req->mutable_replication_card_collocation_id(), collocationId);
-        return req->Invoke()
-            .AsUnique().Apply(BIND([] (TChaosNodeServiceProxy::TErrorOrRspGetReplicationCardCollocationPtr&& result) {
-                if (!result.IsOK()) {
-                    return TErrorOr<std::vector<TReplicationCardId>>(TError(result));
-                }
-
-                return TErrorOr(
-                    FromProto<std::vector<TReplicationCardId>>(result.Value()->replication_card_ids()));
-            }));
-    }
-
-    static TTimestamp GetLastEraTimestamp(const TReplicationCardPtr& card)
-    {
-        for (const auto& replica : card->Replicas) {
-            for (const auto& historyItem : replica.second.History) {
-                if (historyItem.Era == card->Era) {
-                    return historyItem.Timestamp;
-                }
-            }
-        }
-
-        return NullTimestamp;
+            options,
+            bypassCache);
     }
 
     DECLARE_YPATH_SERVICE_METHOD(NTableClient::NProto, GetMountInfo);
@@ -653,7 +542,7 @@ DEFINE_YPATH_SERVICE_METHOD(TChaosReplicatedTableNodeProxy, GetMountInfo)
     DeclareNonMutating();
     SuppressAccessTracking();
 
-    context->SetRequestInfo();
+    context->AnnotateRequest();
 
     ValidateNotExternal();
     ValidateNoTransaction();
@@ -675,28 +564,26 @@ DEFINE_YPATH_SERVICE_METHOD(TChaosReplicatedTableNodeProxy, GetMountInfo)
     response->set_dynamic(true);
     ToProto(response->mutable_schema(), trunkTable->GetSchema()->AsCompactTableSchema());
 
+    auto setResponseInfo = [] (auto& context) {
+        context->AnnotateResponse()
+            .With("TabletCount", context->Response().tablets_size())
+            .With("TabletCellCount", context->Response().tablet_cells_size())
+            .With("ReplicaCount", context->Response().replicas_size())
+            .With("IndexCount", context->Response().indices_size());
+    };
+
     if (trunkTable->IsQueue()) {
         auto tabletCountFuture = TChaosReplicatedTableTabletsCountGetter::GetTabletCount(
-            GetReplicationCard({.IncludeHistory = true}),
+            GetReplicationCard({.IncludeHistory = true}, /*bypassCache*/ false),
             Bootstrap_->GetClusterConnection());
 
         context->ReplyFrom(tabletCountFuture.AsUnique().Apply(BIND(
-            [context, response] (int&& result) {
+            [context, response, setResponseInfo] (int&& result) {
                 response->set_tablet_count(result);
-
-                context->SetResponseInfo("TabletCount: %v, TabletCellCount: %v, ReplicaCount: %v, IndexCount: %v",
-                    response->tablets_size(),
-                    response->tablet_cells_size(),
-                    response->replicas_size(),
-                    response->indices_size());
+                setResponseInfo(context);
             })));
     } else {
-        context->SetResponseInfo("TabletCount: %v, TabletCellCount: %v, ReplicaCount: %v, IndexCount: %v",
-            response->tablets_size(),
-            response->tablet_cells_size(),
-            response->replicas_size(),
-            response->indices_size());
-
+        setResponseInfo(context);
         context->Reply();
     }
 }
@@ -708,7 +595,7 @@ DEFINE_YPATH_SERVICE_METHOD(TChaosReplicatedTableNodeProxy, Alter)
     if (request->has_constraints()) {
         auto constraints = FromProto<TColumnNameToConstraintMap>(request->constraints());
         THROW_ERROR_EXCEPTION("Table schema alter with constraints is not supported for chaos replicated tables")
-            << TErrorAttribute("constraints", constraints);
+            .With("constraints", constraints);
     }
 
     TCompactTableSchemaPtr schema;
@@ -729,8 +616,8 @@ DEFINE_YPATH_SERVICE_METHOD(TChaosReplicatedTableNodeProxy, Alter)
     }
 
     const auto& tableManager = Bootstrap_->GetTableManager();
-    context->SetRequestInfo("Schema: %v",
-        tableManager->GetHeavyTableSchemaSync(schema));
+    context->AnnotateRequest()
+        .With("Schema", tableManager->GetHeavyTableSchemaSync(schema));
 
     auto* table = LockThisImpl();
 
@@ -764,14 +651,19 @@ DEFINE_YPATH_SERVICE_METHOD(TChaosReplicatedTableNodeProxy, Alter)
         if (!config->EnableDescendingSortOrder || !config->EnableDescendingSortOrderDynamic) {
             ValidateNoDescendingSortOrder(effectiveSchema->GetSortOrders(), effectiveSchema->GetKeyColumns());
         }
+
+        if (!config->EnableAggregateStateType && effectiveSchema->HasAggregateStateColumns()) {
+            auto heavySchema = tableManager->GetHeavyTableSchemaSync(effectiveSchema);
+            ValidateNoAggregateStateType(*heavySchema);
+        }
     }
 
     if (table->IsTrackedQueueConsumerObject()) {
         bool isValidConsumerSchema = !effectiveSchema->IsEmpty() && effectiveSchema->IsSorted();
         if (!isValidConsumerSchema) {
             THROW_ERROR_EXCEPTION(
-                "Chaos replicated table object cannot be both a queue and a consumer.\
-                To transform consumer into queue set \"treat_as_queue_consumer\" attribute into False first");
+                "Chaos replicated table object cannot be both a queue and a consumer; "
+                "to transform consumer into queue set \"treat_as_queue_consumer\" attribute to %%false first");
         }
     }
 
@@ -779,8 +671,8 @@ DEFINE_YPATH_SERVICE_METHOD(TChaosReplicatedTableNodeProxy, Alter)
         bool isValidProducerSchema = !effectiveSchema->IsEmpty() && effectiveSchema->IsSorted();
         if (!isValidProducerSchema) {
             THROW_ERROR_EXCEPTION(
-                "Chaos replicated table object cannot be both a queue and a producer.\
-                To transform producer into queue set \"treat_as_queue_producer\" attribute into False first");
+                "Chaos replicated table object cannot be both a queue and a producer; "
+                "to transform producer into queue set \"treat_as_queue_producer\" attribute to %%false first");
         }
     }
 
