@@ -1370,7 +1370,7 @@ class TestAutomaticTrimming(TestQueueAgentBase):
 class TestMultipleAgents(TestQueueAgentBase):
     NUM_TEST_PARTITIONS = 3
 
-    NUM_QUEUE_AGENTS_PRIMARY = 5
+    NUM_QUEUE_AGENTS_PRIMARY = 3
 
     DELTA_QUEUE_AGENT_DYNAMIC_CONFIG = {
         "queue_agent": {
@@ -1415,7 +1415,7 @@ class TestMultipleAgents(TestQueueAgentBase):
         # Check that leader host is set in lock transaction attributes.
 
         locks = get("//sys/queue_agents/leader_lock/@locks")
-        assert len(locks) == 5
+        assert len(locks) == self.NUM_QUEUE_AGENTS_PRIMARY
         tx_id = None
         for ll in locks:
             if ll["state"] == "acquired":
