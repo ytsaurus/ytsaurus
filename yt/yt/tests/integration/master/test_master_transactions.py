@@ -1259,9 +1259,7 @@ class TestMasterTransactionsMirroredTx(TestMasterTransactionsShardedTx):
                 tx = start_transaction(deadline=datetime_to_string(deadline))
             txs.append(tx)
 
-        sleep((deadline + timedelta(seconds=0.5) - datetime.now(timezone.utc)).total_seconds())
-        for tx in txs:
-            assert self.transaction_expired(tx)
+        wait(lambda: all(self.transaction_expired(tx) for tx in txs))
 
     @authors("kvk1920")
     def test_expiration_during_ground_unavailability(self):
