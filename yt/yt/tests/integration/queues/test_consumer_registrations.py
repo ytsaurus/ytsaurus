@@ -1583,6 +1583,8 @@ class TestDataApiMultiClusterOldImpl(TestLegacyRegistrationManagerMixin, TestDat
 
 
 class TestConsumerRegistrationsImplementationSwitch(ReplicatedObjectBase, TestQueueAgentBase):
+    NUM_TEST_PARTITIONS = 2
+
     DELTA_QUEUE_CONSUMER_REGISTRATION_MANAGER_CONFIG = {
         "state_read_path": parse_ypath("<clusters=[primary]>//sys/queue_agents/consumer_registrations"),
         "state_write_path": parse_ypath("<clusters=[primary]>//sys/queue_agents/consumer_registrations"),
