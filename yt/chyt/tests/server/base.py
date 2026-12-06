@@ -1057,6 +1057,15 @@ class ClickHouseTestBase(YTEnvSetup):
 
         # We need to inject cluster_connection into yson config.
         Clique.base_config = get_clickhouse_server_config()
+        trace_writer = Clique.base_config["logging"]["writers"].get("trace")
+        if trace_writer is not None:
+            trace_writer.update(
+                file_name=trace_writer["file_name"] + ".zst",
+                enable_compression=True,
+                compression_method="zstd",
+                compression_level=1,
+            )
+
         # COMPAT(max42): see get_clickhouse_server_config() compats.
         Clique.base_config["clickhouse"] = Clique.base_config["engine"]
         del Clique.base_config["engine"]
