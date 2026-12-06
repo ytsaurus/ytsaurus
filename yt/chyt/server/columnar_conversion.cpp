@@ -447,7 +447,6 @@ DB::ColumnString::MutablePtr ConvertStringLikeYTColumnToCHColumnImpl(
     auto ytOffsets = ytValueColumn->GetTypedValues<ui32>();
     const auto* ytChars = ytValueColumn->Strings->Data.Begin();
 
-    YT_VERIFY(ytValueColumn->Strings->AvgLength);
     auto avgLength = *ytValueColumn->Strings->AvgLength;
 
     auto chColumn = DB::ColumnString::create();
