@@ -732,6 +732,8 @@ class TestRates(TestQueueAgentBase):
 
 
 class TestAutomaticTrimming(TestQueueAgentBase):
+    NUM_TEST_PARTITIONS = 2
+
     DELTA_QUEUE_AGENT_DYNAMIC_CONFIG = {
         "queue_agent": {
             "controller": {
