@@ -134,6 +134,10 @@ For an example, see `yt/yt/flow/examples/cpp/companion_word_count`.
 
 For registration, build dependencies and worker wiring, see [Running C++ process functions in a companion](../../../flow/cpp/companion.md). [Companion-hosted resources](#companion-resources) are available through `GetStaticResource`; resources that exist only in the worker are not transferred automatically.
 
+#### Migrating persisted internal state {#internal-state-migration}
+
+To move an existing computation into a C++ companion, follow the [step-by-step guide](../../../flow/cpp/move-to-companion.md). It covers moving the function, checking existing values, and rolling back.
+
 ### Companion resource wiring {#companion-resources}
 
 A companion-hosted resource is an object created inside the companion and shared by the jobs served by that process. The worker holds a proxy and sends lifecycle commands to it. Resource APIs are documented for [Python](../../../flow/python/resources.md), [Java and Kotlin](../../../flow/java/resources.md), and [C++](../../../flow/cpp/companion.md#resources-and-http).

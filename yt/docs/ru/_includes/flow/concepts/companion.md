@@ -133,6 +133,10 @@ Process function в компаньоне может брать в `Init` HTTP-к
 
 Регистрация, сборочные зависимости и подключение к воркеру описаны в статье [Запуск C++ process-функций в companion](../../../flow/cpp/companion.md). [Ресурсы, размещённые в companion](#companion-resources), доступны через `GetStaticResource`; ресурсы, существующие только в воркере, не переносятся автоматически.
 
+#### Перенос сохранённого внутреннего состояния {#internal-state-migration}
+
+Чтобы перевести действующий компьютейшен на C++ companion, см. [пошаговую инструкцию](../../../flow/cpp/move-to-companion.md). В ней разобраны перенос функции, проверка накопленных значений и откат.
+
 ### Подключение ресурсов companion {#companion-resources}
 
 Ресурс companion — объект, который создаётся внутри companion и доступен джобам этого процесса. Воркер хранит прокси ресурса и передаёт команды жизненного цикла. API ресурсов описаны для [Python](../../../flow/python/resources.md), [Java и Kotlin](../../../flow/java/resources.md) и [C++](../../../flow/cpp/companion.md#resources-and-http).
