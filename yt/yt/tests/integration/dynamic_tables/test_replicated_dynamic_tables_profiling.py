@@ -135,31 +135,32 @@ class TestReplicatedDynamicTablesProfiling(TestReplicatedDynamicTablesBase):
 
     @authors("ifsmirnov")
     def test_replica_count(self):
+        table_path = f"//tmp/{generate_uuid()}"
         self._create_cells()
 
         self._create_replicated_table(
-            "//tmp/t",
+            table_path,
             self.SIMPLE_SCHEMA_SORTED,
             enable_profiling=True,
             dynamic_store_auto_flush_period=None,
         )
 
         create_table_replica(
-            "//tmp/t",
+            table_path,
             self.REPLICA_CLUSTER_NAME,
             "//tmp/sync_replica",
             attributes={"mode": "sync"})
         async_replica_id = create_table_replica(
-            "//tmp/t",
+            table_path,
             self.REPLICA_CLUSTER_NAME,
             "//tmp/async_replica",
             attributes={"mode": "async"})
 
-        tablet_profiling = self._get_table_profiling("//tmp/t")
+        tablet_profiling = self._get_table_profiling(table_path)
 
         def get_replica_count(mode):
             tags = {
-                "table_path": "//tmp/t",
+                "table_path": table_path,
                 "replica_cluster": self.REPLICA_CLUSTER_NAME,
                 "mode": mode,
             }
@@ -178,10 +179,11 @@ class TestReplicatedDynamicTablesProfiling(TestReplicatedDynamicTablesBase):
     @pytest.mark.parametrize("with_lag", [True, False])
     @pytest.mark.parametrize("offset_mode", ["row_index", "timestamp"])
     def test_new_replica_lag(self, offset_mode, with_lag):
+        table_path = f"//tmp/{generate_uuid()}"
         self._create_cells()
-        self._create_replicated_table("//tmp/t", schema=self.SIMPLE_SCHEMA_SORTED)
+        self._create_replicated_table(table_path, schema=self.SIMPLE_SCHEMA_SORTED)
 
-        tablet_profiling = self._get_table_profiling("//tmp/t")
+        tablet_profiling = self._get_table_profiling(table_path)
 
         replica_tags = {
             "replica_cluster": self.REPLICA_CLUSTER_NAME,
@@ -191,14 +193,14 @@ class TestReplicatedDynamicTablesProfiling(TestReplicatedDynamicTablesBase):
             return tablet_profiling.get_counter("replica/lag_time", tags=replica_tags)
 
         first_replica_id = create_table_replica(
-            "//tmp/t",
+            table_path,
             self.REPLICA_CLUSTER_NAME,
             "//tmp/r1",
             attributes={"mode": "async"})
         sync_enable_table_replica(first_replica_id)
         self._create_replica_table("//tmp/r1", first_replica_id, schema=self.SIMPLE_SCHEMA_SORTED)
 
-        insert_rows("//tmp/t", [{"key": 1, "value1": "foo"}], require_sync_replica=False)
+        insert_rows(table_path, [{"key": 1, "value1": "foo"}], require_sync_replica=False)
 
         # Sleep before inserting next rows to verify that lag will be computed
         # correctly after delay between consequent writes.
@@ -213,10 +215,10 @@ class TestReplicatedDynamicTablesProfiling(TestReplicatedDynamicTablesBase):
             attributes["start_replication_timestamp"] = generate_timestamp()
 
         if with_lag:
-            insert_rows("//tmp/t", [{"key": 1, "value1": "foo"}], require_sync_replica=False)
+            insert_rows(table_path, [{"key": 1, "value1": "foo"}], require_sync_replica=False)
 
         second_replica_id = create_table_replica(
-            "//tmp/t",
+            table_path,
             self.REPLICA_CLUSTER_NAME,
             "//tmp/r2",
             attributes=attributes)
