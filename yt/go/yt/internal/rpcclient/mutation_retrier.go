@@ -9,7 +9,6 @@ import (
 
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/log/ctxlog"
-	"go.ytsaurus.tech/yt/go/bus"
 	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/internal/retry"
 	"go.ytsaurus.tech/yt/go/yt"
@@ -25,14 +24,14 @@ type MutatingRequest interface {
 	SetRetry(retry bool)
 }
 
-func (r *MutationRetrier) Intercept(ctx context.Context, call *Call, invoke CallInvoker, rsp proto.Message, opts ...bus.SendOption) (err error) {
+func (r *MutationRetrier) Intercept(ctx context.Context, call *Call, invoke CallInvoker, rsp proto.Message) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
 
 	req, ok := call.Req.(MutatingRequest)
 	if !ok || call.DisableRetries {
-		return invoke(ctx, call, rsp, opts...)
+		return invoke(ctx, call, rsp)
 	}
 
 	generated := !req.HasMutatingOptions()
@@ -49,7 +48,7 @@ func (r *MutationRetrier) Intercept(ctx context.Context, call *Call, invoke Call
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		err = invoke(ctx, call, rsp, opts...)
+		err = invoke(ctx, call, rsp)
 		if err == nil {
 			return
 		}
