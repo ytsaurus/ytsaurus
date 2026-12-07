@@ -54,11 +54,11 @@ namespace NYql::NDqs {
             auto grpcCB = counters->GetSubgroup("rpc_name", name);
             return MakeIntrusive<NYdbGrpc::TCounterBlock>(
                 grpcCB->GetCounter("total", true),
-                grpcCB->GetCounter("infly", true),
+                grpcCB->GetCounter("infly"),
                 grpcCB->GetCounter("notOkReq", true),
                 grpcCB->GetCounter("notOkResp", true),
                 grpcCB->GetCounter("reqBytes", true),
-                grpcCB->GetCounter("inflyReqBytes", true),
+                grpcCB->GetCounter("inflyReqBytes"),
                 grpcCB->GetCounter("resBytes", true),
                 grpcCB->GetCounter("notAuth", true),
                 grpcCB->GetCounter("resExh", true),
