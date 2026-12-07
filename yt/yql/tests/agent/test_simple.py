@@ -2571,6 +2571,32 @@ class TestsDDL(TestQueriesYqlSimpleBase):
         self._test_simple_query("drop table if exists `//tmp/tt00`;", None)
         self._test_simple_query_error("select * from `//tmp/tt00`;", "does not exist")
 
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_alter_preserves_sort_order(self, query_tracker, yql_agent, sort_order):
+        create("table", "//tmp/alter_sorted", attributes={
+            "schema": [{"name": "key", "type": "int64", "sort_order": sort_order}],
+        })
+        write_table("//tmp/alter_sorted", [{"key": 1}])
+        self._test_simple_query(
+            "alter table `//tmp/alter_sorted` add column extra String;",
+            None, settings={"yql_version": "2026.03"})
+        self._test_simple_query(
+            "alter table `//tmp/alter_sorted` add column another String; commit; "
+            "select key, extra from `//tmp/alter_sorted`;",
+            [{"key": 1, "extra": None}], settings={"yql_version": "2026.03"})
+        assert get("//tmp/alter_sorted/@sorted")
+        assert get("//tmp/alter_sorted/@schema")[0]["sort_order"] == sort_order
+        self._test_simple_query(
+            "select key, extra from `//tmp/alter_sorted`;", [{"key": 1, "extra": None}])
+
+    def test_alter_rejects_schemaless_table(self, query_tracker, yql_agent):
+        create("table", "//tmp/alter_schemaless")
+        write_table("//tmp/alter_schemaless", [{"key": "value"}])
+        self._test_simple_query_error(
+            "alter table `//tmp/alter_schemaless` add column extra String;",
+            "cannot be applied to tables with QB2 premapper, inferred, yamred_dsv, or non-strict schemas",
+            settings={"yql_version": "2026.03"})
+
 
 @authors("mpereskokova")
 class TestStackOverflowWithProcesses(TestStackOverflow):
