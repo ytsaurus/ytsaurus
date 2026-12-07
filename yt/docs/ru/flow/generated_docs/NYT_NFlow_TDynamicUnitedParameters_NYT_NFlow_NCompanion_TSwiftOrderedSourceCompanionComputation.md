@@ -21,6 +21,8 @@
  ||
 || `sink_channel_multiplier` | **Тип**: `std::optional<int>`
  ||
+|| `resource_balancing_partitions_per_worker` | **Тип**: `std::optional<int>`
+Предлагаемое число партиций на занятый воркер для компьютейшенов с балансировщиком ResourceQueue. По умолчанию 20. Значение 0 отключает критерий. Предложение участвует в общем выборе числа партиций при старом автопартиционировании и при throughput autoscaling. Сохраняется прежний запас при уменьшении числа партиций. Если этот критерий побеждает, веса для нарезки по пивотам определяются входным потоком сообщений в секунду. ||
 || `desired_average_partition_cpu_load` | **Тип**: `std::optional<double>`
  ||
 || `desired_average_partition_memory_used` | **Тип**: `std::optional<double>`

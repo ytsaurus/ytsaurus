@@ -51,6 +51,9 @@ private:
 std::vector<std::pair<TPartitionId, TKeyRange>> GetSortedPartitionRanges(
     const THashMap<TPartitionId, TKeyRange>& partitionRanges);
 
+//! Returns occupied live worker counts for computations balanced by ResourceQueue.
+THashMap<TComputationId, i64> ComputeResourceBalancingWorkerCounts(const TFlowViewPtr& flowView);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NFlow

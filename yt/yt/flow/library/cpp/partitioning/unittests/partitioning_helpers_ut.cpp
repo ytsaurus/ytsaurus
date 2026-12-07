@@ -297,5 +297,110 @@ TEST_F(TBlockedStreamComputerTest, MinMaxInterruptingRangePartition)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TResourceBalancingWorkerCountTest
+    : public ::testing::Test
+{
+protected:
+    const TFlowViewPtr FlowView_ = New<TFlowView>();
+    const TPipelineSpecPtr Spec_ = New<TPipelineSpec>();
+
+    void SetUp() override
+    {
+        auto control = New<TPersistedStateControl<std::string>>(New<TStorageHandler>());
+        FlowView_->State->AttachToControl(control);
+        control->Recover();
+        FlowView_->State->ExecutionSpec->PipelineSpec->TrySetValue(Spec_, TestVersionProvider());
+        auto dynamic = New<TDynamicPipelineSpec>();
+        dynamic->JobManager->BalancerType = EJobBalancerType::ResourceQueue;
+        FlowView_->State->ExecutionSpec->DynamicPipelineSpec->TrySetValue(dynamic, TestVersionProvider());
+        FlowView_->State->StartMutation();
+    }
+
+    TJobPtr AddJob(const TComputationId& computationId, const std::string& address)
+    {
+        auto partition = New<TPartition>();
+        partition->PartitionId = TPartitionId(TGuid::Create());
+        partition->ComputationId = computationId;
+        partition->State = EPartitionState::Executing;
+        auto job = New<TJob>();
+        job->JobId = TJobId(TGuid::Create());
+        job->PartitionId = partition->PartitionId;
+        job->WorkerAddress = address;
+        partition->CurrentJobId = job->JobId;
+        const auto& layout = FlowView_->State->ExecutionSpec->Layout;
+        layout->Partitions.emplace(partition->PartitionId, partition);
+        layout->Jobs.emplace(job->JobId, job);
+        return job;
+    }
+};
+
+TEST_F(TResourceBalancingWorkerCountTest, CountsDistinctLiveCurrentOwnersAndRefreshes)
+{
+    const TComputationId first("first");
+    const TComputationId second("second");
+    Spec_->Computations[first] = New<TComputationSpec>();
+    Spec_->Computations[second] = New<TComputationSpec>();
+    for (const auto& address : {"one", "two", "idle", "restarted"}) {
+        FlowView_->State->Workers.emplace(address, New<TWorker>());
+    }
+
+    AddJob(first, "one");
+    AddJob(first, "one");
+    AddJob(first, "two");
+    AddJob(second, "two");
+    AddJob(first, "missing");
+    auto restarted = AddJob(first, "restarted");
+    restarted->WorkerIncarnationId = TIncarnationId(TGuid::Create());
+    auto obsolete = AddJob(first, "idle");
+    const auto& layout = FlowView_->State->ExecutionSpec->Layout;
+    GetOrCrash(layout->Partitions, obsolete->PartitionId)->CurrentJobId.reset();
+    auto completed = AddJob(first, "idle");
+    GetOrCrash(layout->Partitions, completed->PartitionId)->State = EPartitionState::Completed;
+    auto orphan = AddJob(first, "idle");
+    layout->Partitions.erase(orphan->PartitionId);
+
+    FlowView_->State->ExecutionSpec->PipelineSpec->TrySetValue(Spec_, TestVersionProvider());
+    auto counts = ComputeResourceBalancingWorkerCounts(FlowView_);
+    EXPECT_EQ(GetOrCrash(counts, first), 2);
+    EXPECT_EQ(GetOrCrash(counts, second), 1);
+    FlowView_->State->Workers.erase("two");
+    counts = ComputeResourceBalancingWorkerCounts(FlowView_);
+    EXPECT_EQ(GetOrCrash(counts, first), 1);
+    EXPECT_EQ(GetOrCrash(counts, second), 0);
+}
+
+TEST_F(TResourceBalancingWorkerCountTest, CountsLargeLayout)
+{
+    constexpr int ComputationCount = 200;
+    constexpr int WorkerCount = 300;
+    constexpr int JobsPerWorker = 5;
+    std::vector<std::string> addresses;
+    for (int index = 0; index < WorkerCount; ++index) {
+        addresses.push_back(Format("flow-worker-%v.cluster.yandex.net:9012", index));
+        FlowView_->State->Workers.emplace(addresses.back(), New<TWorker>());
+    }
+
+    for (int index = 0; index < ComputationCount; ++index) {
+        const TComputationId computationId(Format("computation-%v", index));
+        Spec_->Computations[computationId] = New<TComputationSpec>();
+        for (const auto& address : addresses) {
+            for (int job = 0; job < JobsPerWorker; ++job) {
+                AddJob(computationId, address);
+            }
+        }
+    }
+
+    FlowView_->State->ExecutionSpec->PipelineSpec->TrySetValue(Spec_, TestVersionProvider());
+    const auto start = TInstant::Now();
+    const auto counts = ComputeResourceBalancingWorkerCounts(FlowView_);
+    RecordProperty("worker_count_duration_ms", (TInstant::Now() - start).MilliSeconds());
+    ASSERT_EQ(std::ssize(counts), ComputationCount);
+    for (const auto& [_, count] : counts) {
+        EXPECT_EQ(count, WorkerCount);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace
 } // namespace NYT::NFlow

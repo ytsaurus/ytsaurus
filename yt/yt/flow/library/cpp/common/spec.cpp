@@ -807,6 +807,9 @@ void TDynamicPartitioningSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("sink_channel_multiplier", &TThis::SinkChannelMultiplier)
         .Default();
+    registrar.Parameter("resource_balancing_partitions_per_worker", &TThis::ResourceBalancingPartitionsPerWorker)
+        .Default()
+        .GreaterThanOrEqual(0);
     registrar.Parameter("desired_average_partition_cpu_load", &TThis::DesiredAveragePartitionCpuLoad)
         .Default();
     registrar.Parameter("desired_average_partition_memory_used", &TThis::DesiredAveragePartitionMemoryUsed)

@@ -482,6 +482,7 @@ void TPartitioningCoordinator::Commit()
 
 void TPartitioningCoordinator::DoPartitioning(const TFlowViewPtr& flowView)
 {
+    ResourceBalancingWorkerCounts_ = ComputeResourceBalancingWorkerCounts(flowView);
     EnableThroughputAutoscaler_ = flowView->State->ExecutionSpec->DynamicPipelineSpec->GetValue()->JobManager->Partitioning->EnableThroughputAutoscaler;
 
     const auto& layout = flowView->State->ExecutionSpec->Layout;
@@ -1364,6 +1365,16 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
             .With("AverageBytesPerSecond", averageBytesPerSecond.Get())
             .With("AverageTimerCount", averageTimerCount.Get());
 
+        const i64 resourceBalancingWorkerCount = GetOrDefault(ResourceBalancingWorkerCounts_, parameters.ComputationId, 0);
+        const i64 resourceBalancingPartitionsPerWorker = spec->ResourceBalancingPartitionsPerWorker.value_or(
+            DefaultResourceBalancingPartitionsPerWorker);
+        if (resourceBalancingWorkerCount > 0 && resourceBalancingPartitionsPerWorker > 0) {
+            suggestions.emplace_back(
+                resourceBalancingWorkerCount * resourceBalancingPartitionsPerWorker,
+                EPartitioningCriterion::ResourceBalancing,
+                averageMessagesPerSecond.Weights);
+        }
+
         const ssize_t minStatusCount =
             static_cast<ssize_t>(currentPartitionCount / allowedPartitionCountDeviation);
         const auto now = TInstant::Seconds(context.FlowView->State->CurrentTimestamp.Underlying());
@@ -1555,7 +1566,8 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
     }
     ssize_t weightsSuggestionIndex = maxSuggestionIndex;
     for (ssize_t index = 0; index < std::ssize(suggestions); ++index) {
-        if (!suggestions[index].Weights.empty() &&
+        if (suggestions[maxSuggestionIndex].Criterion != EPartitioningCriterion::ResourceBalancing &&
+            !suggestions[index].Weights.empty() &&
             (suggestions[weightsSuggestionIndex].Weights.empty() ||
                 suggestions[index].ResourcePressure > suggestions[weightsSuggestionIndex].ResourcePressure))
         {
