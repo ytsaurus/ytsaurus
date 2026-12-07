@@ -145,23 +145,24 @@ public:
         }
 
         const auto& dynamicConfig = Bootstrap_->GetDynamicConfigManager()->GetConfig();
-        if (dynamicConfig->CellarNode->DeduceProfilingTagFromBundleName.value_or(
-            Bootstrap_->GetConfig()->CellarNode->DeduceProfilingTagFromBundleName))
-        {
-            if (singleCellarType) {
-                static const std::string tabletCellBundleTagName("tablet_cell_bundle");
-                static const std::string cellBundleTagName("cell_bundle");
-                auto cellarType = *singleCellarType;
-
-                SolomonTagAlert_ = UpdateSolomonTags(
-                    cellarManager,
-                    cellarType,
-                    cellarType == ECellarType::Tablet ? tabletCellBundleTagName : cellBundleTagName);
-            }
-        } else {
+        bool deduceProfilingTagFromBundleName = dynamicConfig->CellarNode->DeduceProfilingTagFromBundleName.value_or(
+            Bootstrap_->GetConfig()->CellarNode->DeduceProfilingTagFromBundleName);
+        if (!deduceProfilingTagFromBundleName || response->cellars().empty()) {
             NProfiling::TSolomonRegistry::Get()->SetDynamicTags({});
 
             SolomonTagAlert_ = {};
+            return;
+        }
+
+        if (singleCellarType) {
+            static const std::string tabletCellBundleTagName("tablet_cell_bundle");
+            static const std::string cellBundleTagName("cell_bundle");
+            auto cellarType = *singleCellarType;
+
+            SolomonTagAlert_ = UpdateSolomonTags(
+                cellarManager,
+                cellarType,
+                cellarType == ECellarType::Tablet ? tabletCellBundleTagName : cellBundleTagName);
         }
     }
 

@@ -26,8 +26,10 @@ SRCS(
     flow_core_build_info.cpp
     flow_core_version.cpp
     flow_view.cpp
+    progress.cpp
     inflight_tracker.cpp
     input_context.cpp
+    internal_urls.cpp
     job_directory.cpp
     key.cpp
     key_column_names.cpp
@@ -61,6 +63,7 @@ SRCS(
     state.cpp
     state_provider.cpp
     stream_buffer_duration.cpp
+    stream_inflight.cpp
     stream_inflight_limits.cpp
     stream_spec_storage_state.cpp
     stream_spec_storage.cpp

@@ -7,6 +7,7 @@
 #include <yt/chyt/server/yt_to_ch_column_converter.h>
 
 #include <yt/yt/ytlib/table_chunk_format/column_reader.h>
+#include <yt/yt/ytlib/table_chunk_format/column_reader_detail.h>
 #include <yt/yt/ytlib/table_chunk_format/column_writer.h>
 #include <yt/yt/ytlib/table_chunk_format/data_block_writer.h>
 
@@ -18,6 +19,8 @@
 #include <yt/yt/library/clickhouse_functions/unescaped_yson.h>
 
 #include <yt/yt/library/decimal/decimal.h>
+
+#include <yt/yt/core/misc/bit_packed_unsigned_vector.h>
 
 #include <yt/yt/core/yson/string.h>
 #include <yt/yt/core/ytree/convert.h>
@@ -1348,6 +1351,53 @@ TEST_F(TYTToCHConversionTest, ReadOnlyConversions)
         TComplexTypeFieldDescriptor descriptor(columnSchema);
         EXPECT_THROW(TYTToCHColumnConverter(descriptor, Settings_, /*isReadConversions*/ false), std::exception)
             << Format("Conversion of %v did not throw", *columnSchema.LogicalType());
+    }
+}
+
+TEST_F(TYTToCHConversionTest, RleDictionaryStringSlice)
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+
+    const std::string binary("a\0b", 3);
+    std::vector<ui32> offsets = {0, static_cast<ui32>(binary.size())};
+    auto avgLength = PrepareDiffFromExpected(&offsets).first;
+    TColumn dictionary;
+    ReadColumnarStringValues(
+        &dictionary,
+        /*startIndex*/ 0,
+        offsets.size(),
+        avgLength,
+        TRange(offsets),
+        TRef(binary.data(), binary.size()));
+
+    const std::vector<ui64> runStarts = {0, 3, 10, 12, 14};
+    const std::vector<ui32> runIds = {1, 2, 0, 1, 2};
+    auto logicalType = OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::String));
+    TColumn runs;
+    ReadColumnarDictionary(
+        &runs,
+        &dictionary,
+        IUnversionedColumnarRowBatch::GenerateDictionaryId(),
+        logicalType,
+        /*startIndex*/ 0,
+        runIds.size(),
+        TRange(runIds));
+
+    std::vector<DB::Field> expected(5, DB::Field(binary));
+    expected.insert(expected.end(), 2, DB::Field());
+    expected.insert(expected.end(), 2, DB::Field(""));
+    expected.insert(expected.end(), 5, DB::Field(binary));
+
+    TComplexTypeFieldDescriptor descriptor(logicalType);
+    for (int valueCount : {8, 14}) {
+        SCOPED_TRACE(valueCount);
+
+        TColumn column;
+        column.Type = logicalType;
+        ReadColumnarRle(&column, &runs, logicalType, /*startIndex*/ 5, valueCount, TRange(runStarts));
+
+        std::vector<DB::Field> expectedSlice(expected.begin(), expected.begin() + valueCount);
+        ExpectDataConversion(descriptor, &column, expectedSlice);
     }
 }
 

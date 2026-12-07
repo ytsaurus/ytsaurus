@@ -60,6 +60,52 @@ static const std::string SystemTimestampColumnName = "system_timestamp";
 
 namespace {
 
+//! Reads all |names| in one lookup. Only lookups in a transaction read one snapshot across tablets;
+//! outside one, each tablet answers at its own last committed timestamp.
+std::vector<std::optional<TYsonString>> ReadObsoleteStateRowsAsYson(
+    const NApi::IClientBasePtr& client,
+    const TYPath& pipelinePath,
+    const std::vector<std::string>& names,
+    TDuration timeout)
+{
+    auto nameTable = New<TNameTable>();
+    i32 keyField = nameTable->GetIdOrRegisterName("key");
+    i32 valueField = nameTable->GetIdOrRegisterName("value");
+    TYPath path = YPathJoin(pipelinePath, FlowStateObsoleteTableName);
+
+    auto rowBuffer = New<TRowBuffer>();
+    std::vector<TLegacyKey> keysToLookup;
+    for (const auto& name : names) {
+        auto keyToLookup = rowBuffer->AllocateUnversioned(1);
+        keyToLookup[0] = rowBuffer->CaptureValue(MakeUnversionedStringValue(name, keyField));
+        keysToLookup.push_back(keyToLookup);
+    }
+
+    auto range = MakeSharedRange(std::move(keysToLookup), std::move(rowBuffer));
+
+    NApi::TLookupRowsOptions lookupRowsOptions;
+    lookupRowsOptions.ColumnFilter = TColumnFilter({valueField});
+    lookupRowsOptions.KeepMissingRows = true;
+    lookupRowsOptions.Timeout = timeout;
+    lookupRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
+
+    auto future = client->LookupRows(path, nameTable, range, lookupRowsOptions);
+    auto result = WaitFor(std::move(future)).ValueOrThrow();
+    const auto& rowset = result.Rowset;
+    const auto& rows = rowset->GetRows();
+    auto schema = rowset->GetSchema();
+    valueField = schema->GetColumnIndexOrThrow("value");
+
+    std::vector<std::optional<TYsonString>> values(names.size());
+    for (int index = 0; index < std::ssize(names) && index < std::ssize(rows); ++index) {
+        if (const auto& row = rows[index]) {
+            values[index] = FromUnversionedValue<std::optional<TYsonString>>(row[valueField]);
+        }
+    }
+
+    return values;
+}
+
 //! Reads the pipeline state from a raw FlowState node, so the rest of FlowState may be unparsable.
 TVersionedPipelineStatePtr ReadRawPipelineState(const INodePtr& flowStateNode)
 {
@@ -250,55 +296,11 @@ public:
     }
 
 private:
-    //! Reads all |names| in one lookup. Only lookups in a transaction read one snapshot across tablets;
-    //! outside one, each tablet answers at its own last committed timestamp.
-    std::vector<std::optional<TYsonString>> ReadObsoleteObjectsYsonCommon(
-        const NApi::IClientBasePtr& client,
-        const std::vector<std::string>& names)
-    {
-        auto nameTable = New<TNameTable>();
-        i32 keyField = nameTable->GetIdOrRegisterName("key");
-        i32 valueField = nameTable->GetIdOrRegisterName("value");
-        TYPath path = YPathJoin(Connector_->GetPipelinePath().GetPath(), FlowStateObsoleteTableName);
-
-        auto rowBuffer = New<TRowBuffer>();
-        std::vector<TLegacyKey> keysToLookup;
-        for (const auto& name : names) {
-            auto keyToLookup = rowBuffer->AllocateUnversioned(1);
-            keyToLookup[0] = rowBuffer->CaptureValue(MakeUnversionedStringValue(name, keyField));
-            keysToLookup.push_back(keyToLookup);
-        }
-
-        auto range = MakeSharedRange(std::move(keysToLookup), std::move(rowBuffer));
-
-        NApi::TLookupRowsOptions lookupRowsOptions;
-        lookupRowsOptions.ColumnFilter = TColumnFilter({valueField});
-        lookupRowsOptions.KeepMissingRows = true;
-        lookupRowsOptions.Timeout = Config_->Timeout;
-        lookupRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
-
-        auto future = client->LookupRows(path, nameTable, range, lookupRowsOptions);
-        auto result = WaitFor(std::move(future)).ValueOrThrow();
-        const auto& rowset = result.Rowset;
-        const auto& rows = rowset->GetRows();
-        auto schema = rowset->GetSchema();
-        valueField = schema->GetColumnIndexOrThrow("value");
-
-        std::vector<std::optional<TYsonString>> values(names.size());
-        for (int index = 0; index < std::ssize(names) && index < std::ssize(rows); ++index) {
-            if (const auto& row = rows[index]) {
-                values[index] = FromUnversionedValue<std::optional<TYsonString>>(row[valueField]);
-            }
-        }
-
-        return values;
-    }
-
     std::optional<TYsonString> ReadObsoleteObjectYsonCommon(
         const NApi::IClientBasePtr& client,
         const std::string& name)
     {
-        return std::move(ReadObsoleteObjectsYsonCommon(client, {name})[0]);
+        return std::move(ReadObsoleteStateRowsAsYson(client, Connector_->GetPipelinePath().GetPath(), {name}, Config_->Timeout)[0]);
     }
 
     template <typename T>
@@ -348,7 +350,7 @@ public:
         const NApi::ITransactionPtr& transaction,
         const std::vector<std::string>& names)
     {
-        return ReadObsoleteObjectsYsonCommon(transaction, names);
+        return ReadObsoleteStateRowsAsYson(transaction, Connector_->GetPipelinePath().GetPath(), names, Config_->Timeout);
     }
 
     //! Starts a tablet transaction for reading only: its lookups read one snapshot at its start timestamp.
@@ -849,6 +851,19 @@ IPersistedStateManagerPtr CreatePersistedStateManager(
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+EPipelineState ReadPersistedPipelineState(const NApi::IClientPtr& client, const TYPath& pipelinePath)
+{
+    auto transaction = WaitFor(client->StartTransaction(NTransactionClient::ETransactionType::Tablet))
+        .ValueOrThrow();
+    auto abortTransaction = Finally([&] {
+        YT_UNUSED_FUTURE(transaction->Abort());
+    });
+
+    return ResolvePipelineState([&] (const std::vector<std::string>& keys) {
+        return ReadObsoleteStateRowsAsYson(transaction, pipelinePath, keys, TDuration::Seconds(30));
+    }).State;
+}
 
 TPipelineImportantVersionsPtr MakePipelineImportantVersions(const TFlowStatePtr& flowState, const TVersionedPipelineSpecPtr& spec)
 {

@@ -71,7 +71,7 @@
 #include <unistd.h>
 
 #if USE_PROTOBUF
-#error #include <Formats/ProtobufSchemas.h>
+#include <Formats/ProtobufSchemas.h>
 #endif
 
 #if USE_AWS_S3

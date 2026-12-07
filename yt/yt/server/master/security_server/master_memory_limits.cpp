@@ -21,13 +21,17 @@ void TMasterMemoryLimits::RegisterMetadata(auto&& registrar)
 {
     PHOENIX_REGISTER_FIELD(1, Total);
     PHOENIX_REGISTER_FIELD(2, ChunkHost);
-    registrar.template VirtualField<3>("PerCell", [] (TThis* this_, auto& context) {
-        this_->PerCell = TPerCellLimits(NYT::Load<TLimit64>(context));
-        NYT::Load(context, this_->PerCell.AsUnderlying());
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->PerCell.DefaultValue());
-        NYT::Save(context, this_->PerCell.AsUnderlying());
-    })();
+    registrar.VirtualField(
+        /*tag*/ 3,
+        "PerCell",
+        [] (TThis* this_, auto& context) {
+            this_->PerCell = TPerCellLimits(NYT::Load<TLimit64>(context));
+            NYT::Load(context, this_->PerCell.AsUnderlying());
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->PerCell.DefaultValue());
+            NYT::Save(context, this_->PerCell.AsUnderlying());
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(TMasterMemoryLimits);

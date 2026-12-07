@@ -68,12 +68,71 @@ func TestContainerCPULimitTaskOption(t *testing.T) {
 	}
 }
 
+func TestRPCProxyWorkerThreadPoolSize(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		defaults string
+		options  string
+		want     any
+	}{
+		{"unset", `{}`, `{}`, nil},
+		{"explicit", `{}`, `{rpc_proxy_worker_thread_pool_size=32;}`, 32},
+		{"inherited", `{rpc_proxy_worker_thread_pool_size=16;}`, `{}`, 16},
+		{"overridden", `{rpc_proxy_worker_thread_pool_size=16;}`, `{rpc_proxy_worker_thread_pool_size=32;}`, 32},
+		{"cleared", `{rpc_proxy_worker_thread_pool_size=16;}`, `{rpc_proxy_worker_thread_pool_size=#;}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &coordinatorClient{
+				artifactClient: &artifactClient{files: map[ypath.YPath]*configWriter{}},
+				createNode:     func(ypath.YPath, yt.NodeType, *yt.CreateNodeOptions) error { return nil },
+				setNode:        func(ypath.YPath, any) error { return nil },
+			}
+			c := &Controller{
+				ytc: client, root: "//sys/strawberry/dq", cluster: "pythia",
+				credentials: &resolvedCredentials{User: "robot-dq", Token: "token"},
+				config:      parseConfig(yson.RawValue(`{default_speclet=` + tc.defaults + `;}`)),
+			}
+			for _, backend := range []string{`{}`, `{use_local_job_proxy_for_table_reads=%true;}`} {
+				raw, err := strawberry.MergeConfigYSON(yson.RawValue(`{
+					instance_count=3; min_node_id=7; enable_runtime_data=%false;
+					backend=`+backend+`;
+				}`), yson.RawValue(tc.options))
+				require.NoError(t, err)
+				oplet := strawberry.NewOplet(strawberry.OpletOptions{Alias: "clique", Logger: &nop.Logger{}, Controller: c})
+				require.NoError(t, oplet.LoadFromYsonNode(yson.RawValue(`{speclet=<value=`+string(raw)+`;>#;}`), []yt.ACE{}))
+				prepared, err := c.Prepare(context.Background(), oplet)
+				require.NoError(t, err)
+				tasks := prepared.Spec["tasks"].(map[string]any)
+				require.Len(t, tasks, 3)
+				for _, name := range []string{"yql_worker_7", "yql_worker_8", "yql_worker_9"} {
+					task := tasks[name].(map[string]any)
+					if tc.want == nil {
+						require.NotContains(t, task, "rpc_proxy_worker_thread_pool_size")
+					} else {
+						require.Equal(t, tc.want, task["rpc_proxy_worker_thread_pool_size"])
+					}
+					if backend == `{}` {
+						require.NotContains(t, task, "enable_rpc_proxy_in_job_proxy")
+					} else {
+						require.Equal(t, true, task["enable_rpc_proxy_in_job_proxy"])
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestRejectsSecretsAndInvalidLauncherFields(t *testing.T) {
 	for _, config := range []string{
 		`{instance_count=0;}`,
 		`{set_container_cpu_limit=1;}`,
 		`{set_container_cpu_limit=1.0;}`,
 		`{set_container_cpu_limit="true";}`,
+		`{rpc_proxy_worker_thread_pool_size=0;}`,
+		`{rpc_proxy_worker_thread_pool_size=-1;}`,
+		`{rpc_proxy_worker_thread_pool_size=1.5;}`,
+		`{rpc_proxy_worker_thread_pool_size="32";}`,
+		`{rpc_proxy_worker_thread_pool_size=%true;}`,
 		`{backend={use_local_job_proxy_for_table_reads="true";};}`,
 		`{coordinator={token="secret";};}`,
 		`{backend={token_file="/secret";};}`,

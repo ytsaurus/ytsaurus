@@ -180,6 +180,7 @@ public:
     // Transactionality
 
     void InitializeQueryWriteTransaction();
+    NApi::ITransactionPtr GetOrStartDynamicTableWriteTransaction();
     void CommitWriteTransaction();
 
     //! If the transaction is created asynchronously, waits for its future and
@@ -278,6 +279,7 @@ private:
     //! only on the initiator to ping the transactions during the query execution.
     NApi::NNative::ITransactionPtr InitialQueryReadTransaction_;
     NApi::NNative::ITransactionPtr InitialQueryWriteTransaction_;
+    NApi::ITransactionPtr DynamicTableWriteTransaction_;
 
     struct TTransactionWithTimestamp
     {

@@ -1,3 +1,5 @@
+#include <yt/yt/flow/tests/companion/all_states_cpp/state_migration_counter.h>
+
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
@@ -273,6 +275,8 @@ int main(int argc, const char** argv)
     NYT::NFlow::NCompanionServer::TPipeline pipeline;
     pipeline.AddSource<TStatefulSourceFunction>("reader");
     pipeline.AddTransform<TWordCountAllStatesFunction>("counter");
+    pipeline.AddTransform<TStateMigrationCounter>("state-migration-counter");
+    pipeline.AddTransform<TStateMigrationMapCounter>("state-migration-map-counter");
     pipeline.AddSource<TSwiftJoinSourceFunction>("join-reader");
     pipeline.AddTransform<TSwiftJoinFunction>("join");
     pipeline.AddTransform<TSwiftJoinDeliveryFunction, TSwiftJoinDeliveryParameters>("observe");

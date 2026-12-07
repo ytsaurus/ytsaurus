@@ -202,21 +202,24 @@ class TestNotTableResult(TestQueriesYqlSimpleBase):
     @authors("mpereskokova")
     def test_not_table_result(self, query_tracker, yql_agent):
         error = "Non-table results are not supported in Query Tracker. Expected List<Struct<…>> but found \"List<List<Struct<'a':Int32,'id':Uint32>>>"
+        query = self.start_query("yql", """
+            $data = select * FROM AS_TABLE([
+                <|id: 1u, val: "a"|>,
+                <|id: 2u, val: "b"|>
+            ]);
+
+            $udf = ($key, $_) -> (
+                Just([<|id: $key, a: 1|>])
+            );
+
+            REDUCE $data
+            on id
+            using $udf(TableRow());
+        """)
+        query.track()
+        assert query.get()["result_count"] == 1
         with raises_yt_error(error):
-            self._run_simple_query("""
-                $data = select * FROM AS_TABLE([
-                    <|id: 1u, val: "a"|>,
-                    <|id: 2u, val: "b"|>
-                ]);
-
-                $udf = ($key, $_) -> (
-                    Just([<|id: $key, a: 1|>])
-                );
-
-                REDUCE $data
-                on id
-                using $udf(TableRow())
-            """)
+            query.read_result(0)
 
 
 class TestGetOperationLink(TestQueriesYqlSimpleBase):

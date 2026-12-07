@@ -14,6 +14,32 @@ using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TSourceWatermarkPolicyTest, SelectsIdlePartitionsByIdWithinEachSource)
+{
+    auto generator = New<TWatermarkGeneratorSpec>();
+    generator->IdlePartitions = New<TIdlePartitionsSpec>();
+    generator->IdlePartitions->MaxRatio = 0.5;
+    generator->OutOfOrdernessBound = TDuration::Seconds(2);
+    const auto first = TPartitionId(TGuid(1, 0));
+    const auto second = TPartitionId(TGuid(2, 0));
+    const auto third = TPartitionId(TGuid(3, 0));
+    auto row = [] (TPartitionId partitionId, const TStreamId& source) -> TSourceWatermarkPartition {
+        return {
+            .PartitionId = partitionId,
+            .Origin = {.StreamId = source, .Group = "default"},
+            .EventWatermark = TSystemTimestamp(10),
+            .IdleTimestamp = TSystemTimestamp(30),
+        };
+    };
+    auto policy = ComputeSourceWatermarkPolicy(
+        {row(second, "left"), row(third, "right"), row(first, "left")},
+        generator);
+    EXPECT_EQ(policy.AdvancedEventWatermarks.size(), 1u);
+    EXPECT_EQ(GetOrCrash(policy.AdvancedEventWatermarks, first), TSystemTimestamp(28));
+    EXPECT_EQ(policy.Idle.Detected, 3);
+    EXPECT_EQ(policy.Idle.Ignored, 1);
+}
+
 TEST(TApplyEventWatermarkComputeRuleTest, Simple)
 {
     TNodeTraverseDataPtr node = ConvertTo<TNodeTraverseDataPtr>(TYsonString(TStringBuf(R"""(

@@ -29,6 +29,7 @@ public enum YTsaurusErrorCode {
     StreamingNotSupported(112),
     PeerBanned(115),
     TransientFailure(116),
+    RequestMemoryPressure(120),
 
     TooManyOperations(202),
 

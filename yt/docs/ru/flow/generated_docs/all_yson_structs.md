@@ -78,6 +78,8 @@
 
 {% include [_](./NYT_NFlow_EProcessingMode.md) %}
 
+{% include [_](./NYT_NFlow_EProgressMode.md) %}
+
 {% include [_](./NYT_NFlow_EQueueTabletIndexRoutingHashPolicy.md) %}
 
 {% include [_](./NYT_NFlow_EThrottlerMode.md) %}

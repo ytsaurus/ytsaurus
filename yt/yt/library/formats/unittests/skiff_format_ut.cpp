@@ -763,6 +763,30 @@ std::vector<TRoundTripCase> MakeTzTypeCases()
     add("tz_datetime64", EWireType::Int64, TzDatetime64(), Datetime64LowerBound, /*tzId*/ 2);
     add("tz_timestamp64", EWireType::Int64, TzTimestamp64(), Timestamp64LowerBound, /*tzId*/ 3);
 
+    auto timestampSchema = CreateTupleSchema({
+        CreateTupleSchema({
+            CreateSimpleTypeSchema(EWireType::Int64),
+            CreateSimpleTypeSchema(EWireType::Uint16),
+        })->SetName("column"),
+    });
+    builder.Cases.push_back({
+        .CaseName = "tz_timestamp64_two_rows",
+        .SkiffSchema = timestampSchema,
+        .TableSchema = MakeTableSchema({{"column", TzTimestamp64()}}),
+        .Rows = {
+            {{"column", MakeTzString<i64>(/*timeValue*/ 42, /*tzId*/ 1)}},
+            {{"column", MakeTzString<i64>(/*timeValue*/ -7, /*tzId*/ 257)}},
+        },
+        .Expected = MakeExpectedData(MakeSkiffData(timestampSchema, [] (TCheckedSkiffWriter* writer) {
+            writer->WriteVariant16Tag(0);
+            writer->WriteInt64(42);
+            writer->WriteUint16(1);
+            writer->WriteVariant16Tag(0);
+            writer->WriteInt64(-7);
+            writer->WriteUint16(257);
+        })),
+    });
+
     auto tzDate = MakeTzString<ui16>(DateUpperBound - 1, /*tzId*/ 1);
     builder.Add(
         "tz_date_as_string32",
@@ -1912,7 +1936,7 @@ std::vector<TParserCase> MakeTzTypeParserCases()
             })->SetName("date"),
         }),
         .TableSchema = MakeTableSchema({{"date", TzDatetime()}}),
-        .Expected = TExpectedError{"TzType cannot be represented with Skiff schema"},
+        .Expected = TExpectedError{R"(Unexpected wire type: expected "uint32", got "uint16")"},
     });
     return result;
 }

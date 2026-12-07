@@ -27,13 +27,15 @@ void TDocumentNode::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TCypressNode>();
 
-    registrar.template PropertyField<1,
+    registrar.PropertyField(
+        /*tag*/ 1,
+        "Value_",
         [] (const TThis* this_) {
             return std::string(ConvertToYsonString(this_->Value_).AsStringBuf());
         },
         [] (TThis* this_, std::string serializedValue) {
             this_->Value_ = ConvertToNode(TYsonString(serializedValue));
-        }>("Value_")();
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(TDocumentNode);

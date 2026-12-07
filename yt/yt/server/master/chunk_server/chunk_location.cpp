@@ -250,25 +250,30 @@ void TChunkLocation::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TObject>();
 
-    registrar.template VirtualField<11>("MaintenanceTarget", [] (TThis* this_, auto& context) {
-        NYT::Load(context, static_cast<TNontemplateMaintenanceTargetBase&>(*this_));
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, static_cast<const TNontemplateMaintenanceTargetBase&>(*this_));
-    })
+    registrar.VirtualField(
+        /*tag*/ 11,
+        "MaintenanceTarget",
+        [] (TThis* this_, auto& context) {
+            NYT::Load(context, static_cast<TNontemplateMaintenanceTargetBase&>(*this_));
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, static_cast<const TNontemplateMaintenanceTargetBase&>(*this_));
+        })
         .SinceVersion(EMasterReign::LocationSpecificMaintenance)();
 
     PHOENIX_REGISTER_FIELD(1, Node_);
     PHOENIX_REGISTER_FIELD(2, DestroyedReplicas_);
 
     // NB: Replicas themselves are restored from chunks; only their count is persisted here.
-    registrar.template PropertyField<3,
+    registrar.template PropertyField<TSizeSerializer>(
+        /*tag*/ 3,
+        "ReplicaCount",
         [] (const TThis* this_) {
             return this_->Replicas_.size();
         },
         [] (TThis* this_, size_t replicaCount) {
             this_->LoadScratchData_ = std::make_unique<TLoadScratchData>(replicaCount);
-        },
-        TSizeSerializer>("ReplicaCount")();
+        })();
 
     PHOENIX_REGISTER_FIELD(4, UnapprovedReplicas_);
     PHOENIX_REGISTER_FIELD(5, ReplicaEndorsements_);

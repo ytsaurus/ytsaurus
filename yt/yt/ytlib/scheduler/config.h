@@ -2529,6 +2529,9 @@ struct TOperationRuntimeParametersUpdate
 
     bool IsAllowedForPoolManagers() const;
 
+    //! |std::nullopt| denotes all pool trees.
+    std::optional<THashSet<std::string>> ComputePoolTreeIdsForPermissionValidation() const;
+
     NYTree::EPermissionSet GetRequiredPermissions() const;
 
     REGISTER_YSON_STRUCT(TOperationRuntimeParametersUpdate);

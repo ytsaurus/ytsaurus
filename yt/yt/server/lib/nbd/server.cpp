@@ -1047,7 +1047,8 @@ private:
 
         TSharedRef ReadBuffer(size_t size)
         {
-            auto buffer = TSharedMutableRef::Allocate<TNbdNetworkBufferTag>(size);
+            auto buffer = TSharedMutableRef::Allocate<TNbdNetworkBufferTag>(
+                size, {.InitializeStorage = false});
             for (size_t offset = 0; offset < size; ) {
                 auto readSize = WaitFor(Connection_->Read(buffer.Slice(offset, size)))
                     .ValueOrThrow();

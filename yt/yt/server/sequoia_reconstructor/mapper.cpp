@@ -624,7 +624,8 @@ void ExecuteSequoiaReconstructorMap(
         ProcessObjects(
             bootstrap->GetTransactionManager()->Transactions(),
             /*shouldProcessObject*/ [] (const auto* transaction) {
-                return IsObjectAlive(transaction) && transaction->IsCypressTransaction();
+                return IsObjectAlive(transaction) &&
+                    IsCypressTransactionMirroredToSequoia(transaction->GetId());
             },
             /*processObject*/ [&mapper] (const auto* transaction) {
                 mapper.ProcessTransaction(transaction);

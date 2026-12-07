@@ -4,6 +4,7 @@
 
 #include "key.h"
 #include "persisted_state_control.h"
+#include "progress.h"
 #include "spec.h"
 #include "stream_spec_storage_state.h"
 #include "stream_statistics.h"
@@ -363,6 +364,8 @@ struct TJobStatus
     i64 Epoch{};
 
     TFromPartitionTraverseDataPtr FromPartitionTraverseData;
+    THashMap<TStreamId, TStreamProgressReportPtr> StreamReports;
+    std::vector<TInflightPointPtr> InflightHistory;
     TProcessingObservationPtr ProcessingObservation;
     std::optional<THashMap<TKey, TInstant>> ObservedKeys;
 
@@ -376,6 +379,8 @@ struct TJobStatus
     THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> InputLimits;
     // Output buffer limits and controller blocking. Sink buffers may be added.
     THashMap<std::string, THashMap<TStreamId, TJobEntityLimitStatus>> OutputLimits;
+
+    TInflightPointPtr GetLatestInflightPoint() const;
 
     REGISTER_YSON_STRUCT(TJobStatus);
 
@@ -652,6 +657,7 @@ DEFINE_REFCOUNTED_TYPE(TVersionedWatermarkState);
 
 DEFINE_REFCOUNTED_TYPE(TVersionedPipelineState);
 DEFINE_REFCOUNTED_TYPE(TVersionedStreamsTraverse);
+DEFINE_REFCOUNTED_TYPE(TVersionedInputProgress);
 DEFINE_REFCOUNTED_TYPE(TVersionedFlowCoreTarget);
 DEFINE_REFCOUNTED_TYPE(TVersionedResourceTargetRevisions);
 
@@ -675,6 +681,7 @@ struct TExecutionSpec
     TVersionedStreamSpecStorageStatePtr StreamSpecStorageState;
 
     TVersionedStreamsTraversePtr InputStreamsTraverse;
+    TVersionedInputProgressPtr InputStreamsProgress;
     TVersionedWatermarkStatePtr WatermarkState;
 
     //! Target revisions published by the resource controllers, delivered to every worker.
@@ -718,6 +725,7 @@ struct TExecutionSpecVersions
     TVersion StreamSpecStorageStateVersion;
 
     TVersion InputStreamsTraverseVersion;
+    TVersion InputStreamsProgressVersion;
     TVersion WatermarkStateVersion;
     TVersion ResourceTargetRevisionsVersion;
 
@@ -829,6 +837,8 @@ DEFINE_REFCOUNTED_TYPE(TJobManagerState);
 struct TPartitionJobStatusBase
 {
     TFromPartitionTraverseDataPtr LastTraverseData;
+    //! Outputs reported complete by the current job in the current window epoch.
+    THashSet<TStreamId> LastCompletedOutputStreamIds;
     TComputationPartitionStatusPtr LastPartitionStatus;
     std::optional<TJobId> CurrentJobId;
     TInstant CurrentJobStatusUpdateTime; // max(statusInstanceCreateTime, actualStatusReceivingTime).
@@ -1027,6 +1037,7 @@ struct TFlowState
 
     // Aggregated TraverseData
     TPipelineTraverseDataPtr TraverseData;
+    TPipelineStatusPtr Progress;
 
     TJobManagerStatePtr JobManagerState;
 

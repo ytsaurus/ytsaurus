@@ -293,6 +293,65 @@ void VerifyAllAccessControlObjectsExist(const std::vector<std::string>& accessCo
         .ThrowOnError();
 }
 
+TColumnFilter GetQueryResultColumnFilter(bool rawResult)
+{
+    const auto& idMapping = TFinishedQueryResultDescriptor::Get()->GetIdMapping();
+    if (rawResult) {
+        return {
+            idMapping.QueryId,
+            idMapping.Index,
+            idMapping.IsRawTruncated,
+        };
+    }
+
+    return {
+        idMapping.QueryId,
+        idMapping.Index,
+        idMapping.Schema,
+        idMapping.Error,
+        idMapping.IsTruncated,
+        idMapping.FullResult,
+        idMapping.DataStatistics,
+    };
+}
+
+TColumnFilter ReadQueryResultColumnFilter(bool rawResult)
+{
+    const auto& idMapping = TFinishedQueryResultDescriptor::Get()->GetIdMapping();
+    if (rawResult) {
+        return {
+            idMapping.QueryId,
+            idMapping.Index,
+            idMapping.RawResult,
+        };
+    }
+
+    return {
+        idMapping.QueryId,
+        idMapping.Index,
+        idMapping.Error,
+        idMapping.Schema,
+        idMapping.Rowset,
+    };
+}
+
+TTableSchemaPtr CreateRawResultSchema()
+{
+    return New<TTableSchema>(std::vector{
+        TColumnSchema("raw_result", OptionalLogicalType(SimpleLogicalType(ESimpleLogicalValueType::Any))),
+    });
+}
+
+IUnversionedRowsetPtr CreateRawResultRowset(const std::string& rawResult)
+{
+    auto rowBuffer = New<TRowBuffer>();
+    auto row = rowBuffer->AllocateUnversioned(1);
+    row[0] = rowBuffer->CaptureValue(MakeUnversionedAnyValue(rawResult));
+    return CreateRowset(
+        CreateRawResultSchema(),
+        MakeSharedRange(std::vector<TUnversionedRow>{row}, rowBuffer));
+}
+
 IUnversionedRowsetPtr FilterRowsetColumns(IUnversionedRowsetPtr rowset, std::vector<std::string> columns)
 {
     const auto& schema = rowset->GetSchema();
@@ -478,6 +537,10 @@ TQueryId TQueryTrackerProxy::StartQuery(
     }
 
     auto accessControlObjects = ValidateAccessControlObjects(options.AccessControlObject, options.AccessControlObjects).value_or(std::vector<std::string>{});
+    std::optional<THashSet<std::string>> userSubjects;
+    if (!accessControlObjects.empty()) {
+        userSubjects = GetUserSubjectsOrThrow(user, StateClient_);
+    }
     VerifyAllAccessControlObjectsExist(accessControlObjects, StateClient_);
 
     auto annotations = options.Annotations ? ConvertToYsonString(options.Annotations) : EmptyMap;
@@ -491,7 +554,10 @@ TQueryId TQueryTrackerProxy::StartQuery(
     if (options.Annotations) {
         auto annotationsMap = options.Annotations->AsMap();
         if (annotationsMap->GetChildValueOrDefault("is_tutorial", false)) {
-            if (!HasQueryTrackerAdminAccess(GetUserSubjects(user, StateClient_), AdminsGroup_)) {
+            if (!userSubjects) {
+                userSubjects = TryGetUserSubjects(user, StateClient_);
+            }
+            if (!userSubjects || !HasQueryTrackerAdminAccess(*userSubjects, AdminsGroup_)) {
                 YT_TLOG_DEBUG("Attempt to create a tutorial failed; user has no Query Tracker admin access")
                     .With("User", user);
                 THROW_ERROR_EXCEPTION("Users without Query Tracker admin access cannot create tutorial queries. To create one contact your cluster administrator");
@@ -706,6 +772,7 @@ void TQueryTrackerProxy::AbortQuery(
 TQueryResult TQueryTrackerProxy::GetQueryResult(
     const TQueryId queryId,
     const i64 resultIndex,
+    const TGetQueryResultOptions& options,
     const std::string& user)
 {
     auto timestamp = WaitFor(StateClient_->GetTimestampProvider()->GenerateTimestamps())
@@ -713,13 +780,15 @@ TQueryResult TQueryTrackerProxy::GetQueryResult(
 
     YT_TLOG_DEBUG("Getting query result")
         .With("QueryId", queryId)
-        .With("ResultIndex", resultIndex);
+        .With("ResultIndex", resultIndex)
+        .With("RawResult", options.RawResult);
 
     TQueryResult queryResult;
     {
         auto rowBuffer = New<TRowBuffer>();
-        TLookupRowsOptions options;
-        options.KeepMissingRows = true;
+        TLookupRowsOptions lookupOptions;
+        lookupOptions.KeepMissingRows = true;
+        lookupOptions.ColumnFilter = GetQueryResultColumnFilter(options.RawResult);
 
         ValidateQueryPermissions(
             queryId,
@@ -739,7 +808,7 @@ TQueryResult TQueryTrackerProxy::GetQueryResult(
             StateRoot_ + "/finished_query_results",
             TFinishedQueryResultDescriptor::Get()->GetNameTable(),
             MakeSharedRange(std::move(keys), rowBuffer),
-            options);
+            lookupOptions);
         auto rowset = WaitFor(asyncLookupResult)
             .ValueOrThrow()
             .Rowset;
@@ -756,6 +825,11 @@ TQueryResult TQueryTrackerProxy::GetQueryResult(
 
         queryResult.Id = queryId;
         queryResult.ResultIndex = resultIndex;
+        if (options.RawResult) {
+            queryResult.IsTruncated = record.IsRawTruncated;
+            queryResult.Schema = CreateRawResultSchema();
+            return queryResult;
+        }
         auto schemaNode = record.Schema ? ConvertToNode(*record.Schema) : nullptr;
         queryResult.Schema = schemaNode && schemaNode->GetType() == ENodeType::List ? ConvertTo<TTableSchemaPtr>(schemaNode) : nullptr;
         queryResult.Error = record.Error;
@@ -776,18 +850,20 @@ IUnversionedRowsetPtr TQueryTrackerProxy::ReadQueryResult(
     YT_TLOG_DEBUG("Reading query result")
         .With("QueryId", queryId)
         .With("ResultIndex", resultIndex)
+        .With("RawResult", options.RawResult)
         .With("LowerRowIndex", options.LowerRowIndex)
         .With("UpperRowIndex", options.UpperRowIndex);
 
     auto timestamp = WaitFor(StateClient_->GetTimestampProvider()->GenerateTimestamps())
         .ValueOrThrow();
 
-    std::string wireRowset;
     TTableSchemaPtr schema;
+    TSharedRange<TUnversionedRow> rows;
     {
         auto rowBuffer = New<TRowBuffer>();
-        TLookupRowsOptions options;
-        options.KeepMissingRows = true;
+        TLookupRowsOptions lookupOptions;
+        lookupOptions.KeepMissingRows = true;
+        lookupOptions.ColumnFilter = ReadQueryResultColumnFilter(options.RawResult);
 
         ValidateQueryPermissions(
             queryId,
@@ -807,7 +883,7 @@ IUnversionedRowsetPtr TQueryTrackerProxy::ReadQueryResult(
             StateRoot_ + "/finished_query_results",
             TFinishedQueryResultDescriptor::Get()->GetNameTable(),
             MakeSharedRange(std::move(keys), rowBuffer),
-            options);
+            lookupOptions);
         auto rowset = WaitFor(asyncLookupResult)
             .ValueOrThrow()
             .Rowset;
@@ -821,24 +897,35 @@ IUnversionedRowsetPtr TQueryTrackerProxy::ReadQueryResult(
                 resultIndex);
         }
         const auto& record = *optionalRecords[0];
-        if (!record.Error.IsOK()) {
-            THROW_ERROR record.Error;
+        if (options.RawResult) {
+            if (!record.RawResult) {
+                THROW_ERROR_EXCEPTION(
+                    NQueryTrackerClient::EErrorCode::QueryResultNotFound,
+                    "Query %v result %v raw result is missing",
+                    queryId,
+                    resultIndex);
+            }
+            auto rawRowset = CreateRawResultRowset(*record.RawResult);
+            schema = rawRowset->GetSchema();
+            rows = rawRowset->GetRows();
+        } else {
+            if (!record.Error.IsOK()) {
+                THROW_ERROR record.Error;
+            }
+            if (!record.Rowset) {
+                // This should not normally happen, but better this than abort.
+                THROW_ERROR_EXCEPTION(
+                    NQueryTrackerClient::EErrorCode::QueryResultNotFound,
+                    "Query %v result %v rowset is missing",
+                    queryId,
+                    resultIndex);
+            }
+            schema = ConvertTo<TTableSchemaPtr>(record.Schema);
+            auto wireReader = CreateWireProtocolReader(TSharedRef::FromString(*record.Rowset));
+            auto schemaData = IWireProtocolReader::GetSchemaData(*schema);
+            rows = wireReader->ReadSchemafulRowset(schemaData, /*captureValues*/ true);
         }
-        if (!record.Rowset) {
-            // This should not normally happen, but better this than abort.
-            THROW_ERROR_EXCEPTION(
-                NQueryTrackerClient::EErrorCode::QueryResultNotFound,
-                "Query %v result %v rowset is missing",
-                queryId,
-                resultIndex);
-        }
-        wireRowset = *record.Rowset;
-        schema = ConvertTo<TTableSchemaPtr>(record.Schema);
     }
-
-    auto wireReader = CreateWireProtocolReader(TSharedRef::FromString(std::move(wireRowset)));
-    auto schemaData = IWireProtocolReader::GetSchemaData(*schema);
-    auto rows = wireReader->ReadSchemafulRowset(schemaData, /*captureValues*/ true);
 
     {
         auto lowerRowIndex = options.LowerRowIndex.value_or(0);
@@ -974,11 +1061,18 @@ void TQueryTrackerProxy::AlterQuery(
     auto isTutorialChanged = false;
 
     auto accessControlObjects = ValidateAccessControlObjects(options.AccessControlObject, options.AccessControlObjects);
+    std::optional<THashSet<std::string>> userSubjects;
+    if (accessControlObjects && !accessControlObjects->empty()) {
+        userSubjects = GetUserSubjectsOrThrow(user, StateClient_);
+    }
 
     if (options.Annotations) {
         auto annotationsMap = options.Annotations->AsMap();
         if (annotationsMap->GetChildValueOrDefault("is_tutorial", false) != isTutorial) {
-            if (!HasQueryTrackerAdminAccess(GetUserSubjects(user, StateClient_), AdminsGroup_)) {
+            if (!userSubjects) {
+                userSubjects = TryGetUserSubjects(user, StateClient_);
+            }
+            if (!userSubjects || !HasQueryTrackerAdminAccess(*userSubjects, AdminsGroup_)) {
                 THROW_ERROR_EXCEPTION("Users without Query Tracker admin access cannot change tutorial flag. To change one contact your cluster administrator");
             }
             if (*query.State != EQueryState::Draft) {

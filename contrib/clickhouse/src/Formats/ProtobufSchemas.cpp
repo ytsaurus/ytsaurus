@@ -2,8 +2,8 @@
 
 #if USE_PROTOBUF
 #    include <Formats/FormatSchemaInfo.h>
-#    error #include <Formats/ProtobufSchemas.h>
-#    error #include <google/protobuf/compiler/importer.h>
+#    include <Formats/ProtobufSchemas.h>
+#    include <google/protobuf/compiler/importer.h>
 #    include <Common/Exception.h>
 
 
@@ -46,7 +46,7 @@ public:
         if (descriptor)
             return descriptor;
 
-        const auto * file_descriptor = importer.Import(schema_path);
+        const auto * file_descriptor = importer.Import(TProtoStringType(schema_path.data(), schema_path.size()));
         if (error)
         {
             auto info = error.value();
@@ -87,11 +87,11 @@ public:
 
 private:
     // Overrides google::protobuf::compiler::MultiFileErrorCollector:
-    void AddError(const String & filename, int line, int column, const String & message) override
+    void AddError(const TProtoStringType & filename, int line, int column, const TProtoStringType & message) override
     {
         /// Protobuf library code is not exception safe, we should
         /// remember the error and throw it later from our side.
-        error = ErrorInfo{filename, line, column, message};
+        error = ErrorInfo{String(filename.data(), filename.size()), line, column, String(message.data(), message.size())};
     }
 
     google::protobuf::compiler::DiskSourceTree disk_source_tree;

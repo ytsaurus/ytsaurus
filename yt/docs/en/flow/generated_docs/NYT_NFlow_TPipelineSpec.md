@@ -17,5 +17,8 @@ A named enumeration of all data streams. Keys must match `[0-9A-Za-z_-]+`. ||
 || `failure_handler` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TFailureHandlerSpec](./all_yson_structs#NYT_NFlow_TFailureHandlerSpec)`>`
 **Default value**: `{}`
 Explicit failed-message capture into the pipeline failed_messages table. ||
+|| `experimental_progress_mode` | **Type**: [NYT::NFlow::EProgressMode](./all_yson_structs#NYT_NFlow_EProgressMode)
+**Default value**: `traverse`
+Selects the controller algorithm for stream watermarks and pipeline draining. Use `inflight_windows` to compute progress from partition commits or `traverse` to use Traverse. ||
 |#
 

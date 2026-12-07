@@ -2004,6 +2004,19 @@ TEST(TSpecTest, ReadDelayWithoutSourceStreams)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TSpecTest, SerializesOnlyNonDefaultProgressMode)
+{
+    auto spec = New<TPipelineSpec>();
+    auto serialized = ConvertTo<IMapNodePtr>(ConvertToYsonString(spec));
+    EXPECT_FALSE(serialized->FindChild("experimental_progress_mode"));
+    EXPECT_EQ(ConvertTo<TPipelineSpecPtr>(serialized)->ExperimentalProgressMode, EProgressMode::Traverse);
+
+    spec->ExperimentalProgressMode = EProgressMode::InflightWindows;
+    serialized = ConvertTo<IMapNodePtr>(ConvertToYsonString(spec));
+    EXPECT_EQ(serialized->GetChildValueOrThrow<std::string>("experimental_progress_mode"), "inflight_windows");
+    EXPECT_EQ(ConvertTo<TPipelineSpecPtr>(serialized)->ExperimentalProgressMode, EProgressMode::InflightWindows);
+}
+
 TEST(TSpecTest, PreservesUnrecognizedFieldsOnRoundTrip)
 {
     TStringBuf specYson(R""""(

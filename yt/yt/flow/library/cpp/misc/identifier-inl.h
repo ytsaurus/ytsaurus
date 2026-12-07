@@ -11,7 +11,7 @@
 
 #include <yt/yt/core/yson/public.h>
 
-#include <yt/yt/core/ytree/public.h>
+#include <yt/yt/core/ytree/serialize.h>
 
 #include <library/cpp/yt/string/format_arg.h>
 #include <library/cpp/yt/yson/public.h>
@@ -260,12 +260,9 @@ void FromProto(TStrongIdentifierTypedef<TTag>* original, const TProtobufString& 
 
 namespace NYT::NYTree {
 
-// Forward declaration for specialization below.
-template <class T>
-struct TAssociativeContainerKeyHelper;
-
 template <class TTag>
-struct TAssociativeContainerKeyHelper<NYT::NFlow::TStrongIdentifierTypedef<TTag>>
+struct TAssociativeContainerKeyTraits<NFlow::TStrongIdentifierTypedef<TTag>>
+    : public TDefaultAssociativeContainerKeyTraits<NFlow::TStrongIdentifierTypedef<TTag>>
 {
     static std::string_view Serialize(const NYT::NFlow::TStrongIdentifierTypedef<TTag>& value)
     {

@@ -149,7 +149,8 @@ namespace NYT::NYTree {
 ////////////////////////////////////////////////////////////////////////////////
 
 template <>
-struct TAssociativeContainerKeyHelper<NFlow::TKey>
+struct TAssociativeContainerKeyTraits<NFlow::TKey>
+    : public TDefaultAssociativeContainerKeyTraits<NFlow::TKey>
 {
     static std::string Serialize(const NFlow::TKey& key);
     static NFlow::TKey Deserialize(TStringBuf key);

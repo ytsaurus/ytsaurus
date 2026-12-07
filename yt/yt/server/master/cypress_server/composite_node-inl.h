@@ -21,11 +21,15 @@ void TCompositeCypressNode::TAttributes<Transient>::RegisterMetadata(auto&& regi
     PHOENIX_REGISTER_FIELD(8, CommitOrdering);
     PHOENIX_REGISTER_FIELD(9, InMemoryMode);
     // COMPAT(cherepashka)
-    registrar.template VirtualField<10>("OptimizeFor", [] (TThis* this_, auto& context) {
-        this_->LoadOptimizeFor(context);
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->OptimizeFor);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 10,
+        "OptimizeFor",
+        [] (TThis* this_, auto& context) {
+            this_->LoadOptimizeFor(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->OptimizeFor);
+        })();
     PHOENIX_REGISTER_FIELD(11, ProfilingMode);
     PHOENIX_REGISTER_FIELD(12, ProfilingTag);
     PHOENIX_REGISTER_FIELD(13, ChunkMergerMode);

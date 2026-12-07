@@ -368,32 +368,23 @@ DB::MutableColumnPtr ConvertFloatingPointYTColumnToCHColumn(
     return chColumn;
 }
 
-i64 CountTotalStringLengthInRleDictionaryIndexesWithZeroNull(
+template <class TConsumer>
+void VisitRleDictionaryRuns(
     TRange<ui32> dictionaryIndexes,
     TRange<ui64> rleIndexes,
-    TRange<i32> stringLengths,
     i64 startIndex,
-    i64 endIndex)
+    i64 endIndex,
+    TConsumer consume)
 {
-    YT_VERIFY(startIndex >= 0 && startIndex <= endIndex);
-    YT_VERIFY(rleIndexes[0] == 0);
-
-    auto startRleIndex = TranslateRleStartIndex(rleIndexes, startIndex);
-    const auto* currentInput = dictionaryIndexes.Begin() + startRleIndex;
-    auto currentIndex = startIndex;
-    auto currentRleIndex = startRleIndex;
-    i64 result = 0;
-    while (currentIndex < endIndex) {
-        ++currentRleIndex;
-        auto thresholdIndex = currentRleIndex < static_cast<i64>(rleIndexes.Size()) ? static_cast<i64>(rleIndexes[currentRleIndex]) : Max<i64>();
-        auto currentDictionaryIndex = *currentInput++;
-        auto newIndex = std::min(endIndex, thresholdIndex);
-        if (currentDictionaryIndex != 0) {
-            result += (newIndex - currentIndex) * stringLengths[currentDictionaryIndex - 1];
-        }
-        currentIndex = newIndex;
+    YT_VERIFY(startIndex <= endIndex);
+    auto runIndex = TranslateRleStartIndex(rleIndexes, startIndex);
+    for (auto index = startIndex; index < endIndex; ++runIndex) {
+        auto runEnd = runIndex + 1 < std::ssize(rleIndexes)
+            ? std::min(endIndex, static_cast<i64>(rleIndexes[runIndex + 1]))
+            : endIndex;
+        consume(dictionaryIndexes[runIndex], runEnd - index);
+        index = runEnd;
     }
-    return result;
 }
 
 i64 CountTotalStringLengthWithFilterHint(
@@ -447,7 +438,6 @@ DB::ColumnString::MutablePtr ConvertStringLikeYTColumnToCHColumnImpl(
     auto ytOffsets = ytValueColumn->GetTypedValues<ui32>();
     const auto* ytChars = ytValueColumn->Strings->Data.Begin();
 
-    YT_VERIFY(ytValueColumn->Strings->AvgLength);
     auto avgLength = *ytValueColumn->Strings->AvgLength;
 
     auto chColumn = DB::ColumnString::create();
@@ -560,24 +550,47 @@ DB::ColumnString::MutablePtr ConvertStringLikeYTColumnToCHColumnImpl(
             };
 
             if (rleIndexes) {
-                // For run-length encoded strings it makes sense to precompute the total needed
-                // string capacity to avoid reallocation checks on fast path below.
-                resizeCHChars(
-                    CountTotalStringLengthInRleDictionaryIndexesWithZeroNull(
+                auto visitRuns = [&] (auto consume) {
+                    VisitRleDictionaryRuns(
                         dictionaryIndexes,
                         rleIndexes,
-                        ytStringLengths,
                         ytColumn.StartIndex,
-                        ytColumn.StartIndex + ytColumn.ValueCount) +
-                    ytColumn.ValueCount);
+                        ytColumn.StartIndex + ytColumn.ValueCount,
+                        consume);
+                };
 
-                DecodeRawVector<std::pair<const char*, i32>>(
-                    ytColumn.StartIndex,
-                    ytColumn.StartIndex + ytColumn.ValueCount,
-                    dictionaryIndexes,
-                    rleIndexes,
-                    stringsFetcher,
-                    uncheckedConsumer);
+                i64 totalBytes = ytColumn.ValueCount;
+                visitRuns([&] (ui32 id, i64 count) {
+                    if (id != 0) {
+                        totalBytes += count * ytStringLengths[id - 1];
+                    }
+                });
+                resizeCHChars(totalBytes);
+
+                visitRuns([&] (ui32 id, i64 count) {
+                    const i64 length = id == 0 ? 0 : ytStringLengths[id - 1];
+                    const i64 stride = length + 1;
+                    const i64 runBytes = count * stride;
+                    if (length == 0) {
+                        memset(currentCHChar, 0, runBytes);
+                    } else {
+                        memcpy(currentCHChar, ytStrings[id - 1], length);
+                        currentCHChar[length] = 0;
+                        for (i64 filled = stride; filled < runBytes; ) {
+                            auto bytes = std::min(filled, runBytes - filled);
+                            memcpy(currentCHChar + filled, currentCHChar, bytes);
+                            filled += bytes;
+                        }
+                    }
+
+                    for (i64 row = 0; row < count; ++row) {
+                        currentCHOffset[row] = currentCHCharsPosition + row * stride;
+                    }
+
+                    currentCHOffset += count;
+                    currentCHChar += runBytes;
+                    currentCHCharsPosition += runBytes;
+                });
             } else {
                 estimateAndResizeCHChars();
 

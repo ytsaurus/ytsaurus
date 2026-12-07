@@ -141,13 +141,17 @@ bool TClusterResourceLimits::IsZeroDelta() const
 
 void TClusterResourceLimits::RegisterMetadata(auto&& registrar)
 {
-    registrar.template VirtualField<1>("DiskSpace_", [] (TThis* this_, auto& context) {
-        this_->DiskSpace_ = TDiskSpaceLimits(NYT::Load<TLimit64>(context));
-        NYT::Load(context, this_->DiskSpace_.AsUnderlying());
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->DiskSpace_.DefaultValue());
-        NYT::Save(context, this_->DiskSpace_.AsUnderlying());
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "DiskSpace_",
+        [] (TThis* this_, auto& context) {
+            this_->DiskSpace_ = TDiskSpaceLimits(NYT::Load<TLimit64>(context));
+            NYT::Load(context, this_->DiskSpace_.AsUnderlying());
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->DiskSpace_.DefaultValue());
+            NYT::Save(context, this_->DiskSpace_.AsUnderlying());
+        })();
     PHOENIX_REGISTER_FIELD(2, NodeCount_);
     PHOENIX_REGISTER_FIELD(3, ChunkCount_);
     PHOENIX_REGISTER_FIELD(4, TabletCount_);

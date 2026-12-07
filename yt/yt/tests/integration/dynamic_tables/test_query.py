@@ -3717,10 +3717,11 @@ class TestQueryRpcProxy(TestQuery):
 
     @authors("akozhikhov", "alexelexa")
     def test_detailed_select_profiling(self):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         create(
             "table",
-            "//tmp/t",
+            table_path,
             attributes={
                 "dynamic": True,
                 "schema": [
@@ -3730,12 +3731,12 @@ class TestQueryRpcProxy(TestQuery):
                 "enable_detailed_profiling": True,
             },
         )
-        sync_mount_table("//tmp/t")
+        sync_mount_table(table_path)
 
         rows = [{"key": 1, "value": "one"}]
-        insert_rows("//tmp/t", rows)
+        insert_rows(table_path, rows)
 
-        node_select_duration_histogram = profiler_factory().at_tablet_node("//tmp/t").histogram(
+        node_select_duration_histogram = profiler_factory().at_tablet_node(table_path).histogram(
             name="select/duration")
 
         rpc_proxy = ls("//sys/rpc_proxies")[0]
@@ -3747,7 +3748,7 @@ class TestQueryRpcProxy(TestQuery):
 
         proxy_select_duration_histogram = profiler_factory().at_rpc_proxy(rpc_proxy).histogram(
             name="rpc_proxy/detailed_table_statistics/select_duration",
-            fixed_tags={"table_path": "//tmp/t"})
+            fixed_tags={"table_path": table_path})
 
         def check(select_duration_histogram):
             prev_bin_counters_sum = sum(bin["count"] for bin in select_duration_histogram.get_bins(verbose=True))
@@ -3766,7 +3767,7 @@ class TestQueryRpcProxy(TestQuery):
                     if "No sensors have been collected so far" not in str(e):
                         raise e
 
-            assert select_rows("""* from [//tmp/t]""", driver=rpc_driver) == rows
+            assert select_rows(f"* from [{table_path}]", driver=rpc_driver) == rows
 
             try:
                 wait(lambda: _check(), iter=5, sleep_backoff=0.5)
@@ -3779,7 +3780,7 @@ class TestQueryRpcProxy(TestQuery):
 
         assert profiler_factory().at_rpc_proxy(rpc_proxy).get(
             name="rpc_proxy/detailed_table_statistics/select_mount_cache_wait_time",
-            tags={"table_path": "//tmp/t"},
+            tags={"table_path": table_path},
             postprocessor=lambda data: data.get('all_time_max'),
             summary_as_max_for_all_time=True,
             export_summary_as_max=True,

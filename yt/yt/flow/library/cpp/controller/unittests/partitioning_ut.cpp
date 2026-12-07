@@ -472,7 +472,7 @@ public:
 
     //! Persist controller state (as the real controller does via SyncJobManagerState) and rebuild
     //! the job manager from it, emulating leader failover / static-spec change.
-    void RecreateJobManager(bool syncState = true)
+    void RecreateJobManager(bool syncState = true, ITimeProviderPtr clock = nullptr)
     {
         if (syncState) {
             FlowView->State->JobManagerState = JobManager->GetState();
@@ -485,6 +485,7 @@ public:
         StatusProfiler = CreateSyncStatusProfiler();
         context->StatusProfiler = StatusProfiler;
         context->VersionProvider = VersionProvider;
+        context->TimeProvider = std::move(clock);
         JobManager = CreateJobManager(context, Spec, DynamicSpec, FlowView->State->JobManagerState, /*authenticator*/ nullptr);
     }
 
@@ -1331,10 +1332,16 @@ TEST_F(TPartitioning, BuildsCustomSpecsForNewSourcePartitionsAndClearsOmittedOve
     EXPECT_TRUE(envelope->ActiveSource);
 }
 
-TEST_F(TPartitioning, WaitsForSourceAfterControllerRestart)
+class TPartitionFeedbackTest
+    : public TPartitioning
+    , public ::testing::WithParamInterface<EProgressMode>
+{ };
+
+TEST_P(TPartitionFeedbackTest, WaitsForSourceAfterControllerRestart)
 {
     StatefulSourceTestState = {};
     Prepare(1, /*withSink*/ false, /*withSecondSink*/ false, /*withSecondComputation*/ false, /*withStatefulSource*/ true);
+    Spec->ExperimentalProgressMode = GetParam();
     DynamicSpec->JobManager->RebalanceSyncPeriod = TDuration::MilliSeconds(10);
     RecreateJobManager(/*syncState*/ false);
     RunPartitioning();
@@ -1381,11 +1388,12 @@ TEST_F(TPartitioning, WaitsForSourceAfterControllerRestart)
     EXPECT_EQ(spec->ActiveSource, accepted);
 }
 
-TEST_F(TPartitioning, SinkKeepsCurrentJobFeedbackAcrossLayoutChanges)
+TEST_P(TPartitionFeedbackTest, SinkKeepsCurrentJobFeedbackAcrossLayoutChanges)
 {
     StatefulSourceTestState = {};
     StatefulSourceTestState.ListedKeyCount = 2;
     Prepare(1, /*withSink*/ true, /*withSecondSink*/ false, /*withSecondComputation*/ false, /*withStatefulSource*/ true);
+    Spec->ExperimentalProgressMode = GetParam();
     GetOrCrash(Spec->Computations, ComputationId)->ComputationClassName = TypeName<TRecordingPartitionStatusComputation>();
     RecreateJobManager(/*syncState*/ false);
     RunPartitioning();
@@ -1428,16 +1436,17 @@ TEST_F(TPartitioning, SinkKeepsCurrentJobFeedbackAcrossLayoutChanges)
     EXPECT_TRUE(ReceivedSinkStatuses.empty());
 }
 
-TEST_F(TPartitioning, AppliesSinkReportsAndSourceGroupsInTheSameIteration)
+TEST_P(TPartitionFeedbackTest, AppliesSinkReportsAndSourceGroupsInTheSameIteration)
 {
     StatefulSourceTestState = {};
     ReceivedSinkStatuses.clear();
     Prepare(1, /*withSink*/ true, /*withSecondSink*/ false, /*withSecondComputation*/ false, /*withStatefulSource*/ true);
+    Spec->ExperimentalProgressMode = GetParam();
     auto generator = New<TWatermarkGeneratorSpec>();
     generator->UnavailablePartitionGroups->MinAvailableGroups = 0;
     generator->UnavailablePartitionGroups->MaxUnavailableGroups = 1;
     GetOrCrash(Spec->Computations, ComputationId)->WatermarkStrategy->WatermarkGenerator = std::move(generator);
-    RecreateJobManager(/*syncState*/ false);
+    RecreateJobManager(/*syncState*/ false, New<TFakeTimeProvider>());
     RunPartitioning();
     CreatePartitionJobs();
 
@@ -1455,9 +1464,24 @@ TEST_F(TPartitioning, AppliesSinkReportsAndSourceGroupsInTheSameIteration)
     feedback->CurrentJobStatusUpdateTime = TInstant::Now();
     feedback->CurrentJobId = status->JobId;
     feedback->CurrentJobStatus = status;
-    feedback->LastTraverseData = MakeCompletedPartitionTraverseData(epoch, FlowView->State->CurrentTimestamp, spec);
-    GetOrCrash(feedback->LastTraverseData->Node->Streams, TStreamId("source_stream"))->InflightMetrics->UnavailableTimestamp =
-        FlowView->State->CurrentTimestamp;
+    TJobInflightPoints points;
+    if (GetParam() == EProgressMode::Traverse) {
+        feedback->LastTraverseData = MakeCompletedPartitionTraverseData(epoch, FlowView->State->CurrentTimestamp, spec);
+        GetOrCrash(feedback->LastTraverseData->Node->Streams, TStreamId("source_stream"))->InflightMetrics->UnavailableTimestamp =
+            FlowView->State->CurrentTimestamp;
+    } else {
+        auto point = New<TInflightPoint>();
+        point->Epoch = epoch;
+        point->CommitTimestamp = NTransactionClient::TTimestamp(1);
+        for (const auto& streamId : spec->AllStreamIds) {
+            point->Bounds.emplace(streamId, TStreamInflightBounds{});
+            status->StreamReports.emplace(streamId, New<TStreamProgressReport>());
+        }
+        GetOrCrash(status->StreamReports, TStreamId("source_stream"))->InflightMetrics->UnavailableTimestamp =
+            FlowView->State->CurrentTimestamp;
+        status->InflightHistory = {point};
+        points[status->JobId].Points.push_back(std::move(point));
+    }
     FlowView->Feedback->PartitionJobStatuses[id] = std::move(feedback);
 
     JobManager->BeginIteration(FlowView);
@@ -1467,7 +1491,7 @@ TEST_F(TPartitioning, AppliesSinkReportsAndSourceGroupsInTheSameIteration)
     const auto& sink = GetOrCrash(ReceivedSinkStatuses, *partition->SourceKey);
     EXPECT_EQ(sink.Status->GetChildValueOrThrow<int>("first_write_time"), 42);
     StatefulSourceTestState.ResetObservation();
-    JobManager->AggregateTraverseData(FlowView);
+    JobManager->AggregateTraverseData(FlowView, points);
     EXPECT_EQ(StatefulSourceTestState.Events, (std::vector<std::string>{"statuses", "list_keys", "get_group", "future_inflight"}));
     JobManager->DoPartitioning(FlowView);
     EXPECT_EQ(StatefulSourceTestState.ListKeysCallCount, 1);
@@ -1475,6 +1499,8 @@ TEST_F(TPartitioning, AppliesSinkReportsAndSourceGroupsInTheSameIteration)
     FlowView->State->CommitMutation();
     JobManager->Commit(FlowView);
 }
+
+INSTANTIATE_TEST_SUITE_P(BothModes, TPartitionFeedbackTest, ::testing::Values(EProgressMode::Traverse, EProgressMode::InflightWindows));
 
 TEST_F(TPartitioning, LiveSourceSuppressionPrecedesSingleSnapshotAndUpdatesActiveSpec)
 {
@@ -1572,14 +1598,12 @@ TEST_F(TPartitioning, OutputCombinesFutureBoundsFromBothSources)
 {
     StatefulSourceTestState = {};
     StatefulSourceTestState.ListedKeyCount = 0;
-    StatefulSourceTestState.FutureInflights["source_stream"].Bounds = {
-        .Empty = true,
-        .MinEventTimestamp = TSystemTimestamp(80),
-    };
-    StatefulSourceTestState.FutureInflights["second_source_stream"].Bounds = {
-        .Suspended = true,
-        .MinEventTimestamp = TSystemTimestamp(90),
-    };
+    auto& empty = StatefulSourceTestState.FutureInflights["source_stream"].Bounds;
+    empty.Empty = true;
+    empty.MinEventTimestamp = TSystemTimestamp(80);
+    auto& suspended = StatefulSourceTestState.FutureInflights["second_source_stream"].Bounds;
+    suspended.Suspended = true;
+    suspended.MinEventTimestamp = TSystemTimestamp(90);
     Prepare(
         1,
         /*withSink*/ false,
@@ -2103,6 +2127,75 @@ TEST_F(TReadAlignment, ExcludedPartitionDoesNotHoldBackItsOwnComputationReads)
     SetExcluded(ComputationId, BlockedChildKey, false);
     Iterate();
 
+    EXPECT_EQ(GetGroupEventWatermark(), TSystemTimestamp(100));
+}
+
+TEST_F(TReadAlignment, CommitPointsKeepBlockedChildInPublishedProgress)
+{
+    PrepareAlignedSources();
+    Spec->ExperimentalProgressMode = EProgressMode::InflightWindows;
+
+    class TClock
+        : public TFakeTimeProvider
+    {
+    public:
+        TFuture<TGlobalUniqueSeqNo> GenerateGlobalUniqueSeqNo() const override
+        {
+            return MakeFuture<TGlobalUniqueSeqNo>({
+                .Timestamp = TSystemTimestamp(1000),
+                .UniqueSeqNo = TUniqueSeqNo(NextTimestamp_++),
+            });
+        }
+
+    private:
+        mutable ui64 NextTimestamp_ = NTransactionClient::TimestampFromUnixTime(1000).Underlying();
+    };
+
+    RecreateJobManager(/*syncState*/ true, New<TClock>());
+    CreatePartitionJobs();
+    FlowView->State->StartMutation();
+    const auto& execution = FlowView->State->ExecutionSpec;
+    const auto epoch = execution->GetEpoch();
+    const auto child = GetPartitionId(ComputationId, BlockedChildKey);
+    const auto& streamIds = GetOrCrash(execution->ExtendedPipelineSpec->GetValue()->Computations, ComputationId)->AllStreamIds;
+    const auto time = NTransactionClient::TimestampFromUnixTime(1000);
+    TJobInflightPoints points;
+    for (const auto& [partitionId, partition] : execution->Layout->Partitions) {
+        const auto watermark = TSystemTimestamp(partitionId == child ? 100 : 500);
+        const auto jobId = *partition->CurrentJobId;
+        auto point = New<TInflightPoint>();
+        point->Epoch = epoch;
+        point->CommitTimestamp = time;
+        auto status = New<TJobStatus>();
+        for (const auto& streamId : streamIds) {
+            auto& bounds = point->Bounds[streamId];
+            bounds.MinSystemTimestamp = watermark;
+            bounds.MinEventTimestamp = watermark;
+            auto& stream = status->StreamReports[streamId] = New<TStreamProgressReport>();
+            stream->SystemWatermark = watermark;
+            stream->EventWatermark = watermark;
+        }
+        auto feedback = New<TPartitionJobStatus>();
+        feedback->CurrentJobId = jobId;
+        feedback->CurrentJobStatusUpdateTime = TInstant::Now();
+        feedback->CurrentJobStatus = status;
+        status->JobId = jobId;
+        status->Epoch = epoch;
+        status->InflightHistory = {point};
+        FlowView->Feedback->PartitionJobStatuses[partitionId] = std::move(feedback);
+        points[jobId].Points.push_back(std::move(point));
+    }
+
+    SetExcluded(ComputationId, BlockedChildKey, true);
+    JobManager->AggregateTraverseData(FlowView, points);
+    JobManager->UpdateWatermarkState(FlowView);
+    EXPECT_EQ(GetPublishedEventWatermark(), TSystemTimestamp(100));
+    EXPECT_EQ(GetGroupSystemWatermark(), TSystemTimestamp(100));
+    EXPECT_EQ(GetGroupEventWatermark(), TSystemTimestamp(500));
+    JobManager->Commit(FlowView);
+
+    SetExcluded(ComputationId, BlockedChildKey, false);
+    Iterate();
     EXPECT_EQ(GetGroupEventWatermark(), TSystemTimestamp(100));
 }
 

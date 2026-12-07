@@ -204,6 +204,9 @@ func (c *Controller) buildTaskSpec(speclet Speclet, strawberrySpeclet strawberry
 	if enabled, _ := speclet.needsRPCProxy(); enabled {
 		extraSpec["enable_rpc_proxy_in_job_proxy"] = true
 	}
+	if speclet.RPCProxyWorkerThreadPoolSize != nil {
+		extraSpec["rpc_proxy_worker_thread_pool_size"] = *speclet.RPCProxyWorkerThreadPoolSize
+	}
 	if speclet.EnablePorto != nil {
 		extraSpec["enable_porto"] = *speclet.EnablePorto
 	}
@@ -408,6 +411,15 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 		{
 			Title: "DQ runtime",
 			Options: []strawberry.OptionDescriptor{
+				{
+					Title:        "RPC proxy worker thread pool size",
+					Name:         "rpc_proxy_worker_thread_pool_size",
+					Type:         strawberry.TypeInt64,
+					CurrentValue: speclet.RPCProxyWorkerThreadPoolSize,
+					DefaultValue: defaults.RPCProxyWorkerThreadPoolSize,
+					MinValue:     1,
+					Description:  "RPC proxy worker threads per job proxy. Omit to use the YT default; does not enable the RPC proxy.",
+				},
 				{
 					Title:        "Binary Cypress path",
 					Name:         "binary_cypress_path",

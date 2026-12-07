@@ -119,7 +119,7 @@ Limitations of the C++ companion:
 - distributed throttlers (`GetThrottlerOrThrow`, `TryGetThrottler`) aren’t available;
 - `AsPartition()` and `AsKey()` of the init context, as well as joins by internal state (`CreateJoinedStateKeyProvider`), aren’t supported and throw an exception;
 - `AddFailedMessage` isn’t supported;
-- `TProcessFunctionContext` has only `InitContext`, `ComputationSpec`, `Logger` and `StatusProfiler` set. `ClientsCache`, `Invoker` and `RetryableClient` are `nullptr`;
+- `TProcessFunctionContext` has `InitContext`, `ComputationSpec`, `Logger`, `StatusProfiler` and `Invoker` set. A function can schedule callbacks on the serialized job invoker and wait for them with `WaitFor`. `ClientsCache` and `RetryableClient` are `nullptr`.
 - an internal state must be declared in the computation's `internal_states` parameter, and its holder must support YSON serialization;
 - mutable internal and external state is accessible only for keys of messages, timers, and visits in the current batch. Reading or erasing another key raises an error. The worker sends state with the batch. `PreloadKeyStates` only checks the requested keys and returns a completed future. The future succeeds for a batch key even if it has no stored value, and fails if any requested key is outside the batch;
 - `GetStreamSpecs()->ComputeKey()` can’t compute a key when `group_by_schema` has computed columns: a companion doesn’t evaluate expressions. The key arrives with the message — use `message->Key`;
@@ -133,6 +133,10 @@ For `ProcessBatch` over YT RPC, the request and response each have a 1 GiB limit
 For an example, see `yt/yt/flow/examples/cpp/companion_word_count`.
 
 For registration, build dependencies and worker wiring, see [Running C++ process functions in a companion](../../../flow/cpp/companion.md). [Companion-hosted resources](#companion-resources) are available through `GetStaticResource`; resources that exist only in the worker are not transferred automatically.
+
+#### Migrating persisted internal state {#internal-state-migration}
+
+To move an existing computation into a C++ companion, follow the [step-by-step guide](../../../flow/cpp/move-to-companion.md). It covers moving the function, checking existing values, and rolling back.
 
 ### Companion resource wiring {#companion-resources}
 

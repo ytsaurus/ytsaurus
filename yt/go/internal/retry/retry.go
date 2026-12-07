@@ -24,6 +24,7 @@ func hasRetriableCode(err error) bool {
 			yterrors.CodeTransportError,
 			yterrors.CodeUnavailable,
 			yterrors.CodeRPCRequestQueueSizeLimitExceeded,
+			yterrors.CodeMemoryPressure,
 			yterrors.CodeTransientFailure,
 			yterrors.CodeMasterDisconnected,
 			yterrors.CodeRequestQueueSizeLimitExceeded,

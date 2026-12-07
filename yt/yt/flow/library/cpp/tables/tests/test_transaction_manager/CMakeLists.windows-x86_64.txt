@@ -30,6 +30,7 @@ target_link_libraries(yt-flow-library-cpp-tables-tests-test_transaction_manager 
   yt-client-cache
   library-cpp-common
   library-cpp-tables
+  tables-tests-lib
   library-cpp-misc
 )
 

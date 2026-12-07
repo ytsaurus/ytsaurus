@@ -6,6 +6,8 @@
 #include "job_manager.h"
 #include "partition_traverse.h"
 #include "state_manager.h"
+#include "window_progress_tracker.h"
+#include "window_status.h"
 #include "yt_connector.h"
 
 #include <yt/yt/flow/library/cpp/common/computation.h>
@@ -19,6 +21,7 @@
 #include <yt/yt/flow/library/cpp/common/sink_controller.h>
 #include <yt/yt/flow/library/cpp/common/source_controller.h>
 #include <yt/yt/flow/library/cpp/common/state.h>
+#include <yt/yt/flow/library/cpp/common/time_provider.h>
 #include <yt/yt/flow/library/cpp/common/trigger_condition.h>
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
@@ -163,6 +166,11 @@ public:
         , PartitioningMutationsCounter_(Profiler_.Counter("/partitioning_mutations"))
         , DistributingMutationsCounter_(Profiler_.Counter("/distributing_mutations"))
         , MaxTimeSincePartitionOkGauge_(Profiler_.Gauge("/max_time_since_partition_ok"))
+        , RawInflightPointsGauge_(Profiler_.Gauge("/raw_inflight_point_count"))
+        , AggregateInflightPointsGauge_(Profiler_.Gauge("/aggregate_inflight_point_count"))
+        , AggregateProgressTime_(Profiler_.Timer("/aggregate_progress_time"))
+        , WindowProgressProcessTime_(Profiler_.Timer("/window_progress_process_time"))
+        , WindowProgressCommitTime_(Profiler_.Timer("/window_progress_commit_time"))
     {
         YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->MainCycleInvoker);
 
@@ -463,9 +471,137 @@ public:
         }
     }
 
-    void AggregateTraverseData(const TFlowViewPtr& flowView) override
+    void AggregateTraverseData(
+        const TFlowViewPtr& flowView,
+        const TJobInflightPoints& incoming,
+        const THashMap<TJobId, TJobStatusPtr>& jobReports,
+        const TFlowState* committedState) override
     {
+        auto timer = NProfiling::TEventTimerGuard(AggregateProgressTime_);
         ReadAlignmentEventWatermarks_.clear();
+        if (Spec_->ExperimentalProgressMode == EProgressMode::Traverse) {
+            flowView->State->Progress.Reset();
+            AggregatePartitionTraverses(flowView);
+            return;
+        }
+
+        const auto previousInputWatermark = flowView->State->Progress
+            ? flowView->State->Progress->InputSystemWatermark
+            : flowView->State->TraverseData->InputSystemWatermark;
+        const auto& execution = flowView->State->ExecutionSpec;
+        const bool replay = PendingProgressFacts_ && PendingProgressFacts_->Epoch == execution->GetEpoch();
+        auto observations = CollectWindowObservations(flowView, PartitioningCoordinator_.Get(), jobReports);
+        if (replay) {
+            // Older facts keep their timestamp on retry. Only matching live owners and
+            // source coverage can authorize drain, suppression and GC in this iteration.
+            for (const auto& [computationId, fresh] : observations.Computations) {
+                const auto* sampled = PendingProgressFacts_->Computations.FindPtr(computationId);
+                if (!sampled || !HasSameProgressCoverage(*sampled, fresh)) {
+                    flowView->EphemeralState->TraverseUncoveredComputations.insert(computationId);
+                    observations.PartitionReports.erase(computationId);
+                    observations.LocalStates.erase(computationId);
+                }
+            }
+        }
+        if (!WindowProgressTracker_) {
+            WindowProgressTracker_ = std::make_unique<TWindowProgressTracker>(*Spec_, *execution->ExtendedPipelineSpec->GetValue());
+        }
+        // On a persistence retry, keep the observation's original cluster time. Fresh
+        // statuses still constrain drain and GC in #FinalizeWindowStatus().
+        if (!PendingProgressFacts_ || PendingProgressFacts_->Epoch != execution->GetEpoch()) {
+            const auto clock = WaitFor(Context_->TimeProvider->GenerateGlobalUniqueSeqNo())
+                .ValueOrThrow();
+            PendingProgressFacts_.emplace(TProgressFacts{
+                .Epoch = execution->GetEpoch(),
+                .ObservedAt = NTransactionClient::TTimestamp(clock.UniqueSeqNo.Underlying()),
+                .Computations = std::move(observations.Computations),
+            });
+        }
+        NProfiling::TWallTimer processTimer;
+        auto result = WindowProgressTracker_->Process(
+            *flowView->State,
+            incoming,
+            PendingProgressFacts_->Computations,
+            PendingProgressFacts_->ObservedAt);
+        WindowProgressProcessTime_.Record(processTimer.GetElapsedTime());
+
+        auto& previous = flowView->State->Progress;
+        if (!previous && committedState) {
+            RestoreConsumerWatermarks(*committedState, &result);
+        }
+        auto progress = New<TPipelineStatus>();
+        progress->Epoch = execution->GetEpoch();
+        for (const auto& [computationId, streams] : result.Streams) {
+            const auto& spec = GetOrCrash(Spec_->Computations, computationId);
+            for (const auto& [localId, status] : streams) {
+                const bool input = spec->InputStreamIds.contains(localId);
+                const auto key = input ? localId : MakeGlobalStreamId(computationId, localId, spec);
+                if (previous) {
+                    const auto* oldStatuses = input ? previous->ConsumerInputs.FindPtr(computationId) : &previous->Streams;
+                    if (const auto* old = oldStatuses ? oldStatuses->FindPtr(key) : nullptr) {
+                        status->InflightMetrics = (*old)->InflightMetrics;
+                        status->MinTriggerTimestamp = (*old)->MinTriggerTimestamp;
+                    }
+                }
+                auto& statuses = input ? progress->ConsumerInputs[computationId] : progress->Streams;
+                statuses.emplace(key, status);
+            }
+        }
+        previous = std::move(progress);
+        FinalizeWindowStatus(flowView, observations, previousInputWatermark);
+
+        for (const auto& [computationId, reports] : observations.PartitionReports) {
+            const auto& spec = GetOrCrash(Spec_->Computations, computationId);
+            if (const auto* policy = result.SourcePolicies.FindPtr(computationId)) {
+                GetOrCrash(SourceWatermarkDiagnostics_, computationId).Publish(*policy, spec);
+                PartitioningCoordinator_->UpdateSuppressedGroups(computationId, policy->SuppressedGroups);
+            }
+            if (const auto watermark = GetWindowReadAlignmentWatermark(flowView, spec, reports)) {
+                ReadAlignmentEventWatermarks_.emplace(computationId, *watermark);
+            }
+        }
+        UpdateUnitedStreamEpoch(flowView->State->Progress->UnitedStream->Progress->Epoch);
+    }
+
+    void RestoreConsumerWatermarks(const TFlowState& committedState, TWindowProgressResult* result) const
+    {
+        const auto& oldSpec = committedState.ExecutionSpec->PipelineSpec->GetValue();
+        if (!oldSpec) {
+            return;
+        }
+
+        THashSet<TStreamId> unchangedOutputs;
+        for (const auto& [computationId, spec] : Spec_->Computations) {
+            if (const auto* old = oldSpec->Computations.FindPtr(computationId)) {
+                for (const auto& stream : spec->OutputStreamIds) {
+                    if ((*old)->OutputStreamIds.contains(stream)) {
+                        unchangedOutputs.insert(stream);
+                    }
+                }
+            }
+        }
+
+        for (const auto& [computationId, spec] : Spec_->Computations) {
+            const auto* old = oldSpec->Computations.FindPtr(computationId);
+            const auto* node = committedState.TraverseData->Computations.FindPtr(computationId);
+            if (!old || !node) {
+                continue;
+            }
+            for (const auto& stream : spec->InputStreamIds) {
+                if (!unchangedOutputs.contains(stream) || !(*old)->InputStreamIds.contains(stream)) {
+                    continue;
+                }
+                if (const auto* saved = (*node)->Streams.FindPtr(stream)) {
+                    const auto& progress = GetOrCrash(GetOrCrash(result->Streams, computationId), stream)->Progress;
+                    progress->SystemWatermark = std::max(progress->SystemWatermark, (*saved)->SystemWatermark);
+                    progress->EventWatermark = std::max(progress->EventWatermark, (*saved)->EventWatermark);
+                }
+            }
+        }
+    }
+
+    void AggregatePartitionTraverses(const TFlowViewPtr& flowView)
+    {
         const auto& traverseData = flowView->State->TraverseData;
         const auto& spec = flowView->State->ExecutionSpec->PipelineSpec->GetValue();
         const auto& extendedSpec = flowView->State->ExecutionSpec->ExtendedPipelineSpec->GetValue();
@@ -671,14 +807,28 @@ public:
             EInflightMerge::Sum,
             /*allowPartial*/ true);
 
-        if (!UnitedStreamLastEpoch_.has_value() || UnitedStreamLastEpoch_->first != traverseData->UnitedStream->Epoch) {
-            UnitedStreamLastEpoch_ = {traverseData->UnitedStream->Epoch, TInstant::Now()};
+        UpdateUnitedStreamEpoch(traverseData->UnitedStream->Epoch);
+    }
+
+    void UpdateUnitedStreamEpoch(i64 epoch)
+    {
+        if (!UnitedStreamLastEpoch_ || UnitedStreamLastEpoch_->first != epoch) {
+            UnitedStreamLastEpoch_ = {epoch, TInstant::Now()};
         }
     }
 
     void UpdateInputStreamsTraverse(const TFlowViewPtr& flowView) override
     {
-        flowView->State->ExecutionSpec->InputStreamsTraverse->TrySetValue(flowView->State->TraverseData->Streams, Context_->VersionProvider);
+        const auto& execution = flowView->State->ExecutionSpec;
+        if (Spec_->ExperimentalProgressMode == EProgressMode::InflightWindows) {
+            THashMap<TStreamId, TStreamProgressPtr> inputs;
+            for (const auto& [streamId, stream] : flowView->State->Progress->Streams) {
+                inputs.emplace(streamId, stream->Progress);
+            }
+            execution->InputStreamsProgress->TrySetValue(std::move(inputs), Context_->VersionProvider);
+            return;
+        }
+        execution->InputStreamsTraverse->TrySetValue(flowView->State->TraverseData->Streams, Context_->VersionProvider);
     }
 
     void UpdateWatermarkState(const TFlowViewPtr& flowView) override
@@ -686,11 +836,20 @@ public:
         const auto& traverseData = flowView->State->TraverseData;
         auto watermarkState = New<TWatermarkState>();
         watermarkState->CurrentTimestamp = flowView->State->CurrentTimestamp;
-        for (const auto& [streamId, streamTraverse] : traverseData->Streams) {
+        auto addWatermarks = [&] (const TStreamId& streamId, const auto& progress) {
             auto watermarks = New<TWatermarks>();
-            watermarks->SystemWatermark = streamTraverse->SystemWatermark;
-            watermarks->EventWatermark = streamTraverse->EventWatermark;
-            watermarkState->Streams[streamId] = watermarks;
+            watermarks->SystemWatermark = progress->SystemWatermark;
+            watermarks->EventWatermark = progress->EventWatermark;
+            watermarkState->Streams.emplace(streamId, std::move(watermarks));
+        };
+        if (Spec_->ExperimentalProgressMode == EProgressMode::InflightWindows) {
+            for (const auto& [streamId, status] : flowView->State->Progress->Streams) {
+                addWatermarks(streamId, status->Progress);
+            }
+        } else {
+            for (const auto& [streamId, stream] : traverseData->Streams) {
+                addWatermarks(streamId, stream);
+            }
         }
         for (const auto& [computationId, computationSpec] : flowView->State->ExecutionSpec->PipelineSpec->GetValue()->Computations) {
             if (computationSpec->WatermarkStrategy->WatermarkAlignment) {
@@ -993,7 +1152,19 @@ public:
 
     bool CheckPipelineStopped(const TFlowViewPtr& flowView) override
     {
-        return flowView->State->ExecutionSpec->GetEpoch() == flowView->State->TraverseData->UnitedStream->Epoch && flowView->State->TraverseData->UnitedStream->State >= EStreamState::Drained;
+        return CheckUnitedStreamState(flowView, EStreamState::Drained);
+    }
+
+    bool CheckUnitedStreamState(const TFlowViewPtr& flowView, EStreamState required) const
+    {
+        const auto& state = flowView->State;
+        auto check = [&] (const auto& stream) {
+            return state->ExecutionSpec->GetEpoch() == stream->Epoch && stream->State >= required;
+        };
+        if (Spec_->ExperimentalProgressMode == EProgressMode::InflightWindows) {
+            return state->Progress && !state->ExecutionSpec->Layout->GetUpdated() && check(state->Progress->UnitedStream->Progress);
+        }
+        return check(state->TraverseData->UnitedStream);
     }
 
     std::optional<TDuration> GetTimeSinceSynced(const TFlowViewPtr& flowView)
@@ -1011,10 +1182,7 @@ public:
 
     bool CheckPipelineCompleted(const TFlowViewPtr& flowView) override
     {
-        if (flowView->State->ExecutionSpec->GetEpoch() != flowView->State->TraverseData->UnitedStream->Epoch) {
-            return false;
-        }
-        if (flowView->State->TraverseData->UnitedStream->State != EStreamState::Completed) {
+        if (!CheckUnitedStreamState(flowView, EStreamState::Completed)) {
             return false;
         }
 
@@ -1147,7 +1315,11 @@ public:
                     ephemeralPartitionState = New<TPartitionEphemeralState>();
                 }
                 const auto& status = partitionJobStatusIt->second;
-                if (status->CurrentJobStatus && status->CurrentJobStatus->Error.IsOK() && status->CurrentJobStatus->FromPartitionTraverseData) {
+                if (status->CurrentJobStatus && status->CurrentJobStatus->Error.IsOK() &&
+                    (Spec_->ExperimentalProgressMode == EProgressMode::InflightWindows
+                            ? !status->CurrentJobStatus->StreamReports.empty()
+                            : static_cast<bool>(status->CurrentJobStatus->FromPartitionTraverseData)))
+                {
                     ephemeralPartitionState->LastOkTime = status->CurrentJobStatusUpdateTime;
                 }
                 maxTimeSinceOk = std::max(maxTimeSinceOk, now - ephemeralPartitionState->LastOkTime);
@@ -1524,9 +1696,24 @@ public:
                 }
             }
         }
+        if (PendingProgressFacts_) {
+            NProfiling::TWallTimer commitTimer;
+            WindowProgressTracker_->Commit();
+            WindowProgressCommitTime_.Record(commitTimer.GetElapsedTime());
+            AggregateInflightPointsGauge_.Update(WindowProgressTracker_->GetAggregatePointCount());
+            RawInflightPointsGauge_.Update(WindowProgressTracker_->GetRawPointCount());
+            PendingProgressFacts_.reset();
+        }
     }
 
 private:
+    struct TProgressFacts
+    {
+        i64 Epoch = -1;
+        NTransactionClient::TTimestamp ObservedAt;
+        THashMap<TComputationId, TComputationProgressObservation> Computations;
+    };
+
     const TJobManagerContextPtr Context_;
     const TPipelineSpecPtr Spec_;
     const TJobManagerStatePtr State_;
@@ -1541,6 +1728,9 @@ private:
     THashMap<TComputationId, NPartitioning::TComputationConnectorControllers> Connectors_;
     THashMap<TComputationId, TSourceWatermarkDiagnostics> SourceWatermarkDiagnostics_;
     NPartitioning::TPartitioningCoordinatorPtr PartitioningCoordinator_;
+    std::unique_ptr<TWindowProgressTracker> WindowProgressTracker_;
+
+    std::optional<TProgressFacts> PendingProgressFacts_;
     THashMap<TWorkerGroupId, IStatusErrorStatePtr> InsufficientWorkersErrorStates_;
 
     struct TResourceControllerEntry
@@ -1558,6 +1748,11 @@ private:
     NProfiling::TCounter PartitioningMutationsCounter_;
     NProfiling::TCounter DistributingMutationsCounter_;
     NProfiling::TGauge MaxTimeSincePartitionOkGauge_;
+    NProfiling::TGauge RawInflightPointsGauge_;
+    NProfiling::TGauge AggregateInflightPointsGauge_;
+    NProfiling::TEventTimer AggregateProgressTime_;
+    NProfiling::TEventTimer WindowProgressProcessTime_;
+    NProfiling::TEventTimer WindowProgressCommitTime_;
 
     THashMap<TWorkerGroupId, NBalancer::IBalanceAsyncSynchronizerPtr> BalanceSynchronizers_;
     bool BalanceSnapshotPending_ = false;

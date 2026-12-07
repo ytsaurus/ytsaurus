@@ -4,12 +4,12 @@
 #   include <Formats/FormatFactory.h>
 #   include <Core/Block.h>
 #   include <Formats/FormatSettings.h>
-#   error #include <Formats/ProtobufSchemas.h>
+#   include <Formats/ProtobufSchemas.h>
 #   include <Formats/ProtobufSerializer.h>
 #   include <Formats/ProtobufWriter.h>
 #   include <Processors/Port.h>
 
-#   error #include <google/protobuf/descriptor.h>
+#   include <google/protobuf/descriptor.h>
 
 namespace DB
 {

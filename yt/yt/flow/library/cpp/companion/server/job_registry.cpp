@@ -1,6 +1,7 @@
 #include "job_registry.h"
 
 #include <yt/yt/core/concurrency/bounded_concurrency_invoker.h>
+#include <yt/yt/core/concurrency/serialized_invoker.h>
 
 namespace NYT::NFlow::NCompanionServer {
 
@@ -19,11 +20,11 @@ void TJobRegistry::PutJob(TJobPtr job)
     auto guard = Guard(Lock_);
     auto& entry = Jobs_[job->GetJobId()];
     if (!entry.JobInvoker) {
-        // NB: A serialized invoker would release exclusivity on the first
-        // fiber suspension inside user code; the bounded invoker holds its
-        // slot until the batch callback returns.
+        // The bounded invoker keeps one batch in flight across fiber suspensions.
+        // It exposes its underlying invoker to callbacks, so the function can
+        // schedule work on the same serialized invoker and wait for it.
         entry.JobInvoker = NConcurrency::CreateBoundedConcurrencyInvoker(
-            Invoker_,
+            NConcurrency::CreateSerializedInvoker(Invoker_),
             /*maxConcurrentInvocations*/ 1);
     }
     if (entry.Job) {

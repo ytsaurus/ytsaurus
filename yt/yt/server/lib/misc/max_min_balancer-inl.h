@@ -99,7 +99,7 @@ void TDecayingMaxMinBalancer<T, W>::MaybeDecay()
     auto decayFactor = std::pow(DecayFactor_, decayCount);
     for (auto& [_, weight] : ContenderToWeight_) {
         weight *= decayFactor;
-     }
+    }
     NextDecayInstant_ += decayCount * DecayInterval_;
 }
 

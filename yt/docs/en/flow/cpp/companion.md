@@ -4,6 +4,8 @@ The C++ companion SDK hosts [process functions](process-functions.md) in a separ
 
 This reference assumes you already have a C++ process function and know how to configure and deploy a pipeline. The maintained [resource companion executable]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/companion/main.cpp), its [build file]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/companion/ya.make) and [pipeline spec]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson) show the registration and wiring together.
 
+If your function already runs in the worker process, follow the guide to [moving it into a companion](move-to-companion.md).
+
 ## Register hosted functions and resources {#registration}
 
 Use `NYT::NFlow::NCompanionServer::TPipeline` from `yt/yt/flow/library/cpp/companion/server/pipeline.h`. Populate it before starting the server:
@@ -17,6 +19,8 @@ The computation id must match the spec. The spec's `processing_function` still s
 Pass the populated pipeline to `NYT::NFlow::NCompanionServer::RunCompanionMain(argc, argv, std::move(pipeline))`, declared in `companion_main.h`. The executable's `ya.make` must depend on `yt/yt/flow/library/cpp/companion/server`; add the dependencies required by your functions and resources. The maintained build file above contains the complete dependency list for its example.
 
 ## Connect the executable to the worker {#wiring}
+
+The steps below use an executable installed at an absolute path. If Vanilla ships the executable through `vanilla.worker.local_files`, use the job-local path in step 2, for example `./word_count_companion`.
 
 1. Make the companion executable and its runtime dependencies available in the worker job environment. Use the existing [deployment instructions](../devops/vanilla/initial-deploy.md) for the worker; a path in the spec does not upload the executable by itself.
 1. Declare a `NYT::NFlow::NCompanion::TCompanionManager` resource and set `parameters.transport` to `yt_rpc`. In `parameters.entrypoint`, set `executable` to the executable's absolute path in that environment. `args` supplies command-line arguments and `env` supplies additional environment variables.

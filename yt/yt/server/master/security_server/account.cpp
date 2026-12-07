@@ -390,25 +390,33 @@ void TAccount::RegisterMetadata(auto&& registrar)
 {
     registrar.template BaseType<TNonversionedMapObjectBase<TAccount>>();
 
-    registrar.template VirtualField<1>("CellGroupToStatistics_", [] (TThis* this_, auto& context) {
-        if (context.GetVersion() >= EMasterReign::AccountMasterCellGroupLimits) {
-            NYT::Load(context, this_->CellGroupToStatistics_);
-        } else {
-            NYT::Load(context, this_->CellGroupToStatistics_[this_->GetUniversumGroupId()]);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->CellGroupToStatistics_);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "CellGroupToStatistics_",
+        [] (TThis* this_, auto& context) {
+            if (context.GetVersion() >= EMasterReign::AccountMasterCellGroupLimits) {
+                NYT::Load(context, this_->CellGroupToStatistics_);
+            } else {
+                NYT::Load(context, this_->CellGroupToStatistics_[this_->GetUniversumGroupId()]);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->CellGroupToStatistics_);
+        })();
     PHOENIX_REGISTER_FIELD(2, CellToStatistics_);
-    registrar.template VirtualField<3>("CellGroupToResourceLimits_", [] (TThis* this_, auto& context) {
-        if (context.GetVersion() >= EMasterReign::AccountMasterCellGroupLimits) {
-            NYT::Load(context, this_->CellGroupToResourceLimits_);
-        } else {
-            NYT::Load(context, GetOrCrash(this_->CellGroupToResourceLimits_, this_->GetUniversumGroupId()));
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->CellGroupToResourceLimits_);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 3,
+        "CellGroupToResourceLimits_",
+        [] (TThis* this_, auto& context) {
+            if (context.GetVersion() >= EMasterReign::AccountMasterCellGroupLimits) {
+                NYT::Load(context, this_->CellGroupToResourceLimits_);
+            } else {
+                NYT::Load(context, GetOrCrash(this_->CellGroupToResourceLimits_, this_->GetUniversumGroupId()));
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->CellGroupToResourceLimits_);
+        })();
     PHOENIX_REGISTER_FIELD(4, AllowChildrenLimitOvercommit_);
     PHOENIX_REGISTER_FIELD(5, MergeJobRateLimit_);
     PHOENIX_REGISTER_FIELD(6, AbcConfig_,

@@ -3,6 +3,7 @@
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/client/unittests/mock/client.h>
+#include <yt/yt/client/unittests/mock/timestamp_provider.h>
 #include <yt/yt/client/unittests/mock/transaction.h>
 
 #include <yt/yt/core/test_framework/framework.h>
@@ -30,9 +31,11 @@ using namespace NYTree;
 using ::testing::_;
 using ::testing::NiceMock;
 using ::testing::Return;
+using ::testing::StrictMock;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+constexpr NObjectClient::TCellTag ClockClusterTag(42);
 constexpr TStringBuf CommitTimeSensor = "yt.flow.worker.computation.transaction_manager.commit_time.max";
 constexpr TStringBuf SkippedEmptySensor = "yt.flow.worker.computation.transaction_manager.commit_skipped_empty.rate";
 
@@ -63,6 +66,7 @@ protected:
 
         auto context = New<TTransactionManagerContext>();
         context->Client = Client_;
+        context->ClockClusterTag = ClockClusterTag;
         context->PipelinePath = "//pipeline";
         context->PartitionId = TPartitionId(TGuid::Create());
         context->LeaseId = TGuid::Create();
@@ -108,6 +112,32 @@ protected:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_W(TTransactionManagerMetricsTest, MainCommitTimestampAndSkippedEmptyEpoch)
+{
+    using NTransactionClient::TTimestamp;
+    TTransactionCommitResult initial;
+    initial.PrimaryCommitTimestamp = TTimestamp(17);
+    TTransactionCommitResult main;
+    main.PrimaryCommitTimestamp = TTimestamp(42);
+    EXPECT_CALL(*Transaction_, Commit(_))
+        .WillOnce(Return(MakeFuture(initial)))
+        .WillOnce(Return(MakeFuture(main)));
+
+    auto provider = New<StrictMock<NTransactionClient::TMockTimestampProvider>>();
+    Client_->SetTimestampProvider(provider);
+    EXPECT_CALL(*provider, GenerateTimestamps(1, ClockClusterTag))
+        .WillOnce(Return(MakeFuture(TTimestamp(55))))
+        .WillOnce(Return(MakeFuture<TTimestamp>(TError("Clock unavailable"))));
+
+    auto commit = [&] (EEmptyTransactionPolicy policy) {
+        return WaitFor(Manager_->CommitTransactionWithTimestamp(Manager_->CreateTransaction(), policy));
+    };
+    EXPECT_EQ(commit(EEmptyTransactionPolicy::GenerateTimestamp).ValueOrThrow(), TTimestamp(42));
+    EXPECT_FALSE(commit(EEmptyTransactionPolicy::Skip).ValueOrThrow());
+    EXPECT_EQ(commit(EEmptyTransactionPolicy::GenerateTimestamp).ValueOrThrow(), TTimestamp(55));
+    EXPECT_FALSE(commit(EEmptyTransactionPolicy::GenerateTimestamp).IsOK());
+}
 
 TEST_W(TTransactionManagerMetricsTest, SuccessfulCommitRecordsDuration)
 {

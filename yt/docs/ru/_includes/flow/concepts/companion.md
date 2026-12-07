@@ -118,7 +118,7 @@ Process function в компаньоне может брать в `Init` HTTP-к
 - недоступны распределённые троттлеры (`GetThrottlerOrThrow`, `TryGetThrottler`);
 - `AsPartition()` и `AsKey()` контекста инициализации, а также join по внутреннему стейту (`CreateJoinedStateKeyProvider`) не поддерживаются и выбрасывают исключение;
 - не поддерживается `AddFailedMessage`;
-- в `TProcessFunctionContext` заполнены только `InitContext`, `ComputationSpec`, `Logger` и `StatusProfiler`. Поля `ClientsCache`, `Invoker` и `RetryableClient` равны `nullptr`;
+- в `TProcessFunctionContext` заполнены `InitContext`, `ComputationSpec`, `Logger`, `StatusProfiler` и `Invoker`. Функция может планировать обратные вызовы на сериализованном invoker задания и дожидаться их выполнения через `WaitFor`. Поля `ClientsCache` и `RetryableClient` равны `nullptr`.
 - внутренний стейт нужно объявить в параметре `internal_states` компьютейшена, а его holder должен поддерживать YSON-сериализацию;
 - читать и удалять изменяемый внутренний и внешний стейт можно только для ключей сообщений, таймеров и визитов текущего батча. Обращение к другому ключу приводит к ошибке. Воркер передаёт стейт вместе с батчем. `PreloadKeyStates` только проверяет запрошенные ключи и возвращает уже завершённый future. Проверка проходит и для ключа батча без сохранённого значения. Если хотя бы один ключ вне батча, future содержит ошибку;
 - `GetStreamSpecs()->ComputeKey()` не вычисляет ключ, если в `group_by_schema` есть вычисляемые колонки: компаньон не вычисляет выражения. Ключ приходит вместе с сообщением — используйте `message->Key`;
@@ -132,6 +132,10 @@ Process function в компаньоне может брать в `Init` HTTP-к
 Пример: `yt/yt/flow/examples/cpp/companion_word_count`.
 
 Регистрация, сборочные зависимости и подключение к воркеру описаны в статье [Запуск C++ process-функций в companion](../../../flow/cpp/companion.md). [Ресурсы, размещённые в companion](#companion-resources), доступны через `GetStaticResource`; ресурсы, существующие только в воркере, не переносятся автоматически.
+
+#### Перенос сохранённого внутреннего состояния {#internal-state-migration}
+
+Чтобы перевести действующий компьютейшен на C++ companion, см. [пошаговую инструкцию](../../../flow/cpp/move-to-companion.md). В ней разобраны перенос функции, проверка накопленных значений и откат.
 
 ### Подключение ресурсов companion {#companion-resources}
 

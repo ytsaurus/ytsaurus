@@ -419,6 +419,8 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
                 "clickhouse/yt/materialized_views/progress_write_count")
             refreshes = clique.get_profiler_counter(
                 "clickhouse/yt/materialized_views/refresh_count")
+            transaction_starts = clique.get_profiler_counter(
+                "clickhouse/yt/materialized_views/refresh_transaction_start_count")
             profiler = clique.get_profiler()
             tags = {"view": "YT.mv", "view_id": view_id}
             processed = profiler.counter(
@@ -434,6 +436,7 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             assert get(progress_path + "/@revision") == revision
             assert reads.get(default=0) == 1
             assert writes.get(default=0) == 0
+            assert transaction_starts.get(default=0) == 0
 
             write_table(f"<append=%true>{self.tmp_path}/source", expected_rows)
             wait_breakpoint("refresh_progress")
@@ -444,10 +447,13 @@ class TestMaterializedViews(MaterializedViewsTestBase, ClickHouseTestBase):
             wait(lambda: read_table(f"{self.tmp_path}/target") == expected_rows)
             wait(lambda: processed.get() == len(expected_rows) and lag.get() == 0)
 
+            wait(lambda: transaction_starts.get(default=0) >= len(expected_rows))
+            transaction_start_count = transaction_starts.get()
             refresh_count = refreshes.get(default=0)
             wait(lambda: refreshes.get(default=0) >= refresh_count + 3)
             assert reads.get(default=0) == 1
             assert writes.get(default=0) == len(expected_rows)
+            assert transaction_starts.get() == transaction_start_count
 
             assert ls(progress_root) == [view_id]
             assert get(progress_path + "/@type") == "document"
@@ -1334,6 +1340,18 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
                 return [row["offset"] for row in offsets] == [1]
 
             wait(offset_is_restored)
+            refreshes = clique.get_profiler_counter("clickhouse/yt/materialized_views/refresh_count")
+            transaction_starts = clique.get_profiler_counter(
+                "clickhouse/yt/materialized_views/refresh_transaction_start_count")
+            refresh_count = refreshes.get(default=0)
+            wait(lambda: refreshes.get(default=0) > refresh_count)
+            transaction_start_count = transaction_starts.get(default=0)
+            assert transaction_start_count > 0
+
+            refresh_count = refreshes.get(default=0)
+            wait(lambda: refreshes.get(default=0) >= refresh_count + 3)
+            assert transaction_starts.get() == transaction_start_count
+
             advance_consumer(
                 consumer_path, f"{self.tmp_path}/source", partition_index=0, old_offset=1, new_offset=0)
             wait(offset_is_restored)

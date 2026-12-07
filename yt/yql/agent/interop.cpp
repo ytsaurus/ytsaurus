@@ -41,6 +41,8 @@
 
 #include <yql/tools/yqlworker/interface/proto/task.pb.h>
 
+#include <util/generic/size_literals.h>
+
 #include <util/stream/str.h>
 
 namespace NYT::NYqlAgent {
@@ -60,6 +62,10 @@ using namespace NChunkClient;
 ////////////////////////////////////////////////////////////////////////////////
 
 constinit const auto Logger = YqlAgentLogger;
+
+constexpr i64 MaxTotalRowsetsSize = 512_MBs;
+constexpr i64 MaxRawResultSize = 16_MBs;
+constexpr i64 MaxTotalRawResultsSize = 512_MBs;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -371,19 +377,81 @@ TYqlRowset BuildRowsetFromYson(
     return BuildRowset(consumer, resultIndex, write.IsTruncated, {}, rowCountLimit);
 }
 
-TWireYqlRowset MakeWireYqlRowset(const TYqlRowset& rowset)
+TWireYqlRowset MakeWireYqlRowset(
+    const TYqlRowset& rowset,
+    i64& remainingRowsetsSize)
 {
-    auto wireWriter = CreateWireProtocolWriter();
-    wireWriter->WriteTableSchema(*rowset.TargetSchema);
-    wireWriter->WriteSchemafulRowset(rowset.ResultRows);
-    auto refs = wireWriter->Finish();
-
     struct TYqlRefMergeTag {};
+    auto serialize = [&] (i64 rowCount) {
+        auto wireWriter = CreateWireProtocolWriter();
+        wireWriter->WriteTableSchema(*rowset.TargetSchema);
+        wireWriter->WriteSchemafulRowset(TRange<TUnversionedRow>(rowset.ResultRows).Slice(0, rowCount));
+        return MergeRefsToRef<TYqlRefMergeTag>(wireWriter->Finish());
+    };
+
+    auto wireRowset = serialize(remainingRowsetsSize == 0 ? 0 : std::ssize(rowset.ResultRows));
+    bool incomplete = rowset.Incomplete;
+    if (std::ssize(wireRowset) > remainingRowsetsSize) {
+        incomplete = true;
+        // Keep an empty rowset with its schema readable after the data budget is exhausted.
+        wireRowset = serialize(0);
+        remainingRowsetsSize = 0;
+    } else {
+        remainingRowsetsSize -= std::ssize(wireRowset);
+    }
+
     return {
-        .WireRowset = MergeRefsToRef<TYqlRefMergeTag>(refs),
-        .Incomplete = rowset.Incomplete,
+        .WireRowset = std::move(wireRowset),
+        .Incomplete = incomplete,
         .References = rowset.References,
     };
+}
+
+void TruncateRawResult(TWireYqlRowset* rowset)
+{
+    auto resultNode = NodeFromYsonString(rowset->RawResult.AsStringBuf());
+    for (auto& write : resultNode["Write"].AsList()) {
+        rowset->RawResultIncomplete |= write.AsMap().erase("Data") != 0;
+    }
+    rowset->RawResult = TYsonString(NodeToYsonString(resultNode, ::NYson::EYsonFormat::Binary));
+}
+
+void TruncateRawResults(std::vector<TWireYqlRowset>* rowsets)
+{
+    i64 totalRawResultsSize = 0;
+    for (int index = 0; index < std::ssize(*rowsets); ++index) {
+        auto& rowset = (*rowsets)[index];
+        if (!rowset.RawResult) {
+            continue;
+        }
+        if (std::ssize(rowset.RawResult.AsStringBuf()) > MaxRawResultSize) {
+            TruncateRawResult(&rowset);
+        }
+        auto rawResultSize = std::ssize(rowset.RawResult.AsStringBuf());
+        if (rawResultSize > MaxRawResultSize) {
+            THROW_ERROR_EXCEPTION("YQL raw result exceeds size limit after removing data")
+                .With("result_index", index)
+                .With("size", rawResultSize)
+                .With("size_limit", MaxRawResultSize);
+        }
+        totalRawResultsSize += rawResultSize;
+    }
+
+    if (totalRawResultsSize > MaxTotalRawResultsSize) {
+        totalRawResultsSize = 0;
+        for (auto& rowset : *rowsets) {
+            if (!rowset.RawResult) {
+                continue;
+            }
+            TruncateRawResult(&rowset);
+            totalRawResultsSize += std::ssize(rowset.RawResult.AsStringBuf());
+        }
+        if (totalRawResultsSize > MaxTotalRawResultsSize) {
+            THROW_ERROR_EXCEPTION("Total YQL raw results size exceeds size limit after removing data")
+                .With("size", totalRawResultsSize)
+                .With("size_limit", MaxTotalRawResultsSize);
+        }
+    }
 }
 
 std::vector<TWireYqlRowset> BuildRowsets(
@@ -392,26 +460,43 @@ std::vector<TWireYqlRowset> BuildRowsets(
     const TString& user,
     TExecutionId tokenExecutionId,
     const TString& yqlYsonResults,
-    i64 rowCountLimit)
+    i64 rowCountLimit,
+    bool buildRawResult)
 {
     std::vector<TWireYqlRowset> rowsets;
     try {
-        const auto& responseNode = NYT::NodeFromYsonString(yqlYsonResults);
+        const auto& responseNode = NodeFromYsonString(yqlYsonResults);
         const auto& response = NYql::NResult::ParseResponse(responseNode);
         rowsets.reserve(response.size());
-        for (size_t index = 0U; index < response.size(); ++index) {
+        i64 remainingRowsetsSize = MaxTotalRowsetsSize;
+        for (int index = 0; index < std::ssize(response); ++index) {
             YT_TLOG_DEBUG("Building rowset for query result")
                 .With("ResultIndex", index);
-            auto rowset = MakeWireYqlRowset(BuildRowsetFromYson(
-                tokenManager,
-                clusters,
-                user,
-                tokenExecutionId,
-                response[index].Writes.front(),
-                index,
-                rowCountLimit));
-            YT_TLOG_DEBUG("Rowset built")
-                .With("ResultBytes", rowset.WireRowset.size());
+            TWireYqlRowset rowset;
+            try {
+                rowset = MakeWireYqlRowset(BuildRowsetFromYson(
+                    tokenManager,
+                    clusters,
+                    user,
+                    tokenExecutionId,
+                    response[index].Writes.at(0),
+                    index,
+                    rowCountLimit),
+                    remainingRowsetsSize);
+                YT_TLOG_DEBUG("Rowset built")
+                    .With("ResultBytes", std::ssize(rowset.WireRowset));
+            } catch (const std::exception& ex) {
+                rowset.Error = TError(ex);
+                YT_TLOG_DEBUG("Error building rowset result")
+                    .With("ResultIndex", index)
+                    .With(rowset.Error);
+            }
+            if (buildRawResult) {
+                // Keep YQL types and data even when they cannot be represented as a YT rowset.
+                rowset.RawResult = TYsonString(NodeToYsonString(
+                    responseNode.AsList()[index],
+                    ::NYson::EYsonFormat::Binary));
+            }
             rowsets.push_back(std::move(rowset));
         }
     } catch (const std::exception& ex) {
@@ -419,6 +504,11 @@ std::vector<TWireYqlRowset> BuildRowsets(
         YT_TLOG_DEBUG("Error building rowset result")
             .With(error);
         rowsets.push_back({.Error = error});
+    }
+
+    // Size limit errors must fail the query rather than become individual rowset errors.
+    if (buildRawResult) {
+        TruncateRawResults(&rowsets);
     }
     return rowsets;
 }
@@ -435,11 +525,12 @@ TWireYqlRowset BuildRawYsonResultRowset(const TString& yqlYsonResults)
     auto row = rowBuffer->AllocateUnversioned(1);
     row[0] = rowBuffer->CaptureValue(MakeUnversionedAnyValue(yqlYsonResults));
 
+    i64 remainingRowsetsSize = MaxTotalRowsetsSize;
     return MakeWireYqlRowset(TYqlRowset{
         .TargetSchema = std::move(schema),
         .ResultRows = {row},
         .RowBuffer = std::move(rowBuffer),
-    });
+    }, remainingRowsetsSize);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

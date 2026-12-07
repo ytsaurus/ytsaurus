@@ -1,11 +1,13 @@
-from yt_env_setup import YTEnvSetup
+from yt_env_setup import YTEnvSetup, Restarter, SCHEDULERS_SERVICE
 
 from yt_commands import (
     alter_table, authors, print_debug, wait, create, ls, get, set, sync_create_cells,
-    remove, create_pool, update_scheduler_config,
+    remove, create_pool, create_pool_tree, update_scheduler_config,
     read_table, write_table, map, map_reduce, run_test_vanilla, run_sleeping_vanilla,
     abort_job, get_singular_chunk_id, update_controller_agent_config, set_nodes_banned,
     create_test_tables, update_pool_tree_config, create_domestic_medium)
+
+from yt_scheduler_helpers import scheduler_orchid_default_pool_tree_config_path
 
 from yt_type_helpers import make_schema
 from yt_scheduler_helpers import scheduler_new_orchid_pool_tree_path
@@ -150,6 +152,188 @@ class TestSchedulerAlerts(TestSchedulerAlertsBase):
         wait(lambda: len(get("//sys/scheduler/@alerts")) == 1)
 
         wait_single_scheduler_alert("unrecognized_pool_tree_config_options")
+
+
+class TestSchedulerStaticPoolTreeConfig(TestSchedulerAlertsBase):
+    ENABLE_MULTIDAEMON = False  # This class includes scheduler restarts.
+
+    @authors("renadeen")
+    def test_static_pool_tree_config_mismatch(self):
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 0)
+        assert get("//sys/scheduler/@alerts") == []
+
+        config_path = scheduler_orchid_default_pool_tree_config_path()
+        runtime_config = get(config_path)
+        config = get("//sys/pool_trees/default/@config")
+        config.update({
+            "gpu_scheduling_policy": {
+                "mode": "allocating",
+                "full_host_allocation_gpu_demand": 4,
+            },
+            "policy_kind": "gpu",
+            "fair_share_starvation_timeout": 1234,
+        })
+        set("//sys/pool_trees/default/@config", config)
+
+        alert = wait_single_scheduler_alert("static_pool_tree_config_mismatch")
+        tree_error = alert["inner_errors"][0]
+        assert tree_error["attributes"]["tree_id"] == "default"
+
+        option_errors = tree_error["inner_errors"]
+        assert {error["attributes"]["option"] for error in option_errors} == {
+            "policy_kind",
+            "gpu_scheduling_policy/mode",
+            "gpu_scheduling_policy/full_host_allocation_gpu_demand",
+        }
+
+        wait(lambda: get(config_path + "/fair_share_starvation_timeout") == 1234)
+        runtime_config["fair_share_starvation_timeout"] = 1234
+        assert get(config_path) == runtime_config
+        wait(lambda: get(config_path + "/policy_kind") == "classic")
+        assert get(config_path + "/gpu_scheduling_policy/mode") == "noop"
+        assert get(config_path + "/gpu_scheduling_policy/full_host_allocation_gpu_demand") == 8
+
+        config.update({
+            "policy_kind": "classic",
+            "gpu_scheduling_policy": {
+                "mode": "noop",
+                "full_host_allocation_gpu_demand": 8,
+            },
+        })
+        set("//sys/pool_trees/default/@config", config)
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+        wait(lambda: get(config_path + "/fair_share_starvation_timeout") == 1234)
+
+    @authors("renadeen")
+    @pytest.mark.parametrize("create_destination_tree", [False, True])
+    def test_static_pool_tree_config_mismatch_preserves_node_filter(self, create_destination_tree):
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 0)
+        node = ls("//sys/cluster_nodes")[0]
+        node_orchid_path = "//sys/scheduler/orchid/scheduler/nodes/" + node
+        set("//sys/cluster_nodes/{}/@user_tags".format(node), ["migrating"])
+        wait(lambda: "migrating" in get(node_orchid_path + "/tags"))
+
+        if not create_destination_tree:
+            create_pool_tree("other", config={"node_tag_filter": "unused"})
+
+        set("//sys/pool_trees/default/@config/gpu_scheduling_policy", {
+            "full_host_allocation_gpu_demand": 4,
+        })
+        wait_single_scheduler_alert("static_pool_tree_config_mismatch")
+
+        # Validation reads Cypress filters; runtime filters must follow them even while a
+        # static change is pending, or assigning the node to the other tree would crash.
+        set("//sys/pool_trees/default/@config/node_tag_filter", "!migrating")
+        if create_destination_tree:
+            create_pool_tree("other", config={"node_tag_filter": "migrating"})
+        else:
+            set("//sys/pool_trees/other/@config/node_tag_filter", "migrating")
+
+        wait(lambda: get(node_orchid_path + "/tree") == "other")
+        config_path = scheduler_orchid_default_pool_tree_config_path()
+        assert get(config_path + "/node_tag_filter") == "!migrating"
+        # A scheduler restart would apply 4 and hide the stale-filter crash.
+        assert get(config_path + "/gpu_scheduling_policy/full_host_allocation_gpu_demand") == 8
+        wait_single_scheduler_alert("static_pool_tree_config_mismatch")
+
+        set(
+            "//sys/pool_trees/default/@config/gpu_scheduling_policy/"
+            "full_host_allocation_gpu_demand",
+            8,
+        )
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+
+    def _set_full_host_demand(self, demand, starvation_timeout):
+        config_path = scheduler_orchid_default_pool_tree_config_path()
+        config = get("//sys/pool_trees/default/@config")
+        gpu_config = config.setdefault("gpu_scheduling_policy", {})
+        gpu_config["full_host_allocation_gpu_demand"] = demand
+        config["fair_share_starvation_timeout"] = starvation_timeout
+        set("//sys/pool_trees/default/@config", config)
+        # A dynamic option acknowledges processing even though the static demand stays pinned.
+        wait(lambda: get(config_path + "/fair_share_starvation_timeout") == starvation_timeout)
+
+    @authors("renadeen")
+    @pytest.mark.parametrize("refresh_config", [False, True])
+    def test_static_pool_tree_config_mismatch_grace_period(self, refresh_config):
+        update_scheduler_config("scheduler_tree_alerts_update_period", 100)
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 5000)
+        self._set_full_host_demand(4, 1234)
+
+        config_path = scheduler_orchid_default_pool_tree_config_path()
+        assert get(config_path + "/gpu_scheduling_policy/full_host_allocation_gpu_demand") == 8
+        assert get("//sys/scheduler/@alerts") == []
+        time.sleep(1)
+        assert get("//sys/scheduler/@alerts") == []
+
+        starvation_timeout = 2000
+
+        def alert_raised():
+            nonlocal starvation_timeout
+            if refresh_config:
+                starvation_timeout += 1
+                update_pool_tree_config("default", {
+                    "fair_share_starvation_timeout": starvation_timeout,
+                })
+            return len(get("//sys/scheduler/@alerts")) == 1
+
+        # False checks expiry without another tree update; True keeps updating throughout
+        # the wait, so resetting the timer on every update would prevent the alert entirely.
+        wait(alert_raised, timeout=15)
+        alert = wait_single_scheduler_alert("static_pool_tree_config_mismatch")
+        option_error = alert["inner_errors"][0]["inner_errors"][0]
+        assert option_error["attributes"]["runtime_value"] == 8
+        assert option_error["attributes"]["configured_value"] == 4
+        self._set_full_host_demand(8, 3000)
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+
+    @authors("renadeen")
+    def test_static_pool_tree_config_mismatch_grace_reset(self):
+        update_scheduler_config("scheduler_tree_alerts_update_period", 100)
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 5000)
+        self._set_full_host_demand(4, 1234)
+        assert get("//sys/scheduler/@alerts") == []
+
+        self._set_full_host_demand(8, 1235)
+        time.sleep(5.5)
+        assert get("//sys/scheduler/@alerts") == []
+
+        # A new mismatch gets a fresh grace period after the old one was reverted.
+        self._set_full_host_demand(4, 1236)
+        time.sleep(0.5)
+        assert get("//sys/scheduler/@alerts") == []
+
+        # Updating the grace itself must take effect without another tree update.
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 0)
+        wait_single_scheduler_alert("static_pool_tree_config_mismatch")
+        self._set_full_host_demand(8, 1237)
+        wait(lambda: get("//sys/scheduler/@alerts") == [])
+
+    @authors("renadeen")
+    def test_static_pool_tree_config_applies_after_restart(self):
+        update_scheduler_config("static_pool_tree_config_mismatch_alert_grace_period", 300000)
+        config_path = scheduler_orchid_default_pool_tree_config_path()
+        demand_path = config_path + "/gpu_scheduling_policy/full_host_allocation_gpu_demand"
+        self._set_full_host_demand(4, 1234)
+        try:
+            assert get(demand_path) == 8
+            assert get("//sys/scheduler/@alerts") == []
+            with Restarter(self.Env, SCHEDULERS_SERVICE):
+                pass
+            wait(lambda: get(demand_path) == 4)
+            # Controller agents may still be reconnecting after the scheduler becomes ready.
+            wait(lambda: get("//sys/scheduler/@alerts") == [])
+        finally:
+            # Restore the static runtime value for the other tests using this environment.
+            set(
+                "//sys/pool_trees/default/@config/gpu_scheduling_policy/"
+                "full_host_allocation_gpu_demand",
+                8,
+            )
+            with Restarter(self.Env, SCHEDULERS_SERVICE):
+                pass
+            wait(lambda: get(demand_path) == 8)
+            wait(lambda: get("//sys/scheduler/@alerts") == [])
 
 
 class TestSchedulerMinNodeResourceLimits(TestSchedulerAlertsBase):

@@ -4,6 +4,8 @@ C++ companion SDK выполняет [process-функции](process-functions.
 
 Этот справочник предполагает, что у вас уже есть C++ process-функция и вы знакомы с настройкой и развёртыванием пайплайна. Регистрация и подключение показаны в поддерживаемом [тестовом companion с ресурсами]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/companion/main.cpp), его [сборочном файле]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/companion/ya.make) и [спецификации пайплайна]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson).
 
+Если функция уже работает в процессе воркера, начните с инструкции [как перенести её в companion](move-to-companion.md).
+
 ## Регистрация функций и ресурсов {#registration}
 
 Используйте `NYT::NFlow::NCompanionServer::TPipeline` из `yt/yt/flow/library/cpp/companion/server/pipeline.h`. Заполните его до запуска сервера:
@@ -17,6 +19,8 @@ C++ companion SDK выполняет [process-функции](process-functions.
 Передайте заполненный пайплайн в `NYT::NFlow::NCompanionServer::RunCompanionMain(argc, argv, std::move(pipeline))` из `companion_main.h`. В `ya.make` исполняемого файла нужна зависимость от `yt/yt/flow/library/cpp/companion/server`; добавьте зависимости своих функций и ресурсов. В сборочном файле тестового companion выше приведён полный список зависимостей для этого примера.
 
 ## Подключение исполняемого файла к воркеру {#wiring}
+
+В инструкции ниже исполняемый файл установлен по абсолютному пути. Если Vanilla доставляет его через `vanilla.worker.local_files`, укажите на шаге 2 путь относительно рабочего каталога джоба, например `./word_count_companion`.
 
 1. Разместите исполняемый файл companion и его зависимости в окружении джоба-воркера. Используйте существующую [инструкцию развёртывания](../devops/vanilla/initial-deploy.md); путь в спецификации сам по себе не загружает исполняемый файл.
 1. Объявите ресурс `NYT::NFlow::NCompanion::TCompanionManager` и задайте `yt_rpc` в `parameters.transport`. В `parameters.entrypoint` задайте `executable` — абсолютный путь к исполняемому файлу в этом окружении. Поле `args` задаёт аргументы командной строки, а `env` — дополнительные переменные окружения.

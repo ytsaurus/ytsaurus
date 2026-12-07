@@ -46,6 +46,8 @@ PEERDIR(
     contrib/libs/miniselect
     contrib/libs/msgpack
     contrib/libs/pocketfft
+    contrib/libs/protobuf
+    contrib/libs/protoc
     contrib/libs/rapidjson
     contrib/libs/re2
     contrib/libs/simdjson
@@ -119,6 +121,7 @@ ADDINCL(
     contrib/libs/miniselect/include
     contrib/libs/msgpack/include
     contrib/libs/pocketfft
+    contrib/libs/protobuf/src
     contrib/libs/rapidjson/include
     contrib/libs/simdjson/include
     contrib/libs/sparsehash/src

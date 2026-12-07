@@ -35,6 +35,16 @@ using namespace NYson;
 
 namespace {
 
+// Select results keep the column order of this projection.
+constexpr TStringBuf LoadProjection = "partition_id, stream_id, chunk_id, data, data_codec, processed_mask, hash";
+constexpr int LoadPartitionIdIndex = 0;
+constexpr int LoadStreamIdIndex = 1;
+constexpr int LoadChunkIdIndex = 2;
+constexpr int LoadDataIndex = 3;
+constexpr int LoadDataCodecIndex = 4;
+constexpr int LoadProcessedMaskIndex = 5;
+constexpr int LoadHashIndex = 6;
+
 class TCompactPartitionOutputMessages
     : public ICompactPartitionOutputMessages
 {
@@ -63,63 +73,40 @@ public:
                     partitionIdStr,
                     partitionIdStr));
             }
-            auto query = Format("partition_id, stream_id, chunk_id, data, data_codec, processed_mask from [%v]%v",
-                TablePath_,
-                conditions.empty() ? "" : std::string(" where ") + JoinSeq(" and ", conditions));
             TSelectRowsOptions selectRowsOptions;
             selectRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
 
-            NProfiling::TWallTimer loadTimer;
-            auto selectResult = WaitFor(Context_->Client->SelectRows(query, selectRowsOptions)).ValueOrThrow();
-            auto selectElapsed = loadTimer.GetElapsedTime();
-            const auto& rowset = selectResult.Rowset;
-
             std::vector<TChunk> chunks;
-            std::vector<i64> sizes;
-            i64 totalBytes = 0;
-            {
-                const auto& nameTable = rowset->GetNameTable();
-                const i32 partitionIdField = nameTable->GetIdOrRegisterName("partition_id");
-                const i32 streamIdField = nameTable->GetIdOrRegisterName("stream_id");
-                const i32 chunkIdField = nameTable->GetIdOrRegisterName("chunk_id");
-                const i32 dataField = nameTable->GetIdOrRegisterName("data");
-                const i32 dataCodecField = nameTable->GetIdOrRegisterName("data_codec");
-                const i32 processedMaskField = nameTable->GetIdOrRegisterName("processed_mask");
-
-                for (const auto& row : rowset->GetRows()) {
-                    if (!row) {
-                        continue;
+            ui64 lastHash = 0;
+            TSelectLimiter limiter(DynamicSpec_);
+            while (true) {
+                auto pageConditions = conditions;
+                // The cursor holds literals only: the range inferrer cannot narrow a scan by a function call,
+                // so every page would reread the earlier ones.
+                if (!chunks.empty()) {
+                    const auto& lastKey = chunks.back().Key;
+                    if (filter.PartitionId) {
+                        pageConditions.push_back(Format("(stream_id, chunk_id) > (%Qv, %v)",
+                            lastKey.StreamId.Underlying(),
+                            lastKey.ChunkId));
+                    } else {
+                        pageConditions.push_back(Format("(hash, partition_id, stream_id, chunk_id) > (%vu, %Qv, %Qv, %v)",
+                            lastHash,
+                            ToString(lastKey.PartitionId),
+                            lastKey.StreamId.Underlying(),
+                            lastKey.ChunkId));
                     }
-
-                    auto encodedCodec = FromUnversionedValue<std::optional<NCompression::ECodec>>(row[dataCodecField])
-                        .value_or(NCompression::ECodec::None);
-                    auto rawData = TSharedRef::FromString(FromUnversionedValue<std::string>(row[dataField]));
-                    if (encodedCodec != NCompression::ECodec::None) {
-                        rawData = NCompression::GetCodec(encodedCodec)->Decompress(rawData);
-                    }
-
-                    auto processedMask = FromUnversionedValue<std::optional<std::string>>(row[processedMaskField])
-                        .value_or(std::string{});
-
-                    auto weight = GetDataWeight(row);
-                    sizes.push_back(weight);
-                    totalBytes += weight;
-                    chunks.push_back(TChunk{
-                        .Key = TTableKey{
-                            .PartitionId = FromUnversionedValue<TPartitionId>(row[partitionIdField]),
-                            .StreamId = TStreamId(FromUnversionedValue<std::string>(row[streamIdField])),
-                            .ChunkId = FromUnversionedValue<i64>(row[chunkIdField]),
-                        },
-                        .Data = std::move(rawData),
-                        .ProcessedMask = std::move(processedMask),
-                    });
+                }
+                const auto limit = limiter.Get();
+                auto query = Format("%v from [%v]%v limit %v",
+                    LoadProjection,
+                    TablePath_,
+                    pageConditions.empty() ? "" : std::string(" where ") + JoinSeq(" and ", pageConditions),
+                    limit);
+                if (LoadPage(query, selectRowsOptions, &chunks, &lastHash) < limit) {
+                    break;
                 }
             }
-            Context_->LoadThroughputThrottler->RegisterRows(Tag_, sizes);
-
-            Metrics_.SelectRows.Increment(std::ssize(chunks));
-            Metrics_.SelectBytes.Increment(totalBytes);
-            Metrics_.SelectTime.Record(selectElapsed);
 
             return chunks;
         })
@@ -259,6 +246,59 @@ private:
     const NLogging::TLogger Logger;
     const std::string Tag_;
     const TMetrics Metrics_;
+
+    i64 LoadPage(
+        const std::string& query,
+        const TSelectRowsOptions& selectRowsOptions,
+        std::vector<TChunk>* chunks,
+        ui64* lastHash)
+    {
+        NProfiling::TWallTimer loadTimer;
+        auto selectResult = WaitFor(Context_->Client->SelectRows(query, selectRowsOptions)).ValueOrThrow();
+        auto selectElapsed = loadTimer.GetElapsedTime();
+        const auto& rowset = selectResult.Rowset;
+
+        std::vector<i64> sizes;
+        i64 totalBytes = 0;
+        {
+            for (const auto& row : rowset->GetRows()) {
+                if (!row) {
+                    continue;
+                }
+
+                auto encodedCodec = FromUnversionedValue<std::optional<NCompression::ECodec>>(row[LoadDataCodecIndex])
+                    .value_or(NCompression::ECodec::None);
+                auto rawData = TSharedRef::FromString(FromUnversionedValue<std::string>(row[LoadDataIndex]));
+                if (encodedCodec != NCompression::ECodec::None) {
+                    rawData = NCompression::GetCodec(encodedCodec)->Decompress(rawData);
+                }
+
+                auto processedMask = FromUnversionedValue<std::optional<std::string>>(row[LoadProcessedMaskIndex])
+                    .value_or(std::string{});
+
+                auto weight = GetDataWeight(row);
+                sizes.push_back(weight);
+                totalBytes += weight;
+                chunks->push_back(TChunk{
+                    .Key = TTableKey{
+                        .PartitionId = FromUnversionedValue<TPartitionId>(row[LoadPartitionIdIndex]),
+                        .StreamId = TStreamId(FromUnversionedValue<std::string>(row[LoadStreamIdIndex])),
+                        .ChunkId = FromUnversionedValue<i64>(row[LoadChunkIdIndex]),
+                    },
+                    .Data = std::move(rawData),
+                    .ProcessedMask = std::move(processedMask),
+                });
+                *lastHash = FromUnversionedValue<ui64>(row[LoadHashIndex]);
+            }
+        }
+        Context_->LoadThroughputThrottler->RegisterRows(Tag_, sizes);
+
+        Metrics_.SelectRows.Increment(std::ssize(sizes));
+        Metrics_.SelectBytes.Increment(totalBytes);
+        Metrics_.SelectTime.Record(selectElapsed);
+
+        return std::ssize(rowset->GetRows());
+    }
 };
 
 } // namespace

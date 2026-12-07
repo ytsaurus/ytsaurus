@@ -84,6 +84,7 @@ struct TYqlSettings
     std::optional<std::string> Stage;
     EExecuteMode ExecuteMode;
     EQueryType QueryType;
+    bool BuildRawResult;
 
     REGISTER_YSON_STRUCT(TYqlSettings);
 
@@ -95,6 +96,8 @@ struct TYqlSettings
             .Default(EExecuteMode::Run);
         registrar.Parameter("query_type", &TThis::QueryType)
             .Default(EQueryType::Regular);
+        registrar.Parameter("build_raw_result", &TThis::BuildRawResult)
+            .Default(false);
     }
 };
 
@@ -441,6 +444,7 @@ private:
         auto startQueryReq = proxy.StartQuery();
         SetAuthenticationIdentity(startQueryReq, TAuthenticationIdentity(User_));
         auto* yqlRequest = startQueryReq->mutable_yql_request();
+        startQueryReq->set_build_raw_result(Settings_->BuildRawResult);
         startQueryReq->set_row_count_limit(Config_->RowCountLimit);
         ToProto(startQueryReq->mutable_query_id(), QueryId_);
         yqlRequest->set_query(Query_);
@@ -462,8 +466,6 @@ private:
             protoSecret->set_subcategory(secret->Subcategory);
             protoSecret->set_ypath(secret->YPath);
         }
-
-        startQueryReq->set_build_rowsets(true);
 
         {
             auto guard = Guard(QueryStateSpinLock_);
@@ -575,8 +577,23 @@ private:
             return;
         }
 
-        std::vector<TErrorOr<TWireRowset>> wireRowsetOrErrors;
-        for (int index = 0; index < rsp->rowset_errors_size(); ++index) {
+        auto resultCount = rsp->rowset_errors_size();
+        auto expectedAttachmentCount = 2 * resultCount;
+        if (std::ssize(rsp->Attachments()) != expectedAttachmentCount) {
+            WriteProgress();
+            OnQueryFailed(TError("Unexpected YQL result attachment count")
+                .With("expected_attachment_count", expectedAttachmentCount)
+                .With("actual_attachment_count", rsp->Attachments().size()));
+            return;
+        }
+
+        std::vector<TQueryResultData> results;
+        for (int index = 0; index < resultCount; ++index) {
+            const auto& rawResult = rsp->Attachments()[resultCount + index];
+            TQueryResultData result{
+                .RawResult = rawResult && !rawResult.Empty() ? TYsonString(rawResult) : TYsonString(),
+                .IsRawTruncated = rsp->raw_result_incomplete(index),
+            };
             auto error = FromProto<TError>(rsp->rowset_errors()[index]);
             if (error.IsOK()) {
                 TYsonString fullResult;
@@ -585,17 +602,18 @@ private:
                         fullResult = TYsonString(rawFullResult);
                     }
                 }
-                wireRowsetOrErrors.push_back(TWireRowset{
+                result.WireRowset = TWireRowset{
                     .Rowset = rsp->Attachments()[index],
                     .IsTruncated = rsp->incomplete()[index],
                     .FullResult = std::move(fullResult),
-                });
+                };
             } else {
-                wireRowsetOrErrors.push_back(error);
+                result.WireRowset = error;
             }
+            results.push_back(std::move(result));
         }
         WriteProgress();
-        OnQueryCompletedWire(wireRowsetOrErrors);
+        OnQueryCompletedWire(results);
     }
 };
 

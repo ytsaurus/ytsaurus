@@ -75,10 +75,13 @@ class TestAsyncRequest(FlowTestBase):
 
         tablet_count = 5
         run_yt_sync("primary", self.work_yt_path, tablet_count)
-        batching_write_rows(generate_log(tablet_count), lambda batch: self.client.insert_rows(self.input_queue, batch), 1000)
+        batching_write_rows(
+            generate_log(tablet_count), lambda batch: self.client.insert_rows(self.input_queue, batch), 1000
+        )
 
-    def prepare_pipeline_config(self):
+    def prepare_pipeline_config(self, progress_mode):
         pipeline_config = get_yson_config(PIPELINE_CONFIG_PATH)
+        pipeline_config["spec"]["experimental_progress_mode"] = progress_mode
 
         pipeline_config["spec"]["computations"]["injector"]["source_streams"]["queue"]["parameters"].update(
             {
@@ -87,21 +90,24 @@ class TestAsyncRequest(FlowTestBase):
                 "finite": True,
             }
         )
-        pipeline_config["spec"]["computations"]["state"]["external_state_managers"]["/state"]["parameters"]["path"] = self.data_state
+        pipeline_config["spec"]["computations"]["state"]["external_state_managers"]["/state"]["parameters"][
+            "path"
+        ] = self.data_state
         self.patch_config(pipeline_config)
 
         return self.dump_config_to_log_dir(pipeline_config, "pipeline.yson")
 
     @pytest.mark.authors(["mikari"])
     @pytest.mark.parametrize(
-        ("workers_count", "controllers_count", "problems"),
+        ("workers_count", "controllers_count", "problems", "progress_mode"),
         [
-            pytest.param(1, 1, False, id="1c_1w_stable"),
-            pytest.param(4, 1, False, id="1c_4w_stable"),
+            pytest.param(1, 1, False, "traverse", id="1c_1w_stable"),
+            pytest.param(4, 1, False, "traverse", id="1c_4w_stable"),
+            pytest.param(4, 1, False, "inflight_windows", id="1c_4w_windows"),
         ],
     )
-    def test_basic(self, workers_count, controllers_count, problems):
-        pipeline_config_path = self.prepare_pipeline_config()
+    def test_basic(self, workers_count, controllers_count, problems, progress_mode):
+        pipeline_config_path = self.prepare_pipeline_config(progress_mode)
 
         with self.start_flow_process_federation(
             pipeline_binary_args={"--config": pipeline_config_path},
