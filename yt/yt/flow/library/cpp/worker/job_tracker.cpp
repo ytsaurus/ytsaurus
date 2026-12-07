@@ -38,6 +38,7 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/fair_share_thread_pool.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
+#include <yt/yt/core/concurrency/system_invokers.h>
 #include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
@@ -404,7 +405,12 @@ public:
         if (dynamicPipelineSpecChanged) {
             const auto& jobTrackerSpec = ExecutionSpec_->DynamicPipelineSpec->GetValue()->JobTracker;
             JobControlThreadPool_->SetThreadCount(jobTrackerSpec->JobControlThreads);
-            JobThreadPool_->SetThreadCount(GetJobThreadPoolSize(ExecutionSpec_->DynamicPipelineSpec->GetValue(), Context_->WorkerNodeInfo));
+            // Shrinking joins the removed threads, which may be destroying jobs. The join may block
+            // for long, so it runs on the Shutdown invoker rather than on Control or the Finalizer.
+            GetShutdownInvoker()->Invoke(BIND_NO_PROPAGATE(
+                &IFairShareThreadPool::SetThreadCount,
+                MakeWeak(JobThreadPool_),
+                GetJobThreadPoolSize(ExecutionSpec_->DynamicPipelineSpec->GetValue(), Context_->WorkerNodeInfo)));
             LoadThroughputThrottler_->Reconfigure(jobTrackerSpec->LoadThroughputThrottler);
             StateCache_->Reconfigure(jobTrackerSpec->StateCache);
         }
@@ -554,6 +560,20 @@ public:
     }
 
 private:
+    // Jobs outliving the tracker are destroyed asynchronously and may still submit work to the pools,
+    // so the job context keeps the pools alive.
+    struct TJobContextWithThreadPools
+        : public TJobContext
+    {
+        const IFairShareThreadPoolPtr JobControlThreadPool;
+        const IFairShareThreadPoolPtr JobThreadPool;
+
+        TJobContextWithThreadPools(IFairShareThreadPoolPtr jobControlThreadPool, IFairShareThreadPoolPtr jobThreadPool)
+            : JobControlThreadPool(std::move(jobControlThreadPool))
+            , JobThreadPool(std::move(jobThreadPool))
+        { }
+    };
+
     // TODO(gryzlov-ad): Add inner invoker for periodic job CPU/memory monitoring and buffer management.
     const TJobTrackerContextPtr Context_;
     TExecutionSpecPtr ExecutionSpec_;
@@ -733,7 +753,7 @@ private:
 
         auto jobSpec = BuildJobSpec(jobId);
 
-        auto jobContext = New<TJobContext>();
+        auto jobContext = New<TJobContextWithThreadPools>(JobControlThreadPool_, JobThreadPool_);
         jobContext->WorkerAddress = Context_->WorkerNodeInfo->RpcAddress;
         jobContext->FlowCoreTarget = ExecutionSpec_->FlowCoreTarget->GetValue();
         jobContext->ClientsCache = Context_->ClientsCache;
