@@ -640,7 +640,7 @@ void TSmoothMovementTrackerDynamicConfig::Register(TRegistrar registrar)
 void TRowCacheControllerDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("enabled", &TThis::Enabled)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("period", &TThis::Period)
         .Default(TDuration::Minutes(2));
     registrar.Parameter("memory_limit_gap_in_bytes", &TThis::MemoryLimitGapInBytes)
