@@ -369,14 +369,18 @@ class Clique(object):
         assert len(self.discovery_servers) > 0
         discovery_server = self.discovery_servers[0]
         group_id = self.get_group_id()
+        clique_id = self.get_clique_id()
         try:
             instances = ls(
                 "//sys/discovery_servers/{}/orchid/discovery_server/chyt/{}/@members"
                 .format(discovery_server, group_id),
-                attributes=["host", "http_port", "monitoring_port", "job_cookie", "pid"],
+                attributes=["host", "http_port", "monitoring_port", "job_cookie", "pid", "clique_id"],
                 verbose=False,
             )
-            return [instance for instance in instances if instance.attributes]
+            return [
+                instance for instance in instances
+                if instance.attributes.get("clique_id") == clique_id
+            ]
         except YtResponseError:
             return []
 
