@@ -504,7 +504,13 @@ std::optional<int> TTableNode::GetDesiredTabletCount() const
 
 void TTableNode::SetDesiredTabletCount(std::optional<int> value)
 {
-    MutableTabletBalancerConfig()->DesiredTabletCount = value;
+    // COMPAT(alexelexa)
+    auto& config = MutableTabletBalancerConfig();
+    if (IsForeign()) {
+        config->DesiredTabletCount = value;
+    } else {
+        config->SetDesiredTabletCount(value);
+    }
 }
 
 void TTableNode::AddDynamicTableLock(
