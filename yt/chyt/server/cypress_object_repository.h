@@ -22,6 +22,8 @@
 
 #include <Parsers/IAST_fwd.h>
 
+#include <functional>
+
 namespace NYT::NClickHouseServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -29,6 +31,7 @@ namespace NYT::NClickHouseServer {
 DEFINE_ENUM(ERepositoryObjectType,
     (Dictionary)
     (MaterializedView)
+    (Table)
     (Unknown)
 );
 
@@ -65,6 +68,12 @@ public:
         NHydra::TRevision Revision;
     };
 
+    struct TPersistedTable
+    {
+        DB::ASTPtr CreateQuery;
+        NHydra::TRevision Revision;
+    };
+
     TCypressObjectRepository(
         NApi::NNative::IClientPtr client,
         TCypressObjectRepositoryConfigPtr config,
@@ -84,6 +93,11 @@ public:
     std::optional<TMaterializedView> TryGetMaterializedView(const DB::StorageID& storageId);
     std::vector<TMaterializedView> GetAllMaterializedViews();
 
+    std::optional<TPersistedTable> TryGetPersistedTable(const DB::StorageID& storageId);
+    std::vector<TPersistedTable> GetPersistedTables(
+        const std::string& databaseName,
+        const std::function<bool(const std::string&)>& filter);
+
     void WriteDictionary(
         const DB::ContextPtr& context,
         const DB::StorageID& storageId,
@@ -93,6 +107,11 @@ public:
         const DB::ContextPtr& context,
         const DB::StorageID& storageId,
         const TMaterializedViewConfiguration& config);
+
+    void WritePersistedTable(
+        const DB::ContextPtr& context,
+        const DB::StorageID& storageId,
+        const DB::ASTPtr& query);
 
     void DeleteObject(
         const DB::ContextPtr& context,
@@ -114,7 +133,7 @@ private:
         const DB::ContextPtr& context,
         const std::string& objectName,
         NHydra::TRevision revision);
-    void DeleteMaterializedView(
+    void DeletePersistedObject(
         const DB::ContextPtr& context,
         const std::string& objectName,
         NHydra::TRevision revision);
