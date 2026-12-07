@@ -6,6 +6,8 @@
 
 #include <yt/yt/core/ytree/helpers.h>
 
+#include <yt/yt/library/profiling/sensor.h>
+
 #include <library/cpp/logger/log.h>
 
 #include <library/cpp/yt/string/guid.h>
@@ -43,6 +45,8 @@ struct TYqlNativePluginOptions
     TString YTTokenPath;
 
     THolder<TLogBackend> LogBackend;
+
+    NProfiling::TProfiler DqProfiler;
 
     bool StartDqManager;
     bool EnableClique = false;

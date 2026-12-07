@@ -1,4 +1,4 @@
-#include <yt/yql/providers/dq/metrics/dynamic_counters.h>
+#include <yt/yql/plugin/native/metrics/dynamic_counters.h>
 
 #include <yt/yt/library/profiling/solomon/registry.h>
 
@@ -128,7 +128,8 @@ TEST(TDynamicCountersProducerTest, RegistryIntegrationAndGroupRemoval)
     auto producer = CreateDynamicCountersProducer(root);
     auto registry = New<TSolomonRegistry>();
     registry->SetWindowSize(12);
-    TProfiler(registry, "/yql_agent/dq")
+    auto profiler = TProfiler(registry, "/yql_agent").WithTag("cluster", "test");
+    profiler.WithPrefix("/dq")
         .WithProjectionsDisabled()
         .WithProducerRemoveSupport()
         .AddProducer("", producer);
@@ -138,9 +139,9 @@ TEST(TDynamicCountersProducerTest, RegistryIntegrationAndGroupRemoval)
     EXPECT_TRUE(sensors.Counters.empty());
 
     const TMetricConsumer::TLabels gaugeLabels = {
-        {"sensor", "yt.yql_agent.dq.Queued"}, {"user", "alice"}};
+        {"sensor", "yt.yql_agent.dq.Queued"}, {"cluster", "test"}, {"user", "alice"}};
     const TMetricConsumer::TLabels counterLabels = {
-        {"sensor", "yt.yql_agent.dq.Scheduled"}, {"user", "alice"}};
+        {"sensor", "yt.yql_agent.dq.Scheduled"}, {"cluster", "test"}, {"user", "alice"}};
     auto addGroup = [&] (i64 gauge, i64 counter) {
         auto group = root->GetSubgroup("user", "alice");
         *group->GetCounter("Queued") = gauge;

@@ -1,8 +1,9 @@
 #include "dq_manager.h"
 
+#include "metrics/dynamic_counters.h"
+
 #include <yt/yql/providers/dq/actors/yt/resource_manager.h>
 #include <yt/yql/providers/dq/actors/dynamic_nameserver.h>
-#include <yt/yql/providers/dq/metrics/dynamic_counters.h>
 #include <yt/yql/providers/dq/metrics/metrics_printer.h>
 #include <yt/yql/providers/dq/common/yql_dq_clique.h>
 #include <yt/yql/providers/dq/common/yql_dq_warmup.h>
@@ -60,8 +61,9 @@ void TDqManagerConfig::Register(TRegistrar registrar)
 
 //////////////////////////////////////////////////////////////////////////////
 
-TDqManager::TDqManager(const TDqManagerConfigPtr& config)
+TDqManager::TDqManager(const TDqManagerConfigPtr& config, const NProfiling::TProfiler& profiler)
     : Config_(config)
+    , Profiler_(profiler)
 {
     YT_VERIFY(Config_->FileStorage);
 
@@ -234,7 +236,7 @@ void TDqManager::Start()
 
     MetricsRegistry_ = CreateMetricsRegistry(GetSensorsGroupFor(NSensorComponent::kDq));
     MetricsProducer_ = CreateDynamicCountersProducer(MetricsRegistry_->GetSensors());
-    NProfiling::TProfiler("/yql_agent/dq")
+    Profiler_
         .WithProjectionsDisabled()
         .WithProducerRemoveSupport()
         .AddProducer("", MetricsProducer_);

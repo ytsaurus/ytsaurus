@@ -94,6 +94,7 @@ PEERDIR(
 
     yt/yql/plugin
     yt/yql/plugin/lib
+    yt/yql/plugin/native/metrics
 )
 
 IF (NOT OPENSOURCE)
@@ -113,3 +114,7 @@ ENDIF()
 YQL_LAST_ABI_VERSION()
 
 END()
+
+RECURSE(
+    metrics
+)

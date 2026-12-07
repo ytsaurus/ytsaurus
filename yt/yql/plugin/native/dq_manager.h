@@ -8,7 +8,7 @@
 #include <yt/yql/providers/dq/config/config.pb.h>
 #include <yt/yql/providers/dq/service/service_node.h>
 #include <yql/essentials/providers/common/metrics/metrics_registry.h>
-#include <yt/yt/library/profiling/public.h>
+#include <yt/yt/library/profiling/sensor.h>
 
 #include <library/cpp/yt/yson_string/string.h>
 #include <library/cpp/yt/memory/ref_counted.h>
@@ -56,7 +56,7 @@ class TDqManager
     : public TRefCounted
 {
 public:
-    explicit TDqManager(const TDqManagerConfigPtr& config);
+    TDqManager(const TDqManagerConfigPtr& config, const NProfiling::TProfiler& profiler);
     void Start();
 
     NYql::TFileLinkPtr GetVanillaJobLite() const;
@@ -66,6 +66,7 @@ public:
 
 private:
     TDqManagerConfigPtr Config_;
+    const NProfiling::TProfiler Profiler_;
     std::vector<NYql::NProto::TDqConfig::TYtBackend> YtBackends_;
     NYql::TFileLinkPtr VanillaJobLite_;
     NYql::TFileLinkPtr StrippedVanillaJobLite_;

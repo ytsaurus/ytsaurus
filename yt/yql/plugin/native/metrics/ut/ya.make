@@ -5,7 +5,7 @@ SRCS(
 )
 
 PEERDIR(
-    yt/yql/providers/dq/metrics
+    yt/yql/plugin/native/metrics
     yt/yt/library/profiling/solomon
 )
 
