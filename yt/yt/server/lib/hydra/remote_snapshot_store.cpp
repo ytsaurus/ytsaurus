@@ -162,6 +162,7 @@ private:
                         "last_mutation_reign",
                         "read_only",
                         "logical_time",
+                        "causal_time",
                         "last_logical_record_id",
                     };
                     auto result = WaitFor(Store_->Client_->GetNode(Path_, options))
@@ -183,6 +184,9 @@ private:
                     Params_.Meta.set_read_only(attributes.Get<bool>("read_only"));
                     // COMPAT(h0pless): HydraLogicalClock. Remove the default value.
                     Params_.Meta.set_logical_time(attributes.Get<ui64>("logical_time", 0));
+                    if (auto causalTime = attributes.Find<ui64>("causal_time")) {
+                        Params_.Meta.set_causal_time(*causalTime);
+                    }
                     // COMPAT(h0pless): HydraLogicalRecordId. Remove the default value.
                     auto lastLogicalRecordId = attributes.Get<ui64>("last_logical_record_id", Params_.Meta.last_record_id());
                     Params_.Meta.set_last_logical_record_id(lastLogicalRecordId);
@@ -336,6 +340,9 @@ private:
                     attributes->Set("last_mutation_reign", Meta_.last_mutation_reign());
                     attributes->Set("read_only", Meta_.read_only());
                     attributes->Set("logical_time", Meta_.logical_time());
+                    if (Meta_.has_causal_time()) {
+                        attributes->Set("causal_time", Meta_.causal_time());
+                    }
                     attributes->Set("last_logical_record_id", Meta_.last_logical_record_id());
                     options.Attributes = std::move(attributes);
                     if (Store_->PrerequisiteTransactionId_) {
