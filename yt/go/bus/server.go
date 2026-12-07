@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -323,7 +324,13 @@ func (c *serverConn) run() {
 	defer c.bus.Close()
 
 	if err := c.bus.establishEncryption(true); err != nil {
-		c.log.Error("Unable to establish encryption", log.Error(err))
+		// A peer that disconnects before completing the handshake
+		// (e.g. a TCP health check) is not an error.
+		if errors.Is(err, io.EOF) {
+			c.log.Debug("Connection closed by peer during handshake", log.Error(err))
+		} else {
+			c.log.Error("Unable to establish encryption", log.Error(err))
+		}
 		return
 	}
 

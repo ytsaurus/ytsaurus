@@ -164,6 +164,12 @@ func newObservedLogger() (log.Logger, *observer.ObservedLogs) {
 	return logzap.NewWithCore(core), logs
 }
 
+func warnings(logs *observer.ObservedLogs) []observer.LoggedEntry {
+	return logs.Filter(func(e observer.LoggedEntry) bool {
+		return e.Level >= zapcore.WarnLevel
+	}).All()
+}
+
 func serverConnCount(s *Server) int {
 	s.l.Lock()
 	defer s.l.Unlock()
@@ -844,6 +850,33 @@ func TestServer_writeTimeout(t *testing.T) {
 		}
 	}
 	require.ErrorIs(t, sendErr, os.ErrDeadlineExceeded)
+}
+
+func TestServer_peerDisconnectDuringHandshake(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	logger, logs := newObservedLogger()
+	server := NewServer(WithServerLogger(logger))
+
+	addr, stop := startTestServer(t, server)
+	defer stop()
+
+	// A TCP probe (e.g. a balancer health check) disconnects without sending
+	// a handshake. It reads the server handshake first, so that the server
+	// sees EOF rather than a connection reset.
+	rawConn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+
+	probe := NewBus(rawConn, Options{})
+	_, err = probe.receive()
+	require.NoError(t, err)
+	probe.Close()
+
+	require.Eventually(t, func() bool {
+		return serverConnCount(server) == 0
+	}, 10*time.Second, 10*time.Millisecond)
+	require.Equal(t, 1, logs.FilterMessage("Connection closed by peer during handshake").Len())
+	require.Empty(t, warnings(logs))
 }
 
 func TestServer_errorProtoConversion(t *testing.T) {
