@@ -154,6 +154,7 @@ DECLARE_REFCOUNTED_STRUCT(TExecutionProfilingConfig)
 
 struct TValue;
 struct TSubquerySpec;
+struct TQueryInput;
 struct TSubquery;
 struct TSecondaryQuery;
 struct TQueryAnalysisResult;

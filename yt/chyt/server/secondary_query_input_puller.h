@@ -42,9 +42,8 @@ class TSecondaryQueryReadTaskIterator final
 {
 public:
     TSecondaryQueryReadTaskIterator(
-        int operandCount,
         const TRange<TSubquery>& subqueries,
-        const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap);
+        const TQueryInput& queryInput);
 
     std::string NextTask();
 
