@@ -285,10 +285,9 @@ void TChunkCacheDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("enforce_cache_quota", &TThis::EnforceCacheQuota)
         .Default(false);
 
-    registrar.Parameter("disk_space_gap_ratio", &TThis::DiskSpaceGapRatio)
-        .GreaterThanOrEqual(0.0)
-        .LessThanOrEqual(1.0)
-        .Default(0.02);
+    registrar.Parameter("disk_space_gap_bytes", &TThis::DiskSpaceGapBytes)
+        .GreaterThanOrEqual(0)
+        .Default(1_GB);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
