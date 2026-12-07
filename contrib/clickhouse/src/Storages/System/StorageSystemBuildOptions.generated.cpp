@@ -31,7 +31,7 @@ const char * auto_config_build[]
     "USE_HDFS", "",
     "USE_SNAPPY", "1",
     "USE_PARQUET", "",
-    "USE_PROTOBUF", "",
+    "USE_PROTOBUF", "1",
     "USE_BROTLI", "",
     "USE_SSL", "1",
     "OPENSSL_VERSION", "",
