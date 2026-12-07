@@ -491,6 +491,13 @@ func TestServer_cancelation(t *testing.T) {
 		handlerErrs <- ctx.Err()
 		return nil, ctx.Err()
 	})
+	server.RegisterMethod("TestService", "WaitAndFail", func(ctx context.Context, req *Request) (*Response, error) {
+		<-ctx.Done()
+		return nil, yterrors.Err(yterrors.ErrorCode(42), "Handler gave up", ctx.Err())
+	})
+	server.RegisterMethod("TestService", "DownstreamTimeout", func(ctx context.Context, req *Request) (*Response, error) {
+		return nil, yterrors.Err(yterrors.ErrorCode(42), "Downstream call failed", context.DeadlineExceeded)
+	})
 
 	addr, stop := startTestServer(t, server)
 	defer stop()
@@ -538,6 +545,35 @@ func TestServer_cancelation(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("handler was not canceled")
 		}
+	})
+
+	t.Run("ServerSideTimeoutKeepsHandlerError", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+
+		var rsp testservice.TRspDoNothing
+		err := conn.Send(ctx, "TestService", "WaitAndFail", &testservice.TReqDoNothing{}, &rsp,
+			WithRequestTimeout(100*time.Millisecond))
+		require.Error(t, err)
+
+		yterror, ok := err.(*yterrors.Error)
+		require.True(t, ok)
+		require.Equal(t, yterrors.CodeTimeout, yterror.Code)
+		require.True(t, yterrors.ContainsErrorCode(err, yterrors.ErrorCode(42)), err)
+	})
+
+	t.Run("HandlerDeadlineExceeded", func(t *testing.T) {
+		// The handler fails because of a timeout of its own downstream call
+		// while the request itself has not timed out.
+		var rsp testservice.TRspDoNothing
+		err := conn.Send(context.Background(), "TestService", "DownstreamTimeout", &testservice.TReqDoNothing{}, &rsp)
+		require.Error(t, err)
+
+		yterror, ok := err.(*yterrors.Error)
+		require.True(t, ok)
+		require.Equal(t, yterrors.ErrorCode(42), yterror.Code)
+		require.Equal(t, "Downstream call failed", yterror.Message)
+		require.False(t, yterrors.ContainsErrorCode(err, yterrors.CodeTimeout), err)
 	})
 }
 

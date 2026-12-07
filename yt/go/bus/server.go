@@ -430,6 +430,9 @@ func (c *serverConn) cancelRequest(requestID guid.GUID) {
 
 func (c *serverConn) processRequest(ctx context.Context, header *rpc.TRequestHeader, body []byte, attachments [][]byte) {
 	rsp, err := c.callHandler(ctx, header, body, attachments)
+	if err != nil {
+		err = requestError(ctx, err)
+	}
 
 	var parts [][]byte
 	if err == nil {
@@ -444,7 +447,7 @@ func (c *serverConn) processRequest(ctx context.Context, header *rpc.TRequestHea
 
 	if err != nil {
 		// NOTE: Error responses consist of a single header part.
-		rspHeader.Error = errorToProto(err)
+		rspHeader.Error = misc.NewProtoFromError(err)
 		parts = nil
 	} else if header.ResponseCodec != nil {
 		rspHeader.Codec = ptr.Int32(header.GetResponseCodec())
@@ -563,13 +566,17 @@ func validateCodec(id int32) error {
 		fmt.Sprintf("Codec %d is not supported", id))
 }
 
-func errorToProto(err error) *misc.TError {
-	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		err = yterrors.Err(yterrors.CodeTimeout, "Request timed out")
-	case errors.Is(err, context.Canceled):
-		err = yterrors.Err(yterrors.CodeCanceled, "Request canceled")
+// requestError converts the error of a timed out or canceled request into
+// "Request timed out" or "Request canceled", keeping the handler error as an
+// inner error. The decision is made by the state of the request itself, so
+// that a handler error caused by its own downstream timeout is passed as is.
+func requestError(ctx context.Context, err error) error {
+	switch ctxErr := ctx.Err(); {
+	case ctxErr == nil:
+		return err
+	case errors.Is(ctxErr, context.DeadlineExceeded):
+		return yterrors.Err(yterrors.CodeTimeout, "Request timed out", err)
+	default:
+		return yterrors.Err(yterrors.CodeCanceled, "Request canceled", err)
 	}
-
-	return misc.NewProtoFromError(err)
 }
