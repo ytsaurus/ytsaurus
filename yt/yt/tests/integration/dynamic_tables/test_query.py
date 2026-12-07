@@ -11,7 +11,8 @@ from yt_commands import (
     alter_table, authors, create_dynamic_table, explain_query, wait, create, ls, get, set, move, create_user, make_ace,
     insert_rows, raises_yt_error, remount_table, select_rows, delete_rows, sorted_dicts, generate_timestamp, generate_uuid,
     write_local_file, reshard_table, sync_create_cells, sync_mount_table, sync_unmount_table, sync_flush_table,
-    WaitFailed, create_table_replica, sync_enable_table_replica, update_nodes_dynamic_config)
+    WaitFailed, create_table_replica, sync_enable_table_replica, update_nodes_dynamic_config,
+    mount_table, freeze_table, unfreeze_table, wait_for_tablet_state, print_debug)
 
 
 from yt_type_helpers import (
@@ -3933,63 +3934,66 @@ class TestQueryRpcProxy(TestQuery):
             configure(False)
 
     @authors("dtorilov")
-    @pytest.mark.parametrize("key_kind", ["plain", "computed", "omitted_computed"])
-    @pytest.mark.parametrize("merge_versioned_rows", [False, True])
-    @pytest.mark.parametrize("ordered", [False, True])
-    def test_group_by_first_prefix_tablet_boundaries(
-            self, key_kind, merge_versioned_rows, ordered, group_by_first_prefix_optimization):
+    def test_group_by_first_prefix_tablet_boundaries(self, group_by_first_prefix_optimization):
         group_by_first_prefix_optimization(True)
         sync_create_cells(2)
-        path = "//tmp/t"
-        schema = [
-            make_sorted_column("prefix", "int64"),
-            make_sorted_column("suffix", "int64"),
-            make_column("value", optional_type("int64"), aggregate="max"),
-        ]
-        computed = key_kind != "plain"
-        if computed:
-            schema.insert(0, {
-                "name": "bucket", "type": "int64", "sort_order": "ascending", "expression": "prefix % 2",
-            })
-        create("table", path, attributes={"dynamic": True, "schema": schema})
+        tables = {False: "//tmp/plain", True: "//tmp/computed"}
+        for computed, path in tables.items():
+            schema = [
+                make_sorted_column("prefix", "int64"),
+                make_sorted_column("suffix", "int64"),
+                make_column("value", optional_type("int64"), aggregate="max"),
+            ]
+            if computed:
+                schema.insert(0, {
+                    "name": "bucket", "type": "int64", "sort_order": "ascending", "expression": "prefix % 2",
+                })
+            create("table", path, attributes={"dynamic": True, "schema": schema})
 
-        pivot = [10, 8]
-        if computed:
-            pivot.insert(0, 0)
-        reshard_table(path, [[], pivot])
-        sync_mount_table(path)
+            pivot = [10, 8]
+            if computed:
+                pivot.insert(0, 0)
+            reshard_table(path, [[], pivot])
+            mount_table(path)
         prefixes = [10, 11, 1000, 1001]
-        insert_rows(path, [
+        rows = [
             {
                 "prefix": prefix,
                 "suffix": suffix,
                 "value": yson.YsonEntity() if prefix == 1001 else prefix * 100,
             }
             for prefix in prefixes for suffix in range(32)
-        ])
-        group_by = "group by bucket, prefix" if key_kind == "computed" else "group by prefix"
-        order_by = "order by prefix desc" if ordered else ""
-        query = (
-            f"prefix, first(value) as value from [{path}] "
-            f"where prefix in (10, 11, 1000, 1001, 9999, 10) and suffix >= 2 "
-            f"{group_by} {order_by} limit 500"
-        )
+        ]
+        for path in tables.values():
+            wait_for_tablet_state(path, "mounted")
+            insert_rows(path, rows)
 
         expected = [
             {"prefix": prefix, "value": yson.YsonEntity() if prefix == 1001 else prefix * 100}
             for prefix in reversed(prefixes)
         ]
-        for range_expansion_limit in [1, 1000]:
-            result = select_rows(
-                query,
-                merge_versioned_rows=merge_versioned_rows,
-                new_range_inference=True,
-                range_expansion_limit=range_expansion_limit,
+        # These options only affect reads; reuse the tables for the complete matrix.
+        for key_kind, ordered in product(["plain", "computed", "omitted_computed"], [False, True]):
+            path = tables[key_kind != "plain"]
+            group_by = "group by bucket, prefix" if key_kind == "computed" else "group by prefix"
+            order_by = "order by prefix desc" if ordered else ""
+            query = (
+                f"prefix, first(value) as value from [{path}] "
+                f"where prefix in (10, 11, 1000, 1001, 9999, 10) and suffix >= 2 "
+                f"{group_by} {order_by} limit 500"
             )
-            if ordered:
-                assert result == expected
-            else:
-                assert_items_equal(result, expected)
+            for merge_versioned_rows, range_expansion_limit in product([False, True], [1, 1000]):
+                print_debug("Tablet boundary case:", key_kind, ordered, merge_versioned_rows, range_expansion_limit)
+                result = select_rows(
+                    query,
+                    merge_versioned_rows=merge_versioned_rows,
+                    new_range_inference=True,
+                    range_expansion_limit=range_expansion_limit,
+                )
+                if ordered:
+                    assert result == expected
+                else:
+                    assert_items_equal(result, expected)
 
     @staticmethod
     def _group_by_leaf_statistic(statistics, name):
@@ -3998,35 +4002,49 @@ class TestQueryRpcProxy(TestQuery):
             return sum(TestQueryRpcProxy._group_by_leaf_statistic(child, name) for child in children)
         return statistics[name]
 
-    def _prepare_group_by_prefix_read_weight_table(
-            self, prefixes, flush, rows_per_prefix, computed=False, optimize_for="lookup"):
+    def _prepare_group_by_prefix_read_weight_tables(self, prefixes, rows_per_prefix, tables):
         sync_create_cells(1)
-        path = "//tmp/t"
-        schema = [
-            make_sorted_column("prefix", "int64"),
-            make_sorted_column("suffix", "int64"),
-            make_column("payload", "string", aggregate="max"),
-        ]
-        if computed:
-            schema.insert(0, {
-                "name": "bucket", "type": "int64", "sort_order": "ascending", "expression": "prefix % 2",
+        for path, storage, computed in tables:
+            schema = [
+                make_sorted_column("prefix", "int64"),
+                make_sorted_column("suffix", "int64"),
+                make_column("payload", "string", aggregate="max"),
+            ]
+            if computed:
+                schema.insert(0, {
+                    "name": "bucket", "type": "int64", "sort_order": "ascending", "expression": "prefix % 2",
+                })
+            # Rotation during insertion can duplicate locked rows across stores,
+            # inflating rows_read when merge_versioned_rows is false.
+            create("table", path, attributes={
+                "dynamic": True,
+                "schema": schema,
+                "optimize_for": "scan" if storage == "scan" else "lookup",
+                "enable_store_rotation": False,
             })
-        # Rotation during insertion can duplicate locked rows across stores,
-        # inflating rows_read when merge_versioned_rows is false.
-        create("table", path, attributes={
-            "dynamic": True,
-            "schema": schema,
-            "optimize_for": optimize_for,
-            "enable_store_rotation": False,
-        })
-        sync_mount_table(path)
-        insert_rows(path, [
+            mount_table(path)
+        for path, _, _ in tables:
+            wait_for_tablet_state(path, "mounted")
+
+        rows = [
             {"prefix": prefix, "suffix": suffix, "payload": "x" * 128}
             for prefix in prefixes for suffix in range(rows_per_prefix)
-        ])
-        if flush:
-            sync_flush_table(path)
-        return path
+        ]
+        # Overlap independent preparation, but finish every write before querying.
+        responses = [insert_rows(path, rows, return_response=True) for path, _, _ in tables]
+        for response in responses:
+            response.wait()
+            assert response.is_ok(), response.error()
+
+        flushed_paths = [path for path, storage, _ in tables if storage != "dynamic"]
+        for path in flushed_paths:
+            freeze_table(path)
+        for path in flushed_paths:
+            wait_for_tablet_state(path, "frozen")
+        for path in flushed_paths:
+            unfreeze_table(path)
+        for path in flushed_paths:
+            wait_for_tablet_state(path, "mounted")
 
     @staticmethod
     def _select_group_by_prefix_with_statistics(query, **options):
@@ -4060,7 +4078,9 @@ class TestQueryRpcProxy(TestQuery):
     @pytest.mark.parametrize("flush", [False, True])
     def test_group_by_first_single_prefix_read_data_weight(self, flush, group_by_first_prefix_optimization):
         rows_per_prefix = 4096
-        path = self._prepare_group_by_prefix_read_weight_table([0], flush, rows_per_prefix)
+        path = "//tmp/t"
+        self._prepare_group_by_prefix_read_weight_tables(
+            [0], rows_per_prefix, [(path, "lookup" if flush else "dynamic", False)])
         keys = ", ".join(str(index * 1000) for index in range(500))
         query = (
             f"prefix, first(suffix) as suffix, first(payload) as payload from [{path}] "
@@ -4074,38 +4094,44 @@ class TestQueryRpcProxy(TestQuery):
         assert self._group_by_leaf_statistic(reduced, "query_count") == 500
 
     @authors("dtorilov")
-    @pytest.mark.parametrize("storage", ["dynamic", "lookup", "scan"])
-    @pytest.mark.parametrize("computed", [False, True])
-    @pytest.mark.parametrize("ordered", [False, True])
-    @pytest.mark.parametrize("merge_versioned_rows", [False, True])
-    def test_group_by_first_sparse_prefix_read_data_weight(
-            self, storage, computed, ordered, merge_versioned_rows, group_by_first_prefix_optimization):
+    def test_group_by_first_sparse_prefix_read_data_weight(self, group_by_first_prefix_optimization):
         prefixes = [index * 1000 for index in range(8)]
         rows_per_prefix = 4096
-        path = self._prepare_group_by_prefix_read_weight_table(
-            prefixes, storage != "dynamic", rows_per_prefix, computed, "scan" if storage == "scan" else "lookup")
+        tables = [
+            (f"//tmp/t_{storage}_{computed}", storage, computed)
+            for storage, computed in product(["dynamic", "lookup", "scan"], [False, True])
+        ]
+        self._prepare_group_by_prefix_read_weight_tables(prefixes, rows_per_prefix, tables)
         keys = ", ".join(str(index * 1000) for index in range(500))
-        group_by = "group by prefix"
-        order_by = "order by payload desc, prefix desc" if ordered else ""
-        query = (
-            f"prefix, first(suffix) as suffix, first(payload) as payload from [{path}] "
-            f"where prefix in ({keys}) {group_by} {order_by} limit 500"
-        )
+        baselines = {}
+        # Collect every baseline before enabling the optimization once for all cases.
+        for (path, storage, computed), ordered, merge_versioned_rows in product(tables, [False, True], [False, True]):
+            case = (storage, computed, ordered, merge_versioned_rows)
+            print_debug("Sparse prefix baseline:", case)
+            order_by = "order by payload desc, prefix desc" if ordered else ""
+            query = (
+                f"prefix, first(suffix) as suffix, first(payload) as payload from [{path}] "
+                f"where prefix in ({keys}) group by prefix {order_by} limit 500"
+            )
+            baseline_rows, baseline = self._select_group_by_prefix_with_statistics(
+                query, merge_versioned_rows=merge_versioned_rows)
+            baselines[case] = (query, baseline_rows, baseline)
 
-        baseline_rows, baseline = self._select_group_by_prefix_with_statistics(
-            query, merge_versioned_rows=merge_versioned_rows)
         group_by_first_prefix_optimization(True)
-        result, optimized = self._select_group_by_prefix_with_statistics(
-            query, merge_versioned_rows=merge_versioned_rows)
         expected = [{"prefix": prefix, "suffix": 0, "payload": "x" * 128} for prefix in prefixes]
-        assert_items_equal(baseline_rows, expected)
-        if ordered:
-            assert result == list(reversed(expected))
-        else:
-            assert_items_equal(result, expected)
-        # One tablet: local splitting must not turn the 500-key IN into RPC fanout.
-        assert len(baseline["inner_statistics"]) == len(optimized["inner_statistics"]) == 1
-        self._assert_group_by_prefix_read_statistics(baseline, optimized, len(prefixes), rows_per_prefix)
+        for case, (query, baseline_rows, baseline) in baselines.items():
+            print_debug("Sparse prefix optimized:", case)
+            _, _, ordered, merge_versioned_rows = case
+            result, optimized = self._select_group_by_prefix_with_statistics(
+                query, merge_versioned_rows=merge_versioned_rows)
+            assert_items_equal(baseline_rows, expected)
+            if ordered:
+                assert result == list(reversed(expected))
+            else:
+                assert_items_equal(result, expected)
+            # One tablet per query: local splitting must not turn the 500-key IN into RPC fanout.
+            assert len(baseline["inner_statistics"]) == len(optimized["inner_statistics"]) == 1
+            self._assert_group_by_prefix_read_statistics(baseline, optimized, len(prefixes), rows_per_prefix)
 
     @pytest.fixture
     def enable_heavy_range_inference_in_joins(self):
