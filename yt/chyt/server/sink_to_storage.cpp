@@ -71,7 +71,8 @@ public:
 
         // TODO(buyval01): refactor ToRowRange to work with chunks to avoid cloning.
         TWallTimer convertationTimer;
-        auto rowRange = ToRowRange(getHeader().cloneWithColumns(chunk.detachColumns()), DataTypes_, ColumnIndexToId_, ConversionSettings_);
+        auto block = getHeader().cloneWithColumns(chunk.detachColumns());
+        auto rowRange = ToRowRange({block, Schema_}, DataTypes_, ColumnIndexToId_, ConversionSettings_);
         convertationTimer.Stop();
         auto convertationTime = convertationTimer.GetElapsedTime();
 

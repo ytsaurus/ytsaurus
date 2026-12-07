@@ -3,6 +3,7 @@
 #include "conversion.h"
 #include "config.h"
 #include "custom_data_types.h"
+#include "helpers.h"
 
 #include <yt/yt/client/chunk_client/read_limit.h>
 
@@ -84,8 +85,56 @@ const std::unordered_map<EBinaryOp, EBinaryOp> BinaryOpToConversedOp {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// A tz column read as a plain CH value is compared in CH by its time value only, while in YT
+// tz values are compared by the time value and the timezone id. So a CH comparison with a constant
+// is expressed via comparisons with YT values that have the same time value and the smallest (lo)
+// or the largest (hi) timezone id.
+TConstExpressionPtr MakeTzBoundLiteral(std::string_view tzString, bool upper)
+{
+    auto bound = MakeTzStringBound(tzString, upper);
+    return New<TLiteralExpression>(EValueType::String, TOwningValue(MakeUnversionedStringValue(bound)));
+}
+
+TConstExpressionPtr MakeBinaryOp(EBinaryOp opCode, TConstExpressionPtr lhs, TConstExpressionPtr rhs)
+{
+    return New<TBinaryOpExpression>(EValueType::Boolean, opCode, std::move(lhs), std::move(rhs));
+}
+
+TConstExpressionPtr MakePlainTzComparison(EBinaryOp opCode, const TConstExpressionPtr& column, std::string_view tzString)
+{
+    switch (opCode) {
+        // k < v --> k < v|lo
+        case EBinaryOp::Less:
+            return MakeBinaryOp(EBinaryOp::Less, column, MakeTzBoundLiteral(tzString, /*upper*/ false));
+        // k <= v --> k <= v|hi
+        case EBinaryOp::LessOrEqual:
+            return MakeBinaryOp(EBinaryOp::LessOrEqual, column, MakeTzBoundLiteral(tzString, /*upper*/ true));
+        // k > v --> k > v|hi
+        case EBinaryOp::Greater:
+            return MakeBinaryOp(EBinaryOp::Greater, column, MakeTzBoundLiteral(tzString, /*upper*/ true));
+        // k >= v --> k >= v|lo
+        case EBinaryOp::GreaterOrEqual:
+            return MakeBinaryOp(EBinaryOp::GreaterOrEqual, column, MakeTzBoundLiteral(tzString, /*upper*/ false));
+        // k = v --> k >= v|lo and k <= v|hi
+        case EBinaryOp::Equal:
+            return MakeBinaryOp(
+                EBinaryOp::And,
+                MakePlainTzComparison(EBinaryOp::GreaterOrEqual, column, tzString),
+                MakePlainTzComparison(EBinaryOp::LessOrEqual, column, tzString));
+        // k != v --> k < v|lo or k > v|hi
+        case EBinaryOp::NotEqual:
+            return MakeBinaryOp(
+                EBinaryOp::Or,
+                MakePlainTzComparison(EBinaryOp::Less, column, tzString),
+                MakePlainTzComparison(EBinaryOp::Greater, column, tzString));
+        default:
+            YT_ABORT();
+    }
+}
+
 NYT::TSharedRange<TUnversionedRow> ConvertConstantSetToSharedRange(
     const DB::DataTypePtr& targetDataType,
+    const TLogicalTypePtr& targetLogicalTypeHint,
     const DB::QueryTreeNodePtr& node,
     const TConversionSettingsPtr& settings,
     DB::GetSetElementParams params = {})
@@ -118,8 +167,13 @@ NYT::TSharedRange<TUnversionedRow> ConvertConstantSetToSharedRange(
     column = column->permute(permutation, /*limit*/ 0);
 
     // TODO(buyval01): Handle the different NaN comparison semantics in ClickHouse and YT.
+    auto block = DB::Block(std::move(set));
+    TTableSchemaPtr schemaHint;
+    if (targetLogicalTypeHint) {
+        schemaHint = New<TTableSchema>(std::vector<TColumnSchema>{TColumnSchema{/*name*/ "", targetLogicalTypeHint}});
+    }
     return NYT::NClickHouseServer::ToRowRange(
-        DB::Block(std::move(set)),
+        {block, schemaHint},
         {targetDataType},
         {0},
         settings);
@@ -154,7 +208,7 @@ struct TExpressionConvertionResult
 {
     TConstExpressionPtr Expression;
     DB::DataTypePtr DataType;
-    EValueType ValueType;
+    TLogicalTypePtr LogicalType;
 };
 
 // TODO (buyval01) : Support complex tuple expression:
@@ -165,13 +219,17 @@ struct TExpressionConvertionResult
 std::optional<TExpressionConvertionResult> ConnverterImpl(
     DB::QueryTreeNodePtr node,
     const DB::DataTypePtr& desiredDataType,
-    std::optional<EValueType> desiredValueType,
+    const TLogicalTypePtr& desiredLogicalType,
     const TConversionContext& context,
     bool negated)
 {
     std::optional<TExpressionConvertionResult> result;
 
     switch (node->getNodeType()) {
+        // WHERE k = 5 --> WHERE equals(k, 5) --> k
+        // WHERE b --> WHERE notEquals(b, 0) --> b
+        // WHERE b AND k = 1 --> WHERE and(b, equals(k, 1)) -> b
+        // WHERE s IS NULL --> WHERE isNull(s) --> s
         case DB::QueryTreeNodeType::COLUMN: {
             auto columnNode = node->as<DB::ColumnNode&>();
             if (auto columnSchema = context.Schema->FindColumn(columnNode.getColumnName())) {
@@ -182,22 +240,23 @@ std::optional<TExpressionConvertionResult> ConnverterImpl(
                 // NB: Read range inference depends on the matching of the data types.
                 // This is very similar to type conversion for write queries. That's why we need to use the same converters.
                 // For example, both YT Timestamp (unsigned int) and Timestamp64 (signed int) types correspond to DateTime64(6),
-                // but at this step of the reverse conversion, DateTime64(6) must be dispatched to different ValueType
+                // but at this step of the reverse conversion, DateTime64(6) must be dispatched to different LogicalType
                 // in order for the constant node to be processed correctly.
                 result->DataType = ToDataType(*columnSchema, context.ConversionSettings, /*isReadConversion*/ false);
                 if (const auto& lcDataType = std::dynamic_pointer_cast<const DB::DataTypeLowCardinality>(result->DataType)) {
                     result->DataType = lcDataType->getDictionaryType();
                 }
-                result->ValueType = columnSchema->GetWireType();
+                result->LogicalType = columnSchema->LogicalType();
             }
             break;
         }
 
+        // WHERE k = 5                -- rhs constant
+        // WHERE 5 < k -> WHERE k > 5 -- rhs becomes constant after the swap
         case DB::QueryTreeNodeType::CONSTANT: {
             auto constantNode = node->as<DB::ConstantNode&>();
 
             auto constantDataType = constantNode.getResultType();
-            auto constantValueType = GetWireType(ToLogicalType(constantDataType, context.ConversionSettings));
 
             auto field = constantNode.getValue();
             if (desiredDataType) {
@@ -209,17 +268,26 @@ std::optional<TExpressionConvertionResult> ConnverterImpl(
             }
 
             result.emplace();
-            result->DataType = (desiredDataType != nullptr) ? desiredDataType : constantDataType;
-            result->ValueType = (desiredValueType.has_value() ? *desiredValueType : constantValueType);
+            result->DataType = desiredDataType ? desiredDataType : constantDataType;
+            result->LogicalType = desiredLogicalType;
+
+            auto valueType = GetWireType(desiredLogicalType
+                ? desiredLogicalType
+                : ToLogicalType(result->DataType, context.ConversionSettings));
 
             // TODO(buyval01): Handle the different NaN comparison semantics in ClickHouse and YT.
             result->Expression = New<TLiteralExpression>(
-                result->ValueType,
-                ToUnversionedOwningValue(field, result->DataType, context.ConversionSettings));
+                valueType,
+                ToUnversionedOwningValue(field, result->DataType, desiredLogicalType, context.ConversionSettings));
 
             break;
         }
 
+        // WHERE k = 5 --> WHERE equals(k, 5)
+        // WHERE NOT b --> WHERE not(notEquals(b, 0))
+        // WHERE s IS NULL --> WHERE isNull(s)
+        // WHERE k IN (1, 2, 3) --> WHERE in(k, (1, 2, 3))
+        // etc.
         case DB::QueryTreeNodeType::FUNCTION: {
             auto funcNode = node->as<DB::FunctionNode>();
             auto name = funcNode->getFunctionName();
@@ -227,7 +295,13 @@ std::optional<TExpressionConvertionResult> ConnverterImpl(
 
             if (name == "not") {
                 auto argument = AdjustToYTBooleanExpression(arguments[0]);
-                if (auto arg = ConnverterImpl(argument, GetDataTypeBoolean(), EValueType::Boolean, context, !negated)) {
+                if (auto arg = ConnverterImpl(
+                    argument,
+                    GetDataTypeBoolean(),
+                    SimpleLogicalType(ESimpleLogicalValueType::Boolean),
+                    context,
+                    !negated)
+                ) {
                     result.emplace();
                     result->Expression = New<TUnaryOpExpression>(
                         EValueType::Boolean,
@@ -235,7 +309,13 @@ std::optional<TExpressionConvertionResult> ConnverterImpl(
                         std::move(arg->Expression));
                 }
             } else if (name == "isNull" || name == "isNotNull") {
-                if (auto arg = ConnverterImpl(arguments[0], desiredDataType, desiredValueType, context, negated)) {
+                if (auto arg = ConnverterImpl(
+                    arguments[0],
+                    desiredDataType,
+                    desiredLogicalType,
+                    context,
+                    negated)
+                ) {
                     TConstExpressionPtr expr = New<TFunctionExpression>(
                         EValueType::Boolean,
                         "is_null",
@@ -267,7 +347,12 @@ std::optional<TExpressionConvertionResult> ConnverterImpl(
                     // NB: CH uses integer literals and columns with the UInt8 data type as boolean values.
                     // To use QL inferrer, we need to adapt such cases to valid logical expressions.
                     auto booleanNode = AdjustToYTBooleanExpression(argNode);
-                    auto argExpr = ConnverterImpl(booleanNode, GetDataTypeBoolean(), EValueType::Boolean, context, negated);
+                    auto argExpr = ConnverterImpl(
+                        booleanNode,
+                        GetDataTypeBoolean(),
+                        SimpleLogicalType(ESimpleLogicalValueType::Boolean),
+                        context,
+                        negated);
                     if (!argExpr) {
                         if (canDropOperand) {
                             continue;
@@ -299,32 +384,82 @@ std::optional<TExpressionConvertionResult> ConnverterImpl(
                     opCode = GetOrCrash(BinaryOpToConversedOp, opCode);
                 }
 
-                auto lhsExpr = ConnverterImpl(lhsNode, /*desiredDataType*/ nullptr, /*desiredValueType*/ std::nullopt, context, negated);
+                auto lhsExpr = ConnverterImpl(
+                    lhsNode,
+                    /*desiredDataType*/ nullptr,
+                    /*desiredLogicalType*/ nullptr,
+                    context,
+                    negated);
                 if (!lhsExpr) {
                     break;
                 }
 
-                auto rhsExpr = ConnverterImpl(rhsNode, lhsExpr->DataType, lhsExpr->ValueType, context, negated);
+                auto rhsExpr = ConnverterImpl(
+                    rhsNode,
+                    lhsExpr->DataType,
+                    lhsExpr->LogicalType,
+                    context,
+                    negated);
                 if (rhsExpr) {
                     result.emplace();
-                    result->Expression = New<TBinaryOpExpression>(
-                        EValueType::Boolean,
-                        opCode,
-                        std::move(lhsExpr->Expression),
-                        std::move(rhsExpr->Expression));
+
+                    const auto* literal = rhsExpr->Expression->As<TLiteralExpression>();
+                    if (lhsExpr->LogicalType && IsTzTypeReadAsPlainValue(lhsExpr->LogicalType) &&
+                        literal && static_cast<TUnversionedValue>(literal->Value).Type == EValueType::String)
+                    {
+                        result->Expression = MakePlainTzComparison(
+                            opCode,
+                            lhsExpr->Expression,
+                            static_cast<TUnversionedValue>(literal->Value).AsStringBuf());
+                    } else {
+                        result->Expression = New<TBinaryOpExpression>(
+                            EValueType::Boolean,
+                            opCode,
+                            std::move(lhsExpr->Expression),
+                            std::move(rhsExpr->Expression));
+                    }
                 }
             } else if (arguments.size() == 2 && name == "in") {
-                auto argument = ConnverterImpl(arguments[0], desiredDataType, desiredValueType, context, negated);
+                auto argument = ConnverterImpl(
+                    arguments[0],
+                    desiredDataType,
+                    desiredLogicalType,
+                    context,
+                    negated);
                 if (!argument) {
                     break;
                 }
 
                 auto values = ConvertConstantSetToSharedRange(
                     argument->DataType,
+                    argument->LogicalType,
                     arguments[1],
                     context.ConversionSettings,
                     context.SetParams);
-                if (!values.Empty()) {
+                if (values.Empty()) {
+                    break;
+                }
+
+                if (argument->LogicalType && IsTzTypeReadAsPlainValue(argument->LogicalType)) {
+                    // k in (v1, v2) --> (k >= v1|lo and k <= v1|hi) or (k >= v2|lo and k <= v2|hi)
+                    TConstExpressionPtr disjunction;
+                    for (const auto& row : values) {
+                        YT_VERIFY(row.GetCount() == 1);
+                        if (row[0].Type != EValueType::String) {
+                            // E.g. NULL in the set, just do not infer ranges.
+                            disjunction = nullptr;
+                            break;
+                        }
+                        auto equality = MakePlainTzComparison(EBinaryOp::Equal, argument->Expression, row[0].AsStringBuf());
+                        disjunction = disjunction
+                            ? MakeBinaryOp(EBinaryOp::Or, std::move(disjunction), std::move(equality))
+                            : std::move(equality);
+                    }
+                    if (disjunction) {
+                        result.emplace();
+                        result->Expression = std::move(disjunction);
+                    }
+                } else {
                     result.emplace();
                     result->Expression = New<TInExpression>(
                         std::initializer_list<TConstExpressionPtr>({
@@ -335,12 +470,14 @@ std::optional<TExpressionConvertionResult> ConnverterImpl(
 
             if (result) {
                 result->DataType = GetDataTypeBoolean();
-                result->ValueType = EValueType::Boolean;
+                result->LogicalType = SimpleLogicalType(ESimpleLogicalValueType::Boolean);
             }
 
             break;
         }
 
+        // E.g.
+        // WHERE k = (SELECT max(x) FROM other)
         default:
             break;
     }
@@ -365,7 +502,7 @@ TConstExpressionPtr ConvertToConstExpression(
     auto result = ConnverterImpl(
         node,
         GetDataTypeBoolean(),
-        EValueType::Boolean,
+        SimpleLogicalType(ESimpleLogicalValueType::Boolean),
         TConversionContext{
             .Schema = schema,
             .ConversionSettings = settings,

@@ -19,6 +19,13 @@
 #include <yt/yt/library/query/base/query.h>
 #include <yt/yt/library/query/base/query_helpers.h>
 
+#include <yt/yt/library/tz_types/tz_types.h>
+
+#include <yt/chyt/server/private.h>
+
+#include <Common/DateLUT.h>
+#include <Common/DateLUTImpl.h>
+
 #include <Analyzer/QueryTreeBuilder.h>
 #include <Analyzer/TableNode.h>
 #include <Analyzer/Passes/QueryAnalysisPass.h>
@@ -417,6 +424,148 @@ INSTANTIATE_TEST_SUITE_P(
                             MakeReferenceExpression("key")}))),
             "key is not null")
 ));
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Checks that inferred read ranges never exclude rows matching the predicate
+//! for a sorted table with a tz key column, both in the default (plain datetime) mode
+//! and in the tz-as-tuple mode.
+class TTzReadRangeInferenceTest
+    : public ::testing::Test
+{
+protected:
+    struct TTzKey
+    {
+        i64 Seconds;
+        ui16 TzId;
+    };
+
+    using TPredicate = std::function<bool(const TTzKey&)>;
+
+    std::vector<ui16> TzIds_;
+    std::vector<TTzKey> Keys_;
+
+    void SetUp() override
+    {
+        for (std::string_view tzName : {"Europe/Moscow", "Asia/Tokyo", "America/New_York"}) {
+            TzIds_.push_back(NTzTypes::GetTzIndex(tzName));
+        }
+        // Constants without an explicit timezone are converted with the server one.
+        TzIds_.push_back(NTzTypes::GetTzIndex(DateLUT::instance().getTimeZone()));
+        std::sort(TzIds_.begin(), TzIds_.end());
+        TzIds_.erase(std::unique(TzIds_.begin(), TzIds_.end()), TzIds_.end());
+
+        for (i64 seconds : {41, 42, 43}) {
+            for (auto tzId : TzIds_) {
+                Keys_.push_back({seconds, tzId});
+            }
+        }
+    }
+
+    static TTableSchemaPtr MakeSchema()
+    {
+        TLogicalTypePtr type = SimpleLogicalType(ESimpleLogicalValueType::TzTimestamp64);
+        return New<TTableSchema>(std::vector{
+            TColumnSchema("k", std::move(type)).SetSortOrder(ESortOrder::Ascending),
+            TColumnSchema("v", EValueType::Int64)});
+    }
+
+    std::vector<NChunkClient::TReadRange> Infer(const TTableSchemaPtr& schema, const char* predicate) const
+    {
+        auto context = DB::Context::createCopy(GetGlobalContext());
+        context->makeQueryContext();
+
+        auto conversionSettings = TConversionSettings::Create(TCompositeSettings::Create(true));
+        auto columns = DB::ColumnsDescription(ToNamesAndTypesList(*schema, conversionSettings));
+        auto storage = std::make_shared<DB::StorageDummy>(DB::StorageID{"YT", "test"}, columns);
+        auto tableNode = std::make_shared<DB::TableNode>(storage, context);
+
+        DB::ParserExpressionWithOptionalAlias parser(false);
+        auto predicateAst = DB::parseQuery(parser, predicate, 0 /*maxQuerySize*/, 0 /*maxQueryDepth*/, 0 /*max_parser_backtracks*/);
+        auto queryTree = DB::buildQueryTree(predicateAst, context);
+
+        DB::QueryAnalysisPass queryAnalysisPass(tableNode);
+        queryAnalysisPass.run(queryTree, context);
+
+        return InferReadRange(std::move(queryTree), schema, context->getSettingsRef());
+    }
+
+    //! Returns a description of rows that match the predicate but are not covered by the ranges.
+    std::string FindLostRows(const char* predicate, const TPredicate& matches) const
+    {
+        auto schema = MakeSchema();
+        auto ranges = Infer(schema, predicate);
+        // NB: No inferred ranges means that the whole table is read.
+        if (ranges.empty()) {
+            return {};
+        }
+        auto comparator = schema->ToComparator();
+
+        std::string lost;
+        for (const auto& key : Keys_) {
+            if (!matches(key)) {
+                continue;
+            }
+            auto tzString = NTzTypes::MakeTzString<i64>(key.Seconds * 1'000'000, key.TzId);
+            TUnversionedOwningRowBuilder builder;
+            builder.AddValue(MakeUnversionedStringValue(tzString, /*id*/ 0));
+            auto row = builder.FinishRow();
+            auto ytKey = TKey::FromRow(row);
+
+            bool covered = std::any_of(ranges.begin(), ranges.end(), [&] (const NChunkClient::TReadRange& range) {
+                return comparator.TestKey(ytKey, range.LowerLimit().KeyBound()) &&
+                    comparator.TestKey(ytKey, range.UpperLimit().KeyBound());
+            });
+            if (!covered) {
+                lost += Format("(%v s, tz %v) ", key.Seconds, NTzTypes::GetTzName(key.TzId));
+            }
+        }
+        return lost;
+    }
+
+    bool HasInferredRanges(const char* predicate) const
+    {
+        return !Infer(MakeSchema(), predicate).empty();
+    }
+};
+
+TEST_F(TTzReadRangeInferenceTest, PlainMode)
+{
+    struct TCase
+    {
+        const char* Predicate;
+        TPredicate Matches;
+    };
+    std::vector<TCase> cases = {
+        {"k = toDateTime64(42, 6)", [] (const TTzKey& key) { return key.Seconds == 42; }},
+        {"k >= toDateTime64(42, 6)", [] (const TTzKey& key) { return key.Seconds >= 42; }},
+        {"k <= toDateTime64(42, 6)", [] (const TTzKey& key) { return key.Seconds <= 42; }},
+        {"k > toDateTime64(42, 6)", [] (const TTzKey& key) { return key.Seconds > 42; }},
+        {"k < toDateTime64(42, 6)", [] (const TTzKey& key) { return key.Seconds < 42; }},
+        {"k in (toDateTime64(42, 6), toDateTime64(43, 6))", [] (const TTzKey& key) { return key.Seconds == 42 || key.Seconds == 43; }},
+        {"k between toDateTime64(42, 6) and toDateTime64(43, 6)", [] (const TTzKey& key) { return key.Seconds >= 42 && key.Seconds <= 43; }},
+        {"k = toDateTime64(42, 6, 'Asia/Tokyo')", [] (const TTzKey& key) { return key.Seconds == 42; }},
+        {"k != toDateTime64(42, 6)", [] (const TTzKey& key) { return key.Seconds != 42; }},
+        {"not (k = toDateTime64(42, 6))", [] (const TTzKey& key) { return key.Seconds != 42; }},
+        {"not (k >= toDateTime64(42, 6))", [] (const TTzKey& key) { return key.Seconds < 42; }},
+        {"k = toDateTime64(42, 6) or k = toDateTime64(41, 6)", [] (const TTzKey& key) { return key.Seconds == 42 || key.Seconds == 41; }},
+        {"k = toDateTime64(42, 6) and v = 1", [] (const TTzKey& key) { return key.Seconds == 42; }},
+    };
+    for (const auto& [predicate, matches] : cases) {
+        EXPECT_TRUE(HasInferredRanges(predicate)) << predicate;
+        EXPECT_EQ(FindLostRows(predicate, matches), "") << predicate;
+    }
+
+    // Ranges are still narrowed down to the matching time values: all the other rows are not covered.
+    auto notCovered = FindLostRows("k = toDateTime64(42, 6)", [] (const TTzKey& key) { return key.Seconds != 42; });
+    for (const auto& key : Keys_) {
+        auto description = Format("(%v s, tz %v) ", key.Seconds, NTzTypes::GetTzName(key.TzId));
+        EXPECT_EQ(notCovered.find(description) != std::string::npos, key.Seconds != 42) << description;
+    }
+
+    // NB: CH drops NULL from the set.
+    EXPECT_EQ(FindLostRows("k in (toDateTime64(42, 6), NULL)", [] (const TTzKey& key) { return key.Seconds == 42; }), "");
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

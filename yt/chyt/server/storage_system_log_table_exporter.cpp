@@ -394,7 +394,7 @@ public:
             try {
                 auto block = header.cloneWithColumns(chunk.getColumns());
                 auto rowRange = ToMutableRowRange(
-                    block,
+                    {block},
                     block.getDataTypes(),
                     ColumnIndexToId_,
                     ConversionSettings_,

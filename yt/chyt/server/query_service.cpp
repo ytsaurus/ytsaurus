@@ -252,7 +252,7 @@ private:
             if (!block) {
                 continue;
             }
-            auto rowRange = ToRowRange(block, dataTypes, columnIndexToId, ConversionSettings_);
+            auto rowRange = ToRowRange({block}, dataTypes, columnIndexToId, ConversionSettings_);
             auto capturedRows = rowBuffer->CaptureRows(rowRange);
             rowset.insert(rowset.end(), capturedRows.begin(), capturedRows.end());
         }
