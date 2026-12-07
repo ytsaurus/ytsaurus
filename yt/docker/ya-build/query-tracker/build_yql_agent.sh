@@ -52,6 +52,7 @@ CORE_TARGETS=(
     "${YTSAURUS_SOURCE_PATH}/yt/yql/tools/qtworker"
     "${YTSAURUS_SOURCE_PATH}/yql/essentials/tools/udf_resolver"
     "${YTSAURUS_SOURCE_PATH}/yql/essentials/tools/udf_dep_stub"
+    "${YTSAURUS_SOURCE_PATH}/yt/yql/tools/udf_admin"
 
     # Build mrjob binary.
     "${YTSAURUS_SOURCE_PATH}/yt/yql/tools/mrjob"

@@ -170,6 +170,7 @@ elif [[ "${component}" == "query-tracker" ]]; then
     qtworker="${yql_build_path}/yt/yql/tools/qtworker/qtworker"
     udf_resolver="${yql_build_path}/yql/essentials/tools/udf_resolver/udf_resolver"
     udf_dep_stub="${yql_build_path}/yql/essentials/tools/udf_dep_stub/libyql_udf_dep_stub.so"
+    udf_admin="${yql_build_path}/yt/yql/tools/udf_admin/udf_admin"
     init_query_tracker_state="${ytsaurus_build_path}/yt/python/yt/environment/bin/init_query_tracker_state/init_query_tracker_state"
     mrjob="${yql_build_path}/yt/yql/tools/mrjob/mrjob"
     dq_vanilla_job="${yql_build_path}/yt/yql/dq_vanilla_job/dq_vanilla_job"
@@ -183,6 +184,7 @@ elif [[ "${component}" == "query-tracker" ]]; then
     cp ${qtworker} ${output_path}
     cp ${udf_resolver} ${output_path}
     cp ${udf_dep_stub} ${output_path}
+    cp ${udf_admin} ${output_path}
     cp ${mrjob} ${output_path}
     cp ${dq_vanilla_job} ${output_path}
     cp ${dq_vanilla_job_lite} ${output_path}

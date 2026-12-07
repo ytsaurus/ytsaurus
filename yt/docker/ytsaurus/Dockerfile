@@ -450,6 +450,7 @@ COPY ./ytserver-yql-agent /usr/bin/ytserver-yql-agent
 COPY ./qtworker /usr/bin/qtworker
 COPY ./udf_resolver /usr/bin/udf_resolver
 COPY ./libyql_udf_dep_stub.so /usr/lib/libyql_udf_dep_stub.so
+COPY ./udf_admin /usr/bin/udf_admin
 COPY ./mrjob /usr/bin/mrjob
 COPY ./dq_vanilla_job /usr/bin/dq_vanilla_job
 COPY ./dq_vanilla_job.lite /usr/bin/dq_vanilla_job.lite
