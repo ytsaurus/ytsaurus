@@ -650,6 +650,7 @@ struct TDynamicPartitioningSpec
     std::optional<int> MinPartitionCount;
     std::optional<int> MaxPartitionCount;
     std::optional<int> SinkChannelMultiplier;
+    std::optional<int> ResourceBalancingPartitionsPerWorker;
     std::optional<double> DesiredAveragePartitionCpuLoad;
     std::optional<double> DesiredAveragePartitionMemoryUsed;
     std::optional<double> DesiredAveragePartitionMessagesPerSecond;

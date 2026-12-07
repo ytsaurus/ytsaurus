@@ -145,4 +145,51 @@ std::vector<std::pair<TPartitionId, TKeyRange>> GetSortedPartitionRanges(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+THashMap<TComputationId, i64> ComputeResourceBalancingWorkerCounts(const TFlowViewPtr& flowView)
+{
+    const auto& executionSpec = flowView->State->ExecutionSpec;
+    const auto& jobManagerSpec = executionSpec->DynamicPipelineSpec->GetValue()->JobManager;
+    THashMap<TComputationId, THashSet<std::string>> workersByComputation;
+    for (const auto& [computationId, spec] : executionSpec->PipelineSpec->GetValue()->Computations) {
+        const auto& groupSpec = GetOrDefault(jobManagerSpec->WorkerGroupOverride, spec->WorkerGroup, jobManagerSpec);
+        if (groupSpec->BalancerType == EJobBalancerType::ResourceQueue) {
+            workersByComputation.emplace(computationId, THashSet<std::string>{});
+        }
+    }
+
+    if (workersByComputation.empty()) {
+        return {};
+    }
+
+    const auto& layout = executionSpec->Layout;
+    for (const auto& [jobId, job] : layout->Jobs) {
+        auto partitionIt = layout->Partitions.find(job->PartitionId);
+        if (partitionIt == layout->Partitions.end() ||
+            !partitionIt->second->IsWorking() || partitionIt->second->CurrentJobId != jobId)
+        {
+            continue;
+        }
+
+        auto workersIt = workersByComputation.find(partitionIt->second->ComputationId);
+        if (workersIt == workersByComputation.end()) {
+            continue;
+        }
+
+        if (auto workerIt = flowView->State->Workers.find(job->WorkerAddress);
+            workerIt != flowView->State->Workers.end() && workerIt->second->IncarnationId == job->WorkerIncarnationId)
+        {
+            workersIt->second.insert(job->WorkerAddress);
+        }
+    }
+
+    THashMap<TComputationId, i64> result;
+    for (const auto& [computationId, workers] : workersByComputation) {
+        result.emplace(computationId, std::ssize(workers));
+    }
+
+    return result;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NFlow
