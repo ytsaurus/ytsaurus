@@ -6,6 +6,7 @@
 #include "sql_select.h"
 #include "sql_values.h"
 
+#include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/sql/v1/proto_parser/parse_tree.h>
 #include <yql/essentials/utils/utf8.h>
 
@@ -1537,6 +1538,11 @@ TNodeResult TSqlExpression::CaseRule(const TRule_case_expr& rule) {
                             /*isYqlSelect=*/IsYqlSelectProduced_);
 }
 
+TSQLResult<TExprOrIdent> TSqlExpression::MatchRule(const TRule_match_expr& rule) {
+    Ctx_.EnsureAvailable(GetPos(rule.GetToken1()), NYql::NFeature::MatchExpression);
+    return std::unexpected(ESQLError::Basic);
+}
+
 TSQLResult<TExprOrIdent> TSqlExpression::AtomExpr(const TRule_atom_expr& node, const TTrailingQuestions& tail) {
     // atom_expr:
     //     literal_value
@@ -1545,13 +1551,13 @@ TSQLResult<TExprOrIdent> TSqlExpression::AtomExpr(const TRule_atom_expr& node, c
     //   | cast_expr
     //   | exists_expr
     //   | case_expr
+    //   | match_expr
     //   | an_id_or_type NAMESPACE (id_or_type | STRING_VALUE)
     //   | value_constructor
     //   | bitcast_expr
     //   | list_literal
     //   | dict_literal
     //   | struct_literal
-    //   | match_expr
     // ;
     if (node.Alt_case() != TRule_atom_expr::kAltAtomExpr2 && tail.Count) {
         UnexpectedQuestionToken(tail);
@@ -1598,16 +1604,18 @@ TSQLResult<TExprOrIdent> TSqlExpression::AtomExpr(const TRule_atom_expr& node, c
                 return std::unexpected(expected.error());
             }
             break;
-        case TRule_atom_expr::kAltAtomExpr7: {
-            const auto& alt = node.GetAlt_atom_expr7();
+        case TRule_atom_expr::kAltAtomExpr7:
+            return MatchRule(node.GetAlt_atom_expr7().GetRule_match_expr1());
+        case TRule_atom_expr::kAltAtomExpr8: {
+            const auto& alt = node.GetAlt_atom_expr8();
             TString module(Id(alt.GetRule_an_id_or_type1(), *this));
             TPosition pos(Ctx_.Pos());
             TString name;
             switch (alt.GetBlock3().Alt_case()) {
-                case TRule_atom_expr::TAlt7::TBlock3::kAlt1:
+                case TRule_atom_expr::TAlt8::TBlock3::kAlt1:
                     name = Id(alt.GetBlock3().GetAlt1().GetRule_id_or_type1(), *this);
                     break;
-                case TRule_atom_expr::TAlt7::TBlock3::kAlt2: {
+                case TRule_atom_expr::TAlt8::TBlock3::kAlt2: {
                     name = Token(alt.GetBlock3().GetAlt2().GetToken1());
                     if (Ctx_.AnsiQuotedIdentifiers && name.StartsWith('"')) {
                         // same as previous case
@@ -1617,35 +1625,32 @@ TSQLResult<TExprOrIdent> TSqlExpression::AtomExpr(const TRule_atom_expr& node, c
                     }
                     break;
                 }
-                case TRule_atom_expr::TAlt7::TBlock3::ALT_NOT_SET:
+                case TRule_atom_expr::TAlt8::TBlock3::ALT_NOT_SET:
                     YQL_ENSURE(false, "Unreachable");
             }
             result.Expr = BuildCallable(pos, module, name, {});
             break;
         }
-        case TRule_atom_expr::kAltAtomExpr8: {
-            result.Expr = ValueConstructor(node.GetAlt_atom_expr8().GetRule_value_constructor1());
+        case TRule_atom_expr::kAltAtomExpr9: {
+            result.Expr = ValueConstructor(node.GetAlt_atom_expr9().GetRule_value_constructor1());
             break;
         }
-        case TRule_atom_expr::kAltAtomExpr9:
-            result.Expr = BitCastRule(node.GetAlt_atom_expr9().GetRule_bitcast_expr1());
-            break;
         case TRule_atom_expr::kAltAtomExpr10:
-            result.Expr = ListLiteral(node.GetAlt_atom_expr10().GetRule_list_literal1());
+            result.Expr = BitCastRule(node.GetAlt_atom_expr10().GetRule_bitcast_expr1());
             break;
         case TRule_atom_expr::kAltAtomExpr11:
-            result.Expr = DictLiteral(node.GetAlt_atom_expr11().GetRule_dict_literal1());
+            result.Expr = ListLiteral(node.GetAlt_atom_expr11().GetRule_list_literal1());
             break;
         case TRule_atom_expr::kAltAtomExpr12:
-            if (auto expected = StructLiteral(node.GetAlt_atom_expr12().GetRule_struct_literal1())) {
+            result.Expr = DictLiteral(node.GetAlt_atom_expr12().GetRule_dict_literal1());
+            break;
+        case TRule_atom_expr::kAltAtomExpr13:
+            if (auto expected = StructLiteral(node.GetAlt_atom_expr13().GetRule_struct_literal1())) {
                 result.Expr = std::move(*expected);
             } else {
                 return std::unexpected(expected.error());
             }
             break;
-        case TRule_atom_expr::kAltAtomExpr13:
-            Ctx_.Error(node) << "MATCH expression is not supported yet";
-            return std::unexpected(ESQLError::Basic);
         case TRule_atom_expr::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -1662,13 +1667,13 @@ TSQLResult<TExprOrIdent> TSqlExpression::InAtomExpr(const TRule_in_atom_expr& no
     //   | lambda
     //   | cast_expr
     //   | case_expr
+    //   | match_expr
     //   | an_id_or_type NAMESPACE (id_or_type | STRING_VALUE)
     //   | value_constructor
     //   | bitcast_expr
     //   | list_literal
     //   | dict_literal
     //   | struct_literal
-    //   | match_expr
     // ;
     if (node.Alt_case() != TRule_in_atom_expr::kAltInAtomExpr2 && tail.Count) {
         UnexpectedQuestionToken(tail);
@@ -1707,16 +1712,18 @@ TSQLResult<TExprOrIdent> TSqlExpression::InAtomExpr(const TRule_in_atom_expr& no
                 return std::unexpected(expected.error());
             }
             break;
-        case TRule_in_atom_expr::kAltInAtomExpr6: {
-            const auto& alt = node.GetAlt_in_atom_expr6();
+        case TRule_in_atom_expr::kAltInAtomExpr6:
+            return MatchRule(node.GetAlt_in_atom_expr6().GetRule_match_expr1());
+        case TRule_in_atom_expr::kAltInAtomExpr7: {
+            const auto& alt = node.GetAlt_in_atom_expr7();
             TString module(Id(alt.GetRule_an_id_or_type1(), *this));
             TPosition pos(Ctx_.Pos());
             TString name;
             switch (alt.GetBlock3().Alt_case()) {
-                case TRule_in_atom_expr::TAlt6::TBlock3::kAlt1:
+                case TRule_in_atom_expr::TAlt7::TBlock3::kAlt1:
                     name = Id(alt.GetBlock3().GetAlt1().GetRule_id_or_type1(), *this);
                     break;
-                case TRule_in_atom_expr::TAlt6::TBlock3::kAlt2: {
+                case TRule_in_atom_expr::TAlt7::TBlock3::kAlt2: {
                     name = Token(alt.GetBlock3().GetAlt2().GetToken1());
                     if (Ctx_.AnsiQuotedIdentifiers && name.StartsWith('"')) {
                         // same as previous case
@@ -1726,35 +1733,32 @@ TSQLResult<TExprOrIdent> TSqlExpression::InAtomExpr(const TRule_in_atom_expr& no
                     }
                     break;
                 }
-                case TRule_in_atom_expr::TAlt6::TBlock3::ALT_NOT_SET:
+                case TRule_in_atom_expr::TAlt7::TBlock3::ALT_NOT_SET:
                     YQL_ENSURE(false, "Unreachable");
             }
             result.Expr = BuildCallable(pos, module, name, {});
             break;
         }
-        case TRule_in_atom_expr::kAltInAtomExpr7: {
-            result.Expr = ValueConstructor(node.GetAlt_in_atom_expr7().GetRule_value_constructor1());
+        case TRule_in_atom_expr::kAltInAtomExpr8: {
+            result.Expr = ValueConstructor(node.GetAlt_in_atom_expr8().GetRule_value_constructor1());
             break;
         }
-        case TRule_in_atom_expr::kAltInAtomExpr8:
-            result.Expr = BitCastRule(node.GetAlt_in_atom_expr8().GetRule_bitcast_expr1());
-            break;
         case TRule_in_atom_expr::kAltInAtomExpr9:
-            result.Expr = ListLiteral(node.GetAlt_in_atom_expr9().GetRule_list_literal1());
+            result.Expr = BitCastRule(node.GetAlt_in_atom_expr9().GetRule_bitcast_expr1());
             break;
         case TRule_in_atom_expr::kAltInAtomExpr10:
-            result.Expr = DictLiteral(node.GetAlt_in_atom_expr10().GetRule_dict_literal1());
+            result.Expr = ListLiteral(node.GetAlt_in_atom_expr10().GetRule_list_literal1());
             break;
         case TRule_in_atom_expr::kAltInAtomExpr11:
-            if (auto expected = StructLiteral(node.GetAlt_in_atom_expr11().GetRule_struct_literal1())) {
+            result.Expr = DictLiteral(node.GetAlt_in_atom_expr11().GetRule_dict_literal1());
+            break;
+        case TRule_in_atom_expr::kAltInAtomExpr12:
+            if (auto expected = StructLiteral(node.GetAlt_in_atom_expr12().GetRule_struct_literal1())) {
                 result.Expr = std::move(*expected);
             } else {
                 return std::unexpected(expected.error());
             }
             break;
-        case TRule_in_atom_expr::kAltInAtomExpr12:
-            Ctx_.Error(node) << "MATCH expression is not supported yet";
-            return std::unexpected(ESQLError::Basic);
         case TRule_in_atom_expr::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }

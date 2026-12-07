@@ -164,13 +164,13 @@ atom_expr:
   | cast_expr
   | exists_expr
   | case_expr
+  | match_expr
   | an_id_or_type NAMESPACE (id_or_type | STRING_VALUE)
   | value_constructor
   | bitcast_expr
   | list_literal
   | dict_literal
   | struct_literal
-  | match_expr
 ;
 
 in_atom_expr:
@@ -179,15 +179,15 @@ in_atom_expr:
   | lambda
   | cast_expr
   | case_expr
+  | match_expr
   | an_id_or_type NAMESPACE (id_or_type | STRING_VALUE)
-// TODO: resolve ANTLR error: rule in_atom_expr has non-LL(*) decision due to recursive rule invocations reachable from alts 3,8
+// TODO: resolve ANTLR error: rule in_atom_expr has non-LL(*) decision due to recursive rule invocations reachable from alts 3,9
 //  | LPAREN values_stmt RPAREN
   | value_constructor
   | bitcast_expr
   | list_literal
   | dict_literal
   | struct_literal
-  | match_expr
 ;
 
 cast_expr: CAST LPAREN expr AS type_name_or_bind RPAREN;
@@ -198,14 +198,17 @@ exists_expr: EXISTS LPAREN (select_stmt | values_stmt) RPAREN;
 
 case_expr: CASE expr? when_expr+ (ELSE expr)? END;
 
-match_expr: MATCH expr match_when_expr+ (ELSE expr)? END;
-match_when_expr: WHEN match_pattern (AND or_subexpr)? THEN expr;
-match_pattern:
-    JUST LPAREN match_pattern RPAREN
-  | NOTHING
-  | bind_parameter
-  | integer
+match_expr: MATCH expr match_case+ (ELSE expr)? END;
+match_case: WHEN pattern (AND or_subexpr)? THEN expr;
+pattern:
+    pattern_constructor
+  | pattern_binding
+  | pattern_integer
 ;
+
+pattern_constructor: id (LPAREN pattern RPAREN)?;
+pattern_binding: bind_parameter;
+pattern_integer: integer;
 
 lambda: smart_parenthesis (ARROW (LPAREN expr RPAREN | LBRACE_CURLY lambda_body RBRACE_CURLY) )?;
 
@@ -1608,7 +1611,6 @@ keyword_as_compat:
   // | ISNULL
   // | JOIN
   // | KEY
-  | JUST
   | KILL
   | LAST
   // | LEFT
@@ -1632,7 +1634,6 @@ keyword_as_compat:
   | NEXT
   | NO
   | NOLOGIN
-  | NOTHING
   // | NOTNULL
   | NULLS
   | OBJECT
@@ -1860,7 +1861,6 @@ keyword_compat: (
   | ISNULL
   | JOIN
   | KEY
-  | JUST
   | KILL
   | LAST
   | LEFT
@@ -1884,7 +1884,6 @@ keyword_compat: (
   | NEXT
   | NO
   | NOLOGIN
-  | NOTHING
   | NOTNULL
   | NULLS
   | OBJECT
@@ -2244,7 +2243,6 @@ JOIN: J O I N;
 JSON_EXISTS: J S O N '_' E X I S T S;
 JSON_QUERY: J S O N '_' Q U E R Y;
 JSON_VALUE: J S O N '_' V A L U E;
-JUST: J U S T;
 KEY: K E Y;
 KILL: K I L L;
 LAST: L A S T;
@@ -2272,7 +2270,6 @@ NEXT: N E X T;
 NO: N O;
 NOLOGIN: N O L O G I N;
 NOT: N O T;
-NOTHING: N O T H I N G;
 NOTNULL: N O T N U L L;
 NULL: N U L L;
 NULLS: N U L L S;
