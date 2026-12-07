@@ -266,6 +266,7 @@ DEFINE_ENUM(EMasterReign,
     ((FixSecondaryIndexMovementFlag)                                (3408))  // sabdenovch
     ((RemoveChunkWiseAccountingMigrationAccount_27_1)               (3409))  // theevilbird
     ((ConfigureSolomonExporterViaDynConfig_27_1)                    (3410))  // ivanzhukov
+    ((ReplaceAlertsWithThrowsInTxManager)                           (3411))  // h0pless
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");
