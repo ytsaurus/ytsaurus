@@ -15,6 +15,10 @@
 
 #include <yt/yt/ytlib/api/native/client.h>
 
+#include <library/cpp/yt/misc/cast.h>
+
+#include <library/cpp/yt/string/enum.h>
+
 #include <util/generic/hash.h>
 
 #include <DBPoco/Util/LayeredConfiguration.h>
@@ -67,6 +71,24 @@ struct TPersistedMaterializedViewConfiguration
 
 DEFINE_REFCOUNTED_TYPE(TPersistedMaterializedViewConfiguration)
 using TPersistedMaterializedViewConfigurationPtr = TIntrusivePtr<TPersistedMaterializedViewConfiguration>;
+
+std::optional<ERepositoryObjectType> TryParseRepositoryObjectType(const TYsonString& serializedType)
+{
+    if (!serializedType) {
+        // COMPAT(buyval01): Documents without the type attribute are dictionaries.
+        return ERepositoryObjectType::Dictionary;
+    }
+
+    auto node = ConvertToNode(serializedType);
+    switch (node->GetType()) {
+        case ENodeType::String:
+            return TryParseEnum<ERepositoryObjectType>(node->AsString()->GetValue());
+        case ENodeType::Int64:
+            return TryCheckedEnumCast<ERepositoryObjectType>(node->AsInt64()->GetValue());
+        default:
+            return std::nullopt;
+    }
+}
 
 DB::ASTPtr ParseMaterializedViewStatement(const std::string& statement)
 {
@@ -216,6 +238,15 @@ TCypressObjectRepository::TObjectSnapshotPtr TCypressObjectRepository::BuildSnap
         const auto& attributes = child->Attributes();
         auto name = attributes.Get<std::string>("key");
 
+        auto serializedType = attributes.FindYson("chyt_object_type");
+        auto type = TryParseRepositoryObjectType(serializedType);
+        if (!type) {
+            YT_TLOG_WARNING("Skipping clique object with unsupported type")
+                .With("Name", name)
+                .With("Type", ConvertToYsonString(serializedType, EYsonFormat::Text));
+            continue;
+        }
+
         auto value = attributes.Find<std::string>("value");
         if (!value) {
             YT_TLOG_WARNING("Clique object node is missing \"value\" attribute, skipping")
@@ -224,8 +255,7 @@ TCypressObjectRepository::TObjectSnapshotPtr TCypressObjectRepository::BuildSnap
         }
 
         TObjectSnapshot::TEntry entry;
-        // COMPAT(buyval01): Documents without the type attribute are dictionaries.
-        entry.Type = attributes.Find<ERepositoryObjectType>("chyt_object_type").value_or(ERepositoryObjectType::Dictionary);
+        entry.Type = *type;
         entry.Value = std::move(*value);
         entry.ObjectId = attributes.Get<TObjectId>("id");
         entry.Revision = attributes.Get<NHydra::TRevision>("revision");
