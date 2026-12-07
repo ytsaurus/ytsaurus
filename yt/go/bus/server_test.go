@@ -623,6 +623,8 @@ func TestServer_TLS(t *testing.T) {
 		{"Optional-Required", true, false, EncryptionModeOptional, EncryptionModeRequired, clientTLSConfig, serverTLSConfig},
 		{"Required-Optional", true, false, EncryptionModeRequired, EncryptionModeOptional, clientTLSConfig, serverTLSConfig},
 		{"Required-Required", true, false, EncryptionModeRequired, EncryptionModeRequired, clientTLSConfig, serverTLSConfig},
+		{"Required-Optional-NoServerConfig", false, true, EncryptionModeRequired, EncryptionModeOptional, clientTLSConfig, nil},
+		{"Required-Required-NoServerConfig", false, true, EncryptionModeRequired, EncryptionModeRequired, clientTLSConfig, nil},
 	}
 
 	for _, test := range tests {

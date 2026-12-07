@@ -578,6 +578,11 @@ func (c *Bus) establishEncryption(isServer bool) error {
 		return err
 	}
 
+	// NOTE: tls.Server panics on a nil config.
+	if c.options.TLSConfig == nil {
+		return errors.New("bus: TLS config is not set")
+	}
+
 	var conn *tls.Conn
 	if isServer {
 		conn = tls.Server(c.conn, c.options.TLSConfig)
