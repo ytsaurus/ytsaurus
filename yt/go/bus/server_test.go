@@ -5,14 +5,21 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net"
+	"os"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/golang/protobuf/proto"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
+	"go.ytsaurus.tech/library/go/core/log"
+	logzap "go.ytsaurus.tech/library/go/core/log/zap"
 	"go.ytsaurus.tech/library/go/ptr"
 	"go.ytsaurus.tech/yt/go/compression"
 	"go.ytsaurus.tech/yt/go/guid"
@@ -148,6 +155,11 @@ func startTestServer(t *testing.T, server *Server) (addr string, stop func()) {
 	}
 
 	return lsn.Addr().String(), stop
+}
+
+func newObservedLogger() (log.Logger, *observer.ObservedLogs) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	return logzap.NewWithCore(core), logs
 }
 
 func startGoTestService(t *testing.T, opts ...ServerOption) (addr string, stop func()) {
@@ -720,6 +732,52 @@ func TestServer_close(t *testing.T) {
 	lsn, err = net.Listen("tcp", "localhost:0")
 	require.NoError(t, err)
 	require.ErrorIs(t, server.Serve(lsn), ErrServerStopped)
+}
+
+// flakyListener fails the first calls to Accept with a temporary error.
+type flakyListener struct {
+	net.Listener
+	failures atomic.Int32
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.failures.Add(-1) >= 0 {
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept", syscall.EMFILE)}
+	}
+	return l.Listener.Accept()
+}
+
+func TestServer_acceptRetry(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	logger, logs := newObservedLogger()
+	server := NewServer(WithServerLogger(logger))
+	registerTestService(server)
+
+	lsn, err := net.Listen("tcp", "localhost:0")
+	require.NoError(t, err)
+
+	flaky := &flakyListener{Listener: lsn}
+	flaky.failures.Store(3)
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(flaky)
+	}()
+	defer func() {
+		server.Close()
+		require.ErrorIs(t, <-serveDone, ErrServerStopped)
+	}()
+
+	c := NewTestServiceClient(lsn.Addr().String())
+	defer func() {
+		c.Close()
+		<-c.conn.Done()
+	}()
+
+	_, err = c.DoNothing(context.Background(), &testservice.TReqDoNothing{})
+	require.NoError(t, err)
+	require.Equal(t, 3, logs.FilterMessage("Error accepting client connection").Len())
 }
 
 func TestServer_errorProtoConversion(t *testing.T) {

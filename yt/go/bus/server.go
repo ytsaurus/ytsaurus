@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -23,6 +24,9 @@ import (
 )
 
 var ErrServerStopped = xerrors.NewSentinel("server stopped")
+
+// maxAcceptRetryDelay limits the delay between retries of temporary accept errors.
+const maxAcceptRetryDelay = time.Second
 
 type Request struct {
 	Header      *rpc.TRequestHeader
@@ -120,14 +124,36 @@ func (s *Server) Serve(lsn net.Listener) error {
 	}
 	defer s.unregisterListener(lsn)
 
+	// Like net/http.Server, retry temporary errors (e.g. EMFILE) with a
+	// growing delay instead of giving up on the listener.
+	var retryDelay time.Duration
+
 	for {
 		rawConn, err := lsn.Accept()
 		if err != nil {
 			if s.isStopped() {
 				return ErrServerStopped
 			}
-			return err
+
+			var temporary interface{ Temporary() bool }
+			if !errors.As(err, &temporary) || !temporary.Temporary() {
+				return err
+			}
+
+			if retryDelay == 0 {
+				retryDelay = 5 * time.Millisecond
+			} else {
+				retryDelay = min(2*retryDelay, maxAcceptRetryDelay)
+			}
+
+			s.log.Warn("Error accepting client connection",
+				log.Error(err),
+				log.Duration("retry_delay", retryDelay))
+
+			time.Sleep(retryDelay)
+			continue
 		}
+		retryDelay = 0
 
 		conn := newServerConn(s, rawConn)
 		if !s.registerConn(conn) {
