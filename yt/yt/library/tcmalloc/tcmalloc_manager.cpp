@@ -209,13 +209,17 @@ private:
 
         auto childPid = fork();
         if (childPid == 0) {
-            NFS::MakeDirRecursive(*Config_->MemoryProfileDumpPath);
             SetupMemoryProfileTimeout(Config_->MemoryProfileDumpTimeout.Seconds());
-            CollectAndDumpMemoryProfile(manifest->CurrentProfilePath, tcmalloc::ProfileType::kHeap);
-            CollectAndDumpMemoryProfile(manifest->PeakProfilePath, tcmalloc::ProfileType::kPeakHeap);
-            DumpManifest(manifest, manifestPath);
+            try {
+                NFS::MakeDirRecursive(*Config_->MemoryProfileDumpPath);
+                CollectAndDumpMemoryProfile(manifest->CurrentProfilePath, tcmalloc::ProfileType::kHeap);
+                CollectAndDumpMemoryProfile(manifest->PeakProfilePath, tcmalloc::ProfileType::kPeakHeap);
+                DumpManifest(manifest, manifestPath);
 
-            Cerr << "*** Heap profiles are written" << Endl;
+                Cerr << "*** Heap profiles are written" << Endl;
+            } catch (const std::exception& ex) {
+                Cerr << "*** Failed to dump memory profiles: " << ex.what() << Endl;
+            }
 
             auto resultOrError = TryApplyMemoryProfileRetention(Config_);
             if (resultOrError.IsOK()) {
