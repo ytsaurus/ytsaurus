@@ -3,12 +3,14 @@ package integration
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"go.ytsaurus.tech/library/go/ptr"
 	"go.ytsaurus.tech/yt/go/schema"
 	"go.ytsaurus.tech/yt/go/ypath"
+	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 )
 
@@ -106,6 +108,8 @@ func (s *Suite) TestGetTableColumnarStatistics(ctx context.Context, t *testing.T
 			MaxChunksPerNodeFetch:    ptr.Int(1),
 			EnableEarlyFinish:        ptr.Bool(false),
 			EnableReadSizeEstimation: ptr.Bool(true),
+			TimeoutOptions:           &yt.TimeoutOptions{Timeout: yson.Duration(time.Minute)},
+			ReadRetryOptions:         &yt.ReadRetryOptions{},
 		})
 		require.NoError(t, err)
 		require.Len(t, stats, 1)

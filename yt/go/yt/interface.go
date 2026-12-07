@@ -604,6 +604,8 @@ type GetTableColumnarStatisticsOptions struct {
 	EnableReadSizeEstimation *bool                          `http:"enable_read_size_estimation,omitnil"`
 
 	*TransactionOptions
+	*TimeoutOptions
+	*ReadRetryOptions
 }
 
 // ColumnarStatistics holds per-column statistics of a single table (or table range).
@@ -669,7 +671,8 @@ type TableClient interface {
 	// GetTableColumnarStatistics returns per-column statistics for each of the given tables.
 	//
 	// Columns are taken from the column selector of each path (e.g. ypath.Rich with Columns set).
-	// For a path without a column selector, statistics are reported for all columns of the table schema.
+	// For a path without a column selector, statistics are reported for all columns of the table schema;
+	// such a path fails for a table without a schema.
 	//
 	// http:verb:"get_table_columnar_statistics"
 	// http:params:"paths"

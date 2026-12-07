@@ -1095,6 +1095,8 @@ func writeGetTableColumnarStatisticsOptions(w *yson.Writer, o *yt.GetTableColumn
 		w.Any(o.EnableReadSizeEstimation)
 	}
 	writeTransactionOptions(w, o.TransactionOptions)
+	writeTimeoutOptions(w, o.TimeoutOptions)
+	writeReadRetryOptions(w, o.ReadRetryOptions)
 }
 
 func logGetTableColumnarStatisticsOptions(o *yt.GetTableColumnarStatisticsOptions) []log.Field {
@@ -1115,6 +1117,8 @@ func logGetTableColumnarStatisticsOptions(o *yt.GetTableColumnarStatisticsOption
 		fields = append(fields, log.Any("enable_read_size_estimation", o.EnableReadSizeEstimation))
 	}
 	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
+	fields = append(fields, logTimeoutOptions(o.TimeoutOptions)...)
+	fields = append(fields, logReadRetryOptions(o.ReadRetryOptions)...)
 	return fields
 }
 
@@ -4665,6 +4669,14 @@ func (p *GetTableColumnarStatisticsParams) MarshalHTTP(w *yson.Writer) {
 
 func (p *GetTableColumnarStatisticsParams) TransactionOptions() **yt.TransactionOptions {
 	return &p.options.TransactionOptions
+}
+
+func (p *GetTableColumnarStatisticsParams) TimeoutOptions() **yt.TimeoutOptions {
+	return &p.options.TimeoutOptions
+}
+
+func (p *GetTableColumnarStatisticsParams) ReadRetryOptions() **yt.ReadRetryOptions {
+	return &p.options.ReadRetryOptions
 }
 
 type StartOperationParams struct {
