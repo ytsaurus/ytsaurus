@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"go.ytsaurus.tech/library/go/core/log"
+	logzap "go.ytsaurus.tech/library/go/core/log/zap"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/strawberry"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
@@ -30,7 +31,7 @@ type ClusterInitializerConfig struct {
 
 type ClusterInitializer struct {
 	ytc                 yt.Client
-	l                   log.Logger
+	l                   *logzap.Logger
 	config              ClusterInitializerConfig
 	familyToInitializer map[string]strawberry.ClusterInitializer
 }
@@ -156,6 +157,9 @@ func (initializer *ClusterInitializer) createACONamespaceIfNotExists(ctx context
 }
 
 func (initializer *ClusterInitializer) InitCluster() error {
+	// Flush asynchronous logs before the command exits, including on errors.
+	defer initializer.l.L.Sync()
+
 	ctx := context.Background()
 	if err := initializer.checkNetworkProject(ctx); err != nil {
 		return err
