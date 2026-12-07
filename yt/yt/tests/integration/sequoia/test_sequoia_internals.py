@@ -286,6 +286,14 @@ class TestSequoiaInternals(YTEnvSetup):
         expected_string = '<"opaque"=%false;>{"child_1"=<"opaque"=%false;>{"grandchild_1"=<"opaque"=%false;>{}};"child_2"=<"opaque"=%false;>{};}'
         assert get(root, attributes=["opaque"]) == yson.loads(expected_string.encode())
 
+        set(f"{root}/scalar", 42)
+        set(f"{root}/scalar/@opaque", True)
+        create("table", f"{root}/table", attributes={"opaque": True})
+
+        children = get(root, attributes=["opaque"])
+        assert not children["scalar"].attributes["opaque"]
+        assert not children["table"].attributes["opaque"]
+
     @authors("kvk1920", "cherepashka")
     def test_create_and_remove(self):
         create("map_node", "//tmp/some_node")
