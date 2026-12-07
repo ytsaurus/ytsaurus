@@ -277,6 +277,7 @@ type serverConn struct {
 	bus    *Bus
 	log    log.Logger
 
+	// rawConn is the accepted connection, used to set write deadlines.
 	rawConn net.Conn
 
 	// sendMu serializes packet writes from concurrent request handlers.
@@ -315,13 +316,12 @@ func newServerConn(server *Server, rawConn net.Conn) *serverConn {
 
 func (c *serverConn) close() {
 	c.cancel()
-	_ = c.rawConn.Close()
+	c.bus.Close()
 }
 
 func (c *serverConn) run() {
 	defer c.handlers.Wait()
 	defer c.close()
-	defer c.bus.Close()
 
 	if err := c.bus.establishEncryption(true); err != nil {
 		// A peer that disconnects before completing the handshake

@@ -244,6 +244,10 @@ type Bus struct {
 	once    sync.Once
 	closed  atomic.Bool
 
+	// connMu guards replacing conn with a TLS connection against a
+	// concurrent Close. Other accesses are not concurrent with the replacement.
+	connMu sync.Mutex
+
 	// isServer marks the bus of an accepted connection; a peer disconnect
 	// is a normal event there and is not logged as an error.
 	isServer bool
@@ -272,7 +276,12 @@ func (c *Bus) setLogger(l log.Logger) {
 func (c *Bus) Close() {
 	c.once.Do(func() {
 		c.closed.Store(true)
-		if err := c.conn.Close(); err != nil {
+
+		c.connMu.Lock()
+		conn := c.conn
+		c.connMu.Unlock()
+
+		if err := conn.Close(); err != nil {
 			c.logger.Error("Connection close error", log.Error(err))
 		}
 
@@ -593,7 +602,10 @@ func (c *Bus) establishEncryption(isServer bool) error {
 		return fmt.Errorf("bus: error performing SSL handshake: %w", err)
 	}
 
+	c.connMu.Lock()
 	c.conn = conn
+	c.connMu.Unlock()
+
 	return nil
 }
 

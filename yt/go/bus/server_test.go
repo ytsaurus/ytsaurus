@@ -726,7 +726,8 @@ func TestServer_close(t *testing.T) {
 
 	started := make(chan struct{})
 
-	server := NewServer()
+	logger, logs := newObservedLogger()
+	server := NewServer(WithServerLogger(logger))
 	server.RegisterMethod("TestService", "Wait", func(ctx context.Context, req *Request) (*Response, error) {
 		close(started)
 		<-ctx.Done()
@@ -758,6 +759,9 @@ func TestServer_close(t *testing.T) {
 
 	require.Error(t, <-sendDone)
 	require.ErrorIs(t, <-serveDone, ErrServerStopped)
+
+	// Closing connections on server stop is not an error.
+	require.Empty(t, warnings(logs))
 
 	// Serve on a stopped server closes the listener and returns immediately.
 	lsn, err = net.Listen("tcp", "localhost:0")
