@@ -45,10 +45,10 @@ RUN apt-get update \
 
 ##########################################################################################
 
-FROM golang:1.22.12 AS pprof-builder
+FROM golang:1.27.4 AS pprof-builder
 ENV CGO_ENABLED=0
 ENV GOBIN=/
-RUN go install github.com/google/pprof@v0.0.0-20200417002340-c6e0a841f49a
+RUN go install github.com/google/pprof@v0.0.0-20261118010117-084b33a85f63
 
 ##########################################################################################
 
