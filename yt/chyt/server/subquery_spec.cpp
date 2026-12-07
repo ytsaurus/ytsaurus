@@ -2,6 +2,8 @@
 
 #include "config.h"
 #include "conversion.h"
+#include "subquery.h"
+#include "table.h"
 
 #include <yt/yt/client/table_client/config.h>
 
@@ -64,15 +66,17 @@ NProto::TSortDescription::ESortOrder ConvertDirectionToSortOrder(int direction)
 
 void FillDataSliceDescriptors(
     TSecondaryQueryReadDescriptors& dataSliceDescriptors,
-    const THashMap<TChunkId, TRefCountedMiscExtPtr>& miscExtMap,
+    const TQueryInput& queryInput,
     const TChunkStripePtr& chunkStripe)
 {
     for (const auto& dataSlice : chunkStripe->DataSlices()) {
         auto& inputDataSliceDescriptor = dataSliceDescriptors.emplace_back();
         for (const auto& chunkSlice : dataSlice->ChunkSlices) {
             auto& chunkSpec = inputDataSliceDescriptor.ChunkSpecs.emplace_back();
-            ToProto(&chunkSpec, chunkSlice, /*comparator*/ TComparator(), dataSlice->Type);
-            auto it = GetIteratorOrCrash(miscExtMap, chunkSlice->GetInputChunk()->GetChunkId());
+            const auto& inputChunk = chunkSlice->GetInputChunk();
+            const auto& table = queryInput.InputTables[inputChunk->GetTableIndex()];
+            ToProto(&chunkSpec, chunkSlice, table->Comparator, dataSlice->Type);
+            auto it = GetIteratorOrCrash(queryInput.MiscExtMap, inputChunk->GetChunkId());
             if (it->second) {
                 SetProtoExtension(
                     chunkSpec.mutable_chunk_meta()->mutable_extensions(),
@@ -85,12 +89,12 @@ void FillDataSliceDescriptors(
 
 void FillDataSliceDescriptors(
     std::vector<TSecondaryQueryReadDescriptors>& dataSliceDescriptors,
-    const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap,
+    const TQueryInput& queryInput,
     const TRange<NChunkPools::TChunkStripePtr>& chunkStripes)
 {
     for (const auto& chunkStripe : chunkStripes) {
         auto& inputDataSliceDescriptors = dataSliceDescriptors.emplace_back();
-        FillDataSliceDescriptors(inputDataSliceDescriptors, miscExtMap, chunkStripe);
+        FillDataSliceDescriptors(inputDataSliceDescriptors, queryInput, chunkStripe);
     }
 }
 

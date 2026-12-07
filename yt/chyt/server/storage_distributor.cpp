@@ -732,7 +732,7 @@ private:
 
         return secondaryQueryBuilder->CreateSecondaryQuery(
             threadSubqueries,
-            QueryInput_.MiscExtMap,
+            QueryInput_,
             queryIndex,
             threadSubqueries.size(),
             true /*isCompleteSubquery*/,
@@ -754,7 +754,7 @@ private:
 
         return secondaryQueryBuilder->CreateSecondaryQuery(
             threadSubqueries,
-            QueryInput_.MiscExtMap,
+            QueryInput_,
             queryIndex,
             InputStreamsPerQuery_);
     }
@@ -806,9 +806,8 @@ private:
         if (useInputSpecsPulling) {
             auto remainingSubqueries = TRange(ThreadSubqueries_.data() + secondaryQueryCount * InputStreamsPerQuery_, ThreadSubqueries_.data() + threadSubqueryCount);
             TaskIterator_ = New<TSecondaryQueryReadTaskIterator>(
-                QueryInput_.OperandCount,
                 remainingSubqueries,
-                QueryInput_.MiscExtMap);
+                QueryInput_);
         }
     }
 };

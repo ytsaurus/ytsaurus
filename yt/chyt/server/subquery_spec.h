@@ -25,12 +25,12 @@ namespace NYT::NClickHouseServer {
 
 void FillDataSliceDescriptors(
     TSecondaryQueryReadDescriptors& dataSliceDescriptors,
-    const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap,
+    const TQueryInput& queryInput,
     const NChunkPools::TChunkStripePtr& chunkStripes);
 
 void FillDataSliceDescriptors(
     std::vector<TSecondaryQueryReadDescriptors>& dataSliceDescriptors,
-    const THashMap<NChunkClient::TChunkId, NChunkClient::TRefCountedMiscExtPtr>& miscExtMap,
+    const TQueryInput& queryInput,
     const TRange<NChunkPools::TChunkStripePtr>& chunkStripes);
 
 ////////////////////////////////////////////////////////////////////////////////
