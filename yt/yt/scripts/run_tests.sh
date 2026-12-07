@@ -25,6 +25,14 @@ retry() {
     return 0
 }
 
+run_gtest() {
+    local report="$1"
+    shift
+    # A crashed retry must not leave the preceding attempt's failures in the report.
+    rm -f "${report}"
+    "$@" --gtest_output="xml:${report}"
+}
+
 setup_pytest_env() {
     export SOURCE_ROOT
     export BUILD_ROOT="$(realpath ../build)"
@@ -52,7 +60,7 @@ cmd_unittests() {
             local unittester_binary="./${unittester_name}"
             echo "Running ${unittester_binary}"
             if [[ ${unittester_name} =~ ^unittester- ]]; then
-                retry "${unittester_binary}" --gtest_output="xml:junit-${unittester_name}.xml"
+                retry run_gtest "${YT_CMAKE_TEST_REPORTS_DIR:-.}/junit-${unittester_name}.xml" "${unittester_binary}"
             else
                 retry "${unittester_binary}"
             fi
@@ -76,7 +84,7 @@ cmd_unittests() {
         echo "Running ${unittester_binary}"
         local unittester_name
         unittester_name="$(basename "${unittester_binary}")"
-        retry "${unittester_binary}" --gtest_output="xml:junit-${unittester_name}.xml"
+        retry run_gtest "${YT_CMAKE_TEST_REPORTS_DIR:-.}/junit-${unittester_name}.xml" "${unittester_binary}"
     done
 
     for unittester_binary in $(find . -name "*-ut" -type f); do
@@ -120,7 +128,11 @@ cmd_prepare() {
 cmd_integration() {
     cmd_prepare
     cd "${SOURCE_ROOT}/yt/yt/tests/integration"
-    ./run_tests.sh -m opensource
+    local report_args=()
+    if [ -n "${YT_CMAKE_TEST_REPORTS_DIR:-}" ]; then
+        report_args=(--junitxml="${YT_CMAKE_TEST_REPORTS_DIR}/pytest-integration.xml")
+    fi
+    ./run_tests.sh -m opensource "${report_args[@]}"
 }
 
 cmd_python() {
@@ -131,13 +143,20 @@ cmd_python() {
     export YT_BUILD_ROOT="${BUILD_ROOT}"
     export YT_TESTS_SANDBOX="${TESTS_SANDBOX}"
 
+    local core_report_args=()
+    local wrapper_report_args=()
+    if [ -n "${YT_CMAKE_TEST_REPORTS_DIR:-}" ]; then
+        core_report_args=(--junitxml="${YT_CMAKE_TEST_REPORTS_DIR}/pytest-python-core.xml")
+        wrapper_report_args=(--junitxml="${YT_CMAKE_TEST_REPORTS_DIR}/pytest-python-wrapper.xml")
+    fi
+
     if [ $# -gt 0 ]; then
-        python3 -m pytest -vs "yt/wrapper/tests" -m opensource "$@"
+        python3 -m pytest -vs "yt/wrapper/tests" -m opensource "${wrapper_report_args[@]}" "$@"
         return 0
     fi
 
-    python3 -m pytest -vs "yt/local" "yt/yson" "yt/skiff"
-    python3 -m pytest -vs "yt/wrapper/tests" -m opensource
+    python3 -m pytest -vs "yt/local" "yt/yson" "yt/skiff" "${core_report_args[@]}"
+    python3 -m pytest -vs "yt/wrapper/tests" -m opensource "${wrapper_report_args[@]}"
 }
 
 cmd_flow() {
