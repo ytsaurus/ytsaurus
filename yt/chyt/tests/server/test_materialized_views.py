@@ -1139,7 +1139,6 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
 
             wait(lambda: get(progress_path + "/queue_consumer_initialized"), timeout=10)
             unregister_queue_consumer(f"{self.tmp_path}/source", consumer_path)
-            sync_unmount_table(consumer_path)
             remove(consumer_path)
 
             rows = [{"key": 1, "value": "new"}]
