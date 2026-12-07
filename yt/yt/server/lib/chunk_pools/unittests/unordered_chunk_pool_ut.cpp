@@ -11,6 +11,8 @@
 #include <yt/yt/ytlib/chunk_client/input_chunk.h>
 #include <yt/yt/ytlib/chunk_client/input_chunk_slice.h>
 
+#include <yt/yt/ytlib/chunk_pools/chunk_pool_factory.h>
+
 #include <yt/yt/client/object_client/helpers.h>
 
 #include <yt/yt/client/table_client/row_buffer.h>
@@ -1112,6 +1114,64 @@ TEST_F(TUnorderedChunkPoolTest, SamplingWithSeedIsDeterministic)
 
     EXPECT_EQ(collectSampledChunkIds(/*samplingSeed*/ 42), firstSampledChunkIds);
     EXPECT_NE(collectSampledChunkIds(/*samplingSeed*/ 43), firstSampledChunkIds);
+}
+
+TEST_F(TUnorderedChunkPoolTest, PartitionFactoryBalancesDataWeight)
+{
+    InitTables(
+        /*isTeleportable*/ {false},
+        /*isVersioned*/ {false});
+
+    constexpr int chunkCount = 4;
+    constexpr i64 chunkDataWeight = 24_KB;
+    constexpr i64 chunkCompressedDataSize = 12_KB;
+    constexpr i64 rowsPerChunk = 600;
+    constexpr int maxPartitionCount = 4;
+
+    std::vector<TInputChunkPtr> chunks;
+    chunks.reserve(chunkCount);
+    for (int index = 0; index < chunkCount; ++index) {
+        chunks.push_back(CreateChunk(
+            /*tableIndex*/ 0,
+            chunkDataWeight,
+            rowsPerChunk,
+            chunkCompressedDataSize));
+    }
+
+    auto pool = NChunkPools::CreateChunkPool(
+        ETablePartitionMode::Unordered,
+        /*dataWeightPerPartition*/ 8_KB,
+        /*compressedDataSizePerPartition*/ std::nullopt,
+        /*maxPartitionCount*/ maxPartitionCount,
+        /*inputDataWeight*/ chunkCount * chunkDataWeight,
+        /*inputCompressedDataSize*/ chunkCount * chunkCompressedDataSize,
+        GetTestLogger());
+
+    for (const auto& chunk : chunks) {
+        auto dataSlice = BuildDataSliceByChunk(chunk);
+        pool->Add(New<TChunkStripe>(std::move(dataSlice)));
+    }
+    pool->Finish();
+
+    std::vector<TChunkStripeListPtr> stripeLists;
+    stripeLists.reserve(maxPartitionCount);
+    for (auto cookie = pool->Extract();
+         cookie != IChunkPoolOutput::NullCookie;
+         cookie = pool->Extract())
+    {
+        stripeLists.push_back(pool->GetStripeList(cookie));
+    }
+
+    ASSERT_EQ(std::ssize(stripeLists), maxPartitionCount);
+
+    for (const auto& stripeList : stripeLists) {
+        const auto statistics = stripeList->GetAggregateStatistics();
+        EXPECT_EQ(statistics.DataWeight, chunkDataWeight);
+        EXPECT_EQ(statistics.CompressedDataSize, chunkCompressedDataSize);
+        EXPECT_EQ(statistics.RowCount, rowsPerChunk);
+    }
+
+    CheckDataIntegrity(stripeLists);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
