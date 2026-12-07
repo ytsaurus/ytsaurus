@@ -1473,6 +1473,7 @@ private:
     //! built by data from `ex`.
     void ProcessSafeException(const TAssertionFailedException& ex) override;
     void ProcessSafeException(const std::exception& ex) override;
+    void RecordAssertionFailure(const TAssertionFailedException& ex);
 
     void BuildMemoryUsageYson(NYTree::TFluentAny fluent) const;
     void BuildStateYson(NYTree::TFluentAny fluent) const;

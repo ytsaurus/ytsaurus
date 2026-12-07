@@ -140,6 +140,7 @@ DEFINE_ENUM(ESnapshotVersion,
     ((SharedJobSizeAdjuster)                 (302409))
     ((SlowStart)                             (302410))
     ((UseReadLimitInInputChunk)              (302411))
+    ((AutoMergeRemainingInput)               (302412))
 );
 
 ////////////////////////////////////////////////////////////////////////////////

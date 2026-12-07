@@ -510,6 +510,8 @@ void TAutoMergeConfig::Register(TRegistrar registrar)
         .Default(64_KB);
     registrar.Parameter("single_chunk_teleport_strategy", &TThis::SingleChunkTeleportStrategy)
         .Default(ESingleChunkTeleportStrategy::Enabled);
+    registrar.Parameter("enable_teleport_remaining_chunks", &TThis::EnableTeleportRemainingChunks)
+        .Default(false);
 
     registrar.Preprocessor([] (TAutoMergeConfig* config) {
         config->JobIO->TableWriter->DesiredChunkWeight = 8_GB;
