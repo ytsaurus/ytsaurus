@@ -382,6 +382,39 @@ TEST_F(TThroughputAutoscalerTest, CatchUpIncludesTimerAndVisitWork)
     EXPECT_GT(Decision(id)->TargetPartitionCount, 2);
 }
 
+TEST_F(TThroughputAutoscalerTest, IdleSourceWithoutLineageAllowsDownstreamScaleUp)
+{
+    const TComputationId source("source");
+    const TComputationId merge("merge");
+    const TComputationId sink("sink");
+    const TStreamId external("external");
+    const TStreamId idle("idle");
+    const TStreamId active("active");
+    const TStreamId output("output");
+    AddSourceComputation(source, external, {idle}, {{idle, {external}}});
+    AddComputation(merge, {idle, active}, {output}, {{output, {idle, active}}});
+    AddComputation(sink, {output});
+
+    auto sample = MakePipeline(StartTime, {
+            {source, MakeComputation(1, {{external, MakeStream(0)}})},
+            {merge, MakeComputation(2, {{idle, MakeStream(0)}, {active, MakeStream(100)}}, {{output, {{active, MakeLineageRatio(50)}}}})},
+            {sink, MakeComputation(2, {{output, MakeStream(50)}})},
+                                          });
+    MeasureThroughWarmup(sample, {{merge, 60}, {sink, 30}});
+    EXPECT_EQ(Autoscaler_.FindTelemetry(merge)->Demand, 100);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->Demand, 50);
+    ASSERT_TRUE(Decision(merge));
+    EXPECT_GT(Decision(merge)->TargetPartitionCount, 2);
+    ASSERT_TRUE(Decision(sink));
+    EXPECT_GT(Decision(sink)->TargetPartitionCount, 2);
+
+    GetOrCrash(sample.Computations, source).Streams[external] = MakeStream(0, 100);
+    sample.Now += sample.Config->WarmupPeriod + TDuration::Seconds(1);
+    Evaluate(sample);
+    EXPECT_EQ(Autoscaler_.FindTelemetry(sink)->SteadyDemand, 50);
+    EXPECT_FALSE(Autoscaler_.FindTelemetry(sink)->Demand);
+}
+
 TEST_F(TThroughputAutoscalerTest, MissingLineageHoldsOnlyDependentDemand)
 {
     const TComputationId sourceId("source");
@@ -1358,6 +1391,7 @@ TEST(TThroughputSampleTest, CompletedSourcePartitionsDoNotInflateDemand)
     // Stale terminal-job feedback must not be sampled after the last source key completes.
     activeSource->State = EPartitionState::Completed;
     activeSource->CurrentJobId.reset();
+    flowView->EphemeralState->LineageRatios.erase(input);
     evaluate(40);
     EXPECT_FALSE(autoscaler.FindDecision(sourceId));
     EXPECT_FALSE(autoscaler.FindDecision(consumerId));
