@@ -141,6 +141,7 @@ struct TDynamicTableSettings
     int MaxRowsPerWrite;
 
     NTransactionClient::EAtomicity TransactionAtomicity;
+    bool UseSingleTransaction;
 
     bool FetchFromTablets;
 

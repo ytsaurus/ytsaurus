@@ -225,6 +225,7 @@ public:
         TDynamicTableSettingsPtr dynamicTableSettings,
         TConversionSettingsPtr conversionSettings,
         NNative::IClientPtr client,
+        ITransactionPtr writeTransaction,
         std::function<void()> onFinished,
         const TLogger& logger,
         TCallback<void(const TStatistics&)> statisticsCallback = {})
@@ -238,6 +239,7 @@ public:
         , Path_(std::move(path))
         , DynamicTableSettings_(std::move(dynamicTableSettings))
         , Client_(std::move(client))
+        , WriteTransaction_(std::move(writeTransaction))
     { }
 
     DB::String getName() const override
@@ -249,9 +251,19 @@ private:
     TRichYPath Path_;
     TDynamicTableSettingsPtr DynamicTableSettings_;
     NNative::IClientPtr Client_;
+    const ITransactionPtr WriteTransaction_;
 
     void DoWriteRows(TSharedRange<TUnversionedRow> range) override
     {
+        if (range.Empty()) {
+            return;
+        }
+
+        if (WriteTransaction_) {
+            WriteTransaction_->WriteRows(Path_.GetPath(), NameTable_, std::move(range));
+            return;
+        }
+
         i64 rowCount = range.size();
         int rowsPerWrite = DynamicTableSettings_->MaxRowsPerWrite;
         int writeCount = (rowCount + rowsPerWrite - 1) / rowsPerWrite;
@@ -259,6 +271,7 @@ private:
         for (int writeIndex = 0; writeIndex < writeCount; ++writeIndex) {
             int from = writeIndex * rowCount / writeCount;
             int to = (writeIndex + 1) * rowCount / writeCount;
+            auto rows = range.Slice(from, to);
 
             bool isWritten = false;
             std::vector<TError> errors;
@@ -268,7 +281,7 @@ private:
                     NConcurrency::TDelayedExecutor::WaitForDuration(DynamicTableSettings_->WriteRetryBackoff);
                 }
 
-                auto error = TryWriteRowRange(range.Slice(from, to));
+                auto error = TryWriteRowRange(rows);
                 if (error.IsOK()) {
                     isWritten = true;
                     break;
@@ -370,6 +383,7 @@ DB::SinkToStoragePtr CreateSinkToDynamicTable(
     TDynamicTableSettingsPtr dynamicTableSettings,
     TConversionSettingsPtr conversionSettings,
     NNative::IClientPtr client,
+    ITransactionPtr writeTransaction,
     std::function<void()> onFinished,
     const TLogger& logger,
     TCallback<void(const TStatistics&)> statisticsCallback)
@@ -381,6 +395,7 @@ DB::SinkToStoragePtr CreateSinkToDynamicTable(
         std::move(dynamicTableSettings),
         std::move(conversionSettings),
         std::move(client),
+        std::move(writeTransaction),
         std::move(onFinished),
         logger,
         std::move(statisticsCallback));

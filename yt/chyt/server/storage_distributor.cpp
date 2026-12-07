@@ -1146,8 +1146,17 @@ public:
             THROW_ERROR_EXCEPTION("Overriding dynamic tables is not supported");
         }
 
+        auto* storageContext = queryContext->GetOrRegisterStorageContext(this, context);
+        const auto& dynamicTableSettings = storageContext->Settings->DynamicTable;
+        ITransactionPtr dynamicTableWriteTransaction;
         if (queryContext->QueryKind == EQueryKind::InitialQuery) {
-            queryContext->InitializeQueryWriteTransaction();
+            if (table->Dynamic && dynamicTableSettings->UseSingleTransaction) {
+                THROW_ERROR_EXCEPTION_IF(dynamicTableSettings->TransactionAtomicity != EAtomicity::Full,
+                    "A single write transaction requires full atomicity");
+                dynamicTableWriteTransaction = queryContext->GetOrStartDynamicTableWriteTransaction();
+            } else {
+                queryContext->InitializeQueryWriteTransaction();
+            }
         }
 
         auto dataTypes = ToDataTypes(*Schema_, QueryContext_->SessionSettings->Conversion, /*isReadConversions*/ false);
@@ -1165,7 +1174,6 @@ public:
         // All sinks are created in InterpreterInsertQuery::buildInsertSelectPipeline before using pipe.
         ++queryContext->WriteSinkCount;
 
-        auto* storageContext = queryContext->GetOrRegisterStorageContext(this, context);
         bool throwExceptionOnFinish = storageContext->Settings->Testing->ThrowExceptionInWriterFinish;
 
         // Callback to commit write transaction and invalidate cached object attributes after the query is completed.
@@ -1209,9 +1217,10 @@ public:
                 path,
                 Schema_,
                 dataTypes,
-                QueryContext_->SessionSettings->DynamicTable,
+                dynamicTableSettings,
                 QueryContext_->SessionSettings->Conversion,
                 QueryContext_->Client(),
+                std::move(dynamicTableWriteTransaction),
                 std::move(finalCallback),
                 QueryContext_->Logger,
                 std::move(statisticsCallback));
@@ -1259,6 +1268,9 @@ public:
         }
 
         const auto& table = Tables_.back();
+        if (table->Dynamic && storageContext->Settings->DynamicTable->UseSingleTransaction) {
+            return std::nullopt;
+        }
 
         auto* selectWithUnion = query.select->as<DB::ASTSelectWithUnionQuery>();
         if (selectWithUnion->list_of_selects->children.size() != 1) {

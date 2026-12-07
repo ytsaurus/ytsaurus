@@ -91,6 +91,9 @@ void TDynamicTableSettings::Register(TRegistrar registrar)
     registrar.Parameter("transaction_atomicity", &TThis::TransactionAtomicity)
         .Default(NTransactionClient::EAtomicity::Full);
 
+    registrar.Parameter("use_single_transaction", &TThis::UseSingleTransaction)
+        .Default(false);
+
     registrar.Parameter("fetch_from_tablets", &TThis::FetchFromTablets)
         .Default(false);
 }
