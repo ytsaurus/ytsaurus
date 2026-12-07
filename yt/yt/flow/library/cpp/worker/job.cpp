@@ -40,6 +40,7 @@
 #include <yt/yt/core/actions/bind.h>
 #include <yt/yt/core/actions/cancelable_context.h>
 #include <yt/yt/core/actions/future.h>
+#include <yt/yt/core/actions/invoker_util.h>
 
 #include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/fair_share_thread_pool.h>
@@ -1006,6 +1007,29 @@ TSystemTimestamp TComputationRunContext::GetInputOrderingKey() const
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+//! Creates a deleter that destroys the job on |invoker| instead of the thread that releases the
+//! last reference, since the job destructor may take seconds.
+auto CreateHeavyDeleter(IInvokerPtr invoker)
+{
+    return [invoker = std::move(invoker)] (TJob* job) {
+        // The last reference may be released under the Jobs queue lock, so the callback is first
+        // submitted via #GetFinalizerInvoker(). A stopped pool discards it, and #MakeGuardedCallback()
+        // then destroys the job on the Finalizer.
+        NYT::GetFinalizerInvoker()->Invoke(BIND_NO_PROPAGATE([invoker, job] {
+            auto destroy = BIND_NO_PROPAGATE([job] {
+                NYT::NDetail::DestroyRefCountedImpl(job);
+            });
+            invoker->Invoke(MakeGuardedCallback(destroy, destroy.Via(NYT::GetFinalizerInvoker())));
+        }));
+    };
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 IJobPtr CreateJob(
     TJobContextPtr jobContext,
     TJobStreamLimitUsageStates streamLimitUsageStates,
@@ -1015,7 +1039,8 @@ IJobPtr CreateJob(
     TJobInputProgress inputProgress,
     TWatermarkStatePtr watermarkState)
 {
-    return New<TJob>(
+    return NewWithDeleter<TJob>(
+        CreateHeavyDeleter(jobContext->PoolInvoker),
         std::move(jobContext),
         std::move(streamLimitUsageStates),
         specGeneration,
