@@ -589,7 +589,7 @@ TEST_F(TYTToCHConversionTest, DateTime64Types)
         TComplexTypeFieldDescriptor descriptor(columnSchema);
         auto converter = TYTToCHColumnConverter(descriptor, Settings_, /*isReadConversions*/ false);
         auto dataType = converter.GetDataType();
-        ASSERT_EQ("YtTimestamp", dataType->getName());
+        ASSERT_EQ("DateTime64(6)", dataType->getName());
     }
 }
 

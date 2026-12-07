@@ -30,20 +30,20 @@
 #include <Columns/IColumn.h>
 #include <Common/IntervalKind.h>
 #include <Core/Types.h>
-#include <DataTypes/DataTypeNumberBase.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDate32.h>
-#include <DataTypes/DataTypeInterval.h>
 #include <DataTypes/DataTypeDateTime.h>
+#include <DataTypes/DataTypeInterval.h>
+#include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeNothing.h>
 #include <DataTypes/DataTypeNullable.h>
-#include <DataTypes/DataTypesDecimal.h>
-#include <DataTypes/DataTypesNumber.h>
+#include <DataTypes/DataTypeNumberBase.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeTuple.h>
-#include <DataTypes/DataTypeLowCardinality.h>
+#include <DataTypes/DataTypesDecimal.h>
+#include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/IDataType.h>
 
 #include <library/cpp/iterator/functools.h>
@@ -1434,37 +1434,29 @@ private:
             CASE(String, DB::ColumnString, std::make_shared<DB::DataTypeString>())
             CASE(Utf8, DB::ColumnString,  std::make_shared<DB::DataTypeString>())
             CASE(Void, DB::ColumnNothing,  std::make_shared<DB::DataTypeNothing>())
+            CASE(Timestamp, DB::ColumnDecimal<DB::DateTime64>, std::make_shared<DB::DataTypeDateTime64>(6))
 
-            #define CASE_TZ(caseValueType, TColumn) CASE(caseValueType, TColumn, GetDataType##caseValueType())
-            #define CASE_TZ_NUMERIC(caseValueType) CASE_TZ(caseValueType, DB::ColumnVector<TTzIntegerType<ESimpleLogicalValueType::caseValueType>>)
-            #define CASE_TZ_DECIMAL(caseValueType) CASE_TZ(caseValueType, DB::ColumnDecimal<DB::DateTime64>)
+            #define CASE_TZ_NUMERIC(caseValueType, CHType) CASE(\
+                caseValueType, \
+                DB::ColumnVector<TTzIntegerType<ESimpleLogicalValueType::caseValueType>>, \
+                std::make_shared<DB::DataType##CHType>())
+            #define CASE_TZ_DECIMAL(caseValueType, scale) CASE(\
+                caseValueType, \
+                DB::ColumnDecimal<DB::DateTime64>, \
+                std::make_shared<DB::DataTypeDateTime64>(scale))
 
-            CASE_TZ_NUMERIC(TzDate)
-            CASE_TZ_NUMERIC(TzDatetime)
-            CASE_TZ_DECIMAL(TzTimestamp)
-            CASE_TZ_NUMERIC(TzDate32)
-            CASE_TZ_DECIMAL(TzDatetime64)
-            CASE_TZ_DECIMAL(TzTimestamp64)
+            CASE_TZ_NUMERIC(TzDate, Date)
+            CASE_TZ_NUMERIC(TzDatetime, DateTime)
+            CASE_TZ_DECIMAL(TzTimestamp, 6)
+            CASE_TZ_NUMERIC(TzDate32, Date32)
+            CASE_TZ_DECIMAL(TzDatetime64, 0)
+            CASE_TZ_DECIMAL(TzTimestamp64, 6)
 
             #undef CASE
             #undef CASE_SIMPLE_NUMERIC
             #undef CASE_NUMERIC
-            #undef CASE_TZ
             #undef CASE_TZ_NUMERIC
             #undef CASE_TZ_DECIMAL
-
-            case ESimpleLogicalValueType::Timestamp: {
-                DB::DataTypePtr dataType;
-                if (IsReadConversions_) {
-                    // YT Timestamp logical type as well as YT Timestamp64 must have decimal scale equal to 6
-                    dataType = std::make_shared<DB::DataTypeDateTime64>(6);
-                } else {
-                    dataType = GetDataTypeTimestamp();
-                }
-                converter = std::make_unique<TSimpleValueConverter<ESimpleLogicalValueType::Timestamp, DB::ColumnDecimal<DB::DateTime64>>>(
-                    descriptor, dataType);
-                break;
-            }
 
             case ESimpleLogicalValueType::Json: {
                 ValidateReadOnly(descriptor);
