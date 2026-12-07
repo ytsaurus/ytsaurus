@@ -403,7 +403,7 @@ struct TChunkCacheDynamicConfig
     bool TestDisableOnOutOfDiskSpace;
     bool EnablePendingDownloadsTracker;
     bool EnforceCacheQuota;
-    double DiskSpaceGapRatio;
+    i64 DiskSpaceGapBytes;
 
     REGISTER_YSON_STRUCT(TChunkCacheDynamicConfig);
 
