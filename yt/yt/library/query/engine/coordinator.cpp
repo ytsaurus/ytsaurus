@@ -443,7 +443,12 @@ std::pair<TDataSource, TConstQueryPtr> InferRanges(
                     CanReverseScanForOrderBy(fixedKeyPrefix, orderClause->OrderItems, newQuery->GetKeyColumns(), newQuery->GroupClause);
             };
 
-            if (CanOmitOrderBy(fixedKeyPrefix, orderClause->OrderItems, newQuery->GetKeyColumns())) {
+            if (CanOmitOrderBy(
+                fixedKeyPrefix,
+                orderClause->OrderItems,
+                newQuery->GetKeyColumns(),
+                options.MergeVersionedRows))
+            {
                 YT_TLOG_DEBUG("Omitting ORDER BY clause")
                     .With("FixedKeyPrefix", fixedKeyPrefix);
 
