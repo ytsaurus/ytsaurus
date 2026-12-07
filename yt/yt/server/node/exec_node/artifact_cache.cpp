@@ -101,6 +101,7 @@ using namespace NApi;
 using namespace NFormats;
 using namespace NLogging;
 using namespace NTracing;
+using namespace NProfiling;
 
 using NChunkClient::TDataSliceDescriptor;
 
@@ -498,6 +499,13 @@ public:
             ExecNodeProfiler().WithPrefix("/artifact_cache"))
         , Config_(std::move(config))
         , Bootstrap_(bootstrap)
+        , Profiler_(ExecNodeProfiler().WithPrefix("/artifact_cache"))
+        , ReclamationCounter_(Profiler_.Counter("/reclamation_rate"))
+        , ReclamationSkipCounter_(Profiler_.Counter("/reclamation_skip_rate"))
+        , DownloadRejectionCounter_(Profiler_.Counter("/download_tracker_rejection_rate"))
+        , DownloadRejectionWithReclaimCounter_(Profiler_.Counter(
+            "/download_tracker_rejection_rate_reclaim"))
+        , ChunkLockFailureCounter_(Profiler_.Counter("/chunk_lock_failure_rate"))
         , ArtifactCacheReaderConfig_(New<NDataNode::TArtifactCacheReaderConfig>())
     { }
 
@@ -709,6 +717,13 @@ public:
 private:
     const NDataNode::TDataNodeConfigPtr Config_;
     IBootstrap* const Bootstrap_;
+
+    const TProfiler Profiler_;
+    const TCounter ReclamationCounter_;
+    const TCounter ReclamationSkipCounter_;
+    const TCounter DownloadRejectionCounter_;
+    const TCounter DownloadRejectionWithReclaimCounter_;
+    const TCounter ChunkLockFailureCounter_;
 
     TAtomicIntrusivePtr<NDataNode::TArtifactCacheReaderConfig> ArtifactCacheReaderConfig_;
     NDataNode::TCacheLocationDynamicConfigPtr CacheLocationConfig_;
@@ -1339,6 +1354,10 @@ private:
         if (trackerPresent) {
             return BIND([this, this_ = MakeStrong(this), candidates = std::move(candidates), chunkId, dataSize] () -> TCacheLocationWithGuards {
                 auto attempt = [&] (bool reclaim) -> TCacheLocationWithGuards {
+                    const auto& downloadRejectionCounter = reclaim
+                        ? DownloadRejectionWithReclaimCounter_
+                        : DownloadRejectionCounter_;
+
                     for (const auto& candidate : candidates) {
                         const auto& location = candidate.Location;
                         if (!location->IsEnabled()) {
@@ -1359,6 +1378,7 @@ private:
                                         .With("UsedSpace", usedSpace)
                                         .With("RemainingSpace", remainingSpace)
                                         .With("DataSize", dataSize);
+                                    ReclamationSkipCounter_.Increment();
                                     continue;
                                 }
 
@@ -1390,6 +1410,7 @@ private:
                             if (result.ValueOrCrash()) {
                                 modification.emplace(std::move(*result.ValueOrCrash()));
                             } else {
+                                downloadRejectionCounter.Increment();
                                 continue;
                             }
                         }
@@ -1401,6 +1422,7 @@ private:
                                 .PendingModification = std::move(modification),
                             };
                         }
+                        ChunkLockFailureCounter_.Increment();
                     }
                     return {};
                 };
@@ -1411,6 +1433,7 @@ private:
 
                 YT_TLOG_INFO("Failed to acquire chunk location; will try again after reclaiming space")
                     .With("ChunkId", chunkId);
+                ReclamationCounter_.Increment();
 
                 return attempt(/*reclaim*/ true);
             })
@@ -1426,6 +1449,7 @@ private:
                     .LockedChunkGuard = std::move(guard),
                 });
             }
+            ChunkLockFailureCounter_.Increment();
         }
 
         return MakeFuture(TCacheLocationWithGuards{});

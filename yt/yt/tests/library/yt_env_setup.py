@@ -1472,6 +1472,8 @@ class YTEnvSetup(object):
             yt_commands.print_debug("Resend full job info is enabled")
             config["%true"]["exec_node"]["controller_agent_connector"]["resend_full_job_info"] = True
 
+        config["%true"]["exec_node"].setdefault("chunk_cache", {})["disk_space_gap_bytes"] = 0
+
         cls._apply_effective_config_patch(config, "DELTA_DYNAMIC_NODE_CONFIG", cluster_index)
 
         if cls._is_ground_cluster(cluster_index):
