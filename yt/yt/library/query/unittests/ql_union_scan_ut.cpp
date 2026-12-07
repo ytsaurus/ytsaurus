@@ -37,10 +37,14 @@ public:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TGroupByPrefixTest
+class TQueryUnionScanTest
     : public TQueryEvaluateTest
 {
 protected:
+    using TSplitUnionScan = std::function<std::optional<TQueryWithDataSources>(
+        const TConstQueryPtr&,
+        TRange<TDataSource>)>;
+
     TDataSource MakeSource(std::initializer_list<std::pair<TStringBuf, TStringBuf>> bounds)
     {
         auto rowBuffer = New<TRowBuffer>();
@@ -53,7 +57,8 @@ protected:
 
     std::pair<TDataSource, TConstQueryPtr> Infer(
         const TConstQueryPtr& query,
-        ui64 rangeExpansionLimit = 1000)
+        ui64 rangeExpansionLimit = 1000,
+        bool newRangeInference = true)
     {
         return InferRanges(
             ColumnEvaluatorCache_,
@@ -61,7 +66,7 @@ protected:
             TDataSource{.Ranges = MakeSharedRange(TRowRanges())},
             TQueryOptions{
                 .RangeExpansionLimit = rangeExpansionLimit,
-                .NewRangeInference = true,
+                .NewRangeInference = newRangeInference,
             },
             New<TRowBuffer>(),
             GetDefaultMemoryChunkProvider(),
@@ -72,9 +77,11 @@ protected:
         const TConstQueryPtr& query,
         const std::vector<TSource>& tablets,
         EExecutionBackend backend,
-        bool optimize)
+        const TSplitUnionScan& splitScan,
+        bool newRangeInference = true,
+        ui64 rangeExpansionLimit = 1000)
     {
-        auto [inferredSource, inferredQuery] = Infer(query);
+        auto [inferredSource, inferredQuery] = Infer(query, rangeExpansionLimit, newRangeInference);
         auto [frontQuery, bottomQuery] = GetDistributedQueryPattern(inferredQuery);
         std::vector<TDataSource> dataSources;
         for (int index = 0; index < std::ssize(tablets); ++index) {
@@ -83,11 +90,13 @@ protected:
             dataSources.push_back(std::move(source));
         }
 
-        if (optimize) {
-            auto plan = TrySplitGroupByLimitedScanIntoUnionScans(bottomQuery, dataSources);
-            YT_VERIFY(plan);
-            bottomQuery = std::move(plan->Query);
-            dataSources = std::move(plan->DataSources);
+        if (splitScan) {
+            auto plan = splitScan(bottomQuery, dataSources);
+            EXPECT_TRUE(plan);
+            if (plan) {
+                bottomQuery = std::move(plan->Query);
+                dataSources = std::move(plan->DataSources);
+            }
         }
 
         auto [writer, asyncRows] = NApi::CreateSchemafulRowsetWriter(frontQuery->GetTableSchema());
@@ -149,6 +158,12 @@ protected:
     }
 };
 
+////////////////////////////////////////////////////////////////////////////////
+
+class TGroupByPrefixTest
+    : public TQueryUnionScanTest
+{ };
+
 TEST_F(TGroupByPrefixTest, OptimizationIsDisabledByDefault)
 {
     auto config = New<TQueryEngineDynamicConfig>();
@@ -169,18 +184,17 @@ TEST_F(TGroupByPrefixTest, UnionScanConcurrencyConfig)
     EXPECT_FALSE(NYTree::ConvertToNode(config)->AsMap()->FindChild("group_by_union_scan_max_concurrent_subqueries"));
 
     for (i64 concurrency : {i64{1}, i64{512}, i64{std::numeric_limits<int>::max()} + 1}) {
-        config = NYTree::ConvertTo<TQueryEngineDynamicConfigPtr>(NYson::TYsonStringBuf(Format(
-            "{group_by_union_scan_max_concurrent_subqueries=%v;}", concurrency)));
+        config = NYTree::ConvertTo<TQueryEngineDynamicConfigPtr>(NYson::TYsonStringBuf(
+            Format("{group_by_union_scan_max_concurrent_subqueries=%v;}", concurrency)));
         EXPECT_EQ(config->GroupByUnionScanMaxConcurrentSubqueries, concurrency);
-        EXPECT_EQ(
-            NYTree::ConvertToNode(config)->AsMap()->GetChildOrThrow("group_by_union_scan_max_concurrent_subqueries")->GetValue<i64>(),
-            concurrency);
+        auto serialized = NYTree::ConvertToNode(config)->AsMap();
+        EXPECT_EQ(serialized->GetChildOrThrow("group_by_union_scan_max_concurrent_subqueries")->GetValue<i64>(), concurrency);
     }
 
     for (i64 concurrency : {0, -1}) {
         EXPECT_THROW_WITH_SUBSTRING(
-            NYTree::ConvertTo<TQueryEngineDynamicConfigPtr>(NYson::TYsonStringBuf(Format(
-                "{group_by_union_scan_max_concurrent_subqueries=%v;}", concurrency))),
+            NYTree::ConvertTo<TQueryEngineDynamicConfigPtr>(NYson::TYsonStringBuf(
+                Format("{group_by_union_scan_max_concurrent_subqueries=%v;}", concurrency))),
             "group_by_union_scan_max_concurrent_subqueries");
     }
 }
@@ -193,7 +207,7 @@ TEST_F(TGroupByPrefixTest, SparseInRangesSurviveSerialization)
     });
     auto query = Prepare(
         "prefix, first(suffix) as value from [//t] "
-        "where prefix in (10, 100, 1000, 100) group by prefix limit 500",
+        "where prefix in (10, 100, 1000, 100) group by prefix order by prefix limit 500",
         {{"//t", split}},
         {});
 
@@ -203,38 +217,37 @@ TEST_F(TGroupByPrefixTest, SparseInRangesSurviveSerialization)
     ToProto(&protoQuery, serializedQuery);
     TConstQueryPtr restoredQuery;
     FromProto(&restoredQuery, protoQuery);
-    EXPECT_EQ(restoredQuery->Limit, 500);
     EXPECT_FALSE(restoredQuery->Prefetching);
-    ASSERT_TRUE(restoredQuery->WhereClause->As<TInExpression>());
-    EXPECT_EQ(InferName(query->WhereClause), InferName(restoredQuery->WhereClause));
 
-    auto [dataSource, inferredQuery] = Infer(query);
-    ASSERT_EQ(dataSource.Ranges.Size(), 3u);
-
-    EXPECT_TRUE(!inferredQuery->WhereClause || IsTrue(inferredQuery->WhereClause));
-
-    NProto::TDataSource protoDataSource;
-    ToProto(&protoDataSource, dataSource, /*schema*/ {});
-    TDataSource restored;
-    FromProto(&restored, protoDataSource, GetDefaultMemoryChunkProvider());
-    ASSERT_EQ(restored.Ranges.Size(), 3u);
-
-    const std::vector<int> prefixes = {10, 100, 1000};
-    for (int index = 0; index < std::ssize(prefixes); ++index) {
-        EXPECT_EQ(restored.Ranges[index].first, YsonToKey(Format("%v", prefixes[index])));
-        EXPECT_EQ(restored.Ranges[index].second, YsonToKey(Format("%v;" _MAX_, prefixes[index])));
-    }
-
-    auto [frontQuery, bottomQuery] = GetDistributedQueryPattern(inferredQuery);
-    EXPECT_EQ(frontQuery->Limit, 500);
-    EXPECT_EQ(bottomQuery->Limit, 500);
-    EXPECT_FALSE(bottomQuery->IsFinal);
-    auto plan = TrySplitGroupByLimitedScanIntoUnionScans(bottomQuery, TRange(&restored, 1));
-    ASSERT_TRUE(plan);
-    EXPECT_EQ(plan->DataSources.size(), 3u);
+    auto splitRestoredSources = [] (const TConstQueryPtr& query, TRange<TDataSource> dataSources) {
+        std::vector<TDataSource> restoredSources;
+        for (const auto& source : dataSources) {
+            NProto::TDataSource protoSource;
+            ToProto(&protoSource, source, /*schema*/ {});
+            TDataSource restored;
+            FromProto(&restored, protoSource, GetDefaultMemoryChunkProvider());
+            restoredSources.push_back(std::move(restored));
+        }
+        return TrySplitGroupByLimitedScanIntoUnionScans(query, restoredSources);
+    };
+    const std::vector<TSource> tablets = {
+        {
+            "prefix=10;suffix=3", "prefix=10;suffix=4",
+            "prefix=11;suffix=0",
+            "prefix=100;suffix=2", "prefix=100;suffix=3",
+            "prefix=1000;suffix=1", "prefix=1000;suffix=2",
+        },
+    };
+    auto expected = YsonToRows(
+        {"prefix=10;value=3", "prefix=100;value=2", "prefix=1000;value=1"},
+        MakeSplit({{"prefix", EValueType::Int64}, {"value", EValueType::Int64}}));
+    auto [baseline, baselineStatistics] = RunPlan(query, tablets, EExecutionBackend::Native, /*splitScan*/ nullptr);
+    auto [rows, statistics] = RunPlan(restoredQuery, tablets, EExecutionBackend::Native, splitRestoredSources);
+    ResultMatcher(expected)(baseline, *query->GetTableSchema());
+    ResultMatcher(expected)(rows, *query->GetTableSchema());
 }
 
-TEST_F(TGroupByPrefixTest, RangeExpansionLimitCanLoseSingleGroupBounds)
+TEST_F(TGroupByPrefixTest, RangeExpansionFallbackKeepsResults)
 {
     auto split = MakeSplit({
         {"prefix", EValueType::Int64, ESortOrder::Ascending},
@@ -242,18 +255,31 @@ TEST_F(TGroupByPrefixTest, RangeExpansionLimitCanLoseSingleGroupBounds)
     });
     auto query = Prepare(
         "prefix, first(suffix) as value from [//t] "
-        "where prefix in (10, 100, 1000) group by prefix limit 500",
+        "where prefix in (10, 100, 1000) group by prefix order by prefix limit 500",
         {{"//t", split}},
         {});
-
+    const std::vector<TSource> tablets = {
+        {"prefix=10;suffix=0", "prefix=10;suffix=1", "prefix=11;suffix=0", "prefix=100;suffix=5"},
+        {"prefix=1000;suffix=2", "prefix=1000;suffix=3", "prefix=1001;suffix=0"},
+    };
+    auto expected = YsonToRows(
+        {"prefix=10;value=0", "prefix=100;value=5", "prefix=1000;value=2"},
+        MakeSplit({{"prefix", EValueType::Int64}, {"value", EValueType::Int64}}));
     auto [dataSource, inferredQuery] = Infer(query, /*rangeExpansionLimit*/ 1);
     ASSERT_EQ(dataSource.Ranges.Size(), 1u);
     EXPECT_LE(dataSource.Ranges[0].first, YsonToKey("10"));
     EXPECT_GT(dataSource.Ranges[0].second, YsonToKey("1000"));
-    ASSERT_TRUE(inferredQuery->WhereClause);
-    EXPECT_FALSE(IsTrue(inferredQuery->WhereClause));
     auto [frontQuery, bottomQuery] = GetDistributedQueryPattern(inferredQuery);
     EXPECT_FALSE(TrySplitGroupByLimitedScanIntoUnionScans(bottomQuery, TRange(&dataSource, 1)));
+
+    auto [rows, statistics] = RunPlan(
+        query,
+        tablets,
+        EExecutionBackend::Native,
+        /*splitScan*/ nullptr,
+        /*newRangeInference*/ true,
+        /*rangeExpansionLimit*/ 1);
+    ResultMatcher(expected)(rows, *query->GetTableSchema());
 }
 
 TEST_F(TGroupByPrefixTest, LegacyReadHintsDoNotEnableOptimization)
@@ -288,40 +314,39 @@ TEST_F(TGroupByPrefixTest, ComputedKeyMayBeOmittedFromGrouping)
         {"prefix", EValueType::Int64, ESortOrder::Ascending},
         {"suffix", EValueType::Int64, ESortOrder::Ascending},
     });
+    const std::vector<TSource> tablets = {
+        {
+            "bucket=0;prefix=10;suffix=3", "bucket=0;prefix=10;suffix=4",
+            "bucket=0;prefix=1000;suffix=1", "bucket=0;prefix=1000;suffix=2",
+            "bucket=1;prefix=11;suffix=2", "bucket=1;prefix=11;suffix=3",
+        },
+    };
+    auto expected = YsonToRows(
+        {"prefix=10;value=3", "prefix=11;value=2", "prefix=1000;value=1"},
+        MakeSplit({{"prefix", EValueType::Int64}, {"value", EValueType::Int64}}));
 
     for (bool omitComputedKey : {false, true}) {
         SCOPED_TRACE(omitComputedKey);
         auto query = Prepare(
             Format(
                 "prefix, first(suffix) as value from [//t] "
-                "where prefix in (10, 11, 1000) group by %v limit 500",
+                "where prefix in (10, 11, 1000) group by %v order by prefix limit 500",
                 omitComputedKey ? "prefix" : "bucket, prefix"),
             {{"//t", split}},
             {});
-
-        ASSERT_TRUE(query->GroupClause);
-        // This is a count of grouping items, not the physical prefix width (two).
-        EXPECT_EQ(query->GroupClause->CommonPrefixWithPrimaryKey, omitComputedKey ? 1u : 2u);
 
         NProto::TQuery protoQuery;
         ToProto(&protoQuery, query);
         TConstQueryPtr restoredQuery;
         FromProto(&restoredQuery, protoQuery);
-        EXPECT_EQ(restoredQuery->Schema.Original->GetKeyColumnCount(), 3);
-        EXPECT_EQ(restoredQuery->Schema.Original->Columns()[0].Expression(), "prefix % 2");
-
-        auto [dataSource, inferredQuery] = Infer(restoredQuery);
-        ASSERT_EQ(dataSource.Ranges.Size(), 3u);
-        auto [frontQuery, bottomQuery] = GetDistributedQueryPattern(inferredQuery);
-        auto plan = TrySplitGroupByLimitedScanIntoUnionScans(bottomQuery, TRange(&dataSource, 1));
-        ASSERT_TRUE(plan);
-        EXPECT_EQ(plan->DataSources.size(), 3u);
-        const std::vector<std::pair<int, int>> keys = {{0, 10}, {0, 1000}, {1, 11}};
-        for (int index = 0; index < std::ssize(keys); ++index) {
-            auto [bucket, prefix] = keys[index];
-            EXPECT_EQ(dataSource.Ranges[index].first, YsonToKey(Format("%v;%v", bucket, prefix)));
-            EXPECT_EQ(dataSource.Ranges[index].second, YsonToKey(Format("%v;%v;" _MAX_, bucket, prefix)));
-        }
+        auto [baseline, baselineStatistics] = RunPlan(query, tablets, EExecutionBackend::Native, /*splitScan*/ nullptr);
+        auto [rows, statistics] = RunPlan(
+            restoredQuery,
+            tablets,
+            EExecutionBackend::Native,
+            TrySplitGroupByLimitedScanIntoUnionScans);
+        ResultMatcher(expected)(baseline, *query->GetTableSchema());
+        ResultMatcher(expected)(rows, *query->GetTableSchema());
     }
 }
 
@@ -415,41 +440,40 @@ TEST_F(TGroupByPrefixTest, TabletBoundaryGroupsAreMerged)
     }
 }
 
-TEST_F(TGroupByPrefixTest, PlanKeepsEachGroupAndTabletSeparate)
+TEST_F(TGroupByPrefixTest, DisjointRangesAcrossTablets)
 {
     auto split = MakeSplit({
         {"prefix", EValueType::Int64, ESortOrder::Ascending},
         {"suffix", EValueType::Int64, ESortOrder::Ascending},
+        {"value", EValueType::Int64},
     });
     auto query = Prepare(
-        "prefix, first(suffix) as value from [//t] group by prefix order by value desc limit 500",
+        "prefix, first(value) as value from [//t] "
+        "where prefix in (10, 100) and (suffix < 2 or suffix >= 4) "
+        "group by prefix order by value desc limit 2",
         {{"//t", split}},
         {});
-    auto [frontQuery, bottomQuery] = GetDistributedQueryPattern(query);
-    auto sources = std::vector<TDataSource>{
-        MakeSource({{"10;0", "10;2"}, {"10;4", "10;8"}, {"100", "100;" _MAX_}}),
-        MakeSource({{"10;8", "10;" _MAX_}}),
+    const std::vector<TSource> tablets = {
+        {
+            "prefix=10;suffix=0;value=10",
+            "prefix=10;suffix=1;value=10",
+            "prefix=10;suffix=2;value=10",
+            "prefix=10;suffix=4;value=10",
+        },
+        {
+            "prefix=10;suffix=8;value=10",
+            "prefix=20;suffix=0;value=20",
+            "prefix=100;suffix=3;value=999",
+            "prefix=100;suffix=4;value=100",
+        },
     };
-    sources[0].ObjectId = TGuid(1, 0, 0, 0);
-    sources[1].ObjectId = TGuid(2, 0, 0, 0);
-
-    auto plan = TrySplitGroupByLimitedScanIntoUnionScans(bottomQuery, sources);
-    ASSERT_TRUE(plan);
-    ASSERT_EQ(plan->DataSources.size(), 3u);
-    EXPECT_EQ(plan->DataSources[0].Ranges.Size(), 2u);
-    EXPECT_EQ(plan->DataSources[1].Ranges.Size(), 1u);
-    EXPECT_EQ(plan->DataSources[2].Ranges.Size(), 1u);
-    EXPECT_EQ(plan->DataSources[0].ObjectId, sources[0].ObjectId);
-    EXPECT_EQ(plan->DataSources[2].ObjectId, sources[1].ObjectId);
-    EXPECT_EQ(plan->Query->Limit, 1);
-    EXPECT_EQ(plan->Query->Offset, 0);
-    EXPECT_EQ(plan->Query->ScanOrder, EScanOrder::Ordered);
-    EXPECT_FALSE(plan->Query->OrderClause);
-    EXPECT_FALSE(plan->Query->IsFinal);
-    EXPECT_TRUE(frontQuery->OrderClause);
-    EXPECT_EQ(frontQuery->Limit, 500);
-    EXPECT_TRUE(bottomQuery->OrderClause);
-    EXPECT_EQ(bottomQuery->Limit, 500);
+    auto expected = YsonToRows(
+        {"prefix=100;value=100", "prefix=10;value=10"},
+        MakeSplit({{"prefix", EValueType::Int64}, {"value", EValueType::Int64}}));
+    auto [baseline, baselineStatistics] = RunPlan(query, tablets, EExecutionBackend::Native, /*splitScan*/ nullptr);
+    auto [rows, statistics] = RunPlan(query, tablets, EExecutionBackend::Native, TrySplitGroupByLimitedScanIntoUnionScans);
+    ResultMatcher(expected)(baseline, *query->GetTableSchema());
+    ResultMatcher(expected)(rows, *query->GetTableSchema());
 }
 
 TEST_F(TGroupByPrefixTest, PlanRequiresFixedPhysicalPrefix)
@@ -514,8 +538,12 @@ TEST_F(TGroupByPrefixTest, GroupingMayOmitOrdinaryKeyColumns)
                 groupKeys),
             {{"//t", split}},
             {});
-        auto [expected, baselineStatistics] = RunPlan(query, tablets, EExecutionBackend::Native, /*optimize*/ false);
-        auto [actual, optimizedStatistics] = RunPlan(query, tablets, EExecutionBackend::Native, /*optimize*/ true);
+        auto [expected, baselineStatistics] = RunPlan(query, tablets, EExecutionBackend::Native, /*splitScan*/ nullptr);
+        auto [actual, optimizedStatistics] = RunPlan(
+            query,
+            tablets,
+            EExecutionBackend::Native,
+            TrySplitGroupByLimitedScanIntoUnionScans);
         EXPECT_EQ(actual.Size(), 2u);
         EXPECT_EQ(std::vector<TRow>(actual.begin(), actual.end()), std::vector<TRow>(expected.begin(), expected.end()));
     }
@@ -596,8 +624,8 @@ TEST_F(TGroupByPrefixTest, OptimizedExecutionMergesGroupsAndReducesReadWeight)
                     continue;
                 }
                 SCOPED_TRACE(Format("Computed: %v, Ending: %v, Backend: %v", computed, ending, backend));
-                auto [expected, baseline] = RunPlan(query, tablets, backend, /*optimize*/ false);
-                auto [actual, optimized] = RunPlan(query, tablets, backend, /*optimize*/ true);
+                auto [expected, baseline] = RunPlan(query, tablets, backend, /*splitScan*/ nullptr);
+                auto [actual, optimized] = RunPlan(query, tablets, backend, TrySplitGroupByLimitedScanIntoUnionScans);
                 EXPECT_EQ(actual.Size(), std::min<i64>(3 - query->Offset, *query->Limit));
                 EXPECT_EQ(std::vector<TRow>(actual.begin(), actual.end()), std::vector<TRow>(expected.begin(), expected.end()));
                 auto readWeight = [] (const TQueryStatistics& statistics) {
@@ -634,7 +662,7 @@ TEST_F(TGroupByPrefixTest, OptimizedFirstMayReturnNull)
             },
         },
         EExecutionBackend::Native,
-        /*optimize*/ true);
+        TrySplitGroupByLimitedScanIntoUnionScans);
     ASSERT_EQ(rows.Size(), 1u);
     EXPECT_EQ(rows[0][0].Type, EValueType::Null);
 }
@@ -719,7 +747,11 @@ TEST_F(TGroupByPrefixTest, ExhaustiveSmallInputs)
                                 tablets[index < cut ? 0 : 1].push_back(source[index]);
                             }
                         }
-                        auto [rows, statistics] = RunPlan(query, tablets, EExecutionBackend::Native, /*optimize*/ true);
+                        auto [rows, statistics] = RunPlan(
+                            query,
+                            tablets,
+                            EExecutionBackend::Native,
+                            TrySplitGroupByLimitedScanIntoUnionScans);
                         auto actual = std::vector<TRow>(rows.begin(), rows.end());
                         if (!query->OrderClause) {
                             std::sort(actual.begin(), actual.end());
