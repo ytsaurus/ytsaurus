@@ -58,6 +58,71 @@ class TestMasterTransactionsWithoutInvariantChecking(YTEnvSetup):
         assert not exists(f"#{tx1}")
 
 
+##################################################################
+
+
+class TestMasterTransactionTypeValidation(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 3
+    NUM_NODES = 0
+
+    @authors("h0pless")
+    @pytest.mark.parametrize("parent_is_cypress", [False, True])
+    @pytest.mark.parametrize("nested_parent", [False, True])
+    def test_cross_type_transaction_nesting(self, parent_is_cypress, nested_parent):
+        root_tx = start_transaction(start_cypress_transaction=parent_is_cypress)
+        parent_tx = root_tx
+        if nested_parent:
+            parent_tx = start_transaction(tx=root_tx, start_cypress_transaction=parent_is_cypress)
+
+        assert get(f"#{parent_tx}/@cypress_transaction") == parent_is_cypress
+
+        if parent_is_cypress:
+            message = "Cannot create a system transaction nested inside of non-system parent"
+        elif self.ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA:
+            message = "System transactions cannot be parent for Cypress ones"
+        else:
+            message = "Cannot create a non-system transaction nested inside of system parent"
+
+        with raises_yt_error(message):
+            start_transaction(tx=parent_tx, start_cypress_transaction=not parent_is_cypress)
+
+        child_tx = start_transaction(tx=parent_tx, start_cypress_transaction=parent_is_cypress)
+        assert get(f"#{child_tx}/@cypress_transaction") == parent_is_cypress
+        assert get(f"#{child_tx}/@parent_id") == parent_tx
+
+
+##################################################################
+
+
+class TestMasterTransactionTypeValidationMirroredTx(TestMasterTransactionTypeValidation):
+    USE_SEQUOIA = True
+    ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
+    NUM_SECONDARY_MASTER_CELLS = 2
+
+    MASTER_CELL_DESCRIPTORS = {
+        "10": {"roles": ["cypress_node_host"]},
+        "11": {"roles": ["cypress_node_host", "sequoia_node_host"]},
+        "12": {"roles": ["chunk_host"]},
+    }
+
+    @authors("h0pless")
+    @pytest.mark.parametrize("nested_prerequisite", [False, True])
+    def test_system_transaction_as_cypress_prerequisite(self, nested_prerequisite):
+        root_tx = start_transaction(start_cypress_transaction=False)
+        prerequisite_tx = root_tx
+        if nested_prerequisite:
+            prerequisite_tx = start_transaction(tx=root_tx, start_cypress_transaction=False)
+
+        with raises_yt_error("System transactions cannot be prerequisites for Cypress ones"):
+            start_transaction(
+                start_cypress_transaction=True,
+                prerequisite_transaction_ids=[prerequisite_tx])
+
+
+##################################################################
+
+
 class TestMasterTransactions(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
     NUM_MASTERS = 3
