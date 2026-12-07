@@ -21,6 +21,8 @@ struct IVolume
     virtual const TVolumeId& GetId() const = 0;
     //! Get absolute path to volume mount point.
     virtual const std::string& GetPath() const = 0;
+    //! Get mount paths of this volume and its owned backing volumes.
+    virtual std::vector<std::string> GetMountPaths() const = 0;
     //! Link volume mount point to target.
     virtual TFuture<void> Link(
         TGuid tag,

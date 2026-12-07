@@ -95,6 +95,8 @@ void SetNodeInfoToRequest(
 const TAbsoluteNormalizedPath& GetVolumeMountPathByVolumeId(const std::string& volumeId, const std::vector<TVolumeMountPtr>& volumeMounts);
 const TVolumeResultPtr& GetNonRootVolumeResultByVolumeId(const std::string& volumeId, const std::vector<TVolumeResultPtr>& volumes);
 
+std::optional<i64> ComputeTotalDiskSpaceLimit(const TUserSandboxOptions& sandboxOptions);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void FromProto(TSandboxNbdRootVolumeSpec* nbd, const NScheduler::NProto::TNbdDiskRequest& protoNbd);

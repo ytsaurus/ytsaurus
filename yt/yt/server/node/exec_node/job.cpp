@@ -3788,6 +3788,7 @@ TUserSandboxOptions TJob::BuildUserSandboxOptions()
     options.InodeLimit = FSSecretary_->GetSandboxInodeLimit();
 
     options.RootVolumeParams = FSSecretary_->GetRootVolumeParams();
+    options.NonRootVolumeParams = FSSecretary_->GetNonRootVolumeParams();
 
     options.VirtualSandboxOptions = FSSecretary_->GetVirtualSandboxOptions();
 

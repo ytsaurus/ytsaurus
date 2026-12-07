@@ -41,6 +41,11 @@ const std::string& TPortoVolumeBase::GetPath() const
     return VolumeMeta_.MountPath;
 }
 
+std::vector<std::string> TPortoVolumeBase::GetMountPaths() const
+{
+    return {GetPath()};
+}
+
 TFuture<void> TPortoVolumeBase::Link(
     TGuid tag,
     const std::string& target)
@@ -427,6 +432,13 @@ TOverlayVolume::TOverlayVolume(
 TOverlayVolume::~TOverlayVolume()
 {
     YT_UNUSED_FUTURE(Remove());
+}
+
+std::vector<std::string> TOverlayVolume::GetMountPaths() const
+{
+    auto paths = VolumeForUpperLayer_ ? VolumeForUpperLayer_->GetMountPaths() : std::vector<std::string>{};
+    paths.push_back(GetPath());
+    return paths;
 }
 
 TFuture<void> TOverlayVolume::DoRemove(

@@ -3,6 +3,7 @@
 #include "environment/common/job_filesystem.h"
 
 #include "bootstrap.h"
+#include "helpers.h"
 #include "job_directory_manager.h"
 #include "job_environment.h"
 #include "private.h"
@@ -1250,10 +1251,6 @@ void TSlotLocation::UpdateDiskResources()
 
     YT_TLOG_DEBUG("Updating disk resources");
 
-    auto getEffectiveDiskSpaceLimit = [] (const TUserSandboxOptions& sandboxOptions) {
-        return sandboxOptions.RootVolumeParams ? sandboxOptions.RootVolumeParams->Size : sandboxOptions.DiskSpaceLimit;
-    };
-
     try {
         auto locationStatistics = GetDiskSpaceStatistics(Config_->Path);
         i64 diskLimit = locationStatistics.TotalSpace;
@@ -1304,7 +1301,7 @@ void TSlotLocation::UpdateDiskResources()
                 return;
             }
 
-            std::optional<i64> diskSpaceLimit = getEffectiveDiskSpaceLimit(sandboxOptions);
+            auto diskSpaceLimit = ComputeTotalDiskSpaceLimit(sandboxOptions);
 
             diskStatisticsPerSlot.insert(std::pair(
                 slotIndex,
@@ -1354,12 +1351,8 @@ void TSlotLocation::UpdateDiskResources()
             for (auto& [slotIndex, reservedDiskSpace] : ReservedDiskSpacePerSlot_) {
                 auto it = sandboxOptionsPerSlot.find(slotIndex);
                 if (it != sandboxOptionsPerSlot.end()) {
-                    const auto& sandboxOptions = it->second;
-                    std::optional<i64> diskSpaceLimit = getEffectiveDiskSpaceLimit(sandboxOptions);
-                    if (!diskSpaceLimit) {
-                        reservedDiskSpace = GetOrCrash(diskStatisticsPerSlot, slotIndex).Usage;
-                    }
-                    // Otherwise reserved disk space is same as disk space limit of slot.
+                    const auto& diskStatistics = GetOrCrash(diskStatisticsPerSlot, slotIndex);
+                    reservedDiskSpace = diskStatistics.Limit.value_or(diskStatistics.Usage);
                 } else {
                     diskUsage += reservedDiskSpace;
                 }
@@ -1602,9 +1595,9 @@ TRootDirectoryConfigPtr TSlotLocation::CreateDefaultRootDirectoryConfig(
         /*removeIfExists*/ false));
 
     // Create directory that porto uses to create volumes and import layers inside container.
-    // Do not remove it during slot root directory rebuild: reusable root volumes may be
-    // stored there for the whole allocation lifetime. User-imported Porto resources are
-    // cleaned explicitly before regular volume removal.
+    // Do not remove it during slot root directory rebuild: reusable root and non-root
+    // volumes may be stored there for the whole allocation lifetime. User-imported Porto
+    // resources are cleaned explicitly before regular volume removal.
     config->Directories.push_back(getDirectory(
         GetSandboxPath(slotIndex, ESandboxKind::PortoPlace),
         uid,
