@@ -33,6 +33,8 @@
 #include <yt/yt/ytlib/cell_master_client/cell_directory_synchronizer.h>
 
 #include <yt/yt/ytlib/api/native/connection.h>
+
+#include <yt/yt/ytlib/chaos_client/config.h>
 #include <yt/yt/ytlib/api/native/helpers.h>
 
 #include <yt/yt/ytlib/hive/cluster_directory_synchronizer.h>
@@ -145,7 +147,7 @@ private:
     TDynamicConfigManagerPtr DynamicConfigManager_;
 
     TChaosCachePtr ChaosCache_;
-    NRpc::IServicePtr ChaosCacheService_;
+    IChaosCacheServicePtr ChaosCacheService_;
 
     void DoRun()
     {
@@ -233,6 +235,7 @@ private:
             RootClient_,
             ChaosCache_,
             NativeAuthenticator_,
+            ChaosCacheProfiler().WithPrefix("/chaos_cache"),
             Logger());
 
         RpcServer_->RegisterService(ChaosCacheService_);
@@ -259,6 +262,10 @@ private:
     {
         TSingletonManager::Reconfigure(newConfig);
         ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
+
+        ChaosCacheService_->Reconfigure(
+            GetConfig()->ChaosCache->ChaosLeasePingsBatcher->ApplyDynamic(
+                newConfig->ChaosCache->ChaosLeasePingsBatcher));
     }
 };
 

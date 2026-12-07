@@ -23,6 +23,7 @@ TTestChaosNodeService::TTestChaosNodeService(
         std::move(logger))
 {
     RegisterMethod(RPC_SERVICE_METHOD_DESC(WatchChaosLease));
+    RegisterMethod(RPC_SERVICE_METHOD_DESC(PingMultipleChaosLeases));
 }
 
 int TTestChaosNodeService::GetPendingChaosLeaseWatchCount() const
@@ -118,6 +119,64 @@ void TTestChaosNodeService::ReplyAllChaosLeaseWatchesDeleted()
     }
 }
 
+TFuture<void> TTestChaosNodeService::GetChaosLeasePingBatchReceivedFuture() const
+{
+    auto guard = Guard(Lock_);
+    return PendingChaosLeasePingBatches_.empty()
+        ? ChaosLeasePingBatchReceivedPromise_.ToFuture()
+        : OKFuture;
+}
+
+std::vector<std::pair<TChaosLeaseId, bool>> TTestChaosNodeService::GetPendingChaosLeasePingBatch() const
+{
+    auto guard = Guard(Lock_);
+    YT_VERIFY(PendingChaosLeasePingBatches_.size() == 1);
+
+    std::vector<std::pair<TChaosLeaseId, bool>> result;
+    for (const auto& subrequest : PendingChaosLeasePingBatches_.front()->Request().subrequests()) {
+        result.emplace_back(
+            FromProto<TChaosLeaseId>(subrequest.chaos_lease_id()),
+            subrequest.ping_ancestors());
+    }
+    return result;
+}
+
+void TTestChaosNodeService::ReplyChaosLeasePingBatch(const THashMap<TChaosLeaseId, TError>& errors)
+{
+    TPingBatchContextPtr context;
+    {
+        auto guard = Guard(Lock_);
+        YT_VERIFY(PendingChaosLeasePingBatches_.size() == 1);
+        context = std::move(PendingChaosLeasePingBatches_.back());
+        PendingChaosLeasePingBatches_.pop_back();
+        ChaosLeasePingBatchReceivedPromise_ = NewPromise<void>();
+    }
+
+    for (const auto& subrequest : context->Request().subrequests()) {
+        auto chaosLeaseId = FromProto<TChaosLeaseId>(subrequest.chaos_lease_id());
+        auto* subresponse = context->Response().add_subresponses();
+        ToProto(subresponse->mutable_chaos_lease_id(), chaosLeaseId);
+        if (auto it = errors.find(chaosLeaseId); it != errors.end() && !it->second.IsOK()) {
+            ToProto(subresponse->mutable_error(), it->second);
+        }
+    }
+    context->Reply();
+}
+
+void TTestChaosNodeService::ReplyAllChaosLeasePingBatches(const TError& error)
+{
+    std::vector<TPingBatchContextPtr> contexts;
+    {
+        auto guard = Guard(Lock_);
+        contexts.swap(PendingChaosLeasePingBatches_);
+        ChaosLeasePingBatchReceivedPromise_ = NewPromise<void>();
+    }
+
+    for (const auto& context : contexts) {
+        context->Reply(error);
+    }
+}
+
 DEFINE_RPC_SERVICE_METHOD(TTestChaosNodeService, WatchChaosLease)
 {
     auto guard = Guard(Lock_);
@@ -127,6 +186,13 @@ DEFINE_RPC_SERVICE_METHOD(TTestChaosNodeService, WatchChaosLease)
         .Timestamp = FromProto<TTimestamp>(request->chaos_lease_cache_timestamp()),
     });
     ChaosLeaseWatchReceivedPromise_.TrySet();
+}
+
+DEFINE_RPC_SERVICE_METHOD(TTestChaosNodeService, PingMultipleChaosLeases)
+{
+    auto guard = Guard(Lock_);
+    PendingChaosLeasePingBatches_.push_back(context);
+    ChaosLeasePingBatchReceivedPromise_.TrySet();
 }
 
 TTestChaosNodeService::TPendingChaosLeaseWatch TTestChaosNodeService::TakePendingChaosLeaseWatch()

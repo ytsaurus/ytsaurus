@@ -207,6 +207,8 @@ public:
 
     TFuture<void> PingChaosLease(TChaosLeaseId chaosLeaseId, bool pingAncestors) override
     {
+        ValidateEnabledState();
+
         return ChaosLeaseTracker_->PingTransaction(chaosLeaseId, pingAncestors)
             .Apply(BIND([chaosLeaseId] (const TError& error) {
                 if (error.FindMatching(NTransactionClient::EErrorCode::NoSuchTransaction)) {
