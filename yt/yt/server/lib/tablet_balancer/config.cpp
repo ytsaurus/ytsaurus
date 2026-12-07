@@ -324,6 +324,12 @@ void TMasterTableTabletBalancerConfig::SetMaxTabletSize(std::optional<i64> value
     SetTabletSizeConstraint(&MaxTabletSize, value);
 }
 
+void TMasterTableTabletBalancerConfig::SetDesiredTabletCount(std::optional<int> value)
+{
+    ValidateDesiredTabletCount(value);
+    DesiredTabletCount = value;
+}
+
 void TMasterTableTabletBalancerConfig::CheckTabletSizeInequalities() const
 {
     if (MinTabletSize && DesiredTabletSize && *MinTabletSize > *DesiredTabletSize) {
@@ -332,7 +338,12 @@ void TMasterTableTabletBalancerConfig::CheckTabletSizeInequalities() const
     if (DesiredTabletSize && MaxTabletSize && *DesiredTabletSize > *MaxTabletSize) {
         THROW_ERROR_EXCEPTION("\"desired_tablet_size\" must be less than or equal to \"max_tablet_size\"");
     }
-    if (DesiredTabletCount && MinTabletCount && *MinTabletCount > *DesiredTabletCount) {
+    ValidateDesiredTabletCount(DesiredTabletCount);
+}
+
+void TMasterTableTabletBalancerConfig::ValidateDesiredTabletCount(std::optional<int> value) const
+{
+    if (value && MinTabletCount && *MinTabletCount > *value) {
         THROW_ERROR_EXCEPTION("\"min_tablet_count\" must be less than or equal to \"desired_tablet_count\"");
     }
 }
