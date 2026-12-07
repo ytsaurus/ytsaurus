@@ -11,7 +11,7 @@ from yt_env_setup import (
 
 from yt_sequoia_helpers import (
     select_rows_from_ground, lookup_rows_in_ground, mangle_sequoia_path,
-    get_ground_driver,
+    get_ground_driver, resolve_sequoia_id, resolve_sequoia_path,
 )
 
 from yt.sequoia_tools import DESCRIPTORS
@@ -23,7 +23,7 @@ from yt_commands import (
     start_transaction, abort_transaction, sync_mount_table, sync_unmount_table,
     sync_compact_table, set_nodes_banned, set_node_banned,
     get_account_disk_space_limit, set_account_disk_space_limit,
-    get_active_primary_master_leader_address, gc_collect, copy,
+    get_active_primary_master_leader_address, gc_collect, copy, get_driver, wait_for_sys_config_sync,
     execute_batch, make_batch_request, get_batch_output, get_batch_error,
 )
 
@@ -1526,12 +1526,14 @@ class TestGhostSequoiaReplicas(YTEnvSetup):
         wait(lambda: check_has_replicas_in_sequoia(0))
 
 
-class TestSequoiaQueues(YTEnvSetup):
+class TestCypressLinksMulticell(YTEnvSetup):
     ENABLE_MULTIDAEMON = False  # There are component restarts.
     USE_SEQUOIA = True
+    NUM_SECONDARY_MASTER_CELLS = 1
 
     MASTER_CELL_DESCRIPTORS = {
         "10": {"roles": ["sequoia_node_host"]},
+        "11": {"roles": ["cypress_node_host", "chunk_host"]},
     }
 
     DELTA_DYNAMIC_MASTER_CONFIG = {
@@ -1619,6 +1621,41 @@ class TestSequoiaQueues(YTEnvSetup):
         for path, node_id, transaction_id in link_versions:
             assert self._lookup_link_resolve_rows(path, node_id, transaction_id) == ([], [])
         assert self._lookup_link_resolve_rows("//tmp/removed_link", removed_link_id) == ([], [])
+
+    @authors("danilalexeev")
+    @pytest.mark.parametrize("backfill", [False, True], ids=["on_creation", "backfill"])
+    def test_primary_and_secondary_links_at_the_same_path(self, backfill):
+        enable_queues = "//sys/@config/sequoia_manager/enable_ground_update_queues"
+        if backfill:
+            set(enable_queues, False)
+        wait_for_sys_config_sync()
+
+        secondary = get_driver(1)
+        root_link = "//tmp/link"
+        portal_link = "//tmp/portal/link"
+        create("portal_entrance", "//tmp/portal", attributes={"exit_cell_tag": 11})
+        primary_id = link("//sys", root_link)
+        secondary_id = link("//sys", root_link, driver=secondary)
+        try:
+            portal_id = link("//sys", portal_link)
+            if backfill:
+                assert resolve_sequoia_id(portal_id) is None
+                set(enable_queues, True)
+                set("//sys/@config/cypress_manager/enable_symlink_backfill", True)
+
+            wait(lambda: resolve_sequoia_id(primary_id) == root_link)
+            wait(lambda: resolve_sequoia_id(portal_id) == portal_link)
+            assert resolve_sequoia_path(portal_link) == portal_id
+            assert resolve_sequoia_path(root_link) == primary_id
+            assert resolve_sequoia_id(secondary_id) is None
+            assert get(f"#{secondary_id}&/@id") == secondary_id
+        finally:
+            remove(root_link + "&", driver=secondary)
+
+        # Both unlinks run on the secondary. Its portal row disappears once the queue has flushed.
+        remove(portal_link + "&")
+        wait(lambda: resolve_sequoia_id(portal_id) is None)
+        assert resolve_sequoia_path(root_link) == primary_id
 
     @authors("aleksandra-zh")
     def test_link(self):
