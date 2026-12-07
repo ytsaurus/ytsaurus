@@ -28,6 +28,9 @@ var ErrServerStopped = xerrors.NewSentinel("server stopped")
 // maxAcceptRetryDelay limits the delay between retries of temporary accept errors.
 const maxAcceptRetryDelay = time.Second
 
+// defaultServerWriteTimeout is similar to write_stall_timeout of the C++ bus.
+const defaultServerWriteTimeout = time.Minute
+
 type Request struct {
 	Header      *rpc.TRequestHeader
 	Body        []byte
@@ -65,6 +68,15 @@ func WithServerTLSConfig(c *tls.Config) ServerOption {
 	}
 }
 
+// WithServerWriteTimeout sets the timeout of writing a single packet to a
+// connection. A connection whose write does not complete in time is closed.
+// Zero disables the timeout. The default is one minute.
+func WithServerWriteTimeout(timeout time.Duration) ServerOption {
+	return func(server *Server) {
+		server.writeTimeout = timeout
+	}
+}
+
 // Server is a bus RPC server.
 //
 // All methods must be registered and all features declared before the
@@ -77,6 +89,7 @@ type Server struct {
 
 	encryptionMode EncryptionMode
 	tlsConfig      *tls.Config
+	writeTimeout   time.Duration
 
 	// l guards the following fields.
 	l         sync.Mutex
@@ -89,11 +102,12 @@ type Server struct {
 
 func NewServer(opts ...ServerOption) *Server {
 	server := &Server{
-		handlers:  make(map[string]map[string]Handler),
-		features:  make(map[int32]struct{}),
-		log:       &nop.Logger{},
-		listeners: make(map[net.Listener]struct{}),
-		conns:     make(map[*serverConn]struct{}),
+		handlers:     make(map[string]map[string]Handler),
+		features:     make(map[int32]struct{}),
+		log:          &nop.Logger{},
+		writeTimeout: defaultServerWriteTimeout,
+		listeners:    make(map[net.Listener]struct{}),
+		conns:        make(map[*serverConn]struct{}),
 	}
 
 	for _, opt := range opts {
@@ -327,17 +341,34 @@ func (c *serverConn) run() {
 }
 
 func (c *serverConn) send(packetID guid.GUID, parts [][]byte) error {
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-
-	return c.bus.Send(packetID, parts, &busSendOptions{})
+	return c.write(func() error {
+		return c.bus.Send(packetID, parts, &busSendOptions{})
+	})
 }
 
 func (c *serverConn) sendAck(packetID guid.GUID) error {
+	return c.write(func() error {
+		return c.bus.sendAck(packetID)
+	})
+}
+
+// write serializes packet writes and sets the write deadline, so that a
+// client that stops reading cannot hold the connection and its inflight
+// responses forever: a failed write closes the connection.
+//
+// NOTE: The deadline is left set after the write. Clearing it could race with
+// tls.Conn.Close, which sets its own deadline for sending close_notify.
+func (c *serverConn) write(f func() error) error {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 
-	return c.bus.sendAck(packetID)
+	if timeout := c.server.writeTimeout; timeout > 0 {
+		if err := c.rawConn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return err
+		}
+	}
+
+	return f()
 }
 
 func (c *serverConn) handleMsg(msg busMsg) error {

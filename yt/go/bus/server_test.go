@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"net"
 	"os"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"go.ytsaurus.tech/yt/go/compression"
 	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/proto/core/misc"
+	"go.ytsaurus.tech/yt/go/proto/core/rpc"
 	testservice "go.ytsaurus.tech/yt/go/proto/core/rpc/unittests"
 	"go.ytsaurus.tech/yt/go/yterrors"
 )
@@ -160,6 +162,27 @@ func startTestServer(t *testing.T, server *Server) (addr string, stop func()) {
 func newObservedLogger() (log.Logger, *observer.ObservedLogs) {
 	core, logs := observer.New(zapcore.DebugLevel)
 	return logzap.NewWithCore(core), logs
+}
+
+func serverConnCount(s *Server) int {
+	s.l.Lock()
+	defer s.l.Unlock()
+
+	return len(s.conns)
+}
+
+func requestMsg(t *testing.T, service, method string) [][]byte {
+	t.Helper()
+
+	rawHeader, err := proto.Marshal(&rpc.TRequestHeader{
+		RequestId: misc.NewProtoFromGUID(guid.New()),
+		Service:   ptr.String(service),
+		Method:    ptr.String(method),
+	})
+	require.NoError(t, err)
+
+	head := binary.LittleEndian.AppendUint32(nil, uint32(msgRequest))
+	return [][]byte{append(head, rawHeader...), {}}
 }
 
 func startGoTestService(t *testing.T, opts ...ServerOption) (addr string, stop func()) {
@@ -780,6 +803,47 @@ func TestServer_acceptRetry(t *testing.T) {
 	_, err = c.DoNothing(context.Background(), &testservice.TReqDoNothing{})
 	require.NoError(t, err)
 	require.Equal(t, 3, logs.FilterMessage("Error accepting client connection").Len())
+}
+
+func TestServer_writeTimeout(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	logger, logs := newObservedLogger()
+	server := NewServer(
+		WithServerLogger(logger),
+		WithServerWriteTimeout(100*time.Millisecond))
+	server.RegisterMethod("TestService", "Large", func(ctx context.Context, req *Request) (*Response, error) {
+		// Large enough to fill the socket buffers of a client that does not read.
+		return &Response{Attachments: [][]byte{make([]byte, 64<<20)}}, nil
+	})
+
+	addr, stop := startTestServer(t, server)
+	defer stop()
+
+	// The client sends a request and never reads the response.
+	rawConn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+
+	client := NewBus(rawConn, Options{})
+	defer client.Close()
+
+	require.NoError(t, client.establishEncryption(false))
+	require.NoError(t, client.Send(guid.New(), requestMsg(t, "TestService", "Large"), &busSendOptions{}))
+
+	require.Eventually(t, func() bool {
+		return serverConnCount(server) == 0
+	}, 10*time.Second, 10*time.Millisecond)
+
+	sendErrors := logs.FilterMessage("Unable to send packet").All()
+	require.Len(t, sendErrors, 1)
+
+	var sendErr error
+	for _, f := range sendErrors[0].Context {
+		if f.Key == "error" {
+			sendErr, _ = f.Interface.(error)
+		}
+	}
+	require.ErrorIs(t, sendErr, os.ErrDeadlineExceeded)
 }
 
 func TestServer_errorProtoConversion(t *testing.T) {
