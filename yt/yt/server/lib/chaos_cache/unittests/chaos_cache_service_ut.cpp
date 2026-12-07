@@ -89,6 +89,7 @@ protected:
         auto config = New<TChaosCacheConfig>();
         config->Capacity = 1_MB;
         config->ReplicationCardUpdateBatcher->Enable = false;
+        config->ChaosLeasePingsBatcher->FlushPeriod = TDuration::MilliSeconds(10);
         config->ChaosLeasesWatcher->PollExpirationTime = TDuration::Days(1);
         config->ChaosLeasesWatcher->ExpirationSweepPeriod = TDuration::Days(1);
         config->Postprocess();
@@ -100,6 +101,7 @@ protected:
             Client_,
             Cache_,
             /*authenticator*/ nullptr,
+            TProfiler(),
             TestLogger);
 
         THashMap<std::string, IServicePtr> downstreamAddressToService;
@@ -116,6 +118,7 @@ protected:
         DrainInvoker(CacheServiceQueue_->GetInvoker());
         DrainInvoker(UpstreamServiceQueue_->GetInvoker());
         UpstreamService_->ReplyAllChaosLeaseWatchesDeleted();
+        UpstreamService_->ReplyAllChaosLeasePingBatches(TError("Test is shutting down"));
         DrainInvoker(CacheServiceQueue_->GetInvoker());
 
         DownstreamChannel_ = nullptr;
@@ -140,6 +143,17 @@ protected:
         auto request = proxy.WatchChaosLease();
         ToProto(request->mutable_chaos_lease_id(), ChaosLeaseId_);
         request->set_chaos_lease_cache_timestamp(ToProto(timestamp));
+        return request->Invoke();
+    }
+
+    TFuture<TChaosNodeServiceProxy::TRspPingChaosLeasePtr> PingChaosLease(
+        TChaosLeaseId chaosLeaseId,
+        bool pingAncestors)
+    {
+        auto proxy = TChaosNodeServiceProxy(DownstreamChannel_);
+        auto request = proxy.PingChaosLease();
+        ToProto(request->mutable_chaos_lease_id(), chaosLeaseId);
+        request->set_ping_ancestors(pingAncestors);
         return request->Invoke();
     }
 
@@ -212,6 +226,50 @@ TEST_F(TChaosCacheServiceTest, AggregatesChaosLeaseWatches)
         .ValueOrThrow();
     EXPECT_TRUE(thirdResponse->has_chaos_lease_deleted());
     EXPECT_TRUE(fourthResponse->has_chaos_lease_deleted());
+}
+
+TEST_F(TChaosCacheServiceTest, BatchesChaosLeasePings)
+{
+    auto secondChaosLeaseId = MakeRandomId(EObjectType::ChaosLease, CellTagFromId(ChaosLeaseId_));
+    auto cellTag = CellTagFromId(ChaosLeaseId_);
+    ResidencyCache_->UpdateChaosObjectResidency(ChaosLeaseId_, cellTag);
+    ResidencyCache_->UpdateChaosObjectResidency(secondChaosLeaseId, cellTag);
+
+    auto firstPing = PingChaosLease(ChaosLeaseId_, /*pingAncestors*/ false);
+    auto duplicatePing = PingChaosLease(ChaosLeaseId_, /*pingAncestors*/ true);
+    auto secondPing = PingChaosLease(secondChaosLeaseId, /*pingAncestors*/ false);
+
+    EXPECT_FALSE(firstPing.IsSet());
+    EXPECT_FALSE(duplicatePing.IsSet());
+    EXPECT_FALSE(secondPing.IsSet());
+
+    WaitFor(UpstreamService_->GetChaosLeasePingBatchReceivedFuture())
+        .ThrowOnError();
+
+    auto batch = UpstreamService_->GetPendingChaosLeasePingBatch();
+    ASSERT_EQ(2u, batch.size());
+
+    THashMap<TChaosLeaseId, bool> pingAncestorsByLeaseId;
+    for (const auto& [chaosLeaseId, pingAncestors] : batch) {
+        EmplaceOrCrash(pingAncestorsByLeaseId, chaosLeaseId, pingAncestors);
+    }
+    EXPECT_TRUE(GetOrCrash(pingAncestorsByLeaseId, ChaosLeaseId_));
+    EXPECT_FALSE(GetOrCrash(pingAncestorsByLeaseId, secondChaosLeaseId));
+
+    auto expectedError = TError("Expected ping failure");
+    UpstreamService_->ReplyChaosLeasePingBatch({
+        {secondChaosLeaseId, expectedError},
+    });
+
+    WaitFor(firstPing)
+        .ThrowOnError();
+    WaitFor(duplicatePing)
+        .ThrowOnError();
+    auto secondPingResult = WaitFor(secondPing);
+    EXPECT_FALSE(secondPingResult.IsOK());
+    EXPECT_TRUE(secondPingResult.FindMatching([&] (const TError& error) {
+        return error.GetMessage() == expectedError.GetMessage();
+    }).has_value());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

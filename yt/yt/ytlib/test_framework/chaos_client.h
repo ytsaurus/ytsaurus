@@ -43,6 +43,7 @@ public:
 
 private:
     mutable YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
+    THashMap<NObjectClient::TObjectId, NObjectClient::TCellTag> Residencies_;
     std::optional<std::pair<NObjectClient::TObjectId, NObjectClient::TCellTag>> LastUpdatedResidency_;
     NObjectClient::TObjectId LastRemovedObjectId_;
     NObjectClient::TObjectId LastPingedObjectId_;
@@ -70,6 +71,9 @@ public:
 
     NRpc::IChannelPtr GetChaosChannelByObjectIdOrThrow(
         TChaosObjectId objectId,
+        NHydra::EPeerKind peerKind) override;
+    NRpc::IChannelPtr GetChaosChannelByCellTag(
+        NObjectClient::TCellTag cellTag,
         NHydra::EPeerKind peerKind) override;
     const IChaosResidencyCachePtr& GetChaosResidencyCache() override;
 

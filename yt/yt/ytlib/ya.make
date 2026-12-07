@@ -122,6 +122,7 @@ SRCS(
     chaos_client/banned_replica_tracker.cpp
     chaos_client/chaos_cell_channel_factory.cpp
     chaos_client/chaos_cell_directory_synchronizer.cpp
+    chaos_client/chaos_lease_pings_batcher.cpp
     chaos_client/chaos_lease_serialization.cpp
     chaos_client/chaos_leases_watcher.cpp
     chaos_client/chaos_leases_watcher_client.cpp

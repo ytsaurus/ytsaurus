@@ -20,6 +20,7 @@
 #include <yt/yt/ytlib/chaos_client/chaos_node_service_proxy.h>
 #include <yt/yt/ytlib/chaos_client/chaos_residency_cache.h>
 #include <yt/yt/ytlib/chaos_client/coordinator_service_proxy.h>
+#include <yt/yt/ytlib/chaos_client/master_cache_channel.h>
 
 #include <yt/yt/ytlib/chunk_client/chunk_meta_extensions.h>
 #include <yt/yt/ytlib/chunk_client/chunk_meta_fetcher.h>
@@ -4436,13 +4437,26 @@ void TClient::DoPingChaosLease(
     TChaosLeaseId chaosLeaseId,
     const TChaosLeasePingOptions& options)
 {
-    auto channel = GetChaosChannelByObjectIdOrThrow(chaosLeaseId);
+    auto channel = options.UseChaosCache
+        ? ChaosCacheChannel_
+        : GetChaosChannelByObjectIdOrThrow(chaosLeaseId);
+
+    if (!channel) {
+        THROW_ERROR_EXCEPTION("Chaos cache is not configured");
+    }
+
     auto proxy = TChaosNodeServiceProxy(std::move(channel));
 
     auto req = proxy.PingChaosLease();
     req->SetTimeout(options.Timeout.value_or(Connection_->GetConfig()->DefaultChaosNodeServiceTimeout));
     ToProto(req->mutable_chaos_lease_id(), chaosLeaseId);
     req->set_ping_ancestors(options.PingAncestors);
+
+    if (options.UseChaosCache) {
+        SetChaosCacheStickyGroupBalancingHint(
+            chaosLeaseId,
+            req->Header().MutableExtension(NRpc::NProto::TBalancingExt::balancing_ext));
+    }
 
     WaitFor(req->Invoke())
         .ThrowOnError();

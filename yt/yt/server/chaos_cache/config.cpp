@@ -41,6 +41,9 @@ void TChaosCacheDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
         .DefaultNew();
+
+    registrar.Parameter("chaos_cache", &TThis::ChaosCache)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

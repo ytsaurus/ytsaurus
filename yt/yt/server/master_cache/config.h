@@ -72,6 +72,8 @@ struct TMasterCacheDynamicConfig
 
     NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
+    NChaosCache::TChaosCacheServiceDynamicConfigPtr ChaosCache;
+
     REGISTER_YSON_STRUCT(TMasterCacheDynamicConfig);
 
     static void Register(TRegistrar registrar);
