@@ -274,7 +274,7 @@ TFuture<TKeyStates::TListResult> TKeyStates::List(TTableKeyFilter filter, i64 li
                 offsetExclusive->Name));
         }
 
-        auto query = Format("computation_id, key, name from [%v] %v limit %v",
+        auto query = Format("computation_id, key, name from [%v] %v order by computation_id, key, name limit %v",
             TablePath_,
             conditions.empty() ? "" : std::string("where ") + JoinSeq(" and ", conditions),
             limit);

@@ -9,6 +9,8 @@
 
 #include <yt/yt/client/transaction_client/public.h>
 
+#include <yt/yt/library/query/base/ast.h>
+
 #include <util/string/join.h>
 
 namespace NYT::NFlow {
@@ -29,7 +31,15 @@ TFuture<TListStateKeysResult> SelectStateKeys(
     const std::optional<TTimestampFilter>& timeFilter,
     const TTableSchemaPtr& tableSchema)
 {
-    auto columnTuple = JoinSeq(",", keySchema->GetColumnNames());
+    auto columns = keySchema->GetColumnNames();
+    for (auto& name : columns) {
+        name = NQueryClient::NAst::FormatId(name);
+    }
+    auto keyColumns = JoinSeq(",", columns);
+    if (timeFilter) {
+        ValidateTimestampFilterColumn(*timeFilter, *tableSchema);
+        columns.push_back(NQueryClient::NAst::FormatId(timeFilter->Column));
+    }
 
     TSelectPlaceholders placeholders;
     std::vector<std::string> conditions;
@@ -45,19 +55,15 @@ TFuture<TListStateKeysResult> SelectStateKeys(
         conditions.push_back(placeholders.BindKeyBound(*keySchema, ">", "offset", *offsetExclusive));
     }
 
-    if (timeFilter) {
-        conditions.push_back(BuildTimestampFilterPredicate(*timeFilter, *tableSchema, &placeholders));
-    }
-
     std::string where;
     if (!conditions.empty()) {
         where = Format(" WHERE %v", JoinSeq(" AND ", conditions));
     }
     auto query = Format("%v FROM [%v]%v ORDER BY %v LIMIT %v",
-        columnTuple,
+        JoinSeq(",", columns),
         path,
         where,
-        columnTuple,
+        keyColumns,
         placeholders.Bind("limit", MakeUnversionedInt64Value(limit)));
 
     TSelectRowsOptions options;
@@ -65,7 +71,7 @@ TFuture<TListStateKeysResult> SelectStateKeys(
     options.PlaceholderValues = placeholders.Build();
     return client->SelectRows(query, options)
         .AsUnique()
-        .Apply(BIND([keySchema, limit] (TSelectRowsResult&& result) {
+        .Apply(BIND([keySchema, limit, timeFilter] (TSelectRowsResult&& result) {
             TListStateKeysResult listed;
             const auto& rowset = result.Rowset;
             const auto& resultSchema = rowset->GetSchema();
@@ -74,19 +80,27 @@ TFuture<TListStateKeysResult> SelectStateKeys(
             for (const auto& column : keySchema->Columns()) {
                 resultColumnIds.push_back(resultSchema->GetColumnIndexOrThrow(column.Name()));
             }
+            const auto timestampId = timeFilter ? resultSchema->GetColumnIndexOrThrow(timeFilter->Column) : -1;
             auto rows = rowset->GetRows();
             listed.Keys.reserve(rows.Size());
             for (const auto& row : rows) {
                 TUnversionedOwningRowBuilder builder(keySchema->GetColumnCount());
                 for (int i = 0; i < keySchema->GetColumnCount(); ++i) {
                     auto value = row[resultColumnIds[i]];
+                    if (value.Type == EValueType::Null && keySchema->Columns()[i].Required()) {
+                        THROW_ERROR_EXCEPTION("A table row holds null in a required computation key column")
+                            .With("column_name", keySchema->Columns()[i].Name());
+                    }
                     value.Id = i;
                     builder.AddValue(value);
                 }
-                listed.Keys.push_back(TKey(TKey::TUnderlying(builder.FinishRow())));
-            }
-            if (!listed.Keys.empty() && std::ssize(listed.Keys) == limit) {
-                listed.OffsetExclusive = listed.Keys.back();
+                auto& keys = timeFilter && !MatchesTimestampFilter(row[timestampId], *timeFilter)
+                    ? listed.NonMatchingKeys
+                    : listed.Keys;
+                keys.emplace_back(TKey::TUnderlying(builder.FinishRow()));
+                if (std::ssize(listed.Keys) + std::ssize(listed.NonMatchingKeys) == limit) {
+                    listed.OffsetExclusive = keys.back();
+                }
             }
             return listed;
         }));

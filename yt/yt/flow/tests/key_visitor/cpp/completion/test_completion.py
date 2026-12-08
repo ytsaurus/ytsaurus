@@ -1,6 +1,7 @@
 """When a key-visitor stream finalizes: standalone visitors with `finite` on, off and flipped, and
 `upstream_streams` narrowing the wait."""
 
+import copy
 import logging
 
 import pytest
@@ -21,15 +22,19 @@ class Test(KeyVisitorTestBase):
         return self.partition_states("reviser_like")
 
     @pytest.mark.authors(["mikari"])
-    @pytest.mark.parametrize("timestamp_format", ["seconds", "milli_seconds"])
-    def test_external_timestamp_filter_on_final_pass(self, timestamp_format):
+    @pytest.mark.parametrize(
+        "timestamp_format,match_mode", [("seconds", None), ("seconds", "any"), ("milli_seconds", "all")]
+    )
+    def test_external_timestamp_filter_on_final_pass(self, timestamp_format, match_mode):
         self.run_yt_sync(with_external_state=True)
         self.client.insert_rows(
             self.user_state,
             [
                 {"key": "old_negative", "payload": "old", "visit_index": -1},
-                {"key": "old_positive", "payload": "old", "visit_index": 10},
+                {"key": "both_old", "payload": "old", "visit_index": 10},
                 {"key": "future", "payload": "future", "visit_index": 2**62},
+                {"key": "old_in_first", "payload": "old", "visit_index": 10},
+                {"key": "old_in_second", "payload": "future", "visit_index": 2**62},
                 {"key": "missing", "payload": "missing"},
             ],
         )
@@ -41,17 +46,90 @@ class Test(KeyVisitorTestBase):
             "column": "visit_index",
             "format": timestamp_format,
         }
-        computation["key_visitor_streams"]["visit_iter"]["time_filter"] = {"time_type": "current_time"}
+        second_path = self.work_yt_path + "/second_state"
+        schema = self.client.get(self.user_state + "/@schema")
+        self.client.create("table", second_path, attributes={"dynamic": True, "schema": schema})
+        self.client.mount_table(second_path, sync=True)
+        self.client.insert_rows(
+            second_path,
+            [
+                {"key": "both_old", "visit_index": 10},
+                {"key": "only_in_second", "visit_index": 10},
+                {"key": "old_in_first", "visit_index": 2**62},
+                {"key": "old_in_second", "visit_index": 10},
+            ],
+        )
+        managers = computation["external_state_managers"]
+        managers["/second"] = copy.deepcopy(managers["/user-state"])
+        managers["/second"]["parameters"]["path"] = second_path
+        # Sort by position within each computation key so one-row pages see both timestamp orders.
+        static_path = self.work_yt_path + "/static_state"
+        raw_path = static_path + "_unsorted"
+        static_schema = [
+            {"name": "hash", "expression": "farm_hash(key)", "type": "uint64"},
+            {"name": "key", "type": "string"},
+            {"name": "position", "type": "int64"},
+            {"name": "visit_index", "type": "int64"},
+        ]
+        self.client.create("table", raw_path, attributes={"schema": static_schema})
+        self.client.write_table(
+            raw_path,
+            [
+                {"key": key, "position": position, "visit_index": timestamp}
+                for key, timestamps in [("old_then_fresh", (10, 2**62)), ("fresh_then_old", (2**62, 10))]
+                for position, timestamp in enumerate(timestamps)
+            ],
+        )
+        self.client.run_sort(raw_path, static_path, sort_by=["hash", "key", "position"])
+        computation["external_state_joiners"] = {
+            "/static": {
+                "external_state_joiner_class_name": "NYT::NFlow::TStaticTableKeyVisitorJoiner",
+                "timestamp": {"column": "visit_index", "format": timestamp_format},
+                "parameters": {"path": static_path},
+            }
+        }
+        visitor = computation["key_visitor_streams"]["visit_iter"]
+        visitor["external_names"].extend(["/second", "/static"])
+        visitor["time_filter"] = {"time_type": "current_time"}
+        if match_mode:
+            visitor["time_filter"]["match_mode"] = match_mode
         config["dynamic_spec"]["computations"]["reviser_like"]["key_visitor_streams"]["visit_iter"][
             "max_scan_rows_per_iteration"
-        ] = 2
+        ] = 1
         path = self.dump_config_to_log_dir(config, "timestamp_filter.yson")
         with self.start_flow_process_federation(
             binary_path=pipeline_binary("pipeline_keyvisitor_only"),
             pipeline_binary_args={"--config": path},
         ):
             self.wait_pipeline_state("completed", timeout=240)
-            assert {row["key"] for row in self.get_output()} == {"old_negative", "old_positive", "missing"}
+            expected = {"old_negative", "both_old", "missing", "only_in_second"}
+            if match_mode != "all":
+                expected.update(["old_in_first", "old_in_second", "old_then_fresh", "fresh_then_old"])
+            assert sorted(row["key"] for row in self.get_output()) == sorted(expected)
+
+    @pytest.mark.authors(["mikari"])
+    def test_all_skips_unreadable_source_on_final_pass(self):
+        self.run_yt_sync(with_external_state=True)
+        self.seed_user_state([("old", "value")])
+        config = get_yson_config(self.prepare_pipeline_keyvisitor_only_config(desired_partition_count=1))
+        computation = config["spec"]["computations"]["reviser_like"]
+        computation["external_state_managers"]["/user-state"]["timestamp"] = {"column": "visit_index"}
+        computation["external_state_joiners"] = {
+            "/unavailable": {
+                "external_state_joiner_class_name": "NYT::NFlow::TStaticTableKeyVisitorJoiner",
+                "timestamp": {"column": "visit_index"},
+                "parameters": {"path": self.work_yt_path + "/absent", "unavailable_source_policy": "mark_unreadable"},
+            }
+        }
+        visitor = computation["key_visitor_streams"]["visit_iter"]
+        visitor["external_names"].append("/unavailable")
+        visitor["time_filter"] = {"time_type": "current_time", "match_mode": "all"}
+        with self.start_flow_process_federation(
+            binary_path=pipeline_binary("pipeline_keyvisitor_only"),
+            pipeline_binary_args={"--config": self.dump_config_to_log_dir(config, "unreadable_filter.yson")},
+        ):
+            self.wait_pipeline_state("completed", timeout=240)
+            assert self.get_output() == []
 
     @pytest.mark.authors(["mikari"])
     def test_external_timestamp_filter_invalid_schema_fails_job(self):

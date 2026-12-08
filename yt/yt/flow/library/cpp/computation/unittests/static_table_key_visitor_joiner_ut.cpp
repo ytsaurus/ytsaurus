@@ -20,6 +20,7 @@
 #include <yt/yt/client/chunk_client/read_limit.h>
 
 #include <yt/yt/client/table_client/comparator.h>
+#include <yt/yt/client/table_client/key_bound.h>
 #include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/row_batch.h>
 #include <yt/yt/client/table_client/schema.h>
@@ -116,7 +117,7 @@ public:
     }
 
 protected:
-    TFuture<TListedStates> DoListStates(TFilter /*filter*/, i64 /*limit*/) override
+    TFuture<TListedStates> DoListStates(TFilter /*filter*/, i64 /*limit*/, std::optional<i64> /*rowIndex*/) override
     {
         if (!ScriptedError_.IsOK()) {
             return MakeFuture<TListedStates>(std::exchange(ScriptedError_, TError()));
@@ -231,23 +232,27 @@ TEST_F(TStaticTableKeyVisitorJoinerTest, RetainListedDropsUnvisitedRowsOfTheRang
 {
     auto joiner = MakeJoiner();
 
-    auto visited = MakeRowKey(1, "a");
-    auto unvisited = MakeRowKey(1, "b");
-    auto outside = MakeRowKey(5, "c");
-    joiner->ScriptListResult(MakeListedStates({{visited, 10, "x"}, {unvisited, 20, "y"}, {outside, 30, "z"}}));
+    auto before = MakeRowKey(1, "a");
+    auto lower = MakeRowKey(1, "b");
+    auto visited = MakeRowKey(1, "c");
+    auto upper = MakeRowKey(1, "d");
+    joiner->ScriptListResult(MakeListedStates({
+        {before, 10, "a"},
+        {lower, 20, "b"},
+        {visited, 30, "c"},
+        {upper, 40, "d"},
+    }));
     WaitFor(joiner->List({}, 100, std::nullopt))
         .ValueOrThrow();
-    ASSERT_EQ(joiner->ListedSize(), 3);
 
-    joiner->RetainListed(
-        TKeyRange{.Lower = MakeRowKey(1, ""), .Upper = MakeRowKey(2, "")},
-        std::set<TKey>{visited});
-    EXPECT_EQ(joiner->ListedSize(), 2) << "the unvisited row of the range is dropped, the row past it is kept";
+    joiner->RetainListed({.Lower = lower, .Upper = upper}, {visited});
+    EXPECT_EQ(joiner->ListedSize(), 3);
 
-    WaitFor(joiner->PreloadKeyStates({visited, outside}))
+    WaitFor(joiner->PreloadKeyStates({before, visited, upper}))
         .ThrowOnError();
-    EXPECT_EQ(AsSimpleState(joiner->GetState(visited)).GetColumnValue<i64>("a"), 10);
-    EXPECT_EQ(AsSimpleState(joiner->GetState(outside)).GetColumnValue<i64>("a"), 30);
+    EXPECT_EQ(AsSimpleState(joiner->GetState(before)).GetColumnValue<i64>("a"), 10);
+    EXPECT_EQ(AsSimpleState(joiner->GetState(visited)).GetColumnValue<i64>("a"), 30);
+    EXPECT_EQ(AsSimpleState(joiner->GetState(upper)).GetColumnValue<i64>("a"), 40);
     EXPECT_EQ(joiner->ListedSize(), 0);
 }
 
@@ -309,6 +314,7 @@ TEST_F(TStaticTableKeyVisitorJoinerTest, FailedListSwallowedWhenMarkUnreadable)
 
     auto result = WaitFor(joiner->List({}, 100, std::nullopt)).ValueOrThrow();
     EXPECT_TRUE(result.Keys.empty());
+    EXPECT_TRUE(result.Unreadable);
 
     WaitFor(joiner->PreloadKeyStates({unreadable})).ThrowOnError();
     EXPECT_EQ(joiner->GetState(unreadable), nullptr);
@@ -441,12 +447,22 @@ TEST_F(TStaticTableKeyVisitorJoinerTest, CapTruncatedListLeavesTailUnreadable)
     auto k2 = MakeRowKey(1, "b");
     auto beyond = MakeRowKey(1, "c");
     joiner->ScriptListResult(MakeListedStates({{k1, 10, "x"}, {k2, 20, "y"}}));
-    WaitFor(joiner->List({}, /*limit*/ 2, std::nullopt)).ValueOrThrow();
+    auto page = WaitFor(joiner->List({}, /*limit*/ 2, std::nullopt))
+        .ValueOrThrow();
 
     WaitFor(joiner->PreloadKeyStates({k1, beyond})).ThrowOnError();
 
     EXPECT_FALSE(joiner->GetState(k1)->IsEmpty());
     EXPECT_EQ(joiner->GetState(beyond), nullptr);
+
+    ASSERT_TRUE(page.OffsetExclusive);
+    joiner->ScriptListFailure(TError("source unavailable"));
+    auto failedPage = WaitFor(joiner->List({}, 2, page.OffsetExclusive))
+        .ValueOrThrow();
+    EXPECT_TRUE(failedPage.Unreadable);
+    WaitFor(joiner->PreloadKeyStates({k2}))
+        .ThrowOnError();
+    EXPECT_EQ(joiner->GetState(k2), nullptr);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -571,6 +587,7 @@ protected:
 
     //! The reader name table deliberately scrambles the column order relative to the schema.
     const TNameTablePtr ReaderNameTable_ = New<TNameTable>();
+    const int RowIndexId_ = ReaderNameTable_->RegisterName(RowIndexColumnName);
     const int BId_ = ReaderNameTable_->RegisterName("b");
     const int HashId_ = ReaderNameTable_->RegisterName("hash");
     const int AId_ = ReaderNameTable_->RegisterName("a");
@@ -597,6 +614,7 @@ protected:
     void AddSourceRow(ui64 hash, TStringBuf key, i64 a, TStringBuf b)
     {
         TUnversionedOwningRowBuilder builder;
+        builder.AddValue(MakeUnversionedInt64Value(std::ssize(SourceRows_), RowIndexId_));
         builder.AddValue(MakeUnversionedStringValue(b, BId_));
         builder.AddValue(MakeUnversionedUint64Value(hash, HashId_));
         builder.AddValue(MakeUnversionedInt64Value(a, AId_));
@@ -624,19 +642,27 @@ protected:
                 return MakeFuture<NYson::TYsonString>(TError("Unexpected GetNode of %v", path));
             });
         EXPECT_CALL(*Mock_, CreateTableReader(_, _))
-            .WillRepeatedly([this] (const NYPath::TRichYPath& path, const NApi::TTableReaderOptions&) {
+            .WillRepeatedly([this] (const NYPath::TRichYPath& path, const NApi::TTableReaderOptions& options) {
+                EXPECT_TRUE(options.EnableRowIndex);
                 auto lower = MinKey();
                 auto ranges = path.GetNewRanges(
                     TComparator(std::vector<ESortOrder>{ESortOrder::Ascending, ESortOrder::Ascending}));
                 if (!ranges.empty() && ranges[0].LowerLimit().KeyBound()) {
-                    lower = TKey(TKey::TUnderlying(ranges[0].LowerLimit().KeyBound().Prefix));
+                    const auto& bound = ranges[0].LowerLimit().KeyBound();
+                    lower = TKey(TKey::TUnderlying(KeyBoundToLegacyRow(bound)));
                 }
                 ReaderOpens_.push_back(lower);
-                std::vector<TUnversionedOwningRow> rows;
-                for (const auto& sourceRow : SourceRows_) {
-                    if (!(sourceRow.Key < lower)) {
-                        rows.push_back(sourceRow.Row);
+                i64 startRowIndex = 0;
+                if (!ranges.empty() && ranges[0].LowerLimit().GetRowIndex()) {
+                    startRowIndex = *ranges[0].LowerLimit().GetRowIndex();
+                } else {
+                    while (startRowIndex < std::ssize(SourceRows_) && SourceRows_[startRowIndex].Key < lower) {
+                        ++startRowIndex;
                     }
+                }
+                std::vector<TUnversionedOwningRow> rows;
+                for (i64 index = startRowIndex; index < std::ssize(SourceRows_); ++index) {
+                    rows.push_back(SourceRows_[index].Row);
                 }
                 return MakeFuture<NApi::ITableReaderPtr>(New<TFakeTableReader>(
                     ReaderNameTable_,
@@ -680,37 +706,59 @@ protected:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TStaticTableJoinerCursorTest, TimeFilterCountsAcceptedRowsAndRevisitsCappedKey)
+TEST_F(TStaticTableJoinerCursorTest, TimeFilterCapsRawRowsAndKeepsFreshPayload)
 {
-    AddSourceRow(1, "one", 20, "p");
-    AddSourceRow(2, "two", -1, "p");
-    AddSourceRow(3, "three", 11, "p");
-    AddSourceRow(4, "four", 10, "p");
-    AddSourceRow(5, "five", 100, "p");
-    AddSourceRow(6, "six", 5, "p");
+    AddSourceRow(1, "one", -1, "p");
+    AddSourceRow(2, "two", 11, "p");
+    AddSourceRow(3, "three", 10, "p");
     Timestamp_ = New<TExternalStateTimestampSpec>();
     Timestamp_->Column = "a";
     auto joiner = MakeCursorJoiner();
     auto filter = MakeFilter({}, {});
     filter.TimestampUpperBound = TSystemTimestamp(10);
     auto first = WaitFor(joiner->List(filter, 2, std::nullopt)).ValueOrThrow();
-    EXPECT_EQ(first.Keys, (std::vector<TKey>{MakeKey(2u, "two"), MakeKey(4u, "four")}));
-    auto key = MakeKey(4u, "four");
-    WaitFor(joiner->PreloadKeyStates({key})).ThrowOnError();
-    EXPECT_EQ(joiner->GetState(key)->GetTimestamp(), TSystemTimestamp(10));
-    filter.LowerKey = MakeKey(4u, "four");
-    auto next = WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow();
-    EXPECT_EQ(next.Keys, (std::vector<TKey>{MakeKey(4u, "four"), MakeKey(6u, "six")}));
-    filter.LowerKey.reset();
-    filter.TimestampUpperBound = TSystemTimestamp(21);
-    auto later = WaitFor(joiner->List(filter, 10, std::nullopt)).ValueOrThrow();
-    EXPECT_EQ(later.Keys, (std::vector<TKey>{
-            MakeKey(1u, "one"),
-            MakeKey(2u, "two"),
-            MakeKey(3u, "three"),
-            MakeKey(4u, "four"),
-            MakeKey(6u, "six"),
-                          }));
+    auto freshKey = MakeKey(2u, "two");
+    EXPECT_EQ(first.Keys, (std::vector<TKey>{MakeKey(1u, "one")}));
+    EXPECT_EQ(first.NonMatchingKeys, (std::vector<TKey>{freshKey}));
+    ASSERT_TRUE(first.OffsetExclusive);
+    auto next = WaitFor(joiner->List(filter, 1, first.OffsetExclusive))
+        .ValueOrThrow();
+    EXPECT_TRUE(next.NonMatchingKeys.empty());
+    EXPECT_EQ(std::ssize(ReaderOpens_), 1);
+    EXPECT_EQ(next.Keys, (std::vector<TKey>{MakeKey(3u, "three")}));
+    joiner->RetainListed({.Lower = freshKey, .Upper = MaxKey()}, {freshKey});
+    WaitFor(joiner->PreloadKeyStates({freshKey}))
+        .ThrowOnError();
+    EXPECT_EQ(joiner->GetState(freshKey)->GetTimestamp(), TSystemTimestamp(11));
+}
+
+TEST_F(TStaticTableJoinerCursorTest, ResumesInsideKeyGroupAfterReadingAnotherRange)
+{
+    AddSourceRow(1, "same", 11, "fresh");
+    AddSourceRow(1, "same", 10, "old");
+    AddSourceRow(2, "next", 5, "old");
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    Timestamp_->Column = "a";
+    auto joiner = MakeCursorJoiner();
+    const auto key = MakeKey(1u, "same");
+    auto filter = MakeFilter({}, MakeKey(2u, ""));
+    filter.TimestampUpperBound = TSystemTimestamp(10);
+    auto first = WaitFor(joiner->List(filter, 1, std::nullopt))
+        .ValueOrThrow();
+    EXPECT_EQ(first.NonMatchingKeys, (std::vector{key}));
+    ASSERT_TRUE(first.OffsetExclusive);
+
+    WaitFor(joiner->List(MakeFilter(filter.UpperKey, {}), 1, std::nullopt))
+        .ValueOrThrow();
+    auto second = WaitFor(joiner->List(filter, 1, first.OffsetExclusive))
+        .ValueOrThrow();
+    EXPECT_EQ(second.Keys, (std::vector{key}));
+    ASSERT_TRUE(second.OffsetExclusive);
+    EXPECT_NE(first.OffsetExclusive, second.OffsetExclusive);
+    auto tail = WaitFor(joiner->List(filter, 1, second.OffsetExclusive))
+        .ValueOrThrow();
+    EXPECT_TRUE(tail.Keys.empty());
+    EXPECT_FALSE(tail.OffsetExclusive);
 }
 
 TEST_F(TStaticTableJoinerCursorTest, TimeFilterValidationErrorsAreNotMarkedUnreadable)
@@ -771,8 +819,7 @@ TEST_F(TStaticTableJoinerCursorTest, CapHitReReadsLastKeyViaReopen)
         .ValueOrThrow();
     EXPECT_EQ(std::ssize(first.Keys), 2);
 
-    // The visitor re-reads from the last returned key: the cap-hit left it re-readable only
-    // through a reopen.
+    // An explicitly inclusive request must replay the boundary row.
     auto second = WaitFor(joiner->List(MakeFilter(first.Keys.back(), {}), 100, std::nullopt))
         .ValueOrThrow();
     EXPECT_EQ(std::ssize(second.Keys), 4);

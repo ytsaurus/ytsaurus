@@ -30,6 +30,8 @@
 #include <yt/yt/library/profiling/sensor.h>
 
 #include <deque>
+#include <functional>
+#include <map>
 
 namespace NYT::NFlow {
 
@@ -121,22 +123,41 @@ public:
     bool IsInCatchup() const;
 
 private:
+    struct TScanSource
+    {
+        std::function<TFuture<TListStateKeysResult>(i64, const std::optional<TKey>&)> List;
+        bool ContributesKeys = true;
+        IExternalStateJoinerPtr Joiner;
+        //! Last raw key of a full page, or the end of the range when exhausted.
+        std::optional<TKey> ReadThrough;
+        std::optional<TKey> OffsetExclusive;
+    };
+
+    struct TScan
+    {
+        TKeyRange Range;
+        std::vector<TScanSource> Sources;
+        //! Keys read ahead of the common cursor and their combined match results.
+        std::map<TKey, bool> Matches;
+        //! A strong source could not finish reading the remaining range in all mode.
+        bool Unreadable = false;
+    };
+
     const TKeyVisitorContextPtr Context_;
     TDynamicKeyVisitorContextPtr DynamicContext_;
     THashRangeThrottler Throttler_;
     const NLogging::TLogger Logger;
 
     const TKeyVisitorStorePtr Store_;
-    const IStatusErrorStatePtr ScanCapStallError_;
     //! Holds the most recent background-fill failure (List/seqno).
     const IStatusErrorStatePtr BackgroundFillError_;
 
     TWatermarkStatePtr WatermarkState_;
 
     bool UpstreamCompleted_ = false;
-    //! True after a Pending range has been chosen and until its read snapshot is
-    //! recorded as Buffered. Such a scan may predate an upstream-completion signal.
-    bool BackgroundFillInProgress_ = false;
+
+    //! Partial scans indexed by the next pending lower bound in the coverage store.
+    std::map<TKey, TScan> Scans_;
 
     THashSet<std::string> NonVisitorJoinerWarned_;
 
@@ -190,6 +211,8 @@ private:
         ContinueImmediately,
     };
 
+    TScan StartScan(TKeyRange range);
+    TKey ReadScanPages(TScan* scan, i64 rowBudget);
     void RunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIterationGuarded();

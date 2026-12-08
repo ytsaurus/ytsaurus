@@ -1,6 +1,5 @@
 #include "timestamp_filter.h"
 
-#include "select_literals.h"
 #include "spec.h"
 
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
@@ -9,8 +8,6 @@
 
 #include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
-
-#include <yt/yt/library/query/base/ast.h>
 
 #include <yt/yt/core/concurrency/scheduler.h>
 
@@ -54,7 +51,7 @@ std::optional<TTimestampFilter> BuildTimestampFilter(
     return filter;
 }
 
-EValueType ValidateTimestampFilterColumn(const TTimestampFilter& filter, const TTableSchema& schema)
+void ValidateTimestampFilterColumn(const TTimestampFilter& filter, const TTableSchema& schema)
 {
     const auto& column = schema.GetColumnOrThrow(filter.Column);
     if (column.SortOrder()) {
@@ -67,7 +64,6 @@ EValueType ValidateTimestampFilterColumn(const TTimestampFilter& filter, const T
             filter.Column,
             type);
     }
-    return type;
 }
 
 void ValidateTimestampFilterSchema(
@@ -96,24 +92,6 @@ bool MatchesTimestampFilter(const TUnversionedValue& value, const TTimestampFilt
                 filter.Column,
                 value.Type);
     }
-}
-
-std::string BuildTimestampFilterPredicate(
-    const TTimestampFilter& filter,
-    const TTableSchema& schema,
-    TSelectPlaceholders* placeholders)
-{
-    auto type = ValidateTimestampFilterColumn(filter, schema);
-    if (!filter.UpperBound ||
-        (type == EValueType::Int64 && *filter.UpperBound > static_cast<ui64>(std::numeric_limits<i64>::max())))
-    {
-        return "true";
-    }
-    auto value = type == EValueType::Int64
-        ? MakeUnversionedInt64Value(static_cast<i64>(*filter.UpperBound))
-        : MakeUnversionedUint64Value(*filter.UpperBound);
-    auto column = NQueryClient::NAst::FormatId(filter.Column);
-    return Format("(is_null(%v) or %v <= %v)", column, column, placeholders->Bind("time_filter_bound", value));
 }
 
 TFuture<TTableSchemaPtr> GetOrFetchListingSchema(
