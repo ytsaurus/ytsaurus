@@ -309,9 +309,8 @@ class TSimpleValueConverter
     : public IConverter
 {
 public:
-    TSimpleValueConverter(TComplexTypeFieldDescriptor descriptor, DB::DataTypePtr dataType)
-        : Descriptor_(std::move(descriptor))
-        , DataType_(std::move(dataType))
+    explicit TSimpleValueConverter(DB::DataTypePtr dataType)
+        : DataType_(std::move(dataType))
     { }
 
     void InitColumn() override
@@ -514,16 +513,9 @@ public:
     }
 
 private:
-    TComplexTypeFieldDescriptor Descriptor_;
     DB::DataTypePtr DataType_;
     DB::IColumn::MutablePtr Column_;
     TColumn* Data_;
-
-    void SetColumnChecked(DB::IColumn::MutablePtr column)
-    {
-        YT_VERIFY(Column_->structureEquals(*column));
-        Column_.swap(column);
-    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1402,7 +1394,6 @@ private:
             #define CASE(caseValueType, TColumn, dataType)                                       \
                 case ESimpleLogicalValueType::caseValueType:                                                                        \
                     converter = std::make_unique<TSimpleValueConverter<ESimpleLogicalValueType::caseValueType, TColumn>>( \
-                        descriptor,                                                                        \
                         dataType);                                                                         \
                     break;
 
@@ -1461,7 +1452,7 @@ private:
             case ESimpleLogicalValueType::Json: {
                 ValidateReadOnly(descriptor);
                 converter = std::make_unique<TSimpleValueConverter<ESimpleLogicalValueType::Json, DB::ColumnString>>(
-                    descriptor, std::make_shared<DB::DataTypeString>());
+                    std::make_shared<DB::DataTypeString>());
                 break;
             }
 
