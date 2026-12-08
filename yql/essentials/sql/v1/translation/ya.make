@@ -63,6 +63,7 @@ SRCS(
     sql_expression.cpp
     sql_flatten.cpp
     sql_group_by.cpp
+    sql_match.cpp
     sql_match_recognize.cpp
     sql_into_tables.cpp
     sql_query.cpp

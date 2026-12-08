@@ -3,10 +3,10 @@
 #include "select_yql.h"
 #include "sql_select_yql.h"
 #include "sql_call_expr.h"
+#include "sql_match.h"
 #include "sql_select.h"
 #include "sql_values.h"
 
-#include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/sql/v1/proto_parser/parse_tree.h>
 #include <yql/essentials/utils/utf8.h>
 
@@ -1538,11 +1538,6 @@ TNodeResult TSqlExpression::CaseRule(const TRule_case_expr& rule) {
                             /*isYqlSelect=*/IsYqlSelectProduced_);
 }
 
-TSQLResult<TExprOrIdent> TSqlExpression::MatchRule(const TRule_match_expr& rule) {
-    Ctx_.EnsureAvailable(GetPos(rule.GetToken1()), NYql::NFeature::MatchExpression);
-    return std::unexpected(ESQLError::Basic);
-}
-
 TSQLResult<TExprOrIdent> TSqlExpression::AtomExpr(const TRule_atom_expr& node, const TTrailingQuestions& tail) {
     // atom_expr:
     //     literal_value
@@ -1605,7 +1600,7 @@ TSQLResult<TExprOrIdent> TSqlExpression::AtomExpr(const TRule_atom_expr& node, c
             }
             break;
         case TRule_atom_expr::kAltAtomExpr7:
-            return MatchRule(node.GetAlt_atom_expr7().GetRule_match_expr1());
+            return TMatchTranslation(*this).Build(node.GetAlt_atom_expr7().GetRule_match_expr1());
         case TRule_atom_expr::kAltAtomExpr8: {
             const auto& alt = node.GetAlt_atom_expr8();
             TString module(Id(alt.GetRule_an_id_or_type1(), *this));
@@ -1713,7 +1708,7 @@ TSQLResult<TExprOrIdent> TSqlExpression::InAtomExpr(const TRule_in_atom_expr& no
             }
             break;
         case TRule_in_atom_expr::kAltInAtomExpr6:
-            return MatchRule(node.GetAlt_in_atom_expr6().GetRule_match_expr1());
+            return TMatchTranslation(*this).Build(node.GetAlt_in_atom_expr6().GetRule_match_expr1());
         case TRule_in_atom_expr::kAltInAtomExpr7: {
             const auto& alt = node.GetAlt_in_atom_expr7();
             TString module(Id(alt.GetRule_an_id_or_type1(), *this));

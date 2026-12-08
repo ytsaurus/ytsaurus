@@ -48,7 +48,6 @@ private:
     TNodePtr BitCastRule(const TRule_bitcast_expr& rule);
     TNodeResult ExistsRule(const TRule_exists_expr& rule);
     TNodeResult CaseRule(const TRule_case_expr& rule);
-    TSQLResult<TExprOrIdent> MatchRule(const TRule_match_expr& rule);
 
     TSQLResult<TExprOrIdent> AtomExpr(const TRule_atom_expr& node, const TTrailingQuestions& tail);
     TSQLResult<TExprOrIdent> InAtomExpr(const TRule_in_atom_expr& node, const TTrailingQuestions& tail);
