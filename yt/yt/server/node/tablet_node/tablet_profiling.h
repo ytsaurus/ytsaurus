@@ -10,6 +10,7 @@
 #include <yt/yt/server/lib/lsm/public.h>
 
 #include <yt/yt/ytlib/table_client/hunks.h>
+#include <yt/yt/ytlib/table_client/performance_counters.h>
 #include <yt/yt/ytlib/table_client/versioned_chunk_reader.h>
 
 #include <yt/yt/ytlib/chunk_client/public.h>
@@ -54,12 +55,12 @@ struct TLookupCounters
     NProfiling::TCounter RowCount;
     NProfiling::TCounter MissingRowCount;
     NProfiling::TCounter DataWeight;
-    NProfiling::TCounter UnmergedRowCount;
-    NProfiling::TCounter UnmergedMissingRowCount;
-    NProfiling::TCounter UnmergedDataWeight;
+    TEnumIndexedArray<NTableClient::EDataSource, NProfiling::TCounter> UnmergedRowCount;
+    TEnumIndexedArray<NTableClient::EDataSource, NProfiling::TCounter> UnmergedDataWeight;
     NProfiling::TCounter WastedUnmergedDataWeight;
 
     NProfiling::TTimeCounter CpuTime;
+    NProfiling::TTimeCounter WastedCpuTime;
     NProfiling::TTimeCounter DecompressionCpuTime;
     NYT::NProfiling::TEventTimer LookupDuration;
 
@@ -101,7 +102,6 @@ struct TSelectRowsCounters
     NProfiling::TCounter MissingRowCount;
     NProfiling::TCounter DataWeight;
     NProfiling::TCounter UnmergedRowCount;
-    NProfiling::TCounter UnmergedMissingRowCount;
     NProfiling::TCounter UnmergedDataWeight;
     NProfiling::TCounter WastedUnmergedDataWeight;
     NProfiling::TCounter ConcurrentStoreRotateErrors;
