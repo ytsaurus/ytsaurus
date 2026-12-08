@@ -18,8 +18,6 @@
 
 #include <yt/yt/core/actions/future.h>
 
-#include <yt/yt/core/concurrency/throughput_throttler.h>
-
 #include <yt/yt/core/logging/public.h>
 
 #include <util/string/join.h>
@@ -185,7 +183,7 @@ TServiceLogSource::TServiceLogSource(
             GetContext()->StatusProfiler->WithPrefix("/joiner"),
             GetContext()->ClientsCache,
             GetParameters()->TableJoiner))
-    , Throttler_(CreateReconfigurableThroughputThrottler(MakeThrottleConfig(), Logger, GetContext()->Profiler.WithMemOnly()))
+    , Throttler_(MakeThrottleConfig(), Logger, GetContext()->Profiler.WithMemOnly())
     , Finished_(false)
     , MinNextBatchOffset_(MakeKey())
     , NextOffset_(MakeKey())
@@ -193,7 +191,7 @@ TServiceLogSource::TServiceLogSource(
     SubscribeReconfigured(
         BIND([this] (const TDynamicSourceContextPtr& /*dynamicContext*/) mutable {
             Range_ = GetDynamicPartitionSpec()->Range;
-            Throttler_->Reconfigure(MakeThrottleConfig());
+            Throttler_.Reconfigure(MakeThrottleConfig());
         }));
 }
 
@@ -276,27 +274,22 @@ TFuture<std::vector<TServiceLogSource::TRecord>> TServiceLogSource::DoReadNextBa
         effectiveRange->Upper->Exclusive = !(*TryGetOffsetShift(*offsetLimitExclusive));
     }
 
-    ui64 lowHash = 0;
-    ui64 highHash = std::numeric_limits<ui64>::max();
-
+    const auto highHash = effectiveRange->Upper
+        ? FromUnversionedValue<ui64>(effectiveRange->Upper->Key.Underlying()[0])
+        : std::numeric_limits<ui64>::max();
     if (!ReadParsedCachedFuture_) {
-        if (effectiveRange->Lower) {
-            lowHash = NTableClient::FromUnversionedValue<ui64>(effectiveRange->Lower->Key.Underlying()[0]);
-        }
-        if (effectiveRange->Upper) {
-            highHash = NTableClient::FromUnversionedValue<ui64>(effectiveRange->Upper->Key.Underlying()[0]);
-        }
-        ui64 diffToHighHash = highHash - lowHash;
-        ui64 tryAcquireBlocks = diffToHighHash / HashBlockSize_ + 1;
-        ui64 acquiredBlocks = Throttler_->TryAcquireAvailable(tryAcquireBlocks);
-        ui64 effectiveHighHash = highHash;
-        YT_TLOG_INFO("Acquired blocks")
-            .With("AcquiredBlocks", acquiredBlocks);
-        if (acquiredBlocks < tryAcquireBlocks) {
-            effectiveHighHash = lowHash + acquiredBlocks * HashBlockSize_;
+        const auto lowHash = effectiveRange->Lower
+            ? FromUnversionedValue<ui64>(effectiveRange->Lower->Key.Underlying()[0])
+            : 0;
+        const auto length = highHash > lowHash ? highHash - lowHash : 1;
+        const auto acquired = Throttler_.TryAcquireAvailable(length);
+        if (acquired == 0) {
+            return MakeFuture(std::vector<TRecord>());
         }
 
-        if (!effectiveRange->Upper || MakeKey(effectiveHighHash) < effectiveRange->Upper->Key) {
+        auto effectiveHighHash = highHash;
+        if (acquired < length) {
+            effectiveHighHash = lowHash + acquired;
             effectiveRange->Upper = TServiceLogEndpoint();
             effectiveRange->Upper->Key = MakeKey(effectiveHighHash);
             effectiveRange->Upper->Exclusive = true;
@@ -470,7 +463,7 @@ TOffset TServiceLogSource::CreateOffset(const TKey& key, i64 shift) const
 
 const TOffset TServiceLogSource::FinishedOffset_ = MakeKey(1);
 
-NConcurrency::TThroughputThrottlerConfigPtr TServiceLogSource::MakeThrottleConfig() const
+THashRangeThrottler::TConfig TServiceLogSource::MakeThrottleConfig() const
 {
     if (!Range_) {
         THROW_ERROR_EXCEPTION("Range is not initialized");
@@ -485,15 +478,11 @@ NConcurrency::TThroughputThrottlerConfigPtr TServiceLogSource::MakeThrottleConfi
         upperHash = FromUnversionedValue<ui64>(Range_->Upper->Key.Underlying()[0]);
     }
 
-    ui64 blockCount = (upperHash - lowerHash) / HashBlockSize_;
-    double blocksPerSecond = blockCount / GetDynamicParameters()->DesiredCycleTime.SecondsFloat();
-    YT_TLOG_INFO("Throttler limit reset")
-        .With("BlocksPerSecond", blocksPerSecond);
-
-    auto throttlerConfig = New<NConcurrency::TThroughputThrottlerConfig>();
-    throttlerConfig->Limit = blocksPerSecond;
-    throttlerConfig->Period = GetDynamicParameters()->ThrottlerPeriod;
-    return throttlerConfig;
+    return {
+        .HashCount = upperHash - lowerHash,
+        .SweepPeriod = GetDynamicParameters()->DesiredCycleTime,
+        .BurstPeriod = GetDynamicParameters()->ThrottlerPeriod,
+    };
 }
 
 ////////////////////////////////////////////////////////////////////////////////

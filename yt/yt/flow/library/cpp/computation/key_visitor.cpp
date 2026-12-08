@@ -14,7 +14,6 @@
 
 #include <yt/yt/core/actions/future.h>
 
-#include <yt/yt/core/concurrency/config.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <algorithm>
@@ -70,26 +69,6 @@ TKeyRange TruncateRangeHashLength(const TKeyRange& range, ui64 length)
     };
 }
 
-} // namespace
-
-////////////////////////////////////////////////////////////////////////////////
-
-double ComputeKeyVisitorSweepRate(double span, double periodSeconds)
-{
-    YT_VERIFY(periodSeconds > 0);
-    // Floor at 1/period: a sub-1 limit never lets anything through.
-    const auto rate = std::max(1.0 / periodSeconds, span / periodSeconds);
-    // The throttler holds up to (1s * limit) tokens as a double and casts them to
-    // i64 on acquire; cap the rate at half of i64::max so that product never
-    // overflows the cast (which would wrap negative and trip YT_VERIFY).
-    const auto maxRate = std::numeric_limits<i64>::max() / 2.0;
-    return std::min(rate, maxRate);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-namespace {
-
 ////////////////////////////////////////////////////////////////////////////////
 
 bool NamesContain(const std::optional<THashSet<std::string>>& names, const std::string& name)
@@ -108,10 +87,10 @@ TKeyVisitor::TKeyVisitor(
     TDynamicKeyVisitorContextPtr dynamicContext)
     : Context_(std::move(context))
     , DynamicContext_(std::move(dynamicContext))
-    , Throttler_(CreateReconfigurableThroughputThrottler(
+    , Throttler_(
         BuildThrottlerConfig(),
         Context_->Logger,
-        Context_->Profiler.WithPrefix("/throttler").WithMemOnly()))
+        Context_->Profiler.WithPrefix("/throttler").WithMemOnly())
     , Logger(Context_->Logger)
     , Store_(New<TKeyVisitorStore>(
         Context_->ComputationId,
@@ -211,7 +190,7 @@ void TKeyVisitor::Reconfigure(TDynamicKeyVisitorContextPtr dynamicContext)
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
     YT_VERIFY(dynamicContext);
     DynamicContext_ = std::move(dynamicContext);
-    Throttler_->Reconfigure(BuildThrottlerConfig());
+    Throttler_.Reconfigure(BuildThrottlerConfig());
     if (BackgroundFillExecutor_) {
         BackgroundFillExecutor_->SetPeriod(DynamicContext_->DynamicSpec->BackgroundFillPeriod);
     }
@@ -349,23 +328,14 @@ void TKeyVisitor::Commit()
     PendingProcessedCount_ = 0;
 }
 
-NConcurrency::TThroughputThrottlerConfigPtr TKeyVisitor::BuildThrottlerConfig() const
+THashRangeThrottler::TConfig TKeyVisitor::BuildThrottlerConfig() const
 {
-    auto config = New<NConcurrency::TThroughputThrottlerConfig>();
-    if (DynamicContext_ && DynamicContext_->DynamicSpec) {
-        const auto period = DynamicContext_->DynamicSpec->Period.SecondsFloat();
-        if (period > 0) {
-            // Cover the partition's hash range in one period.
-            const auto lower = ExtractFirstUintFromKey(Context_->PartitionRange.Lower)
-                .value_or(std::numeric_limits<ui64>::min());
-            const auto upper = ExtractFirstUintFromKey(Context_->PartitionRange.Upper)
-                .value_or(std::numeric_limits<ui64>::max());
-            YT_VERIFY(upper >= lower);
-            const auto span = static_cast<double>(upper - lower);
-            config->Limit = ComputeKeyVisitorSweepRate(span, period);
-        }
-    }
-    return config;
+    return {
+        .HashCount = GetRangeHashLength(Context_->PartitionRange),
+        .SweepPeriod = DynamicContext_ && DynamicContext_->DynamicSpec
+            ? DynamicContext_->DynamicSpec->Period
+            : TDuration::Zero(),
+    };
 }
 
 bool TKeyVisitor::IsInCatchup() const
@@ -427,13 +397,14 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
 
     // Catch-up scales the scanned slice (not the throttler config) — Reconfigure
     // would drop accumulated delays and briefly free-run.
-    ui64 acquired = Throttler_->TryAcquireAvailable(static_cast<i64>(
-        std::min<ui64>(GetRangeHashLength(*range), std::numeric_limits<i64>::max())));
+    const auto length = GetRangeHashLength(*range);
+    auto acquired = Throttler_.TryAcquireAvailable(length);
     if (acquired == 0) {
         return EIterationOutcome::Idle;
     }
     if (InCatchup_) {
-        acquired = static_cast<ui64>(acquired * DynamicContext_->DynamicSpec->CatchupSpeedupMultiplier);
+        const auto scaled = acquired * DynamicContext_->DynamicSpec->CatchupSpeedupMultiplier;
+        acquired = scaled >= length ? length : static_cast<ui64>(scaled);
     }
     auto throttledRange = TruncateRangeHashLength(*range, acquired);
 

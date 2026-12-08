@@ -20,6 +20,7 @@ SRCS(
     ema_ut.cpp
     exponential_history_ut.cpp
     error_backtrace_enricher_ut.cpp
+    hash_range_throttler_ut.cpp
     indexed_yson_string_ut.cpp
     keyed_heap_ut.cpp
     lexicographically_serialize_ut.cpp
@@ -44,6 +45,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/common/unittests/mock
     yt/yt/flow/library/cpp/misc
     yt/yt/flow/library/cpp/misc/testing
+    yt/yt/library/profiling/solomon
 )
 
 SIZE(SMALL)

@@ -11,6 +11,7 @@ SRCS(
     destruction_context.cpp
     deploy_info.cpp
     deploy_url_provider.cpp
+    hash_range_throttler.cpp
     identifier.cpp
     crash_recorder.cpp
     cpu_accounting.cpp
