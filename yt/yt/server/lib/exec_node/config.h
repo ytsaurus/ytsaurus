@@ -12,6 +12,8 @@
 
 #include <yt/yt/library/nbd/config.h>
 
+#include <yt/yt/library/nbd/chunk/public.h>
+
 #include <yt/yt/library/dns_over_rpc/client/config.h>
 
 #include <yt/yt/library/gpu/config.h>
@@ -757,6 +759,9 @@ struct TNbdConfig
     TNbdClientConfigPtr Client;
     NNbd::TNbdServerConfigPtr Server;
     i64 BlockCacheCompressedDataCapacity;
+
+    //! Optional write-back cache for each chunk-backed RW NBD device.
+    NNbd::NChunk::TPageCacheConfigPtr PageCache;
 
     REGISTER_YSON_STRUCT(TNbdConfig);
 

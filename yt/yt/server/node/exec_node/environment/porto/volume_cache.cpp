@@ -767,6 +767,15 @@ TFuture<IBlockDevicePtr> TNbdVolumeFactory::CreateRWChunkNbdDevice(
     config->DataNodeNbdServiceRpcTimeout = chunkOptions.Spec.DataNodeNbdServiceRpcTimeout;
     config->DataNodeNbdServiceMakeTimeout = chunkOptions.Spec.DataNodeNbdServiceMakeTimeout;
     config->MultiplexingParallelism = chunkOptions.Spec.MultiplexingParallelism;
+    config->PageCache = nbdConfig->PageCache;
+
+    try {
+        config->Postprocess();
+    } catch (const std::exception& ex) {
+        return MakeFuture<IBlockDevicePtr>(
+            TError(NExecNode::EErrorCode::InvalidNbdDiskRequest, "Failed to configure chunk NBD")
+                .With(ex));
+    }
 
     YT_TLOG_DEBUG("Creating NBD device");
 
