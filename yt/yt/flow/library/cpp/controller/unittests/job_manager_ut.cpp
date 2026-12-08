@@ -2389,8 +2389,8 @@ TEST_F(TWindowHistoryTest, LateCommitUpdatesOpenCutsAndFutureAggregates)
     AddCommit("slow", 707);
     auto check = [&] (ui64 now, ui64 producer, ui64 later) {
         const auto result = Process(now);
-        const auto watermark = [&] (TComputationId id, TStreamId stream) {
-            return GetOrCrash(GetOrCrash(result.Streams, id), stream)->Progress->EventWatermark;
+        const auto watermark = [&] (TComputationId computationId, TStreamId stream) {
+            return GetOrCrash(GetOrCrash(result.Streams, computationId), stream)->Progress->EventWatermark;
         };
         EXPECT_EQ(watermark("producer", "stream"), TSystemTimestamp(producer));
         EXPECT_EQ(watermark("consumer", "result"), TSystemTimestamp(700));

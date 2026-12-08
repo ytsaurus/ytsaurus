@@ -845,7 +845,7 @@ TWindowProgressResult TWindowProgressTracker::Process(
     {
         TSystemTimestamp Event;
         EStreamState State = EStreamState::Active;
-        i64 Epoch;
+        i64 Epoch = -1;
     };
 
     std::vector<THashMap<TTimestamp, std::optional<TResolution>>> resolved(Streams_.size());
