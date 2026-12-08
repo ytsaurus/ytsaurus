@@ -151,7 +151,7 @@ private:
     const TLogger Logger;
     const TProfiler Profiler_;
 
-    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TPaddedSpinLock, SpinLock_);
 
     bool CheckPerCategoryLimitOvercommit_ = false;
 
