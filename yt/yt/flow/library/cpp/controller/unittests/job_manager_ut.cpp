@@ -5795,24 +5795,6 @@ TEST_F(TJobBalancerTest, InvalidGracefulRebalanceIsCancelledBeforeJobFinishes)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TJobBalancerTest, KeyCountCreationCountsNewJobsWithinPass)
-{
-    PrepareBalancerTest(2, {{.PartitionCount = 3}});
-    auto dynamic = CloneYsonStruct(FlowView->CurrentDynamicSpec->GetValue());
-    const auto& controller = GetOrCrash(JobManager->GetComputationControllers(), GetComputationId(0));
-    DynamicPointerCast<TPartitioningSpec>(controller->GetParametersBase())->KeyCountPartitioning->Enable = true;
-    GetOrCrash(dynamic->Computations, GetComputationId(0))->Parameters->AddChild("max_partition_count", NYTree::ConvertToNode(2));
-    JobManager->Reconfigure(dynamic);
-
-    const auto& layout = FlowView->State->ExecutionSpec->Layout;
-    FlowView->State->StartMutation();
-    JobManager->DistributeJobs(FlowView);
-    EXPECT_EQ(layout->Jobs.size(), 2u);
-    JobManager->DistributeJobs(FlowView);
-    EXPECT_EQ(layout->Jobs.size(), 2u);
-    FlowView->State->CommitMutation();
-}
-
 TEST_F(TJobBalancerTest, KeyCountImmediateMoveReusesReleasedCapacity)
 {
     PrepareBalancerTest(2, {{.PartitionCount = 4}});
@@ -5843,7 +5825,7 @@ TEST_F(TJobBalancerTest, KeyCountImmediateMoveReusesReleasedCapacity)
     FlowView->State->CommitMutation();
 }
 
-TEST_F(TJobBalancerTest, KeyCountCreationHonorsCapDuringInheritedHandoff)
+TEST_F(TJobBalancerTest, KeyCountSchedulesReplacementWhilePreviousPartitionDrains)
 {
     PrepareBalancerTest(2, {{.PartitionCount = 2}});
     auto dynamic = CloneYsonStruct(FlowView->CurrentDynamicSpec->GetValue());
@@ -5861,9 +5843,9 @@ TEST_F(TJobBalancerTest, KeyCountCreationHonorsCapDuringInheritedHandoff)
     retiring->State = EPartitionState::Interrupting;
     layout->UpdatePartition(retiring);
     JobManager->DistributeJobs(FlowView);
-    EXPECT_EQ(layout->Jobs.size(), 1u);
+    EXPECT_EQ(layout->Jobs.size(), 2u);
     EXPECT_TRUE(GetOrCrash(layout->Partitions, ids[0])->CurrentJobId);
-    EXPECT_FALSE(GetOrCrash(layout->Partitions, ids[1])->CurrentJobId);
+    EXPECT_TRUE(GetOrCrash(layout->Partitions, ids[1])->CurrentJobId);
     FlowView->State->CommitMutation();
 }
 

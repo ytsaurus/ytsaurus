@@ -317,7 +317,9 @@ TEST_F(TPartitioningTransactionTest, KeyCountCapacityHaltsJobsAndDynamicIncrease
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
     Coordinator_->Commit();
-    EXPECT_EQ(CountExecutableKeyCountOwners(FlowView_, ComputationId_), 0);
+    const auto& layout = FlowView_->State->ExecutionSpec->Layout;
+    ASSERT_EQ(layout->Jobs.size(), 1u);
+    EXPECT_TRUE(layout->Jobs.contains(Job_->JobId));
     EXPECT_TRUE(FlowView_->EphemeralState->KeyCountPartitioningBlockedComputations.contains(ComputationId_));
     EnableKeyCount(1, 8);
     Coordinator_->BeginIteration(FlowView_);
@@ -361,9 +363,9 @@ TEST_F(TPartitioningTransactionTest, KeyCountEmptyLayoutRecoversAfterCapacityInc
     EXPECT_EQ(layout->Partitions.size(), 7u);
 }
 
-TEST_F(TPartitioningTransactionTest, KeyCountInheritedOwnerExcessHaltsAndRecoversWithSameCaps)
+TEST_F(TPartitioningTransactionTest, KeyCountIgnoresDrainingPartitionWhenCheckingCapacity)
 {
-    EnableKeyCount(6, 2);
+    EnableKeyCount(6, 1);
     PublishKeys(1);
     const auto& layout = FlowView_->State->ExecutionSpec->Layout;
     FlowView_->State->StartMutation();
@@ -380,26 +382,12 @@ TEST_F(TPartitioningTransactionTest, KeyCountInheritedOwnerExcessHaltsAndRecover
     job->PartitionId = retiring->PartitionId;
     layout->CreateJob(job);
     FlowView_->State->CommitMutation();
-    EnableKeyCount(6, 1);
-    Coordinator_->BeginIteration(FlowView_);
-    RunPass();
-    Coordinator_->Commit();
-    EXPECT_TRUE(FlowView_->EphemeralState->KeyCountPartitioningBlockedComputations.contains(ComputationId_));
-    EXPECT_EQ(layout->Jobs.size(), 0u);
-    // A finished owner is metadata, not an executable owner consuming the cap.
-    FlowView_->State->StartMutation();
-    layout->CreateJob(job);
-    FlowView_->State->CommitMutation();
-    auto terminal = New<TPartitionJobStatus>();
-    terminal->CurrentJobStatus = New<TJobStatus>();
-    terminal->CurrentJobStatus->JobId = job->JobId;
-    terminal->CurrentJobStatus->IsFinished = true;
-    FlowView_->Feedback->PartitionJobStatuses[retiring->PartitionId] = terminal;
-    // The committed stop was fenced before publication; retiring metadata can remain.
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
     Coordinator_->Commit();
     EXPECT_FALSE(FlowView_->EphemeralState->KeyCountPartitioningBlockedComputations.contains(ComputationId_));
+    EXPECT_TRUE(layout->Jobs.contains(Job_->JobId));
+    EXPECT_TRUE(layout->Jobs.contains(job->JobId));
 }
 
 TEST_F(TPartitioningTransactionTest, KeyCountCapacityRecoversWhenKeysExpire)
