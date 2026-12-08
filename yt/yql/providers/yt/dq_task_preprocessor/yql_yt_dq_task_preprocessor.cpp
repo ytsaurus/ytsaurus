@@ -4,6 +4,8 @@
 #include <yt/yql/providers/yt/codec/yt_codec.h>
 #include <yt/yql/providers/yt/codec/yt_codec_io.h>
 #include <yt/yql/providers/yt/lib/yson_helpers/yson_helpers.h>
+#include <yt/yql/providers/yt/lib/yt_rpc_helpers/dq_writer_options.h>
+#include <yt/yql/providers/yt/lib/yt_rpc_helpers/yt_rpc_writer.h>
 #include <yql/essentials/providers/common/codec/yql_codec.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/utils/failure_injector/failure_injector.h>
@@ -15,6 +17,7 @@
 #include <yql/essentials/utils/yql_panic.h>
 
 #include <yt/cpp/mapreduce/client/client.h>
+#include <yt/cpp/mapreduce/interface/client_method_options.h>
 #include <yt/cpp/mapreduce/interface/io.h>
 
 #include <library/cpp/yson/node/node.h>
@@ -25,6 +28,7 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/guid.h>
+#include <util/generic/maybe.h>
 #include <util/generic/yexception.h>
 #include <util/generic/ptr.h>
 #include <util/system/env.h>
@@ -42,7 +46,14 @@ namespace {
 
 class TYtFullResultWriter: public IDqFullResultWriter {
 public:
-    TYtFullResultWriter(IFunctionRegistry::TPtr funcRegistry, NYT::ITransactionPtr tx, const TString& path, const TString& spec)
+    TYtFullResultWriter(
+        IFunctionRegistry::TPtr funcRegistry,
+        NYT::ITransactionPtr tx,
+        const TString& path,
+        const TString& spec,
+        const TString& clusterUrl,
+        const TString& queryToken,
+        bool useRpcWriter)
         : FuncRegistry_(std::move(funcRegistry))
         , Alloc(__LOCATION__)
         , TypeEnv(Alloc)
@@ -53,8 +64,17 @@ public:
     {
         Specs.SetUseSkiff("");
         Specs.Init(CodecContext, spec);
-        OutStream = tx->CreateRawWriter(NYT::TRichYPath{path}, Specs.MakeOutputFormat(), NYT::TTableWriterOptions());
-        TableWriter = MakeHolder<TMkqlWriterImpl>(OutStream, 4_MB);
+        if (useRpcWriter) {
+            auto richPath = NYT::TRichYPath{path};
+            richPath.TransactionId(tx->GetId());
+            OutStream = NDqs::CreateRpcTableWriter(
+                clusterUrl, queryToken, richPath, Specs.MakeOutputFormat(), NYT::TNode());
+        } else {
+            OutStream = tx->CreateRawWriter(
+                NYT::TRichYPath{path}, Specs.MakeOutputFormat(), NYT::TTableWriterOptions());
+        }
+        TableWriter = MakeHolder<TMkqlWriterImpl>(OutStream, 4_MB,
+            useRpcWriter ? TMkqlWriterImpl::ERawWriterMode::RpcSkiff : TMkqlWriterImpl::ERawWriterMode::Default);
         TableWriter->SetSpecs(Specs);
         Alloc.Release();
     }
@@ -293,6 +313,12 @@ public:
         if (auto p = GraphParams_.FindPtr("yt.full_result_table")) {
             try {
                 auto params = NYT::NodeFromYsonString(*p);
+                TMaybe<bool> rpcRequested;
+                if (params.HasKey("writer_options")) {
+                    YQL_ENSURE(params["writer_options"].IsString(),
+                        "YT full-result writer_options must be a serialized string");
+                    rpcRequested = NDqs::ParseDqWriterOptions(params["writer_options"].AsString());
+                }
                 if (YtEmulationMode_) {
                     return MakeHolder<TFileFullResultWriter>(FuncRegistry_, params["path"].AsString(), params["codecSpec"].AsString(), params["tableAttrs"].AsString());
                 } else {
@@ -312,14 +338,16 @@ public:
                     if (params.HasKey("root_tx")) {
                         auto rootTx = client->AttachTransaction(GetGuid(params["root_tx"].AsString()));
                         subTx = rootTx->StartTransaction();
-                        if (params.HasKey("external_tx")) {
-                            parentTx = client->AttachTransaction(GetGuid(params["external_tx"].AsString()));
-                        }
                     } else if (params.HasKey("external_tx")) {
                         parentTx = client->AttachTransaction(GetGuid(params["external_tx"].AsString()));
                         subTx = parentTx->StartTransaction();
                     } else {
                         subTx = client->StartTransaction();
+                    }
+
+                    FullResultSubTx_ = subTx;
+                    if (params.HasKey("root_tx") && params.HasKey("external_tx")) {
+                        parentTx = client->AttachTransaction(GetGuid(params["external_tx"].AsString()));
                     }
 
                     auto path = params["path"].AsString();
@@ -331,9 +359,10 @@ public:
 
                     TFailureInjector::Reach("full_result_fail_create", [&] { throw yexception() << "full_result_fail_create"; });
 
-                    FullResultSubTx_ = subTx;
-
-                    return MakeHolder<TYtFullResultWriter>(FuncRegistry_, subTx, path, params["codecSpec"].AsString());
+                    const bool useRpcWriter = NDqs::ShouldUseRpcWriter(NDqs::ResolveRpcWriterSetting(rpcRequested));
+                    return MakeHolder<TYtFullResultWriter>(
+                        FuncRegistry_, subTx, path, params["codecSpec"].AsString(),
+                        server, token ? SecureParams_.Value(token, "") : TString(), useRpcWriter);
                 }
             }
             catch (const NYT::TErrorResponse& e) {
@@ -356,7 +385,10 @@ private:
     const IFunctionRegistry::TPtr FuncRegistry_;
 };
 
-TDqTaskPreprocessorFactory CreateYtDqTaskPreprocessorFactory(bool ytEmulationMode, IFunctionRegistry::TPtr funcRegistry) {
+TDqTaskPreprocessorFactory CreateYtDqTaskPreprocessorFactory(
+    bool ytEmulationMode,
+    IFunctionRegistry::TPtr funcRegistry)
+{
     return [=]() {
         return new TYtDqTaskPreprocessor(ytEmulationMode, funcRegistry);
     };
