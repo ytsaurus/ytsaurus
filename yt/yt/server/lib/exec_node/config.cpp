@@ -2,7 +2,7 @@
 
 #include <yt/yt/ytlib/exec_node/public.h>
 
-#include <yt/yt/library/nbd/chunk/public.h>
+#include <yt/yt/library/nbd/chunk/config.h>
 
 #include <yt/yt/library/tracing/jaeger/sampler.h>
 
@@ -889,6 +889,8 @@ void TNbdConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("block_cache_compressed_data_capacity", &TThis::BlockCacheCompressedDataCapacity)
         .Default(512_MB);
+    registrar.Parameter("page_cache", &TThis::PageCache)
+        .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
