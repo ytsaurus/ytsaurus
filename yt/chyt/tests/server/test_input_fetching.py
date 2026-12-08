@@ -1260,8 +1260,15 @@ class TestInputFetching(ClickHouseTestBase):
             output_last_line_no_dist = output_no_dist[-1]["explain"].strip()
             output_last_line_dist = output_dist[-1]["explain"].strip()
 
-            assert output_last_line_no_dist.endswith("ReadFromYTRemote (Tables: [//tmp/t, ] )")
-            assert output_last_line_dist.endswith("ReadFromPreparedSource (Read from NullSource)")
+            assert output_last_line_no_dist.endswith("ReadFromYTCoordinator (Tables: [//tmp/t, ] )")
+            assert output_last_line_dist.endswith("ReadFromYTExecutor (Read from NullSource)")
+
+            query = f"SELECT a FROM `{table_path}` PREWHERE a = 1"
+            plan = clique.make_query("EXPLAIN PLAN actions=1, distributed=1 " + query)
+            lines = [row["explain"].strip() for row in plan]
+            source_index = lines.index("ReadFromYTExecutor (Read from NullSource)")
+            assert lines[source_index + 1] == "Prewhere info"
+            assert clique.make_query(query) == []
 
     @authors("buyval01")
     def test_timestamp_key_filtering(self):

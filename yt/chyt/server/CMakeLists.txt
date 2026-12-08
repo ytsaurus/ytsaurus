@@ -109,6 +109,7 @@ target_sources(yt-chyt-server PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_progress.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_registry.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/query_service.cpp
+  ${PROJECT_SOURCE_DIR}/yt/chyt/server/read_from_subquery_step.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/read_from_yt_step.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/read_plan.cpp
   ${PROJECT_SOURCE_DIR}/yt/chyt/server/read_range_inference.cpp

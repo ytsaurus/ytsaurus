@@ -1494,6 +1494,10 @@ std::shared_ptr<TSecondaryQueryBuilder> TQueryAnalyzer::GetSecondaryQueryBuilder
         auto& spec = tableSpecs.emplace_back(specTemplate);
         spec.TableIndex = index;
         spec.ReadSchema = Storages_[index]->GetSchema();
+        spec.SubqueryOptions.AllTablesStatic = std::ranges::none_of(Storages_[index]->GetTables(), [] (const auto& table) {
+            return table->Dynamic;
+        });
+        spec.SubqueryOptions.ReadInOrder = ReadInOrderMode_ != EReadInOrderMode::None;
 
         std::string scalarName = Format("yt_table_%v", index);
 

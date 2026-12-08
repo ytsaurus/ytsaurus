@@ -36,6 +36,8 @@ void FillDataSliceDescriptors(
 struct TSubqueryOptions {
     bool UseDistinctReadOptimization = false;
     bool UseMinMaxOptimization = false;
+    bool AllTablesStatic = false;
+    bool ReadInOrder = false;
 };
 
 struct TSubquerySpec

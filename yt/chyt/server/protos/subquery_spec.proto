@@ -11,6 +11,8 @@ message TSubqueryOptions
 {
     optional bool use_distinct_read_optimization = 1;
     optional bool use_min_max_optimization = 2;
+    optional bool all_tables_static = 4;
+    optional bool read_in_order = 5;
 }
 
 message TSubquerySpec

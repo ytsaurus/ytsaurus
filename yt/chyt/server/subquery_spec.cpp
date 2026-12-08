@@ -96,6 +96,8 @@ void ToProto(NProto::TSubquerySpec* protoSpec, const TSubquerySpec& spec)
     auto* protoSubqueryOptions = protoSpec->mutable_subquery_options();
     protoSubqueryOptions->set_use_distinct_read_optimization(spec.SubqueryOptions.UseDistinctReadOptimization);
     protoSubqueryOptions->set_use_min_max_optimization(spec.SubqueryOptions.UseMinMaxOptimization);
+    protoSubqueryOptions->set_all_tables_static(spec.SubqueryOptions.AllTablesStatic);
+    protoSubqueryOptions->set_read_in_order(spec.SubqueryOptions.ReadInOrder);
 }
 
 void FromProto(TSubquerySpec* spec, const NProto::TSubquerySpec& protoSpec)
@@ -133,6 +135,8 @@ void FromProto(TSubquerySpec* spec, const NProto::TSubquerySpec& protoSpec)
         const auto& protoSubqueryOptions = protoSpec.subquery_options();
         spec->SubqueryOptions.UseDistinctReadOptimization = protoSubqueryOptions.use_distinct_read_optimization();
         spec->SubqueryOptions.UseMinMaxOptimization = protoSubqueryOptions.use_min_max_optimization();
+        spec->SubqueryOptions.AllTablesStatic = protoSubqueryOptions.all_tables_static();
+        spec->SubqueryOptions.ReadInOrder = protoSubqueryOptions.read_in_order();
     }
 }
 

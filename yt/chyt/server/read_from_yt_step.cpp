@@ -294,7 +294,7 @@ TReadFromYTStep::TReadFromYTStep(
 
 String TReadFromYTStep::getName() const
 {
-    return "ReadFromYTRemote";
+    return "ReadFromYTCoordinator";
 }
 
 // Calling this method makes sense only _after_ the interpreter has processed the initial query and fields such as

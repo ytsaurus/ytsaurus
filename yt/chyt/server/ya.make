@@ -87,6 +87,7 @@ SRCS(
     query_progress.cpp
     query_registry.cpp
     query_service.cpp
+    read_from_subquery_step.cpp
     read_from_yt_step.cpp
     read_plan.cpp
     read_range_inference.cpp

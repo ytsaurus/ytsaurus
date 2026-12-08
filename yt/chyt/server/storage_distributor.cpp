@@ -1415,33 +1415,7 @@ public:
         }
 
         if (QueryContext_->SessionSettings->Prewhere->UseHeuristicColumnSizes) {
-            // Approximate column sizes based on their types.
-            // Column sizes are used to sort them for more optimal prewhere execution,
-            // so the exact column size does not matter. Column sizes only matter in relation to each other.
-            // Assume column weights as:
-            // Simple types -> 1
-            // Strings      -> 5
-            // Any          -> 10
-            // Composite    -> 20
-            std::unordered_map<std::string, DB::ColumnSize> columnSizes;
-            for (const auto& column : Schema_->Columns()) {
-                i64 columnWeight;
-                auto type = column.LogicalType();
-                if (IsV1Type(type)) {
-                    auto [typeV1, required] = CastToV1Type(type);
-                    if (typeV1 == ESimpleLogicalValueType::Any) {
-                        columnWeight = 10;
-                    } else if (IsStringLikeType(typeV1)) {
-                        columnWeight = 5;
-                    } else {
-                        columnWeight = 1;
-                    }
-                } else {
-                    columnWeight = 20;
-                }
-                columnSizes.emplace(column.Name(), columnWeight);
-            }
-            return columnSizes;
+            return EstimateColumnSizes(*Schema_);
         }
 
         for (const auto& table : Tables_) {
