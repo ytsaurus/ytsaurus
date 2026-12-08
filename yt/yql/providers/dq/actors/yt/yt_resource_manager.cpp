@@ -1188,6 +1188,7 @@ namespace NYql {
             }
 
             const bool enableLocalJobProxy = Options.YtBackend.GetUseLocalJobProxyForTableReads() ||
+                Options.YtBackend.GetUseLocalJobProxyForTableWrites() ||
                 Options.YtBackend.GetUseLocalJobProxyForResourceDownloads();
             auto operationSpec = NYT::BuildYsonNodeFluently()
                 .BeginMap()
