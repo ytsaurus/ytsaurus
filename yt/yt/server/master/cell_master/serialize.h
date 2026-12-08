@@ -252,7 +252,7 @@ DEFINE_ENUM(EMasterReign,
     ((TransactionSupervisorCausalTimestamps_26_2)                   (3376))  // danilalexeev
     ((CleanupCrossCellCopyCompats)                                  (3377))  // h0pless
     ((RemoveChunkWiseAccountingMigrationAccount)                    (3378))  // theevilbird
-    ((ConfigureSolomonExporterViaDynConfig)                         (3379))  // ivanzhukov
+    ((ForbidNonExternalSequoiaChunkOwners)                          (3379))  // babenko
     ((ValidateDesiredTabletCountBeforeSet)                          (3380))  // alexelexa
     ((XorAndEvenOddErasureCodecs_26_3)                              (3381))  // babenko
     ((DistributeOriginatorChunkSizes_26_3)                          (3382))  // dave11ar
@@ -265,7 +265,7 @@ DEFINE_ENUM(EMasterReign,
     ((TransactionSupervisorCausalTimestamps)                        (3404))  // danilalexeev
     ((CleanupCrossCellCopyCompats_27_1)                             (3405))  // h0pless
     ((FilteredDataNodeMediumDirectory)                              (3406))  // aleksandra-zh
-    ((ForbidNonExternalSequoiaChunkOwners)                          (3407))  // babenko
+    ((ForbidNonExternalSequoiaChunkOwners_27_1)                     (3407))  // babenko
     ((FixSecondaryIndexMovementFlag)                                (3408))  // sabdenovch
     ((RemoveChunkWiseAccountingMigrationAccount_27_1)               (3409))  // theevilbird
     ((ConfigureSolomonExporterViaDynConfig_27_1)                    (3410))  // ivanzhukov
