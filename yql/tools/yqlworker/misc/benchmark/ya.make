@@ -1,5 +1,3 @@
-NO_BUILD_IF(SANITIZER_TYPE)
-
 IF (OS_LINUX OR OS_DARWIN)
     G_BENCHMARK()
 
@@ -11,6 +9,8 @@ IF (OS_LINUX OR OS_DARWIN)
         yql/tools/yqlworker/misc
         yql/tools/yqlworker/misc/test_support
     )
+
+    INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
     END()
 ENDIF()
