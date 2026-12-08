@@ -979,7 +979,8 @@ private:
 
     void FillNodeDirectory(
         NNodeTrackerClient::NProto::TNodeDirectory* protoDirectory,
-        const std::vector<TP2PSuggestion>& blockPeers)
+        const std::vector<TP2PSuggestion>& blockPeers,
+        const NChunkClient::NProto::TAllyReplicasInfo& allyReplicas)
     {
         TNodeDirectoryBuilder nodeDirectoryBuilder(Bootstrap_->GetNodeDirectory(), protoDirectory);
 
@@ -988,11 +989,16 @@ private:
                 nodeDirectoryBuilder.Add(peer);
             }
         }
+
+        for (auto protoReplica : allyReplicas.replicas()) {
+            nodeDirectoryBuilder.Add(FromProto<TChunkReplicaWithMedium>(protoReplica).GetNodeId());
+        }
     }
 
     DECLARE_RPC_SERVICE_METHOD(NChunkClient::NProto, ProbeChunkSet)
     {
         auto workloadDescriptor = GetRequestWorkloadDescriptor(context);
+        bool fetchNodeDescriptors = request->fetch_node_descriptors();
 
         auto chunkCount = request->chunk_ids_size();
         context->AnnotateRequest()
@@ -1006,6 +1012,7 @@ private:
             request->ally_replicas_revisions_size() == request->chunk_ids_size());
 
         const auto& chunkRegistry = Bootstrap_->GetChunkRegistry();
+        std::optional<TNodeDirectoryBuilder> nodeDirectoryBuilder;
 
         int completeChunkCount = 0;
         for (int chunkIndex = 0; chunkIndex < request->chunk_ids_size(); ++chunkIndex) {
@@ -1045,6 +1052,19 @@ private:
                         : std::make_optional(FromProto<NHydra::TRevision>(request->ally_replicas_revisions(chunkIndex)));
 
                     ToProto(subresponse->mutable_ally_replicas(), allyReplicas);
+
+                    if (fetchNodeDescriptors) {
+                        if (!nodeDirectoryBuilder) {
+                            nodeDirectoryBuilder.emplace(
+                                Bootstrap_->GetNodeDirectory(),
+                                response->mutable_node_directory());
+                        }
+
+                        for (auto replica : allyReplicas.Replicas) {
+                            nodeDirectoryBuilder->Add(replica.GetNodeId());
+                        }
+                    }
+
                     YT_TLOG_DEBUG("Ally replicas suggested")
                         .With("ChunkId", chunkId)
                         .With("AllyReplicas", allyReplicas)
@@ -1121,14 +1141,19 @@ private:
 
         SuggestAllyReplicas(context);
 
+        std::vector<TP2PSuggestion> blockPeers;
         if (enableP2P) {
             const auto& p2pSnooper = Bootstrap_->GetP2PSnooper();
-            auto blockPeers = p2pSnooper->OnBlockProbe(chunkId, blockIndexes);
+            blockPeers = p2pSnooper->OnBlockProbe(chunkId, blockIndexes);
 
             AddBlockPeers(response->mutable_peer_descriptors(), blockPeers);
-            if (fetchNodeDescriptors) {
-                FillNodeDirectory(response->mutable_node_directory(), blockPeers);
-            }
+        }
+
+        if (fetchNodeDescriptors && (!blockPeers.empty() || response->has_ally_replicas())) {
+            FillNodeDirectory(
+                response->mutable_node_directory(),
+                blockPeers,
+                response->ally_replicas());
         }
 
         auto cachedBlockSize = 0L;
@@ -1500,19 +1525,24 @@ private:
 
             bool throttledLargeBlock = false;
 
+            std::vector<TP2PSuggestion> blockPeers;
             if (enableP2P) {
                 // NB: P2P manager might steal blocks and assign null values.
                 const auto& p2pSnooper = Bootstrap_->GetP2PSnooper();
-                auto blockPeers = p2pSnooper->OnBlockRead(
+                blockPeers = p2pSnooper->OnBlockRead(
                     chunkId,
                     blockIndexes,
                     &blocks,
                     &throttledLargeBlock,
                     readFromP2P);
                 AddBlockPeers(response->mutable_peer_descriptors(), blockPeers);
-                if (fetchNodeDescriptors) {
-                    FillNodeDirectory(response->mutable_node_directory(), blockPeers);
-                }
+            }
+
+            if (fetchNodeDescriptors && (!blockPeers.empty() || response->has_ally_replicas())) {
+                FillNodeDirectory(
+                    response->mutable_node_directory(),
+                    blockPeers,
+                    response->ally_replicas());
             }
 
             return PrepareGetBlocksResponse(
@@ -1801,6 +1831,7 @@ private:
         auto useDirectIO = request->use_direct_io();
         bool readAndCacheWholeBlocks = request->read_and_cache_whole_blocks();
         int blockCountToPrecache = request->block_count_to_precache();
+        bool fetchNodeDescriptors = request->fetch_node_descriptors();
 
         if (blockCountToPrecache < 0) {
             THROW_ERROR_EXCEPTION("BlockCountToPrecache cannot be negative");
@@ -1864,6 +1895,7 @@ private:
         }
 
         const auto& chunkRegistry = Bootstrap_->GetChunkRegistry();
+        std::optional<TNodeDirectoryBuilder> nodeDirectoryBuilder;
         for (const auto& subrequest : request->subrequests()) {
             auto chunkId = FromProto<TChunkId>(subrequest.chunk_id());
             auto chunk = chunkRegistry->FindChunk(chunkId);
@@ -1875,6 +1907,19 @@ private:
                 auto allyReplicasRevision = FromProto<NHydra::TRevision>(subrequest.ally_replicas_revision());
                 if (allyReplicas.Revision > allyReplicasRevision) {
                     ToProto(subresponse->mutable_ally_replicas(), allyReplicas);
+
+                    if (fetchNodeDescriptors) {
+                        if (!nodeDirectoryBuilder) {
+                            nodeDirectoryBuilder.emplace(
+                                Bootstrap_->GetNodeDirectory(),
+                                response->mutable_node_directory());
+                        }
+
+                        for (auto replica : allyReplicas.Replicas) {
+                            nodeDirectoryBuilder->Add(replica.GetNodeId());
+                        }
+                    }
+
                     YT_TLOG_DEBUG("Ally replicas suggested")
                         .With("ChunkId", chunkId)
                         .With("AllyReplicas", allyReplicas)

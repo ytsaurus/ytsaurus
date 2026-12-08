@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <yt/yt/server/node/data_node/ally_replica_manager.h>
 #include <yt/yt/server/node/data_node/bootstrap.h>
 #include <yt/yt/server/node/data_node/config.h>
 #include <yt/yt/server/node/data_node/data_node_service.h>
@@ -1145,7 +1146,8 @@ public:
         TWorkloadDescriptor workloadDescriptor = {},
         std::optional<TDuration> requestTimeout = {},
         std::optional<i64> ioConsumed = {},
-        std::optional<double> ioFairShareWeight = {})
+        std::optional<double> ioFairShareWeight = {},
+        bool fetchNodeDescriptors = false)
     {
         auto channel = ChannelFactory_->CreateChannel(DataNodeServiceAddress);
         TDataNodeServiceProxy proxy(channel);
@@ -1166,6 +1168,7 @@ public:
         req->set_populate_cache(populateCache);
         req->set_fetch_from_cache(fetchFromCache);
         req->set_fetch_from_disk(fetchFromDisk);
+        req->set_fetch_node_descriptors(fetchNodeDescriptors);
         YT_OPTIONAL_SET_PROTO(req, io_consumed, ioConsumed);
         YT_OPTIONAL_SET_PROTO(req, io_fair_share_weight, ioFairShareWeight);
 
@@ -1173,6 +1176,71 @@ public:
         readSessionId.Parts32[0] = Counter_++;
         ToProto(req->mutable_read_session_id(), readSessionId);
 
+        return req->Invoke();
+    }
+
+    auto ProbeBlockSet(
+        const TChunkId& chunkId,
+        const std::vector<int>& blockIndices,
+        bool fetchNodeDescriptors = false,
+        bool enableP2P = false)
+    {
+        auto channel = ChannelFactory_->CreateChannel(DataNodeServiceAddress);
+        TDataNodeServiceProxy proxy(channel);
+
+        auto req = proxy.ProbeBlockSet();
+        SetRequestWorkloadDescriptor(req, TWorkloadDescriptor{});
+        ToProto(req->mutable_chunk_id(), chunkId);
+
+        for (auto blockIndex : blockIndices) {
+            req->add_block_indexes(blockIndex);
+        }
+
+        req->set_enable_p2p(enableP2P);
+        req->set_fetch_node_descriptors(fetchNodeDescriptors);
+        req->SetTimeout(RequestTimeout_);
+        return req->Invoke();
+    }
+
+    auto ProbeChunkSet(
+        const std::vector<TChunkId>& chunkIds,
+        bool fetchNodeDescriptors = false)
+    {
+        auto channel = ChannelFactory_->CreateChannel(DataNodeServiceAddress);
+        TDataNodeServiceProxy proxy(channel);
+
+        auto req = proxy.ProbeChunkSet();
+        SetRequestWorkloadDescriptor(req, TWorkloadDescriptor{});
+
+        for (auto chunkId : chunkIds) {
+            ToProto(req->add_chunk_ids(), chunkId);
+            req->add_ally_replicas_revisions(0);
+        }
+
+        req->set_fetch_node_descriptors(fetchNodeDescriptors);
+        req->SetTimeout(RequestTimeout_);
+        return req->Invoke();
+    }
+
+    auto GetChunkFragmentSet(
+        const std::vector<TChunkId>& chunkIds,
+        bool fetchNodeDescriptors = false)
+    {
+        auto channel = ChannelFactory_->CreateChannel(DataNodeServiceAddress);
+        TDataNodeServiceProxy proxy(channel);
+
+        auto req = proxy.GetChunkFragmentSet();
+        SetRequestWorkloadDescriptor(req, TWorkloadDescriptor{});
+        ToProto(req->mutable_read_session_id(), TGuid::Create());
+        req->set_fetch_node_descriptors(fetchNodeDescriptors);
+
+        for (auto chunkId : chunkIds) {
+            auto* subrequest = req->add_subrequests();
+            ToProto(subrequest->mutable_chunk_id(), chunkId);
+            subrequest->set_ally_replicas_revision(0);
+        }
+
+        req->SetTimeout(RequestTimeout_);
         return req->Invoke();
     }
 
@@ -3661,6 +3729,119 @@ TEST_F(TDataNodeTest, DuplicatePutBlocksDoNotMakeUsedSpaceNegative)
         .ThrowOnError();
     EXPECT_GE(location->GetUsedSpace(), 0);
     EXPECT_EQ(location->GetUsedSpace(), initialUsedSpace);
+}
+
+TEST_F(TDataNodeTest, ReturnsAllyReplicaNodeDescriptorsWhenRequested)
+{
+    TSessionId sessionId(MakeRandomId(EObjectType::Chunk, TCellTag(0xf003)), GenericMediumIndex);
+    FillWithRandomBlocks(sessionId, /*blockCount*/ 1, /*blockSize*/ 1_KB);
+
+    auto allyNodeId = NNodeTrackerClient::TNodeId(42);
+    auto allyAddress = std::string("ally-node:9012");
+    GetDataNodeBootstrap()->GetNodeDirectory()->AddDescriptor(
+        allyNodeId,
+        NNodeTrackerClient::TNodeDescriptor(allyAddress));
+
+    NChunkClient::NProto::TChunkReplicaAnnouncement announcement;
+    ToProto(announcement.mutable_chunk_id(), sessionId.ChunkId);
+    announcement.add_replicas(
+        ToProto(TChunkReplicaWithMedium(
+            allyNodeId,
+            GenericChunkReplicaIndex,
+            DefaultStoreMediumIndex)));
+    announcement.set_revision(10);
+    std::vector<const NChunkClient::NProto::TChunkReplicaAnnouncement*> announcements{&announcement};
+    GetDataNodeBootstrap()->GetAllyReplicaManager()->OnAnnouncementsReceived(
+        announcements,
+        NNodeTrackerClient::TNodeId(1));
+
+    auto expectAllyDescriptor = [&] (const NNodeTrackerClient::NProto::TNodeDirectory& protoDirectory) {
+        auto directory = New<NNodeTrackerClient::TNodeDirectory>();
+        directory->MergeFrom(protoDirectory);
+        const auto* descriptor = directory->FindDescriptor(allyNodeId);
+        ASSERT_NE(descriptor, nullptr);
+        EXPECT_EQ(descriptor->GetDefaultAddress(), allyAddress);
+    };
+
+    // ProbeBlockSet.
+    {
+        auto rspWithout = WaitFor(ProbeBlockSet(sessionId.ChunkId, {0}, /*fetchNodeDescriptors*/ false))
+            .ValueOrThrow();
+        EXPECT_GT(rspWithout->ally_replicas().replicas_size(), 0);
+        EXPECT_FALSE(rspWithout->has_node_directory());
+
+        auto rspWith = WaitFor(ProbeBlockSet(sessionId.ChunkId, {0}, /*fetchNodeDescriptors*/ true))
+            .ValueOrThrow();
+        EXPECT_GT(rspWith->ally_replicas().replicas_size(), 0);
+        ASSERT_TRUE(rspWith->has_node_directory());
+        expectAllyDescriptor(rspWith->node_directory());
+    }
+
+    // GetBlockSet.
+    {
+        auto rspWithout = WaitFor(GetBlockSet(
+            sessionId.ChunkId,
+            {0},
+            /*populateCache*/ false,
+            /*fetchFromCache*/ false,
+            /*fetchFromDisk*/ true,
+            /*workloadDescriptor*/ {},
+            /*requestTimeout*/ {},
+            /*ioConsumed*/ {},
+            /*ioFairShareWeight*/ {},
+            /*fetchNodeDescriptors*/ false))
+            .ValueOrThrow();
+        EXPECT_GT(rspWithout->ally_replicas().replicas_size(), 0);
+        EXPECT_FALSE(rspWithout->has_node_directory());
+
+        auto rspWith = WaitFor(GetBlockSet(
+            sessionId.ChunkId,
+            {0},
+            /*populateCache*/ false,
+            /*fetchFromCache*/ false,
+            /*fetchFromDisk*/ true,
+            /*workloadDescriptor*/ {},
+            /*requestTimeout*/ {},
+            /*ioConsumed*/ {},
+            /*ioFairShareWeight*/ {},
+            /*fetchNodeDescriptors*/ true))
+            .ValueOrThrow();
+        EXPECT_GT(rspWith->ally_replicas().replicas_size(), 0);
+        ASSERT_TRUE(rspWith->has_node_directory());
+        expectAllyDescriptor(rspWith->node_directory());
+    }
+
+    // ProbeChunkSet.
+    {
+        auto rspWithout = WaitFor(ProbeChunkSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ false))
+            .ValueOrThrow();
+        ASSERT_EQ(rspWithout->subresponses_size(), 1);
+        EXPECT_GT(rspWithout->subresponses(0).ally_replicas().replicas_size(), 0);
+        EXPECT_FALSE(rspWithout->has_node_directory());
+
+        auto rspWith = WaitFor(ProbeChunkSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ true))
+            .ValueOrThrow();
+        ASSERT_EQ(rspWith->subresponses_size(), 1);
+        EXPECT_GT(rspWith->subresponses(0).ally_replicas().replicas_size(), 0);
+        ASSERT_TRUE(rspWith->has_node_directory());
+        expectAllyDescriptor(rspWith->node_directory());
+    }
+
+    // GetChunkFragmentSet.
+    {
+        auto rspWithout = WaitFor(GetChunkFragmentSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ false))
+            .ValueOrThrow();
+        ASSERT_EQ(rspWithout->subresponses_size(), 1);
+        EXPECT_GT(rspWithout->subresponses(0).ally_replicas().replicas_size(), 0);
+        EXPECT_FALSE(rspWithout->has_node_directory());
+
+        auto rspWith = WaitFor(GetChunkFragmentSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ true))
+            .ValueOrThrow();
+        ASSERT_EQ(rspWith->subresponses_size(), 1);
+        EXPECT_GT(rspWith->subresponses(0).ally_replicas().replicas_size(), 0);
+        ASSERT_TRUE(rspWith->has_node_directory());
+        expectAllyDescriptor(rspWith->node_directory());
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
