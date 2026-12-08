@@ -51,12 +51,11 @@ void TLowCardinalitySettings::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TConversionSettingsPtr TConversionSettings::Create(TCompositeSettingsPtr compositeSettings, TLowCardinalitySettingsPtr lowCardinalitySettings, bool adjustTimezoneForDateTypes)
+TConversionSettingsPtr TConversionSettings::Create(TCompositeSettingsPtr compositeSettings, TLowCardinalitySettingsPtr lowCardinalitySettings)
 {
     auto settings = New<TConversionSettings>();
     settings->Composite = std::move(compositeSettings);
     settings->LowCardinality = std::move(lowCardinalitySettings);
-    settings->AdjustTimezoneForDateTypes = adjustTimezoneForDateTypes;
     return settings;
 }
 
@@ -67,9 +66,6 @@ void TConversionSettings::Register(TRegistrar registrar)
 
     registrar.Parameter("low_cardinality", &TThis::LowCardinality)
         .DefaultNew();
-
-    registrar.Parameter("adjust_timezone_for_date_types", &TThis::AdjustTimezoneForDateTypes)
-        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -90,6 +86,9 @@ void TDynamicTableSettings::Register(TRegistrar registrar)
 
     registrar.Parameter("transaction_atomicity", &TThis::TransactionAtomicity)
         .Default(NTransactionClient::EAtomicity::Full);
+
+    registrar.Parameter("use_single_transaction", &TThis::UseSingleTransaction)
+        .Default(false);
 
     registrar.Parameter("fetch_from_tablets", &TThis::FetchFromTablets)
         .Default(false);
@@ -969,6 +968,8 @@ TPorts TClickHouseServerBootstrapConfig::GetPorts() const
 void TClickHouseServerDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("yt", &TThis::Yt)
+        .DefaultNew();
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
         .DefaultNew();
 }
 

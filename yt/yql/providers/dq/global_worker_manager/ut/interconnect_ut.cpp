@@ -31,7 +31,7 @@ TString LeaderAttributes(ui32 nodeId) {
     attributes[NCommonAttrs::ACTOR_NODEID_ATTR] = nodeId;
     attributes[NCommonAttrs::HOSTNAME_ATTR] = "localhost";
     attributes[NCommonAttrs::GRPCPORT_ATTR] = "1234";
-    attributes[NCommonAttrs::REVISION_ATTR] = GetProgramCommitId();
+    attributes[NCommonAttrs::REVISION_ATTR] = GetProgramHash();
     return NYT::NodeToYsonString(attributes);
 }
 
@@ -111,7 +111,7 @@ struct TWorkerManagerTest {
         request->SetNodeId(Allocator.NodeId());
         request->SetRole("worker_node");
         request->SetClusterName("test");
-        request->SetRevision(GetProgramCommitId());
+        request->SetRevision(GetProgramHash());
         request->SetCapacity(1);
         request->AddKnownNodes(Runtime.GetNodeId());
         NExecutionHelpers::GuidToProto(*request->MutableGuid(), WorkerId);

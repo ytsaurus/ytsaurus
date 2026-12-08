@@ -37,7 +37,32 @@ Writes to `failed_messages` commit atomically with the epoch's state and outputs
 
 `AddFailedMessage` does not undo earlier state changes, emitted messages, or timers. Validate the input before these actions if you need to defer them for a failed message.
 
-Currently, the mechanism saves messages for later investigation. Repair and replay will be added separately; Flow cannot automatically return saved messages to processing yet.
+## Repairing and discarding {#repair-and-discard}
+
+Before using either command on an existing pipeline, [migrate its internal tables](../../../flow/devops/vanilla/releases.md#yt-sync) to the current definitions, including creating and mounting `<pipeline_path>/repaired_messages`. This table is required for both repair and discard.
+
+The `yt flow repair-failed-message` and `yt flow discard-failed-message` commands repair and discard failed messages, respectively. For repair, the stream must still be an input of the specified computation in the currently applied spec. Discard also works for errors whose computation or stream has since been removed.
+
+`repair` takes the **complete** replacement payload as a YSON map with column names or a YSON list in stored schema order. In map form, specify every non-computed column, using `#` for absent optional values.
+
+For example, for a payload schema `{key: uint64, value: int64}` and grouping key `[7u]`:
+
+```bash
+yt flow repair-failed-message //home/example/pipeline \
+  --computation-id transform --message-id '"original-id"' \
+  --payload '{key=7u;value=42;}'
+```
+
+`message_id` is an opaque byte string; copy it from `failed_messages` without changes. `--message-id` accepts a **YSON-encoded** string, including quotation marks. If `--computation-id` and `--message-id` match multiple rows, add `--stream-id`, `--key`, or both filters to select one row. This applies to both repair and discard. `--key` is the original positional YSON list from the table; keep computed key components. Binary payload strings use the same YSON escaping. `--event-timestamp <seconds>` changes the event timestamp; omitting it preserves the original value.
+
+To permanently discard a message that has not been repaired:
+
+```bash
+yt flow discard-failed-message //home/example/pipeline \
+  --computation-id transform --message-id '"original-id"'
+```
+
+At this stage, `repair` only persists a replay request. Workers do not read `repaired_messages` yet. Automatic replay, notifications, list/gc commands, and UI will be added separately.
 
 ## Metrics
 

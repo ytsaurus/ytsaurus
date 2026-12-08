@@ -364,10 +364,16 @@ TRange<size_t> TCGVariables::GetOpaqueDataSizes() const
     return OpaquePointeeSizes_;
 }
 
+bool TCGVariables::HasFunctionContext() const
+{
+    return HasFunctionContext_;
+}
+
 void TCGVariables::Clear()
 {
     OpaquePointers_.clear();
     OpaquePointeeSizes_.clear();
+    HasFunctionContext_ = false;
     Holder_.Clear();
     OwningLiteralValues_.clear();
     LiteralValues_.reset();

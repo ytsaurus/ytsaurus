@@ -127,6 +127,11 @@ public:
         TStringBuf name,
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema = nullptr);
+    TInMemorySimpleExternalStateManagerPtr RegisterExternalState(
+        TStringBuf name,
+        NTableClient::TTableSchemaPtr stateSchema,
+        NTableClient::TTableSchemaPtr keySchema,
+        TExternalStateTimestampSpecPtr timestampSpec);
 
     //! Registers an arbitrary external state joiner under |name| (the name the function passes
     //! to InitExternalStateClient for a read-only TJoinedStateKeyClient). Preload is manual;
@@ -139,6 +144,11 @@ public:
         TStringBuf name,
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema = nullptr);
+    TInMemorySimpleExternalStateJoinerPtr RegisterExternalStateJoiner(
+        TStringBuf name,
+        NTableClient::TTableSchemaPtr stateSchema,
+        NTableClient::TTableSchemaPtr keySchema,
+        TExternalStateTimestampSpecPtr timestampSpec);
 
     //! Registers an internal state joiner under |name| reading this environment's own
     //! computation's internal state |stateName| (so a test can run the producing function and the

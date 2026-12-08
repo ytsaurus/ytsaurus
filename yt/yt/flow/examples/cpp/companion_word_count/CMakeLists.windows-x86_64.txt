@@ -22,7 +22,7 @@ set_property(TARGET yt-flow-examples-cpp-companion_word_count PROPERTY OUTPUT_NA
 target_link_libraries(yt-flow-examples-cpp-companion_word_count PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-word_count-lib
   cpp-companion-server

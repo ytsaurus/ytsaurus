@@ -1426,6 +1426,13 @@ const TArtifactStatistics& TJob::GetArtifactStatistics() const
     return ArtifactStatistics_;
 }
 
+bool TJob::HasJobProxyStatistics() const
+{
+    YT_ASSERT_THREAD_AFFINITY(JobThread);
+
+    return HasJobProxyStatistics_;
+}
+
 TYsonString TJob::GetStatistics() const
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
@@ -2964,8 +2971,7 @@ void TJob::OnJobProxyFinished(const TError& error)
                 .Via(Invoker_));
     } else {
         if (!error.IsOK()) {
-            // Synthetic phase transition: if job_proxy exits before reporting a result,
-            // we still need a finishing phase for job removal/cleanup invariants.
+            // NB: A finishing phase is required for job removal/cleanup invariants.
             if (JobPhase_.load() == EJobPhase::Running) {
                 SetJobPhase(EJobPhase::FinalizingJobProxy);
             }
@@ -3074,7 +3080,7 @@ void TJob::Cleanup()
         ResourceHolder_->ReleaseNonSlotResources();
     }
 
-    // Unsubscribe job prior to volume removal.
+    // Removing a volume unregisters its NBD device, so the job can only look it up before removal.
     UnsubscribeJobFromNbdDevices();
 
     auto removeVolume = [this] (IVolumePtr volume) {
@@ -3087,7 +3093,6 @@ void TJob::Cleanup()
     };
 
     {
-        // Unlink reusable non-root volumes so they can be re-linked in the next job.
         // Iterate mounts in reverse order to unlink nested mount points from leaf to root
         // (e.g. "outer/inner" before "outer"), otherwise parent unlink may fail.
         const auto& nonRootVolumes = FSSecretary_->GetNonRootVolumes();
@@ -3224,9 +3229,9 @@ void TJob::UnsubscribeJobFromNbdDevices()
     if (auto nbdServer = Bootstrap_->GetNbdServer()) {
         for (const auto& deviceId : FSSecretary_->ReleaseNbdDeviceIds()) {
             if (auto device = nbdServer->FindDevice(deviceId)) {
-                YT_TLOG_DEBUG("Unsubscribing job from NBD device errors")
-                    .With("DeviceId", deviceId);
                 device->UnsubscribeError(NbdErrorInterrupter_);
+                YT_TLOG_DEBUG("Unsubscribed job from NBD device errors")
+                    .With("DeviceId", deviceId);
             } else {
                 YT_TLOG_DEBUG("Failed to unsubscribe job from NBD device errors; device not found")
                     .With("DeviceId", deviceId);
@@ -3788,6 +3793,7 @@ TUserSandboxOptions TJob::BuildUserSandboxOptions()
     options.InodeLimit = FSSecretary_->GetSandboxInodeLimit();
 
     options.RootVolumeParams = FSSecretary_->GetRootVolumeParams();
+    options.NonRootVolumeParams = FSSecretary_->GetNonRootVolumeParams();
 
     options.VirtualSandboxOptions = FSSecretary_->GetVirtualSandboxOptions();
 
@@ -3904,6 +3910,7 @@ TFuture<std::vector<TArtifactPtr>> TJob::DownloadArtifacts()
                         [this, this_ = MakeStrong(this), compressedDataSize, cacheEventState] {
                             UpdateFileArtifactStatistics(compressedDataSize, cacheEventState->CacheEventType);
                         }));
+
                     if (cacheEventState->CacheEventType == ECacheEventType::Miss) {
                         auto downloadCpuFinish = GetCpuInstant();
                         Invoker_->Invoke(BIND_NO_PROPAGATE(
@@ -3993,7 +4000,7 @@ bool TJob::IsFatalError(const TError& error)
         error.FindMatching(NTableClient::EErrorCode::FormatCannotRepresentRow) ||
         error.FindMatching(NExecNode::EErrorCode::SetupCommandFailed) ||
         error.FindMatching(NExecNode::EErrorCode::GpuJobWithoutLayers) ||
-        error.FindMatching(NExecNode::EErrorCode::UserJobWithoutLayers) ||
+        error.FindMatching(EErrorCode::UserJobWithoutLayers) ||
         error.FindMatching(NExecNode::EErrorCode::GpuCheckCommandPreparationFailed) ||
         error.FindMatching(NExecNode::EErrorCode::VolumeSizeLimitExceeded) ||
         error.FindMatching(NExecNode::EErrorCode::FatalJobPreparationTimeout) ||
@@ -4672,6 +4679,7 @@ bool TJob::HasRootVolumeLayers() const
         auto volumeIt = volumes.find(volumeMount->VolumeId);
         return volumeIt != volumes.end() && !volumeIt->second.layers().empty();
     }
+
     return false;
 }
 
@@ -4737,6 +4745,7 @@ void FillJobStatus(NControllerAgent::NProto::TJobStatus* status, const TJobPtr& 
     status->set_job_execution_completed(job->IsJobProxyCompleted());
     status->set_interruption_reason(ToProto(job->GetInterruptionReason()));
     status->set_progress(job->GetProgress());
+    status->set_has_job_proxy_statistics(job->HasJobProxyStatistics());
     *status->mutable_total_input_data_statistics() = job->GetTotalInputDataStatistics();
     ToProto(status->mutable_time_statistics(), job->GetTimeStatistics());
 

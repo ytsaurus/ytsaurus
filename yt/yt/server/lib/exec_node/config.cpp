@@ -2,7 +2,7 @@
 
 #include <yt/yt/ytlib/exec_node/public.h>
 
-#include <yt/yt/library/nbd/chunk/public.h>
+#include <yt/yt/library/nbd/chunk/config.h>
 
 #include <yt/yt/library/tracing/jaeger/sampler.h>
 
@@ -285,10 +285,9 @@ void TChunkCacheDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("enforce_cache_quota", &TThis::EnforceCacheQuota)
         .Default(false);
 
-    registrar.Parameter("disk_space_gap_ratio", &TThis::DiskSpaceGapRatio)
-        .GreaterThanOrEqual(0.0)
-        .LessThanOrEqual(1.0)
-        .Default(0.02);
+    registrar.Parameter("disk_space_gap_bytes", &TThis::DiskSpaceGapBytes)
+        .GreaterThanOrEqual(0)
+        .Default(1_GB);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -783,7 +782,7 @@ void TJobCommonConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(5));
 
     registrar.Parameter("statistics_reporting_period", &TThis::StatisticsReportingPeriod)
-        .Default();
+        .Default(TDuration::Seconds(30));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -890,6 +889,8 @@ void TNbdConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("block_cache_compressed_data_capacity", &TThis::BlockCacheCompressedDataCapacity)
         .Default(512_MB);
+    registrar.Parameter("page_cache", &TThis::PageCache)
+        .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

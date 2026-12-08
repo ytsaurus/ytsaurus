@@ -4,6 +4,8 @@
 
 #include <yt/yt/ytlib/api/native/public.h>
 
+#include <any>
+
 namespace NYT::NCrossClusterReplicatedState {
 
 ////////////////////////////////////////////////////////////////////////////////

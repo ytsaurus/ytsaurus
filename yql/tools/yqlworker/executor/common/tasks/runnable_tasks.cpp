@@ -42,7 +42,7 @@
 #include <yql/essentials/core/layers/remote_layer_provider.h>
 #include <yql/essentials/core/services/yql_plan.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/http_download/http_download.h>
 #include <yql/essentials/core/url_lister/url_lister_manager.h>
 #include <yql/essentials/core/url_preprocessing/url_preprocessing.h>
@@ -625,6 +625,9 @@ public:
         }
         try {
             bool success = status == TProgram::TStatus::Ok;
+            if (success) {
+                GetPrimary()->SaveFlexibleStats();
+            }
             QContext_.GetWriter()->Put({GeneralInfoComponent, IsSuccessLabel}, success ? "1" : "0").GetValueSync();
             QContext_.GetWriter()->Put({GeneralInfoComponent, EndTimeLabel}, TInstant::Now().ToStringLocalUpToSeconds()).GetValueSync();
             QContext_.GetWriter()->Commit().GetValueSync();

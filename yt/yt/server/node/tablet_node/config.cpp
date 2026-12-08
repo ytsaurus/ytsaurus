@@ -630,6 +630,9 @@ void TSmoothMovementTrackerDynamicConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("source_tablet_snapshot_eviction_timeout", &TThis::SourceTabletSnapshotEvictionTimeout)
         .Default(TDuration::Minutes(1));
+
+    registrar.Parameter("barrier_transaction_abort_delay", &TThis::BarrierTransactionAbortDelay)
+        .Default(TDuration::Zero());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -637,7 +640,7 @@ void TSmoothMovementTrackerDynamicConfig::Register(TRegistrar registrar)
 void TRowCacheControllerDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("enabled", &TThis::Enabled)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("period", &TThis::Period)
         .Default(TDuration::Minutes(2));
     registrar.Parameter("memory_limit_gap_in_bytes", &TThis::MemoryLimitGapInBytes)

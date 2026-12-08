@@ -15,6 +15,7 @@ SRCS(
     distributed_chunk_session_pool_ut.cpp
     distributed_chunk_session_seal_monitor_ut.cpp
     downed_cell_tracker_ut.cpp
+    dynamic_table_access_log_ut.cpp
     encoded_row_stream_ut.cpp
     encoding_writer_ut.cpp
     multi_chunk_writer_ut.cpp
@@ -32,6 +33,7 @@ SRCS(
     native_replication_card_cache_ut.cpp
     object_service_cache_ut.cpp
     parallel_reader_memory_manager_ut.cpp
+    partition_tables_ut.cpp
     partitioner_ut.cpp
     permission_cache_ut.cpp
     protobuf_helpers_ut.cpp

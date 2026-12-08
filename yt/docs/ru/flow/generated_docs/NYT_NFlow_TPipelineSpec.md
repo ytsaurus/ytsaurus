@@ -5,18 +5,6 @@
 
 #|
 || **Параметр** | **Описание** ||
-|| `validate_binary_version` | **Тип**: `bool`
-**Значение по умолчанию**: `false`
- ||
-|| `binary_version` | **Тип**: `std::string`
-**Значение по умолчанию**: `TString("")`
- ||
-|| `validate_binary_checksum` | **Тип**: `bool`
-**Значение по умолчанию**: `false`
- ||
-|| `binary_checksum` | **Тип**: `std::string`
-**Значение по умолчанию**: `TString("")`
- ||
 || `computations` | **Тип**: `THashMap<`[NYT::NFlow::TComputationId](./all_yson_structs#NYT_NFlow_TComputationId)`, NYT::TIntrusivePtr<`[NYT::NFlow::TComputationSpec](./all_yson_structs#NYT_NFlow_TComputationSpec)`>>`
 **Значение по умолчанию**: `{}`
 Именованное перечисление всех узлов пайплайна. Ключи должны соответствовать `[0-9A-Za-z_-]+`. ||
@@ -29,5 +17,8 @@
 || `failure_handler` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TFailureHandlerSpec](./all_yson_structs#NYT_NFlow_TFailureHandlerSpec)`>`
 **Значение по умолчанию**: `{}`
 Явное сохранение проблемных сообщений в таблицу failed_messages пайплайна. ||
+|| `experimental_progress_mode` | **Тип**: [NYT::NFlow::EProgressMode](./all_yson_structs#NYT_NFlow_EProgressMode)
+**Значение по умолчанию**: `traverse`
+Алгоритм расчёта вотермарок и остановки пайплайна. При `inflight_windows` контроллер использует снимки партиций на момент коммита, при `traverse` — Traverse. ||
 |#
 

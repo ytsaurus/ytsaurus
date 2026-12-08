@@ -23,6 +23,18 @@ TEST(TCompanionConfigTest, SessionIdIsOmittedUntilSet)
     EXPECT_EQ("session", restored->SessionId);
 }
 
+TEST(TCompanionConfigTest, ExecutionTransportIsBackwardCompatible)
+{
+    auto config = New<TCompanionExecutionConfig>();
+    EXPECT_EQ(ECompanionTransport::Grpc, config->Transport);
+    EXPECT_FALSE(NYTree::ConvertToNode(config)->AsMap()->FindChild("transport"));
+
+    config->Transport = ECompanionTransport::YTRpc;
+    auto node = NYTree::ConvertToNode(config);
+    EXPECT_EQ("yt_rpc", node->AsMap()->GetChildOrThrow("transport")->GetValue<std::string>());
+    EXPECT_EQ(ECompanionTransport::YTRpc, NYTree::ConvertTo<TCompanionExecutionConfigPtr>(node)->Transport);
+}
+
 TEST(TCompanionConfigTest, CompanionProcessCountDefaultsToAuto)
 {
     auto config = New<TCompanionConfig>();

@@ -433,7 +433,9 @@ public:
 
             DoRun();
         }));
-        return promise.ToFuture();
+
+        // TODO(ermolovd): Support canceling an in-flight TLS write (YT-30732).
+        return promise.ToFuture().ToUncancelable();
     }
 
     TFuture<void> CloseRead() override
@@ -660,7 +662,7 @@ private:
             WriteBuffer_.Reset();
             MaybeStartUnderlyingIO(false);
 
-            // Complete the write after the last chunk of ciphertext reaches the transport.
+            // Finish the TLS write only after the socket has accepted the last chunk.
             if (!UnderlyingWriteActive_) {
                 WriteActive_ = false;
                 --ActiveIOCount_;

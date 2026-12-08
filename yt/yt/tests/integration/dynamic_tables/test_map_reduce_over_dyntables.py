@@ -135,6 +135,15 @@ class TestMapOnDynamicTables(YTEnvSetup):
         assert_items_equal(read_table("//tmp/t_out"), rows)
         assert get_master_locate_count_delta(locate_counters) == 0
 
+    @staticmethod
+    def _make_map_input_row_batches():
+        return [
+            [{"key": i, "value": str(i)} for i in range(10)],
+            [{"key": i, "value": str(i + 1)} for i in range(3)],
+            [{"key": i, "value": str(i + 2)} for i in range(2, 6)],
+            [{"key": i, "value": str(i + 3)} for i in range(7, 8)],
+        ]
+
     @authors("savrus", "apollo1321")
     @parametrize_external
     @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
@@ -151,7 +160,7 @@ class TestMapOnDynamicTables(YTEnvSetup):
         set("//tmp/t/@min_compaction_store_count", 5)
         create("table", "//tmp/t_out")
 
-        rows = [{"key": i, "value": str(i)} for i in range(10)]
+        rows, rows1, rows2, rows3 = self._make_map_input_row_batches()
         sync_mount_table("//tmp/t")
         insert_rows("//tmp/t", rows)
         sync_unmount_table("//tmp/t")
@@ -160,17 +169,14 @@ class TestMapOnDynamicTables(YTEnvSetup):
 
         assert_items_equal(read_table("//tmp/t_out"), rows)
 
-        rows1 = [{"key": i, "value": str(i + 1)} for i in range(3)]
         sync_mount_table("//tmp/t")
         insert_rows("//tmp/t", rows1)
         sync_unmount_table("//tmp/t")
 
-        rows2 = [{"key": i, "value": str(i + 2)} for i in range(2, 6)]
         sync_mount_table("//tmp/t")
         insert_rows("//tmp/t", rows2)
         sync_unmount_table("//tmp/t")
 
-        rows3 = [{"key": i, "value": str(i + 3)} for i in range(7, 8)]
         sync_mount_table("//tmp/t")
         insert_rows("//tmp/t", rows3)
         sync_unmount_table("//tmp/t")
@@ -197,20 +203,53 @@ class TestMapOnDynamicTables(YTEnvSetup):
 
         assert_items_equal(read_table("//tmp/t_out"), rows)
 
-        if not ordered:
-            # Check explicitly set job counts for unordered operation.
-            for job_count in [1, 5, len(rows), len(rows) + 1]:
-                map(
-                    in_="//tmp/t",
-                    out="//tmp/t_out",
-                    ordered=ordered,
-                    command="cat",
-                    spec={
-                        "job_count": job_count,
-                    }
-                )
+    @authors("savrus", "apollo1321")
+    @parametrize_external
+    @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
+    @pytest.mark.parametrize("sort_order", [None, "ascending"])
+    def test_map_on_dynamic_table_with_job_counts(self, external, sort_order, optimize_for):
+        sync_create_cells(1)
+        self._create_simple_dynamic_table(
+            "//tmp/t",
+            sort_order=sort_order,
+            optimize_for=optimize_for,
+            external=external,
+        )
+        set("//tmp/t/@min_compaction_store_count", 5)
 
-                assert_items_equal(read_table("//tmp/t_out"), rows)
+        row_batches = self._make_map_input_row_batches()
+        expected_rows = [row for row_batch in row_batches for row in row_batch]
+        if sort_order == "ascending":
+            latest_rows_by_key = {row["key"]: row for row in expected_rows}
+            expected_rows = list(latest_rows_by_key.values())
+
+        sync_mount_table("//tmp/t")
+        for row_batch in row_batches:
+            insert_rows("//tmp/t", row_batch)
+            sync_flush_table("//tmp/t")
+        sync_unmount_table("//tmp/t")
+
+        assert len(get("//tmp/t/@chunk_ids")) == 4
+
+        operations = []
+        for job_count in [1, 5, len(expected_rows), len(expected_rows) + 1]:
+            output = f"//tmp/t_out_{job_count}"
+            create("table", output)
+            op = map(
+                in_="//tmp/t",
+                out=output,
+                ordered=False,
+                command="cat",
+                track=False,
+                spec={
+                    "job_count": job_count,
+                }
+            )
+            operations.append((op, output))
+
+        for op, output in operations:
+            op.track()
+            assert_items_equal(read_table(output), expected_rows)
 
     @authors("savrus")
     @parametrize_external
@@ -807,16 +846,16 @@ class TestMapOnDynamicTables(YTEnvSetup):
         for i in range(1, 4):
             input_v_ts[i] = input_row_eq_timestamp[f"$timestamp:v{i}"]
 
-        def check_single_ts(i):
-            output = create_output_table(default_schema)
+        output = create_output_table(default_schema)
 
-            def checker(operation, **args):
-                operation(
-                    in_=f"{operation_read_options}{input}",
-                    out=f"{operation_write_options}{output}",
-                    **args,
-                )
+        def timestamp_checker(operation, **args):
+            operation(
+                in_=f"{operation_read_options}{input}",
+                out=f"{operation_write_options}{output}",
+                **args,
+            )
 
+            for i in range(1, 4):
                 row = select_rows(
                     f"k from [{output}] where [$timestamp:v{i}] = {input_v_ts[i]}",
                     versioned_read_options=versioned_read_options,
@@ -824,11 +863,7 @@ class TestMapOnDynamicTables(YTEnvSetup):
                 assert len(row) == 1
                 assert row[0]["k"] == eq_timestamp_rows_count
 
-            check_all_operations(checker)
-
-        check_single_ts(1)
-        check_single_ts(2)
-        check_single_ts(3)
+        check_all_operations(timestamp_checker)
 
         def chunk_view_timestamp_checker(input_query, input_schema_columns, no_ts_column):
             output = create_output_table(default_schema)

@@ -32,7 +32,7 @@ target_compile_options(yt-flow-library-cpp-companion-benchmark PRIVATE
 target_link_libraries(yt-flow-library-cpp-companion-benchmark PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-testing-gbenchmark
   library-cpp-companion

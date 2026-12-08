@@ -787,6 +787,9 @@ struct TAutoMergeConfig
 
     ESingleChunkTeleportStrategy SingleChunkTeleportStrategy;
 
+    //! On forced completion, teleport unmerged chunks to output tables.
+    bool EnableTeleportRemainingChunks;
+
     REGISTER_YSON_STRUCT(TAutoMergeConfig);
 
     static void Register(TRegistrar registrar);
@@ -2525,6 +2528,9 @@ struct TOperationRuntimeParametersUpdate
     bool ContainsPool() const;
 
     bool IsAllowedForPoolManagers() const;
+
+    //! |std::nullopt| denotes all pool trees.
+    std::optional<THashSet<std::string>> ComputePoolTreeIdsForPermissionValidation() const;
 
     NYTree::EPermissionSet GetRequiredPermissions() const;
 

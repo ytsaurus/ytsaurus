@@ -272,6 +272,9 @@ void TPoolTreeProfileManager::ProfileElement(
     writer->AddGauge("/weight", element->GetWeight());
     profileDominantFairShare("/dominant_fair_share", attributes.FairShare);
     profileDominantFairShare("/dominant_promised_guarantee_fair_share", attributes.PromisedGuaranteeFairShare);
+    writer->AddGauge(
+        "/dominant_promised_guarantee_deficit_share",
+        MaxComponent(element->PostUpdateAttributes().PromisedGuaranteeDeficitShare));
     writer->AddGauge("/dominant_limited_demand_share", MaxComponent(element->LimitedDemandShare()));
 
     if (element->PostUpdateAttributes().LocalSatisfactionRatio < InfiniteSatisfactionRatio) {
@@ -350,6 +353,12 @@ void TPoolTreeProfileManager::ProfileElement(
 
         profileVectorFairShare("/fair_share", attributes.FairShare);
         profileVectorFairShare("/promised_guarantee_fair_share", attributes.PromisedGuaranteeFairShare);
+
+        ProfileResourceVector(
+            writer,
+            profiledResources,
+            element->PostUpdateAttributes().PromisedGuaranteeDeficitShare,
+            "/promised_guarantee_deficit_share");
 
         ProfileResourceVector(
             writer,

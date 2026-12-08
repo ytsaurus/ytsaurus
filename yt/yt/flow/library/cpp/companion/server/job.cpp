@@ -16,6 +16,8 @@
 
 #include <yt/yt/flow/library/cpp/process_function/host/computation.h>
 
+#include <yt/yt/core/actions/current_invoker.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <util/generic/map.h>
@@ -223,7 +225,13 @@ void TJob::ProfileStates(
 {
     for (const auto& state : states) {
         if (auto it = summaries.find(state.name()); it != summaries.end()) {
-            it->second.Size.Record(state.ByteSizeLong());
+            auto size = state.ByteSizeLong();
+            for (const auto& item : state.stateitems()) {
+                if (item.has_state_attachment()) {
+                    size += item.state_attachment().length();
+                }
+            }
+            it->second.Size.Record(size);
             it->second.ItemCount.Record(state.stateitems_size());
         }
     }
@@ -306,6 +314,7 @@ bool TJob::EnsureInitialized()
     auto context = New<TProcessFunctionContext>();
     context->InitContext = initContext;
     context->ComputationSpec = Spec_;
+    context->Invoker = GetCurrentInvoker();
     context->Logger = CompanionServerLogger()
         .WithTag("JobId", JobId_)
         .WithTag("ComputationId", ComputationId_)
@@ -347,7 +356,9 @@ std::optional<THashMap<TResourceId, IResourcePtr>> TJob::AcquireRequiredResource
 
 bool TJob::ProcessBatch(
     const NProto::NCompanion::TReqProcessBatch& request,
-    NProto::NCompanion::TResponseData* data)
+    NProto::NCompanion::TResponseData* data,
+    const std::vector<TSharedRef>& requestAttachments,
+    std::vector<TSharedRef>* responseAttachments)
 {
     if (!EnsureInitialized()) {
         return false;
@@ -360,7 +371,7 @@ bool TJob::ProcessBatch(
         ? OverrideSpecCache_.Resolve(request.streams())
         : StreamSpecs_;
 
-    auto input = ParseProcessBatchRequest(request, messageStreamSpecs, Spec_->GroupBySchema);
+    auto input = ParseProcessBatchRequest(request, messageStreamSpecs, Spec_->GroupBySchema, requestAttachments);
     StateStore_->LoadBatch(input);
 
     auto runtimeContext = hasStreamOverride
@@ -394,7 +405,8 @@ bool TJob::ProcessBatch(
         outputCollector->TakeGroups(),
         internalStates,
         externalStates,
-        messageStreamSpecs);
+        messageStreamSpecs,
+        responseAttachments);
     return true;
 }
 

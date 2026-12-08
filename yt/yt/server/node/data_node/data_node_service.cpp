@@ -1,4 +1,5 @@
 #include "data_node_service.h"
+#include "data_node_service_detail.h"
 
 #include "ally_replica_manager.h"
 #include "bootstrap.h"
@@ -189,6 +190,84 @@ void SetIOConsumed(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace NDetail {
+
+namespace {
+
+TTableSampleKeyBound GetTableSampleKeyBound(
+    const NChunkClient::NProto::TReadLimit* readLimit,
+    const TProtobufString* legacyKey,
+    bool isUpper,
+    int keyLength)
+{
+    if (readLimit) {
+        NChunkClient::TReadLimit parsedReadLimit;
+        NChunkClient::FromProto(&parsedReadLimit, *readLimit, isUpper, keyLength);
+        if (parsedReadLimit.GetRowIndex() ||
+            parsedReadLimit.GetOffset() ||
+            parsedReadLimit.GetChunkIndex() ||
+            parsedReadLimit.GetTabletIndex() ||
+            readLimit->has_key_index())
+        {
+            THROW_ERROR_EXCEPTION("Table sample read limit may contain only a key bound");
+        }
+        return parsedReadLimit.KeyBound()
+            ? std::move(parsedReadLimit.KeyBound())
+            : TOwningKeyBound::MakeUniversal(isUpper);
+    }
+
+    if (legacyKey) {
+        return FromProto<TLegacyOwningKey>(*legacyKey);
+    }
+    return TOwningKeyBound::MakeUniversal(isUpper);
+}
+
+bool TestTableSampleKeyBound(
+    TUnversionedRow key,
+    const TTableSampleKeyBound& bound,
+    bool isUpper)
+{
+    if (const auto* keyBound = std::get_if<TOwningKeyBound>(&bound)) {
+        return TestKeyWithWidening(key.Elements(), ToKeyBoundRef(*keyBound));
+    }
+    // Padding with nulls would change the ordering of short keys in legacy requests.
+    const auto& legacyKey = std::get<TLegacyOwningKey>(bound);
+    return isUpper ? key < legacyKey : key >= legacyKey;
+}
+
+} // namespace
+
+TTableSampleKeyRange GetTableSampleKeyRange(
+    const TReqGetTableSamples::TSampleRequest& request,
+    int keyLength)
+{
+    return {
+        .LowerBound = GetTableSampleKeyBound(
+            request.has_lower_limit() ? &request.lower_limit() : nullptr,
+            request.has_lower_key() ? &request.lower_key() : nullptr,
+            /*isUpper*/ false,
+            keyLength),
+        .UpperBound = GetTableSampleKeyBound(
+            request.has_upper_limit() ? &request.upper_limit() : nullptr,
+            request.has_upper_key() ? &request.upper_key() : nullptr,
+            /*isUpper*/ true,
+            keyLength),
+    };
+}
+
+bool IsTableSampleKeyInRange(
+    TUnversionedRow key,
+    const TTableSampleKeyRange& range)
+{
+    return
+        TestTableSampleKeyBound(key, range.LowerBound, /*isUpper*/ false) &&
+        TestTableSampleKeyBound(key, range.UpperBound, /*isUpper*/ true);
+}
+
+} // namespace NDetail
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TDataNodeService
     : public TOverloadControllingServiceBase<TServiceBase>
 {
@@ -260,11 +339,13 @@ public:
             .SetCancelable(true)
             .SetQueueSizeLimit(5'000)
             .SetConcurrencyLimit(5'000));
+        // Pooled responses would keep chunk meta allocations after Clear().
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetChunkMeta)
             .SetCancelable(true)
             .SetQueueSizeLimit(5'000)
             .SetConcurrencyLimit(5'000)
             .SetHeavy(true)
+            .SetAllowPool(false)
             .SetRequestQueueProvider(GetChunkMetaQueue_));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetChunkSliceDataWeights)
             .SetCancelable(true)
@@ -898,7 +979,8 @@ private:
 
     void FillNodeDirectory(
         NNodeTrackerClient::NProto::TNodeDirectory* protoDirectory,
-        const std::vector<TP2PSuggestion>& blockPeers)
+        const std::vector<TP2PSuggestion>& blockPeers,
+        const NChunkClient::NProto::TAllyReplicasInfo& allyReplicas)
     {
         TNodeDirectoryBuilder nodeDirectoryBuilder(Bootstrap_->GetNodeDirectory(), protoDirectory);
 
@@ -907,11 +989,16 @@ private:
                 nodeDirectoryBuilder.Add(peer);
             }
         }
+
+        for (auto protoReplica : allyReplicas.replicas()) {
+            nodeDirectoryBuilder.Add(FromProto<TChunkReplicaWithMedium>(protoReplica).GetNodeId());
+        }
     }
 
     DECLARE_RPC_SERVICE_METHOD(NChunkClient::NProto, ProbeChunkSet)
     {
         auto workloadDescriptor = GetRequestWorkloadDescriptor(context);
+        bool fetchNodeDescriptors = request->fetch_node_descriptors();
 
         auto chunkCount = request->chunk_ids_size();
         context->AnnotateRequest()
@@ -925,6 +1012,7 @@ private:
             request->ally_replicas_revisions_size() == request->chunk_ids_size());
 
         const auto& chunkRegistry = Bootstrap_->GetChunkRegistry();
+        std::optional<TNodeDirectoryBuilder> nodeDirectoryBuilder;
 
         int completeChunkCount = 0;
         for (int chunkIndex = 0; chunkIndex < request->chunk_ids_size(); ++chunkIndex) {
@@ -964,6 +1052,19 @@ private:
                         : std::make_optional(FromProto<NHydra::TRevision>(request->ally_replicas_revisions(chunkIndex)));
 
                     ToProto(subresponse->mutable_ally_replicas(), allyReplicas);
+
+                    if (fetchNodeDescriptors) {
+                        if (!nodeDirectoryBuilder) {
+                            nodeDirectoryBuilder.emplace(
+                                Bootstrap_->GetNodeDirectory(),
+                                response->mutable_node_directory());
+                        }
+
+                        for (auto replica : allyReplicas.Replicas) {
+                            nodeDirectoryBuilder->Add(replica.GetNodeId());
+                        }
+                    }
+
                     YT_TLOG_DEBUG("Ally replicas suggested")
                         .With("ChunkId", chunkId)
                         .With("AllyReplicas", allyReplicas)
@@ -1040,14 +1141,19 @@ private:
 
         SuggestAllyReplicas(context);
 
+        std::vector<TP2PSuggestion> blockPeers;
         if (enableP2P) {
             const auto& p2pSnooper = Bootstrap_->GetP2PSnooper();
-            auto blockPeers = p2pSnooper->OnBlockProbe(chunkId, blockIndexes);
+            blockPeers = p2pSnooper->OnBlockProbe(chunkId, blockIndexes);
 
             AddBlockPeers(response->mutable_peer_descriptors(), blockPeers);
-            if (fetchNodeDescriptors) {
-                FillNodeDirectory(response->mutable_node_directory(), blockPeers);
-            }
+        }
+
+        if (fetchNodeDescriptors && (!blockPeers.empty() || response->has_ally_replicas())) {
+            FillNodeDirectory(
+                response->mutable_node_directory(),
+                blockPeers,
+                response->ally_replicas());
         }
 
         auto cachedBlockSize = 0L;
@@ -1419,19 +1525,24 @@ private:
 
             bool throttledLargeBlock = false;
 
+            std::vector<TP2PSuggestion> blockPeers;
             if (enableP2P) {
                 // NB: P2P manager might steal blocks and assign null values.
                 const auto& p2pSnooper = Bootstrap_->GetP2PSnooper();
-                auto blockPeers = p2pSnooper->OnBlockRead(
+                blockPeers = p2pSnooper->OnBlockRead(
                     chunkId,
                     blockIndexes,
                     &blocks,
                     &throttledLargeBlock,
                     readFromP2P);
                 AddBlockPeers(response->mutable_peer_descriptors(), blockPeers);
-                if (fetchNodeDescriptors) {
-                    FillNodeDirectory(response->mutable_node_directory(), blockPeers);
-                }
+            }
+
+            if (fetchNodeDescriptors && (!blockPeers.empty() || response->has_ally_replicas())) {
+                FillNodeDirectory(
+                    response->mutable_node_directory(),
+                    blockPeers,
+                    response->ally_replicas());
             }
 
             return PrepareGetBlocksResponse(
@@ -1720,6 +1831,7 @@ private:
         auto useDirectIO = request->use_direct_io();
         bool readAndCacheWholeBlocks = request->read_and_cache_whole_blocks();
         int blockCountToPrecache = request->block_count_to_precache();
+        bool fetchNodeDescriptors = request->fetch_node_descriptors();
 
         if (blockCountToPrecache < 0) {
             THROW_ERROR_EXCEPTION("BlockCountToPrecache cannot be negative");
@@ -1783,6 +1895,7 @@ private:
         }
 
         const auto& chunkRegistry = Bootstrap_->GetChunkRegistry();
+        std::optional<TNodeDirectoryBuilder> nodeDirectoryBuilder;
         for (const auto& subrequest : request->subrequests()) {
             auto chunkId = FromProto<TChunkId>(subrequest.chunk_id());
             auto chunk = chunkRegistry->FindChunk(chunkId);
@@ -1794,6 +1907,19 @@ private:
                 auto allyReplicasRevision = FromProto<NHydra::TRevision>(subrequest.ally_replicas_revision());
                 if (allyReplicas.Revision > allyReplicasRevision) {
                     ToProto(subresponse->mutable_ally_replicas(), allyReplicas);
+
+                    if (fetchNodeDescriptors) {
+                        if (!nodeDirectoryBuilder) {
+                            nodeDirectoryBuilder.emplace(
+                                Bootstrap_->GetNodeDirectory(),
+                                response->mutable_node_directory());
+                        }
+
+                        for (auto replica : allyReplicas.Replicas) {
+                            nodeDirectoryBuilder->Add(replica.GetNodeId());
+                        }
+                    }
+
                     YT_TLOG_DEBUG("Ally replicas suggested")
                         .With("ChunkId", chunkId)
                         .With("AllyReplicas", allyReplicas)
@@ -2252,12 +2378,13 @@ private:
 
                 *response->mutable_chunk_meta() = FilterChunkMetaByPartitionTags(*meta, cachedBlockMeta, *partitionTags);
             } else {
-                *response->mutable_chunk_meta() = static_cast<TChunkMeta>(*meta);
+                response->mutable_chunk_meta()->CopyFrom(*meta);
             }
 
             SetIOConsumed(options.ChunkReaderStatistics, chunk->GetLocation());
             ToProto(response->mutable_chunk_reader_statistics(), options.ChunkReaderStatistics);
             ToProto(response->mutable_location_uuid(), chunk->GetLocation()->GetUuid());
+            context->TrackResponseMemory(Bootstrap_->GetRpcMemoryUsageTracker());
         }).AsyncVia(CreateFixedPriorityInvoker(
             Bootstrap_->GetStorageHeavyInvoker(),
             options.WorkloadDescriptor.GetPriority()))));
@@ -2621,13 +2748,7 @@ private:
             return;
         }
 
-        auto lowerKey = sampleRequest.has_lower_key()
-            ? FromProto<TLegacyOwningKey>(sampleRequest.lower_key())
-            : MinKey();
-
-        auto upperKey = sampleRequest.has_upper_key()
-            ? FromProto<TLegacyOwningKey>(sampleRequest.upper_key())
-            : MaxKey();
+        auto keyRange = NDetail::GetTableSampleKeyRange(sampleRequest, keyColumns.size());
 
         auto blockMeta = GetProtoExtension<TDataBlockMetaExt>(chunkMeta.extensions());
 
@@ -2635,7 +2756,7 @@ private:
         for (const auto& block : blockMeta.data_blocks()) {
             YT_VERIFY(block.has_last_key());
             auto key = FromProto<TLegacyOwningKey>(block.last_key());
-            if (key >= lowerKey && key < upperKey) {
+            if (NDetail::IsTableSampleKeyInRange(key, keyRange)) {
                 samples.push_back(WidenKey(key, keyColumns.size()));
             }
         }

@@ -18,7 +18,7 @@ add_executable(parse-rpc-header)
 target_link_libraries(parse-rpc-header PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-getopt-small
   cpp-yt-memory

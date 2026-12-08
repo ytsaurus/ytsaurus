@@ -8,7 +8,7 @@
 
 #include <yt/yt/client/api/transaction.h>
 
-#include <yt/yt/core/ytree/public.h>
+#include <yt/yt/core/ytree/convert.h>
 
 #include <library/cpp/yt/string/guid.h>
 
@@ -52,7 +52,7 @@ struct TLockRequest: public TActor<TLockRequest> {
         , InfoNodePath(NodePath + "/@")
         , LockNodePath(NodePath + ".lock")
         , Attributes(attributes)
-        , Revision(GetProgramCommitId())
+        , Revision(GetProgramHash())
         , YtWrapper(ytWrapper)
     { }
 
@@ -80,7 +80,7 @@ private:
 
     STRICT_STFUNC(SetAttributesHandler, {
         cFunc(TEvents::TEvPoison::EventType, PassAway);
-        HFunc(TEvSetNodeResponse, OnSetAttribute);
+        HFunc(TEvMultisetAttributesNodeResponse, OnSetAttributes);
     });
 
     TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parentId) override {
@@ -166,34 +166,28 @@ private:
 
         auto prereqId = Transaction->GetId();
 
-        NYT::NApi::TSetNodeOptions setNodeOptions;
-        setNodeOptions.PrerequisiteTransactionIds.push_back(prereqId);
+        NYT::NApi::TMultisetAttributesNodeOptions options;
+        options.PrerequisiteTransactionIds.push_back(prereqId);
 
-        auto attributesMap = Attributes.AsMap();
-        attributesMap[NCommonAttrs::EPOCH_ATTR] = NYT::TNode(epoch);
-        attributesMap[NCommonAttrs::REVISION_ATTR] = NYT::TNode(Revision);
+        auto attributes = NYT::TNode(Attributes.AsMap());
+        attributes[NCommonAttrs::EPOCH_ATTR] = NYT::TNode(epoch);
+        attributes[NCommonAttrs::REVISION_ATTR] = NYT::TNode(Revision);
 
-        AttributesCount = attributesMap.size();
         Become(&TLockRequest::SetAttributesHandler);
 
-        for (const auto& [k, v]: attributesMap) {
-            Send(YtWrapper, new TEvSetNode(
-                InfoNodePath + k,
-                NYT::NYson::TYsonString(NYT::NodeToYsonString(v)),
-                setNodeOptions));
-        }
+        Send(YtWrapper, new TEvMultisetAttributesNode(
+            InfoNodePath,
+            NYT::NYTree::ConvertToNode(NYT::NYson::TYsonString(NYT::NodeToYsonString(attributes)))->AsMap(),
+            options));
     }
 
-    void OnSetAttribute(TEvSetNodeResponse::TPtr& ev, const TActorContext& ctx) {
+    void OnSetAttributes(TEvMultisetAttributesNodeResponse::TPtr& ev, const TActorContext& ctx)
+    {
         auto result = std::get<0>(*ev->Get());
         if (result.IsOK()) {
-            if (--AttributesCount == 0) {
-                SendBecomeLeader();
-                Finish(result, ctx);
-            }
-        } else {
-            Finish(result, ctx);
+            SendBecomeLeader();
         }
+        Finish(result, ctx);
     }
 
     void GetOrCreateEpoch()
@@ -303,7 +297,6 @@ private:
 
     const TString Revision;
     ui32 Epoch;
-    int AttributesCount = 0;
 
     TActorId YtWrapper;
 };

@@ -28,3 +28,24 @@ func IsCanonical(path string) bool {
 	}
 	return true
 }
+
+// Components returns the components of path with the Cypress root as "": //home/a\/b -> ["", "home", `a\/b`], / -> [""].
+func Components(path string) []string {
+	var components []string
+	componentBegin := -1
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '\\':
+			i++
+		case '/':
+			if componentBegin >= 0 {
+				components = append(components, path[componentBegin:i])
+			}
+			componentBegin = i + 1
+		}
+	}
+	if componentBegin >= 0 {
+		components = append(components, path[componentBegin:])
+	}
+	return components
+}

@@ -107,18 +107,9 @@ struct TConversionSettings
 
     TLowCardinalitySettingsPtr LowCardinality;
 
-    //! When enabled, timestamps in DateTime/DateTime64 columns that have a non-default
-    //! timezone are adjusted by the difference between the column timezone offset and
-    //! the server default timezone offset before being written as YT integer types.
-    //! This ensures that when the user interprets the resulting integer value in the
-    //! default timezone, they get the correct wall-clock time that was stored in the
-    //! column's original timezone.
-    bool AdjustTimezoneForDateTypes;
-
     static TConversionSettingsPtr Create(
         TCompositeSettingsPtr compositeSettings = New<TCompositeSettings>(),
-        TLowCardinalitySettingsPtr lowCardinalitySettings = New<TLowCardinalitySettings>(),
-        bool adjustTimezoneForDateTypes = false);
+        TLowCardinalitySettingsPtr lowCardinalitySettings = New<TLowCardinalitySettings>());
 
     REGISTER_YSON_STRUCT(TConversionSettings);
 
@@ -141,6 +132,7 @@ struct TDynamicTableSettings
     int MaxRowsPerWrite;
 
     NTransactionClient::EAtomicity TransactionAtomicity;
+    bool UseSingleTransaction;
 
     bool FetchFromTablets;
 
@@ -1063,6 +1055,7 @@ struct TClickHouseServerDynamicConfig
     : public TSingletonsDynamicConfig
 {
     TYtDynamicConfigPtr Yt;
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TClickHouseServerDynamicConfig);
 

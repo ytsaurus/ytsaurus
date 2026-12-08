@@ -46,8 +46,11 @@
 #include <util/string/strip.h>
 
 #include <util/system/fs.h>
+#include <util/system/pipe.h>
 #include <util/system/shellcommand.h>
 #include <util/system/thread.h>
+
+#include <optional>
 
 namespace NYql::NTaskRunnerProxy {
 
@@ -171,12 +174,23 @@ public:
         }
     }
 
-    void Add(const TString& objectId) {
-        Files.emplace(objectId);
+    TString AcquireFile(const TString& objectId)
+    {
+        auto path = FileCache->AcquireFile(objectId);
+        if (!path) {
+            throw std::runtime_error("Cannot find object `" + objectId + "` in cache");
+        }
+        try {
+            Files.push_back(objectId);
+        } catch (...) {
+            FileCache->ReleaseFile(objectId);
+            throw;
+        }
+        return std::move(*path);
     }
 
 private:
-    std::unordered_set<TString> Files;
+    TVector<TString> Files;
     const IFileCache::TPtr FileCache;
 };
 
@@ -212,7 +226,6 @@ public:
 #ifdef _win_
         Y_ABORT_UNLESS(false);
 #else
-        // Preparing Porto bind targets may throw. Do it before opening raw pipe FDs.
         PrepareForExec();
 
         int input[2];
@@ -220,8 +233,18 @@ public:
         int error[2];
 
         Y_ABORT_UNLESS(pipe(input) == 0);
+        TPipeHandle childInput(input[0]), parentInput(input[1]);
         Y_ABORT_UNLESS(pipe(output) == 0);
+        TPipeHandle parentOutput(output[0]), childOutput(output[1]);
         Y_ABORT_UNLESS(pipe(error) == 0);
+        TPipeHandle parentError(error[0]), childError(error[1]);
+
+        Stdin.emplace(parentInput.Release());
+        TFailureInjector::Reach("dq_pipe_runner_stream_setup", [] {
+            ythrow yexception() << "Injected pipe runner stream setup failure";
+        });
+        Stdout.emplace(parentOutput.Release());
+        Stderr.emplace(parentError.Release());
 
         const int pid = fork();
         Y_ABORT_UNLESS(pid >= 0);
@@ -251,14 +274,6 @@ public:
         }
 
         ProcessState.SetPid(pid);
-        close(input[0]);
-        close(output[1]);
-        close(error[1]);
-
-        Stdin = MakeHolder<TPipedOutput>(input[1]);
-        Stdout = MakeHolder<TPipedInput>(output[0]);
-        Stderr = MakeHolder<TPipedInput>(error[0]);
-        YQL_CLOG(DEBUG, ProviderDq) << "Forked child, pid: " << pid;
         OnStarted();
 #endif
     }
@@ -293,9 +308,9 @@ protected:
     const THashMap<TString, TString> Env;
     const TString WorkDir;
 
-    THolder<TPipedOutput> Stdin;
-    THolder<TPipedInput> Stdout;
-    THolder<TPipedInput> Stderr;
+    std::optional<TPipedOutput> Stdin;
+    std::optional<TPipedInput> Stdout;
+    std::optional<TPipedInput> Stderr;
     TVector<TString> EnvElems;
     TVector<char*> ExecArgs;
     TVector<char*> ExecEnv;
@@ -317,7 +332,7 @@ protected:
         }
     }
 
-    virtual void OnStarted() {
+    virtual void OnStarted() noexcept {
     }
 
     virtual void Exec() {
@@ -518,7 +533,7 @@ public:
 
 private:
 
-    void OnStarted() override {
+    void OnStarted() noexcept override {
         Started = true;
         ++*Counters->PortoContainersStarted;
         ++*Counters->PortoContainersAlive;
@@ -1918,7 +1933,7 @@ private:
             , HolderFactory(alloc.Ref(), MemInfo) {}
 
         NKikimr::NMiniKQL::TTypeEnvironment TypeEnv;
-        NKikimr::NMiniKQL::TMemoryUsageInfo MemInfo;
+        NKikimr::NMiniKQL::TMemoryUsageHolder MemInfo;
         NKikimr::NMiniKQL::THolderFactory HolderFactory;
     };
 
@@ -2267,7 +2282,7 @@ public:
         , Env(options.Env)
         , Revision(options.Revision
             ? *options.Revision
-            : GetProgramCommitId())
+            : GetProgramHash())
         , Counters(std::make_shared<TPipeFactoryCounters>(
               options.Counters ? options.Counters : MakeIntrusive<NMonitoring::TDynamicCounters>()))
         , ProcessHolder(Counters)
@@ -2351,16 +2366,12 @@ private:
         YQL_CLOG(TRACE, ProviderDq) << "PrepareTask: files " << files->size();
         for (auto& file : *files) {
             if (file.GetObjectType() != Yql::DqsProto::TFile::EEXE_FILE) {
-                auto maybeFile = FileCache->AcquireFile(file.GetObjectId());
-                if (!maybeFile) {
-                    throw std::runtime_error("Cannot find object `" + file.GetObjectId() + "` in cache");
-                }
-                filesHolder->Add(file.GetObjectId());
+                const auto path = filesHolder->AcquireFile(file.GetObjectId());
                 auto name = file.GetName();
                 switch (file.GetObjectType()) {
                     case Yql::DqsProto::TFile::EUDF_FILE:
                     case Yql::DqsProto::TFile::EUSER_FILE:
-                        file.SetLocalPath(InitializeLocalFile(result->ExternalWorkDir(), *maybeFile, name));
+                        file.SetLocalPath(InitializeLocalFile(result->ExternalWorkDir(), path, name));
                         YQL_CLOG(TRACE, ProviderDq) << "PrepareTask: Add file.SetLocalPath: " << name << ", local path: " << file.GetLocalPath();
                         break;
                     default:

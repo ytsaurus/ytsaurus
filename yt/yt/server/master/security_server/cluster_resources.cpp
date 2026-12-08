@@ -168,13 +168,15 @@ void TClusterResources::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(4, TabletCount_);
     PHOENIX_REGISTER_FIELD(5, TabletStaticMemory_);
     PHOENIX_REGISTER_FIELD(6, ChunkHostCellMasterMemory_);
-    registrar.template PropertyField<7,
+    registrar.PropertyField(
+        /*tag*/ 7,
+        "DetailedMasterMemory_",
         [] (const TThis* this_) -> const auto& {
-            return this_->DetailedMasterMemory_.DetailedMasterMemory();
+            return this_->DetailedMasterMemory_.MasterMemoryArray();
         },
         [] (TThis* this_, TDetailedMasterMemory::TMasterMemoryArray memory) {
-            this_->DetailedMasterMemory_.DetailedMasterMemory() = std::move(memory);
-        }>("DetailedMasterMemory_")();
+            this_->DetailedMasterMemory_.MasterMemoryArray() = std::move(memory);
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(TClusterResources);
@@ -192,7 +194,7 @@ void TClusterResources::Save(NCypressServer::TSerializeNodeContext& context) con
     Save(context, TabletCount_);
     Save(context, TabletStaticMemory_);
     Save(context, ChunkHostCellMasterMemory_);
-    Save(context, DetailedMasterMemory_.DetailedMasterMemory());
+    Save(context, DetailedMasterMemory_.MasterMemoryArray());
 }
 
 void TClusterResources::Load(NCypressServer::TMaterializeNodeContext& context)
@@ -209,7 +211,7 @@ void TClusterResources::Load(NCypressServer::TMaterializeNodeContext& context)
     Load(context, TabletCount_);
     Load(context, TabletStaticMemory_);
     Load(context, ChunkHostCellMasterMemory_);
-    Load(context, DetailedMasterMemory_.DetailedMasterMemory());
+    Load(context, DetailedMasterMemory_.MasterMemoryArray());
 }
 
 bool TClusterResources::IsPersistentlyEmpty() const

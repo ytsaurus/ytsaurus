@@ -498,7 +498,7 @@ TEST_F(TPagedTimerStoreTest, SharedPageBatchResetsAfterFindingOwnTimers)
     EXPECT_EQ(Ids(store->GetNextBatch({TimerStreamId}, 1, 1_MB)), (std::vector<std::string>{"t-12"}));
 }
 
-TEST_F(TPagedTimerStoreTest, NearestTimersBoundSharedPageReads)
+TEST_F(TPagedTimerStoreTest, ExactCutoffCompletesSharedPages)
 {
     for (int index = 0; index < 20; ++index) {
         auto page = MakePage(1, 0, 100);
@@ -515,8 +515,10 @@ TEST_F(TPagedTimerStoreTest, NearestTimersBoundSharedPageReads)
     reads = Tables_->GetPageReadCount();
     WaitFor(store->Preload()).ThrowOnError();
     EXPECT_EQ(Tables_->GetPageReadCount(), reads);
-    SetWatermark(store, 1000);
-    EXPECT_EQ(Ids(store->GetNextBatch({TimerStreamId}, 100, 1_MB)), (std::vector<std::string>{"early", "t-13"}));
+    EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 1000)), (std::vector<std::string>{"early", "t-13"}));
+    EXPECT_EQ(Tables_->GetPageReadCount() - reads, 0);
+    EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 1000)), (std::vector<std::string>{"late"}));
+    EXPECT_TRUE(store->IsEmpty());
 }
 
 TEST_F(TPagedTimerStoreTest, KnownTimerCompletesEqualTriggerAcrossPageBoundary)
@@ -571,8 +573,137 @@ TEST_F(TPagedTimerStoreTest, EarlierTimersOfAnotherStreamDoNotLimitPreload)
     watermarks->EventWatermark = TSystemTimestamp(1000);
     watermarkState->Streams[otherInputId] = watermarks;
     store->UpdateWatermarkState(watermarkState);
-    EXPECT_EQ(Ids(store->GetNextBatch({TimerStreamId, otherId}, 100, 1_MB)),
-        (std::vector<std::string>{"early", "t-13"}));
+    auto batch = store->GetNextBatch({TimerStreamId, otherId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+    EXPECT_EQ(Ids(batch), (std::vector<std::string>{"early", "t-13"}));
+    store->Unregister(batch);
+    store->Sync(/*tx*/ nullptr);
+    store->Commit();
+    WaitFor(store->Preload())
+        .ThrowOnError();
+    store->UpdateWatermarkState(watermarkState);
+    EXPECT_EQ(
+        Ids(store->GetNextBatch({TimerStreamId, otherId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB)),
+        (std::vector<std::string>{"late"}));
+}
+
+TEST_F(TPagedTimerStoreTest, PageBoundsShrinkAfterLoadingEarlierFamily)
+{
+    WritePage(MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 50), {MakeTimer("a-20", /*key*/ 5, /*trigger*/ 20), MakeTimer("a-30", /*key*/ 5, /*trigger*/ 30)});
+    auto head = MakePage(/*familyId*/ 2, /*lowerKey*/ 50, /*upperKey*/ 100);
+    head.End = TSystemTimestamp(20);
+    WritePage(head, {MakeTimer("b-1", /*key*/ 60, /*trigger*/ 1), MakeTimer("b-2", /*key*/ 60, /*trigger*/ 2), MakeTimer("b-3", /*key*/ 60, /*trigger*/ 3), MakeTimer("b-4", /*key*/ 60, /*trigger*/ 4)});
+    auto tail = MakePage(/*familyId*/ 2, /*lowerKey*/ 50, /*upperKey*/ 100);
+    tail.Begin = TSystemTimestamp(20);
+    WritePage(tail, {MakeTimer("b-25", /*key*/ 60, /*trigger*/ 25)});
+
+    auto store = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 1);
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
+    EXPECT_EQ(store->GetInMemoryCount(), 6);
+    WaitFor(store->Preload())
+        .ThrowOnError();
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
+    SetWatermark(store, /*timestamp*/ 1000);
+    EXPECT_EQ(Ids(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 2, /*maxByteSize*/ 1_MB)), (std::vector<std::string>{"b-1", "b-2"}));
+}
+
+TEST_F(TPagedTimerStoreTest, OpenPageMaximumLeavesLaterFamilyCold)
+{
+    WritePage(MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 50), {MakeTimer("early-1", /*key*/ 5, /*trigger*/ 1), MakeTimer("early-2", /*key*/ 5, /*trigger*/ 2)});
+    auto late = MakePage(/*familyId*/ 2, /*lowerKey*/ 50, /*upperKey*/ 100);
+    late.Begin = TSystemTimestamp(100);
+    WritePage(late, {MakeTimer("late", /*key*/ 60, /*trigger*/ 105)});
+
+    auto store = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 1);
+    EXPECT_EQ(store->GetInMemoryCount(), 2);
+    EXPECT_EQ(store->GetCount(), 3);
+    EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 1000)), (std::vector<std::string>{"early-1", "early-2"}));
+    EXPECT_EQ(Tables_->GetPageReadCount(), 1);
+    EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 1000)), (std::vector<std::string>{"late"}));
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
+    EXPECT_TRUE(store->IsEmpty());
+}
+
+TEST_F(TPagedTimerStoreTest, ExactCutoffKeepsLaterFamilyColdUntilNeeded)
+{
+    auto head = MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 50);
+    WritePage(head, {MakeTimer("early-1", /*key*/ 5, /*trigger*/ 1), MakeTimer("early-2", /*key*/ 5, /*trigger*/ 2), MakeTimer("tail", /*key*/ 5, /*trigger*/ 1000)});
+    auto later = MakePage(/*familyId*/ 2, /*lowerKey*/ 50, /*upperKey*/ 100);
+    later.Begin = TSystemTimestamp(100);
+    WritePage(later, {MakeTimer("later-150", /*key*/ 60, /*trigger*/ 150), MakeTimer("later-151", /*key*/ 60, /*trigger*/ 151)});
+
+    auto store = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 1);
+    EXPECT_EQ(Tables_->GetPageReadCount(), 1);
+    EXPECT_EQ(store->GetInMemoryCount(), 3);
+    WaitFor(store->Preload())
+        .ThrowOnError();
+    SetWatermark(store, /*timestamp*/ 2);
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 1, /*maxByteSize*/ 1_MB);
+    EXPECT_EQ(Ids(batch), (std::vector<std::string>{"early-1"}));
+    store->Unregister(batch);
+    EXPECT_EQ(store->GetInMemoryCount(), 2);
+    EXPECT_EQ(Tables_->GetPageReadCount(), 1);
+    store->Sync(/*tx*/ nullptr);
+    store->Commit();
+
+    EXPECT_EQ(
+        Ids(Iterate(store, /*watermark*/ 1000)),
+        (std::vector<std::string>{"early-2", "later-150", "later-151", "tail"}));
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
+    EXPECT_TRUE(store->IsEmpty());
+}
+
+TEST_F(TPagedTimerStoreTest, ExactCutoffShrinksAfterLoadingEarlierFamily)
+{
+    auto head = MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 50);
+    WritePage(head, {MakeTimer("a-1", /*key*/ 5, /*trigger*/ 1), MakeTimer("a-100", /*key*/ 5, /*trigger*/ 100), MakeTimer("a-1000", /*key*/ 5, /*trigger*/ 1000)});
+    auto earlier = MakePage(/*familyId*/ 2, /*lowerKey*/ 50, /*upperKey*/ 100);
+    earlier.Begin = TSystemTimestamp(50);
+    WritePage(earlier, {MakeTimer("b-60", /*key*/ 60, /*trigger*/ 60), MakeTimer("b-70", /*key*/ 60, /*trigger*/ 70), MakeTimer("b-2000", /*key*/ 60, /*trigger*/ 2000)});
+    auto later = MakePage(/*familyId*/ 3, /*lowerKey*/ 0, /*upperKey*/ 100);
+    later.Begin = TSystemTimestamp(80);
+    WritePage(later, {MakeTimer("c-90", /*key*/ 5, /*trigger*/ 90)});
+
+    auto store = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 1);
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
+    EXPECT_EQ(store->GetInMemoryCount(), 6);
+    EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 1000)), (std::vector<std::string>{"a-1", "b-60", "b-70"}));
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
+    EXPECT_EQ(
+        Ids(Iterate(store, /*watermark*/ 2000)),
+        (std::vector<std::string>{"c-90", "a-100", "a-1000", "b-2000"}));
+    EXPECT_EQ(Tables_->GetPageReadCount(), 3);
+    EXPECT_TRUE(store->IsEmpty());
+}
+
+TEST_F(TPagedTimerStoreTest, PreloadOverlaysUncommittedRowsOfColdPage)
+{
+    SeedFamily(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 100, /*pages*/ 3, /*perPage*/ PageSize);
+    auto store = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 8);
+    SetWatermark(store, /*timestamp*/ 1000);
+    auto head = store->GetNextBatch({TimerStreamId}, PageSize, /*maxByteSize*/ 1_MB);
+    ASSERT_EQ(std::ssize(head), PageSize);
+    store->Unregister(head);
+    store->Register({MakeTimer("pending", /*key*/ 5, /*trigger*/ PageSize + 2)});
+
+    WaitFor(store->Preload())
+        .ThrowOnError();
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
+    EXPECT_EQ(Tables_->GetRowCount(), 3 * PageSize);
+    EXPECT_EQ(store->GetCount(), 2 * PageSize + 1);
+    SetWatermark(store, /*timestamp*/ 1000);
+    auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+    std::vector<std::string> expected{Format("seed-1-%v", PageSize + 1), "pending"};
+    for (int trigger = PageSize + 2; trigger <= 2 * PageSize; ++trigger) {
+        expected.push_back(Format("seed-1-%v", trigger));
+    }
+
+    EXPECT_EQ(Ids(batch), expected);
+    store->Unregister(batch);
+    store->Sync(/*tx*/ nullptr);
+    store->Commit();
+    EXPECT_EQ(Tables_->GetRowCount(), PageSize);
+    EXPECT_EQ(FireAll(store), PageSize);
+    EXPECT_EQ(Tables_->GetRowCount(), 0);
 }
 
 TEST_F(TPagedTimerStoreTest, ZeroBatchLimitStillLoadsHeads)
@@ -3038,6 +3169,36 @@ TEST_F(TPagedTimerStoreTest, UnknownStreamThrows)
     auto timer = MakeTimer("t", 1, 100);
     timer.StreamId = TStreamId("unknown");
     EXPECT_THROW(store->Register({timer}), TErrorException);
+}
+
+TEST_F(TPagedTimerStoreTest, CommonDelayPostponesTimers)
+{
+    for (auto timeType : {ETimeType::EventTime, ETimeType::SystemTime}) {
+        for (bool explicitStreams : {false, true}) {
+            auto context = MakeContext();
+            auto spec = NYTree::ConvertTo<TTimerSpecPtr>(NYson::TYsonStringBuf("{delay = 30000;}"));
+            spec->TimeType = timeType;
+            if (explicitStreams) {
+                spec->Streams = THashSet<TStreamId>{InputStreamId};
+            }
+
+            context->TimerSpecs[TimerStreamId] = spec;
+            auto store = CreateStore(context);
+            Iterate(store, /*watermark*/ 0, {MakeTimer("timer-1", /*key*/ 5, /*trigger*/ 50)});
+
+            SetWatermark(store, /*timestamp*/ 29);
+            EXPECT_TRUE(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB).empty());
+            SetWatermark(store, /*timestamp*/ 79);
+            EXPECT_TRUE(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB).empty());
+            SetWatermark(store, /*timestamp*/ 80);
+            auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
+            ASSERT_EQ(std::ssize(batch), 1);
+            EXPECT_EQ(batch[0]->MessageId, TMessageId("timer-1"));
+            store->Unregister(batch);
+            store->Sync(nullptr);
+            store->Commit();
+        }
+    }
 }
 
 TEST_F(TPagedTimerStoreTest, CurrentTimeIgnoresStreamDelays)

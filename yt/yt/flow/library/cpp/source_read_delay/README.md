@@ -73,7 +73,7 @@ not runtime throughput, ACK behavior or actual Colibri partition telemetry.
 
 The shared `computation/read_delay` component defines the dependency threshold,
 maximum candidate-output timestamp, contiguous publication prefix and original-input
-observations. Swift publishes an immutable `partition_status.read_delay` snapshot:
+observations. Swift publishes an immutable `partition_status.computation_status.read_delay` snapshot:
 `held_count`, `held_byte_size`, `held_batch_count`, `event_threshold`,
 `first_blocking_message_id` and `required_event_threshold`. Held totals count original
 split input before filtering and exclude published batches even while awaiting ACK.

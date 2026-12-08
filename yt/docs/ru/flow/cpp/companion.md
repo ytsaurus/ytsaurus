@@ -4,6 +4,8 @@ C++ companion SDK выполняет [process-функции](process-functions.
 
 Этот справочник предполагает, что у вас уже есть C++ process-функция и вы знакомы с настройкой и развёртыванием пайплайна. Регистрация и подключение показаны в поддерживаемом [тестовом companion с ресурсами]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/companion/main.cpp), его [сборочном файле]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/companion/ya.make) и [спецификации пайплайна]({{source-root}}/yt/yt/flow/tests/companion/resource/cpp/pipeline.yson).
 
+Если функция уже работает в процессе воркера, начните с инструкции [как перенести её в companion](move-to-companion.md).
+
 ## Регистрация функций и ресурсов {#registration}
 
 Используйте `NYT::NFlow::NCompanionServer::TPipeline` из `yt/yt/flow/library/cpp/companion/server/pipeline.h`. Заполните его до запуска сервера:
@@ -18,8 +20,10 @@ C++ companion SDK выполняет [process-функции](process-functions.
 
 ## Подключение исполняемого файла к воркеру {#wiring}
 
+В инструкции ниже исполняемый файл установлен по абсолютному пути. Если Vanilla доставляет его через `vanilla.worker.local_files`, укажите на шаге 2 путь относительно рабочего каталога джоба, например `./word_count_companion`.
+
 1. Разместите исполняемый файл companion и его зависимости в окружении джоба-воркера. Используйте существующую [инструкцию развёртывания](../devops/vanilla/initial-deploy.md); путь в спецификации сам по себе не загружает исполняемый файл.
-1. Объявите ресурс `NYT::NFlow::NCompanion::TCompanionManager`. В его `parameters.entrypoint` задайте `executable` — абсолютный путь к исполняемому файлу в этом окружении. Поле `args` задаёт аргументы командной строки, а `env` — дополнительные переменные окружения.
+1. Объявите ресурс `NYT::NFlow::NCompanion::TCompanionManager` и задайте `yt_rpc` в `parameters.transport`. В `parameters.entrypoint` задайте `executable` — абсолютный путь к исполняемому файлу в этом окружении. Поле `args` задаёт аргументы командной строки, а `env` — дополнительные переменные окружения.
 1. Для каждого компьютейшена выберите [класс companion-компьютейшена](../concepts/companion.md#vidy-computation-ov-dlya-raboty-s-kompanonami) в `computation_class_name`, задайте `processing_function` и добавьте зависимость от менеджера на воркере под псевдонимом `CompanionManager` (`worker = %true`, `controller = %false`). Идентификатор компьютейшена должен совпадать с переданным в `AddTransform` или `AddSource`.
 1. Если стандартный раннер `flow_server` использует типы функций, зарегистрированные только в companion, задайте `abort_on_specs_parseability_error = %false` в конфигурации раннера. Раннер не может разобрать тип функции, которого нет в его реестре. Исполняемый файл companion всё равно должен корректно зарегистрировать выбранную функцию и схемы параметров.
 
@@ -27,7 +31,7 @@ C++ companion SDK выполняет [process-функции](process-functions.
 
 ## Запуск и границы выполнения {#execution}
 
-`RunCompanionMain` запускает сервер companion. Ему нужны переданные воркером `YT_FLOW_MODE=Worker` и `YT_FLOW_COMPANION_CONFIG` с положительным RPC-портом `port`. Пайплайн запускайте раннером; точка входа companion не реализует команду запуска пайплайна раннера.
+`RunCompanionMain` запускает сервер companion. Ему нужны переданные воркером `YT_FLOW_MODE=Worker` и `YT_FLOW_COMPANION_CONFIG` с параметром `transport = "yt_rpc"` и положительным RPC-портом `port`. Пайплайн запускайте раннером; точка входа companion не реализует команду запуска пайплайна раннера.
 
 C++ companion работает в одном многопоточном процессе. Обеспечьте безопасность конкурентного доступа к общим объектам.
 

@@ -11,11 +11,15 @@
 
 #include <yt/yt/client/table_client/public.h>
 
+#include <yt/yt/core/actions/callback.h>
+
 #include <library/cpp/yt/memory/ref_counted.h>
 
 #include <library/cpp/yt/misc/enum.h>
 #include <library/cpp/yt/misc/guid.h>
 #include <library/cpp/yt/misc/strong_typedef.h>
+
+#include <variant>
 
 namespace NYT::NFlow {
 namespace NDistributedThrottler {
@@ -96,6 +100,9 @@ DECLARE_REFCOUNTED_TYPE(TVersionedFlowCoreTarget);
 
 // Essentially a unix timestamp (in seconds).
 YT_DEFINE_STRONG_TYPEDEF(TSystemTimestamp, ui64);
+
+using TOutputSystemTimestampProvider = std::variant<std::monostate, TSystemTimestamp, TCallback<TSystemTimestamp()>>;
+
 YT_DEFINE_STRONG_TYPEDEF(TUniqueSeqNo, ui64);
 
 static constexpr auto InfinitySystemTimestamp = TSystemTimestamp(0xffffffffffffffff);
@@ -159,6 +166,11 @@ DEFINE_ENUM(EBufferManagementStrategy,
     ((FairShare)      (1))
 );
 
+DEFINE_ENUM(EProgressMode,
+    (Traverse)
+    (InflightWindows)
+);
+
 DEFINE_ENUM(EStreamState,
     ((Active)         (0))
     ((Drained)        (1))
@@ -219,6 +231,11 @@ DECLARE_REFCOUNTED_TYPE(TVersionedPipelineState);
 
 DECLARE_REFCOUNTED_STRUCT(TInflightMetrics);
 DECLARE_REFCOUNTED_STRUCT(TStreamTraverseData);
+DECLARE_REFCOUNTED_STRUCT(TInflightPoint);
+DECLARE_REFCOUNTED_STRUCT(TStreamProgress);
+DECLARE_REFCOUNTED_STRUCT(TStreamProgressReport);
+DECLARE_REFCOUNTED_STRUCT(TStreamStatus);
+DECLARE_REFCOUNTED_STRUCT(TPipelineStatus);
 DECLARE_REFCOUNTED_STRUCT(TInflightStreamTraverseData);
 DECLARE_REFCOUNTED_STRUCT(TNodeTraverseData);
 DECLARE_REFCOUNTED_STRUCT(TFromPartitionTraverseData);
@@ -269,6 +286,7 @@ DECLARE_REFCOUNTED_STRUCT(TWatermarkPercentileSpec);
 DECLARE_REFCOUNTED_STRUCT(TWatermarkStrategySpec);
 DECLARE_REFCOUNTED_STRUCT(TSourceSpec);
 DECLARE_REFCOUNTED_STRUCT(TSinkSpec);
+DECLARE_REFCOUNTED_STRUCT(TTimerCondition);
 DECLARE_REFCOUNTED_STRUCT(TTimerSpec);
 DECLARE_REFCOUNTED_STRUCT(TKeyVisitorStreamSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicKeyVisitorStreamSpec);
@@ -281,6 +299,7 @@ DECLARE_REFCOUNTED_STRUCT(TExternalStateManagerContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicExternalStateManagerContext);
 DECLARE_REFCOUNTED_STRUCT(TExternalStateJoinerContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicExternalStateJoinerContext);
+DECLARE_REFCOUNTED_STRUCT(TExternalStateTimestampSpec);
 DECLARE_REFCOUNTED_STRUCT(TExternalStateManagerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicExternalStateManagerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicAsyncProcessorSpec);
@@ -338,6 +357,7 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicBufferStateManagerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicMessageDistributorSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicJobTrackerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicControllerConnectorSpec);
+DECLARE_REFCOUNTED_STRUCT(TStateCacheConfig);
 DECLARE_REFCOUNTED_STRUCT(TDynamicStateCacheSpec);
 DECLARE_REFCOUNTED_STRUCT(TThroughputSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPartitioningCoordinatorSpec);
@@ -353,6 +373,10 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicSpecPatch);
 using TStreamsTraverse = THashMap<TStreamId, TStreamTraverseDataPtr>;
 using TVersionedStreamsTraverse = TVersionedValue<TStreamsTraverse>;
 DECLARE_REFCOUNTED_TYPE(TVersionedStreamsTraverse);
+
+using TInputProgress = THashMap<TStreamId, TStreamProgressPtr>;
+using TVersionedInputProgress = TVersionedValue<TInputProgress>;
+DECLARE_REFCOUNTED_TYPE(TVersionedInputProgress);
 
 DECLARE_REFCOUNTED_STRUCT(TExecutionSpec);
 DECLARE_REFCOUNTED_STRUCT(TExecutionSpecVersions);
@@ -387,6 +411,16 @@ DECLARE_REFCOUNTED_STRUCT(TComputationStatus);
 DECLARE_REFCOUNTED_STRUCT(TProcessingObservation);
 DECLARE_REFCOUNTED_STRUCT(TDynamicComputationContext);
 DECLARE_REFCOUNTED_STRUCT(IComputation);
+DECLARE_REFCOUNTED_CLASS(IComputationTracer);
+
+DEFINE_ENUM(EEpochPartKind,
+    // Work on available input, including I/O and throttling.
+    ((Processing)       (0))
+    // Pipeline coordination or unclassified waiting.
+    ((Waiting)          (1))
+    ((WaitingForInput)  (2))
+    ((WaitingForOutput) (3))
+);
 
 DECLARE_REFCOUNTED_STRUCT(IProcessFunctionBase);
 DECLARE_REFCOUNTED_STRUCT(IProcessFunction);
@@ -403,6 +437,7 @@ DECLARE_REFCOUNTED_STRUCT(ISource);
 DECLARE_REFCOUNTED_STRUCT(TExtendedSourcePartitionStatus);
 DECLARE_REFCOUNTED_STRUCT(TSourceControllerContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicSourceControllerContext);
+DECLARE_REFCOUNTED_STRUCT(IControllerLifecycle);
 DECLARE_REFCOUNTED_STRUCT(ISourceController);
 DECLARE_REFCOUNTED_STRUCT(TSinkContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicSinkContext);
@@ -411,7 +446,6 @@ DECLARE_REFCOUNTED_STRUCT(TSinkControllerContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicSinkControllerContext);
 DECLARE_REFCOUNTED_STRUCT(ISinkController);
 
-DECLARE_REFCOUNTED_STRUCT(TProcessPartitionTraverseDataResult);
 DECLARE_REFCOUNTED_STRUCT(TComputationControllerContext);
 DECLARE_REFCOUNTED_STRUCT(TDynamicComputationControllerContext);
 DECLARE_REFCOUNTED_STRUCT(IComputationController);

@@ -1080,7 +1080,8 @@ class TestBackupHunkReferences(DynamicTablesBase):
         assert select_rows("key, value from [//tmp/restored]") == rows
 
     @authors("akozhikhov")
-    def test_restore_dictionary_compressed_hunk_references(self):
+    @pytest.mark.parametrize("chunk_format", ["table_versioned_simple", "table_versioned_columnar"])
+    def test_restore_dictionary_compressed_hunk_references(self, chunk_format):
         sync_create_cells(1)
         self._create_sorted_table(
             "//tmp/t",
@@ -1103,7 +1104,7 @@ class TestBackupHunkReferences(DynamicTablesBase):
             hunk_chunk_writer={"desired_block_size": 50},
             max_hunk_compaction_garbage_ratio=0.5,
             enable_lsm_verbose_logging=True,
-            chunk_format="table_versioned_simple",
+            chunk_format=chunk_format,
             hunk_erasure_codec="none",
             replication_factor=3,
         )
@@ -1325,15 +1326,14 @@ class TestReplicatedTableBackups(TestReplicatedDynamicTablesBase):
     def test_cannot_modify_backup_table_replicas(self):
         self._create_cells()
         self._create_tables(["sync"])
-        create_table_backup(
-            self._make_backup_manifest(1),
-            checkpoint_timestamp_delay=2000)
+        # The checkpoint delay includes transaction setup in both clusters.
+        create_table_backup(self._make_backup_manifest(1))
 
-        with raises_yt_error():
+        with raises_yt_error("Cannot create table replica from a backup table"):
             create_table_replica("//tmp/bak", self.REPLICA_CLUSTER_NAME, "//tmp/aaa")
 
         replica_id = get("//tmp/bak1/@upstream_replica_id", driver=self.replica_driver)
-        with raises_yt_error():
+        with raises_yt_error("Cannot alter replica of a backup table"):
             alter_table_replica(replica_id, mode="async")
 
     def test_cannot_modify_replica_during_backup(self):

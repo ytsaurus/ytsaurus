@@ -132,6 +132,22 @@ NHydra::TRevision GetRefreshRevision(const NApi::NNative::IClientPtr& client, co
 
 ////////////////////////////////////////////////////////////////////////////////
 
+bool HasTzType(const NTableClient::TLogicalTypePtr& logicalType);
+
+//! Returns true if the type is a tz type (possibly optional or tagged) represented in CH
+//! as a plain datetime type, i.e. not under TzAsTupleTag.
+//! NB: Such a conversion is not injective: YT values with the same time value
+//! and different timezones are mapped to the same CH value. YT orders tz values
+//! by the time value first and by the timezone id second.
+bool IsTzTypeReadAsPlainValue(const NTableClient::TLogicalTypePtr& type);
+
+//! Returns a YT tz value with the same time value as |tzString| and the smallest (or the largest
+//! if |upper| is true) possible timezone id. Such values bound all YT tz values with the same time value.
+//! NB: The result is meant only to be used in comparisons, the timezone id may be invalid.
+std::string MakeTzStringBound(std::string_view tzString, bool upper);
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NClickHouseServer
 } // namespace NYT
 

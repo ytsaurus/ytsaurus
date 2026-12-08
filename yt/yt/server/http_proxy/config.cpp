@@ -10,6 +10,8 @@
 
 #include <yt/yt/ytlib/api/native/config.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
+
 #include <yt/yt/ytlib/misc/memory_usage_tracker.h>
 
 #include <yt/yt/ytlib/security_client/config.h>
@@ -465,6 +467,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("access_checker", &TThis::AccessChecker)
         .DefaultNew();
 
+    registrar.Parameter("access_logger", &TThis::AccessLogger)
+        .DefaultNew();
+
     registrar.Parameter("bus_server", &TThis::BusServer)
         .DefaultNew();
 
@@ -487,6 +492,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("heavy_command_thread_pool_size", &TThis::HeavyCommandThreadPoolSize)
         .GreaterThan(0)
         .Optional();
+
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

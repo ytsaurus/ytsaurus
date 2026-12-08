@@ -38,6 +38,8 @@ public:
 
     bool canContainDistributedTables() const override;
 
+    bool supportsAtomicTableReplacement() const override;
+
     DB::ASTPtr getCreateDatabaseQuery() const override;
 
     void dropTable(DB::ContextPtr context, const String& name, bool /*noDelay*/) override;

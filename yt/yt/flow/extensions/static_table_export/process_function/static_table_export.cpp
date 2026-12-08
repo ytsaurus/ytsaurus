@@ -85,6 +85,11 @@ public:
         return Context_->Profiler;
     }
 
+    IComputationTracerPtr GetComputationTracer() const override
+    {
+        return nullptr;
+    }
+
     NHttp::IClientPtr GetHttpClient() const override
     {
         THROW_ERROR_EXCEPTION_UNLESS(Context_->HttpClient, "HTTP client is not configured");

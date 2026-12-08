@@ -52,6 +52,8 @@ struct IStateHolder
     virtual bool IsEmpty() const = 0;
     virtual void Clear() = 0;
     virtual NYson::TYsonString ToYsonView() const = 0;
+
+    virtual TSystemTimestamp GetTimestamp() const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IStateHolder);
@@ -150,6 +152,17 @@ public:
             return Get().ToYsonView();
         } else {
             return NYson::ConvertToYsonString(Get());
+        }
+    }
+
+    TSystemTimestamp GetTimestamp() const override
+    {
+        if constexpr (requires { { GetStateTimestamp(Get()) } -> std::convertible_to<TSystemTimestamp>; }) {
+            return GetStateTimestamp(Get());
+        } else if constexpr (requires { { Get().GetTimestamp() } -> std::convertible_to<TSystemTimestamp>; }) {
+            return Get().GetTimestamp();
+        } else {
+            THROW_ERROR_EXCEPTION("Reading a state timestamp is not supported");
         }
     }
 

@@ -15,13 +15,20 @@
 
 #include <yt/yt/ytlib/api/native/client.h>
 
+#include <library/cpp/yt/misc/cast.h>
+
+#include <library/cpp/yt/string/enum.h>
+
 #include <util/generic/hash.h>
 
 #include <DBPoco/Util/LayeredConfiguration.h>
 #include <DBPoco/Util/XMLConfiguration.h>
 
+#include <Databases/DatabasesCommon.h>
+
 #include <Interpreters/ExternalDictionariesLoader.h>
 
+#include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
 
@@ -68,7 +75,25 @@ struct TPersistedMaterializedViewConfiguration
 DEFINE_REFCOUNTED_TYPE(TPersistedMaterializedViewConfiguration)
 using TPersistedMaterializedViewConfigurationPtr = TIntrusivePtr<TPersistedMaterializedViewConfiguration>;
 
-DB::ASTPtr ParseMaterializedViewStatement(const std::string& statement)
+std::optional<ERepositoryObjectType> TryParseRepositoryObjectType(const TYsonString& serializedType)
+{
+    if (!serializedType) {
+        // COMPAT(buyval01): Documents without the type attribute are dictionaries.
+        return ERepositoryObjectType::Dictionary;
+    }
+
+    auto node = ConvertToNode(serializedType);
+    switch (node->GetType()) {
+        case ENodeType::String:
+            return TryParseEnum<ERepositoryObjectType>(node->AsString()->GetValue());
+        case ENodeType::Int64:
+            return TryCheckedEnumCast<ERepositoryObjectType>(node->AsInt64()->GetValue());
+        default:
+            return std::nullopt;
+    }
+}
+
+DB::ASTPtr ParseCreateStatement(const std::string& statement)
 {
     DB::ParserCreateQuery parser;
     std::string errorMessage;
@@ -87,7 +112,7 @@ DB::ASTPtr ParseMaterializedViewStatement(const std::string& statement)
         /*skip_insignificant*/ true);
 
     if (!ast) {
-        THROW_ERROR_EXCEPTION("Error while parsing materialized view statement: %v", errorMessage);
+        THROW_ERROR_EXCEPTION("Error while parsing clique object statement: %v", errorMessage);
     }
 
     return ast;
@@ -145,6 +170,7 @@ struct TCypressObjectRepository::TObjectSnapshot
         TObjectId ObjectId;
         DBPoco::Timestamp UpdateTime;
         NHydra::TRevision Revision;
+        DB::ASTPtr TableCreateQuery;
     };
 
     THashMap<std::string, TEntry> Entries;
@@ -157,7 +183,7 @@ struct TCypressObjectRepository::TObjectSnapshot
         auto config = ConvertTo<TPersistedMaterializedViewConfigurationPtr>(TYsonString(entry.Value));
 
         return {
-            .CreateQuery = ParseMaterializedViewStatement(config->CreateStatement),
+            .CreateQuery = ParseCreateStatement(config->CreateStatement),
             .SourceType = config->SourceType,
             .SourcePath = config->SourcePath,
             .TargetPath = config->TargetPath,
@@ -165,6 +191,14 @@ struct TCypressObjectRepository::TObjectSnapshot
             .ObjectName = objectName,
             .ObjectId = entry.ObjectId,
             .SourceObjectId = config->SourceObjectId,
+            .Revision = entry.Revision,
+        };
+    }
+
+    static TPersistedTable BuildPersistedTable(const TEntry& entry)
+    {
+        return {
+            .CreateQuery = entry.TableCreateQuery ? entry.TableCreateQuery->clone() : ParseCreateStatement(entry.Value),
             .Revision = entry.Revision,
         };
     }
@@ -211,10 +245,20 @@ TCypressObjectRepository::TObjectSnapshotPtr TCypressObjectRepository::BuildSnap
         .ValueOrThrow();
     auto listNode = ConvertTo<IListNodePtr>(listYson);
 
+    auto previousSnapshot = GetSnapshot();
     auto snapshot = std::make_shared<TObjectSnapshot>();
     for (const auto& child : listNode->GetChildren()) {
         const auto& attributes = child->Attributes();
         auto name = attributes.Get<std::string>("key");
+
+        auto serializedType = attributes.FindYson("chyt_object_type");
+        auto type = TryParseRepositoryObjectType(serializedType);
+        if (!type) {
+            YT_TLOG_WARNING("Skipping clique object with unsupported type")
+                .With("Name", name)
+                .With("Type", ConvertToYsonString(serializedType, EYsonFormat::Text));
+            continue;
+        }
 
         auto value = attributes.Find<std::string>("value");
         if (!value) {
@@ -224,8 +268,7 @@ TCypressObjectRepository::TObjectSnapshotPtr TCypressObjectRepository::BuildSnap
         }
 
         TObjectSnapshot::TEntry entry;
-        // COMPAT(buyval01): Documents without the type attribute are dictionaries.
-        entry.Type = attributes.Find<ERepositoryObjectType>("chyt_object_type").value_or(ERepositoryObjectType::Dictionary);
+        entry.Type = *type;
         entry.Value = std::move(*value);
         entry.ObjectId = attributes.Get<TObjectId>("id");
         entry.Revision = attributes.Get<NHydra::TRevision>("revision");
@@ -235,6 +278,25 @@ TCypressObjectRepository::TObjectSnapshotPtr TCypressObjectRepository::BuildSnap
 
         if (entry.Type == ERepositoryObjectType::Dictionary) {
             snapshot->DictionaryNames.insert(name);
+        } else if (entry.Type == ERepositoryObjectType::Table) {
+            if (previousSnapshot) {
+                auto it = previousSnapshot->Entries.find(name);
+                if (it != previousSnapshot->Entries.end() &&
+                    it->second.ObjectId == entry.ObjectId &&
+                    it->second.Revision == entry.Revision)
+                {
+                    entry.TableCreateQuery = it->second.TableCreateQuery;
+                }
+            }
+            if (!entry.TableCreateQuery) {
+                try {
+                    entry.TableCreateQuery = ParseCreateStatement(entry.Value);
+                } catch (const std::exception& ex) {
+                    YT_TLOG_WARNING("Failed to parse persisted table definition")
+                        .With("Table", name)
+                        .With(ex);
+                }
+            }
         }
         snapshot->Entries.emplace(std::move(name), std::move(entry));
     }
@@ -326,6 +388,37 @@ std::optional<TCypressObjectRepository::TMaterializedView> TCypressObjectReposit
     return std::nullopt;
 }
 
+std::optional<TCypressObjectRepository::TPersistedTable> TCypressObjectRepository::TryGetPersistedTable(
+    const DB::StorageID& storageId)
+{
+    if (auto snapshot = GetSnapshot()) {
+        auto it = snapshot->Entries.find(GetObjectName(storageId));
+        if (it != snapshot->Entries.end() && it->second.Type == ERepositoryObjectType::Table) {
+            return TObjectSnapshot::BuildPersistedTable(it->second);
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<TCypressObjectRepository::TPersistedTable> TCypressObjectRepository::GetPersistedTables(
+    const std::string& databaseName,
+    const std::function<bool(const std::string&)>& filter)
+{
+    std::vector<TPersistedTable> tables;
+    if (auto snapshot = GetSnapshot()) {
+        for (const auto& [_, entry] : snapshot->Entries) {
+            if (!entry.TableCreateQuery) {
+                continue;
+            }
+            const auto& create = entry.TableCreateQuery->as<DB::ASTCreateQuery&>();
+            if (create.getDatabase() == databaseName && (!filter || filter(create.getTable()))) {
+                tables.push_back(TObjectSnapshot::BuildPersistedTable(entry));
+            }
+        }
+    }
+    return tables;
+}
+
 void TCypressObjectRepository::WriteDictionary(
     const DB::ContextPtr& context,
     const DB::StorageID& storageId,
@@ -373,7 +466,7 @@ void TCypressObjectRepository::WriteMaterializedView(
     persistedConfig->SourceType = config.SourceType;
     persistedConfig->SourcePath = config.SourcePath;
     persistedConfig->TargetPath = config.TargetPath;
-    persistedConfig->Creator = context->getClientInfo().initial_user;
+    persistedConfig->Creator = config.Creator;
     persistedConfig->SourceObjectId = config.SourceObjectId;
 
     TCreateNodeOptions options;
@@ -397,9 +490,7 @@ void TCypressObjectRepository::WriteMaterializedView(
             queryContext->Client(),
             transaction,
             resultOrError.Value(),
-            config.SourceType,
-            config.SourceObjectId,
-            config.Populate);
+            config);
         WaitFor(transaction->Commit()).ThrowOnError();
     } catch (const std::exception&) {
         auto abortError = WaitFor(transaction->Abort());
@@ -416,6 +507,40 @@ void TCypressObjectRepository::WriteMaterializedView(
     host->RefreshCypressObjectRepositoryGlobally();
 }
 
+void TCypressObjectRepository::WritePersistedTable(
+    const DB::ContextPtr& context,
+    const DB::StorageID& storageId,
+    const DB::ASTPtr& query)
+{
+    auto* queryContext = GetQueryContext(context);
+    auto* host = queryContext->Host;
+    host->ValidateCliquePermission(queryContext->User, EPermission::Manage);
+
+    auto definition = query->clone();
+    auto& create = definition->as<DB::ASTCreateQuery&>();
+    create.setDatabase(storageId.database_name);
+    create.setTable(storageId.table_name);
+    TCreateNodeOptions options;
+    options.IgnoreExisting = create.if_not_exists;
+    options.IgnoreTypeMismatch = create.if_not_exists;
+    DB::cleanupObjectDefinitionFromTemporaryFlags(create);
+
+    options.Attributes = CreateEphemeralAttributes();
+    options.Attributes->Set("value", definition->formatWithSecretsOneLine());
+    options.Attributes->Set("chyt_object_type", ERepositoryObjectType::Table);
+    auto resultOrError = WaitFor(host->GetSqlObjectsClient()->CreateNode(
+        GetObjectPath(GetObjectName(storageId)),
+        EObjectType::Document,
+        options));
+    if (!resultOrError.IsOK()) {
+        THROW_ERROR_EXCEPTION("Error while writing table %Qv", storageId.getFullTableName())
+            .With(resultOrError);
+    }
+
+    RefreshSnapshot();
+    host->RefreshCypressObjectRepositoryGlobally();
+}
+
 void TCypressObjectRepository::DeleteObject(
     const DB::ContextPtr& context,
     const TRepositoryObjectDescriptor& objectDescriptor)
@@ -423,8 +548,11 @@ void TCypressObjectRepository::DeleteObject(
     auto objectName = GetObjectName(objectDescriptor.StorageId);
     if (objectDescriptor.Type == ERepositoryObjectType::Dictionary) {
         DeleteDictionary(context, objectName, objectDescriptor.Revision);
-    } else if (objectDescriptor.Type == ERepositoryObjectType::MaterializedView) {
-        DeleteMaterializedView(context, objectName, objectDescriptor.Revision);
+    } else if (
+        objectDescriptor.Type == ERepositoryObjectType::MaterializedView ||
+        objectDescriptor.Type == ERepositoryObjectType::Table)
+    {
+        DeletePersistedObject(context, objectName, objectDescriptor.Revision);
     }
 }
 
@@ -468,7 +596,7 @@ std::vector<TCypressObjectRepository::TMaterializedView> TCypressObjectRepositor
     return result;
 }
 
-void TCypressObjectRepository::DeleteMaterializedView(
+void TCypressObjectRepository::DeletePersistedObject(
     const DB::ContextPtr& context,
     const std::string& objectName,
     NHydra::TRevision revision)

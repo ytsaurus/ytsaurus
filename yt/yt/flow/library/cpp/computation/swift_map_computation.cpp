@@ -134,7 +134,7 @@ void TSwiftMapComputation::DoExecute(const IComputationRunContextPtr& context, T
         auto generateReportTimeFuture = GetTimeProvider()->GetTimestamp(/*barrier*/ true);
         DoInit(StateManager_->CreateContext());
         const auto now = WaitFor(generateReportTimeFuture).ValueOrThrow();
-        isFinished = UpdateStatus(/*reportTime*/ now, GetInputSystemWatermark(), BuildInflights(context, now));
+        isFinished = UpdateStatus(/*reportTime*/ now, InputStore_->GetSystemWatermark(), BuildInflights(context, now));
         FinishRunIteration();
     }
 
@@ -149,7 +149,7 @@ void TSwiftMapComputation::DoExecute(const IComputationRunContextPtr& context, T
         // Generated timestamp can be less than timestamps of input messages of this epoch. This is OK.
         auto generateReportTimeFuture = GetTimeProvider()->GenerateGlobalUniqueSeqNo();
 
-        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec, GetDynamicPartitionSpec());
+        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec);
 
         std::vector<TInputMessageConstPtr> inputs;
         std::vector<TInputTimerConstPtr> inputTimers;
@@ -333,7 +333,7 @@ void TSwiftMapComputation::DoExecute(const IComputationRunContextPtr& context, T
         }
 
         const auto now = WaitForFast(generateReportTimeFuture).ValueOrThrow().Timestamp;
-        isFinished = UpdateStatus(/*reportTime*/ now, GetInputSystemWatermark(), BuildInflights(context, now));
+        isFinished = UpdateStatus(/*reportTime*/ now, InputStore_->GetSystemWatermark(), BuildInflights(context, now));
         if (!emptyInput) {
             NoteNonEmptyRunIteration();
         }
@@ -349,11 +349,6 @@ void TSwiftMapComputation::DoExecute(const IComputationRunContextPtr& context, T
             std::move(outputMessages),
             std::move(outputParents));
     }
-}
-
-TSystemTimestamp TSwiftMapComputation::GetInputSystemWatermark()
-{
-    return InputStore_->GetSystemWatermark();
 }
 
 void TSwiftMapComputation::PersistInput(const TMessageId& messageId, i64 epochIndex)

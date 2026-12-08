@@ -121,7 +121,7 @@ EValueType ToValueType(DB::Field::Types::Which which)
 
 TLogicalTypePtr ToLogicalType(const DB::DataTypePtr& type, const TConversionSettingsPtr& settings)
 {
-    TCHToYTConverter converter(type, settings);
+    TCHToYTConverter converter({type}, settings);
     return converter.GetLogicalType();
 }
 
@@ -255,12 +255,20 @@ std::vector<int> GetColumnIndexToId(
 TUnversionedOwningValue ToUnversionedOwningValue(
     const DB::Field& field,
     const DB::DataTypePtr& dataType,
+    const TLogicalTypePtr& logicalTypeHint,
     const TConversionSettingsPtr& settings)
 {
     auto column = dataType->createColumn();
     column->insert(field);
+
+    auto block = DB::Block({DB::ColumnWithTypeAndName(std::move(column), dataType, /*name*/ "")});
+    TTableSchemaPtr schemaHint;
+    if (logicalTypeHint) {
+        schemaHint = New<TTableSchema>(std::vector<TColumnSchema>{TColumnSchema{/*name*/ "", logicalTypeHint}});
+    }
+
     auto range = ToRowRange(
-        DB::Block({DB::ColumnWithTypeAndName(std::move(column), dataType, /*name*/ "")}),
+        {block, std::move(schemaHint)},
         {dataType},
         /*columnIndexToId*/ {0},
         settings
@@ -269,12 +277,12 @@ TUnversionedOwningValue ToUnversionedOwningValue(
 }
 
 TSharedRange<TUnversionedRow> ToRowRange(
-    const DB::Block& block,
+    TBlockWithConversionSchema blockAndSchemaHint,
     const std::vector<DB::DataTypePtr>& dataTypes,
     const std::vector<int>& columnIndexToId,
     const TConversionSettingsPtr& settings)
 {
-    auto mutableRows = ToMutableRowRange(block, dataTypes, columnIndexToId, settings);
+    auto mutableRows = ToMutableRowRange(std::move(blockAndSchemaHint), dataTypes, columnIndexToId, settings);
     std::vector<TUnversionedRow> rows(mutableRows.size());
 
     for (size_t rowIndex = 0; rowIndex < mutableRows.size(); ++rowIndex) {
@@ -285,22 +293,24 @@ TSharedRange<TUnversionedRow> ToRowRange(
 }
 
 TSharedMutableRange<TMutableUnversionedRow> ToMutableRowRange(
-    const DB::Block& block,
+    TBlockWithConversionSchema blockAndSchemaHint,
     const std::vector<DB::DataTypePtr>& dataTypes,
     const std::vector<int>& columnIndexToId,
     const TConversionSettingsPtr& settings,
     int extraColumnCapacity)
 {
     int columnCount = columnIndexToId.size();
-    i64 rowCount = block.rows();
-    const auto& columns = block.getColumns();
+    i64 rowCount = blockAndSchemaHint.Block.rows();
+    const auto& columns = blockAndSchemaHint.Block.getColumns();
     YT_VERIFY(std::ssize(columns) == columnCount);
     YT_VERIFY(extraColumnCapacity >= 0);
 
+    const auto& schemaHint = blockAndSchemaHint.SchemaHint;
     std::vector<TCHToYTConverter> converters;
     converters.reserve(columnCount);
     for (int columnIndex = 0; columnIndex < columnCount; ++columnIndex) {
-        converters.emplace_back(dataTypes[columnIndex], settings);
+        TLogicalTypePtr logicalTypeHint = schemaHint ? schemaHint->Columns()[columnIndex].LogicalType() : nullptr;
+        converters.emplace_back(dataTypes[columnIndex], settings, std::move(logicalTypeHint));
     }
 
     TRowBufferPtr rowBuffer = New<TRowBuffer>();

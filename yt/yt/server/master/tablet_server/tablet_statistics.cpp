@@ -299,7 +299,7 @@ void FromProto(TTabletCellStatistics* statistics, const NProto::TTabletCellStati
 std::string ToString(const TTabletStatistics& tabletStatistics, const IChunkManagerPtr& chunkManager)
 {
     TStringStream output;
-    TYsonWriter writer(&output, EYsonFormat::Text);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Text);
     New<TSerializableTabletStatistics>(tabletStatistics, chunkManager)->Save(&writer);
     writer.Flush();
     return output.Str();

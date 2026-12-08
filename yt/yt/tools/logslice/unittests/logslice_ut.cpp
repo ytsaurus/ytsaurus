@@ -287,6 +287,31 @@ protected:
         compressor->Finish();
     }
 
+    static TString CompressEventsAsOneFrame(
+        const std::vector<std::pair<TInstant, TString>>& events,
+        int begin,
+        int end,
+        int paddingSize)
+    {
+        ui64 state = 1;
+        TStringStream text;
+        for (int index = begin; index < end; ++index) {
+            text << FormatLogTime(events[index].first) << "\tI\tTest\t" << events[index].second << "\t";
+            for (int position = 0; position < paddingSize; ++position) {
+                state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+                text << "0123456789abcdef"[state >> 60];
+            }
+
+            text << "\n";
+        }
+
+        TStringStream output;
+        TZstdCompress compressor(&output);
+        compressor.Write(text.Str());
+        compressor.Finish();
+        return output.Str();
+    }
+
     std::vector<std::pair<TInstant, TString>> MakeEvents(TInstant base)
     {
         std::vector<std::pair<TInstant, TString>> events;
@@ -294,6 +319,57 @@ protected:
             events.emplace_back(base + TDuration::Seconds(i), Format("msg-%v", i));
         }
         return events;
+    }
+
+    static void WriteOtherFormatLines(const TString& fileName, i64 size)
+    {
+        TUnbufferedFileOutput output(fileName);
+        i64 written = 0;
+        for (int index = 0; written < size; ++index) {
+            auto line = Format("2021-06-07 08:00:00.000 INFO  worker(pid=1, tid=0x1) [default] main.cpp:49: line %v\n", index);
+            output << line;
+            written += std::ssize(line);
+        }
+    }
+
+    static int WriteLinesWithRandomTails(const TString& fileName, i64 size, const std::function<TString(int)>& makeLineHead)
+    {
+        TUnbufferedFileOutput output(fileName);
+        ui64 state = 1;
+        i64 written = 0;
+        int index = 0;
+        for (; written < size; ++index) {
+            auto line = makeLineHead(index);
+            for (int position = 0; position < 400; ++position) {
+                state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+                line += "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"[state >> 58];
+            }
+
+            line += '\n';
+            output << line;
+            written += std::ssize(line);
+        }
+
+        return index;
+    }
+
+    static i64 GetThreadReadByteCount()
+    {
+        auto io = TUnbufferedFileInput("/proc/thread-self/io").ReadAll();
+        for (auto line : StringSplitter(io).Split('\n')) {
+            TStringBuf value;
+            if (line.Token().AfterPrefix("rchar: ", value)) {
+                return FromString<i64>(value);
+            }
+        }
+        THROW_ERROR_EXCEPTION("No read byte count in /proc/thread-self/io");
+    }
+
+    static i64 CountReadBytes(const std::function<void()>& action)
+    {
+        i64 before = GetThreadReadByteCount();
+        action();
+        return GetThreadReadByteCount() - before;
     }
 };
 
@@ -860,6 +936,383 @@ TEST_F(TLogSliceTest, FindFirstTimeWithoutTimestampedLines)
     EXPECT_FALSE(FindFirstTime(untimedFile.Name()).has_value());
 }
 
+TEST_F(TLogSliceTest, FindFirstTimeSkipsLongHeadWithoutTimestamps)
+{
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    TTempFile logFile(GenerateRandomFileName("log") + ".log");
+    WriteOtherFormatLines(logFile.Name(), 64_MB);
+    {
+        TUnbufferedFileOutput output(TFile(logFile.Name(), OpenExisting | WrOnly | ForAppend));
+        i64 timestampedSize = 0;
+        for (int index = 0; timestampedSize < 4_MBs; ++index) {
+            auto line = Format("%v\tI\tTest\tline-%v\n", FormatLogTime(base + TDuration::MilliSeconds(index)), index);
+            output << line;
+            timestampedSize += std::ssize(line);
+        }
+    }
+
+    auto expected = ParseLogLineTime(FormatLogTime(base));
+    std::optional<TInstant> firstTime;
+    auto readBytes = CountReadBytes([&] {
+        firstTime = FindFirstTime(logFile.Name());
+    });
+    EXPECT_EQ(expected, firstTime);
+    EXPECT_LT(readBytes, 40_MBs);
+
+    auto range = TimeRange(logFile.Name());
+    ASSERT_TRUE(range.has_value());
+    EXPECT_EQ(expected, range->first);
+}
+
+TEST_F(TLogSliceTest, FindFirstTimeFindsTimestampsBetweenOtherFormatStretches)
+{
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    TTempFile tail(GenerateRandomFileName("log") + ".log");
+    WriteOtherFormatLines(tail.Name(), 7_MBs / 10);
+    TTempFile logFile(GenerateRandomFileName("log") + ".log");
+    WriteOtherFormatLines(logFile.Name(), 10_MB);
+    int lineCount = 0;
+    {
+        TUnbufferedFileOutput output(TFile(logFile.Name(), OpenExisting | WrOnly | ForAppend));
+        for (i64 timestampedSize = 0; timestampedSize < 3_MBs / 10; ++lineCount) {
+            auto line = Format("%v\tI\tTest\tline-%v\n", FormatLogTime(base + TDuration::MilliSeconds(lineCount)), lineCount);
+            output << line;
+            timestampedSize += std::ssize(line);
+        }
+
+        output << TUnbufferedFileInput(tail.Name()).ReadAll();
+    }
+
+    auto firstTime = FindFirstTime(logFile.Name());
+    ASSERT_TRUE(firstTime.has_value());
+    EXPECT_GE(*firstTime, *ParseLogLineTime(FormatLogTime(base)));
+    EXPECT_LE(*firstTime, *ParseLogLineTime(FormatLogTime(base + TDuration::MilliSeconds(lineCount - 1))));
+}
+
+TEST_F(TLogSliceTest, FindRangeWithoutTimestampedLines)
+{
+    TTempFile plainFile(GenerateRandomFileName("log") + ".log");
+    WriteOtherFormatLines(plainFile.Name(), 4_MB);
+    TTempFile zstdFile(GenerateRandomFileName("log") + ".zst");
+    CompressAsOneFrame(plainFile.Name(), zstdFile.Name(), ECompressionMethod::Zstd);
+
+    for (const auto* logFile : {&plainFile, &zstdFile}) {
+        auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile->Name());
+        TFile file(logFile->Name(), OpenExisting | RdOnly);
+        std::optional<std::pair<i64, i64>> range;
+        auto readBytes = CountReadBytes([&] {
+            range = engine->FindRange(file, TInstant::Zero(), TInstant::Max(), /*seekMargin*/ TDuration::Zero());
+        });
+        EXPECT_FALSE(range.has_value()) << logFile->Name();
+        EXPECT_LT(readBytes, 3_MBs) << logFile->Name();
+
+        std::optional<TInstant> firstTime;
+        auto firstTimeReadBytes = CountReadBytes([&] {
+            firstTime = engine->FindFirstTime(file);
+        });
+        EXPECT_FALSE(firstTime.has_value()) << logFile->Name();
+        EXPECT_LT(firstTimeReadBytes, 3_MBs) << logFile->Name();
+
+        EXPECT_TRUE(Slice(logFile->Name(), TInstant::Zero(), TInstant::Max()).empty()) << logFile->Name();
+    }
+}
+
+TEST_F(TLogSliceTest, FindRangeReadsLittleOfLargeFrameWithoutTimestamps)
+{
+    TTempFile plainFile(GenerateRandomFileName("log") + ".log");
+    WriteLinesWithRandomTails(plainFile.Name(), 80_MB, [] (int index) {
+        return Format("2021-06-07 08:00:00.000 INFO  worker(pid=1, tid=0x1) [default] main.cpp:49: line %v ", index);
+    });
+    TTempFile zstdFile(GenerateRandomFileName("log") + ".zst");
+    CompressAsOneFrame(plainFile.Name(), zstdFile.Name(), ECompressionMethod::Zstd);
+
+    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, zstdFile.Name());
+    TFile file(zstdFile.Name(), OpenExisting | RdOnly);
+    ASSERT_GT(file.GetLength(), 40_MBs);
+
+    std::optional<std::pair<i64, i64>> range;
+    auto readBytes = CountReadBytes([&] {
+        range = engine->FindRange(file, TInstant::Zero(), TInstant::Max(), /*seekMargin*/ TDuration::Zero());
+    });
+    EXPECT_FALSE(range.has_value());
+    EXPECT_LT(readBytes, 40_MBs);
+
+    std::optional<TInstant> firstTime;
+    auto firstTimeReadBytes = CountReadBytes([&] {
+        firstTime = engine->FindFirstTime(file);
+    });
+    EXPECT_FALSE(firstTime.has_value());
+    EXPECT_LT(firstTimeReadBytes, 40_MBs);
+}
+
+TEST_F(TLogSliceTest, SliceFrameLargerThanProbeReach)
+{
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    TTempFile plainFile(GenerateRandomFileName("log") + ".log");
+    int lineCount = WriteLinesWithRandomTails(plainFile.Name(), 40_MB, [&] (int index) {
+        return Format("%v\tI\tTest\tline-%v\t", FormatLogTime(base + TDuration::MilliSeconds(index)), index);
+    });
+    TTempFile zstdFile(GenerateRandomFileName("log") + ".zst");
+    CompressAsOneFrame(plainFile.Name(), zstdFile.Name(), ECompressionMethod::Zstd);
+
+    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, zstdFile.Name());
+    TFile file(zstdFile.Name(), OpenExisting | RdOnly);
+    i64 fileSize = file.GetLength();
+    constexpr i64 FrameProbeLimit = 16_MB;
+    ASSERT_GT(fileSize, FrameProbeLimit);
+
+    auto from = base + TDuration::MicroSeconds(99'500);
+    auto to = base + TDuration::MicroSeconds(199'500);
+    auto range = engine->FindRange(file, from, to, /*seekMargin*/ TDuration::Zero());
+    ASSERT_TRUE(range.has_value());
+    EXPECT_EQ(0, range->first);
+    EXPECT_EQ(fileSize, range->second);
+    EXPECT_EQ(100, std::ssize(Slice(zstdFile.Name(), from, to)));
+
+    auto timeRange = engine->GetTimeRange(file);
+    ASSERT_TRUE(timeRange.has_value());
+    EXPECT_EQ(ParseLogLineTime(FormatLogTime(base)), timeRange->first);
+    EXPECT_EQ(ParseLogLineTime(FormatLogTime(base + TDuration::MilliSeconds(lineCount - 1))), timeRange->second);
+}
+
+TEST_F(TLogSliceTest, SliceKeepsLinesBeforeLateBlockFollowedByStretchWithoutTimestamps)
+{
+    constexpr i64 LineProbeLimit = 1_MB;
+    constexpr i64 FrameProbeLimit = 16_MB;
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    auto events = MakeEvents(base);
+    auto lateTime = base + TDuration::Seconds(20);
+    auto from = base + TDuration::MilliSeconds(5'500);
+    auto to = base + TDuration::Seconds(30);
+    std::vector<std::string> earlyMessages{"msg-6", "msg-7", "msg-8", "msg-9"};
+
+    TTempFile stretchFile(GenerateRandomFileName("log") + ".log");
+    WriteOtherFormatLines(stretchFile.Name(), LineProbeLimit * 3 / 2);
+    TTempFile plainFile(GenerateRandomFileName("log") + ".log");
+    {
+        TUnbufferedFileOutput output(plainFile.Name());
+        for (const auto& [instant, message] : events) {
+            output << FormatLogTime(instant) << "\tI\tTest\t" << message << "\n";
+        }
+
+        output << FormatLogTime(lateTime) << "\tI\tTest\tmsg-late\n";
+        output << TUnbufferedFileInput(stretchFile.Name()).ReadAll();
+    }
+
+    auto expectedPlainMessages = earlyMessages;
+    expectedPlainMessages.push_back("msg-late");
+    EXPECT_EQ(expectedPlainMessages, MessagesOf(Slice(plainFile.Name(), from, to)));
+
+    TTempFile lateFrameTextFile(GenerateRandomFileName("log") + ".log");
+    int lateLineCount = WriteLinesWithRandomTails(lateFrameTextFile.Name(), 28_MB, [&] (int index) {
+        return Format("%v\tI\tTest\tlate-%v\t", FormatLogTime(lateTime), index);
+    });
+    TTempFile lateFrameFile(GenerateRandomFileName("log") + ".zst");
+    CompressAsOneFrame(lateFrameTextFile.Name(), lateFrameFile.Name(), ECompressionMethod::Zstd);
+    auto lateFrameData = TUnbufferedFileInput(lateFrameFile.Name()).ReadAll();
+    ASSERT_GT(std::ssize(lateFrameData), FrameProbeLimit);
+    ASSERT_LT(std::ssize(lateFrameData), 2 * FrameProbeLimit);
+    TTempFile zstdFile(GenerateRandomFileName("log") + ".zst");
+    TUnbufferedFileOutput(zstdFile.Name()).Write(
+        CompressEventsAsOneFrame(events, /*begin*/ 0, /*end*/ 10, /*paddingSize*/ 0) +
+        lateFrameData);
+
+    auto expectedZstdMessages = earlyMessages;
+    for (int index = 0; index < lateLineCount; ++index) {
+        expectedZstdMessages.push_back(Format("late-%v", index));
+    }
+
+    EXPECT_EQ(expectedZstdMessages, MessagesOf(Slice(zstdFile.Name(), from, to)));
+}
+
+TEST_F(TLogSliceTest, SliceSkipsLinesOfOtherFormat)
+{
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    constexpr i64 OtherFormatSize = 3_MB;
+    TTempFile logFile(GenerateRandomFileName("log") + ".log");
+    WriteOtherFormatLines(logFile.Name(), OtherFormatSize);
+    {
+        TUnbufferedFileOutput output(TFile(logFile.Name(), OpenExisting | WrOnly | ForAppend));
+        for (const auto& [instant, message] : MakeEvents(base)) {
+            output << FormatLogTime(instant) << "\tI\tTest\t" << message << "\n";
+        }
+    }
+
+    CheckSliceRanges(logFile.Name(), base);
+
+    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+    TFile file(logFile.Name(), OpenExisting | RdOnly);
+    auto range = engine->FindRange(file, base + TDuration::Seconds(3), base + TDuration::Seconds(4), /*seekMargin*/ TDuration::Zero());
+    ASSERT_TRUE(range.has_value());
+    EXPECT_GT(range->first, OtherFormatSize);
+}
+
+TEST_F(TLogSliceTest, GetTimeRangeSkipsLongTailWithoutTimestamps)
+{
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    TTempFile tail(GenerateRandomFileName("log") + ".log");
+    WriteOtherFormatLines(tail.Name(), 3_MB);
+    TTempFile logFile(GenerateRandomFileName("log") + ".log");
+    {
+        TUnbufferedFileOutput output(logFile.Name());
+        for (const auto& [instant, message] : MakeEvents(base)) {
+            output << FormatLogTime(instant) << "\tI\tTest\t" << message << "\n";
+        }
+        output << TUnbufferedFileInput(tail.Name()).ReadAll();
+    }
+
+    auto range = TimeRange(logFile.Name());
+    ASSERT_TRUE(range.has_value());
+    EXPECT_EQ(range->first, ParseLogLineTime(FormatLogTime(base)));
+    EXPECT_EQ(range->second, ParseLogLineTime(FormatLogTime(base + TDuration::Seconds(9))));
+}
+
+TEST_F(TLogSliceTest, FindRangeEndsBeforeLongTailWithoutTimestamps)
+{
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    TTempFile tail(GenerateRandomFileName("log") + ".log");
+    WriteOtherFormatLines(tail.Name(), 3_MB / 2);
+    TTempFile logFile(GenerateRandomFileName("log") + ".log");
+    i64 timestampedSize = 0;
+    {
+        TUnbufferedFileOutput output(logFile.Name());
+        for (int index = 0; timestampedSize < 4_MBs; ++index) {
+            auto line = Format("%v\tI\tTest\tline-%v\n", FormatLogTime(base + TDuration::MilliSeconds(index)), index);
+            output << line;
+            timestampedSize += std::ssize(line);
+        }
+        output << TUnbufferedFileInput(tail.Name()).ReadAll();
+    }
+
+    auto from = base + TDuration::MicroSeconds(99'500);
+    auto to = base + TDuration::MicroSeconds(199'500);
+    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+    TFile file(logFile.Name(), OpenExisting | RdOnly);
+    auto range = engine->FindRange(file, from, to, /*seekMargin*/ TDuration::Zero());
+    ASSERT_TRUE(range.has_value());
+    EXPECT_LT(range->second, timestampedSize / 2);
+    EXPECT_EQ(std::ssize(Slice(logFile.Name(), from, to)), 100);
+}
+
+TEST_F(TLogSliceTest, FindRangeEndsBeforeStretchWithoutTimestamps)
+{
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    TTempFile stretch(GenerateRandomFileName("log") + ".log");
+    WriteOtherFormatLines(stretch.Name(), 3_MB);
+    TTempFile logFile(GenerateRandomFileName("log") + ".log");
+    auto firstLine = Format("%v\tI\tTest\tfirst\n", FormatLogTime(base));
+    {
+        TUnbufferedFileOutput output(logFile.Name());
+        output << firstLine;
+        output << FormatLogTime(base + TDuration::Seconds(10)) << "\tI\tTest\tsecond\n";
+        output << TUnbufferedFileInput(stretch.Name()).ReadAll();
+        output << FormatLogTime(base + TDuration::Seconds(20)) << "\tI\tTest\tthird\n";
+    }
+
+    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+    TFile file(logFile.Name(), OpenExisting | RdOnly);
+    auto range = engine->FindRange(file, base, base + TDuration::Seconds(1), /*seekMargin*/ TDuration::Zero());
+    ASSERT_TRUE(range.has_value());
+    EXPECT_EQ(std::ssize(firstLine), range->second);
+    EXPECT_EQ(std::vector<std::string>{"first"}, MessagesOf(Slice(logFile.Name(), base, base + TDuration::Seconds(1))));
+}
+
+TEST_F(TLogSliceTest, GetTimeRangeFindsLastLineAtProbeWindowEdge)
+{
+    constexpr i64 LineProbeLimit = 1_MB;
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    auto first = FormatLogTime(base) + "\tI\tTest\tmsg-0\n";
+    auto last = FormatLogTime(base + TDuration::Seconds(9)) + "\tI\tTest\tmsg-9\n";
+    std::string gap;
+    while (std::ssize(gap) < 5 * LineProbeLimit / 2) {
+        gap += std::string(99, 'x') + "\n";
+    }
+    i64 tailSize = LineProbeLimit + 1 - std::ssize(last);
+    std::string tail;
+    while (std::ssize(tail) + 100 <= tailSize) {
+        tail += std::string(99, 'x') + "\n";
+    }
+    tail += std::string(tailSize - std::ssize(tail) - 1, 'x') + "\n";
+    TTempFile logFile(GenerateRandomFileName("log") + ".log");
+    TUnbufferedFileOutput(logFile.Name()).Write(first + gap + last + tail);
+
+    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+    TFile file(logFile.Name(), OpenExisting | RdOnly);
+    std::optional<std::pair<TInstant, TInstant>> range;
+    auto readBytes = CountReadBytes([&] {
+        range = engine->GetTimeRange(file);
+    });
+    ASSERT_TRUE(range.has_value());
+    EXPECT_EQ(range->second, ParseLogLineTime(last));
+    EXPECT_LT(readBytes, 4_MBs);
+}
+
+TEST_F(TLogSliceTest, FindRangeStartsAtLargeLastFrame)
+{
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    auto events = MakeEvents(base);
+    auto firstFrameData = CompressEventsAsOneFrame(events, /*begin*/ 0, /*end*/ 5, /*paddingSize*/ 0);
+    auto lastFrameData = CompressEventsAsOneFrame(events, /*begin*/ 5, /*end*/ 10, /*paddingSize*/ 20'000);
+    ASSERT_GT(std::ssize(lastFrameData), 2 * std::ssize(firstFrameData));
+    TTempFile logFile(GenerateRandomFileName("log") + ".zst");
+    TUnbufferedFileOutput(logFile.Name()).Write(firstFrameData + lastFrameData);
+
+    auto half = TDuration::MilliSeconds(500);
+    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+    TFile file(logFile.Name(), OpenExisting | RdOnly);
+    auto range = engine->FindRange(file, base + TDuration::Seconds(7) - half, base + TDuration::Seconds(7) + half, /*seekMargin*/ TDuration::Zero());
+    ASSERT_TRUE(range.has_value());
+    EXPECT_EQ(range->first, std::ssize(firstFrameData));
+    EXPECT_EQ(
+        MessagesOf(Slice(logFile.Name(), base + TDuration::Seconds(7) - half, base + TDuration::Seconds(7) + half)),
+        (std::vector<std::string>{"msg-7"}));
+}
+
+TEST_F(TLogSliceTest, SliceKeepsFramesBeforeUndecodableLastFrame)
+{
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    auto events = MakeEvents(base);
+    constexpr i64 LastFramePrefixSize = 20'000;
+    auto lastFrameData = CompressEventsAsOneFrame(events, /*begin*/ 7, /*end*/ 10, /*paddingSize*/ 20'000);
+    ASSERT_GT(std::ssize(lastFrameData), LastFramePrefixSize);
+    TTempFile logFile(GenerateRandomFileName("log") + ".zst");
+    TUnbufferedFileOutput(logFile.Name()).Write(
+        CompressEventsAsOneFrame(events, /*begin*/ 0, /*end*/ 4, /*paddingSize*/ 200) +
+        CompressEventsAsOneFrame(events, /*begin*/ 4, /*end*/ 7, /*paddingSize*/ 200) +
+        lastFrameData.substr(0, LastFramePrefixSize));
+
+    auto half = TDuration::MilliSeconds(500);
+    EXPECT_EQ(
+        (std::vector<std::string>{"msg-1", "msg-2", "msg-3", "msg-4", "msg-5", "msg-6"}),
+        MessagesOf(Slice(logFile.Name(), base + TDuration::Seconds(1) - half, base + TDuration::Seconds(9) + half)));
+}
+
+TEST_F(TLogSliceTest, FindRangeBeforeSingleFrameIsEmpty)
+{
+    auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
+    TTempFile plainFile(GenerateRandomFileName("log") + ".log");
+    {
+        TUnbufferedFileOutput output(plainFile.Name());
+        for (const auto& [instant, message] : MakeEvents(base)) {
+            output << FormatLogTime(instant) << "\tI\tTest\t" << message << "\n";
+        }
+    }
+
+    for (const auto& [suffix, method] : std::vector<std::pair<TString, ECompressionMethod>>{
+        {".zst", ECompressionMethod::Zstd},
+        {".gz", ECompressionMethod::Gzip},
+    }) {
+        TTempFile logFile(GenerateRandomFileName("log") + suffix);
+        CompressAsOneFrame(plainFile.Name(), logFile.Name(), method);
+        auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+        TFile file(logFile.Name(), OpenExisting | RdOnly);
+        auto range = engine->FindRange(file, base - TDuration::Seconds(100), base - TDuration::Seconds(1), /*seekMargin*/ TDuration::Zero());
+        ASSERT_TRUE(range.has_value()) << logFile.Name();
+        EXPECT_EQ(0, range->first) << logFile.Name();
+        EXPECT_EQ(0, range->second) << logFile.Name();
+    }
+}
+
 TEST_F(TLogSliceTest, SliceTruncatedFileKeepsOutputErrors)
 {
     constexpr i64 ZstdBlockSize = 128_KB;
@@ -923,7 +1376,7 @@ TEST_F(TLogSliceTest, DecodeOfFoundRangeHoldsSlicedLines)
 
         auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
         TFile file(logFile.Name(), OpenExisting | RdOnly);
-        auto [start, end] = engine->FindRange(file, from, to, /*seekMargin*/ TDuration::Zero());
+        auto [start, end] = engine->FindRange(file, from, to, /*seekMargin*/ TDuration::Zero()).value();
         EXPECT_LT(start, end);
         EXPECT_LE(end, file.GetLength());
 
@@ -961,7 +1414,7 @@ TEST_F(TLogSliceTest, DecodeKeepsRecoveredTail)
 
     auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, zstdFile.Name());
     TFile file(zstdFile.Name(), OpenExisting | RdOnly);
-    auto [start, end] = engine->FindRange(file, TInstant::Zero(), TInstant::Max(), /*seekMargin*/ TDuration::Zero());
+    auto [start, end] = engine->FindRange(file, TInstant::Zero(), TInstant::Max(), /*seekMargin*/ TDuration::Zero()).value();
     std::string text;
     engine->Decode(file, start, end, [&] (TStringBuf chunk) {
         text += chunk;

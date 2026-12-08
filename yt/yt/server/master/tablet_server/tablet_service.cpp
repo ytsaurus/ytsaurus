@@ -143,7 +143,6 @@ private:
         return node->As<TTableNode>();
     }
 
-
     void ValidateUsePermissionOnCellBundle(TTabletOwnerBase* table)
     {
         const auto& securityManager = Bootstrap_->GetSecurityManager();
@@ -951,7 +950,12 @@ private:
                 }
             }
 
-            cypressManager->LockNode(table, transaction, ELockMode::Exclusive, false, true);
+            cypressManager->LockNode(
+                table,
+                transaction,
+                ELockMode::Exclusive,
+                /*recursive*/ false,
+                /*dontLockForeign*/ true);
         }
 
         tabletManager->PrepareAlter(table, dynamic);

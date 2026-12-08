@@ -22,11 +22,12 @@ from yt_commands import (
     update_nodes_dynamic_config, set_node_banned, check_all_stderrs,
     assert_statistics, assert_statistics_v2, extract_statistic_v2,
     heal_exec_node,
-    make_random_string, raises_yt_error, update_controller_agent_config,
-    update_scheduler_config,
-    get_supported_erasure_codecs)
+    make_random_string, raises_yt_error, update_controller_agent_config, update_scheduler_config,
+    get_supported_erasure_codecs, get_allocation_id_from_job_id)
 
 from yt_operations_archive_helpers import get_job_from_archive
+
+from yt_scheduler_helpers import scheduler_orchid_node_path, scheduler_orchid_operation_path
 
 from yt_io_tracking_base import TestIOTrackingBase
 
@@ -940,6 +941,8 @@ class TestSandboxDiskUsage(YTEnvSetup):
         "exec_node": {
             "slot_manager": {
                 "disk_resources_update_period": 100,
+                "do_not_set_user_id": True,
+                "locations": [{"enable_disk_quota": False}],
             },
         },
         "data_node": {
@@ -948,6 +951,107 @@ class TestSandboxDiskUsage(YTEnvSetup):
             },
         },
     }
+
+    @authors("krasovav")
+    @pytest.mark.parametrize("disable_rbind_root_volume", [False, True], ids=["rbind", "no_rbind"])
+    @pytest.mark.parametrize("has_layers", [False, True], ids=["no_layers", "layers"])
+    def test_total_disk_consumption(self, disable_rbind_root_volume, has_layers):
+        mib = 1024**2
+        root_disk_space = 32 * mib
+        non_root_disk_space = 64 * mib
+        total_disk_space = root_disk_space + non_root_disk_space
+
+        layers = []
+        if has_layers:
+            create("file", "//tmp/volume_layer", attributes={"replication_factor": 1})
+            with open("layers/test.tar.gz", "rb") as layer_file:
+                write_file("//tmp/volume_layer", layer_file.read())
+            layers = [{"path": "//tmp/volume_layer"}]
+        layer_file_check = "test -f" if has_layers else "test ! -e"
+
+        update_nodes_dynamic_config({"exec_node": {"slot_manager": {"check_disk_space_limit": True}}})
+        events = events_on_fs()
+        op = run_test_vanilla(
+            command=" && ".join(
+                [
+                    layer_file_check + " disk/test/somefile",
+                    layer_file_check + " tmpfs/test/somefile",
+                    events.breakpoint_cmd("before_disk_write"),
+                    "dd if=/dev/zero of=local_file bs=1M count=8 2>/dev/null",
+                    "dd if=/dev/zero of=disk/local_file bs=1M count=16 2>/dev/null",
+                    "dd if=/dev/zero of=tmpfs/local_file bs=1M count=8 2>/dev/null",
+                    events.breakpoint_cmd("disk_written"),
+                    "dd if=/dev/zero of=local_file bs=1M count=40 2>/dev/null",
+                    events.breakpoint_cmd("disk_overdraft"),
+                ]
+            ),
+            task_patch={
+                "volumes": {
+                    "root": {
+                        "disk_request": {"type": "local_disk", "disk_space": root_disk_space},
+                    },
+                    "disk": {
+                        "layers": layers,
+                        "disk_request": {"type": "local_disk", "disk_space": non_root_disk_space},
+                    },
+                    "tmpfs": {
+                        "layers": layers,
+                        "disk_request": {"type": "tmpfs", "disk_space": 32 * mib},
+                    },
+                },
+                "job_volume_mounts": [
+                    {"volume_id": "root", "mount_path": "/"},
+                    {"volume_id": "disk", "mount_path": "/slot/sandbox/disk"},
+                    {"volume_id": "tmpfs", "mount_path": "/slot/sandbox/tmpfs"},
+                ],
+            },
+            spec={
+                "enable_root_volume_disk_quota": disable_rbind_root_volume,
+                "max_failed_job_count": 1,
+            },
+        )
+
+        def get_disk_statistic(name):
+            return extract_statistic_v2(
+                op.get_statistics(),
+                key="user_job.disk." + name,
+                job_state="running",
+                job_type="task",
+                summary_type="max",
+            )
+
+        job_id, = wait_breakpoint(op, breakpoint_name="before_disk_write")
+        node, = ls("//sys/cluster_nodes")
+        allocation_id = get_allocation_id_from_job_id(job_id)
+        allocation_path = f"//sys/cluster_nodes/{node}/orchid/exec_node/job_controller/allocations/{allocation_id}"
+        assert get(allocation_path + "/base_resource_usage/disk_space_request") == total_disk_space
+        wait(
+            lambda: get(
+                scheduler_orchid_operation_path(op.id)
+                + "/disk_quota_usage/disk_space_without_medium"
+            ) == total_disk_space
+        )
+
+        wait(lambda: get_disk_statistic("limit") == total_disk_space)
+        initial_usage = get_disk_statistic("usage")
+        assert non_root_disk_space <= initial_usage < total_disk_space
+        events.release_breakpoint("before_disk_write")
+
+        wait_breakpoint(op, breakpoint_name="disk_written")
+        # Loop images are already counted at their full size; tmpfs consumes no disk.
+        wait(lambda: get_disk_statistic("usage") == initial_usage + 8 * mib)
+        events.release_breakpoint("disk_written")
+
+        with raises_yt_error("Disk usage overdraft occurred"):
+            op.track()
+
+        wait(lambda: not exists(allocation_path))
+        wait(
+            lambda: all(
+                location["usage"] == 0
+                for location in get(scheduler_orchid_node_path(node) + "/disk_resources/locations")
+            )
+        )
 
     @authors("abodrov")
     @pytest.mark.parametrize("delay_before_report_result", [0, 5000])

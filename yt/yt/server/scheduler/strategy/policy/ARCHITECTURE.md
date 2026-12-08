@@ -53,7 +53,7 @@ Because the snapshot-embedded scheduling state must stay opaque to code that ope
 **`structs.h`** — Shared data structures.
 - `TRunningAllocationStatistics` — totals of preemptible / total CPU·s and GPU·s for one node.
 - `TAllocationState` (YSON-serializable lite) — lightweight record per allocation: `OperationId`, `ResourceLimits`, `PreemptionStatus`.
-- `TNodeState` — per-exec-node state: descriptor, scheduling segment (+ specified override), last heartbeat statistics, running allocation statistics and the running allocations map.
+- `TNodeState` — per-exec-node state: registration id (`RegistrationId`), descriptor, scheduling segment (+ specified override), last heartbeat statistics, running allocation statistics and the running allocations map. Snapshot copies preserve the registration id; segment moves are dropped if it differs from the current registration.
 - `TOperationState` — per-operation state: spec pointer, gang flag, aggregated initial min needed resources, single-allocation-vanilla flag, scheduling segment and module, network priority, optional specified module set, and timestamps tracking failures to schedule at / assign to a module.
 
 **`scheduling_segment_manager.h`** — Scheduling segment balancer (classic policy only).
@@ -79,7 +79,17 @@ Because the snapshot-embedded scheduling state must stay opaque to code that ope
 - `EOperationPreemptionPriority` — `None` / `Normal` / `Aggressive` / `SsdNormal` / `SsdAggressive` / `DefaultGpuFullHost`.
 - `EAllocationPreemptionReason` — wide enum covering regular and special-case preemptions (normal/aggressive/SSD/default-GPU-full-host, graceful, resource overcommit or limits violation, incompatible scheduling segment, eviction from module, node unschedulable, operation unregistered, unexpected allocation).
 - `EAllocationUpdateStatus` — `Updated` / `Disabled` / `Unexpected` / `Preempted`.
-- `FullHostGpuAllocationGpuDemand = 8` — threshold for classifying an allocation as full-host GPU.
+
+The threshold for classifying an allocation as full-host GPU is configured per pool tree by
+`TGpuSchedulingPolicyConfig::FullHostAllocationGpuDemand`
+(`gpu_scheduling_policy/full_host_allocation_gpu_demand` in YSON, default 8),
+including when the GPU policy is in `Noop` mode.
+`TPoolTree::UpdateConfig` pins its runtime value for the active scheduler connection to master.
+A scheduler restart or master reconnect recreates trees from Cypress and applies pending values,
+even during the alert grace period; reconnect does not require restarting the process.
+`StaticPoolTreeConfigMismatch` is reported after the scheduler's
+`static_pool_tree_config_mismatch_alert_grace_period` (default 5 minutes).
+Other tree options still update, keeping node filters consistent with cross-tree validation.
 
 **Notes:**
 - **State sharding.** `TSchedulingPolicy::TNodeStateShard` and the per-shard state inside `TOperationSharedState` are cache-line-aligned arrays sized by `MaxNodeShardCount`. Any metric that has to be touched on every schedule-allocation attempt lives here.

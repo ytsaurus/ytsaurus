@@ -251,26 +251,34 @@ void TTransaction::RegisterMetadata(auto&& registrar)
 {
     // NB: TTransactionBase is not a Phoenix type; TObject and TTransactionBase
     // parts are persisted via this leading virtual field.
-    registrar.template VirtualField<1>("Base", [] (TThis* this_, auto& context) {
-        this_->TObject::Load(context);
-        this_->TTransactionBase::Load(context);
-    }, [] (const TThis* this_, auto& context) {
-        this_->TObject::Save(context);
-        this_->TTransactionBase::Save(context);
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "Base",
+        [] (TThis* this_, auto& context) {
+            this_->TObject::Load(context);
+            this_->TTransactionBase::Load(context);
+        },
+        [] (const TThis* this_, auto& context) {
+            this_->TObject::Save(context);
+            this_->TTransactionBase::Save(context);
 
-        // All transactions should have this flag set to true, unless they were started before 24.2
-        // and something went wrong when attempting to abort it.
-        // But let's write a detailed message here anyway.
-        YT_TLOG_ALERT_UNLESS(
-            this_->NativeTxExternalizationEnabled_,
-            "A Cypress transaction has NativeTxExternalizationEnabled set to false; "
-            "this can happen if the transaction was started too long ago; the new algorithm "
-            "relies on all transactions being externalized, so this may lead to data corruption; "
-            "please abort said transaction")
-            .With("TransactionId", this_->Id_);
-    })();
+            // All transactions should have this flag set to true, unless they were started before 24.2
+            // and something went wrong when attempting to abort it.
+            // But let's write a detailed message here anyway.
+            YT_TLOG_ALERT_UNLESS(
+                this_->NativeTxExternalizationEnabled_,
+                "A Cypress transaction has NativeTxExternalizationEnabled set to false; "
+                "this can happen if the transaction was started too long ago; the new algorithm "
+                "relies on all transactions being externalized, so this may lead to data corruption; "
+                "please abort said transaction")
+                .With("TransactionId", this_->Id_);
+        })();
 
-    registrar.template PropertyField<2, &TThis::GetPersistentState, &TThis::SetPersistentState>("PersistentState")();
+    registrar.PropertyField(
+        /*tag*/ 2,
+        "PersistentState",
+        &TThis::GetPersistentState,
+        &TThis::SetPersistentState)();
 
     PHOENIX_REGISTER_FIELD(3, Timeout_);
     PHOENIX_REGISTER_FIELD(4, Title_);
@@ -287,9 +295,12 @@ void TTransaction::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(15, BranchedNodes_);
 
     // COMPAT(theevilbird): Load-only.
-    registrar.template VirtualField<16>("StagedNodes_", [] (TThis* this_, auto& context) {
-        NYT::Load(context, this_->StagedNodes_);
-    })
+    registrar.VirtualField(
+        /*tag*/ 16,
+        "StagedNodes_",
+        [] (TThis* this_, auto& context) {
+            NYT::Load(context, this_->StagedNodes_);
+        })
         .InVersions([] (EMasterReign version) {
             return
                 version < EMasterReign::RemoveStagedNodesInTransactions ||
@@ -307,23 +318,27 @@ void TTransaction::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_DELETED_FIELD(25, bool, Upload_, EMasterReign::RemoveCompatsAroundStartTransaction);
     PHOENIX_REGISTER_FIELD(26, RecursiveLockCount_);
 
-    registrar.template PropertyField<27,
+    registrar.PropertyField(
+        /*tag*/ 27,
+        "NativeCommitRevision_.Mutation",
         [] (const TThis* this_) {
             return this_->NativeCommitRevision_.Mutation;
         },
         [] (TThis* this_, NHydra::TRevision revision) {
             this_->NativeCommitRevision_.Mutation = revision;
-        }>("NativeCommitRevision_.Mutation")();
+        })();
 
     // Yes, this heavily relies on timestamps being significantly greater than
     // every possible Hydra revision.
-    registrar.template PropertyField<28,
+    registrar.PropertyField(
+        /*tag*/ 28,
+        "NativeCommitRevision_.Sequoia",
         [] (const TThis* this_) {
             return this_->NativeCommitRevision_.Sequoia;
         },
         [] (TThis* this_, NHydra::TRevision revision) {
             this_->NativeCommitRevision_.Sequoia = revision;
-        }>("NativeCommitRevision_.Sequoia")
+        })
         .InVersions([] (EMasterReign version) {
             return !(
                 version < EMasterReign::SequoiaRevision_26_1 ||
@@ -336,20 +351,26 @@ void TTransaction::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_DELETED_FIELD(29, bool, IsCypressTransaction_, EMasterReign::RemoveCompatsAroundStartTransaction);
 
     // NB: Leases state is applied via SetTransactionLeasesState once SuccessorTransactionLeaseCount_ is loaded.
-    registrar.template PropertyField<30,
+    registrar.PropertyField(
+        /*tag*/ 30,
+        "LeasesState_",
         &TThis::GetTransactionLeasesState,
         [] (TThis* this_, ETransactionLeasesState state) {
             this_->LeasesState_ = state;
-        }>("LeasesState_")();
+        })();
 
     PHOENIX_REGISTER_FIELD(31, LeaseCellIds_);
 
-    registrar.template VirtualField<32>("SuccessorTransactionLeaseCount_", [] (TThis* this_, auto& context) {
-        NYT::Load(context, this_->SuccessorTransactionLeaseCount_);
-        this_->SetTransactionLeasesState(this_->LeasesState_);
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->SuccessorTransactionLeaseCount_);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 32,
+        "SuccessorTransactionLeaseCount_",
+        [] (TThis* this_, auto& context) {
+            NYT::Load(context, this_->SuccessorTransactionLeaseCount_);
+            this_->SetTransactionLeasesState(this_->LeasesState_);
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->SuccessorTransactionLeaseCount_);
+        })();
 
     PHOENIX_REGISTER_FIELD(33, AccountResourceUsageLeases_);
     PHOENIX_REGISTER_FIELD(34, SequoiaTransaction_);
@@ -367,15 +388,19 @@ void TTransaction::RegisterMetadata(auto&& registrar)
         }));
 
     // COMPAT(h0pless): AbortStuckTransactions.
-    registrar.template VirtualField<39>("NativeTxExternalizationEnabled_", [] (TThis* this_, auto& context) {
-        if (IsCypressTransactionType(this_->GetType())) {
-            NYT::Load(context, this_->NativeTxExternalizationEnabled_);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        if (IsCypressTransactionType(this_->GetType())) {
-            NYT::Save(context, this_->NativeTxExternalizationEnabled_);
-        }
-    })
+    registrar.VirtualField(
+        /*tag*/ 39,
+        "NativeTxExternalizationEnabled_",
+        [] (TThis* this_, auto& context) {
+            if (IsCypressTransactionType(this_->GetType())) {
+                NYT::Load(context, this_->NativeTxExternalizationEnabled_);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            if (IsCypressTransactionType(this_->GetType())) {
+                NYT::Save(context, this_->NativeTxExternalizationEnabled_);
+            }
+        })
         .InVersions([] (EMasterReign version) {
             return
                 version < EMasterReign::RemoveNativeTxExternalizationEnabledFlag ||
@@ -384,16 +409,20 @@ void TTransaction::RegisterMetadata(auto&& registrar)
         })();
 
     // NB: Cookies are invalidated anyway, so let's save the keys only.
-    registrar.template VirtualField<40>("BarrierTags", [] (TThis* this_, auto& context) {
-        auto barrierTags = NYT::Load<std::vector<std::string>>(context);
-        for (const auto& tag : barrierTags) {
-            this_->RegisterBarrierCookie(tag, InvalidAsyncBarrierCookie);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        auto tags = GetKeys(this_->BarrierTagToCookie_);
-        std::sort(tags.begin(), tags.end());
-        NYT::Save(context, tags);
-    })
+    registrar.VirtualField(
+        /*tag*/ 40,
+        "BarrierTags",
+        [] (TThis* this_, auto& context) {
+            auto barrierTags = NYT::Load<std::vector<std::string>>(context);
+            for (const auto& tag : barrierTags) {
+                this_->RegisterBarrierCookie(tag, InvalidAsyncBarrierCookie);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            auto tags = GetKeys(this_->BarrierTagToCookie_);
+            std::sort(tags.begin(), tags.end());
+            NYT::Save(context, tags);
+        })
         .InVersions([] (EMasterReign version) {
             return
                 (EMasterReign::StrongOrderingTags <= version && version < EMasterReign::Start_26_2) ||

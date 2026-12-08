@@ -37,6 +37,7 @@ public:
         , Path_(path)
         , DetachedTmpfsUmount_(detachedTmpfsUmount)
     {
+#ifdef _linux_
         // NB: Iterating over /proc/mounts is not reliable,
         // see https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=593516.
         // To avoid problems with undeleting tmpfs ordered by user in sandbox
@@ -56,6 +57,7 @@ public:
                     .With(std::move(error));
             }
         }
+#endif
     }
 
     TFuture<void> ApplyQuota(const std::string& path, const TJobDirectoryProperties& properties) override

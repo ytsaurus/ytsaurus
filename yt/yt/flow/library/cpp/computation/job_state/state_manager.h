@@ -10,6 +10,7 @@
 #include <yt/yt/flow/library/cpp/common/init_context.h>
 #include <yt/yt/flow/library/cpp/common/state.h>
 #include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/tables/key_states.h>
 #include <yt/yt/flow/library/cpp/tables/public.h>
 
 #include <yt/yt/client/api/public.h>
@@ -81,6 +82,11 @@ public:
         TDynamicJobStateManagerContextPtr dynamicContext);
 
     void Reconfigure(TDynamicJobStateManagerContextPtr dynamicContext);
+
+    TFuture<NTables::IKeyStates::TListResult> ListKeyStates(
+        NTables::IKeyStates::TTableKeyFilter filter,
+        i64 limit,
+        std::optional<TSystemTimestamp> timestampUpperBound = std::nullopt) const;
 
     bool HasPreloadCallbacks() const;
     TFuture<void> PreloadKeyStates(const IInputContextPtr& inputContext);

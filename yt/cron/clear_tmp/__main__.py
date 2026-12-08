@@ -16,7 +16,6 @@ Special attribute @clear_tmp_config adjusts clear_tmp behavior on tables and dir
 from yt.common import _pretty_format_for_logging, date_string_to_datetime, update_inplace, utcnow
 from yt.wrapper.common import chunk_iter_list, get_value
 from yt.wrapper.default_config import retries_config
-from yt.cron.library.solomon import push_cluster_data_to_solomon
 
 import yt.wrapper as yt
 import yt.logger as yt_logger
@@ -178,6 +177,8 @@ def report_counters(counters, args, cluster):
     )
 
     try:
+        from yt.cron.library.solomon import push_cluster_data_to_solomon
+
         push_cluster_data_to_solomon(args.solomon_cluster or cluster, args.solomon_service, sensors)
         logger.info("Successfully pushed cleanup counters to Solomon")
     except Exception:

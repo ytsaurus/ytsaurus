@@ -9,9 +9,10 @@ SRCS(
     decayed_sum.cpp
     debug_build_warning.cpp
     destruction_context.cpp
+    deploy_info.cpp
     deploy_url_provider.cpp
+    hash_range_throttler.cpp
     identifier.cpp
-    cow_tree.cpp
     crash_recorder.cpp
     cpu_accounting.cpp
     GLOBAL error_backtrace_enricher.cpp

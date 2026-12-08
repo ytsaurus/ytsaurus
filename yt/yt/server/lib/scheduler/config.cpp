@@ -296,6 +296,10 @@ void TGpuSchedulingPolicyConfig::Register(TRegistrar registrar)
     registrar.Parameter("mode", &TThis::Mode)
         .Default(EGpuSchedulingPolicyMode::Noop);
 
+    registrar.Parameter("full_host_allocation_gpu_demand", &TThis::FullHostAllocationGpuDemand)
+        .Default(8)
+        .GreaterThan(0);
+
     registrar.Parameter("plan_update_period", &TThis::PlanUpdatePeriod)
         .Default(TDuration::Seconds(10));
 
@@ -681,8 +685,9 @@ void TStrategyTreeConfig::Register(TRegistrar registrar)
     registrar.Parameter("testing_options", &TThis::TestingOptions)
         .DefaultNew();
 
+    // TODO(eshcherbin): Remove this option and always use OperationOnly.
     registrar.Parameter("scheduling_preemption_priority_scope", &TThis::SchedulingPreemptionPriorityScope)
-        .Default(EOperationPreemptionPriorityScope::OperationAndAncestors);
+        .Default(EOperationPreemptionPriorityScope::OperationOnly);
 
     registrar.Parameter("running_allocation_statistics_update_period", &TThis::RunningAllocationStatisticsUpdatePeriod)
         .Alias("running_job_statistics_update_period")
@@ -699,6 +704,12 @@ void TStrategyTreeConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("enable_guarantee_priority_scheduling", &TThis::EnableGuaranteePriorityScheduling)
         .Default(true);
+
+    registrar.Parameter("compute_promised_guarantee_fair_share_for_leaf_pools", &TThis::EnablePromisedGuaranteeFairShareForLeafPoolsComputation)
+        .Default(false);
+
+    registrar.Parameter("use_below_promised_guarantee_share_status", &TThis::UseBelowPromisedGuaranteeShareStatus)
+        .Default(false);
 
     registrar.Parameter("enable_step_function_for_gang_operations", &TThis::EnableStepFunctionForGangOperations)
         .Default(false);
@@ -931,6 +942,12 @@ void TStrategyConfig::Register(TRegistrar registrar)
     registrar.Parameter("scheduler_tree_alerts_update_period", &TThis::SchedulerTreeAlertsUpdatePeriod)
         .Default(TDuration::Seconds(1));
 
+    registrar.Parameter(
+        "static_pool_tree_config_mismatch_alert_grace_period",
+        &TThis::StaticPoolTreeConfigMismatchAlertGracePeriod)
+        .Default(TDuration::Minutes(5))
+        .GreaterThanOrEqual(TDuration::Zero());
+
     registrar.Parameter("enable_optimized_operation_orchid", &TThis::EnableOptimizedOperationOrchid)
         .Default(false);
 
@@ -999,6 +1016,10 @@ void TTestingOptions::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("node_heartbeat_processing_delay", &TThis::NodeHeartbeatProcessingDelay)
         .Default();
+    registrar.Parameter("pause_node_heartbeats_before_state_check", &TThis::PauseNodeHeartbeatsBeforeStateCheck)
+        .Default(false);
+    registrar.Parameter("pause_node_heartbeats_after_state_check", &TThis::PauseNodeHeartbeatsAfterStateCheck)
+        .Default(false);
     registrar.Parameter("operation_scheduling_suspension_delay", &TThis::OperationSchedulingSuspensionDelay)
         .Default();
     registrar.Parameter("handle_nodes_attributes_delay", &TThis::HandleNodesAttributesDelay)
@@ -1450,6 +1471,9 @@ void TSchedulerConfig::Register(TRegistrar registrar)
         .Default(69);
 
     registrar.Parameter("rpc_server", &TThis::RpcServer)
+        .DefaultNew();
+
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
         .DefaultNew();
 
     registrar.Parameter("master_cell_directory_synchronizer", &TThis::MasterCellDirectorySynchronizer)

@@ -1,4 +1,5 @@
 from yt_env_setup import YTEnvSetup, Restarter, NODES_SERVICE, CONTROLLER_AGENTS_SERVICE, ROOTFS_LAYER_PATH
+from yt_porto_volume import PortoVolumeMixin
 
 from yt_commands import (
     authors, wait, create, ls, get, set, remove, link, exists,
@@ -32,6 +33,7 @@ import zstandard as zstd
 
 from builtins import set as Set
 from collections import Counter
+from pathlib import Path
 
 
 def rootfs_layers(*paths):
@@ -5099,12 +5101,12 @@ class TestRWNbdDisk(TestNbdDiskBase):
                 })
 
 
-class TestLocationOverflowBase(TestPortoLayersBase):
+class TestLocationOverflowBase(PortoVolumeMixin, TestPortoLayersBase):
     NUM_MASTERS = 1
     NUM_NODES = 1
 
-    _TMPFS_SIZE = 512 * 1024 * 1024
-    _INODE_LIMIT = None
+    PORTO_VOLUME_BACKEND = "tmpfs"
+    PORTO_VOLUME_SIZE = 512 * 1024 * 1024
 
     DELTA_SCHEDULER_CONFIG = {
         "scheduler": {
@@ -5119,24 +5121,6 @@ class TestLocationOverflowBase(TestPortoLayersBase):
         },
     }
 
-    @classmethod
-    def setup_class(cls):
-        import porto
-        properties = {"backend": "tmpfs", "space_limit": str(cls._TMPFS_SIZE)}
-        if cls._INODE_LIMIT is not None:
-            properties["inode_limit"] = str(cls._INODE_LIMIT)
-        vol = porto.Connection().CreateVolume(**properties)
-        cls.location_path = vol.path
-        super().setup_class()
-
-    @classmethod
-    def teardown_class(cls):
-        try:
-            super().teardown_class()
-        finally:
-            import porto
-            porto.Connection().UnlinkVolume(cls.location_path)
-
     def setup_method(self, method):
         super().setup_method(method)
         self.node_address = ls("//sys/cluster_nodes")[0]
@@ -5145,9 +5129,9 @@ class TestLocationOverflowBase(TestPortoLayersBase):
 
     def teardown_method(self, method):
         for name in ("disabled", "filler"):
-            if os.path.exists(f"{self.location_path}/{name}"):
-                os.remove(f"{self.location_path}/{name}")
-        filler_dir = f"{self.location_path}/filler_inodes"
+            if os.path.exists(f"{self.porto_volume_path}/{name}"):
+                os.remove(f"{self.porto_volume_path}/{name}")
+        filler_dir = f"{self.porto_volume_path}/filler_inodes"
         if os.path.isdir(filler_dir):
             shutil.rmtree(filler_dir, ignore_errors=True)
         with Restarter(self.Env, NODES_SERVICE):
@@ -5157,7 +5141,7 @@ class TestLocationOverflowBase(TestPortoLayersBase):
     def _assert_location_enabled(self):
         resource_manager = f"//sys/cluster_nodes/{self.node_address}/orchid/exec_node/job_resource_manager"
         assert get(f"{resource_manager}/resource_limits/user_slots") == 1
-        assert not os.path.exists(f"{self.location_path}/disabled")
+        assert not os.path.exists(f"{self.porto_volume_path}/disabled")
         assert len(get(f"//sys/cluster_nodes/{self.node_address}/@alerts")) == 0
 
     def _wait_for_job_cleanup(self):
@@ -5168,10 +5152,10 @@ class TestLocationOverflowBase(TestPortoLayersBase):
         ))
 
     def _fill_location(self):
-        statvfs = os.statvfs(self.location_path)
+        statvfs = os.statvfs(self.porto_volume_path)
         free = statvfs.f_bavail * statvfs.f_frsize
         chunk = b"x" * (1024 * 1024)
-        with open(f"{self.location_path}/filler", "ab", buffering=0) as filler:
+        with open(f"{self.porto_volume_path}/filler", "ab", buffering=0) as filler:
             try:
                 written = 0
                 while written < free + 4 * 1024 * 1024:
@@ -5224,12 +5208,12 @@ class TestLayerLocationOverflowBase(TestLocationOverflowBase):
     @classmethod
     def modify_node_config(cls, config, cluster_index):
         super().modify_node_config(config, cluster_index)
-        config["data_node"]["volume_manager"]["layer_locations"][0]["path"] = cls.location_path
+        config["data_node"]["volume_manager"]["layer_locations"][0]["path"] = cls.porto_volume_path
 
     def _location_files(self):
         entries = Set()
         for sub in ("porto_layers", "layers_meta", "volumes", "volumes_meta", "porto_volumes"):
-            directory = f"{self.location_path}/{sub}"
+            directory = f"{self.porto_volume_path}/{sub}"
             if os.path.isdir(directory):
                 for name in os.listdir(directory):
                     entries.add(f"{sub}/{name}")
@@ -5237,7 +5221,7 @@ class TestLayerLocationOverflowBase(TestLocationOverflowBase):
 
 
 class TestLayerLocationImportOverflow(TestLayerLocationOverflowBase):
-    _TMPFS_SIZE = 2 * 1024 * 1024
+    PORTO_VOLUME_SIZE = 2 * 1024 * 1024
 
     @authors("dann239")
     def test_location_not_disabled_on_import_enospc(self):
@@ -5269,19 +5253,37 @@ class TestLayerLocationImportOverflow(TestLayerLocationOverflowBase):
         self._assert_no_new_files(baseline)
 
 
-class TestLayerLocationVolumeCreateOverflow(TestLayerLocationOverflowBase):
-    def _warmup_cache(self):
-        map(
+class TestSlotLocationVolumeCreateOverflow(TestLocationOverflowBase):
+    PORTO_VOLUME_INODE_LIMIT = 1024
+
+    @classmethod
+    def modify_node_config(cls, config, cluster_index):
+        super().modify_node_config(config, cluster_index)
+        location = config["exec_node"]["slot_manager"]["locations"][0]
+        location["path"] = cls.porto_volume_path
+        location["disk_health_checker"] = {"check_period": 3600000}
+
+    def _warmup_cache(self, porto_place):
+        op = map(
             in_="//tmp/t_in",
             out="//tmp/t_out",
-            command="cat",
+            command=with_breakpoint("cat && BREAKPOINT"),
             spec={
+                "enable_root_volume_disk_quota": False,
                 "mapper": {
                     "layer_paths": ["//tmp/layer1", ROOTFS_LAYER_PATH],
                 },
             },
+            track=False,
         )
+        job_id, = wait_breakpoint(op)
+        try:
+            slot_dirs = [*porto_place.parent.glob("*/"), *porto_place.glob("*/")]
+        finally:
+            release_breakpoint(job_id=job_id)
+        op.track()
         self._wait_for_job_cleanup()
+        return sum(not path.exists() for path in slot_dirs)
 
     @authors("dann239")
     @pytest.mark.parametrize("volume_type", ["local_disk", "tmpfs"])
@@ -5293,11 +5295,16 @@ class TestLayerLocationVolumeCreateOverflow(TestLayerLocationOverflowBase):
         create("table", "//tmp/t_out")
         write_table("//tmp/t_in", [{"k": 0}])
 
-        self._warmup_cache()
+        porto_place = Path(self.porto_volume_path) / "0" / "porto_place"
+        slot_inodes = self._warmup_cache(porto_place)
 
-        self._fill_location()
+        # Leave just enough inodes to rebuild the slot directories before creating volumes/<id>.
+        filler = Path(self.porto_volume_path) / "filler_inodes"
+        filler.mkdir()
+        for i in range(os.statvfs(filler).f_favail - slot_inodes):
+            (filler / str(i)).touch()
 
-        baseline = self._location_files()
+        baseline = Set(porto_place.glob("*/*"))
 
         from_barrier = write_log_barrier(self.controller_agent_address)
         op = map(
@@ -5306,6 +5313,7 @@ class TestLayerLocationVolumeCreateOverflow(TestLayerLocationOverflowBase):
             command="true",
             spec={
                 "fail_on_job_restart": True,
+                "enable_root_volume_disk_quota": False,  # Prepare root in the layer location.
                 "mapper": {
                     "volumes": {
                         "1": {
@@ -5330,6 +5338,7 @@ class TestLayerLocationVolumeCreateOverflow(TestLayerLocationOverflowBase):
         assert op.get_job_count("aborted") == 1
 
         entry = self._read_abort_entry(op.id, from_barrier)
+        assert entry["error"]["attributes"]["abort_reason"] == "not_enough_disk_space"
         error = str(entry["error"])
         assert "Failed to prepare non-root volumes" in error
         assert f'Failed to create "{volume_type}" volume' in error
@@ -5337,17 +5346,17 @@ class TestLayerLocationVolumeCreateOverflow(TestLayerLocationOverflowBase):
 
         self._wait_for_job_cleanup()
         self._assert_location_enabled()
-        self._assert_no_new_files(baseline)
+        assert Set(porto_place.glob("*/*")) <= baseline
 
 
 class TestLayerLocationPostUnpackOverflow(TestLayerLocationOverflowBase):
-    _INODE_LIMIT = 16384
+    PORTO_VOLUME_INODE_LIMIT = 16384
 
     def _free_inodes(self):
-        return os.statvfs(self.location_path).f_favail
+        return os.statvfs(self.porto_volume_path).f_favail
 
     def _fill_inodes_leaving(self, leave):
-        path = self.location_path
+        path = self.porto_volume_path
         filler_dir = f"{path}/filler_inodes"
         os.mkdir(filler_dir)
         free = self._free_inodes()
@@ -5418,7 +5427,7 @@ class TestLayerLocationPostUnpackOverflow(TestLayerLocationOverflowBase):
 
 
 class TestLayerLocationHealthCheckOverflow(TestLayerLocationOverflowBase):
-    _TMPFS_SIZE = 2 * 1024 * 1024
+    PORTO_VOLUME_SIZE = 2 * 1024 * 1024
 
     @classmethod
     def modify_node_config(cls, config, cluster_index):
@@ -5432,7 +5441,7 @@ class TestLayerLocationHealthCheckOverflow(TestLayerLocationOverflowBase):
             self._fill_location()
             with zstd.open(self.path_to_run + "/logs/node-0.log.zst", "rt") as log:
                 return any(
-                    "Disk health check ignored" in line and self.location_path in line
+                    "Disk health check ignored" in line and self.porto_volume_path in line
                     for line in log
                 )
 
@@ -5442,34 +5451,29 @@ class TestLayerLocationHealthCheckOverflow(TestLayerLocationOverflowBase):
 
 
 class TestCacheLocationLayerDownloadOverflow(TestLocationOverflowBase):
-    _TMPFS_SIZE = 2 * 1024 * 1024
-
-    DELTA_DYNAMIC_NODE_CONFIG = {
-        "%true": {
-            "exec_node": {
-                "chunk_cache": {
-                    "enable_pending_downloads_tracker": False,
-                },
-            },
-        },
-    }
+    PORTO_VOLUME_SIZE = 2 * 1024 * 1024
 
     @classmethod
     def modify_node_config(cls, config, cluster_index):
         super().modify_node_config(config, cluster_index)
-        config["data_node"]["cache_locations"][0]["path"] = cls.location_path
+        config["data_node"]["cache_locations"][0]["path"] = cls.porto_volume_path
 
     def _location_files(self):
         files = Set()
-        for root, _, names in os.walk(self.location_path):
+        for root, _, names in os.walk(self.porto_volume_path):
             for name in names:
-                path = os.path.relpath(os.path.join(root, name), self.location_path)
+                path = os.path.relpath(os.path.join(root, name), self.porto_volume_path)
                 if path != "health_check~":
                     files.add(path)
         return files
 
     @authors("dann239")
-    def test_cache_location_not_disabled_on_layer_download_enospc(self):
+    @pytest.mark.parametrize("enable_tracker", [False, True])
+    def test_cache_location_not_disabled_on_layer_download_enospc(self, enable_tracker):
+        update_nodes_dynamic_config(
+            {"enable_pending_downloads_tracker": enable_tracker},
+            path="exec_node/chunk_cache",
+        )
         update_controller_agent_config("system_layer_path", None)
 
         create("file", "//tmp/layer1")
@@ -5501,7 +5505,11 @@ class TestCacheLocationLayerDownloadOverflow(TestLocationOverflowBase):
         self._assert_location_enabled()
 
         entry = self._read_abort_entry(op.id, from_barrier)
-        error = str(entry["error"])
-        assert "No space left on device" in error
+        expected_error = (
+            "Cannot find a suitable location for artifact chunk"
+            if enable_tracker
+            else "No space left on device"
+        )
+        assert expected_error in str(entry["error"])
 
         self._assert_no_new_files(baseline)

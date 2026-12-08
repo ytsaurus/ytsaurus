@@ -47,7 +47,7 @@ TEST(TResourceVectorTest, AdaptiveEpsilonWithZeroLimits)
     TJobResources totalLimits;
     auto epsilon = TResourceVector::ComputeAdaptiveEpsilon(totalLimits);
     for (auto resourceType : TEnumTraits<EJobResourceType>::GetDomainValues()) {
-        EXPECT_DOUBLE_EQ(1e-9, epsilon[resourceType]);
+        EXPECT_DOUBLE_EQ(0.0, epsilon[resourceType]);
     }
 
     totalLimits.SetCpu(2.0);
@@ -56,9 +56,9 @@ TEST(TResourceVectorTest, AdaptiveEpsilonWithZeroLimits)
 
     EXPECT_DOUBLE_EQ(0.000005, epsilon[EJobResourceType::Cpu]);
     EXPECT_DOUBLE_EQ(0.001, epsilon[EJobResourceType::UserSlots]);
-    EXPECT_DOUBLE_EQ(1e-9, epsilon[EJobResourceType::Gpu]);
-    EXPECT_DOUBLE_EQ(1e-9, epsilon[EJobResourceType::Memory]);
-    EXPECT_DOUBLE_EQ(1e-9, epsilon[EJobResourceType::Network]);
+    EXPECT_DOUBLE_EQ(0.0, epsilon[EJobResourceType::Gpu]);
+    EXPECT_DOUBLE_EQ(0.0, epsilon[EJobResourceType::Memory]);
+    EXPECT_DOUBLE_EQ(0.0, epsilon[EJobResourceType::Network]);
 }
 
 TEST(TResourceVectorTest, AdaptiveEpsilonLowerBound)

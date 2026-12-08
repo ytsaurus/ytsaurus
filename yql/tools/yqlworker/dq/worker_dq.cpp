@@ -269,7 +269,7 @@ public:
                 }
 
                 // uploader
-                rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + ToString(GetProgramCommitId());
+                rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + GetProgramHash();
                 if (rmOptions.YtBackend.GetClusterName().find("localhost") != 0) {
                     // don't start uploader for local-yt
                     rmOptions.LockName = TString("ytuploader.") + rmOptions.YtBackend.GetClusterName();
@@ -306,7 +306,7 @@ public:
                 }
 
                 rmOptions.LockName = TString("ytrm.") + rmOptions.YtBackend.GetClusterName();
-                rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + ToString(GetProgramCommitId());
+                rmOptions.UploadPrefix = rmOptions.YtBackend.GetUploadPrefix() + "/bin/" + GetProgramHash();
                 rmOptions.Counters = metricsRegistry->GetSensors()->GetSubgroup("counters", "ytrm")->GetSubgroup("ytname", rmOptions.YtBackend.GetClusterName());
                 ytRM.push_back(actorSystem->Register(CreateResourceManager(rmOptions, coordinator)));
 

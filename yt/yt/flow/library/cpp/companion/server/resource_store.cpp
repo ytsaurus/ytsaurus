@@ -393,6 +393,7 @@ IResourcePtr TResourceStore::CreateResourceInstance(
     // ResourceManager and PipelineAuthenticator stay null: a companion
     // process hosts no resource manager.
     context->Invoker = Invoker_;
+    context->IsController = false;
     context->Logger = CompanionServerLogger().WithTag("Resource", resourceId);
     // One instance serves every job, so resource metrics are not tagged per job.
     context->Profiler = Profiler_.WithTag("resource", resourceId.Underlying());

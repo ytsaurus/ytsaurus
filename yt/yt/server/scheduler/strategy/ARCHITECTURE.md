@@ -61,7 +61,7 @@ Main data flow:
 - `ISchedulingOperationController` — narrow interface wrapping the remote controller agent: `ScheduleAllocation(...)`, the main call the policy issues during scheduling, plus epoch, needed-resources and preemption-mode accessors.
 - `TOperationController` — concrete wrapper with the throttling / backoff machinery the strategy needs: per-node-shard counters of concurrent schedule-allocation calls and exec duration, backoff deadlines, and tentative-tree saturation tracking. `ScheduleAllocation` forwards to the underlying controller with throttling applied; the `OnScheduleAllocation…` callbacks maintain the counters.
 
-**`scheduling_heartbeat_context.h`** / **`scheduling_heartbeat_context_detail.h`** — `CreateSchedulingHeartbeatContext(...)` produces an `NPolicy::ISchedulingHeartbeatContextPtr`; `TSchedulingHeartbeatContextBase` is the concrete implementation that owns a `TExecNode` reference, maintains running / started / preempted allocation lists, tracks free disk and resource quotas with discount bookkeeping, and holds scheduling statistics. Subclasses extend it for GPU-specific contexts.
+**`scheduling_heartbeat_context.h`** / **`scheduling_heartbeat_context_detail.h`** — `CreateSchedulingHeartbeatContext(...)` produces an `NPolicy::ISchedulingHeartbeatContextPtr`; `TSchedulingHeartbeatContextBase` is the concrete implementation that owns a `TExecNode` reference, maintains running / started / preempted allocation lists, tracks free disk and resource quotas with discount bookkeeping, and holds scheduling statistics. Full-host disk-accounting decisions belong to the policies; the context only performs resource checks and discount bookkeeping. Subclasses extend it for GPU-specific contexts.
 
 **`pool_tree_profile_manager.h`** — `TPoolTreeProfileManager` runs on a dedicated profiling invoker and emits per-operation (accumulated resources, job metrics, scheduling stages, preemption reasons), per-pool (fair share, resource usage, starvation intervals), and tree-level counters.
 
@@ -72,6 +72,12 @@ Main data flow:
 **`field_filter.h`** — `TFieldFilter` (in the outer `NYT::NScheduler` namespace) filters which YSON fields are emitted in progress / orchid outputs, with `ITEM_…_IF_SUITABLE_FOR_FILTER` macros used throughout progress builders.
 
 **`helpers.h`** / **`job_resources_helpers.h`** — Per-tree runtime-parameter lookup, `TSchedulerTreeAlertDescriptor`, available / adjusted resource computations, and miscellaneous resource-formatting and pool-name helpers.
+
+**Promised guarantee fair share.**
+- `compute_promised_guarantee_fair_share` covers a pool's subtree; the tree option `compute_promised_guarantee_fair_share_for_leaf_pools` also covers pools whose enabled children are all operations. It uses each covered pool's strong and current integral guarantees; an ancestor's guarantee is not automatically passed to subpools.
+- Expanding coverage also expands High priority when `enable_guarantee_priority_scheduling` is enabled. Before enabling leaf-pool coverage, disable guarantee priority scheduling if this change in scheduling order is unwanted; doing so also removes High priority from explicitly marked pools.
+- An operation's deficit is `max(promised - usage, 0)` per resource. Pools and the root sum operation deficits, so one operation's excess usage does not offset another's deficit. Deficits ignore starvation tolerance and blocked resources, so a positive deficit need not imply a below-guarantee status.
+- `use_below_promised_guarantee_share_status` distinguishes `BelowPromisedGuaranteeShare` within the existing non-normal statuses. Starvation retains its tolerance and timeouts. `scheduling_status_without_tolerance` and its separate timestamps expose shortfalls without that tolerance for observation.
 
 **Notes:**
 - **Thread model.** Most control-path operations run on the scheduler's control thread. Fair share update runs on `FairShareUpdateInvoker`. Profiling runs on `FairShareProfilingInvoker` so it never blocks the control thread. Scheduling runs on per-node-shard invokers (multiple threads concurrently). `TResourceTree` and the per-operation state are explicitly designed for concurrent access from those shards.

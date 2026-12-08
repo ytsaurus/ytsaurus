@@ -1171,10 +1171,6 @@ bool TNontemplateCypressNodeProxyBase::DoInvoke(const IYPathServiceContextPtr& c
         DISPATCH_YPATH_SERVICE_METHOD(Unlock);
         DISPATCH_YPATH_SERVICE_METHOD(CheckPermission);
 
-        // COMPAT(h0pless): IntroduceNewPipelineForCrossCellCopy.
-        DISPATCH_YPATH_SERVICE_METHOD(BeginCopy);
-        DISPATCH_YPATH_SERVICE_METHOD(EndCopy);
-
         if (TNodeBase::DoInvoke(context)) {
             return true;
         }
@@ -2167,6 +2163,14 @@ DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, Copy)
         ? LockImpl(trunkSourceNode, ELockMode::Exclusive, true)
         : cypressManager->GetVersionedNode(trunkSourceNode, Transaction_);
 
+    if (IsCompositeNodeType(sourceNode->GetType()) && sourceNode->GetLockMode() == ELockMode::Snapshot) {
+        YT_TLOG_ALERT("Copied a snapshot of a composite node")
+            .With("NodeId", sourceNode->GetVersionedId())
+            .With("ResolvedPath", sourceProxy->GetPath())
+            .With("OriginalPath", sourcePath)
+            .With("ChildCount", sourceProxy->AsComposite()->GetChildCount());
+    }
+
     ValidateCopyFromSourcePermissions(sourceNode, mode);
 
     auto sourceParentProxy = sourceProxy->GetParent();
@@ -2653,24 +2657,6 @@ DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, AssembleTreeCopy)
         Transaction_);
 
     context->Reply();
-}
-
-DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, BeginCopy)
-{
-    context->AnnotateRequest()
-        .With("Mode", FromProto<ENodeCloneMode>(request->mode()));
-
-    THROW_ERROR_EXCEPTION(
-        NObjectClient::EErrorCode::BeginCopyDeprecated,
-        "BeginCopy verb is deprecated");
-}
-
-DEFINE_YPATH_SERVICE_METHOD(TNontemplateCypressNodeProxyBase, EndCopy)
-{
-    YT_TLOG_ALERT("Received EndCopy request")
-        .With("Version", request->version());
-
-    THROW_ERROR_EXCEPTION("EndCopy verb is deprecated");
 }
 
 TNodeFactoryOptions TNontemplateCypressNodeProxyBase::GetFactoryOptionsAndLog(const TCtxAssembleTreeCopyPtr& context) const

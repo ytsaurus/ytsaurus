@@ -7,11 +7,14 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 || **Parameter** | **Description** ||
 || `time_type` | **Type**: [NYT::NFlow::ETimeType](./all_yson_structs#NYT_NFlow_ETimeType)
 **Default value**: `event_time`
-The time type used by the timer: `event_time`, `system_time`, `real_time` ||
+Time source: `event_time`, `system_time`, or `current_time`. ||
+|| `delay` | **Type**: [TDuration](./all_yson_structs#TDuration)
+**Default value**: `0`
+Delay subtracted from each watched stream watermark when `streams_with_delays` is absent. Ignored for `current_time`. ||
 || `streams` | **Type**: `std::optional<THashSet<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`>>`
-List of streams that the timer monitors. ||
+Watched streams. By default, a timer uses its stream dependencies, and a key visitor uses all input and source streams of its computation. ||
 || `streams_with_delays` | **Type**: `std::optional<THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, `[TDuration](./all_yson_structs#TDuration)`>>`
-List of streams that the timer monitors with an individual delay specified ||
+Watched streams with individual delays. When set, replaces `streams` and `delay`. The condition uses the minimum delayed watermark; a missing watermark is zero. ||
 || `deduplicate_equal_timestamps` | **Type**: `bool`
 **Default value**: `true`
 Enables timer deduplication: if you try to create a timer with the same key and `trigger_timestamp`, only one timer remains — the one with the smaller `EventTimestamp` value ||

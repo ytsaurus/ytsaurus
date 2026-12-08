@@ -173,7 +173,7 @@ Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
         }
     }
 
-    void CheckJobRoot(bool failHardLink) {
+    void CheckJobRoot(bool failHardLink, bool explicitJobRoot = false) {
         TTempDir root;
         const auto previousDirectory = NFs::CurrentWorkingDirectory();
         Y_DEFER { NFs::SetCurrentWorkingDirectory(previousDirectory); };
@@ -190,8 +190,11 @@ Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
         NProto::TDqConfig::TYtBackend config;
         config.SetEnablePorto("isolate");
         config.SetEnablePortoAnonLimitRaiseBeforeDestroy(false);
-        config.AddOperationLayer("//not-in-sandbox/layer.tar");
+        if (!explicitJobRoot) {
+            config.AddOperationLayer("//not-in-sandbox/layer.tar");
+        }
         NTaskRunnerProxy::TPipeFactoryOptions options;
+        options.UseJobRoot = explicitJobRoot;
         options.FileCache = new TFileCache(cacheDir, 1_MB);
         if (failHardLink) {
             NFs::MakeDirectory(cacheDir + "/Slot-1");
@@ -239,6 +242,10 @@ Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
 
     Y_UNIT_TEST(JobRootBindsExecutableWhenHardLinkFails) {
         CheckJobRoot(true);
+    }
+
+    Y_UNIT_TEST(ExplicitJobRootDoesNotRequireBackendOperationLayers) {
+        CheckJobRoot(false, true);
     }
 
     Y_UNIT_TEST(JobRootPreparationFailureDoesNotLeakPipes) {
@@ -337,6 +344,7 @@ Y_UNIT_TEST_SUITE(TTaskRunnerPortoTest) {
             setting->SetValue("42");
             NTaskRunnerProxy::TPipeFactoryOptions options;
             options.FileCache = new TFileCache(cacheDir + "/cache", 1_MB);
+            options.UseJobRoot = true;
 
             const auto guardFile = PrepareTaskRunnerPorto(config, cacheDir, &options);
             UNIT_ASSERT_VALUES_EQUAL(guardFile, options.PortoCtlPath);

@@ -28,13 +28,17 @@ public:
     //! with a user computation because spec validation forbids colons in computation ids.
     IInitContextPtr CreatePartitioningContext(std::string prefix = "");
 
-    void Sync();
+    THashMap<TComputationId, NYson::TYsonString> GetUnclaimedLegacyPartitioningStates() const;
+
+    TJobManagerStatePtr Sync(const THashMap<TComputationId, NYson::TYsonString>& legacySinkStates = {});
 
     IStateHolderPtr CreateState(const TComputationId& computationId, const std::string& name, std::function<IStateHolderPtr()> ctor);
 
 private:
     const TJobManagerStatePtr RemoteState_;
     THashMap<TComputationId, THashMap<std::string, TWeakPtr<IStateHolder>>> States_;
+
+    bool HasLegacyPartitioningStateHolder(const TComputationId& computationId) const;
 };
 
 using TStateManagerPtr = TIntrusivePtr<TStateManager>;

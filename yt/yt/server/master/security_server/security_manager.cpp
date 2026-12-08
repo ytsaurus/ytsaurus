@@ -508,7 +508,6 @@ public:
         SysAccountId_ = MakeWellKnownId(EObjectType::Account, cellTag, 0xffffffffffffffff);
         TmpAccountId_ = MakeWellKnownId(EObjectType::Account, cellTag, 0xfffffffffffffffe);
         IntermediateAccountId_ = MakeWellKnownId(EObjectType::Account, cellTag, 0xfffffffffffffffd);
-        ChunkWiseAccountingMigrationAccountId_ = MakeWellKnownId(EObjectType::Account, cellTag, 0xfffffffffffffffc);
         SequoiaAccountId_ = MakeWellKnownId(EObjectType::Account, cellTag, 0xfffffffffffffffa);
 
         EveryoneGroupId_ = MakeWellKnownId(EObjectType::Group, cellTag, 0xffffffffffffffff);
@@ -904,11 +903,6 @@ public:
         return GetBuiltin(IntermediateAccount_);
     }
 
-    TAccount* GetChunkWiseAccountingMigrationAccount() override
-    {
-        return GetBuiltin(ChunkWiseAccountingMigrationAccount_);
-    }
-
     template <class... TArgs>
     void ThrowWithDetailedViolatedResources(
         const TClusterResourceLimits& limits, const TClusterResourceLimits& usage, TFormatString<TArgs...> format, TArgs&&... args)
@@ -916,7 +910,7 @@ public:
         auto violatedResources = limits.GetViolatedBy(usage);
 
         TStringStream output;
-        TYsonWriter writer(&output, EYsonFormat::Binary);
+        TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
         SerializeViolatedClusterResourceLimitsInCompactFormat(violatedResources, &writer, Bootstrap_);
         writer.Flush();
 
@@ -929,7 +923,7 @@ public:
         const TViolatedClusterResourceLimits& violated)
     {
         TStringStream output;
-        TYsonWriter writer(&output, EYsonFormat::Binary);
+        TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
         SerializeViolatedClusterResourceLimitsInCompactFormat(violated, &writer, Bootstrap_);
         writer.Flush();
 
@@ -1410,16 +1404,8 @@ public:
         YT_ASSERT(chunk->IsDiskSizeFinal());
 
         auto stagingTransaction = chunk->GetStagingTransaction();
-        auto* stagingAccount = chunk->StagingAccount().Get();
 
         auto chargeTransaction = [&] (TAccount* account, int mediumIndex, i64 chunkCount, i64 diskSpace, i64 /*chunkMasterMemoryUsage*/, bool /*committed*/) {
-            // If a chunk has been created before the migration but is being confirmed after it,
-            // charge it to the staging account anyway: it's ok, because transaction resource usage accounting
-            // isn't really delta-based, and it's nicer from the user's point of view.
-            if (account == ChunkWiseAccountingMigrationAccount_) [[unlikely]] {
-                account = stagingAccount;
-            }
-
             auto* transactionUsage = GetTransactionAccountUsage(stagingTransaction, account);
             transactionUsage->AddToMediumDiskSpace(mediumIndex, diskSpace);
             transactionUsage->SetChunkCount(transactionUsage->GetChunkCount() + chunkCount);
@@ -3261,9 +3247,6 @@ private:
     TAccountId IntermediateAccountId_;
     TAccount* IntermediateAccount_ = nullptr;
 
-    TAccountId ChunkWiseAccountingMigrationAccountId_;
-    TAccount* ChunkWiseAccountingMigrationAccount_ = nullptr;
-
     TAccountId SequoiaAccountId_;
     TAccount* SequoiaAccount_ = nullptr;
 
@@ -3655,11 +3638,20 @@ private:
     {
         TMasterAutomatonPart::OnAfterSnapshotLoaded();
 
+        // COMPAT(theevilbird)
+        auto cellTag = Bootstrap_->GetMulticellManager()->GetPrimaryCellTag();
+        auto legacyChunkWiseAccountingMigrationAccountId = MakeWellKnownId(EObjectType::Account, cellTag, 0xfffffffffffffffc);
+
         AccountNameMap_.clear();
         for (auto [accountId, account] : AccountMap_) {
             // Initialize statistics for this cell.
             // NB: This also provides the necessary data migration for pre-0.18 versions.
             InitializeAccountStatistics(account);
+
+            // COMPAT(theevilbird): RemoveChunkWiseAccountingMigrationAccount_27_1.
+            if (accountId == legacyChunkWiseAccountingMigrationAccountId) {
+                continue;
+            }
 
             // Removing accounts from this map on destroy, so zombies should still be added.
             IncumbentShardIndexToAccountsForProfiling_[account->GetShardIndex()].push_back(account);
@@ -3686,6 +3678,33 @@ private:
             if (account->GetBackupConfig()) {
                 RegisterBackupConfigForAccount(account);
             }
+        }
+
+        // COMPAT(theevilbird)
+        if (auto* chunkWiseAccountingMigrationAccount = AccountMap_.Find(legacyChunkWiseAccountingMigrationAccountId)) {
+            YT_VERIFY(chunkWiseAccountingMigrationAccount->GetObjectRefCounter() == 1);
+
+            YT_VERIFY(chunkWiseAccountingMigrationAccount->KeyToChild().empty());
+
+            for (auto [_, statistics] : chunkWiseAccountingMigrationAccount->CellGroupToStatistics()) {
+                YT_VERIFY(statistics.IsPersistentlyEmpty());
+            }
+
+            YT_VERIFY(!chunkWiseAccountingMigrationAccount->GetBackupConfig());
+
+            for (auto index = MigrationChunkRequisitionIndex; index <= MigrationErasureChunkRequisitionIndex; ++index) {
+                chunkWiseAccountingMigrationAccount->WeakUnrefObject();
+            }
+            YT_VERIFY(chunkWiseAccountingMigrationAccount->GetObjectWeakRefCounter() == 0);
+
+            if (auto parent = chunkWiseAccountingMigrationAccount->GetParent()) {
+                parent->DetachChild(chunkWiseAccountingMigrationAccount);
+                Bootstrap_->GetObjectManager()->UnrefObject(parent);
+            }
+
+            chunkWiseAccountingMigrationAccount->Acd().Clear();
+
+            AccountMap_.Remove(legacyChunkWiseAccountingMigrationAccountId);
         }
 
         UserNameMap_.clear();
@@ -4167,7 +4186,6 @@ private:
         SysAccount_ = nullptr;
         TmpAccount_ = nullptr;
         IntermediateAccount_ = nullptr;
-        ChunkWiseAccountingMigrationAccount_ = nullptr;
         SequoiaAccount_ = nullptr;
 
         MustRecomputeMembershipClosure_ = false;
@@ -4314,20 +4332,6 @@ private:
                 EPermission::Use));
         }
 
-        // chunk_wise_accounting_migration, maximum disk space, maximum nodes, maximum chunks, 100_GB master memory allowed for: root
-        if (EnsureBuiltinAccountInitialized(ChunkWiseAccountingMigrationAccount_, ChunkWiseAccountingMigrationAccountId_, ChunkWiseAccountingMigrationAccountName)) {
-            auto resourceLimits = TClusterResourceLimits::Zero()
-                .SetNodeCount(TLimit64::Infinity())
-                .SetChunkCount(TLimit64::Infinity())
-                .SetMasterMemory({TLimit64(100_GB), TLimit64(100_GB), {}})
-                .SetMediumDiskSpace(NChunkServer::DefaultStoreMediumIndex, TLimit64::Infinity());
-            TrySetResourceLimits(ChunkWiseAccountingMigrationAccount_, resourceLimits);
-            ChunkWiseAccountingMigrationAccount_->Acd().AddEntry(TAccessControlEntry(
-                ESecurityAction::Allow,
-                RootUser_,
-                EPermission::Use));
-        }
-
         // sequoia, 1 TB disk space, 100 000 nodes, 1 000 000 chunks, 100 GB master memory allowed for: root
         if (EnsureBuiltinAccountInitialized(SequoiaAccount_, SequoiaAccountId_, SequoiaAccountName)) {
             auto resourceLimits = TClusterResourceLimits::Zero()
@@ -4344,9 +4348,7 @@ private:
 
         const auto& chunkManager = Bootstrap_->GetChunkManager();
         auto* requisitionRegistry = chunkManager->GetChunkRequisitionRegistry();
-        requisitionRegistry->EnsureBuiltinRequisitionsInitialized(
-            GetChunkWiseAccountingMigrationAccount(),
-            Bootstrap_->GetObjectManager());
+        requisitionRegistry->EnsureBuiltinRequisitionsInitialized(Bootstrap_->GetObjectManager());
     }
 
     bool EnsureBuiltinGroupInitialized(TGroup*& group, TGroupId& id, const std::string& name)
@@ -5247,6 +5249,52 @@ private:
 
         if (HasMutationContext()) {
             RecomputeMasterMemoryUsageOnConfigChange();
+        }
+
+        // COMPAT(theevilbird): Remove after 27.1.
+        if (newConfig->SyncClusterwideAndDefaultLimits) {
+            for (auto [userId, user] : UserMap_) {
+
+                auto getTotalPerCellLimit = [](const THashMap<NObjectServer::TCellTag, int>& perCellLimits) -> int {
+                    auto result = std::accumulate(perCellLimits.begin(), perCellLimits.end(), 0,
+                        [](int lhs, std::pair<NObjectServer::TCellTag, int> rhs) {
+                            return lhs + rhs.second;
+                        });
+                    return result;
+                };
+
+                auto requestLimits = user->GetObjectServiceRequestLimits();
+
+                auto defaultReadRequestRate = requestLimits->ReadRequestRateLimits->GetCellDefault();
+                auto clusterwideReadRequestRate = requestLimits->ReadRequestRateLimits->GetClusterwide();
+                auto totalPerCellReadRequestRate = getTotalPerCellLimit(requestLimits->ReadRequestRateLimits->PerCell());
+                std::optional<int> newClusterwideReadRequestRate;
+                if (!defaultReadRequestRate || !clusterwideReadRequestRate) {
+                    newClusterwideReadRequestRate = std::nullopt;
+                } else {
+                    newClusterwideReadRequestRate = Max<int>(*defaultReadRequestRate, *clusterwideReadRequestRate, totalPerCellReadRequestRate);
+                }
+                requestLimits->ReadRequestRateLimits->SetClusterwide(newClusterwideReadRequestRate);
+
+                auto defaultWriteRequestRate = requestLimits->WriteRequestRateLimits->GetCellDefault();
+                auto clusterwideWriteRequestRate = requestLimits->WriteRequestRateLimits->GetClusterwide();
+                auto totalPerCellWriteRequestRate = getTotalPerCellLimit(requestLimits->WriteRequestRateLimits->PerCell());
+                std::optional<int> newClusterwideWriteRequestRate;
+                if (!defaultWriteRequestRate || !clusterwideWriteRequestRate) {
+                    newClusterwideWriteRequestRate = std::nullopt;
+                } else {
+                    newClusterwideWriteRequestRate = Max<int>(*defaultWriteRequestRate, *clusterwideWriteRequestRate, totalPerCellWriteRequestRate);
+                }
+                requestLimits->WriteRequestRateLimits->SetClusterwide(newClusterwideWriteRequestRate);
+
+                auto defaultRequestQueueSize = requestLimits->RequestQueueSizeLimits->GetCellDefault();
+                auto clusterwideRequestQueueSize = requestLimits->RequestQueueSizeLimits->GetClusterwide();
+                auto totalPerCellRequestQueueSize = getTotalPerCellLimit(requestLimits->RequestQueueSizeLimits->PerCell());
+                auto newClusterwideRequestQueueSize = Max<int>(defaultRequestQueueSize, clusterwideRequestQueueSize, totalPerCellRequestQueueSize);
+                requestLimits->RequestQueueSizeLimits->SetClusterwide(newClusterwideRequestQueueSize);
+            }
+
+            newConfig->SyncClusterwideAndDefaultLimits = false;
         }
     }
 

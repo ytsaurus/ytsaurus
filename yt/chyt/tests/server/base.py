@@ -29,7 +29,10 @@ if is_tsan_build():
 
 from gdb_helpers import attach_gdb
 
+from collections import defaultdict
+from contextlib import contextmanager
 from threading import Thread
+from uuid import uuid4
 import os
 import errno
 import time
@@ -229,7 +232,17 @@ class Clique(object):
                 "acl": [ace],
             })
             create("map_node", self.materialized_views_path, recursive=True, ignore_existing=True, attributes={
-                "acl": [ace, materialized_views_ace],
+                "acl": [
+                    ace,
+                    materialized_views_ace,
+                    # Creating nodes with explicit ACLs requires administer on their parent maps.
+                    make_ace(
+                        "allow",
+                        "chyt-sql-objects",
+                        "administer",
+                        inheritance_mode="immediate_descendants_only",
+                    ),
+                ],
             })
 
         spec = {"pool": None}
@@ -356,14 +369,18 @@ class Clique(object):
         assert len(self.discovery_servers) > 0
         discovery_server = self.discovery_servers[0]
         group_id = self.get_group_id()
+        clique_id = self.get_clique_id()
         try:
             instances = ls(
                 "//sys/discovery_servers/{}/orchid/discovery_server/chyt/{}/@members"
                 .format(discovery_server, group_id),
-                attributes=["host", "http_port", "monitoring_port", "job_cookie", "pid"],
+                attributes=["host", "http_port", "monitoring_port", "job_cookie", "pid", "clique_id"],
                 verbose=False,
             )
-            return [instance for instance in instances if instance.attributes]
+            return [
+                instance for instance in instances
+                if instance.attributes.get("clique_id") == clique_id
+            ]
         except YtResponseError:
             return []
 
@@ -419,6 +436,34 @@ class Clique(object):
             assert min <= block_rows <= max
 
         return result.json()["data"]
+
+    @contextmanager
+    def batch_prewhered_row_count_checks(self):
+        """Return query results immediately and validate exact row counts on exit."""
+        assert self.query_log_table_path is not None
+        query_checks = {}
+
+        def query_with_row_count_check(query, exact, **kwargs):
+            result = self.make_query(query, full_response=True, **kwargs)
+            query_checks[result.headers["X-ClickHouse-Query-Id"]] = (query, exact)
+            return result.json()["data"]
+
+        yield query_with_row_count_check
+
+        block_rows_by_query = defaultdict(int)
+        for row in self.wait_and_get_query_log_rows_batch(list(query_checks)):
+            block_rows_by_query[row["initial_query_id"]] += (
+                row.get("chyt_query_statistics", {})
+                .get("secondary_query_source", {})
+                .get("block_rows", {})
+                .get("sum", 0)
+            )
+
+        for query_id, (query, expected_rows) in query_checks.items():
+            block_rows = block_rows_by_query[query_id]
+            assert block_rows == expected_rows, (
+                f"{query}: expected {expected_rows} rows, got {block_rows}"
+            )
 
     def _print_progress(self):
         print_debug(self.op.build_progress(), "(active instance count: {})".format(self.get_active_instance_count()))
@@ -519,7 +564,7 @@ class Clique(object):
         return YtError("ClickHouse request failed:\n" + "\n".join(result))
 
     def make_request(self, url, query, headers, format="JSON", params=None, verbose=False,
-                     only_rows=True, full_response=False, timeout=None, method="POST", auth=None):
+                     only_rows=True, full_response=False, timeout=None, method="POST", auth=None, proxies=None):
         if params is None:
             params = {}
         # Make some improvements to query: strip trailing semicolon, add format if needed.
@@ -547,7 +592,9 @@ class Clique(object):
         params["output_format_json_quote_64bit_integers"] = 0
         params["output_format_json_quote_denormals"] = 1
 
-        result = requests.request(method=method, url=url, data=query, headers=headers, params=params, timeout=timeout, verify=False, auth=auth)
+        result = requests.request(
+            method=method, url=url, data=query, headers=headers, params=params,
+            timeout=timeout, verify=False, auth=auth, proxies=proxies)
 
         inner_errors = []
 
@@ -609,6 +656,10 @@ class Clique(object):
     ):
         host = instance.attributes["host"]
         port = instance.attributes["http_port"]
+        proxies = None
+        if host == "localhost":
+            host = "[::1]"
+            proxies = {"no_proxy": "::1"}
 
         query_id = parts_to_uuid(random.randint(0, 2 ** 64 - 1), (Clique.clique_index << 32) | Clique.query_index)
         Clique.query_index += 1
@@ -637,6 +688,7 @@ class Clique(object):
                 full_response=full_response,
                 headers=headers,
                 timeout=timeout,
+                proxies=proxies,
             )
         except requests.ConnectionError as err:
             print_debug("Caught network level error: ", err)
@@ -1009,6 +1061,15 @@ class ClickHouseTestBase(YTEnvSetup):
 
         # We need to inject cluster_connection into yson config.
         Clique.base_config = get_clickhouse_server_config()
+        trace_writer = Clique.base_config["logging"]["writers"].get("trace")
+        if trace_writer is not None:
+            trace_writer.update(
+                file_name=trace_writer["file_name"] + ".zst",
+                enable_compression=True,
+                compression_method="zstd",
+                compression_level=1,
+            )
+
         # COMPAT(max42): see get_clickhouse_server_config() compats.
         Clique.base_config["clickhouse"] = Clique.base_config["engine"]
         del Clique.base_config["engine"]
@@ -1056,8 +1117,14 @@ class ClickHouseTestBase(YTEnvSetup):
         Clique.proxy_address = cls._get_proxy_address()
         Clique.chyt_http_address = cls._get_chyt_http_address()
 
+    def _create_tmp_path(self):
+        self.tmp_path = f"//tmp/{uuid4().hex}"
+        create("map_node", self.tmp_path)
+
     def setup_method(self, method):
         super().setup_method(method)
+
+        self._create_tmp_path()
 
         create_user("yt-clickhouse-cache")
         create_user("yt-clickhouse")
@@ -1088,17 +1155,15 @@ class ClickHouseTestBaseWithSharedClique(ClickHouseTestBase):
     def clique(self, _shared_clique_environment):
         """Keep the default Clique alive until class-scoped environment cleanup."""
         # Per-test Cypress writes bypass CHYT cache invalidation.
-        with Clique(1, config_patch=get_disabled_cache_config()) as clique:
+        config_patch = update(get_disabled_cache_config(), self._collect_delta_chyt_config())
+        with Clique(1, config_patch=config_patch) as clique:
             yield clique
 
     def setup_method(self, method):
-        # The class-scoped fixture initializes the environment once.
-        pass
+        self._create_tmp_path()
 
     def teardown_method(self, method):
-        # Base teardown would abort the shared Clique operation.
-        # Full cleanup runs after the Clique fixture exits.
-        remove("//tmp/*", recursive=True, force=True)
+        pass
 
 
 def enable_sequoia(test_class):

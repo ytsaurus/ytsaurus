@@ -264,7 +264,17 @@ DEFINE_REFCOUNTED_TYPE(TGpuSchedulingPolicyModuleConfig)
 struct TGpuSchedulingPolicyConfig
     : public NYTree::TYsonStruct
 {
+    //! Pinned for the active scheduler connection to master.
+    //! Scheduler restart or master reconnect applies pending changes.
     EGpuSchedulingPolicyMode Mode;
+
+    //! GPU demand that identifies a full-host allocation.
+    //! Pinned for the active scheduler connection to master.
+    //! Scheduler restart or master reconnect applies pending changes.
+    //! Must match the GPU capacity of every node eligible for these allocations in either policy:
+    //! ignoring disk usage requires exclusive node ownership.
+    //! On GPU trees it must match every node's capacity for correct module reservations.
+    int FullHostAllocationGpuDemand;
 
     TDuration PlanUpdatePeriod;
 
@@ -379,6 +389,10 @@ DEFINE_REFCOUNTED_TYPE(TTreeTestingOptions)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+//! PolicyKind, GpuSchedulingPolicy->Mode, and GpuSchedulingPolicy->FullHostAllocationGpuDemand
+//! are static options.
+//! Runtime values stay pinned until scheduler restart or master reconnect; other options still update.
+//! Mismatches are reported after StaticPoolTreeConfigMismatchAlertGracePeriod.
 struct TStrategyTreeConfig
     : virtual public NYTree::TYsonStruct
 {
@@ -552,6 +566,10 @@ struct TStrategyTreeConfig
 
     bool EnableGuaranteePriorityScheduling;
 
+    bool EnablePromisedGuaranteeFairShareForLeafPoolsComputation;
+
+    bool UseBelowPromisedGuaranteeShareStatus;
+
     bool EnableStepFunctionForGangOperations;
     //! Hard gate: turns FIFO children reordering off tree-wide no matter what the pools ask for.
     bool EnableFifoChildrenReorderingForGuaranteeUtilization;
@@ -589,6 +607,9 @@ struct TStrategyTreeConfig
     bool EnableInfiniteResourceLimitsOvercommit;
 
     TGpuSchedulingPolicyConfigPtr GpuSchedulingPolicy;
+
+    //! Pinned for the active scheduler connection to master.
+    //! Scheduler restart or master reconnect applies pending changes.
     EPolicyKind PolicyKind;
 
     bool EnableAbsoluteFairShareStarvationTolerance;
@@ -700,6 +721,9 @@ struct TStrategyConfig
 
     TDuration SchedulerTreeAlertsUpdatePeriod;
 
+    //! Delay reporting static pool-tree config mismatches to allow a planned scheduler restart.
+    TDuration StaticPoolTreeConfigMismatchAlertGracePeriod;
+
     // COMPAT(renadeen): remove when optimization proves worthy.
     bool EnableOptimizedOperationOrchid;
 
@@ -741,6 +765,9 @@ struct TTestingOptions
 
     // Testing option that enables sleeping after node state checking.
     TDelayConfigPtr NodeHeartbeatProcessingDelay;
+
+    bool PauseNodeHeartbeatsBeforeStateCheck;
+    bool PauseNodeHeartbeatsAfterStateCheck;
 
     // Testing option that delays completion of operation scheduling suspension on a node shard.
     TDelayConfigPtr OperationSchedulingSuspensionDelay;
@@ -1163,6 +1190,8 @@ struct TSchedulerConfig
     int MinRequiredArchiveVersion;
 
     NRpc::TServerDynamicConfigPtr RpcServer;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     NCellMasterClient::TCellDirectorySynchronizerOverrideDynamicConfigPtr MasterCellDirectorySynchronizer;
 

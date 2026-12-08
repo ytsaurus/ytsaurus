@@ -1516,7 +1516,7 @@ class YtClient(ClientState):
     def get_query_result(
         self,
         query_id,
-        result_index=None, stage=None, format=None
+        result_index=None, stage=None, format=None, use_raw_result=None
     ):
         """
         Get query result.
@@ -1527,11 +1527,13 @@ class YtClient(ClientState):
         :type result_index: int
         :param stage: query tracker stage, defaults to "production"
         :type stage: str
+        :param use_raw_result: return metadata for the raw query result
+        :type use_raw_result: bool
         """
         return client_api.get_query_result(
             query_id,
             client=self,
-            result_index=result_index, stage=stage, format=format
+            result_index=result_index, stage=stage, format=format, use_raw_result=use_raw_result
         )
 
     def get_query_tracker_info(
@@ -1708,21 +1710,6 @@ class YtClient(ClientState):
             client=self,
             update=update, aggregate=aggregate, atomicity=atomicity, durability=durability, require_sync_replica=require_sync_replica,  # noqa
             lock_type=lock_type, format=format, raw=raw
-        )
-
-    def internalize(
-        self,
-        path: Union[str, YPath]
-    ):
-        """
-        Internalize cypress node
-
-        :param path: path.
-        :type path: str or :class:`YPath <yt.wrapper.ypath.YPath>`
-        """
-        return client_api.internalize(
-            path,
-            client=self
         )
 
     def is_empty(
@@ -2487,7 +2474,7 @@ class YtClient(ClientState):
     def read_query_result(
         self,
         query_id,
-        result_index=None, stage=None, format=None, raw=None
+        result_index=None, stage=None, format=None, raw=None, use_raw_result=None
     ):
         """
         Read query result.
@@ -2498,11 +2485,13 @@ class YtClient(ClientState):
         :type result_index: int
         :param stage: query tracker stage, defaults to "production"
         :type stage: str
+        :param use_raw_result: return one row with the raw query result in the raw_result column
+        :type use_raw_result: bool
         """
         return client_api.read_query_result(
             query_id,
             client=self,
-            result_index=result_index, stage=stage, format=format, raw=raw
+            result_index=result_index, stage=stage, format=format, raw=raw, use_raw_result=use_raw_result
         )
 
     def read_states(
@@ -2769,7 +2758,8 @@ class YtClient(ClientState):
         :param pipeline_path: path to pipeline.
         :param spec_path: path inside pipeline spec yson struct, starting with /.
         :param expected_version: current spec expected version.
-        :param force: if true, remove spec even if pipeline is paused.
+        :param force: if true, remove spec even if pipeline is not stopped, restarting its jobs;
+        rejected for a completed pipeline, and outside paused requires FlowCoreTarget to be set.
         """
         return client_api.remove_pipeline_spec(
             pipeline_path,
@@ -3561,7 +3551,8 @@ class YtClient(ClientState):
         :param value: new pipeline spec.
         :param spec_path: path inside pipeline spec yson struct, starting with /.
         :param expected_version: current spec expected version.
-        :param force: if true, update spec even if pipeline is paused.
+        :param force: if true, update spec even if pipeline is not stopped, restarting its jobs;
+        rejected for a completed pipeline, and outside paused requires FlowCoreTarget to be set.
         """
         return client_api.set_pipeline_spec(
             pipeline_path, value,

@@ -9,6 +9,7 @@
 
 #include <yt/yt/flow/library/cpp/misc/cpu_accounting.h>
 
+#include <yt/yt/flow/library/cpp/companion/client/batch_codec.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
 
 #include <yt/yt/flow/library/cpp/companion/proto/companion_service.pb.h>
@@ -130,6 +131,10 @@ private:
 
 DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
 {
+    auto requestMessage = context->GetRequestMessage();
+    const auto requestBodySize = NRpc::GetMessageBodySize(requestMessage);
+    NCompanion::ValidateCompanionBatchRpcSize(requestBodySize, request->Attachments(), Context_->MaxBatchRpcSize);
+
     auto jobId = FromProto<TJobId>(request->job_id());
     auto computationId = TComputationId(request->computation_id());
     context->AnnotateRequest()
@@ -167,7 +172,7 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
     }
 
     counters->RequestCount.Increment();
-    counters->RequestSize.Record(NRpc::GetMessageBodySize(context->GetRequestMessage()));
+    counters->RequestSize.Record(requestBodySize + NRpc::GetTotalMessageAttachmentSize(requestMessage));
     counters->RequestMessageCount.Record(request->messages_size());
     counters->RequestTimerCount.Record(request->timers_size());
     counters->RequestVisitCount.Record(request->visits_size());
@@ -220,7 +225,7 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
             jobId,
             Logger = Logger,
             request,
-            data = response->mutable_data()
+            response
         ] () -> TBatchOutcome {
             // Validate exact references after this batch reaches the head of the
             // per-job queue. A lifecycle command may advance a resource while
@@ -240,7 +245,11 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
 
             bool processed = false;
             auto cpuTime = RunWithCpuAccounting([&] {
-                processed = job->ProcessBatch(*request, data);
+                processed = job->ProcessBatch(
+                    *request,
+                    response->mutable_data(),
+                    request->Attachments(),
+                    &response->Attachments());
             });
             if (!processed) {
                 // A lifecycle command advanced a resource between the check
@@ -258,6 +267,10 @@ DEFINE_RPC_SERVICE_METHOD(TCompanionService, ProcessBatch)
     if (outcome.Status == NProto::NCompanion::RS_OK) {
         response->mutable_metrics()->set_cpu_time_ns(outcome.CpuTimeNs);
         counters->RequestCpuTime.Add(TDuration::MicroSeconds(outcome.CpuTimeNs / 1000));
+        NCompanion::ValidateCompanionBatchRpcSize(
+            response->ByteSizeLong(),
+            response->Attachments(),
+            Context_->MaxBatchRpcSize);
         job->ProfileResponseStates(response->data());
     }
 

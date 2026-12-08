@@ -79,7 +79,7 @@ classDiagram
 - `IKeyedBatchProcessFunction` — обработка по ключу group-by, для keyed-режимов (swift map и transform). Воркер группирует вход эпохи по ключу и вызывает `ProcessKey` для каждого ключа:
     - `ProcessKey(input, output, context)` — весь вход одного ключа (сообщения, таймеры и визиты вместе), по умолчанию no-op. Переопределяйте, когда логика опирается на весь батч ключа сразу (например, согласует сообщения и таймеры через общий стейт ключа).
 - `ISyncProcessFunction` — необязательный mix-in для функций, которые в конце эпохи фиксируют побочные эффекты в отдельной sync-фазе; от него наследуются дополнительно к интерфейсу гранулярности:
-    - `Sync(transaction, context)` — фиксация побочных эффектов в транзакции `transaction`; `context` даёт доступ к рантайм-аксессорам. Метод обязателен к реализации. Вызывается только `Computation`-адаптером, у которого есть sync-фаза — из встроенных адаптеров это `TProcessFunctionComputation` (transform) и `TProcessFunctionTransformOrderedSourceComputation` (ordered source). Соответствие проверяется при валидации спеки: функцию с `Sync` нельзя повесить на `Computation` без sync-фазы.
+    - `Sync(transaction, context)` — фиксация побочных эффектов в транзакции `transaction`; `context` даёт доступ к рантайм-аксессорам. Метод обязателен к реализации. Вызывается только `Computation`-адаптером, у которого есть sync-фаза — из встроенных адаптеров это `TProcessFunctionComputation` (transform), `TProcessFunctionTransformOrderedSourceComputation` (ordered source) и `TSwiftStableBatchSourceComputation`. Соответствие проверяется при валидации спеки: функцию с `Sync` нельзя повесить на `Computation` без sync-фазы.
 
 В `Process` (`IBatchProcessFunction`) и `ProcessKey` у `output` не проставлены родительские сообщения — проставляйте их сами через `output->SetParents(...)`; в поэлементных методах `IProcessFunction` (`ProcessMessage` / `ProcessTimer` / `ProcessVisit`) они уже проставлены на соответствующую сущность.
 
@@ -149,7 +149,7 @@ public:
 };
 ```
 
-Поддерживаются также `IProcessFunction` (один выход на сообщение) и `IKeyedBatchProcessFunction`: у сообщений источника один ключ — ключ партиции, поэтому `ProcessKey` получает всё чтение. Функцию с `ISyncProcessFunction` этот адаптер не поддерживает: спека не пройдёт валидацию. Полный пример — [tests/swift_stable_batch_source]({{source-root}}/yt/yt/flow/tests/swift_stable_batch_source).
+Поддерживаются также `IProcessFunction` (один выход на сообщение) и `IKeyedBatchProcessFunction`: у сообщений источника один ключ — ключ партиции, поэтому `ProcessKey` получает всё чтение. Функция с `ISyncProcessFunction` может сохранять побочные эффекты в одной транзакции эпохи с метаданными группы чтения. При повторном чтении закоммиченной группы `Process` и `Sync` могут вызываться повторно. Если `Process` вызывается, он получает сохранённый системный таймстемп выходных сообщений. `Sync` может вызываться без предшествующего вызова `Process` в этой эпохе: например, если `skip_if_expression` отфильтровал все входные сообщения. Пользовательские записи должны учитывать повторное выполнение: например, обновлять строки по стабильному ключу или дедуплицировать повторные добавления. Полный пример — [tests/swift_stable_batch_source]({{source-root}}/yt/yt/flow/tests/swift_stable_batch_source).
 
 ## IRuntimeContext
 
@@ -158,6 +158,7 @@ public:
 | Метод | Описание |
 | --- | --- |
 | `GetWatermark(streamId)` / `GetInputEventWatermark()` | Event-time [вотермарки](../../../flow/concepts/glossary.md#timestamps-and-watermarks) |
+| `GetOutputSystemTimestamp()` | Общий `SystemTimestamp` выходных сообщений текущего вызова; см. ниже |
 | `GetSpec()` / `GetStreamSpecs()` / `GetKeySchema()` | Спека и схемы потоков |
 | `MakeOutputMessageBuilder(streamId)` | Построитель выходного сообщения |
 | `ConvertToOutputMessage(message, streamId)` | Привести сообщение к схеме выходного потока |
@@ -166,6 +167,22 @@ public:
 | `MakeTimer(key, streamId, trigger, event)` | Создать [таймер](../../../flow/concepts/glossary.md#timer) |
 | `GetThrottlerOrThrow(throttlerId)` | Получить distributed throttler |
 | `TryGetThrottler(throttlerId)` | То же, но `nullptr`, если троттлер не объявлен |
+
+`GetOutputSystemTimestamp()` доступен во время `Process` в режимах transform, Swift stable batch source и transform ordered source без `read_delays`. Он возвращает таймстемп, который фреймворк назначит всем выходам этого вызова, в том числе при replay. В режиме Swift stable batch source геттер ожидает генерацию таймстемпа только если она ещё не завершилась. Пользовательская обработка выполняется параллельно с генерацией до вызова геттера или назначения таймстемпа выходам фреймворком. В других режимах, при выполнении в companion, в `Sync` и после возврата из `Process` метод бросает исключение. Смысл `GetCurrentTimestamp()` сохраняется: это текущий таймстемп контроллера, который может отличаться от таймстемпа выходов.
+
+В графе функций метод возвращает таймстемп выходов компьютейшена, который исполняет граф; метаданные внутренних потоков формируются по правилам графа. 
+
+Функция может запомнить этот таймстемп в `Process` и сохранить свои записи в `Sync`. Для очистки по системному GC watermark удаляйте только записи с таймстемпом строго меньше watermark; доставку этой границы в пользовательскую таблицу нужно организовать отдельно.
+
+### Измерение времени части эпохи {#epoch-part-tracing}
+
+Когда C++ process function работает внутри вычисления в воркере, метод `GetComputationTracer()` возвращает трассировщик этого вычисления. Он доступен при инициализации и обработке сообщений, в том числе в контекстах инициализации с префиксом и в узлах графа. Если вы пишете обёртку над контекстом, передайте вызов `GetComputationTracer()` исходному контексту, чтобы функция получила его трассировщик. В C++-компаньоне, синке экспорта статических таблиц и тестовых контекстах без вычисления метод по умолчанию возвращает `nullptr`.
+
+Чтобы измерить время операции в синхронном обработчике, подключите `yt/yt/flow/library/cpp/common/computation_tracer.h` и `yt/yt/core/tracing/trace_context.h` и вызовите у трассировщика `CreateEpochPartTraceContext`. Передайте полученный контекст в `NTracing::TTraceContextGuard` и сохраняйте этот объект до конца операции. Начинайте и завершайте измерение в последовательном обработчике вычисления в пределах одной активной эпохи. Если трассировщик отсутствует, продолжайте обработку входных данных как обычно.
+
+Выберите постоянное имя части эпохи. В поле `epoch_part_times` статуса вычисления по этому имени доступно накопленное время активности в секундах. Вклад более ранних измерений экспоненциально убывает, поэтому во время простоя этой части значение уменьшается.
+
+В [тесте `NodeSharesHostComputationTracer`]({{source-root}}/yt/yt/flow/library/cpp/process_function/unittests/graph_ut.cpp) узел графа регистрирует часть эпохи, а вычисление находит её в своей статистике.
 
 ## Стейты
 

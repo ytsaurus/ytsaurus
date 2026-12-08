@@ -2440,6 +2440,50 @@ TEST_F(TQueryEvaluateTest, GroupByKeyTypes)
     SUCCEED();
 }
 
+TEST_F(TQueryEvaluateTest, GroupByOrderByWithoutMergeVersionedRows)
+{
+    auto split = MakeSplit({
+        TColumnSchema("k", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("suffix", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("v", EValueType::Int64),
+    });
+
+    auto query = Prepare(
+        "k, sum(v) as s from [//t] group by k order by k limit 1",
+        TSplitMap{{"//t", split}},
+        /*placeholderValues*/ {},
+        {
+            .BuilderVersion = DefaultExpressionBuilderVersion,
+            .AllowUnorderedGroupByWithLimit = false,
+            .MergeVersionedRows = false,
+        });
+
+    TQueryOptions options;
+    options.MergeVersionedRows = false;
+
+    auto [dataSource, coordinatedQuery] = InferRanges(
+        ColumnEvaluatorCache_,
+        query,
+        /*dataSource*/ {},
+        options,
+        New<TRowBuffer>(),
+        GetDefaultMemoryChunkProvider(),
+        Logger());
+
+    auto result = RunOnCoordinator(
+        New<TQuery>(*coordinatedQuery),
+        // Without merging, sorted stores can be read in any order, so a store with k=2
+        // may precede a store with k=1.
+        {{
+            {"k=2;suffix=0;v=20"},
+            {"k=1;suffix=0;v=10", "k=1;suffix=1;v=11"},
+        }},
+        EExecutionBackend::Native,
+        options);
+
+    ResultMatcher({MakeUnversionedOwningRow(1, 21)})(result.Rows, *query->GetTableSchema());
+}
+
 TEST_F(TQueryEvaluateTest, GroupByOrderBy)
 {
     auto split = MakeSplit({
@@ -3571,11 +3615,13 @@ TEST_F(TQueryEvaluateTest, GroupByCoordinatedWithTotalsWithLimitNoPrimaryKeyInGr
                 split,
                 sources,
                 [&] (TRange<TRow> actual, const TTableSchema& /*schema*/) {
-                    EXPECT_EQ(std::ssize(actual), std::min(21l, limit + 1));
+                    EXPECT_EQ(std::ssize(actual), std::min<i64>(std::ssize(expected), limit + 1));
                     for (const auto& row : actual) {
                         auto key = (row[0].Type == EValueType::Null) ? std::nullopt : std::optional(row[0].Data.Int64);
                         i64 value = row[1].Data.Int64;
-                        EXPECT_EQ(value, expected[key]);
+                        auto expectedIt = expected.find(key);
+                        ASSERT_NE(expectedIt, expected.end());
+                        EXPECT_EQ(value, expectedIt->second);
                     }
                 });
         }
@@ -10783,6 +10829,28 @@ TEST_F(TQueryEvaluateLikeTest, Complex)
         split,
         source,
         ResultMatcher(result));
+}
+
+TEST_F(TQueryEvaluateLikeTest, InvalidRuntimeRegex)
+{
+    auto split = MakeSplit({
+        {"pattern", EValueType::String},
+    });
+    auto source = TSource{
+        R"(pattern="[")",
+    };
+
+    for (const auto& query : {
+        "select 'abc' rlike pattern as match from [//t]",
+        "select 'abc' regexp pattern as match from [//t]",
+    }) {
+        EvaluateExpectingError(
+            query,
+            split,
+            source,
+            /*evaluateOptions*/ {},
+            "missing ]: [");
+    }
 }
 
 class TQueryLikeWithIncorrectSyntaxTest

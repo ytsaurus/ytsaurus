@@ -14,8 +14,9 @@ struct TJobSpec
     : public NYTree::TYsonStruct
 {
     TComputationSpecPtr ComputationSpec;
-    bool FailureHandlerEnabled = false;
     TExtendedComputationSpecPtr ExtendedComputationSpec;
+    bool FailureHandlerEnabled = false;
+    EProgressMode ProgressMode = EProgressMode::Traverse;
 
     TJobPtr Job;
     TPartitionPtr Partition;

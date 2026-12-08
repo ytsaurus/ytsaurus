@@ -3,6 +3,7 @@
 #include "public.h"
 
 #include "key.h"
+#include "spec.h"
 
 #include <yt/yt/flow/library/cpp/misc/two_level_cache.h>
 
@@ -71,7 +72,10 @@ class TStateCache
     : public NCache::TTwoLevelCache<TStateCacheKey, IStateCacheValue>
 {
 public:
-    TStateCache(TDynamicStateCacheSpecPtr dynamicSpec, NProfiling::TProfiler profiler);
+    TStateCache(
+        TDynamicStateCacheSpecPtr dynamicSpec,
+        NProfiling::TProfiler profiler,
+        TStateCacheConfigPtr config = New<TStateCacheConfig>());
     using NCache::TTwoLevelCache<TStateCacheKey, IStateCacheValue>::Reconfigure;
 
     void Reconfigure(TDynamicStateCacheSpecPtr dynamicSpec);

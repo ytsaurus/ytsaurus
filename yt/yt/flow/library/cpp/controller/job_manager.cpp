@@ -4,16 +4,24 @@
 #include "job_balancer.h"
 #include "job_balancer_common.h"
 #include "job_manager.h"
+#include "partition_traverse.h"
 #include "state_manager.h"
+#include "window_progress_tracker.h"
+#include "window_status.h"
 #include "yt_connector.h"
 
+#include <yt/yt/flow/library/cpp/common/computation.h>
 #include <yt/yt/flow/library/cpp/common/computation_controller.h>
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/init_context.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/resource.h>
 #include <yt/yt/flow/library/cpp/common/resource_controller.h>
 #include <yt/yt/flow/library/cpp/common/resource_manager.h>
+#include <yt/yt/flow/library/cpp/common/sink_controller.h>
+#include <yt/yt/flow/library/cpp/common/source_controller.h>
 #include <yt/yt/flow/library/cpp/common/state.h>
+#include <yt/yt/flow/library/cpp/common/time_provider.h>
 #include <yt/yt/flow/library/cpp/common/trigger_condition.h>
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
@@ -47,6 +55,94 @@ static constexpr TDuration LastPartitionOkTimeInf = TDuration::Minutes(30);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+void CreateSources(
+    NPartitioning::TComputationConnectorControllers* connectors,
+    const TComputationControllerContextPtr& context,
+    const TComputationSpecPtr& spec,
+    const TDynamicComputationSpecPtr& dynamicSpec)
+{
+    for (const auto& [streamId, sourceSpec] : spec->SourceStreams) {
+        auto dynamicSourceSpec = GetOrDefault(dynamicSpec->SourceStreams, streamId, New<TDynamicSourceSpec>());
+        auto sourceContext = New<TSourceControllerContext>();
+        static_cast<TComputationControllerContextBase&>(*sourceContext) = *context;
+        sourceContext->SourceStreamId = streamId;
+        sourceContext->SourceSpec = sourceSpec;
+        sourceContext->Profiler = sourceContext->Profiler.WithPrefix("/source").WithTag("stream_id", streamId.Underlying());
+        sourceContext->StatusProfiler = sourceContext->StatusProfiler->WithPrefix(Format("/sources/%v", streamId));
+        auto profilers = New<NPartitioning::TSourceGroupProfilers>(sourceContext->StatusProfiler->WithPrefix("/groups"));
+        sourceContext->GetGroupProfiler = BIND(&NPartitioning::TSourceGroupProfilers::Get, profilers);
+        connectors->SourceGroupProfilers.emplace(streamId, std::move(profilers));
+        sourceContext->Logger = sourceContext->Logger.WithTag("SourceStreamId", streamId);
+        auto dynamicSourceContext = New<TDynamicSourceControllerContext>();
+        dynamicSourceContext->DynamicSourceSpec = dynamicSourceSpec;
+        auto controller = TRegistry::Get()->CreateSourceController(sourceContext, dynamicSourceContext);
+        EmplaceOrCrash(connectors->Sources, streamId, controller);
+        for (const auto& [_, resource] : context->StaticResources) {
+            resource->GetCancelableContext()->PropagateTo(controller->GetCancelableContext());
+        }
+    }
+}
+
+void CreateSinks(
+    NPartitioning::TComputationConnectorControllers* connectors,
+    const TComputationControllerContextPtr& context,
+    const TComputationSpecPtr& spec,
+    const TDynamicComputationSpecPtr& dynamicSpec)
+{
+    for (const auto& [sinkId, sinkSpec] : spec->Sinks) {
+        auto dynamicSinkSpec = GetOrDefault(dynamicSpec->Sinks, sinkId, New<TDynamicSinkSpec>());
+        auto sinkContext = New<TSinkControllerContext>();
+        static_cast<TComputationControllerContextBase&>(*sinkContext) = *context;
+        sinkContext->SinkId = sinkId;
+        sinkContext->SinkSpec = sinkSpec;
+        sinkContext->Profiler = sinkContext->Profiler.WithPrefix("/sink").WithTag("sink_id", sinkId.Underlying());
+        sinkContext->StatusProfiler = sinkContext->StatusProfiler->WithPrefix(Format("/sinks/%v", sinkId));
+        sinkContext->Logger = sinkContext->Logger.WithTag("SinkId", sinkId);
+        auto dynamicSinkContext = New<TDynamicSinkControllerContext>();
+        dynamicSinkContext->DynamicSinkSpec = dynamicSinkSpec;
+        auto controller = TRegistry::Get()->CreateSinkController(sinkContext, dynamicSinkContext);
+        EmplaceOrCrash(connectors->Sinks, sinkId, controller);
+        for (const auto& [_, resource] : context->StaticResources) {
+            resource->GetCancelableContext()->PropagateTo(controller->GetCancelableContext());
+        }
+    }
+}
+
+void InitConnectors(const NPartitioning::TComputationConnectorControllers& connectors, const IInitContextPtr& initContext)
+{
+    for (const auto& [streamId, source] : connectors.Sources) {
+        auto sourceInitContext = initContext->WithPrefix(Format("%v/%v", SourcesStateNameSegment, streamId));
+        // Changing the source identity starts a fresh state under the new partition key namespace.
+        if (auto identity = source->GetSourceIdentity(); !identity.empty()) {
+            sourceInitContext = sourceInitContext->WithPrefix(identity);
+        }
+        source->Init(std::move(sourceInitContext));
+    }
+    for (const auto& [sinkId, sink] : connectors.Sinks) {
+        sink->Init(initContext->WithPrefix(Format("%v/%v", SinksStateNameSegment, sinkId)));
+    }
+}
+
+void ReconfigureConnectors(const NPartitioning::TComputationConnectorControllers& connectors, const TDynamicComputationControllerContextPtr& context)
+{
+    for (const auto& [streamId, source] : connectors.Sources) {
+        auto dynamicSourceContext = New<TDynamicSourceControllerContext>();
+        dynamicSourceContext->DynamicSourceSpec = GetOrDefault(context->DynamicComputationSpec->SourceStreams, streamId, New<TDynamicSourceSpec>());
+        source->Reconfigure(dynamicSourceContext);
+    }
+    for (const auto& [sinkId, sink] : connectors.Sinks) {
+        auto dynamicSinkContext = New<TDynamicSinkControllerContext>();
+        dynamicSinkContext->DynamicSinkSpec = GetOrDefault(context->DynamicComputationSpec->Sinks, sinkId, New<TDynamicSinkSpec>());
+        sink->Reconfigure(dynamicSinkContext);
+    }
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TJobManager
     : public IJobManager
 {
@@ -70,6 +166,11 @@ public:
         , PartitioningMutationsCounter_(Profiler_.Counter("/partitioning_mutations"))
         , DistributingMutationsCounter_(Profiler_.Counter("/distributing_mutations"))
         , MaxTimeSincePartitionOkGauge_(Profiler_.Gauge("/max_time_since_partition_ok"))
+        , RawInflightPointsGauge_(Profiler_.Gauge("/raw_inflight_point_count"))
+        , AggregateInflightPointsGauge_(Profiler_.Gauge("/aggregate_inflight_point_count"))
+        , AggregateProgressTime_(Profiler_.Timer("/aggregate_progress_time"))
+        , WindowProgressProcessTime_(Profiler_.Timer("/window_progress_process_time"))
+        , WindowProgressCommitTime_(Profiler_.Timer("/window_progress_commit_time"))
     {
         YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->MainCycleInvoker);
 
@@ -110,6 +211,13 @@ public:
                     .WithGlobal());
             context->StatusProfiler = Context_->StatusProfiler->WithPrefix(Format("/computation_controllers/%v", computationId.Underlying()));
             context->Logger = Logger().WithTag("ComputationId", computationId);
+            SourceWatermarkDiagnostics_.emplace(
+                computationId,
+                TSourceWatermarkDiagnostics{
+                    .Sensors = NProfiling::TSensorsOwner(context->Profiler),
+                    .Logger = context->Logger,
+                    .IdleStall = context->StatusProfiler->ErrorState("/idle_partitions_watermark_stall"),
+                });
             context->ClientsCache = Context_->ClientsCache;
             context->PipelinePath = Context_->PipelinePath;
             context->Invoker = Context_->MainCycleInvoker;
@@ -129,6 +237,9 @@ public:
             YT_TLOG_INFO("Creating controller")
                 .With("ComputationId", computationId);
             try {
+                auto& connectors = Connectors_[computationId];
+                CreateSources(&connectors, context, spec, dynamicSpec);
+                CreateSinks(&connectors, context, spec, dynamicSpec);
                 auto controller = TRegistry::Get()->CreateComputationController(context, dynamicContext);
                 ComputationControllers_[computationId] = controller;
                 for (const auto& [_, resource] : context->StaticResources) {
@@ -139,6 +250,7 @@ public:
                 }
                 auto initContext = StateManager_->CreateContext(computationId);
                 controller->Init(initContext);
+                InitConnectors(connectors, initContext);
             } catch (const std::exception& ex) {
                 THROW_ERROR_EXCEPTION("Failed to create computation controller")
                     .With("computation_id", computationId)
@@ -148,8 +260,11 @@ public:
 
         PartitioningCoordinator_ = New<NPartitioning::TPartitioningCoordinator>(
             ComputationControllers_,
+            Connectors_,
             Spec_,
             StateManager_->CreatePartitioningContext(),
+            StateManager_->GetUnclaimedLegacyPartitioningStates(),
+            Context_->VersionProvider,
             Logger(),
             PublicControllerLogger(),
             Profiler_.WithPrefix("/partitioning"),
@@ -240,6 +355,18 @@ public:
                     .With(*error);
             }
         }
+        for (const auto& [computationId, connectors] : Connectors_) {
+            for (const auto& [sourceStreamId, source] : connectors.Sources) {
+                if (auto error = source->GetStatus()) {
+                    return TError("Source controller %Qv of computation %Qv stopped", sourceStreamId, computationId).With(*error);
+                }
+            }
+            for (const auto& [sinkId, sink] : connectors.Sinks) {
+                if (auto error = sink->GetStatus()) {
+                    return TError("Sink controller %Qv of computation %Qv stopped", sinkId, computationId).With(*error);
+                }
+            }
+        }
         for (const auto& [resourceId, status] : ResourceManager_->CollectResourceStatuses()) {
             if (!status->LoadError.IsOK()) {
                 return TError("Controller resource %Qv stopped",
@@ -285,6 +412,7 @@ public:
                 dynamicContext->DynamicComputationSpec = New<TDynamicComputationSpec>();
             }
             controller->Reconfigure(dynamicContext);
+            ReconfigureConnectors(GetOrCrash(Connectors_, computationId), dynamicContext);
         }
 
         for (auto& [resourceId, entry] : ResourceControllers_) {
@@ -309,9 +437,171 @@ public:
         }
     }
 
-    void AggregateTraverseData(const TFlowViewPtr& flowView) override
+    void UpdatePartitionStatuses(const TFlowViewPtr& flowView) override
     {
+        const auto& execution = flowView->State->ExecutionSpec;
+        const auto epoch = execution->GetEpoch();
+        const auto minUpdateTime = TInstant::Now() - execution->DynamicPipelineSpec->GetValue()->JobManager->LostJobTimeout;
+        THashMap<TComputationId, IComputationController::TPartitionStatuses> computationStatuses;
+        THashMap<TComputationId, THashMap<TSinkId, TSinkPartitionStatuses>> sinkStatuses;
+        for (const auto& [partitionId, partition] : execution->Layout->Partitions) {
+            if (!partition->CurrentJobId) {
+                continue;
+            }
+            const auto& report = flowView->Feedback->GetFreshCurrentJobStatus(partitionId, minUpdateTime);
+            if (!report || !report->PartitionStatus || report->IsFinished || !report->Error.IsOK() ||
+                report->JobId != *partition->CurrentJobId || !execution->Layout->Jobs.contains(report->JobId))
+            {
+                continue;
+            }
+            if (report->Epoch == epoch) {
+                computationStatuses[partition->ComputationId].emplace_back(partition, report->PartitionStatus);
+            }
+            if (partition->SourceKey) {
+                for (const auto& [sinkId, payload] : report->PartitionStatus->SinkStatuses) {
+                    sinkStatuses[partition->ComputationId][sinkId].emplace(*partition->SourceKey, TSinkPartitionStatus{.Status = payload});
+                }
+            }
+        }
+        for (const auto& [computationId, controller] : ComputationControllers_) {
+            controller->UpdatePartitionStatuses(GetOrDefaultReference(computationStatuses, computationId));
+            for (const auto& [sinkId, sink] : GetOrCrash(Connectors_, computationId).Sinks) {
+                sink->UpdatePartitionStatuses(GetOrDefaultReference(sinkStatuses[computationId], sinkId));
+            }
+        }
+    }
+
+    void AggregateTraverseData(
+        const TFlowViewPtr& flowView,
+        const TJobInflightPoints& incoming,
+        const THashMap<TJobId, TJobStatusPtr>& jobReports,
+        const TFlowState* committedState) override
+    {
+        auto timer = NProfiling::TEventTimerGuard(AggregateProgressTime_);
         ReadAlignmentEventWatermarks_.clear();
+        if (Spec_->ExperimentalProgressMode == EProgressMode::Traverse) {
+            flowView->State->Progress.Reset();
+            AggregatePartitionTraverses(flowView);
+            return;
+        }
+
+        const auto previousInputWatermark = flowView->State->Progress
+            ? flowView->State->Progress->InputSystemWatermark
+            : flowView->State->TraverseData->InputSystemWatermark;
+        const auto& execution = flowView->State->ExecutionSpec;
+        const bool replay = PendingProgressFacts_ && PendingProgressFacts_->Epoch == execution->GetEpoch();
+        auto observations = CollectWindowObservations(flowView, PartitioningCoordinator_.Get(), jobReports);
+        if (replay) {
+            // Older facts keep their timestamp on retry. Only matching live owners and
+            // source coverage can authorize drain, suppression and GC in this iteration.
+            for (const auto& [computationId, fresh] : observations.Computations) {
+                const auto* sampled = PendingProgressFacts_->Computations.FindPtr(computationId);
+                if (!sampled || !HasSameProgressCoverage(*sampled, fresh)) {
+                    flowView->EphemeralState->TraverseUncoveredComputations.insert(computationId);
+                    observations.PartitionReports.erase(computationId);
+                    observations.LocalStates.erase(computationId);
+                }
+            }
+        }
+        if (!WindowProgressTracker_) {
+            WindowProgressTracker_ = std::make_unique<TWindowProgressTracker>(*Spec_, *execution->ExtendedPipelineSpec->GetValue());
+        }
+        // On a persistence retry, keep the observation's original cluster time. Fresh
+        // statuses still constrain drain and GC in #FinalizeWindowStatus().
+        if (!PendingProgressFacts_ || PendingProgressFacts_->Epoch != execution->GetEpoch()) {
+            const auto clock = WaitFor(Context_->TimeProvider->GenerateGlobalUniqueSeqNo())
+                .ValueOrThrow();
+            PendingProgressFacts_.emplace(TProgressFacts{
+                .Epoch = execution->GetEpoch(),
+                .ObservedAt = NTransactionClient::TTimestamp(clock.UniqueSeqNo.Underlying()),
+                .Computations = std::move(observations.Computations),
+            });
+        }
+        NProfiling::TWallTimer processTimer;
+        auto result = WindowProgressTracker_->Process(
+            *flowView->State,
+            incoming,
+            PendingProgressFacts_->Computations,
+            PendingProgressFacts_->ObservedAt);
+        WindowProgressProcessTime_.Record(processTimer.GetElapsedTime());
+
+        auto& previous = flowView->State->Progress;
+        if (!previous && committedState) {
+            RestoreConsumerWatermarks(*committedState, &result);
+        }
+        auto progress = New<TPipelineStatus>();
+        progress->Epoch = execution->GetEpoch();
+        for (const auto& [computationId, streams] : result.Streams) {
+            const auto& spec = GetOrCrash(Spec_->Computations, computationId);
+            for (const auto& [localId, status] : streams) {
+                const bool input = spec->InputStreamIds.contains(localId);
+                const auto key = input ? localId : MakeGlobalStreamId(computationId, localId, spec);
+                if (previous) {
+                    const auto* oldStatuses = input ? previous->ConsumerInputs.FindPtr(computationId) : &previous->Streams;
+                    if (const auto* old = oldStatuses ? oldStatuses->FindPtr(key) : nullptr) {
+                        status->InflightMetrics = (*old)->InflightMetrics;
+                        status->MinTriggerTimestamp = (*old)->MinTriggerTimestamp;
+                    }
+                }
+                auto& statuses = input ? progress->ConsumerInputs[computationId] : progress->Streams;
+                statuses.emplace(key, status);
+            }
+        }
+        previous = std::move(progress);
+        FinalizeWindowStatus(flowView, observations, previousInputWatermark);
+
+        for (const auto& [computationId, reports] : observations.PartitionReports) {
+            const auto& spec = GetOrCrash(Spec_->Computations, computationId);
+            if (const auto* policy = result.SourcePolicies.FindPtr(computationId)) {
+                GetOrCrash(SourceWatermarkDiagnostics_, computationId).Publish(*policy, spec);
+                PartitioningCoordinator_->UpdateSuppressedGroups(computationId, policy->SuppressedGroups);
+            }
+            if (const auto watermark = GetWindowReadAlignmentWatermark(flowView, spec, reports)) {
+                ReadAlignmentEventWatermarks_.emplace(computationId, *watermark);
+            }
+        }
+        UpdateUnitedStreamEpoch(flowView->State->Progress->UnitedStream->Progress->Epoch);
+    }
+
+    void RestoreConsumerWatermarks(const TFlowState& committedState, TWindowProgressResult* result) const
+    {
+        const auto& oldSpec = committedState.ExecutionSpec->PipelineSpec->GetValue();
+        if (!oldSpec) {
+            return;
+        }
+
+        THashSet<TStreamId> unchangedOutputs;
+        for (const auto& [computationId, spec] : Spec_->Computations) {
+            if (const auto* old = oldSpec->Computations.FindPtr(computationId)) {
+                for (const auto& stream : spec->OutputStreamIds) {
+                    if ((*old)->OutputStreamIds.contains(stream)) {
+                        unchangedOutputs.insert(stream);
+                    }
+                }
+            }
+        }
+
+        for (const auto& [computationId, spec] : Spec_->Computations) {
+            const auto* old = oldSpec->Computations.FindPtr(computationId);
+            const auto* node = committedState.TraverseData->Computations.FindPtr(computationId);
+            if (!old || !node) {
+                continue;
+            }
+            for (const auto& stream : spec->InputStreamIds) {
+                if (!unchangedOutputs.contains(stream) || !(*old)->InputStreamIds.contains(stream)) {
+                    continue;
+                }
+                if (const auto* saved = (*node)->Streams.FindPtr(stream)) {
+                    const auto& progress = GetOrCrash(GetOrCrash(result->Streams, computationId), stream)->Progress;
+                    progress->SystemWatermark = std::max(progress->SystemWatermark, (*saved)->SystemWatermark);
+                    progress->EventWatermark = std::max(progress->EventWatermark, (*saved)->EventWatermark);
+                }
+            }
+        }
+    }
+
+    void AggregatePartitionTraverses(const TFlowViewPtr& flowView)
+    {
         const auto& traverseData = flowView->State->TraverseData;
         const auto& spec = flowView->State->ExecutionSpec->PipelineSpec->GetValue();
         const auto& extendedSpec = flowView->State->ExecutionSpec->ExtendedPipelineSpec->GetValue();
@@ -337,18 +627,18 @@ public:
                 groupedPartitions[partition->ComputationId].push_back(partitionId);
             }
         }
+        THashMap<TComputationId, TErrorOr<NPartitioning::TSourceProgress>> sourceProgress;
         {
             THashSet<TComputationId> uncoveredComputations;
             for (const auto& [computationId, _] : ComputationControllers_) {
-                if (!PartitioningCoordinator_->IsFullCoverage(
-                    computationId,
-                    groupedPartitions[computationId],
-                    flowView))
-                {
+                const auto& partitions = groupedPartitions[computationId];
+                auto snapshot = PartitioningCoordinator_->ObserveProgress(computationId, partitions, flowView);
+                if (!PartitioningCoordinator_->IsFullCoverage(snapshot.Topology, partitions, flowView)) {
                     YT_TLOG_INFO("Computation does not have full coverage")
                         .With("ComputationId", computationId);
                     uncoveredComputations.insert(computationId);
                 } else {
+                    sourceProgress.emplace(computationId, std::move(snapshot.SourceProgress));
                     YT_TLOG_INFO("Computation has full coverage")
                         .With("ComputationId", computationId);
                 }
@@ -410,11 +700,20 @@ public:
             auto computationSpec = GetOrCrash(spec->Computations, computationId);
             auto& current = traverseData->Computations[computationId];
             try {
-                auto processTraverseDataResult = GetOrCrash(ComputationControllers_, computationId)->ProcessPartitionTraverseData(nodes, current, flowView);
-                flowView->EphemeralState->StreamTraverseDataMetrics[computationId] = processTraverseDataResult->StreamMetrics;
-                current = processTraverseDataResult->AcceptedTraverseData;
-                if (processTraverseDataResult->ReadAlignmentEventWatermark) {
-                    readAlignmentEventWatermarks[computationId] = *processTraverseDataResult->ReadAlignmentEventWatermark;
+                auto result = AggregatePartitionTraverse(
+                    computationId,
+                    nodes,
+                    current,
+                    flowView,
+                    GetOrCrash(sourceProgress, computationId).ValueOrThrow());
+                if (!computationSpec->SourceStreams.empty() && computationSpec->WatermarkStrategy->WatermarkGenerator) {
+                    GetOrCrash(SourceWatermarkDiagnostics_, computationId).Publish(result.SourcePolicy, computationSpec);
+                }
+                PartitioningCoordinator_->UpdateSuppressedGroups(computationId, result.SourcePolicy.SuppressedGroups);
+                flowView->EphemeralState->StreamTraverseDataMetrics[computationId] = std::move(result.StreamMetrics);
+                current = std::move(result.AcceptedTraverseData);
+                if (result.ReadAlignmentEventWatermark) {
+                    readAlignmentEventWatermarks[computationId] = *result.ReadAlignmentEventWatermark;
                 }
             } catch (const std::exception& ex) {
                 // One failing computation must not abort the whole aggregation - that freezes the
@@ -508,14 +807,28 @@ public:
             EInflightMerge::Sum,
             /*allowPartial*/ true);
 
-        if (!UnitedStreamLastEpoch_.has_value() || UnitedStreamLastEpoch_->first != traverseData->UnitedStream->Epoch) {
-            UnitedStreamLastEpoch_ = {traverseData->UnitedStream->Epoch, TInstant::Now()};
+        UpdateUnitedStreamEpoch(traverseData->UnitedStream->Epoch);
+    }
+
+    void UpdateUnitedStreamEpoch(i64 epoch)
+    {
+        if (!UnitedStreamLastEpoch_ || UnitedStreamLastEpoch_->first != epoch) {
+            UnitedStreamLastEpoch_ = {epoch, TInstant::Now()};
         }
     }
 
     void UpdateInputStreamsTraverse(const TFlowViewPtr& flowView) override
     {
-        flowView->State->ExecutionSpec->InputStreamsTraverse->TrySetValue(flowView->State->TraverseData->Streams, Context_->VersionProvider);
+        const auto& execution = flowView->State->ExecutionSpec;
+        if (Spec_->ExperimentalProgressMode == EProgressMode::InflightWindows) {
+            THashMap<TStreamId, TStreamProgressPtr> inputs;
+            for (const auto& [streamId, stream] : flowView->State->Progress->Streams) {
+                inputs.emplace(streamId, stream->Progress);
+            }
+            execution->InputStreamsProgress->TrySetValue(std::move(inputs), Context_->VersionProvider);
+            return;
+        }
+        execution->InputStreamsTraverse->TrySetValue(flowView->State->TraverseData->Streams, Context_->VersionProvider);
     }
 
     void UpdateWatermarkState(const TFlowViewPtr& flowView) override
@@ -523,11 +836,20 @@ public:
         const auto& traverseData = flowView->State->TraverseData;
         auto watermarkState = New<TWatermarkState>();
         watermarkState->CurrentTimestamp = flowView->State->CurrentTimestamp;
-        for (const auto& [streamId, streamTraverse] : traverseData->Streams) {
+        auto addWatermarks = [&] (const TStreamId& streamId, const auto& progress) {
             auto watermarks = New<TWatermarks>();
-            watermarks->SystemWatermark = streamTraverse->SystemWatermark;
-            watermarks->EventWatermark = streamTraverse->EventWatermark;
-            watermarkState->Streams[streamId] = watermarks;
+            watermarks->SystemWatermark = progress->SystemWatermark;
+            watermarks->EventWatermark = progress->EventWatermark;
+            watermarkState->Streams.emplace(streamId, std::move(watermarks));
+        };
+        if (Spec_->ExperimentalProgressMode == EProgressMode::InflightWindows) {
+            for (const auto& [streamId, status] : flowView->State->Progress->Streams) {
+                addWatermarks(streamId, status->Progress);
+            }
+        } else {
+            for (const auto& [streamId, stream] : traverseData->Streams) {
+                addWatermarks(streamId, stream);
+            }
         }
         for (const auto& [computationId, computationSpec] : flowView->State->ExecutionSpec->PipelineSpec->GetValue()->Computations) {
             if (computationSpec->WatermarkStrategy->WatermarkAlignment) {
@@ -709,8 +1031,7 @@ public:
                     continue;
                 }
 
-                (*eph)->PendingGracefulRebalanceWorkerAddress = std::nullopt;
-                (*eph)->DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+                (*eph)->ClearGracefulRebalance();
 
                 const auto& workerGroup = GetOrCrash(Spec_->Computations, partition->ComputationId)->WorkerGroup;
                 auto balancerSpec = GetOrDefault(DynamicSpec_->JobManager->WorkerGroupOverride, workerGroup, DynamicSpec_->JobManager);
@@ -831,7 +1152,19 @@ public:
 
     bool CheckPipelineStopped(const TFlowViewPtr& flowView) override
     {
-        return flowView->State->ExecutionSpec->GetEpoch() == flowView->State->TraverseData->UnitedStream->Epoch && flowView->State->TraverseData->UnitedStream->State >= EStreamState::Drained;
+        return CheckUnitedStreamState(flowView, EStreamState::Drained);
+    }
+
+    bool CheckUnitedStreamState(const TFlowViewPtr& flowView, EStreamState required) const
+    {
+        const auto& state = flowView->State;
+        auto check = [&] (const auto& stream) {
+            return state->ExecutionSpec->GetEpoch() == stream->Epoch && stream->State >= required;
+        };
+        if (Spec_->ExperimentalProgressMode == EProgressMode::InflightWindows) {
+            return state->Progress && !state->ExecutionSpec->Layout->GetUpdated() && check(state->Progress->UnitedStream->Progress);
+        }
+        return check(state->TraverseData->UnitedStream);
     }
 
     std::optional<TDuration> GetTimeSinceSynced(const TFlowViewPtr& flowView)
@@ -849,10 +1182,7 @@ public:
 
     bool CheckPipelineCompleted(const TFlowViewPtr& flowView) override
     {
-        if (flowView->State->ExecutionSpec->GetEpoch() != flowView->State->TraverseData->UnitedStream->Epoch) {
-            return false;
-        }
-        if (flowView->State->TraverseData->UnitedStream->State != EStreamState::Completed) {
+        if (!CheckUnitedStreamState(flowView, EStreamState::Completed)) {
             return false;
         }
 
@@ -985,7 +1315,11 @@ public:
                     ephemeralPartitionState = New<TPartitionEphemeralState>();
                 }
                 const auto& status = partitionJobStatusIt->second;
-                if (status->CurrentJobStatus && status->CurrentJobStatus->Error.IsOK() && status->CurrentJobStatus->FromPartitionTraverseData) {
+                if (status->CurrentJobStatus && status->CurrentJobStatus->Error.IsOK() &&
+                    (Spec_->ExperimentalProgressMode == EProgressMode::InflightWindows
+                            ? !status->CurrentJobStatus->StreamReports.empty()
+                            : static_cast<bool>(status->CurrentJobStatus->FromPartitionTraverseData)))
+                {
                     ephemeralPartitionState->LastOkTime = status->CurrentJobStatusUpdateTime;
                 }
                 maxTimeSinceOk = std::max(maxTimeSinceOk, now - ephemeralPartitionState->LastOkTime);
@@ -1014,8 +1348,7 @@ public:
                 .With("PartitionId", partitionId)
                 .With("TargetWorkerAddress", *targetWorkerAddress);
 
-            partitionState->PendingGracefulRebalanceWorkerAddress = std::nullopt;
-            partitionState->DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+            partitionState->ClearGracefulRebalance();
         }
     }
 
@@ -1164,16 +1497,20 @@ public:
                     return;
                 }
             }
-            createCount++;
             // A partition without a dynamic partition spec never reaches the worker: the heartbeat
             // response omits its job, which then dies by the status timeout with a misleading
             // "worker is lost" error. Name the real problem instead.
             const auto* partitionState = flowView->EphemeralState->Partitions.FindPtr(partitionId);
             if (!partitionState || !(*partitionState)->DynamicPartitionSpec->ComputationPartitionSpec) {
+                if (partition->SourceKey) {
+                    // A restored source owner waits for its first discovery result.
+                    return;
+                }
                 YT_TLOG_EVENT(PublicControllerLogger, NLogging::ELogLevel::Error, "Creating job for a partition without dynamic partition spec; the job cannot start until the spec appears")
                     .With("PartitionId", partitionId)
                     .With("ComputationId", GetOrCrash(layout->Partitions, partitionId)->ComputationId);
             }
+            ++createCount;
             auto job = New<TJob>();
             job->JobId = TJobId(TGuid::Create());
             job->Generation = TUniqueSeqNo(Context_->VersionProvider->GenerateVersion().Underlying());
@@ -1320,21 +1657,33 @@ public:
     {
         for (const auto& [computationId, controller] : ComputationControllers_) {
             controller->Sync();
+            for (const auto& [_, source] : GetOrCrash(Connectors_, computationId).Sources) {
+                source->Sync();
+            }
+            for (const auto& [_, sink] : GetOrCrash(Connectors_, computationId).Sinks) {
+                sink->Sync();
+            }
         }
-        PartitioningCoordinator_->Sync();
-        StateManager_->Sync();
-        auto snapshot = New<TJobManagerState>();
-        // Immutable YSON payloads can be shared; only the mutable maps need a snapshot.
-        snapshot->Computations = State_->Computations;
-        return snapshot;
+        const auto& legacySinkStates = PartitioningCoordinator_->Sync();
+        return StateManager_->Sync(legacySinkStates);
     }
 
     void Commit(const TFlowViewPtr& flowView) override
     {
         PartitioningCoordinator_->Commit();
         for (const auto& [computationId, controller] : ComputationControllers_) {
-            controller->UpdateWatermarkState(flowView->State->ExecutionSpec->WatermarkState->GetValue());
+            const auto& watermark = flowView->State->ExecutionSpec->WatermarkState->GetValue();
+            controller->UpdateWatermarkState(watermark);
+            for (const auto& [_, sink] : GetOrCrash(Connectors_, computationId).Sinks) {
+                sink->UpdateWatermarkState(watermark);
+            }
             controller->Commit();
+            for (const auto& [_, source] : GetOrCrash(Connectors_, computationId).Sources) {
+                source->Commit();
+            }
+            for (const auto& [_, sink] : GetOrCrash(Connectors_, computationId).Sinks) {
+                sink->Commit();
+            }
         }
         if (BalanceSnapshotPending_) {
             BalanceSnapshotPending_ = false;
@@ -1347,9 +1696,24 @@ public:
                 }
             }
         }
+        if (PendingProgressFacts_) {
+            NProfiling::TWallTimer commitTimer;
+            WindowProgressTracker_->Commit();
+            WindowProgressCommitTime_.Record(commitTimer.GetElapsedTime());
+            AggregateInflightPointsGauge_.Update(WindowProgressTracker_->GetAggregatePointCount());
+            RawInflightPointsGauge_.Update(WindowProgressTracker_->GetRawPointCount());
+            PendingProgressFacts_.reset();
+        }
     }
 
 private:
+    struct TProgressFacts
+    {
+        i64 Epoch = -1;
+        NTransactionClient::TTimestamp ObservedAt;
+        THashMap<TComputationId, TComputationProgressObservation> Computations;
+    };
+
     const TJobManagerContextPtr Context_;
     const TPipelineSpecPtr Spec_;
     const TJobManagerStatePtr State_;
@@ -1361,7 +1725,12 @@ private:
     const IResourceManagerPtr ResourceManager_;
 
     THashMap<TComputationId, IComputationControllerPtr> ComputationControllers_;
+    THashMap<TComputationId, NPartitioning::TComputationConnectorControllers> Connectors_;
+    THashMap<TComputationId, TSourceWatermarkDiagnostics> SourceWatermarkDiagnostics_;
     NPartitioning::TPartitioningCoordinatorPtr PartitioningCoordinator_;
+    std::unique_ptr<TWindowProgressTracker> WindowProgressTracker_;
+
+    std::optional<TProgressFacts> PendingProgressFacts_;
     THashMap<TWorkerGroupId, IStatusErrorStatePtr> InsufficientWorkersErrorStates_;
 
     struct TResourceControllerEntry
@@ -1379,6 +1748,11 @@ private:
     NProfiling::TCounter PartitioningMutationsCounter_;
     NProfiling::TCounter DistributingMutationsCounter_;
     NProfiling::TGauge MaxTimeSincePartitionOkGauge_;
+    NProfiling::TGauge RawInflightPointsGauge_;
+    NProfiling::TGauge AggregateInflightPointsGauge_;
+    NProfiling::TEventTimer AggregateProgressTime_;
+    NProfiling::TEventTimer WindowProgressProcessTime_;
+    NProfiling::TEventTimer WindowProgressCommitTime_;
 
     THashMap<TWorkerGroupId, NBalancer::IBalanceAsyncSynchronizerPtr> BalanceSynchronizers_;
     bool BalanceSnapshotPending_ = false;
@@ -1390,6 +1764,14 @@ private:
     void StopControllers()
     {
         auto error = TError(NYT::EErrorCode::Canceled, "Job manager destroyed");
+        for (const auto& [_, connectors] : Connectors_) {
+            for (const auto& [_, source] : connectors.Sources) {
+                source->Stop(error);
+            }
+            for (const auto& [_, sink] : connectors.Sinks) {
+                sink->Stop(error);
+            }
+        }
         for (const auto& [_, controller] : ComputationControllers_) {
             controller->Stop(error);
         }

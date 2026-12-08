@@ -15,6 +15,7 @@ SRCS(
     protobuf_format_ut.cpp
     schemaful_dsv_parser_ut.cpp
     schemaful_dsv_writer_ut.cpp
+    schemaful_writer_ut.cpp
     skiff_format_ut.cpp
     skiff_yson_converter_ut.cpp
     value_examples.cpp

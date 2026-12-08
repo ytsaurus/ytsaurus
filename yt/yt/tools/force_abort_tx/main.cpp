@@ -61,7 +61,7 @@ std::vector<TCellTxPair> ParsePairs(int argc, char* argv[])
     std::vector<TCellTxPair> pairs;
     if (!txIds.empty()) {
         if (!cellId) {
-            THROW_ERROR_EXCEPTION("--cell-id is required when transaction ids are given as arguments");
+            THROW_ERROR_EXCEPTION("--cell-id is required when transaction IDs are given as arguments");
         }
         for (const auto& txId : txIds) {
             pairs.emplace_back(*cellId, txId);
@@ -82,36 +82,38 @@ std::vector<TCellTxPair> ParsePairs(int argc, char* argv[])
     }
 
     if (pairs.empty()) {
-        THROW_ERROR_EXCEPTION("No transaction ids given; pass them as arguments or via stdin");
+        THROW_ERROR_EXCEPTION("No transaction IDs were given; pass them as arguments or via stdin");
     }
 
     return pairs;
 }
 
-TString GetLeaderAddress(const NApi::IClientPtr& rpcClient, TGuid cellId)
+std::string GetLeaderAddress(const NApi::IClientPtr& rpcClient, TGuid cellId)
 {
     auto peersYson = WaitFor(rpcClient->GetNode(Format("//sys/tablet_cells/%v/@peers", cellId)))
         .ValueOrThrow();
     auto peersNode = ConvertTo<NYTree::INodePtr>(peersYson);
     for (const auto& peerNode : peersNode->AsList()->GetChildren()) {
         auto peerMap = peerNode->AsMap();
-        if (peerMap->GetChildValueOrThrow<TString>("state") == "leading") {
-            return peerMap->GetChildValueOrThrow<TString>("address");
+        if (peerMap->GetChildValueOrThrow<std::string>("state") == "leading") {
+            return peerMap->GetChildValueOrThrow<std::string>("address");
         }
     }
     THROW_ERROR_EXCEPTION("No leading peer found for cell %v", cellId);
 }
 
-void ConfigureNativeAuthentication(const NApi::IClientPtr& rpcClient, const TString& leaderAddress)
+void ConfigureNativeAuthentication(const NApi::IClientPtr& rpcClient, const std::string& leaderAddress)
 {
     auto tvmServicePath = Format("//sys/cluster_nodes/%v/orchid/config/native_authentication_manager/tvm_service", leaderAddress);
 
-    if (!WaitFor(rpcClient->NodeExists(tvmServicePath)).ValueOrThrow()) {
+    bool servicePathExists = WaitFor(rpcClient->NodeExists(tvmServicePath))
+        .ValueOrThrow();
+    if (!servicePathExists) {
         Cout << "No native TVM service config at " << tvmServicePath << ", skipping TVM auth" << Endl;
         return;
     }
 
-    Cout << "Configuring tvm auth" << Endl;
+    Cout << "Configuring TVM auth" << Endl;
 
     auto tvmServiceYson = WaitFor(rpcClient->GetNode(tvmServicePath))
         .ValueOrThrow();
@@ -125,16 +127,20 @@ void ConfigureNativeAuthentication(const NApi::IClientPtr& rpcClient, const TStr
     if (!clientSecret) {
         Cout << "Failed to fetch secret, attempting to read from node" << Endl;
 
+        THROW_ERROR_EXCEPTION_UNLESS(
+            tvmServiceConfig->ClientSelfSecretPath.has_value(),
+            "No client self secret path is set in the node config");
+
         TShellCommand ssh("ssh");
         auto nodePath = NNet::GetServiceHostName(leaderAddress);
         ssh << (std::string("root@") + std::string(nodePath)) << "cat" << *tvmServiceConfig->ClientSelfSecretPath;
         ssh.Run().Wait();
         if (ssh.GetStatus() != TShellCommand::SHELL_FINISHED || ssh.GetExitCode() != 0) {
-            THROW_ERROR_EXCEPTION("Failed to read TVM secret from %v: %v",
-                nodePath,
-                ssh.GetError());
+            THROW_ERROR_EXCEPTION("Failed to read TVM secret")
+                .With("secret_path", nodePath)
+                .With("stderr", ssh.GetError());
         }
-        clientSecret = ssh.GetOutput();
+        clientSecret = Strip(ssh.GetOutput());
     }
 
     auto authConfig = New<NAuth::TNativeAuthenticationManagerConfig>();
@@ -166,7 +172,7 @@ int main(int argc, char* argv[])
         auto rpcConnection = NApi::NRpcProxy::CreateConnection(rpcConnectionConfig);
         auto rpcClient = rpcConnection->CreateClient(NApi::GetClientOptionsFromEnvStatic());
 
-        THashMap<TGuid, TString> cellToLeader;
+        THashMap<TGuid, std::string> cellToLeader;
         for (const auto& [cellId, txId] : pairs) {
             if (!cellToLeader.contains(cellId)) {
                 cellToLeader[cellId] = GetLeaderAddress(rpcClient, cellId);
@@ -195,7 +201,7 @@ int main(int argc, char* argv[])
             futures.push_back(req->Invoke()
                 .AsVoid()
                 .Apply(BIND([cellId, txId] {
-                    Cerr << Format("Aborted TX % at cell %v\n", txId, cellId);
+                    Cerr << Format("Aborted TX %v at cell %v\n", txId, cellId);
                 })));
         }
 

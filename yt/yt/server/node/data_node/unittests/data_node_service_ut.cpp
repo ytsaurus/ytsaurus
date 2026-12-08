@@ -1,10 +1,13 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <yt/yt/server/node/data_node/ally_replica_manager.h>
 #include <yt/yt/server/node/data_node/bootstrap.h>
 #include <yt/yt/server/node/data_node/config.h>
 #include <yt/yt/server/node/data_node/data_node_service.h>
+#include <yt/yt/server/node/data_node/data_node_service_detail.h>
 #include <yt/yt/server/node/data_node/chunk_store.h>
+#include <yt/yt/server/node/data_node/location_manager.h>
 #include <yt/yt/server/node/data_node/chunk_meta_manager.h>
 #include <yt/yt/server/node/data_node/master_connector.h>
 #include <yt/yt/server/node/data_node/medium_aware_block_cache_manager.h>
@@ -26,6 +29,7 @@
 
 #include <yt/yt/ytlib/test_framework/test_connection.h>
 
+#include <yt/yt/ytlib/chunk_client/chunk_meta_extensions.h>
 #include <yt/yt/ytlib/chunk_client/data_node_service_proxy.h>
 #include <yt/yt/ytlib/chunk_client/deferred_chunk_meta.h>
 #include <yt/yt/ytlib/chunk_client/helpers.h>
@@ -36,17 +40,25 @@
 
 #include <yt/yt/client/rpc/helpers.h>
 
+#include <yt/yt/client/table_client/unversioned_row.h>
+
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/config.h>
 
+#include <yt/yt/core/rpc/service_detail.h>
+
+#include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/yson_struct.h>
 
 #include <yt/yt/core/test_framework/framework.h>
+#include <yt/yt/core/test_framework/test_memory_tracker.h>
 #include <yt/yt/core/test_framework/test_proxy_service.h>
 
 #include <yt/yt/core/misc/fair_share_hierarchical_queue.h>
 #include <yt/yt/core/misc/fs.h>
 #include <yt/yt/core/misc/random.h>
+
+#include <yt/yt/library/disk_manager/disk_info_provider.h>
 
 #include <yt/yt/library/fusion/service_directory.h>
 
@@ -66,6 +78,11 @@ using namespace NNative;
 using namespace NObjectClient;
 using namespace NRpc;
 using namespace NConcurrency;
+
+using NTableClient::MakeUnversionedInt64Value;
+using NTableClient::TLegacyOwningKey;
+using NTableClient::TOwningKeyBound;
+using NTableClient::TUnversionedOwningRowBuilder;
 
 using NYT::NBus::EMultiplexingBand;
 using NNative::TConnectionDynamicConfig;
@@ -101,6 +118,174 @@ TEST(TNetworkStatisticsTest, ReconfigureUpdatesThrottlingWindow)
     networkStatistics.UpdateStatistics(&statistics);
     ASSERT_EQ(statistics.network_size(), 1);
     EXPECT_FALSE(statistics.network(0).throttling_reads());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TLegacyOwningKey MakeKey(std::initializer_list<i64> values)
+{
+    TUnversionedOwningRowBuilder builder;
+    for (auto value : values) {
+        builder.AddValue(MakeUnversionedInt64Value(value));
+    }
+    return builder.FinishRow();
+}
+
+void SetTableSampleRequestBound(
+    NChunkClient::NProto::TReqGetTableSamples::TSampleRequest* request,
+    const TOwningKeyBound& bound,
+    bool useNewFormat)
+{
+    if (useNewFormat) {
+        auto* protoLimit = bound.IsUpper
+            ? request->mutable_upper_limit()
+            : request->mutable_lower_limit();
+        ToProto(protoLimit, NChunkClient::TReadLimit(bound));
+        protoLimit->clear_legacy_key();
+    } else {
+        auto legacyKey = KeyBoundToLegacyRow(bound);
+        if (bound.IsUpper) {
+            ToProto(request->mutable_upper_key(), legacyKey);
+        } else {
+            ToProto(request->mutable_lower_key(), legacyKey);
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TTableSampleKeyRangeTest, NewFormatIsAuthoritative)
+{
+    NChunkClient::NProto::TReqGetTableSamples::TSampleRequest request;
+    SetTableSampleRequestBound(
+        &request,
+        TOwningKeyBound::FromRow() >= MakeKey({20}),
+        /*useNewFormat*/ true);
+    request.set_lower_key("not-a-row");
+
+    auto range = NDetail::GetTableSampleKeyRange(request, /*keyLength*/ 1);
+    EXPECT_FALSE(NDetail::IsTableSampleKeyInRange(MakeKey({19}), range));
+    EXPECT_TRUE(NDetail::IsTableSampleKeyInRange(MakeKey({20}), range));
+
+    ToProto(request.mutable_lower_limit()->mutable_key_bound_prefix(), MakeKey({10, 20}));
+    ToProto(request.mutable_lower_key(), MakeKey({10}));
+    EXPECT_THROW(
+        NDetail::GetTableSampleKeyRange(request, /*keyLength*/ 1),
+        std::exception);
+}
+
+TEST(TTableSampleKeyRangeTest, AllowsUnboundedRanges)
+{
+    for (bool useEmptyLimits : {false, true}) {
+        NChunkClient::NProto::TReqGetTableSamples::TSampleRequest request;
+        if (useEmptyLimits) {
+            request.mutable_lower_limit();
+            request.mutable_upper_limit();
+        }
+
+        auto range = NDetail::GetTableSampleKeyRange(request, /*keyLength*/ 1);
+
+        EXPECT_TRUE(NDetail::IsTableSampleKeyInRange(MakeKey({10}), range));
+    }
+}
+
+TEST(TTableSampleKeyRangeTest, FiltersNewAndLegacyFormats)
+{
+    for (bool useNewFormat : {false, true}) {
+        NChunkClient::NProto::TReqGetTableSamples::TSampleRequest request;
+        SetTableSampleRequestBound(
+            &request,
+            TOwningKeyBound::FromRow() > MakeKey({10}),
+            useNewFormat);
+        SetTableSampleRequestBound(
+            &request,
+            TOwningKeyBound::FromRow() <= MakeKey({20}),
+            useNewFormat);
+
+        auto range = NDetail::GetTableSampleKeyRange(request, /*keyLength*/ 2);
+        EXPECT_FALSE(NDetail::IsTableSampleKeyInRange(MakeKey({10, 1}), range));
+        EXPECT_TRUE(NDetail::IsTableSampleKeyInRange(MakeKey({11}), range));
+        EXPECT_TRUE(NDetail::IsTableSampleKeyInRange(MakeKey({20}), range));
+        EXPECT_FALSE(NDetail::IsTableSampleKeyInRange(MakeKey({21}), range));
+
+        NChunkClient::NProto::TReqGetTableSamples::TSampleRequest exactRequest;
+        SetTableSampleRequestBound(
+            &exactRequest,
+            TOwningKeyBound::FromRow() >= MakeKey({10}),
+            useNewFormat);
+        SetTableSampleRequestBound(
+            &exactRequest,
+            TOwningKeyBound::FromRow() < MakeKey({20}),
+            useNewFormat);
+
+        auto exactRange = NDetail::GetTableSampleKeyRange(exactRequest, /*keyLength*/ 2);
+        EXPECT_TRUE(NDetail::IsTableSampleKeyInRange(MakeKey({10}), exactRange));
+        EXPECT_FALSE(NDetail::IsTableSampleKeyInRange(MakeKey({20}), exactRange));
+    }
+}
+
+TEST(TTableSampleKeyRangeTest, ComparesLegacyBoundsWithoutWidening)
+{
+    auto key = MakeKey({10});
+    auto widenedKey = WidenKey(key, /*keyColumnCount*/ 2);
+
+    NChunkClient::NProto::TReqGetTableSamples::TSampleRequest lowerRequest;
+    ToProto(lowerRequest.mutable_lower_key(), widenedKey);
+    SetTableSampleRequestBound(
+        &lowerRequest,
+        TOwningKeyBound::FromRow() <= MakeKey({20}),
+        /*useNewFormat*/ true);
+    auto lowerRange = NDetail::GetTableSampleKeyRange(lowerRequest, /*keyLength*/ 2);
+    EXPECT_FALSE(NDetail::IsTableSampleKeyInRange(key, lowerRange));
+    EXPECT_TRUE(NDetail::IsTableSampleKeyInRange(widenedKey, lowerRange));
+
+    NChunkClient::NProto::TReqGetTableSamples::TSampleRequest upperRequest;
+    SetTableSampleRequestBound(
+        &upperRequest,
+        TOwningKeyBound::FromRow() >= MakeKey({0}),
+        /*useNewFormat*/ true);
+    ToProto(upperRequest.mutable_upper_key(), widenedKey);
+    auto upperRange = NDetail::GetTableSampleKeyRange(upperRequest, /*keyLength*/ 2);
+    EXPECT_TRUE(NDetail::IsTableSampleKeyInRange(key, upperRange));
+    EXPECT_FALSE(NDetail::IsTableSampleKeyInRange(widenedKey, upperRange));
+}
+
+TEST(TTableSampleKeyRangeTest, WidensShortKeys)
+{
+    NChunkClient::NProto::TReqGetTableSamples::TSampleRequest request;
+    auto boundKey = MakeKey({10});
+    auto widenedBoundKey = WidenKey(boundKey, /*keyColumnCount*/ 2);
+    SetTableSampleRequestBound(
+        &request,
+        TOwningKeyBound::FromRow() >= widenedBoundKey,
+        /*useNewFormat*/ true);
+    SetTableSampleRequestBound(
+        &request,
+        TOwningKeyBound::FromRow() <= widenedBoundKey,
+        /*useNewFormat*/ true);
+
+    auto range = NDetail::GetTableSampleKeyRange(request, /*keyLength*/ 2);
+    EXPECT_TRUE(NDetail::IsTableSampleKeyInRange(boundKey, range));
+}
+
+TEST(TTableSampleKeyRangeTest, RejectsNonKeySelectors)
+{
+    using TSetter = std::function<void(NChunkClient::NProto::TReadLimit*)>;
+    const std::vector<TSetter> setters = {
+        [] (auto* limit) { limit->set_row_index(1); },
+        [] (auto* limit) { limit->set_offset(1); },
+        [] (auto* limit) { limit->set_chunk_index(1); },
+        [] (auto* limit) { limit->set_tablet_index(1); },
+        [] (auto* limit) { limit->set_key_index(1); },
+    };
+
+    for (const auto& setter : setters) {
+        NChunkClient::NProto::TReqGetTableSamples::TSampleRequest request;
+        setter(request.mutable_lower_limit());
+        EXPECT_THROW(
+            NDetail::GetTableSampleKeyRange(request, /*keyLength*/ 1),
+            std::exception);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -191,6 +376,8 @@ class TDataNodeBootstrapMock
     , public TBootstrapBase
 {
 public:
+    IMemoryUsageTrackerPtr RpcMemoryUsageTrackerOverride;
+
     TDataNodeBootstrapMock(IBootstrap* bootstrap, IMasterConnectorPtr masterConnector)
         : TBootstrapBase(bootstrap)
         , Bootstrap_(std::move(bootstrap))
@@ -354,6 +541,11 @@ public:
     const NRpc::IOverloadControllerPtr& GetOverloadController() const override
     {
         return Bootstrap_->GetOverloadController();
+    }
+
+    const IMemoryUsageTrackerPtr& GetRpcMemoryUsageTracker() const override
+    {
+        return RpcMemoryUsageTrackerOverride ? RpcMemoryUsageTrackerOverride : Bootstrap_->GetRpcMemoryUsageTracker();
     }
 
     void SetLocationIndexesInHeartbeatsEnabled(bool value) override
@@ -954,7 +1146,8 @@ public:
         TWorkloadDescriptor workloadDescriptor = {},
         std::optional<TDuration> requestTimeout = {},
         std::optional<i64> ioConsumed = {},
-        std::optional<double> ioFairShareWeight = {})
+        std::optional<double> ioFairShareWeight = {},
+        bool fetchNodeDescriptors = false)
     {
         auto channel = ChannelFactory_->CreateChannel(DataNodeServiceAddress);
         TDataNodeServiceProxy proxy(channel);
@@ -975,6 +1168,7 @@ public:
         req->set_populate_cache(populateCache);
         req->set_fetch_from_cache(fetchFromCache);
         req->set_fetch_from_disk(fetchFromDisk);
+        req->set_fetch_node_descriptors(fetchNodeDescriptors);
         YT_OPTIONAL_SET_PROTO(req, io_consumed, ioConsumed);
         YT_OPTIONAL_SET_PROTO(req, io_fair_share_weight, ioFairShareWeight);
 
@@ -983,6 +1177,81 @@ public:
         ToProto(req->mutable_read_session_id(), readSessionId);
 
         return req->Invoke();
+    }
+
+    auto ProbeBlockSet(
+        const TChunkId& chunkId,
+        const std::vector<int>& blockIndices,
+        bool fetchNodeDescriptors = false,
+        bool enableP2P = false)
+    {
+        auto channel = ChannelFactory_->CreateChannel(DataNodeServiceAddress);
+        TDataNodeServiceProxy proxy(channel);
+
+        auto req = proxy.ProbeBlockSet();
+        SetRequestWorkloadDescriptor(req, TWorkloadDescriptor{});
+        ToProto(req->mutable_chunk_id(), chunkId);
+
+        for (auto blockIndex : blockIndices) {
+            req->add_block_indexes(blockIndex);
+        }
+
+        req->set_enable_p2p(enableP2P);
+        req->set_fetch_node_descriptors(fetchNodeDescriptors);
+        req->SetTimeout(RequestTimeout_);
+        return req->Invoke();
+    }
+
+    auto ProbeChunkSet(
+        const std::vector<TChunkId>& chunkIds,
+        bool fetchNodeDescriptors = false)
+    {
+        auto channel = ChannelFactory_->CreateChannel(DataNodeServiceAddress);
+        TDataNodeServiceProxy proxy(channel);
+
+        auto req = proxy.ProbeChunkSet();
+        SetRequestWorkloadDescriptor(req, TWorkloadDescriptor{});
+
+        for (auto chunkId : chunkIds) {
+            ToProto(req->add_chunk_ids(), chunkId);
+            req->add_ally_replicas_revisions(0);
+        }
+
+        req->set_fetch_node_descriptors(fetchNodeDescriptors);
+        req->SetTimeout(RequestTimeout_);
+        return req->Invoke();
+    }
+
+    auto GetChunkFragmentSet(
+        const std::vector<TChunkId>& chunkIds,
+        bool fetchNodeDescriptors = false)
+    {
+        auto channel = ChannelFactory_->CreateChannel(DataNodeServiceAddress);
+        TDataNodeServiceProxy proxy(channel);
+
+        auto req = proxy.GetChunkFragmentSet();
+        SetRequestWorkloadDescriptor(req, TWorkloadDescriptor{});
+        ToProto(req->mutable_read_session_id(), TGuid::Create());
+        req->set_fetch_node_descriptors(fetchNodeDescriptors);
+
+        for (auto chunkId : chunkIds) {
+            auto* subrequest = req->add_subrequests();
+            ToProto(subrequest->mutable_chunk_id(), chunkId);
+            subrequest->set_ally_replicas_revision(0);
+        }
+
+        req->SetTimeout(RequestTimeout_);
+        return req->Invoke();
+    }
+
+    void ConfigureRpcService(NYson::TYsonStringBuf config)
+    {
+        DataNodeService_->Configure(New<TServiceCommonConfig>(), NYTree::ConvertToNode(config));
+    }
+
+    void SetRpcMemoryUsageTracker(IMemoryUsageTrackerPtr tracker)
+    {
+        DataNodeBootstrapMock_->RpcMemoryUsageTrackerOverride = std::move(tracker);
     }
 
     auto GetChunkMeta(
@@ -1071,6 +1340,91 @@ private:
     TIntrusivePtr<TMasterConnectorMock> MasterConnectorMock_;
     TIntrusivePtr<TTestConnection> TestConnection_;
 };
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TMockDiskInfoProvider
+    : public NDiskManager::IDiskInfoProvider
+{
+public:
+    MOCK_METHOD(const THashSet<std::string>&, GetConfigDiskIds, (), (const, override));
+    MOCK_METHOD(bool, IsDiskInScope, (const NDiskManager::TDiskInfo&), (const, override));
+    MOCK_METHOD(TFuture<std::vector<NDiskManager::TDiskInfo>>, GetYTDiskInfos, (), (override));
+    MOCK_METHOD(TFuture<void>, UpdateDiskCache, (), (override));
+    MOCK_METHOD(TFuture<void>, RecoverDisk, (const std::string&), (override));
+    MOCK_METHOD(TFuture<void>, FailDisk, (const NDiskManager::TDiskInfo&, const std::string&), (override));
+    MOCK_METHOD(TFuture<bool>, GetHotSwapEnabled, (), (override));
+};
+
+TEST_F(TDataNodeTest, DestroyWaitsForOwnedDiskToReturn)
+{
+    const auto& bootstrap = GetDataNodeBootstrap();
+    const auto& chunkStore = bootstrap->GetChunkStore();
+    ASSERT_EQ(chunkStore->Locations().size(), 1u);
+    auto location = chunkStore->Locations().front();
+    auto provider = New<TMockDiskInfoProvider>();
+    testing::Mock::AllowLeak(provider.Get());
+    EXPECT_CALL(*provider, RecoverDisk("foreign")).Times(0);
+    EXPECT_CALL(*provider, RecoverDisk("owned")).WillOnce(testing::Return(OKFuture));
+    EXPECT_CALL(*provider, IsDiskInScope(testing::_))
+        .WillRepeatedly([] (const NDiskManager::TDiskInfo& disk) { return disk.DiskId == "owned"; });
+
+    NDiskManager::TDiskInfo ownedDisk{
+        .DiskId = "owned",
+        .DeviceName = location->GetStaticConfig()->DeviceName,
+        .State = NDiskManager::EDiskState::Failed,
+        .StorageClass = NDiskManager::EStorageClass::Hdd,
+    };
+    auto foreignDisk = ownedDisk;
+    foreignDisk.DiskId = "foreign";
+
+    EXPECT_CALL(*provider, GetHotSwapEnabled())
+        .WillOnce(testing::Return(MakeFuture(true)))
+        .WillOnce(testing::Return(MakeFuture(true)))
+        .WillOnce(testing::Return(MakeFuture(true)))
+        .WillRepeatedly(testing::Return(MakeFuture(false)));
+    EXPECT_CALL(*provider, UpdateDiskCache()).WillRepeatedly(testing::Return(OKFuture));
+    EXPECT_CALL(*provider, GetYTDiskInfos())
+        .WillOnce(testing::Return(MakeFuture(std::vector<NDiskManager::TDiskInfo>{})))
+        .WillOnce([location, foreignDisk] {
+            EXPECT_EQ(location->GetState(), NNode::ELocationState::Destroying);
+            return MakeFuture(std::vector{foreignDisk});
+        })
+        .WillOnce([location, ownedDisk] {
+            EXPECT_EQ(location->GetState(), NNode::ELocationState::Destroying);
+            return MakeFuture(std::vector{ownedDisk});
+        });
+
+    const auto& invoker = bootstrap->GetControlInvoker();
+    auto manager = New<TLocationManager>(bootstrap.Get(), chunkStore, invoker, provider);
+    auto uuid = location->GetUuid();
+    ASSERT_THAT(
+        WaitFor(manager->DisableChunkLocations({uuid}))
+            .ValueOrThrow(),
+        testing::ElementsAre(uuid));
+    WaitForPredicate([&] {
+        return location->GetState() == NNode::ELocationState::Disabled;
+    }, "Location did not disable");
+    ASSERT_THAT(
+        WaitFor(manager->DestroyChunkLocations(/*recoverUnlinkedDisks*/ false, {uuid}))
+            .ValueOrThrow(),
+        testing::ElementsAre(uuid));
+    ASSERT_EQ(location->GetState(), NNode::ELocationState::Destroying);
+
+    auto checker = CreateLocationHealthChecker(chunkStore, manager, invoker, /*restartManager*/ nullptr);
+    auto config = New<TLocationHealthCheckerDynamicConfig>();
+    config->Enabled = true;
+    config->HealthCheckPeriod = TDuration::MilliSeconds(50);
+    checker->OnDynamicConfigChanged(config);
+    checker->Start();
+    WaitForPredicate([&] {
+        return location->GetState() == NNode::ELocationState::Destroyed;
+    }, "Location was not destroyed after its disk returned");
+    checker.Reset();
+    WaitFor(BIND([] { }).AsyncVia(invoker).Run())
+        .ThrowOnError();
+    EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(provider.Get()));
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -1586,7 +1940,7 @@ TEST_P(TFairShareHierarchicalTest, DISABLED_StressTest)
     ASSERT_TRUE(allWarm) << "Workload categories did not warm up before the deadline";
 
     TStringStream output;
-    NYson::TYsonWriter writer(&output, NYson::EYsonFormat::Pretty, NYson::EYsonType::MapFragment);
+    NYson::TBufferedYsonWriter writer(&output, NYson::EYsonFormat::Pretty, NYson::EYsonType::MapFragment);
     GetFairShareHierarchicalScheduler()->BuildOrchid(&writer);
     writer.Flush();
     YT_TLOG_DEBUG("Orchid built")
@@ -1725,6 +2079,68 @@ TEST_F(TZeroBucketWeightTest, AcceptsZeroWeights)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TDataNodeTest, ColdChunkMetaReadRespectsPendingDiskReadLimit)
+{
+    constexpr auto MemoryCategory = EMemoryCategory::PendingDiskRead;
+    constexpr i64 LowLimit = 1;
+
+    TSessionId sessionId(MakeRandomId(EObjectType::Chunk, TCellTag(0xf003)), GenericMediumIndex);
+    FillWithRandomBlocks(sessionId, /*blockCount*/ 1, /*blockSize*/ 4_KB);
+
+    const auto& metaManager = GetDataNodeBootstrap()->GetChunkMetaManager();
+    metaManager->RemoveCachedMeta(sessionId.ChunkId);
+    ASSERT_FALSE(metaManager->FindCachedMeta(sessionId.ChunkId));
+
+    const auto& tracker = GetDataNodeBootstrap()->GetNodeMemoryUsageTracker();
+    auto originalLimit = tracker->GetExplicitLimit(MemoryCategory);
+    TWorkloadDescriptor workload(EWorkloadCategory::UserInteractive);
+    tracker->SetCategoryLimit(MemoryCategory, LowLimit);
+    auto error = WaitFor(GetChunkMeta(sessionId.ChunkId, workload).AsVoid());
+    tracker->SetCategoryLimit(MemoryCategory, originalLimit);
+
+    ASSERT_FALSE(error.IsOK());
+    auto memoryError = error.FindMatching([] (const TError& inner) {
+        return inner.Attributes().Contains("bytes_requested");
+    });
+    ASSERT_TRUE(memoryError) << ToString(error);
+    EXPECT_THAT(memoryError->GetMessage(), ::testing::HasSubstr(Format("%lv", MemoryCategory)));
+    EXPECT_LE(memoryError->Attributes().Get<i64>("bytes_free"), LowLimit);
+    auto bytesRequested = memoryError->Attributes().Get<i64>("bytes_requested");
+    ASSERT_GT(bytesRequested, LowLimit);
+
+    auto response = WaitFor(GetChunkMeta(sessionId.ChunkId, workload).AsUnique())
+        .ValueOrThrow();
+    ASSERT_TRUE(response->has_chunk_meta());
+    EXPECT_EQ(response->chunk_reader_statistics().meta_bytes_read_from_disk(), bytesRequested);
+}
+
+TEST_F(TDataNodeTest, TracksChunkMetaRpcResponse)
+{
+    TSessionId sessionId(MakeRandomId(EObjectType::Chunk, TCellTag(0xf003)), GenericMediumIndex);
+    FillWithRandomBlocks(sessionId, /*blockCount*/ 1, /*blockSize*/ 4_KB);
+    auto tracker = New<TTestNodeMemoryTracker>(/*limit*/ 0);
+    SetRpcMemoryUsageTracker(tracker);
+    ConfigureRpcService(NYson::TYsonStringBuf("{pooled=%true;methods={GetChunkMeta={pooled=%true}}}"));
+
+    using TResponse = NChunkClient::NProto::TRspGetChunkMeta;
+    auto& responsePool = ObjectPool<TTypedServiceResponse<TResponse>, TPooledTypedResponseTraits<TResponse>>();
+    responsePool.Release(responsePool.GetSize());
+
+    auto response = WaitFor(GetChunkMeta(sessionId.ChunkId, TWorkloadDescriptor(EWorkloadCategory::UserInteractive)).AsUnique())
+        .ValueOrThrow();
+    ASSERT_TRUE(response->has_chunk_meta());
+    ASSERT_TRUE(HasProtoExtension<TBlocksExt>(response->chunk_meta().extensions()));
+
+    auto body = response->GetResponseMessage()[1];
+    auto bodySize = std::ssize(body);
+    EXPECT_GT(tracker->GetTotalUsage(), bodySize + static_cast<i64>(response->ByteSizeLong()));
+    response.Reset();
+    WaitForPredicate([&] { return tracker->GetUsed() == bodySize; }, "Only the serialized response should remain tracked");
+    EXPECT_EQ(responsePool.GetSize(), 0);
+    body.Reset();
+    WaitForPredicate([&] { return tracker->GetUsed() == 0; }, "Serialized response was not released");
+}
 
 TEST_F(TDataNodeTest, RoutesBlobIOByFairShareStatePresence)
 {
@@ -3313,6 +3729,119 @@ TEST_F(TDataNodeTest, DuplicatePutBlocksDoNotMakeUsedSpaceNegative)
         .ThrowOnError();
     EXPECT_GE(location->GetUsedSpace(), 0);
     EXPECT_EQ(location->GetUsedSpace(), initialUsedSpace);
+}
+
+TEST_F(TDataNodeTest, ReturnsAllyReplicaNodeDescriptorsWhenRequested)
+{
+    TSessionId sessionId(MakeRandomId(EObjectType::Chunk, TCellTag(0xf003)), GenericMediumIndex);
+    FillWithRandomBlocks(sessionId, /*blockCount*/ 1, /*blockSize*/ 1_KB);
+
+    auto allyNodeId = NNodeTrackerClient::TNodeId(42);
+    auto allyAddress = std::string("ally-node:9012");
+    GetDataNodeBootstrap()->GetNodeDirectory()->AddDescriptor(
+        allyNodeId,
+        NNodeTrackerClient::TNodeDescriptor(allyAddress));
+
+    NChunkClient::NProto::TChunkReplicaAnnouncement announcement;
+    ToProto(announcement.mutable_chunk_id(), sessionId.ChunkId);
+    announcement.add_replicas(
+        ToProto(TChunkReplicaWithMedium(
+            allyNodeId,
+            GenericChunkReplicaIndex,
+            DefaultStoreMediumIndex)));
+    announcement.set_revision(10);
+    std::vector<const NChunkClient::NProto::TChunkReplicaAnnouncement*> announcements{&announcement};
+    GetDataNodeBootstrap()->GetAllyReplicaManager()->OnAnnouncementsReceived(
+        announcements,
+        NNodeTrackerClient::TNodeId(1));
+
+    auto expectAllyDescriptor = [&] (const NNodeTrackerClient::NProto::TNodeDirectory& protoDirectory) {
+        auto directory = New<NNodeTrackerClient::TNodeDirectory>();
+        directory->MergeFrom(protoDirectory);
+        const auto* descriptor = directory->FindDescriptor(allyNodeId);
+        ASSERT_NE(descriptor, nullptr);
+        EXPECT_EQ(descriptor->GetDefaultAddress(), allyAddress);
+    };
+
+    // ProbeBlockSet.
+    {
+        auto rspWithout = WaitFor(ProbeBlockSet(sessionId.ChunkId, {0}, /*fetchNodeDescriptors*/ false))
+            .ValueOrThrow();
+        EXPECT_GT(rspWithout->ally_replicas().replicas_size(), 0);
+        EXPECT_FALSE(rspWithout->has_node_directory());
+
+        auto rspWith = WaitFor(ProbeBlockSet(sessionId.ChunkId, {0}, /*fetchNodeDescriptors*/ true))
+            .ValueOrThrow();
+        EXPECT_GT(rspWith->ally_replicas().replicas_size(), 0);
+        ASSERT_TRUE(rspWith->has_node_directory());
+        expectAllyDescriptor(rspWith->node_directory());
+    }
+
+    // GetBlockSet.
+    {
+        auto rspWithout = WaitFor(GetBlockSet(
+            sessionId.ChunkId,
+            {0},
+            /*populateCache*/ false,
+            /*fetchFromCache*/ false,
+            /*fetchFromDisk*/ true,
+            /*workloadDescriptor*/ {},
+            /*requestTimeout*/ {},
+            /*ioConsumed*/ {},
+            /*ioFairShareWeight*/ {},
+            /*fetchNodeDescriptors*/ false))
+            .ValueOrThrow();
+        EXPECT_GT(rspWithout->ally_replicas().replicas_size(), 0);
+        EXPECT_FALSE(rspWithout->has_node_directory());
+
+        auto rspWith = WaitFor(GetBlockSet(
+            sessionId.ChunkId,
+            {0},
+            /*populateCache*/ false,
+            /*fetchFromCache*/ false,
+            /*fetchFromDisk*/ true,
+            /*workloadDescriptor*/ {},
+            /*requestTimeout*/ {},
+            /*ioConsumed*/ {},
+            /*ioFairShareWeight*/ {},
+            /*fetchNodeDescriptors*/ true))
+            .ValueOrThrow();
+        EXPECT_GT(rspWith->ally_replicas().replicas_size(), 0);
+        ASSERT_TRUE(rspWith->has_node_directory());
+        expectAllyDescriptor(rspWith->node_directory());
+    }
+
+    // ProbeChunkSet.
+    {
+        auto rspWithout = WaitFor(ProbeChunkSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ false))
+            .ValueOrThrow();
+        ASSERT_EQ(rspWithout->subresponses_size(), 1);
+        EXPECT_GT(rspWithout->subresponses(0).ally_replicas().replicas_size(), 0);
+        EXPECT_FALSE(rspWithout->has_node_directory());
+
+        auto rspWith = WaitFor(ProbeChunkSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ true))
+            .ValueOrThrow();
+        ASSERT_EQ(rspWith->subresponses_size(), 1);
+        EXPECT_GT(rspWith->subresponses(0).ally_replicas().replicas_size(), 0);
+        ASSERT_TRUE(rspWith->has_node_directory());
+        expectAllyDescriptor(rspWith->node_directory());
+    }
+
+    // GetChunkFragmentSet.
+    {
+        auto rspWithout = WaitFor(GetChunkFragmentSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ false))
+            .ValueOrThrow();
+        ASSERT_EQ(rspWithout->subresponses_size(), 1);
+        EXPECT_GT(rspWithout->subresponses(0).ally_replicas().replicas_size(), 0);
+        EXPECT_FALSE(rspWithout->has_node_directory());
+
+        auto rspWith = WaitFor(GetChunkFragmentSet({sessionId.ChunkId}, /*fetchNodeDescriptors*/ true))
+            .ValueOrThrow();
+        ASSERT_EQ(rspWith->subresponses_size(), 1);
+        EXPECT_GT(rspWith->subresponses(0).ally_replicas().replicas_size(), 0);
+        ASSERT_TRUE(rspWith->has_node_directory());
+        expectAllyDescriptor(rspWith->node_directory());
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

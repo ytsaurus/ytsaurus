@@ -24,7 +24,7 @@ set_property(TARGET yt-flow-extensions-ydb-test-pipeline PROPERTY OUTPUT_NAME
 target_link_libraries(yt-flow-extensions-ydb-test-pipeline PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   extensions-ydb-cpp
   ydb-test-proto

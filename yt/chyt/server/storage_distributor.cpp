@@ -732,7 +732,7 @@ private:
 
         return secondaryQueryBuilder->CreateSecondaryQuery(
             threadSubqueries,
-            QueryInput_.MiscExtMap,
+            QueryInput_,
             queryIndex,
             threadSubqueries.size(),
             true /*isCompleteSubquery*/,
@@ -754,7 +754,7 @@ private:
 
         return secondaryQueryBuilder->CreateSecondaryQuery(
             threadSubqueries,
-            QueryInput_.MiscExtMap,
+            QueryInput_,
             queryIndex,
             InputStreamsPerQuery_);
     }
@@ -806,9 +806,8 @@ private:
         if (useInputSpecsPulling) {
             auto remainingSubqueries = TRange(ThreadSubqueries_.data() + secondaryQueryCount * InputStreamsPerQuery_, ThreadSubqueries_.data() + threadSubqueryCount);
             TaskIterator_ = New<TSecondaryQueryReadTaskIterator>(
-                QueryInput_.OperandCount,
                 remainingSubqueries,
-                QueryInput_.MiscExtMap);
+                QueryInput_);
         }
     }
 };
@@ -917,7 +916,7 @@ public:
     {
         i64 totalRowCount = 0;
         for (const auto& table : Tables_) {
-            if (!table->RowCount) {
+            if (!table->RowCount || table->Path.HasNontrivialRanges()) {
                 return std::nullopt;
             }
             totalRowCount += *table->RowCount;
@@ -1146,8 +1145,17 @@ public:
             THROW_ERROR_EXCEPTION("Overriding dynamic tables is not supported");
         }
 
+        auto* storageContext = queryContext->GetOrRegisterStorageContext(this, context);
+        const auto& dynamicTableSettings = storageContext->Settings->DynamicTable;
+        ITransactionPtr dynamicTableWriteTransaction;
         if (queryContext->QueryKind == EQueryKind::InitialQuery) {
-            queryContext->InitializeQueryWriteTransaction();
+            if (table->Dynamic && dynamicTableSettings->UseSingleTransaction) {
+                THROW_ERROR_EXCEPTION_IF(dynamicTableSettings->TransactionAtomicity != EAtomicity::Full,
+                    "A single write transaction requires full atomicity");
+                dynamicTableWriteTransaction = queryContext->GetOrStartDynamicTableWriteTransaction();
+            } else {
+                queryContext->InitializeQueryWriteTransaction();
+            }
         }
 
         auto dataTypes = ToDataTypes(*Schema_, QueryContext_->SessionSettings->Conversion, /*isReadConversions*/ false);
@@ -1165,7 +1173,6 @@ public:
         // All sinks are created in InterpreterInsertQuery::buildInsertSelectPipeline before using pipe.
         ++queryContext->WriteSinkCount;
 
-        auto* storageContext = queryContext->GetOrRegisterStorageContext(this, context);
         bool throwExceptionOnFinish = storageContext->Settings->Testing->ThrowExceptionInWriterFinish;
 
         // Callback to commit write transaction and invalidate cached object attributes after the query is completed.
@@ -1209,9 +1216,10 @@ public:
                 path,
                 Schema_,
                 dataTypes,
-                QueryContext_->SessionSettings->DynamicTable,
+                dynamicTableSettings,
                 QueryContext_->SessionSettings->Conversion,
                 QueryContext_->Client(),
+                std::move(dynamicTableWriteTransaction),
                 std::move(finalCallback),
                 QueryContext_->Logger,
                 std::move(statisticsCallback));
@@ -1259,6 +1267,9 @@ public:
         }
 
         const auto& table = Tables_.back();
+        if (table->Dynamic && storageContext->Settings->DynamicTable->UseSingleTransaction) {
+            return std::nullopt;
+        }
 
         auto* selectWithUnion = query.select->as<DB::ASTSelectWithUnionQuery>();
         if (selectWithUnion->list_of_selects->children.size() != 1) {
@@ -1428,33 +1439,7 @@ public:
         }
 
         if (QueryContext_->SessionSettings->Prewhere->UseHeuristicColumnSizes) {
-            // Approximate column sizes based on their types.
-            // Column sizes are used to sort them for more optimal prewhere execution,
-            // so the exact column size does not matter. Column sizes only matter in relation to each other.
-            // Assume column weights as:
-            // Simple types -> 1
-            // Strings      -> 5
-            // Any          -> 10
-            // Composite    -> 20
-            std::unordered_map<std::string, DB::ColumnSize> columnSizes;
-            for (const auto& column : Schema_->Columns()) {
-                i64 columnWeight;
-                auto type = column.LogicalType();
-                if (IsV1Type(type)) {
-                    auto [typeV1, required] = CastToV1Type(type);
-                    if (typeV1 == ESimpleLogicalValueType::Any) {
-                        columnWeight = 10;
-                    } else if (IsStringLikeType(typeV1)) {
-                        columnWeight = 5;
-                    } else {
-                        columnWeight = 1;
-                    }
-                } else {
-                    columnWeight = 20;
-                }
-                columnSizes.emplace(column.Name(), columnWeight);
-            }
-            return columnSizes;
+            return EstimateColumnSizes(*Schema_);
         }
 
         for (const auto& table : Tables_) {

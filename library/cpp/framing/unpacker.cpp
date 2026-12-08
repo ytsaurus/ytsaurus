@@ -79,6 +79,12 @@ namespace NFraming {
             return false;
         }
 
+        if (EFormat::Transparent == Format_) {
+            frame = Data_;
+            Data_.Skip(Data_.size());
+            return true;
+        }
+
         if (EFormat::Lenval == Format_) {
             if (TryUnpackLenvalFrame(Data_, frame)) {
                 return true;

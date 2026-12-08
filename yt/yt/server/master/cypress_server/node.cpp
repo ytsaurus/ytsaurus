@@ -396,28 +396,31 @@ void TCypressNode::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(4, LockMode_);
 
     // COMPAT(koloshmet)
-    registrar.template VirtualField<5>("LegacyExpiration", [] (TThis* this_, auto& context) {
-        using NYT::Load;
-        auto expirationTime = Load<TVersionedBuiltinAttribute<TInstant>>(context);
-        auto expirationTimeout = Load<TVersionedBuiltinAttribute<TDuration>>(context);
+    registrar.VirtualField(
+        /*tag*/ 5,
+        "LegacyExpiration",
+        [] (TThis* this_, auto& context) {
+            using NYT::Load;
+            auto expirationTime = Load<TVersionedBuiltinAttribute<TInstant>>(context);
+            auto expirationTimeout = Load<TVersionedBuiltinAttribute<TDuration>>(context);
 
-        if (!expirationTime.IsNull()) {
-            if (expirationTime.IsSet()) {
-                this_->ExpirationTimeProperties_.Set(TClonableBuiltinAttributePtr<TExpirationTimeProperties>(
-                    std::in_place, TUserPtr{}, expirationTime.Unbox(), TInstant::Zero()));
-            } else {
-                this_->ExpirationTimeProperties_.Remove();
+            if (!expirationTime.IsNull()) {
+                if (expirationTime.IsSet()) {
+                    this_->ExpirationTimeProperties_.Set(TClonableBuiltinAttributePtr<TExpirationTimeProperties>(
+                        std::in_place, TUserPtr{}, expirationTime.Unbox(), TInstant::Zero()));
+                } else {
+                    this_->ExpirationTimeProperties_.Remove();
+                }
             }
-        }
-        if (!expirationTimeout.IsNull()) {
-            if (expirationTimeout.IsSet()) {
-                this_->ExpirationTimeoutProperties_.Set(TClonableBuiltinAttributePtr<TExpirationTimeoutProperties>(
-                    std::in_place, TUserPtr{}, expirationTimeout.Unbox(), TInstant::Zero()));
-            } else {
-                this_->ExpirationTimeoutProperties_.Remove();
+            if (!expirationTimeout.IsNull()) {
+                if (expirationTimeout.IsSet()) {
+                    this_->ExpirationTimeoutProperties_.Set(TClonableBuiltinAttributePtr<TExpirationTimeoutProperties>(
+                        std::in_place, TUserPtr{}, expirationTimeout.Unbox(), TInstant::Zero()));
+                } else {
+                    this_->ExpirationTimeoutProperties_.Remove();
+                }
             }
-        }
-    })
+        })
         .BeforeVersion(EMasterReign::AuthorizedExpiration)();
 
     PHOENIX_REGISTER_FIELD(6, CreationTime_);
@@ -442,27 +445,31 @@ void TCypressNode::RegisterMetadata(auto&& registrar)
         .KeepWhenMissing());
 
     // NB: TImmutableSequoiaProperties has const fields, hence no Save/Load of its own.
-    registrar.template VirtualField<20>("ImmutableSequoiaProperties_", [] (TThis* this_, auto& context) {
-        using NYT::Load;
-        if (Load<bool>(context)) {
-            auto key = Load<std::string>(context);
-            auto path = Load<TYPath>(context);
-            auto parentId = Load<TNodeId>(context);
-            this_->ImmutableSequoiaProperties_ = std::make_unique<TImmutableSequoiaProperties>(
-                std::move(key),
-                std::move(path),
-                parentId);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        using NYT::Save;
-        const auto& properties = this_->ImmutableSequoiaProperties_;
-        Save(context, properties.operator bool());
-        if (properties) {
-            Save(context, properties->Key);
-            Save(context, properties->Path);
-            Save(context, properties->ParentId);
-        }
-    })();
+    registrar.VirtualField(
+        /*tag*/ 20,
+        "ImmutableSequoiaProperties_",
+        [] (TThis* this_, auto& context) {
+            using NYT::Load;
+            if (Load<bool>(context)) {
+                auto key = Load<std::string>(context);
+                auto path = Load<TYPath>(context);
+                auto parentId = Load<TNodeId>(context);
+                this_->ImmutableSequoiaProperties_ = std::make_unique<TImmutableSequoiaProperties>(
+                    std::move(key),
+                    std::move(path),
+                    parentId);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            using NYT::Save;
+            const auto& properties = this_->ImmutableSequoiaProperties_;
+            Save(context, properties.operator bool());
+            if (properties) {
+                Save(context, properties->Key);
+                Save(context, properties->Path);
+                Save(context, properties->ParentId);
+            }
+        })();
 
     PHOENIX_REGISTER_FIELD(21, MutableSequoiaProperties_,
         .template Serializer<TUniquePtrSerializer<>>());

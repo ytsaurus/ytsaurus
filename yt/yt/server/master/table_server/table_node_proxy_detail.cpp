@@ -2606,7 +2606,8 @@ DEFINE_YPATH_SERVICE_METHOD(TTableNodeProxy, Alter)
 
         if (table->IsDynamic()) {
             if (auto index = table->GetIndexTo()) {
-                THROW_ERROR_EXCEPTION_IF(table->IsSequoia(),
+                THROW_ERROR_EXCEPTION_IF(
+                    table->IsSequoia(),
                     "Alter of index table %v with secondary index %v is not supported at the moment in Sequoia",
                     table->GetId(),
                     index->GetId());
@@ -2622,8 +2623,9 @@ DEFINE_YPATH_SERVICE_METHOD(TTableNodeProxy, Alter)
                     index->UnfoldedColumns());
             }
 
-            for (const auto index : GetValuesSortedByKey(table->SecondaryIndices())) {
-                THROW_ERROR_EXCEPTION_IF(table->IsSequoia(),
+            for (const auto& index : GetValuesSortedByKey(table->SecondaryIndices())) {
+                THROW_ERROR_EXCEPTION_IF(
+                    table->IsSequoia(),
                     "Alter of indexed table %v with secondary index %v is not supported at the moment in Sequoia",
                     table->GetId(),
                     index->GetId());

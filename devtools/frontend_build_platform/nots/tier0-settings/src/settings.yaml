@@ -15,10 +15,12 @@ pnpm:
         PNPM_MAX_WORKERS: '4'
         RAYON_NUM_THREADS: '4'
 
-    # Registry передаётся дочерним pnpm через pnpm_config_registry.
-    # Остальные настройки берутся из сгенерированного pnpm-workspace.yaml.
+    # Эти настройки действуют и вне проектов со сгенерированным pnpm-workspace.yaml.
+    # NOTS уже выбирает pnpm: запрещаем повторное скачивание менеджера
+    # из-за devEngines.packageManager.onFail, который записывает pnpm init.
     runtimeEnvSettings:
         - registry
+        - pmOnFail
 
     # Разрешённые пользовательские настройки. Типы используются builder и CLI при чтении YAML.
     supportedCustomSettings:
@@ -27,6 +29,7 @@ pnpm:
         overrides: dependency-map
         packageExtensions: package-extensions
         patchedDependencies: patch-map
+        pnpmfile: string-list
         peerDependencyRules: peer-rules
         peersSuffixMaxLength: non-negative-integer
         supportedArchitectures: supported-architectures
@@ -43,12 +46,14 @@ pnpm:
     defaults:
         allowUnusedPatches: true
         autoInstallPeers: true
+        blockExoticSubdeps: true
         dedupePeerDependents: true
         fetchRetries: 2
         fetchRetryFactor: 2
         fetchRetryMintimeout: 30000
         fetchRetryMaxtimeout: 120000
-        ignorePnpmfile: true
+        ignorePnpmfile: false
+        pnpmfile: []
         ignoreScripts: true
         injectWorkspacePackages: true
         sharedWorkspaceLockfile: false
@@ -174,6 +179,10 @@ pnpm:
                 Автоматически устанавливать недостающие обязательные peer-зависимости.
                 https://pnpm.io/11.x/settings/peer-dependencies#autoinstallpeers
 
+            blockExoticSubdeps: |-
+                Запрещать транзитивные зависимости из Git и других нестандартных источников, включая прямые URL архивов.
+                https://pnpm.io/11.x/settings/dependency-resolution#blockexoticsubdeps
+
             dedupePeerDependents: |-
                 Объединять совместимые экземпляры пакетов после разрешения peer-зависимостей.
                 https://pnpm.io/11.x/settings/peer-dependencies#dedupepeerdependents
@@ -196,8 +205,16 @@ pnpm:
                 Максимальная пауза перед повторным запросом, в миллисекундах.
                 https://pnpm.io/11.x/settings/network#fetchretrymaxtimeout
 
+            pnpmfile: |-
+                Упорядоченный массив путей к пользовательским CJS/ESM pnpmfile относительно nots.yaml или общего конфига.
+                Выполняются после платформенного globalPnpmfile.
+                https://pnpm.io/pnpmfile#pnpmfile
+            globalPnpmfile: |-
+                Платформенный pnpmfile из tier0-settings, подготовленный в корне nm_store текущего mount.
+                https://pnpm.io/pnpmfile#globalpnpmfile
             ignorePnpmfile: |-
-                Не выполнять пользовательские pnpmfile hooks, меняющие разрешение зависимостей.
+                Платформенный и явно заданные пользовательские hooks включены.
+                Локальные pnpmfile подключаются только через массив pnpmfile.
                 https://pnpm.io/11.x/pnpmfile#ignorepnpmfile
 
             ignoreScripts: |-

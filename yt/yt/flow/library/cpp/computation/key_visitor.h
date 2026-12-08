@@ -8,9 +8,11 @@
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/public.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
+#include <yt/yt/flow/library/cpp/common/trigger_condition.h>
 #include <yt/yt/flow/library/cpp/common/visit.h>
 
 #include <yt/yt/flow/library/cpp/misc/counter.h>
+#include <yt/yt/flow/library/cpp/misc/hash_range_throttler.h>
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/key_states.h>
@@ -22,7 +24,6 @@
 #include <yt/yt/core/actions/future.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
-#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/logging/log.h>
 
@@ -42,7 +43,7 @@ struct TKeyVisitorContext
     TStreamId StreamId;
     TKeyVisitorStreamSpecPtr Spec;
     TKeyRange PartitionRange;
-    NTables::IKeyStatesPtr KeyStates;
+    TTimerTriggerCondition TimeFilterCondition;
     TJobStateManagerPtr StateManager;
     NTables::IKeyVisitorStatesPtr KeyVisitorStates;
     ITimeProviderPtr TimeProvider;
@@ -61,12 +62,6 @@ struct TDynamicKeyVisitorContext
     TDynamicKeyVisitorStreamSpecPtr DynamicSpec;
     bool Draining = false;
 };
-
-////////////////////////////////////////////////////////////////////////////////
-
-//! Per-second hash-units sweep rate that covers |span| in one |periodSeconds|,
-//! clamped so the throttler's `period * rate` stays i64-safe.
-double ComputeKeyVisitorSweepRate(double span, double periodSeconds);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -90,6 +85,9 @@ public:
     //! Updates dynamic settings: throttler rate from `period`, background fill
     //! period, draining flag.
     void Reconfigure(TDynamicKeyVisitorContextPtr dynamicContext);
+
+    //! Updates the watermark snapshot used for timestamp filtering.
+    void UpdateWatermarkState(TWatermarkStatePtr watermarkState);
 
     //! Returns up to |batchSize| ready visits drained from the internal
     //! background-filled buffer. Synchronous: never yields the calling fiber.
@@ -125,13 +123,15 @@ public:
 private:
     const TKeyVisitorContextPtr Context_;
     TDynamicKeyVisitorContextPtr DynamicContext_;
-    const NConcurrency::IReconfigurableThroughputThrottlerPtr Throttler_;
+    THashRangeThrottler Throttler_;
     const NLogging::TLogger Logger;
 
     const TKeyVisitorStorePtr Store_;
     const IStatusErrorStatePtr ScanCapStallError_;
     //! Holds the most recent background-fill failure (List/seqno).
     const IStatusErrorStatePtr BackgroundFillError_;
+
+    TWatermarkStatePtr WatermarkState_;
 
     bool UpstreamCompleted_ = false;
     //! True after a Pending range has been chosen and until its read snapshot is
@@ -143,7 +143,7 @@ private:
     //! Catch-up mode toggle. Flips to true when the schedule lag exceeds
     //! `CatchupLagThreshold` and scales the throttler by `CatchupSpeedupMultiplier`.
     //! Mutated only on transitions in DoRunBackgroundFillIteration to avoid
-    //! churning Throttler_->Reconfigure on every iteration.
+    //! churning Throttler_.Reconfigure on every iteration.
     bool InCatchup_ = false;
 
     //! One chunk of background-prefetched coverage: the sub-range that the
@@ -193,7 +193,7 @@ private:
     void RunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIterationGuarded();
-    NConcurrency::TThroughputThrottlerConfigPtr BuildThrottlerConfig() const;
+    THashRangeThrottler::TConfig BuildThrottlerConfig() const;
 };
 
 DEFINE_REFCOUNTED_TYPE(TKeyVisitor);

@@ -10,9 +10,11 @@ namespace NYT::NFlow::NWorker {
 void TJobSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("computation_spec", &TThis::ComputationSpec);
+    registrar.Parameter("extended_computation_spec", &TThis::ExtendedComputationSpec);
     registrar.Parameter("failure_handler_enabled", &TThis::FailureHandlerEnabled)
         .Default(false);
-    registrar.Parameter("extended_computation_spec", &TThis::ExtendedComputationSpec);
+    registrar.Parameter("progress_mode", &TThis::ProgressMode)
+        .Default(EProgressMode::Traverse);
 
     registrar.Parameter("job", &TThis::Job);
     registrar.Parameter("partition", &TThis::Partition);

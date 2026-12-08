@@ -202,21 +202,24 @@ class TestNotTableResult(TestQueriesYqlSimpleBase):
     @authors("mpereskokova")
     def test_not_table_result(self, query_tracker, yql_agent):
         error = "Non-table results are not supported in Query Tracker. Expected List<Struct<…>> but found \"List<List<Struct<'a':Int32,'id':Uint32>>>"
+        query = self.start_query("yql", """
+            $data = select * FROM AS_TABLE([
+                <|id: 1u, val: "a"|>,
+                <|id: 2u, val: "b"|>
+            ]);
+
+            $udf = ($key, $_) -> (
+                Just([<|id: $key, a: 1|>])
+            );
+
+            REDUCE $data
+            on id
+            using $udf(TableRow());
+        """)
+        query.track()
+        assert query.get()["result_count"] == 1
         with raises_yt_error(error):
-            self._run_simple_query("""
-                $data = select * FROM AS_TABLE([
-                    <|id: 1u, val: "a"|>,
-                    <|id: 2u, val: "b"|>
-                ]);
-
-                $udf = ($key, $_) -> (
-                    Just([<|id: $key, a: 1|>])
-                );
-
-                REDUCE $data
-                on id
-                using $udf(TableRow())
-            """)
+            query.read_result(0)
 
 
 class TestGetOperationLink(TestQueriesYqlSimpleBase):
@@ -593,6 +596,35 @@ class TestYqlAgentDynConfig(TestQueriesYqlSimpleBase, TestUpdateYqlAgentDynamicC
             },
         })
         self._test_simple_query("select * from primary.`//tmp/t`", rows)
+
+    @authors("a-romanov")
+    @pytest.mark.timeout(300)
+    def test_yql_agent_dyn_config_sql_flags(self, query_tracker, yql_agent):
+        create("table", "//tmp/t", attributes={
+            "schema": [{"name": "a", "type": "int64"}]
+        })
+        write_table("//tmp/t", [{"a": 42}])
+
+        sql = "SELECT a + 1 AS a FROM primary.`//tmp/t`"
+
+        def check_query(use_blocks, pragma=""):
+            query = self.start_query("yql", pragma + sql)
+            query.track()
+            assert query.read_result(0) == [{"a": 43}]
+            ast = query.get()["progress"]["yql_ast"]
+            assert ('\'"UseBlocks"' in ast) == use_blocks
+
+        for use_blocks in (False, True, False):
+            self._update_dyn_config(yql_agent, {
+                "gateways": {
+                    "sql_core": {
+                        "translation_flags": ["UseBlocks" if use_blocks else "DisableUseBlocks"],
+                    },
+                },
+            })
+            check_query(use_blocks)
+            override = "DisableUseBlocks" if use_blocks else "UseBlocks"
+            check_query(not use_blocks, f"PRAGMA {override};\n")
 
     @authors("lucius")
     @pytest.mark.timeout(300)
@@ -1294,6 +1326,39 @@ class TestQueriesYqlAuth(TestQueriesYqlAuthBase):
     @pytest.mark.timeout(180)
     def test_yql_agent_impersonation_allow(self, query_tracker, yql_agent):
         self._test_simple_query("select a + 1 as b from primary.`//tmp/t`;", [{"b": 43}], authenticated_user="allowed_user")
+
+
+class TestYqlQlFilterColumnOmission(TestQueriesYqlAuthBase):
+    YQL_AGENT_INITIAL_DYNAMIC_CONFIG = {
+        "gateways": {
+            "yt": {
+                "default_settings": [{"name": "_EnableQLFilter", "value": "true"}],
+            },
+        },
+    }
+
+    @authors("lucius")
+    @pytest.mark.timeout(180)
+    def test_omit_inaccessible_columns(self, query_tracker, yql_agent):
+        create("table", "//tmp/ql_filter_omission", attributes={
+            "schema": [
+                {"name": "id", "type": "int64", "required": True},
+                {"name": "hidden", "type": "int64", "required": False},
+            ],
+            "optimize_for": "scan",
+            "acl": [
+                make_ace("allow", "allowed_user", "read"),
+                make_ace("deny", "allowed_user", "read", columns="hidden"),
+            ],
+        })
+        write_table("//tmp/ql_filter_omission", [{"id": 1, "hidden": 1}])
+
+        self._test_simple_query("""
+            PRAGMA yt.UseQLFilter;
+            PRAGMA yt.OperationSpec = '{omit_inaccessible_columns=%true}';
+
+            SELECT id FROM primary.`//tmp/ql_filter_omission` WHERE hidden IS NULL;
+        """, [{"id": 1}], authenticated_user="allowed_user")
 
 
 class TestQueriesYqlWithSecrets(TestQueriesYqlAuthBase):
@@ -2505,6 +2570,32 @@ class TestsDDL(TestQueriesYqlSimpleBase):
         self._test_simple_query("drop table if exists `//tmp/tt00`;", None)
         self._test_simple_query("drop table if exists `//tmp/tt00`;", None)
         self._test_simple_query_error("select * from `//tmp/tt00`;", "does not exist")
+
+    @pytest.mark.parametrize("sort_order", ["ascending", "descending"])
+    def test_alter_preserves_sort_order(self, query_tracker, yql_agent, sort_order):
+        create("table", "//tmp/alter_sorted", attributes={
+            "schema": [{"name": "key", "type": "int64", "sort_order": sort_order}],
+        })
+        write_table("//tmp/alter_sorted", [{"key": 1}])
+        self._test_simple_query(
+            "alter table `//tmp/alter_sorted` add column extra String;",
+            None, settings={"yql_version": "2026.03"})
+        self._test_simple_query(
+            "alter table `//tmp/alter_sorted` add column another String; commit; "
+            "select key, extra from `//tmp/alter_sorted`;",
+            [{"key": 1, "extra": None}], settings={"yql_version": "2026.03"})
+        assert get("//tmp/alter_sorted/@sorted")
+        assert get("//tmp/alter_sorted/@schema")[0]["sort_order"] == sort_order
+        self._test_simple_query(
+            "select key, extra from `//tmp/alter_sorted`;", [{"key": 1, "extra": None}])
+
+    def test_alter_rejects_schemaless_table(self, query_tracker, yql_agent):
+        create("table", "//tmp/alter_schemaless")
+        write_table("//tmp/alter_schemaless", [{"key": "value"}])
+        self._test_simple_query_error(
+            "alter table `//tmp/alter_schemaless` add column extra String;",
+            "cannot be applied to tables with QB2 premapper, inferred, yamred_dsv, or non-strict schemas",
+            settings={"yql_version": "2026.03"})
 
 
 @authors("mpereskokova")

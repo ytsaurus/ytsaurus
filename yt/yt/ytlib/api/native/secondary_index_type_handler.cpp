@@ -66,7 +66,8 @@ public:
 
         auto tableType = TypeFromId(tableId);
 
-        THROW_ERROR_EXCEPTION_UNLESS(IsSequoiaId(tableId) == IsSequoiaId(indexTableId),
+        THROW_ERROR_EXCEPTION_UNLESS(
+            IsSequoiaId(tableId) == IsSequoiaId(indexTableId),
             "Cannot bind table and index table from different metadata trees (TableIsSequoia: %v, IndexTableIsSequoia: %v)",
             IsSequoiaId(tableId),
             IsSequoiaId(indexTableId));
@@ -124,8 +125,6 @@ public:
         attributes->Set("index_table_id", indexTableId);
 
         if (IsSequoiaId(tableId)) {
-            TGetNodeOptions getNodeOptions;
-
             attributes->Set("table_schema_id", tableNode->Attributes().Get<TMasterTableSchemaId>("schema_id"));
             attributes->Set("index_table_schema_id", indexTableNode->Attributes().Get<TMasterTableSchemaId>("schema_id"));
 

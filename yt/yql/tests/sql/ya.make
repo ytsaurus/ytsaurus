@@ -7,6 +7,7 @@ RECURSE(
 
 IF (NOT OPENSOURCE)
     RECURSE(
+        dq_dyntables
         sql2yql
         yt
         ytflow

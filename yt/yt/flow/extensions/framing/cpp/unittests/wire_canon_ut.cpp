@@ -101,6 +101,7 @@ TEST(TFramingWireCanonTest, EnumValuesAndMinimalFrames)
     EXPECT_EQ(static_cast<int>(EFramingFormat::Protoseq), 1);
     EXPECT_EQ(static_cast<int>(EFramingFormat::Lenval), 2);
     EXPECT_EQ(static_cast<int>(EFramingFormat::LightProtoseq), 3);
+    EXPECT_EQ(static_cast<int>(EFramingFormat::Transparent), 4);
     EXPECT_EQ(NFraming::PackToString(NFraming::EFormat::Lenval, TStringBuf("A")), TString(
         "\x01"
         "A",
@@ -216,6 +217,42 @@ TEST(TFramingWireCanonTest, UnpackedMessagesOutliveInputBuffer)
         std::fill(packed.begin(), packed.end(), '\0');
     }
     EXPECT_EQ(SerializeAll(unpacked), payloads);
+}
+
+TEST(TFramingWireCanonTest, UnframedMessagesPreservePayloadAndBoundaries)
+{
+    const std::vector<TString> payloads = {TString("a\0b\xff", 4), "second"};
+    auto messages = MakeOutputMessages(payloads);
+    EXPECT_THROW(PackBatch(messages, "data", EFramingFormat::Transparent), std::exception);
+    EXPECT_EQ(PackBatch({}, "data", EFramingFormat::Transparent), "");
+    EXPECT_EQ(PackBatch({messages[0]}, "data", EFramingFormat::Transparent), payloads[0]);
+
+    std::deque<TOutputMessageConstPtr> queue(messages.begin(), messages.end());
+    auto batches = PackBatches(queue, "data", EFramingFormat::Transparent, 1000, 1 << 20);
+    ASSERT_EQ(batches.size(), payloads.size());
+    for (int index = 0; index < std::ssize(batches); ++index) {
+        EXPECT_EQ(batches[index].first, payloads[index]);
+        EXPECT_EQ(batches[index].second, std::vector<TOutputMessageConstPtr>{messages[index]});
+        auto unpacked = UnpackBatch<TStringBuf>(batches[index].first, EFramingFormat::Transparent).ValueOrThrow();
+        ASSERT_EQ(unpacked.size(), 1u);
+        EXPECT_EQ(unpacked[0], payloads[index]);
+    }
+    EXPECT_TRUE(UnpackBatch<TStringBuf>(TStringBuf(), EFramingFormat::Transparent).ValueOrThrow().empty());
+
+    auto withEmpty = MakeOutputMessages({"", "payload", ""});
+    queue.assign(withEmpty.begin(), withEmpty.end());
+    auto nonempty = PackBatches(queue, "data", EFramingFormat::Transparent, 1000, 1 << 20);
+    ASSERT_EQ(nonempty.size(), 1u);
+    EXPECT_EQ(nonempty[0].first, "payload");
+    EXPECT_EQ(nonempty[0].second, std::vector<TOutputMessageConstPtr>{withEmpty[1]});
+}
+
+TEST(TFramingWireCanonTest, UnframedProtobufIsParsedAndInvalidDataIsRejected)
+{
+    auto payloads = MakeProtoPayloads(1);
+    auto unpacked = UnpackBatch<NProto::TExampleMessage>(payloads[0], EFramingFormat::Transparent).ValueOrThrow();
+    EXPECT_EQ(SerializeAll(unpacked), payloads);
+    EXPECT_FALSE(UnpackBatch<NProto::TExampleMessage>(TStringBuf("\xff", 1), EFramingFormat::Transparent).IsOK());
 }
 
 TEST(TFramingWireCanonTest, PackBatchesHonorsRowAndByteLimits)

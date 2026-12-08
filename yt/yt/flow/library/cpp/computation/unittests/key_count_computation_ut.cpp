@@ -125,7 +125,7 @@ public:
         ++GetActiveKeyCountProbe().load()->CommitCount;
     }
 
-    TSystemTimestamp GetInputStabilizedEventTimestamp() const override
+    TSystemTimestamp GetInputOrderingKey() const override
     {
         return ZeroSystemTimestamp;
     }
@@ -186,7 +186,7 @@ private:
         auto* probe = GetActiveKeyCountProbe().load();
         auto iteration = StartRunIteration(context);
         if (probe->Blocked) {
-            const auto limits = CheckOutputLimits(GetDynamicSpec(), GetDynamicPartitionSpec());
+            const auto limits = CheckOutputLimits(GetDynamicSpec());
             EXPECT_TRUE(limits.BlockedByController);
             EXPECT_TRUE(limits.AllowedInputStreams.empty());
             THROW_ERROR_EXCEPTION("Output is blocked");
@@ -465,9 +465,7 @@ TEST(TKeyCountComputationTest, OutputBlockedJobDoesNotObserveQueuedInput)
     harness.Spec->OutputStreamIds.insert(OutputStreamId);
     harness.Spec->StreamsDependency[OutputStreamId] = {InputStreamId};
     harness.Probe.Blocked = true;
-    harness.Dynamic->DynamicPartitionSpec->ComputationPartitionSpec->AddChild(
-        "blocked_output_streams",
-        ConvertToNode(std::vector{OutputStreamId}));
+    harness.Dynamic->DynamicPartitionSpec->BlockedOutputStreams.insert(OutputStreamId);
     const auto error = harness.Run();
     EXPECT_THAT(ToString(error), HasSubstr("Output is blocked"));
     EXPECT_TRUE(harness.Probe.ObservedKeys.empty());

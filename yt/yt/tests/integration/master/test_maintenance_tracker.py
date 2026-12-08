@@ -96,13 +96,10 @@ class TestMaintenanceTracker(YTEnvSetup):
     @authors("kvk1920")
     def test_deprecation_message(self):
         set("//sys/@config/node_tracker/forbid_maintenance_attribute_writes", True)
-        try:
-            node = ls("//sys/cluster_nodes")[0]
-            for flag in self._KIND_TO_FLAG.values():
-                with raises_yt_error("Node attribute .* is deprecated"):
-                    set(f"//sys/cluster_nodes/{node}/@{flag}", True)
-        finally:
-            set("//sys/@config/node_tracker/forbid_maintenance_attribute_writes", False)
+        node = ls("//sys/cluster_nodes")[0]
+        for flag in self._KIND_TO_FLAG.values():
+            with raises_yt_error("Node attribute .* is deprecated"):
+                set(f"//sys/cluster_nodes/{node}/@{flag}", True)
 
     @authors("kvk1920")
     def test_add_remove(self):

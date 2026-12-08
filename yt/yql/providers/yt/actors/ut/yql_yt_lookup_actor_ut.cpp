@@ -138,7 +138,7 @@ auto CreateMockYtService(const auto& lookupTable) {
 Y_UNIT_TEST(Lookup) {
     auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
     TIntrusivePtr<NKikimr::NMiniKQL::IFunctionRegistry> functionRegistry = CreateFunctionRegistry(NKikimr::NMiniKQL::IBuiltinFunctionRegistry::TPtr());
-    NKikimr::NMiniKQL::TMemoryUsageInfo memUsage("TestMemUsage");
+    NKikimr::NMiniKQL::TMemoryUsageHolder memUsage("TestMemUsage");
     NKikimr::NMiniKQL::THolderFactory holderFactory(alloc->Ref(), memUsage);
     NKikimr::NMiniKQL::TTypeEnvironment typeEnv(*alloc);
     NKikimr::NMiniKQL::TTypeBuilder typeBuilder(typeEnv);
@@ -217,7 +217,7 @@ Y_UNIT_TEST(Lookup) {
 Y_UNIT_TEST(LookupMultiMatches) {
     auto alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), false);
     TIntrusivePtr<NKikimr::NMiniKQL::IFunctionRegistry> functionRegistry = CreateFunctionRegistry(NKikimr::NMiniKQL::IBuiltinFunctionRegistry::TPtr());
-    NKikimr::NMiniKQL::TMemoryUsageInfo memUsage("TestMemUsage");
+    NKikimr::NMiniKQL::TMemoryUsageHolder memUsage("TestMemUsage");
     NKikimr::NMiniKQL::THolderFactory holderFactory(alloc->Ref(), memUsage);
     NKikimr::NMiniKQL::TTypeEnvironment typeEnv(*alloc);
     NKikimr::NMiniKQL::TTypeBuilder typeBuilder(typeEnv);

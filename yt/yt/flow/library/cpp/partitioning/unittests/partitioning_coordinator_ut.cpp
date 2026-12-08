@@ -1,11 +1,10 @@
-#include <yt/yt/flow/library/cpp/common/unittests/mock/computation_controller.h>
-
 #include <yt/yt/flow/library/cpp/partitioning/partitioning_coordinator.h>
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
 #include <yt/yt/flow/library/cpp/common/persisted_state_control.h>
 
+#include <yt/yt/flow/library/cpp/common/unittests/mock/controller.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/state.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/time_provider.h>
 
@@ -35,7 +34,7 @@ using namespace NYson;
 ////////////////////////////////////////////////////////////////////////////////
 
 class TRangeController
-    : public TComputationControllerMockBase
+    : public TControllerMockBase<IComputationController>
 {
 public:
     struct TRangeParameters
@@ -48,9 +47,23 @@ public:
         { }
     };
 
+    struct TDynamicRangeParameters
+        : public TDynamicParameters
+        , public TDynamicPartitioningSpec
+    {
+        REGISTER_YSON_STRUCT(TDynamicRangeParameters);
+
+        static void Register(TRegistrar)
+        { }
+    };
+
     TIntrusivePtr<TRangeParameters> StaticPartitioningSpec = New<TRangeParameters>();
-    TDynamicPartitioningSpecPtr PartitioningSpec = New<TDynamicPartitioningSpec>();
-    TVersion SinkTopologyVersion;
+    TIntrusivePtr<TDynamicRangeParameters> PartitioningSpec = New<TDynamicRangeParameters>();
+
+    THashMap<TPartitionId, NYTree::IMapNodePtr> BuildDynamicPartitionSpec(const std::vector<TPartitionPtr>&) const override
+    {
+        return {};
+    }
 
     TParametersPtr GetParametersBase() const override
     {
@@ -59,45 +72,7 @@ public:
 
     TDynamicParametersPtr GetDynamicParametersBase() const override
     {
-        return {};
-    }
-
-    void Init(IInitContextPtr) override
-    { }
-
-    void Sync() override
-    { }
-
-    void Commit() override
-    { }
-
-    TProcessPartitionTraverseDataResultPtr ProcessPartitionTraverseData(
-        const THashMap<TPartitionId, TNodeTraverseDataPtr>&,
-        const TNodeTraverseDataPtr&,
-        const TFlowViewPtr&) override
-    {
-        YT_ABORT();
-    }
-
-    TPartitioningTopology DescribePartitioningTopology() override
-    {
-        return {.Value = TPartitioningTopology::TRange{}};
-    }
-
-    TPartitioningDescription DescribePartitioning(const TPartitioningStatus&) override
-    {
-        return {
-            .Value = TPartitioningDescription::TRange{
-                .PartitioningSpec = StaticPartitioningSpec,
-                .DynamicPartitioningSpec = PartitioningSpec,
-                .SinkTopologyVersion = SinkTopologyVersion,
-            },
-        };
-    }
-
-    double ComputePartitionWeight(const TPartitionId&, const TFlowViewPtr&) override
-    {
-        return 1;
+        return PartitioningSpec;
     }
 
     void UpdateWatermarkState(TWatermarkStatePtr) override
@@ -105,6 +80,31 @@ public:
 };
 
 DEFINE_REFCOUNTED_TYPE(TRangeController);
+
+class TChannelCountSinkController
+    : public TControllerMockBase<ISinkController>
+{
+public:
+    std::optional<i64> Count;
+
+    std::optional<i64> GetReceiverChannelCount() override
+    {
+        return Count;
+    }
+
+    TParametersPtr GetParametersBase() const override
+    {
+        return nullptr;
+    }
+
+    TDynamicParametersPtr GetDynamicParametersBase() const override
+    {
+        return nullptr;
+    }
+
+    void UpdateWatermarkState(TWatermarkStatePtr) override
+    { }
+};
 
 class TPartitioningTransactionTest
     : public ::testing::Test
@@ -115,6 +115,7 @@ protected:
     TInstant Now_ = TInstant::Seconds(1'789'400'000);
     TStateManagerMockPtr Storage_ = New<TStateManagerMock>();
     TIntrusivePtr<TRangeController> Controller_ = New<TRangeController>();
+    TIntrusivePtr<TChannelCountSinkController> Sink_ = New<TChannelCountSinkController>();
     TPipelineSpecPtr Spec_ = New<TPipelineSpec>();
     TFlowViewPtr FlowView_ = New<TFlowView>();
     NProfiling::TSolomonRegistryPtr Registry_ = New<NProfiling::TSolomonRegistry>();
@@ -194,8 +195,11 @@ protected:
         Coordinator_.Reset();
         Coordinator_ = New<TPartitioningCoordinator>(
             THashMap<TComputationId, IComputationControllerPtr>{{ComputationId_, Controller_}},
+            THashMap<TComputationId, TComputationConnectorControllers>{{ComputationId_, {.Sinks = {{"sink", Sink_}}}}},
             Spec_,
             Storage_->CreateContext(),
+            THashMap<TComputationId, TYsonString>{},
+            TestVersionProvider(),
             NLogging::TLogger("test"),
             NLogging::TLogger("test"),
             NProfiling::TProfiler(Registry_, "/partitioning"));
@@ -781,6 +785,162 @@ TEST_F(TPartitioningTransactionTest, KeyCountOrdinaryFailureDoesNotRepartition)
     EXPECT_EQ(partition->UpperKey, MaxKey());
 }
 
+class TResourceBalancingPartitioningTest
+    : public TPartitioningTransactionTest
+    , public ::testing::WithParamInterface<bool>
+{
+protected:
+    void SetUp() override
+    {
+        TPartitioningTransactionTest::SetUp();
+        auto jobManager = FlowView_->State->ExecutionSpec->DynamicPipelineSpec->GetValue()->JobManager;
+        jobManager->BalancerType = EJobBalancerType::ResourceQueue;
+        jobManager->Partitioning->EnableThroughputAutoscaler = GetParam();
+        auto& spec = Controller_->PartitioningSpec;
+        spec->MaxPartitionCount = 256;
+        spec->PartitionCountDoubleDelay = TDuration::Zero();
+        spec->PartitionCountHalfDelay = TDuration::Zero();
+        spec->DesiredAveragePartitionCpuLoad = 0;
+        spec->DesiredAveragePartitionMemoryUsed = 0;
+        spec->DesiredAveragePartitionMessagesPerSecond = 0;
+        spec->DesiredAveragePartitionBytesPerSecond = 0;
+        spec->DesiredAveragePartitionTimerCount = 0;
+        auto worker = New<TWorker>();
+        FlowView_->State->Workers.emplace("worker", worker);
+        FlowView_->State->StartMutation();
+        auto job = CloneYsonStruct(FlowView_->State->ExecutionSpec->Layout->Jobs.begin()->second);
+        job->WorkerAddress = "worker";
+        job->WorkerIncarnationId = worker->IncarnationId;
+        FlowView_->State->ExecutionSpec->Layout->UpdateJob(job);
+        FlowView_->State->CommitMutation();
+    }
+
+    int RunAndCountPartitions()
+    {
+        Now_ += TDuration::Hours(1);
+        Coordinator_->BeginIteration(FlowView_);
+        RunPass();
+        Coordinator_->Commit();
+        int count = 0;
+        for (const auto& [_, partition] : FlowView_->State->ExecutionSpec->Layout->Partitions) {
+            count += partition->State == EPartitionState::Executing;
+        }
+
+        return count;
+    }
+};
+
+TEST_P(TResourceBalancingPartitioningTest, DefaultProposal)
+{
+    EXPECT_EQ(RunAndCountPartitions(), 20);
+}
+
+TEST_P(TResourceBalancingPartitioningTest, MultipleOccupiedWorkers)
+{
+    const auto& layout = FlowView_->State->ExecutionSpec->Layout;
+    auto first = CloneYsonStruct(layout->Partitions.begin()->second);
+    auto second = CloneYsonStruct(first);
+    first->UpperKey = MakeKey(ui64(1) << 63);
+    second->LowerKey = first->UpperKey;
+    second->PartitionId = TPartitionId(TGuid::Create());
+    second->CurrentJobId.reset();
+    second->StateTimestamp = Now_;
+    auto worker = New<TWorker>();
+    FlowView_->State->Workers.emplace("second-worker", worker);
+    auto job = New<TJob>();
+    job->JobId = TJobId(TGuid::Create());
+    job->PartitionId = second->PartitionId;
+    job->WorkerAddress = "second-worker";
+    job->WorkerIncarnationId = worker->IncarnationId;
+    FlowView_->State->StartMutation();
+    layout->Partitions.insert_or_assign(first->PartitionId, first);
+    layout->CreatePartition(second);
+    layout->CreateJob(job);
+    FlowView_->State->CommitMutation();
+    auto status = New<TPartitionJobStatus>();
+    status->CurrentJobId = job->JobId;
+    status->CurrentJobStatus = CloneYsonStruct(Job_);
+    status->CurrentJobStatus->JobId = job->JobId;
+    FlowView_->Feedback->PartitionJobStatuses[second->PartitionId] = status;
+
+    EXPECT_EQ(RunAndCountPartitions(), 40);
+}
+
+TEST_P(TResourceBalancingPartitioningTest, ConfiguredProposal)
+{
+    Controller_->PartitioningSpec->ResourceBalancingPartitionsPerWorker = 32;
+    EXPECT_EQ(RunAndCountPartitions(), 32);
+}
+
+TEST_P(TResourceBalancingPartitioningTest, DisabledCriterion)
+{
+    Controller_->PartitioningSpec->ResourceBalancingPartitionsPerWorker = 0;
+    EXPECT_EQ(RunAndCountPartitions(), 1);
+}
+
+TEST_P(TResourceBalancingPartitioningTest, LargerResourceProposalWins)
+{
+    Controller_->PartitioningSpec->DesiredAveragePartitionCpuLoad = 0.01;
+    Job_->PerformanceMetrics->CpuUsage10m = 1;
+    EXPECT_EQ(RunAndCountPartitions(), 100);
+}
+
+TEST_P(TResourceBalancingPartitioningTest, MaximumCount)
+{
+    Controller_->PartitioningSpec->MaxPartitionCount = 4;
+    EXPECT_EQ(RunAndCountPartitions(), 4);
+}
+
+TEST_P(TResourceBalancingPartitioningTest, ExplicitCount)
+{
+    Controller_->PartitioningSpec->DesiredPartitionCount = 3;
+    EXPECT_EQ(RunAndCountPartitions(), 3);
+}
+
+TEST_P(TResourceBalancingPartitioningTest, MissingWorker)
+{
+    FlowView_->State->Workers.clear();
+    EXPECT_EQ(RunAndCountPartitions(), 1);
+}
+
+TEST_P(TResourceBalancingPartitioningTest, GroupOverrideEnablesCriterion)
+{
+    auto jobManager = FlowView_->State->ExecutionSpec->DynamicPipelineSpec->GetValue()->JobManager;
+    jobManager->BalancerType = EJobBalancerType::Greedy;
+    auto group = New<TDynamicJobManagerGroupSpec>();
+    group->BalancerType = EJobBalancerType::ResourceQueue;
+    jobManager->WorkerGroupOverride[GetOrCrash(Spec_->Computations, ComputationId_)->WorkerGroup] = group;
+    EXPECT_EQ(RunAndCountPartitions(), 20);
+}
+
+TEST_P(TResourceBalancingPartitioningTest, GroupOverrideDisablesCriterion)
+{
+    auto jobManager = FlowView_->State->ExecutionSpec->DynamicPipelineSpec->GetValue()->JobManager;
+    auto group = New<TDynamicJobManagerGroupSpec>();
+    group->BalancerType = EJobBalancerType::CpuAware;
+    jobManager->WorkerGroupOverride[GetOrCrash(Spec_->Computations, ComputationId_)->WorkerGroup] = group;
+    EXPECT_EQ(RunAndCountPartitions(), 1);
+}
+
+TEST_P(TResourceBalancingPartitioningTest, PreservesGrowthDelay)
+{
+    Controller_->PartitioningSpec->PartitionCountDoubleDelay = TDuration::Days(1);
+    EXPECT_EQ(RunAndCountPartitions(), 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(BothAutoscalers, TResourceBalancingPartitioningTest, ::testing::Bool());
+
+TEST(TResourceBalancingSpecTest, RejectsNegativeMultiplier)
+{
+    EXPECT_THROW(
+        ConvertTo<TDynamicPartitioningSpecPtr>(TYsonStringBuf("{resource_balancing_partitions_per_worker=-1;}")),
+        std::exception);
+    EXPECT_EQ(
+        ConvertTo<TDynamicPartitioningSpecPtr>(TYsonStringBuf("{resource_balancing_partitions_per_worker=0;}"))
+            ->ResourceBalancingPartitionsPerWorker,
+        0);
+}
+
 class TPivotRebalanceTest
     : public TPartitioningTransactionTest
 {
@@ -802,6 +962,26 @@ protected:
         RunIteration();
         ASSERT_EQ(GetPartitions().size(), 2u);
         ASSERT_EQ(GetBoundary(), MakeKey(ui64(50)));
+    }
+
+    void EnableResourceBalancing(int partitionsPerWorker)
+    {
+        FlowView_->State->ExecutionSpec->DynamicPipelineSpec->GetValue()->JobManager->BalancerType = EJobBalancerType::ResourceQueue;
+        auto& spec = Controller_->PartitioningSpec;
+        spec->DesiredPartitionCount.reset();
+        spec->ResourceBalancingPartitionsPerWorker = partitionsPerWorker;
+        auto worker = New<TWorker>();
+        FlowView_->State->Workers.emplace("worker", worker);
+        FlowView_->State->StartMutation();
+        for (const auto& partition : GetPartitions()) {
+            auto job = New<TJob>();
+            job->JobId = TJobId(TGuid::Create());
+            job->PartitionId = partition->PartitionId;
+            job->WorkerAddress = "worker";
+            job->WorkerIncarnationId = worker->IncarnationId;
+            FlowView_->State->ExecutionSpec->Layout->CreateJob(job);
+        }
+        FlowView_->State->CommitMutation();
     }
 
     std::vector<TPartitionPtr> GetPartitions() const
@@ -852,6 +1032,27 @@ protected:
         Coordinator_->Commit();
     }
 };
+
+TEST_F(TPivotRebalanceTest, ResourceBalancingGrowthUsesRates)
+{
+    EnableResourceBalancing(/*partitionsPerWorker*/ 3);
+    SetFeedback(/*lowCpu*/ 0.01, /*highCpu*/ 0.09, /*lowPivot*/ 25, /*highPivot*/ 75);
+    RunIteration();
+    const auto partitions = GetPartitions();
+    ASSERT_EQ(partitions.size(), 3u);
+    EXPECT_EQ(*partitions[0]->UpperKey, MakeKey(ui64(25)));
+    EXPECT_EQ(*partitions[1]->UpperKey, MakeKey(ui64(50)));
+}
+
+TEST_F(TPivotRebalanceTest, ResourceBalancingKeepsDownscaleReserve)
+{
+    EnableResourceBalancing(/*partitionsPerWorker*/ 1);
+    SetFeedback(/*lowCpu*/ 0, /*highCpu*/ 0, /*lowPivot*/ 25, /*highPivot*/ 75);
+    GetFeedback(0)->InputMetrics->Global.MessagesPerSecond = 1;
+    GetFeedback(1)->InputMetrics->Global.MessagesPerSecond = 1;
+    RunIteration();
+    EXPECT_EQ(GetPartitions().size(), 2u);
+}
 
 TEST_F(TPivotRebalanceTest, MovesBoundaryRepeatedlyWithFixedCount)
 {
@@ -1289,11 +1490,11 @@ TEST_F(TPartitioningTransactionTest, ManualPartitionCountRemovesThroughputTeleme
 
 TEST_F(TPartitioningTransactionTest, RepartitionCounterSurvivesCollectionAndCountsOnlyCommits)
 {
-    Controller_->SinkTopologyVersion = TVersion(42);
+    Sink_->Count = 1;
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
     Coordinator_->Commit();
-    Controller_->SinkTopologyVersion = TVersion(43);
+    Sink_->Count = 2;
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
     Registry_->Collect();
@@ -1388,17 +1589,18 @@ TEST_F(TPartitioningTransactionTest, RepeatedPassCannotReplaceRollbackBoundary)
 
 TEST_F(TPartitioningTransactionTest, RollbackPreservesExistingSinkTopologyBoundary)
 {
-    Controller_->SinkTopologyVersion = TVersion(42);
+    Sink_->Count = 1;
     Coordinator_->BeginIteration(FlowView_);
     RunPass();
-    EXPECT_EQ(ReadState()->LastAppliedSinkTopologyVersion, TVersion(42));
+    const auto applied = ReadState()->LastAppliedSinkTopologyVersion;
+    ASSERT_TRUE(applied);
 
     Coordinator_->BeginIteration(FlowView_);
     EXPECT_FALSE(ReadState()->LastAppliedSinkTopologyVersion);
     RunPass();
     Coordinator_->Commit();
     Coordinator_->BeginIteration(FlowView_);
-    EXPECT_EQ(ReadState()->LastAppliedSinkTopologyVersion, TVersion(42));
+    EXPECT_EQ(ReadState()->LastAppliedSinkTopologyVersion, applied);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

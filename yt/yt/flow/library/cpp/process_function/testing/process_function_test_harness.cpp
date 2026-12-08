@@ -1,5 +1,9 @@
 #include "process_function_test_harness.h"
 
+#include <yt/yt/flow/library/cpp/process_function/host/computation_runtime_context.h>
+
+#include <yt/yt/core/misc/finally.h>
+
 #include <util/generic/hash_set.h>
 
 namespace NYT::NFlow::NTesting {
@@ -45,8 +49,13 @@ TProcessFunctionTestHarness::TProcessFunctionTestHarness(
     // Recover the sync phase by cross-cast: the function is constructed directly, not via the registry.
     , SyncFunction_(dynamic_cast<ISyncProcessFunction*>(Function_.Get()))
     , Context_(std::move(context))
+    , OutputSystemTimestamp_(GetConfiguredTestOutputSystemTimestamp(Context_))
     , Output_(New<TRecordingOutputCollector>())
-{ }
+{
+    if (auto* context = dynamic_cast<TComputationRuntimeContext*>(Context_.Get())) {
+        context->SetOutputSystemTimestampProvider({});
+    }
+}
 
 TProcessFunctionTestHarness::TProcessFunctionTestHarness(
     TTestStateEnvironment& env,
@@ -78,7 +87,20 @@ void TProcessFunctionTestHarness::RunEpoch(const IInputContextPtr& input)
     for (const auto& task : completedTasks) {
         task->Processor->ResultHandler(task, Output_->SetParents({}, {task->RootTimer}, {}));
     }
-    Batch_->Process(input, Output_->SetParents(input->GetMessages(), input->GetTimers(), input->GetVisits()), Context_);
+    {
+        auto* context = dynamic_cast<TComputationRuntimeContext*>(Context_.Get());
+        if (context && OutputSystemTimestamp_) {
+            context->SetOutputSystemTimestampProvider(*OutputSystemTimestamp_);
+        }
+
+        auto resetTimestamp = Finally([context] {
+            if (context) {
+                context->SetOutputSystemTimestampProvider({});
+            }
+        });
+        Batch_->Process(input, Output_->SetParents(input->GetMessages(), input->GetTimers(), input->GetVisits()), Context_);
+    }
+
     ValidateHeldRootTimersHaveNoOutputs(*Output_);
 
     Env_.CommitEpoch([&] (const IRetryableTransactionPtr& transaction) {

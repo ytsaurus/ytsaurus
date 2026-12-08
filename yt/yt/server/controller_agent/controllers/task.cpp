@@ -575,10 +575,14 @@ NScheduler::TAllocationStartDescriptor TTask::CreateAllocationStartDescriptor(
             }
 
             if (auto diskRequest = volume->DiskRequest->TryGetConcrete<NExecNode::EVolumeType::LocalDisk>()) {
-                attributes.DiskRequest.MediumIndex = diskRequest->MediumIndex;
-                attributes.DiskRequest.DiskSpace = attributes.DiskRequest.DiskSpace.value_or(0) + diskRequest->DiskSpace;
+                if (diskRequest->MediumIndex) {
+                    attributes.DiskRequest.MediumIndex = diskRequest->MediumIndex;
+                }
+                attributes.DiskRequest.DiskSpace =
+                    attributes.DiskRequest.DiskSpace.value_or(0) + diskRequest->DiskSpace;
                 if (diskRequest->InodeCount) {
-                    attributes.DiskRequest.InodeCount = attributes.DiskRequest.InodeCount.value_or(0) + *diskRequest->InodeCount;
+                    attributes.DiskRequest.InodeCount =
+                        attributes.DiskRequest.InodeCount.value_or(0) + *diskRequest->InodeCount;
                 }
             } else if (volume->DiskRequest->GetType() == NExecNode::EVolumeType::Nbd) {
                 // NBD uses no local disk; keep exec node from falling back to MinRequiredDiskSpace.
@@ -2543,6 +2547,8 @@ std::vector<TChunkStripePtr> TTask::BuildChunkStripes(
 
     i64 currentTableRowIndex = 0;
     for (int index = 0; index < chunkSpecs->size(); ++index) {
+        YT_VERIFY(!chunkSpecs->Get(index).has_lower_limit());
+        YT_VERIFY(!chunkSpecs->Get(index).has_upper_limit());
         auto inputChunk = New<TInputChunk>(std::move(*chunkSpecs->Mutable(index)));
         // NB(max42): Having correct table row indices on intermediate data is important for
         // some chunk pools. This affects the correctness of sort operation with sorted

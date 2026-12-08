@@ -252,7 +252,7 @@ private:
             if (!block) {
                 continue;
             }
-            auto rowRange = ToRowRange(block, dataTypes, columnIndexToId, ConversionSettings_);
+            auto rowRange = ToRowRange({block}, dataTypes, columnIndexToId, ConversionSettings_);
             auto capturedRows = rowBuffer->CaptureRows(rowRange);
             rowset.insert(rowset.end(), capturedRows.begin(), capturedRows.end());
         }
@@ -314,6 +314,9 @@ private:
             settings[DB::Setting::implicit_select]);
         if (!parseRes.second) {
             THROW_ERROR_EXCEPTION("Cannot parse and execute query part %Qv", parseRes.first);
+        }
+        if (queries.empty()) {
+            THROW_ERROR_EXCEPTION("Query is empty");
         }
 
         return queries;

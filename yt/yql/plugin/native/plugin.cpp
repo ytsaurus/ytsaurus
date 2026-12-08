@@ -50,7 +50,7 @@
 #include <contrib/ydb/library/yql/dq/comp_nodes/yql_common_dq_factory.h>
 #include <contrib/ydb/library/yql/dq/opt/dq_opt_join_cbo_factory.h>
 #include <yql/essentials/core/facade/yql_facade.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
@@ -266,7 +266,7 @@ public:
         const NYT::TNode& item,
         const TVector<TString>& columns) override
     {
-        TMemoryUsageInfo memInfo("DqResOrPull");
+        TMemoryUsageHolder memInfo("DqResOrPull");
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo, state->FunctionRegistry);
         TTypeEnvironment env(alloc);
@@ -644,6 +644,9 @@ public:
         }
         sqlSettings.SyntaxVersion = 1;
         sqlSettings.V0Behavior = NSQLTranslation::EV0Behavior::Disable;
+        for (const auto& flag : dynamicConfig->GatewaysConfig.GetSqlCore().GetTranslationFlags()) {
+            sqlSettings.Flags.insert(flag);
+        }
 
         if (!program->ParseSql(sqlSettings)) {
             return TClustersResult{
@@ -1390,6 +1393,7 @@ private:
         }
 
         NYql::NProto::TDqConfig dqConfig;
+        dqConfig.SetHost("localhost");
         dqConfig.SetPort(DqManagerConfig_->GrpcPort);
         dqConfig.SetOpenSessionTimeoutMs(TDuration::Minutes(60).MilliSeconds());
         dqConfig.SetRequestTimeoutMs(TDuration::Max().MilliSeconds());
@@ -1585,6 +1589,9 @@ private:
         }
         sqlSettings.SyntaxVersion = 1;
         sqlSettings.V0Behavior = NSQLTranslation::EV0Behavior::Disable;
+        for (const auto& flag : dynamicConfig->GatewaysConfig.GetSqlCore().GetTranslationFlags()) {
+            sqlSettings.Flags.insert(flag);
+        }
 
         return {program, sqlSettings};
     }

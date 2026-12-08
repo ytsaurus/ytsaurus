@@ -4,7 +4,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
     authenticator.cpp
-    computation_controller.cpp
+    controller.cpp
     resource.cpp
     source_context.cpp
     state.cpp

@@ -32,7 +32,8 @@ using TCategoryPoolPair = std::pair<EMemoryCategory, std::optional<TPoolTag>>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-constexpr int ReferenceAddressMapShardCount = 8192;
+constexpr int ReferenceAddressMapShardCountLog = 13;
+constexpr int ReferenceAddressMapShardCount = 1 << ReferenceAddressMapShardCountLog;
 constexpr int ReferenceAddressExpectedAlignmentLog = 4;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -150,7 +151,7 @@ private:
     const TLogger Logger;
     const TProfiler Profiler_;
 
-    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TPaddedSpinLock, SpinLock_);
 
     bool CheckPerCategoryLimitOvercommit_ = false;
 
@@ -195,7 +196,8 @@ private:
 
     using TReferenceKey = std::pair<uintptr_t, size_t>;
 
-    struct TReferenceAddressMapShard
+    // Aligned to a cache line to avoid false sharing between adjacent shards.
+    struct alignas(CacheLineSize) TReferenceAddressMapShard
     {
         THashMap<TReferenceKey, TState> Map;
         YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock);
@@ -914,7 +916,10 @@ TNodeMemoryTracker::TReferenceKey TNodeMemoryTracker::GetReferenceKey(TRef ref)
 
 TNodeMemoryTracker::TReferenceAddressMapShard& TNodeMemoryTracker::GetReferenceAddressMapShard(TReferenceKey key)
 {
-    return ReferenceAddressToState_[(key.first >> ReferenceAddressExpectedAlignmentLog) % ReferenceAddressMapShardCount];
+    // Fibonacci hashing. Sharding by raw address bits is prone to severe skew,
+    // since heap allocations are aligned to 16/32/64/...-byte boundaries.
+    auto hashedKey = (key.first >> ReferenceAddressExpectedAlignmentLog) * 0x9E3779B97F4A7C15ULL;
+    return ReferenceAddressToState_[hashedKey >> (64 - ReferenceAddressMapShardCountLog)];
 }
 
 TSharedRef TNodeMemoryTracker::Track(

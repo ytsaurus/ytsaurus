@@ -34,7 +34,8 @@ public:
         IInvokerPtr invoker,
         const NLogging::TLogger& logger,
         const IStatusProfilerPtr statusProfiler,
-        TYdbStateAccess<TYdbTopologySnapshot> stateAccess);
+        TYdbStateAccess<TYdbTopologySnapshot> stateAccess,
+        TGetSourceGroupProfiler getGroupProfiler = {});
 
     void Init(IInitContextPtr initContext);
     void Sync();
@@ -50,15 +51,11 @@ public:
     const std::string& GetDatabase() const;
     const std::string& GetTopic() const;
 
-    //! Remembers which endpoints are already known to be unavailable and stops publishing their errors:
-    //! their failures are noise rather than news. Endpoints discovered later are muted on creation.
-    void SetUnavailableEndpoints(THashSet<std::string> endpoints);
-
 private:
     void TryUpdateClusters();
     //! The count every cluster that reported one agrees on, or null if none did or they disagree.
     static std::optional<i64> GetBorrowablePartitionCount(const TYdbTopologySnapshot& state);
-    //! The per-endpoint leaf, created on first use under a node muted by #SetUnavailableEndpoints.
+    //! Per-endpoint discovery diagnostics.
     const IStatusErrorStatePtr& GetClusterErrorState(const std::string& endpoint);
     //! Applies |mutator| to the cluster of |endpoint| in the current state, creating the cluster if needed.
     bool MutateCluster(const std::string& endpoint, const std::function<bool(TYdbClusterSnapshot*)>& mutator);
@@ -84,7 +81,7 @@ private:
     };
 
     THashMap<std::string, TClusterStatus> ClusterStatuses_;
-    THashSet<std::string> UnavailableEndpoints_;
+    const TGetSourceGroupProfiler GetGroupProfiler_;
     // Filled in by discovery and read by the connectors; both run on |Invoker_|, which must be
     // serialized — this map is otherwise unsynchronized.
     THashMap<std::string, std::shared_ptr<NYdb::NTopic::TTopicClient>> TopicClients_;

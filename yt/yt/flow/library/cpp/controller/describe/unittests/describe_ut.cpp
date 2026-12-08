@@ -507,10 +507,14 @@ std::optional<TPartitionId> StripJobOfSomePartition(const TFlowViewPtr& flowView
         if (partition->ComputationId != computationId || !partition->CurrentJobId.has_value()) {
             continue;
         }
+        // The binding refers into the record set; copy before the mutation
+        // below invalidates references (the CoW tree contract).
+        auto strippedPartitionId = partitionId;
+        auto jobId = *partition->CurrentJobId;
         flowView->State->StartMutation();
-        layout->RemoveJob(*partition->CurrentJobId, EJobFinishReason::Rebalanced);
+        layout->RemoveJob(jobId, EJobFinishReason::Rebalanced);
         flowView->State->CommitMutation();
-        return partitionId;
+        return strippedPartitionId;
     }
     return std::nullopt;
 }
@@ -844,6 +848,7 @@ TEST_W(TDescribeTest, DescribePipeline)
     auto statusDescription = DescribePipeline({.FlowView = FlowView, .Logger = TLogger("test"), .StatusOnly = true});
     ui64 messagesSize = statusDescription.Messages.size();
     EXPECT_GE(messagesSize, 1u);
+    EXPECT_FALSE(statusDescription.Partial);
 
     // Helper function to check if any message contains the expected text.
     auto containsText = [] (const std::vector<TMessage>& messages, const TString& text) {
@@ -1419,6 +1424,8 @@ TEST_W(TDescribeTest, DescribePipelineNoFlowView)
     EXPECT_EQ(statusDescription.Authentication, authentication);
     EXPECT_EQ(statusDescription.WorkerCount, 0);
     EXPECT_FALSE(statusDescription.CurrentResourceUsage);
+    EXPECT_EQ(statusDescription.ControllerBuildInfo, GetFlowCoreBuildInfo());
+    EXPECT_TRUE(statusDescription.Partial);
 
     EXPECT_THROW(DescribePipeline({.FlowView = nullptr, .Logger = TLogger("test")}), TErrorException);
 }
@@ -2748,6 +2755,7 @@ TEST_W(TDescribeTest, DescribePipelineShowsControllerCommitInfo)
 TEST_W(TDescribeTest, DescribePipelineUsesProvidedControllerBuildInfo)
 {
     Prepare();
+    FlowView->State->ExecutionSpec->FlowCoreTarget->TrySetValue(TFlowCoreTarget(std::string("abc123 (commit hash)")), TestVersionProvider());
 
     auto buildInfo = New<TFlowCoreBuildInfo>();
     buildInfo->Author = "ui-test-user";
@@ -2755,18 +2763,47 @@ TEST_W(TDescribeTest, DescribePipelineUsesProvidedControllerBuildInfo)
     buildInfo->BuildHost = "localhost";
     buildInfo->BuildTimestamp = 1'000'000;
 
+    auto nodeInfo = New<TNodeInfo>();
+    nodeInfo->Name = "controller.example.net";
+    nodeInfo->RpcAddress = "[::1]:9013";
+    nodeInfo->FlowCoreVersion = GetBinaryChecksum();
+    nodeInfo->CertificatePem = "pem";
+    nodeInfo->CertificateSha256 = "sha256";
+
+    auto deployInfo = New<TDeployInfo>();
+    deployInfo->Type = EDeployType::Vanilla;
+    deployInfo->Vanilla = New<TVanillaDeployInfo>();
+    deployInfo->Vanilla->OperationId = "1-2-3-4";
+
     auto description = DescribePipeline({
         .FlowView = FlowView,
         .Logger = TLogger("test"),
         .StatusOnly = true,
         .ControllerFlowCoreVersion = GetBinaryChecksum(),
         .ControllerBuildInfo = buildInfo,
+        .ControllerNodeInfo = nodeInfo,
+        .DeployInfo = deployInfo,
     });
 
     EXPECT_TRUE(MessagesContain(description.Messages, "* Author: `ui-test-user`"));
     EXPECT_TRUE(MessagesContain(description.Messages, "ui-test-branch"));
     EXPECT_TRUE(MessagesContain(description.Messages, "* Built on: `localhost`"));
     EXPECT_TRUE(MessagesContain(description.Messages, "* Built at: `1970-01-12T13:46:40Z`"));
+
+    EXPECT_EQ(description.FlowCoreTarget.Underlying(), "abc123 (commit hash)");
+    ASSERT_TRUE(description.ControllerBuildInfo);
+    EXPECT_EQ(*description.ControllerBuildInfo, *buildInfo);
+
+    ASSERT_TRUE(description.ControllerNodeInfo);
+    EXPECT_EQ(description.ControllerNodeInfo->Name, "controller.example.net");
+    EXPECT_EQ(description.ControllerNodeInfo->RpcAddress, "[::1]:9013");
+    EXPECT_EQ(description.ControllerNodeInfo->FlowCoreVersion, GetBinaryChecksum());
+    EXPECT_FALSE(description.ControllerNodeInfo->CertificatePem);
+    EXPECT_EQ(description.ControllerNodeInfo->CertificateSha256, "sha256");
+    // The caller's node info is left intact.
+    EXPECT_EQ(nodeInfo->CertificatePem, "pem");
+
+    EXPECT_EQ(description.DeployInfo, deployInfo);
 }
 
 TEST_W(TDescribeTest, DescribePipelineShowsFlowCoreRevision)
@@ -2789,7 +2826,7 @@ TEST_W(TDescribeTest, DescribePipelineShowsFlowCoreRevision)
     auto expectedMarkdown = [] (int revision) {
         auto revisionLink = NInternalUrls::VcsRevisionUrlPrefix.empty()
             ? Format("`r%v`", revision)
-            : Format("[r%v](https://a.yandex-team.ru/arcadia?rev=r%v)", revision, revision);
+            : Format("[r%v](https://a.yandex-team.ru/arcadia/commit/r%v)", revision, revision);
         return revisionLink + " -- the base trunk revision of the FlowCore library, excluding commits from the user's branch.";
     };
 

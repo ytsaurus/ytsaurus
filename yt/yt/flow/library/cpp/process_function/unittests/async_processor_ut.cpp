@@ -65,9 +65,12 @@ public:
     std::vector<i64> Values;
     std::vector<TWatermarkStatePtr> WatermarkStates;
     std::vector<IOutputCollectorPtr> Outputs;
+    IComputationTracerPtr InitTracer;
 
     void Init(const IRuntimeInitContextPtr& initContext) override
     {
+        InitTracer = initContext->GetComputationTracer();
+        EXPECT_EQ(InitTracer, initContext->WithPrefix("child")->GetComputationTracer());
         initContext->InitAsyncProcessor(
             Processor_,
             "probe",
@@ -91,6 +94,7 @@ private:
         Values.push_back(result->Value);
         WatermarkStates.push_back(context->GetEpochWatermarkState());
         Outputs.push_back(output);
+        EXPECT_EQ(InitTracer, context->GetComputationTracer());
     }
 };
 
@@ -241,6 +245,7 @@ public:
     using TProcessFunctionComputation::ApplyPendingStates;
     using TProcessFunctionComputation::Function_;
     using TProcessFunctionComputation::TProcessFunctionComputation;
+    using TProcessFunctionComputation::Tracer_;
 };
 
 TComputationSpecPtr MakeSpec(TStringBuf computationClassName)
@@ -284,6 +289,8 @@ TEST(TProcessFunctionAsyncProcessorTest, ResultHandlerGetsContextOfCurrentEpoch)
             computation->DoInit(environment.GetStateManager()->CreateContext(/*prefix*/ {}, manager));
             function = DynamicPointerCast<TAsyncProbeFunction>(computation->Function_);
             ASSERT_TRUE(function);
+            ASSERT_TRUE(computation->Tracer_);
+            EXPECT_EQ(computation->Tracer_, function->InitTracer);
             for (i64 value : {1, 2}) {
                 watermarkStates.push_back(New<TWatermarkState>());
                 computation->UpdateWatermarkState(watermarkStates.back());

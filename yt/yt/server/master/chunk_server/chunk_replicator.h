@@ -209,7 +209,7 @@ private:
     //! In each queue, a single chunk may only appear once.
     // NB: Queues are not modified when a replicator shard is disabled, so one should
     // take care of such a chunks.
-    std::vector<std::array<TChunkRepairQueue, MaxMediumCount>> ChunkRepairQueues_;
+    std::vector<TMediumMap<TChunkRepairQueue>> ChunkRepairQueues_;
     std::vector<NServer::TDecayingMaxMinBalancer<int, double>> ChunkRepairQueueBalancers_;
 
     NConcurrency::TPeriodicExecutorPtr EnabledCheckExecutor_;
@@ -305,7 +305,7 @@ private:
     const std::unique_ptr<TChunkScanner>& GetChunkRequisitionUpdateScanner(TChunk* chunk) const;
 
     TChunkRepairQueue& ChunkRepairQueue(int mediumIndex, int priority);
-    std::array<TChunkRepairQueue, MaxMediumCount>& ChunkRepairQueues(int priority);
+    TMediumMap<TChunkRepairQueue>& ChunkRepairQueues(int priority);
     NServer::TDecayingMaxMinBalancer<int, double>& ChunkRepairQueueBalancer(int priority);
 
     void RemoveFromChunkReplicationQueues(

@@ -1,6 +1,7 @@
 #include "chaos_cache_part_bootstrap.h"
 
 #include "config.h"
+#include "dynamic_config_manager.h"
 #include "part_bootstrap_detail.h"
 #include "private.h"
 
@@ -10,6 +11,8 @@
 
 #include <yt/yt/ytlib/api/native/connection.h>
 #include <yt/yt/ytlib/api/native/client.h>
+
+#include <yt/yt/ytlib/chaos_client/config.h>
 
 #include <yt/yt/core/concurrency/thread_pool.h>
 
@@ -50,16 +53,29 @@ public:
             client,
             ChaosCache_,
             GetNativeAuthenticator(),
+            MasterCacheProfiler().WithPrefix("/chaos_cache"),
             MasterCacheLogger());
 
         GetRpcServer()->RegisterService(ChaosCacheService_);
+
+        GetDynamicConfigManger()->SubscribeBeforeConfigChanged(
+            BIND_NO_PROPAGATE(&TChaosCachePartBootstrap::OnDynamicConfigChanged, Unretained(this)));
     }
 
 private:
     const NConcurrency::IThreadPoolPtr WorkerPool_;
 
     TChaosCachePtr ChaosCache_;
-    NRpc::IServicePtr ChaosCacheService_;
+    IChaosCacheServicePtr ChaosCacheService_;
+
+    void OnDynamicConfigChanged(
+        const TMasterCacheDynamicConfigPtr& /*oldConfig*/,
+        const TMasterCacheDynamicConfigPtr& newConfig)
+    {
+        ChaosCacheService_->Reconfigure(
+            GetConfig()->ChaosCache->ChaosLeasePingsBatcher->ApplyDynamic(
+                newConfig->ChaosCache->ChaosLeasePingsBatcher));
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////

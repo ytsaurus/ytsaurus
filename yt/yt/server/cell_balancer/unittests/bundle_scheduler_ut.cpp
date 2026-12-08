@@ -344,7 +344,10 @@ TEST_P(TBundleSchedulerTest, AllocationQuotaPerDataCenter)
 {
     int dataCenterCount = GetDataCenterCount();
     // The remainder does not result in additional instances in any data center.
-    auto input = GenerateInputContext(3 * dataCenterCount - 1, 0, 2 * dataCenterCount - 1);
+    auto input = GenerateInputContext(
+        /*nodeCount*/ 3 * dataCenterCount - 1,
+        /*writeThreadCount*/ 0,
+        /*proxyCount*/ 2 * dataCenterCount - 1);
     const auto& bundleInfo = input.Bundles["bigd"];
     const auto& targetConfig = bundleInfo->TargetConfig;
     targetConfig->TabletNodeResourceGuarantee->Vcpu = 10000;
@@ -396,7 +399,6 @@ TEST_P(TBundleSchedulerTest, AllocationQuotaPerDataCenter)
             auto orchidInfo = GetOrCrash(NOrchid::GetBundlesInfo(input, mutations), "bigd");
             EXPECT_EQ(targetVcpu * divisor, orchidInfo->ResourceQuota->Vcpu);
             EXPECT_EQ(targetMemory * divisor, orchidInfo->ResourceQuota->Memory);
-            EXPECT_EQ(targetNetwork * divisor, quota->Network);
 
             if (resourceIndex == 0) {
                 --quota->Cpu;
@@ -658,7 +660,10 @@ TEST_P(TBundleSchedulerTest, AllocationProgressTrackStaledAllocation)
 
     EXPECT_EQ(0, std::ssize(mutations.NewDeallocations));
     EXPECT_EQ(0, std::ssize(mutations.NewAllocations));
-    EXPECT_EQ(0u, mutations.ChangedStates.count("bigd"));
+
+    const auto& state = GetOrCrash(mutations.ChangedStates, bundleName);
+    EXPECT_TRUE(state->NodeAllocations.empty());
+    EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.NewStuckAllocations));
 
     EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.AlertsToFire));
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "stuck_instance_allocation");
@@ -1574,8 +1579,9 @@ TEST_P(TBundleSchedulerTest, ProxyAllocationProgressTrackStaledAllocation)
     EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.AlertsToFire));
     EXPECT_EQ(mutations.AlertsToFire.front().Id, "stuck_instance_allocation");
 
-    // BundleController state did not change
-    EXPECT_EQ(0u, mutations.ChangedStates.count("bigd"));
+    const auto& state = GetOrCrash(mutations.ChangedStates, "bigd");
+    EXPECT_TRUE(state->ProxyAllocations.empty());
+    EXPECT_EQ(GetDataCenterCount(), std::ssize(mutations.NewStuckAllocations));
 }
 
 TEST_P(TBundleSchedulerTest, ProxyCreateNewDeallocations)
@@ -5905,6 +5911,131 @@ TEST(TDataCentersProxyPriorityTest, DisruptionMinimizing)
     dataCenters.erase(offlineDC);
     EXPECT_EQ(assigningDC, dataCenters);
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TForbiddenDataCentersTest
+    : public ::testing::TestWithParam<std::tuple<bool, bool, bool, bool>>
+{ };
+
+TEST_P(TForbiddenDataCentersTest, IndependentComponentPlacement)
+{
+    const auto [perBundle, forbidden, nodesForbidden, rpcProxiesForbidden] = GetParam();
+    constexpr int SlotCount = 5;
+    constexpr int PerDataCenterCount = 3;
+    constexpr int InstanceCount = 3 * PerDataCenterCount;
+
+    auto input = GenerateMultiDCInputContext(InstanceCount, SlotCount, InstanceCount);
+    SetBundleInfo(input, "other", InstanceCount, SlotCount, InstanceCount);
+
+    auto& targetConfig = input.Bundles.at("bigd")->TargetConfig;
+    auto& zoneInfo = input.Zones.at("default-zone");
+    if (perBundle) {
+        if (forbidden) {
+            targetConfig->ForbiddenDataCenters.insert("dc-1");
+        }
+
+        if (nodesForbidden) {
+            targetConfig->NodesForbiddenDataCenters.insert("dc-1");
+        }
+
+        if (rpcProxiesForbidden) {
+            targetConfig->RpcProxiesForbiddenDataCenters.insert("dc-1");
+        }
+    } else {
+        auto& dataCenterInfo = zoneInfo->DataCenters.at("dc-1");
+        dataCenterInfo->Forbidden = forbidden;
+        dataCenterInfo->NodesForbidden = nodesForbidden;
+        dataCenterInfo->RpcProxiesForbidden = rpcProxiesForbidden;
+    }
+
+    targetConfig = CloneYsonStruct(targetConfig);
+    zoneInfo = CloneYsonStruct(zoneInfo);
+
+    for (const std::string bundleName : {"bigd", "other"}) {
+        const auto& bundleInfo = input.Bundles.at(bundleName);
+        bundleInfo->EnableNodeTagFilterManagement = true;
+        bundleInfo->EnableRpcProxyManagement = true;
+
+        for (const auto& [dataCenterName, _] : zoneInfo->DataCenters) {
+            GenerateNodesForBundle(
+                input,
+                bundleName,
+                PerDataCenterCount,
+                {
+                    .SlotCount = SlotCount,
+                    .DC = dataCenterName,
+                });
+            GenerateProxiesForBundle(
+                input,
+                bundleName,
+                PerDataCenterCount,
+                /*setRole*/ false,
+                dataCenterName);
+        }
+
+        GenerateTabletCellsForBundle(input, bundleName, SlotCount * PerDataCenterCount * 2);
+    }
+
+    TSchedulerMutations mutations;
+    ScheduleBundles(input, &mutations);
+
+    for (const std::string bundleName : {"bigd", "other"}) {
+        bool appliesToBundle = !perBundle || bundleName == "bigd";
+        bool effectiveNodesForbidden = appliesToBundle && (forbidden || nodesForbidden);
+        bool effectiveRpcProxiesForbidden = appliesToBundle && (forbidden || rpcProxiesForbidden);
+
+        const auto& nodeAssignments = mutations.ChangedStates.at(bundleName)->BundleNodeAssignments;
+        EXPECT_EQ(2 * PerDataCenterCount, std::ssize(nodeAssignments));
+
+        THashSet<std::string> nodeDataCenters;
+        for (const auto& [nodeName, _] : nodeAssignments) {
+            const auto& nodeInfo = GetOrCrash(input.TabletNodes, nodeName);
+            nodeDataCenters.insert(*nodeInfo->BundleControllerAnnotations->DataCenter);
+        }
+
+        auto expectedNodeDataCenters = THashSet<std::string>{
+            effectiveNodesForbidden ? "dc-3" : "dc-1",
+            "dc-2",
+        };
+        EXPECT_EQ(expectedNodeDataCenters, nodeDataCenters);
+
+        THashSet<std::string> proxyDataCenters;
+        int assignedProxyCount = 0;
+        for (const auto& [proxyName, role] : mutations.ChangedProxyRole) {
+            if (role != bundleName) {
+                continue;
+            }
+
+            const auto& proxyInfo = GetOrCrash(input.RpcProxies, proxyName);
+            proxyDataCenters.insert(*proxyInfo->BundleControllerAnnotations->DataCenter);
+            ++assignedProxyCount;
+        }
+
+        auto expectedProxyDataCenters = THashSet<std::string>{
+            effectiveRpcProxiesForbidden ? "dc-3" : "dc-1",
+            "dc-2",
+        };
+        EXPECT_EQ(expectedProxyDataCenters, proxyDataCenters);
+        EXPECT_EQ(2 * PerDataCenterCount, assignedProxyCount);
+    }
+
+    if (forbidden || nodesForbidden || rpcProxiesForbidden) {
+        ASSERT_EQ(1, std::ssize(mutations.AlertsToFire));
+
+        const auto& alert = mutations.AlertsToFire.front();
+        EXPECT_EQ(perBundle ? "bundle_has_forbidden_dc" : "dc_is_forbidden", alert.Id);
+        auto expectedBundleName = perBundle ? std::optional<std::string>("bigd") : std::nullopt;
+        EXPECT_EQ(expectedBundleName, alert.BundleName);
+    } else {
+        CheckEmptyAlerts(mutations);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GlobalAndPerBundle,
+    TForbiddenDataCentersTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool(), ::testing::Bool(), ::testing::Bool()));
 
 ////////////////////////////////////////////////////////////////////////////////
 

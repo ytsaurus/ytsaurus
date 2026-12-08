@@ -5,6 +5,7 @@ from yt_dynamic_tables_base import map_in_parallel
 
 from yt_env_setup import (
     Restarter,
+    MASTERS_SERVICE,
     NODES_SERVICE,
     CHAOS_NODES_SERVICE,
     RPC_PROXIES_SERVICE,
@@ -3461,14 +3462,30 @@ class TestChaos(ChaosTestBase):
         data_values = []
         prev_commit_timestamp = 0
 
+        commit_res = None
+
+        def __insistent_insert(values, tx_driver):
+            nonlocal commit_res
+            tx = start_transaction(type="tablet", driver=tx_driver)
+            try:
+                insert_rows("//tmp/t", values, tx=tx, driver=tx_driver)
+                commit_res = commit_transaction(tx, driver=tx_driver)
+                print_debug("Commit results: ", commit_res, ", idx: ", idx)
+                return True
+            except YtError as err:
+                print_debug("YtError: ", err)
+                if err.contains_text(
+                    "Table uses upstream_replica_id that is not present in replication card"
+                ):
+                    return False
+                raise
+
         for idx, tx_driver in enumerate(self._get_drivers()):
             values = [{"$tablet_index": 0, "key": i + batch_size * idx, "value": str(i)} for i in range(batch_size)]
             data_values.extend(({"key": i + batch_size * idx, "value": str(i)} for i in range(batch_size)))
 
-            tx = start_transaction(type="tablet", driver=tx_driver)
-            insert_rows("//tmp/t", values, tx=tx, driver=tx_driver)
-            commit_res = commit_transaction(tx, driver=tx_driver)
-            print_debug("Commit results: ", commit_res, ", idx: ", idx)
+            # Rpc_proxy caches might be not in the consistent state yet.
+            wait(lambda: __insistent_insert(values, tx_driver))
             primary_commit_timestamp = commit_res["primary_commit_timestamp"]
             assert primary_commit_timestamp != 0
 
@@ -4310,7 +4327,13 @@ class TestChaos(ChaosTestBase):
     @pytest.mark.parametrize("tablet_count", [1, 3])
     @pytest.mark.parametrize("mode", ["sync", "async", "async_queue"])
     def test_schema_compatibility(self, schemas, tablet_count, mode):
-        cell_id = self._sync_create_chaos_bundle_and_cell()
+        _, remote_driver0, remote_driver1 = self._get_drivers()
+        cell_id, _, _, _ = map_in_parallel(lambda create_cells: create_cells(), [
+            self._sync_create_chaos_bundle_and_cell,
+            lambda: sync_create_cells(1),
+            lambda: sync_create_cells(1, driver=remote_driver0),
+            lambda: sync_create_cells(1, driver=remote_driver1),
+        ])
 
         enabled = mode != "async_queue"
         replica_mode = "sync" if mode == "sync" else "async"
@@ -4321,12 +4344,24 @@ class TestChaos(ChaosTestBase):
             {"cluster_name": "remote_1", "content_type": "queue", "mode": "sync", "enabled": True, "replica_path": "//tmp/r"},
         ]
         card_id, replica_ids = self._create_chaos_tables(cell_id, replicas, create_replica_tables=False, sync_replication_era=False)
-        _, remote_driver0, remote_driver1 = self._get_drivers()
 
         pivot_keys = [[]] + [[i] for i in range(1, tablet_count)]
         schema1, schema2 = self._get_schemas_by_name(schemas)
-        self._create_replica_tables(replicas[:2], replica_ids[:2], schema=schema2, pivot_keys=pivot_keys)
-        self._create_replica_tables(replicas[2:], replica_ids[2:], schema=schema1, pivot_keys=pivot_keys)
+
+        def _create_replica_group(args):
+            group_replicas, group_replica_ids, schema = args
+            self._create_replica_tables(
+                group_replicas,
+                group_replica_ids,
+                create_tablet_cells=False,
+                schema=schema,
+                pivot_keys=pivot_keys,
+            )
+
+        map_in_parallel(_create_replica_group, [
+            (replicas[:2], replica_ids[:2], schema2),
+            (replicas[2:], replica_ids[2:], schema1),
+        ])
 
         self._sync_alter_replica(card_id, replicas, replica_ids, 1, enabled=True)
 
@@ -4878,6 +4913,22 @@ class TestChaos(ChaosTestBase):
         assert len(tablet_infos) == 1
         assert tablet_infos[0]["total_row_count"] == 1
         assert tablet_infos[0]["trimmed_row_count"] == 1
+
+        sync_unmount_table("//tmp/q1")
+        tablet_infos = get_tablet_infos("//tmp/crt", [0])["tablets"]
+        assert len(tablet_infos) == 1
+        assert tablet_infos[0]["total_row_count"] == 1
+        assert tablet_infos[0]["trimmed_row_count"] == 1
+
+        sync_unmount_table("//tmp/q2")
+        message = "No valid answers from replicas"
+        with raises_yt_error(message) as errors:
+            get_tablet_infos("//tmp/crt", [0])
+        aggregate = errors[0].find_matching_error(predicate=lambda error: error.message == message)
+        assert aggregate is not None
+        assert sorted(
+            error["attributes"]["replica_id"] for error in aggregate.simplify()["inner_errors"]
+        ) == sorted(replica_ids[1:])
 
     @authors("sabdenovch")
     def test_chaos_async_hint(self):
@@ -6965,6 +7016,86 @@ class TestChaosMetaCluster(ChaosTestBase):
         with self.CellsDisabled(clusters=cluster_names[-2:-1], area_ids=[area_id]):
             wait(lambda: get(f"//sys/chaos_cells/{alpha_cell}/@health", driver=remote_driver1) == "failed")
             wait(lambda: get(f"//sys/chaos_cells/{alpha_cell}/@health", driver=remote_driver2) == "good")
+
+
+##################################################################
+
+
+class TestAlienCellSynchronizer(ChaosTestBase):
+    ENABLE_MULTIDAEMON = True
+    NUM_REMOTE_CLUSTERS = 2
+    NUM_NODES = 3
+    NUM_NODES_PRIMARY = 0
+    NUM_CHAOS_NODES = 1
+    NUM_CHAOS_NODES_REMOTE_0 = 1
+    NUM_CHAOS_NODES_REMOTE_1 = 2
+
+    @authors("shamteev")
+    def test_alien_cell_sync_does_not_wait_for_other_cluster(self):
+        alpha_cluster = "remote_0"
+        beta_cluster = "remote_1"
+        primary_driver = get_driver(cluster="primary")
+        set("//sys/@config/chaos_manager/alien_cell_synchronizer/enable_per_cluster_sync", True, driver=primary_driver)
+        create_chaos_cell_bundle(
+            "c",
+            peer_cluster_names=[alpha_cluster],
+            meta_cluster_names=["primary", beta_cluster],
+            independent_peers=False)
+        self._sync_create_chaos_cell(
+            name="c",
+            peer_cluster_names=[alpha_cluster],
+            meta_cluster_names=["primary", beta_cluster],
+            align_cell_tags=True)
+
+        beta_driver = get_driver(cluster=beta_cluster)
+        nodes = ls("//sys/chaos_nodes", driver=beta_driver)
+        set(f"//sys/chaos_nodes/{nodes[0]}/@user_tags", ["custom"], driver=beta_driver)
+
+        create_chaos_area(
+            "beta",
+            "c",
+            peer_cluster_names=[beta_cluster],
+            meta_cluster_names=["primary", alpha_cluster])
+        beta_area_id = get("//sys/chaos_cell_bundles/c/@areas/beta/id", driver=beta_driver)
+        set(f"#{beta_area_id}/@node_tag_filter", "custom", driver=beta_driver)
+        beta_cell = self._sync_create_chaos_cell(
+            name="c",
+            peer_cluster_names=[beta_cluster],
+            meta_cluster_names=["primary", alpha_cluster],
+            area="beta")
+        wait(lambda: get(f"#{beta_cell}/@peers", driver=beta_driver)[0].get("address") == nodes[0])
+        wait(lambda: get(f"#{beta_cell}/@peers", driver=primary_driver)[0].get("address") == nodes[0])
+
+        with Restarter(self.remote_envs[0], MASTERS_SERVICE):
+            set(f"#{beta_area_id}/@node_tag_filter", "!custom", driver=beta_driver)
+            wait(lambda: get(f"#{beta_cell}/@peers", driver=beta_driver)[0].get("address") == nodes[1])
+            wait(
+                lambda: get(f"#{beta_cell}/@peers", driver=primary_driver)[0].get("address")
+                == get(f"#{beta_cell}/@peers", driver=beta_driver)[0].get("address")
+                == nodes[1],
+                timeout=15)
+
+    @authors("shamteev")
+    def test_metadata_cluster_expires_without_sync(self):
+        primary_driver = get_driver(cluster="primary")
+        set("//sys/@config/chaos_manager/alien_cell_synchronizer/sync_period", 500, driver=primary_driver)
+        set("//sys/@config/chaos_manager/alien_cell_synchronizer/full_sync_period", 2000, driver=primary_driver)
+        set("//sys/@config/chaos_manager/alien_cell_synchronizer/enable_per_cluster_sync", True, driver=primary_driver)
+
+        cell_id = self._sync_create_chaos_bundle_and_cell(
+            name="c",
+            peer_cluster_names=["remote_0"],
+            meta_cluster_names=["primary"])
+        metadata_cell_path = "//sys/chaos_cell_bundles/c/@metadata_cell_id"
+        set(metadata_cell_path, cell_id, driver=primary_driver)
+        wait(lambda: exists(metadata_cell_path, driver=primary_driver))
+        assert get(metadata_cell_path, driver=primary_driver) == cell_id
+
+        with Restarter(self.remote_envs[0], MASTERS_SERVICE):
+            wait(lambda: not exists(metadata_cell_path, driver=primary_driver), timeout=15)
+
+        wait(lambda: exists(metadata_cell_path, driver=primary_driver), timeout=30)
+        assert get(metadata_cell_path, driver=primary_driver) == cell_id
 
 
 ##################################################################

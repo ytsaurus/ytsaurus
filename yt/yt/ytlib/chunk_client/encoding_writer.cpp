@@ -88,16 +88,16 @@ void TEncodingWriter::WriteBlock(
     EBlockType blockType,
     std::optional<int> groupIndex)
 {
-    for (auto& part : vectorizedBlock) {
-        part = TrackMemory(Options_->MemoryUsageTracker, std::move(part));
-    }
+    i64 uncompressedBlockSize = GetByteSize(vectorizedBlock);
+    // NB(sabdenovch): may overaccount memory if some parts of the vectorized block were tracked in the past.
+    // Overaccounting is not expected to persist for long, compression is cheap, while memory tracking
+    // hits internal spinlocks way too often.
+    auto memoryGuard = TMemoryUsageTrackerGuard::Acquire(Options_->MemoryUsageTracker, uncompressedBlockSize);
 
     EnsureOpen();
 
-    for (const auto& part : vectorizedBlock) {
-        SizeSemaphore_->Acquire(part.Size());
-        UncompressedSize_ += part.Size();
-    }
+    SizeSemaphore_->Acquire(uncompressedBlockSize);
+    UncompressedSize_ += uncompressedBlockSize;
 
     auto blockFuture = CodecSemaphore_->AsyncAcquire().AsUnique().Apply(
         BIND(
@@ -106,7 +106,8 @@ void TEncodingWriter::WriteBlock(
             std::move(vectorizedBlock),
             blockType,
             AddedBlockIndex_,
-            groupIndex)
+            groupIndex,
+            std::move(memoryGuard))
         .AsyncVia(CompressionInvoker_));
     PendingBlocks_.Enqueue(blockFuture);
 
@@ -202,6 +203,7 @@ TBlock TEncodingWriter::DoCompressVector(
     EBlockType blockType,
     int blockIndex,
     std::optional<int> groupIndex,
+    const TMemoryUsageTrackerGuard& /*memoryGuardHolder*/,
     TAsyncSemaphoreGuard&&)
 {
     i64 uncompressedBlockSize = GetByteSize(uncompressedVectorizedBlock);
@@ -252,7 +254,7 @@ TBlock TEncodingWriter::DoCompressVector(
             blockIndex)));
     }
 
-    auto sizeToRelease = -static_cast<i64>(compressedBlock.Size()) + uncompressedBlockSize;
+    auto sizeToRelease = -compressedBlock.Size() + uncompressedBlockSize;
     ProcessCompressedBlock(sizeToRelease);
 
     return compressedBlock;

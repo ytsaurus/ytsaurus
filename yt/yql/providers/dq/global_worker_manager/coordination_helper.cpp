@@ -295,7 +295,7 @@ public:
         if (Config && Config->HasRevision()) {
             return Config->GetRevision();
         } else {
-            return GetProgramCommitId();
+            return GetProgramHash();
         }
     }
 

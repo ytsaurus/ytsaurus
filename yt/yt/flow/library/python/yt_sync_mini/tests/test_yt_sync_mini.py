@@ -9,8 +9,8 @@ catalogue and cpp agree on:
 
 * The set of inner table paths, recursively below intermediate directories.
   The known prebuilt ytserver resources 13574877676 and 14153084700 lack
-  the log tables and failed_messages, respectively; only those resources
-  are exempt from checking the corresponding tables' presence.
+  the log tables and failed_messages, respectively. Both lack repaired_messages;
+  only those resources are exempt from checking the corresponding tables' presence.
 * The column schema of each table, including canonical logical types.
 * Schema strictness and the unique-key flag.
 
@@ -55,17 +55,17 @@ def _tables_missing_from_prebuilt_ytserver(definition, server_binary):
         resource = re.search(r"FROM_SANDBOX\(\s*(?:FILE\s+)?(\d+)\b", source.read())
     if resource:
         if resource[1] == PREBUILT_YTSERVER_WITHOUT_LOG_TABLES:
-            return LOG_TABLE_PATHS
+            return LOG_TABLE_PATHS | {"repaired_messages"}
         if resource[1] == PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES:
-            return {"failed_messages"}
+            return {"failed_messages", "repaired_messages"}
     return set()
 
 
 @pytest.mark.parametrize(
     "resource,definition_exists,binary_exists,expected",
     [
-        (PREBUILT_YTSERVER_WITHOUT_LOG_TABLES, True, True, LOG_TABLE_PATHS),
-        (PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES, True, True, {"failed_messages"}),
+        (PREBUILT_YTSERVER_WITHOUT_LOG_TABLES, True, True, LOG_TABLE_PATHS | {"repaired_messages"}),
+        (PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES, True, True, {"failed_messages", "repaired_messages"}),
         ("13970901195", True, True, set()),
         (PREBUILT_YTSERVER_WITHOUT_LOG_TABLES, True, False, set()),
         (PREBUILT_YTSERVER_WITHOUT_LOG_TABLES, False, True, set()),

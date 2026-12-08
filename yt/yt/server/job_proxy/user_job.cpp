@@ -1266,6 +1266,10 @@ private:
             bool throwOnFailure = UserJobSpec_.check_input_fully_consumed();
 
             try {
+#ifdef _darwin_
+                // The child can consume the FIFO EOF notification. Signal EOF again for the final read.
+                BlinkInputPipe();
+#endif
                 auto buffer = TSharedMutableRef::Allocate(1, {.InitializeStorage = false});
                 auto future = reader->Read(buffer);
                 auto result = WaitFor(future);
@@ -1813,7 +1817,7 @@ private:
         try {
             TFile configFile(executorConfigPath, CreateAlways | WrOnly | Seq | CloseOnExec);
             TUnbufferedFileOutput output(configFile);
-            NYson::TYsonWriter writer(&output, EYsonFormat::Pretty);
+            NYson::TBufferedYsonWriter writer(&output, EYsonFormat::Pretty);
             Serialize(executorConfig, &writer);
             writer.Flush();
         } catch (const std::exception& ex) {

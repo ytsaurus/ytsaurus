@@ -3,6 +3,7 @@
 #include "automaton.h"
 #include "config.h"
 #include "serialize.h"
+#include "sorted_dynamic_store.h"
 #include "store_manager.h"
 #include "tablet.h"
 
@@ -452,6 +453,21 @@ public:
         }
     }
 
+    void OnLeaderActive() noexcept override
+    {
+        for (const auto& [tabletId, tablet] : Host_->Tablets()) {
+            const auto& movementData = tablet->SmoothMovementData();
+            auto stage = movementData.GetStage();
+
+            if (movementData.GetRole() == ESmoothMovementRole::Source &&
+                (stage == ESmoothMovementStage::WaitingForLocksBeforeActivation ||
+                    stage == ESmoothMovementStage::WaitingForLocksBeforeSwitch))
+            {
+                AbortAllTransactions(tablet);
+            }
+        }
+    }
+
 private:
     const ISmoothMovementTrackerHostPtr Host_;
 
@@ -758,6 +774,35 @@ private:
         }
     }
 
+    void AbortAllTransactionsChecked(
+        TTabletId tabletId,
+        TAvenueEndpointId siblingEndpointId,
+        ESmoothMovementStage stage)
+    {
+        auto* tablet = Host_->FindTablet(tabletId);
+        if (!tablet) {
+            return;
+        }
+
+        const auto& movementData = tablet->SmoothMovementData();
+        if (movementData.GetStage() != stage || movementData.GetSiblingAvenueEndpointId() != siblingEndpointId) {
+            return;
+        }
+
+        AbortAllTransactions(tablet);
+    }
+
+    void AbortAllTransactions(TTablet* tablet)
+    {
+        YT_VERIFY(tablet->SmoothMovementData().GetRole() == ESmoothMovementRole::Source);
+
+        YT_TLOG_DEBUG("Tablet approaches smooth movement barrier, aborting all affecting transactions")
+            .With(tablet->GetLoggingTags())
+            .With("Stage", tablet->SmoothMovementData().GetStage());
+
+        Host_->AbortAllTransactions(tablet);
+    }
+
     void ChangeStageAtSource(
         TTablet* tablet,
         ESmoothMovementStage expectedStage,
@@ -770,10 +815,28 @@ private:
         if (newStage == ESmoothMovementStage::WaitingForLocksBeforeActivation ||
             newStage == ESmoothMovementStage::WaitingForLocksBeforeSwitch)
         {
-            YT_TLOG_DEBUG("Tablet approaches smooth movement barrier, aborting all affecting transactions")
-                .With(tablet->GetLoggingTags())
-                .With("Stage", newStage);
-            Host_->AbortAllTransactions(tablet);
+            if (IsLeader()) {
+                auto delay = GetDynamicConfig()->BarrierTransactionAbortDelay;
+
+                if (delay > TDuration::Zero()) {
+                    YT_TLOG_DEBUG("Tablet approaches smooth movement barrier, transaction abort scheduled")
+                        .With(tablet->GetLoggingTags())
+                        .With("Stage", newStage)
+                        .With("Delay", delay);
+                    TDelayedExecutor::Submit(
+                        BIND(
+                            &TSmoothMovementTracker::AbortAllTransactionsChecked,
+                            MakeWeak(this),
+                            tablet->GetId(),
+                            movementData.GetSiblingAvenueEndpointId(),
+                            newStage),
+                        delay,
+                        tablet->GetEpochAutomatonInvoker());
+                } else {
+                    AbortAllTransactions(tablet);
+                }
+            }
+
             movementData.InitializeLockBarrierFuture();
         }
 
@@ -806,12 +869,12 @@ private:
 
                 if (ShouldRotateStoreOnTargetActivation(tablet)) {
                     if (const auto& store = tablet->GetActiveStore();
-                        store->GetLockCount() > 0)
+                        store->IsSorted() && store->AsSortedDynamic()->GetLockCount() > 0)
                     {
                         YT_TLOG_ALERT("Active store has locks when smooth movement rotation is requested")
                             .With(tablet->GetLoggingTags())
                             .With("StoreId", store->GetId())
-                            .With("LockCount", store->GetLockCount());
+                            .With("LockCount", store->AsSortedDynamic()->GetLockCount());
 
                         // TODO(ifsmirnov): replace with YT_LOG_FATAL since logs may be transient and we cannot safely
                         // reject movement.
@@ -1068,7 +1131,7 @@ private:
 
         int reservedCount = tablet->ReservedDynamicStoreIdCount()[reason];
         if (reservedCount > 1) {
-            YT_TLOG_ALERT("Too many reserved dynamic stores for smooth movement on releasement attempt")
+            YT_TLOG_ALERT("Too many reserved dynamic stores for smooth movement on release attempt")
                 .With(tablet->GetLoggingTags())
                 .With("Count", reservedCount);
 

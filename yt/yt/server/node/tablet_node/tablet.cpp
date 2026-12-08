@@ -3100,7 +3100,7 @@ void TTablet::LoadReplicatedContent(const NProto::TReqReplicateTabletContent* re
         if (TEnumTraits<EDynamicStoreIdReservationReason>::IsKnownValue(reason)) {
             ReservedDynamicStoreIdCount_[reason] = count;
         } else {
-            YT_TLOG_ALERT("Replicated content concains nonzero reserved dynamic store count with unknown reason")
+            YT_TLOG_ALERT("Replicated content contains nonzero reserved dynamic store count with unknown reason")
                 .With(GetLoggingTags())
                 .With("Reason", reason)
                 .With("Count", count);
@@ -3602,6 +3602,13 @@ void TTablet::BuildOrchidYson(TFluentMap fluent) const
         .Item("retained_timestamp").Value(GetRetainedTimestamp())
         .Item("persistent_conflict_horizon_timestamp").Value(GetPersistentConflictHorizonTimestamp())
         .Item("transient_conflict_horizon_timestamp").Value(GetTransientConflictHorizonTimestamp())
+        .DoIf(
+            IsPhysicallySorted() && SerializationType_ == ETabletTransactionSerializationType::PerRow,
+            [&] (auto fluent) {
+                fluent
+                    .Item("serialization_state_keys_sample")
+                        .Value(storeManager->AsSorted()->GetSerializationStateKeysSample());
+            })
         .Item("last_periodic_rotation_time").Value(storeManager->GetLastPeriodicRotationTime())
         .Item("in_flight_user_mutation_count").Value(GetInFlightUserMutationCount())
         .Item("in_flight_replicator_mutation_count").Value(GetInFlightReplicatorMutationCount())
@@ -3790,6 +3797,8 @@ void TTablet::OnDynamicConfigChanged(
     for (const auto& [_, store] : StoreIdMap_) {
         store->OnDynamicConfigChanged(oldConfig, newConfig);
     }
+
+    HunkLockManager_->OnDynamicConfigChanged(oldConfig, newConfig);
 
     if (Settings_.MountConfig->ProfilingMode == EDynamicTableProfilingMode::Tag &&
         oldConfig->ProfilingTagExportMode != newConfig->ProfilingTagExportMode)

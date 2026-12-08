@@ -2596,7 +2596,7 @@ TCompactionTask::TCompactionTask(
             std::move(storeIds),
             std::move(hunkChunkIds),
             hunkChunkCountByReason,
-            CreateScopedMemoryTracker(
+            CreateScopedMemoryUsageTracker(
                 tablet->TryGetNodeMemoryUsageTracker()->WithCategory(
                     EMemoryCategory::TabletRowMerger))),
         std::move(orchid))

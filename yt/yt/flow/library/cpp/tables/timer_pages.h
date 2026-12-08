@@ -59,6 +59,7 @@ struct ITimerPages
     virtual TFuture<bool> TablesExist() = 0;
 
     //! Reads the rows of one page in table order, restricted to |keyRange| when given.
+    //! The returned future is not shared with other consumers.
     virtual TFuture<std::vector<TTimerPageRow>> ReadPage(
         TTimerPageMeta page,
         std::optional<TKeyRange> keyRange) = 0;
@@ -179,10 +180,10 @@ private:
         NProfiling::TProfiler Profiler;
         NProfiling::TCounter SelectRows = Profiler.WithMemOnly().Counter("/select_rows");
         NProfiling::TCounter SelectBytes = Profiler.WithMemOnly().Counter("/select_bytes");
-        NProfiling::TEventTimer SelectTime = Profiler.Timer("/select_time");
+        NProfiling::TEventTimer SelectTime = Profiler.WithMemOnly().Timer("/select_time");
         NProfiling::TCounter LookupRows = Profiler.WithMemOnly().Counter("/lookup_rows");
         NProfiling::TCounter LookupBytes = Profiler.WithMemOnly().Counter("/lookup_bytes");
-        NProfiling::TEventTimer LookupTime = Profiler.Timer("/lookup_time");
+        NProfiling::TEventTimer LookupTime = Profiler.WithMemOnly().Timer("/lookup_time");
         NProfiling::TCounter WriteRows = Profiler.WithMemOnly().Counter("/write_rows");
         NProfiling::TCounter WriteBytes = Profiler.WithMemOnly().Counter("/write_bytes");
         NProfiling::TCounter EraseRows = Profiler.WithMemOnly().Counter("/erase_rows");

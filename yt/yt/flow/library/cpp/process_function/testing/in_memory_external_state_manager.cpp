@@ -12,7 +12,15 @@ namespace NYT::NFlow::NTesting {
 TInMemorySimpleExternalStateManager::TInMemorySimpleExternalStateManager(
     NTableClient::TTableSchemaPtr stateSchema,
     NTableClient::TTableSchemaPtr keySchema)
-    : StateSchema_(std::move(stateSchema))
+    : TInMemorySimpleExternalStateManager(std::move(stateSchema), std::move(keySchema), nullptr)
+{ }
+
+TInMemorySimpleExternalStateManager::TInMemorySimpleExternalStateManager(
+    NTableClient::TTableSchemaPtr stateSchema,
+    NTableClient::TTableSchemaPtr keySchema,
+    TExternalStateTimestampSpecPtr timestampSpec)
+    : TimestampSpec_(std::move(timestampSpec))
+    , StateSchema_(std::move(stateSchema))
     , KeySchema_(std::move(keySchema))
 { }
 
@@ -23,9 +31,7 @@ IStateHolderPtr TInMemorySimpleExternalStateManager::GetState(const TKey& key)
         key);
     auto it = States_.find(key);
     if (it == States_.end()) {
-        auto holder = New<TStateHolder<TSimpleExternalState>>();
-        holder->Get().Schema = StateSchema_;
-        holder->Get().Payload = TPayloadBuilder(StateSchema_).Finish();
+        auto holder = New<TStateHolder<TSimpleExternalState>>(TPayloadBuilder(StateSchema_).Finish(), StateSchema_, TimestampSpec_);
         it = States_.emplace(key, std::move(holder)).first;
     }
     return it->second;
@@ -75,7 +81,15 @@ IExternalStateManager::TDynamicParametersPtr TInMemorySimpleExternalStateManager
 TInMemorySimpleExternalStateJoiner::TInMemorySimpleExternalStateJoiner(
     NTableClient::TTableSchemaPtr stateSchema,
     NTableClient::TTableSchemaPtr keySchema)
-    : StateSchema_(std::move(stateSchema))
+    : TInMemorySimpleExternalStateJoiner(std::move(stateSchema), std::move(keySchema), nullptr)
+{ }
+
+TInMemorySimpleExternalStateJoiner::TInMemorySimpleExternalStateJoiner(
+    NTableClient::TTableSchemaPtr stateSchema,
+    NTableClient::TTableSchemaPtr keySchema,
+    TExternalStateTimestampSpecPtr timestampSpec)
+    : TimestampSpec_(std::move(timestampSpec))
+    , StateSchema_(std::move(stateSchema))
     , KeySchema_(std::move(keySchema))
 { }
 
@@ -83,9 +97,7 @@ TIntrusivePtr<TStateHolder<TSimpleExternalState>> TInMemorySimpleExternalStateJo
 {
     auto it = States_.find(key);
     if (it == States_.end()) {
-        auto holder = New<TStateHolder<TSimpleExternalState>>();
-        holder->Get().Schema = StateSchema_;
-        holder->Get().Payload = TPayloadBuilder(StateSchema_).Finish();
+        auto holder = New<TStateHolder<TSimpleExternalState>>(TPayloadBuilder(StateSchema_).Finish(), StateSchema_, TimestampSpec_);
         it = States_.emplace(key, std::move(holder)).first;
     }
     return it->second;

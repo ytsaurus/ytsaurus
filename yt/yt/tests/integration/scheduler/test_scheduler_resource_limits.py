@@ -154,7 +154,6 @@ class TestMemoryReserveFactor(YTEnvSetup):
     DELTA_CONTROLLER_AGENT_CONFIG = {
         "controller_agent": {
             "user_job_memory_digest_precision": 0.05,
-            # To be sure that 20 jobs is enough to avoid outliers.
             "user_job_memory_reserve_quantile": 0.8,
         }
     }
@@ -172,14 +171,22 @@ class TestMemoryReserveFactor(YTEnvSetup):
     @authors("ignat", "max42")
     @pytest.mark.timeout(300)
     def test_memory_reserve_factor(self):
-        job_count = 20
+        # With 15 samples from preceding jobs, the 0.8 quantile tolerates three high outliers.
+        job_count = 16
 
         create("table", "//tmp/t_in")
         write_table("//tmp/t_in", [{"key": i} for i in range(job_count)])
         create("table", "//tmp/t_out")
 
         create("file", "//tmp/mapper.py")
-        write_file("//tmp/mapper.py", create_memory_script(memory=200 * 10 ** 6), attributes={"executable": True})
+        # Give the job proxy's one-second memory watchdog time to sample the allocation.
+        write_file(
+            "//tmp/mapper.py",
+            create_memory_script(memory=200 * 10 ** 6, after_action="time.sleep(2.0)"),
+            attributes={
+                "executable": True,
+            },
+        )
 
         controller_agent_address = ls("//sys/controller_agents/instances")[0]
         from_barrier = write_log_barrier(controller_agent_address)

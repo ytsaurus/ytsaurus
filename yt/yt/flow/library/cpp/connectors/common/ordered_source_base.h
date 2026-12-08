@@ -163,6 +163,7 @@ public:
     TFuture<std::vector<TMessageBatch>> GetNextBatch(const TMessageBatcherSettingsPtr& settings) final;
 
     TInflightStreamTraverseDataPtr BuildInflight() final;
+    void RefreshUnavailableTimestamp(std::optional<TSystemTimestamp>* timestamp) final;
 
     std::optional<TSystemTimestamp> GetPersistedEventWatermark() final;
     std::optional<TSystemTimestamp> GetReadEventWatermark() final;
@@ -392,7 +393,8 @@ private:
     void CleanUpInflightOffsets();
     //! |trimmed| is false for a deliberate skip, which is not worth the trimming error.
     void MarkMissingMessagesPersisted(bool trimmed = true);
-    void UpdateUnavailability();
+    void ObserveUnavailability(TInstant* lastUnavailableInstant, TDuration* observedDuration) const;
+    std::optional<TSystemTimestamp> GetUnavailableTimestamp(TInstant lastUnavailableInstant, TDuration observedDuration) const;
     void UpdateStatusProfilerMute();
 };
 

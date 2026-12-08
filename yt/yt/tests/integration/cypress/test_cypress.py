@@ -75,25 +75,20 @@ class TestCypressConfig(YTEnvSetup):
 
     @authors("h0pless")
     def test_strong_ordering_tags_config(self):
-        initial_config = get("//sys/@config/sequoia_manager")
-
         # Expected initial configuration.
         assert not get("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags")
         assert get("//sys/@config/sequoia_manager/use_fine_grained_ordering_tags")
 
-        try:
-            # Both true.
-            set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", True)
-            # Inverted.
-            set("//sys/@config/sequoia_manager/use_fine_grained_ordering_tags", False)
-            # Both false.
-            with raises_yt_error("Cannot disable both coarse and fine grained strong ordering tags"):
-                set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", False)
+        # Both true.
+        set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", True)
+        # Inverted.
+        set("//sys/@config/sequoia_manager/use_fine_grained_ordering_tags", False)
+        # Both false.
+        with raises_yt_error("Cannot disable both coarse and fine grained strong ordering tags"):
+            set("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags", False)
 
-            # Default is "true" and it's not serialized.
-            assert not exists("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags")
-        finally:
-            set("//sys/@config/sequoia_manager", initial_config)
+        # Default is "true" and it's not serialized.
+        assert not exists("//sys/@config/sequoia_manager/use_coarse_grained_ordering_tags")
 
 
 ##################################################################
@@ -716,12 +711,8 @@ class TestCypress(YTEnvSetup):
 
     @authors("babenko", "ignat")
     def test_copy_unexisting_path(self):
-        if self.ENABLE_TMP_ROOTSTOCK:
-            error_message = "Scion cannot be cloned"
-        else:
-            error_message = "Node //tmp has no child with key \"x\""
-        with raises_yt_error(error_message):
-            copy("//tmp/x", "//tmp/y")
+        with raises_yt_error("Node .* has no child with key .*"):
+            copy("//non_existing_path", "//tmp/copy_path")
 
     @authors("babenko", "ignat")
     def test_copy_cannot_have_children(self):
@@ -1089,6 +1080,35 @@ class TestCypress(YTEnvSetup):
             in str(err) or \
             f"Cannot take lock for child \"t2\" of node //tmp since this child is locked by concurrent transaction {tx2}" \
             in str(err)
+
+    @authors("h0pless")
+    def test_copy_table_snapshot(self):
+        src_path = "//tmp/original"
+        original_node_id = create("table", src_path, attributes={"is_original": True})
+
+        tx = start_transaction()
+        lock(src_path, tx=tx, mode="snapshot")
+
+        create("table", src_path, force=True, attributes={"is_original": False})
+
+        copy(f"#{original_node_id}", "//tmp/snapshot_table_copy", tx=tx)
+        assert get("//tmp/snapshot_table_copy/@is_original", tx=tx)
+
+    @authors("h0pless")
+    @pytest.mark.parametrize("replace_trunk", [True, False])
+    def test_copy_link_snapshot(self, replace_trunk):
+        create("map_node", "//tmp/map_node/child", recursive=True)
+        link_id = link("//tmp/map_node", "//tmp/link")
+        tx = start_transaction()
+        lock("//tmp/link&", tx=tx, mode="snapshot")
+
+        if replace_trunk:
+            remove("//tmp/link")
+            link("//tmp/map_node/child", "//tmp/link")
+
+        copy(f"#{link_id}&", "//tmp/link_copy", tx=tx)
+        assert get("//tmp/link_copy&/@type", tx=tx) == "link"
+        assert get("//tmp/link_copy&/@target_path", tx=tx) == "//tmp/map_node"
 
     @authors("ignat")
     def test_embedded_attributes(self):
@@ -1505,6 +1525,28 @@ class TestCypress(YTEnvSetup):
         assert not get("//tmp/l2&/@broken")
         remove("//tmp/l1")
         assert get("//tmp/l2&/@broken")
+
+    @authors("h0pless")
+    def test_link_broken_under_tx(self):
+        create("table", "//tmp/table")
+        link("//tmp/table", "//tmp/link")
+        tx = start_transaction()
+        remove("//tmp/table", tx=tx)
+        assert not get("//tmp/link&/@broken")
+        assert get("//tmp/link&/@broken", tx=tx)
+
+    @authors("h0pless")
+    def test_link_broken_under_tx_snapshot(self):
+        table_id = create("table", "//tmp/table")
+        link("//tmp/table", "//tmp/path_link")
+        link(f"#{table_id}", "//tmp/id_link")
+
+        tx = start_transaction()
+        lock("//tmp/table", mode="snapshot", tx=tx)
+        remove("//tmp/table")
+
+        assert get("//tmp/path_link&/@broken", tx=tx)
+        assert not get("//tmp/id_link&/@broken", tx=tx)
 
     @authors("babenko", "danilalexeev")
     def test_link_as_copy_target_fail(self):
@@ -5918,6 +5960,35 @@ class TestCypressSequoia(TestCypressMulticell):
         "12": {"roles": ["sequoia_node_host"]},
         "13": {"roles": ["chunk_host"]},
     }
+
+    @authors("h0pless")
+    def test_copy_table_snapshot_permissions(self):
+        create_user("snapshot_lover")
+        create("map_node", "//tmp/map_node", attributes={
+            "inherit_acl": False,
+            "acl": [make_ace("allow", "snapshot_lover", ["read", "write", "modify_children"])],
+        })
+        src_path = "//tmp/map_node/original"
+        original_node_id = create("table", src_path)
+
+        tx = start_transaction(authenticated_user="snapshot_lover")
+        lock(src_path, tx=tx, mode="snapshot", authenticated_user="snapshot_lover")
+        # Should not throw.
+        copy(
+            f"#{original_node_id}",
+            "//tmp/map_node/before_replacement",
+            tx=tx,
+            authenticated_user="snapshot_lover",
+        )
+
+        create("table", src_path, force=True)
+        # Should not throw.
+        copy(
+            f"#{original_node_id}",
+            "//tmp/map_node/after_replacement",
+            tx=tx,
+            authenticated_user="snapshot_lover",
+        )
 
     @authors("theevilbird")
     def test_unstaged_nodes_nested_tx(self):

@@ -506,6 +506,10 @@ public:
             externalCellTag = NotReplicatedCellTagSentinel;
         }
 
+        if (isExternalizable && IsSequoiaId(hintId) && !external) {
+            THROW_ERROR_EXCEPTION("Sequoia chunk owners cannot be non-external");
+        }
+
         if (externalCellTag == multicellManager->GetPrimaryCellTag()) {
             THROW_ERROR_EXCEPTION("Cannot place externalizable nodes at primary cell");
         }
@@ -1214,7 +1218,7 @@ private:
                 auto result = std::accumulate(resourceUsage.begin(), resourceUsage.end(), LocalCellResourceUsage_);
 
                 TStringStream output;
-                TYsonWriter writer(&output, EYsonFormat::Binary);
+                TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
                 SerializeRichClusterResources(result, &writer, Bootstrap_);
                 writer.Flush();
                 Promise_.Set(TYsonString(output.Str()));
@@ -5198,7 +5202,8 @@ private:
             if (node->GetType() != EObjectType::Link ||
                 !IsObjectAlive(node->GetTrunkNode()) ||
                 !node->GetReachable() ||
-                node->GetLockMode() == ELockMode::Snapshot)
+                node->GetLockMode() == ELockMode::Snapshot ||
+                !ShouldMirrorCypressLink(Bootstrap_, node->As<TLinkNode>()))
             {
                 continue;
             }

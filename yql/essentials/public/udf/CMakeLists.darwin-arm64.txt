@@ -40,6 +40,7 @@ target_sources(essentials-public-udf PRIVATE
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_helpers.cpp
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_log.cpp
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_registrator.cpp
+  ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_secure_params_provider.cpp
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_static_registry.cpp
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_string.cpp
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_type_builder.cpp
@@ -66,6 +67,7 @@ target_sources(essentials-public-udf PRIVATE
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_pg_type_description.h
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_ptr.h
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_registrator.h
+  ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_secure_params_provider.h
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_static_library.h
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_static_registry.h
   ${PROJECT_SOURCE_DIR}/yql/essentials/public/udf/udf_string.h

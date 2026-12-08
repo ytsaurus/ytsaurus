@@ -624,18 +624,28 @@ void TTableNodeTypeHandlerBase<TImpl>::DoClone(
     if (!IsHiveMutation()) {
         if (mode == ENodeCloneMode::Move) {
             if (auto sourceSecondaryIndex = trunkSourceNode->GetIndexTo()) {
-                THROW_ERROR_EXCEPTION_IF(factory->GetTransaction(),
-                    "Cannot move table %v with index %v within a transaction",
-                    trunkSourceNode->GetId(),
-                    sourceSecondaryIndex->GetId());
-                factory->RegisterMovedIndex(sourceSecondaryIndex, clonedTrunkNode, /*isIndexTable*/ true);
+                if (factory->GetTransaction()) {
+                    THROW_ERROR_EXCEPTION_UNLESS(
+                        factory->ShouldAllowSecondaryIndexAbandonment(),
+                        "Cannot move table %v with index %v within a transaction, consider specifying "
+                        "\"allow_secondary_index_abandonment\" option",
+                        trunkSourceNode->GetId(),
+                        sourceSecondaryIndex->GetId());
+                } else {
+                    factory->RegisterMovedIndex(sourceSecondaryIndex, clonedTrunkNode, /*isIndexTable*/ true);
+                }
             }
             for (auto sourceSecondaryIndex : GetValuesSortedByKey(trunkSourceNode->SecondaryIndices())) {
-                THROW_ERROR_EXCEPTION_IF(factory->GetTransaction(),
-                    "Cannot move table %v with index %v within a transaction",
-                    trunkSourceNode->GetId(),
-                    sourceSecondaryIndex->GetId());
-                factory->RegisterMovedIndex(sourceSecondaryIndex, clonedTrunkNode, /*isIndexTable*/ false);
+                if (factory->GetTransaction()) {
+                    THROW_ERROR_EXCEPTION_UNLESS(
+                        factory->ShouldAllowSecondaryIndexAbandonment(),
+                        "Cannot move table %v with index %v within a transaction, consider specifying "
+                        "\"allow_secondary_index_abandonment\" option",
+                        trunkSourceNode->GetId(),
+                        sourceSecondaryIndex->GetId());
+                } else {
+                    factory->RegisterMovedIndex(sourceSecondaryIndex, clonedTrunkNode, /*isIndexTable*/ false);
+                }
             }
         } else if (!factory->ShouldAllowSecondaryIndexAbandonment()) {
             if (trunkSourceNode->GetIndexTo()) {

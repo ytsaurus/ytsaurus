@@ -291,8 +291,11 @@ def parametrize_external(func):
     index = spec.args.index("external")
 
     def wrapper(func, self, *args, **kwargs):
-        if self.NUM_SECONDARY_MASTER_CELLS == 0 and args[index - 1] is True:
+        external = args[index - 1]
+        if external is True and self.NUM_SECONDARY_MASTER_CELLS == 0:
             pytest.skip("No secondary cells")
+        if external is False and self.ENABLE_TMP_ROOTSTOCK:
+            pytest.skip("Non-external nodes are not supported in Sequoia")
         return func(self, *args, **kwargs)
 
     return pytest.mark.parametrize("external", [False, True])(decorator.decorate(func, wrapper))
@@ -357,6 +360,7 @@ class YTEnvSetup(object):
     DEFER_SECONDARY_CELL_START = False
     ENABLE_SECONDARY_CELLS_CLEANUP = True
     MASTER_CELL_DESCRIPTORS = {}
+    CHUNK_HOST_CELL_TAGS = []
     NUM_NODES = 5
     DEFER_NODE_START = False
     NUM_CHAOS_NODES = 0
@@ -1136,6 +1140,12 @@ class YTEnvSetup(object):
     def setup_class(cls, test_name=None, run_id=None):
         logging.basicConfig(level=logging.INFO)
 
+        cls.CHUNK_HOST_CELL_TAGS = sorted(
+            int(cell_tag)
+            for cell_tag, descriptor in cls.MASTER_CELL_DESCRIPTORS.items()
+            if "chunk_host" in descriptor["roles"]
+        )
+
         # COMPAT(kvk1920): drop when compat tests version will become >= 25.2.
         cls._maybe_skip_compat_tests_for_sequoia()
 
@@ -1461,6 +1471,8 @@ class YTEnvSetup(object):
         if resend_full_job_info:
             yt_commands.print_debug("Resend full job info is enabled")
             config["%true"]["exec_node"]["controller_agent_connector"]["resend_full_job_info"] = True
+
+        config["%true"]["exec_node"].setdefault("chunk_cache", {})["disk_space_gap_bytes"] = 0
 
         cls._apply_effective_config_patch(config, "DELTA_DYNAMIC_NODE_CONFIG", cluster_index)
 
@@ -2151,6 +2163,9 @@ class YTEnvSetup(object):
             self._wait_for_jobs_to_vanish(driver=driver)
 
         self._abort_transactions(driver=driver)
+
+        # The upcoming gc_collect() calls wait for the zombie queue to drain.
+        yt_commands.set("//sys/@config/object_manager/gc_sweep_period", 10, driver=driver)
 
         if self.get_param("USE_SEQUOIA", cluster_index):
             scions = yt_commands.ls("//sys/scions", driver=driver)

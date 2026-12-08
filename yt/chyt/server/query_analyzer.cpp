@@ -596,7 +596,7 @@ TSecondaryQueryBuilder::TSecondaryQueryBuilder(
 
 TSecondaryQuery TSecondaryQueryBuilder::CreateSecondaryQuery(
     const TRange<TSubquery>& threadSubqueries,
-    const THashMap<TChunkId, TRefCountedMiscExtPtr>& miscExtMap,
+    const TQueryInput& queryInput,
     int subqueryIndex,
     i64 inputStreamCount,
     bool isCompleteSubquery,
@@ -639,7 +639,7 @@ TSecondaryQuery TSecondaryQueryBuilder::CreateSecondaryQuery(
         spec.InputSpecsTruncated = !isCompleteSubquery;
 
         if (!spec.QuerySettings->Execution->EnableMinMaxOptimization || !spec.TableStatistics.has_value()) {
-            FillDataSliceDescriptors(spec.InputSpecs, miscExtMap, TRange(stripes));
+            FillDataSliceDescriptors(spec.InputSpecs, queryInput, TRange(stripes));
         }
 
         auto protoSpec = NYT::ToProto<NProto::TSubquerySpec>(spec);
@@ -1599,6 +1599,9 @@ std::shared_ptr<TSecondaryQueryBuilder> TQueryAnalyzer::GetSecondaryQueryBuilder
         auto& spec = tableSpecs.emplace_back(specTemplate);
         spec.TableIndex = index;
         spec.ReadSchema = Storages_[index]->GetSchema();
+        spec.SubqueryOptions.AllTablesStatic = std::ranges::none_of(Storages_[index]->GetTables(), [] (const auto& table) {
+            return table->Dynamic;
+        });
 
         std::string scalarName = Format("yt_table_%v", index);
 

@@ -8,6 +8,7 @@ SRCS(
 
 PEERDIR(
     yt/yt/flow/library/cpp/companion/server
+    yt/yt/flow/tests/companion/all_states_cpp
 )
 
 END()

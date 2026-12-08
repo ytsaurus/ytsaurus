@@ -106,6 +106,14 @@ PIPELINE_TABLES_PRESET = {
             },
         },
     },
+    "repaired_messages": {
+        "$merge_presets": ["builtin:pipeline_sorted_table_preset"],
+        "clusters": {
+            "_all_data_clusters": {
+                "attributes": deepcopy(_PIPELINE_TABLE_DEFINITIONS["repaired_messages"]["attributes"]),
+            },
+        },
+    },
     "timers": {
         "$merge_presets": ["builtin:pipeline_sorted_table_preset"],
         "clusters": {
@@ -331,7 +339,8 @@ PIPELINE_TABLES_PRESET = {
                     "chunk_writer": {
                         "block_size": 300,
                         "max_block_size": 500,
-                        "desired_chunk_size": 300,
+                        # Remove the old chunk size override on existing tables.
+                        "desired_chunk_size": None,
                     },
                     "tablet_balancer_config": {
                         "min_tablet_size": 300,
@@ -366,7 +375,8 @@ PIPELINE_TABLES_PRESET = {
                     "chunk_writer": {
                         "block_size": 300,
                         "max_block_size": 500,
-                        "desired_chunk_size": 300,
+                        # Remove the old chunk size override on existing tables.
+                        "desired_chunk_size": None,
                     },
                     "tablet_balancer_config": {
                         "min_tablet_size": 300,

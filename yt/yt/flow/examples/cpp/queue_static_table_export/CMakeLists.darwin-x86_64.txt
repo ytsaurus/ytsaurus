@@ -32,7 +32,7 @@ target_compile_options(yt-flow-examples-cpp-queue_static_table_export PRIVATE
 target_link_libraries(yt-flow-examples-cpp-queue_static_table_export PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   extensions-static_table_export-process_function
   library-cpp-computation

@@ -20,6 +20,8 @@
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
+#include <yt/yt/core/ytree/ephemeral_node_factory.h>
+
 #include <library/cpp/containers/absl/flat_hash_map.h>
 #include <library/cpp/iterator/zip.h>
 
@@ -128,6 +130,7 @@ void TSwiftOrderedSourceComputation::DoExecute(const IComputationRunContextPtr& 
         auto iterGuard = StartRunIteration(context);
         const auto [now, uniqueSeqNo] = GenerateGlobalUniqueSeqNo();
         DoInit(StateManager_->CreateContext());
+        CommitInitialSourceProgress();
         isFinished = UpdateStatus(/*reportTime*/ now, /*systemWatermark*/ now, prepareInflights(WatermarkGenerator_->Apply(BuildInflights(context, now), {*ActiveSourceStreamId_}), now));
         FinishRunIteration();
     }
@@ -138,7 +141,7 @@ void TSwiftOrderedSourceComputation::DoExecute(const IComputationRunContextPtr& 
         auto iterGuard = StartRunIteration(context);
         auto dynamicSpec = GetDynamicSpec();
 
-        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec, GetDynamicPartitionSpec());
+        const auto outputLimitsCheckResult = CheckOutputLimits(dynamicSpec);
         const auto partitionReadWatermark = WatermarkGenerator_->GetPartitionReadWatermark(OrderedSource_->GetReadEventWatermark());
         const bool alignmentCheck = !dynamicSpec->Draining
             ? watermarkAligner->IsAllowToRead(partitionReadWatermark, GetEpochWatermarkState())
@@ -479,17 +482,13 @@ void TSwiftOrderedSourceComputation::ProcessDistributedMessages(const IComputati
         });
 }
 
-bool TSwiftOrderedSourceComputation::HasReadDelays() const
-{
-    const auto& alignment = GetSpec()->WatermarkStrategy->WatermarkAlignment;
-    return alignment && alignment->ReadDelays && !alignment->ReadDelays->empty();
-}
-
 TComputationStatusPtr TSwiftOrderedSourceComputation::GetStatus()
 {
     auto status = TOrderedSourceComputationBase::GetStatus();
     if (auto readDelay = ReadDelayStatus_.Acquire()) {
-        status->PartitionStatus->AddChild("read_delay", ConvertTo<IMapNodePtr>(readDelay));
+        auto& payload = status->PartitionStatus->ComputationStatus;
+        payload = GetEphemeralNodeFactory()->CreateMap();
+        payload->AddChild("read_delay", ConvertTo<IMapNodePtr>(readDelay));
     }
     return status;
 }

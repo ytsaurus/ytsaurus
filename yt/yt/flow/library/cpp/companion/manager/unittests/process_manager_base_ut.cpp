@@ -1,6 +1,5 @@
 #include <yt/yt/core/test_framework/framework.h>
 
-#include <yt/yt/flow/library/cpp/companion/client/companion_singleton_state.h>
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 #include <yt/yt/flow/library/cpp/companion/manager/companion_entrypoint.h>
 #include <yt/yt/flow/library/cpp/companion/manager/companion_process_manager.h>
@@ -36,6 +35,7 @@ class TFakeProcessManager
 public:
     TFakeProcessManager(
         const IInvokerPtr& invoker,
+        TCompanionExecutionConfigPtr companionConfig,
         TDuration startupGracePeriod,
         std::function<TError(int healthCheckIndex)> healthCheckScript,
         bool spawnFailingProcess = false,
@@ -55,7 +55,8 @@ public:
             /*metricsCollectionInterval*/ TDuration::Hours(1),
             NLogging::TLogger("FakeProcessManager"),
             NProfiling::TProfiler(),
-            statusProfiler)
+            statusProfiler,
+            std::move(companionConfig))
         , StatusProfiler_(std::move(statusProfiler))
         , HealthCheckScript_(std::move(healthCheckScript))
         , SpawnFailingProcess_(spawnFailingProcess)
@@ -164,38 +165,24 @@ class TProcessManagerBaseTest
 protected:
     NConcurrency::TActionQueuePtr ActionQueue_ = New<NConcurrency::TActionQueue>("Test");
 
-    //! A manager captures the companion config at construction time, so install one
-    //! with a port before the test builds its manager — just like a configured worker.
-    //! The port is reserved by the test framework: Start() hunts for zombies on it, and
-    //! a hard-coded one would point that hunt at somebody else's live process.
+    TCompanionExecutionConfigPtr CompanionConfig_ = New<TCompanionExecutionConfig>();
+
+    //! Reserve a port so Start() only looks for stale processes on a test-owned port.
     void SetUp() override
     {
-        PreviousConfig_ = GetCompanionExecutionConfig();
         Port_ = NTesting::GetFreePort();
-        SetCompanionPort(static_cast<int>(Port_));
-    }
-
-    void TearDown() override
-    {
-        SetCompanionExecutionConfig(PreviousConfig_);
-    }
-
-    static void SetCompanionPort(int port)
-    {
-        auto config = New<TCompanionExecutionConfig>();
-        config->Port = port;
-        SetCompanionExecutionConfig(config);
+        CompanionConfig_->Port = Port_;
     }
 
 private:
     NTesting::TPortHolder Port_;
-    TCompanionExecutionConfigPtr PreviousConfig_;
 };
 
 TEST_F(TProcessManagerBaseTest, NoRestartsOnHealthCheckFailuresWithinStartupGracePeriod)
 {
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int /*healthCheckIndex*/) {
             return TError("Companion is not ready yet");
@@ -214,6 +201,7 @@ TEST_F(TProcessManagerBaseTest, SlowStartingCompanionRecoversWithinStartupGraceP
 {
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int healthCheckIndex) {
             // The companion answers only after a few failed checks, emulating a slow start.
@@ -235,6 +223,7 @@ TEST_F(TProcessManagerBaseTest, RestartsOnHealthCheckFailuresAfterStartupGracePe
 {
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Zero(),
         [] (int /*healthCheckIndex*/) {
             return TError("Companion is broken");
@@ -253,6 +242,7 @@ TEST_F(TProcessManagerBaseTest, ReportsRetryableErrorAfterStartFailure)
     // When the companion keeps failing to start, the manager surfaces a retryable error on the component status.
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         // Health checks never matter here: the process exits on its own immediately.
         [] (int /*healthCheckIndex*/) {
@@ -280,6 +270,7 @@ TEST_F(TProcessManagerBaseTest, EachIncarnationGetsANewSessionThatFinishesOnExit
     // The process exits right away, so the manager keeps spawning new incarnations.
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int /*healthCheckIndex*/) {
             return TError();
@@ -336,6 +327,7 @@ TEST_F(TProcessManagerBaseTest, CompanionProcessReceivesItsSession)
         "-c",
         Format("printenv YT_FLOW_COMPANION_CONFIG > %v.tmp && mv %v.tmp %v && exec sleep 30", configPath, configPath, configPath),
     };
+    CompanionConfig_->Transport = ECompanionTransport::YTRpc;
     auto manager = New<THealthyCompanionProcessManager>(
         ActionQueue_->GetInvoker(),
         /*companionClient*/ nullptr,
@@ -347,7 +339,8 @@ TEST_F(TProcessManagerBaseTest, CompanionProcessReceivesItsSession)
         NLogging::TLogger("CompanionProcessManager"),
         NProfiling::TProfiler(),
         CreateSyncStatusProfiler(),
-        entrypoint);
+        entrypoint,
+        CompanionConfig_);
     manager->Start();
 
     WaitForPredicate([&] {
@@ -357,6 +350,7 @@ TEST_F(TProcessManagerBaseTest, CompanionProcessReceivesItsSession)
         NYson::TYsonString(TUnbufferedFileInput(configPath).ReadAll()));
     EXPECT_FALSE(config->SessionId.empty());
     EXPECT_EQ(manager->GetSessionId(), config->SessionId);
+    EXPECT_EQ(ECompanionTransport::YTRpc, config->Transport);
 
     manager->Shutdown();
 }
@@ -365,6 +359,7 @@ TEST_F(TProcessManagerBaseTest, ThrowsOnInvalidParameters)
 {
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int /*healthCheckIndex*/) {
             return TError("Companion is not ready yet");
@@ -392,9 +387,10 @@ TEST_F(TProcessManagerBaseTest, ThrowsOnInvalidParameters)
 
 TEST_F(TProcessManagerBaseTest, ThrowsWhenCompanionPortIsNotConfigured)
 {
-    SetCompanionPort(0);
+    CompanionConfig_->Port = 0;
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int /*healthCheckIndex*/) {
             return TError();
@@ -411,6 +407,7 @@ TEST_F(TProcessManagerBaseTest, ShutdownDoesNotContextSwitch)
     auto healthCheckPromise = NewPromise<void>();
     auto manager = New<TFakeProcessManager>(
         ActionQueue_->GetInvoker(),
+        CompanionConfig_,
         /*startupGracePeriod*/ TDuration::Minutes(1),
         [] (int /*healthCheckIndex*/) {
             return TError();

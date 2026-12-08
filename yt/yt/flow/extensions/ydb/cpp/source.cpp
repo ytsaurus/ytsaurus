@@ -278,7 +278,8 @@ TYdbSourceController::TYdbSourceController(
         GetContext()->Invoker,
         Logger,
         GetContext()->StatusProfiler->WithPrefix("/ydb_info_controller"),
-        CreateYdbStateAccess<TYdbTopicInfoControllerState, TYdbTopologySnapshot>("v0")))
+        CreateYdbStateAccess<TYdbTopicInfoControllerState, TYdbTopologySnapshot>("v0"),
+        GetContext()->GetGroupProfiler))
     , PartitionGraphState_(CreateYdbStateAccess<TYdbPartitionGraphState, TYdbPartitionGraphSnapshot>("v0"))
     , ResolvePartitionsErrorState_(GetContext()->StatusProfiler->ErrorState("/ydb_info_controller/resolve_partitions"))
 { }
@@ -383,7 +384,7 @@ std::optional<NYdb::NTopic::TPartitionInfo> TYdbSourceController::DescribeMissin
         .With("answer", answer);
 }
 
-void TYdbSourceController::ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses)
+void TYdbSourceController::UpdatePartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses)
 {
     auto snapshot = PartitionGraphState_.Read();
     auto completed = RecordYdbPartitionStatuses(&snapshot, statuses, GetSourceIdentity());
@@ -405,15 +406,8 @@ void TYdbSourceController::Commit()
     Info_->Commit();
 }
 
-void TYdbSourceController::ProcessSuppressedGroups(const THashSet<std::string>& groups)
+std::optional<TSourceObservation> TYdbSourceController::ObservePartitions(const THashSet<TKey>& ownedKeys)
 {
-    // GetGroup() names a group after its endpoint, so the two sets are the same thing.
-    Info_->SetUnavailableEndpoints(THashSet<std::string>(groups.begin(), groups.end()));
-}
-
-std::optional<THashMap<TKey, IMapNodePtr>> TYdbSourceController::ListKeys()
-{
-    ReadAlignmentExcludedKeys_.clear();
     const auto clusters = Info_->GetClusters();
     if (clusters.empty()) {
         return std::nullopt;
@@ -440,18 +434,13 @@ std::optional<THashMap<TKey, IMapNodePtr>> TYdbSourceController::ListKeys()
         waitingKeys.insert(clusterKeys.WaitingForOtherPartitions.begin(), clusterKeys.WaitingForOtherPartitions.end());
     }
     PartitionGraphState_.Write(snapshot);
-    ReadAlignmentExcludedKeys_ = std::move(waitingKeys);
-    return keys;
+    auto result = BuildObservation(std::move(keys), ownedKeys);
+    result.WaitingForOtherPartitions = std::move(waitingKeys);
+    return result;
 }
 
-bool TYdbSourceController::IsExcludedFromReadAlignment(const TKey& key) const
+std::optional<TFutureStreamInflight> TYdbSourceController::GetFutureInflight()
 {
-    return ReadAlignmentExcludedKeys_.contains(key);
-}
-
-std::optional<TStreamTraverseDataPtr> TYdbSourceController::GetFutureKeysStreamTraverseData()
-{
-    // The universal controller supports future keys only for computations without timers and inputs.
     const auto& computationSpec = GetContext()->ComputationSpec;
     if (!computationSpec->TimerStreams.empty() || !computationSpec->InputStreamIds.empty()) {
         return std::nullopt;
@@ -469,16 +458,16 @@ std::optional<TStreamTraverseDataPtr> TYdbSourceController::GetFutureKeysStreamT
     });
     const auto now = WaitFor(GetContext()->TimeProvider->GetTimestamp(/*barrier*/ false))
         .ValueOrThrow();
-    auto stream = New<TStreamTraverseData>();
-    stream->Epoch = -1;
+    TFutureStreamInflight result;
+    result.Bounds.Suspended = true;
     // A split creates partitions that are listed only once their ancestors complete, so only a finite
     // source whose every known partition has been listed has no keys to come.
-    stream->State = GetParameters()->Finite && allPartitionsScheduled ? EStreamState::Completed : EStreamState::Drained;
-    stream->SystemWatermark = now;
-    stream->EventWatermark = existingDataIsListed ? now : ZeroSystemTimestamp;
-    stream->InflightMetrics->Count = 0;
-    stream->InflightMetrics->ByteSize = 0;
-    return stream;
+    result.Bounds.Empty = GetParameters()->Finite && allPartitionsScheduled;
+    result.Bounds.MinSystemTimestamp = now;
+    result.Bounds.MinEventTimestamp = existingDataIsListed ? now : ZeroSystemTimestamp;
+    result.Metrics = New<TInflightMetrics>();
+    result.Metrics->ByteSize = 0;
+    return result;
 }
 
 std::string TYdbSourceController::GetGroup(const TKey& key)

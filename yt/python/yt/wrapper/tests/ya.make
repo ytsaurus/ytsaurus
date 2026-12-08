@@ -111,6 +111,9 @@ EXPLICIT_DATA()
 
 IF (NOT OPENSOURCE)
     DATA(
+        # Root filesystem and system layers for the Porto fixtures.
+        sbr://14047309096
+
         # Used for tests with gdb.
         # Directory with cpp_bin_core_crash binary, create it locally and upload with:
         # ya upload ... --ttl=inf

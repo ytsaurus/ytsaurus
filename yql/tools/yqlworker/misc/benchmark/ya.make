@@ -10,5 +10,7 @@ IF (OS_LINUX OR OS_DARWIN)
         yql/tools/yqlworker/misc/test_support
     )
 
+    INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
+
     END()
 ENDIF()

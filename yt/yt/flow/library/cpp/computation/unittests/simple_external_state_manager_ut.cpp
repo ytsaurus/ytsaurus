@@ -6,6 +6,7 @@
 #include <yt/yt/flow/library/cpp/common/state.h>
 #include <yt/yt/flow/library/cpp/common/state_cache.h>
 
+#include <yt/yt/flow/library/cpp/computation/external_state_timestamp.h>
 #include <yt/yt/flow/library/cpp/computation/simple_external_state_manager.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
@@ -22,6 +23,8 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/fluent.h>
+
+#include <limits>
 
 namespace NYT::NFlow {
 namespace {
@@ -170,7 +173,10 @@ protected:
         TColumnSchema("hash", EValueType::Uint64, ESortOrder::Ascending),
         TColumnSchema("key", EValueType::String, ESortOrder::Ascending),
         TColumnSchema("payload", EValueType::String),
+        TColumnSchema("updated_at", EValueType::Uint64),
     });
+
+    TExternalStateTimestampSpecPtr Timestamp_;
 
     //! Key words of every LookupRows call, in call order.
     std::vector<std::vector<std::string>> LookedUp_;
@@ -184,9 +190,10 @@ protected:
             .ValueOrThrow();
     }
 
-    TSimpleExternalStateManagerPtr DoMakeManager()
+    template <class TContext>
+    TIntrusivePtr<TContext> MakeContext()
     {
-        auto context = New<TExternalStateManagerContext>();
+        auto context = New<TContext>();
         context->KeySchema = KeySchema_;
         context->ClientsCache = New<TFixedClientsCache>(Client_);
         context->SerializedInvoker = Queue_->GetInvoker();
@@ -196,10 +203,16 @@ protected:
         context->Logger = NLogging::TLogger("Test");
         context->StateCache = New<TStateCache>(New<TDynamicStateCacheSpec>(), NProfiling::TProfiler{})
             ->WithJob(TJobId(TGuid::Create()), NProfiling::TProfiler{})
-            ->WithName("manager");
+            ->WithName("state");
+        return context;
+    }
 
+    TSimpleExternalStateManagerPtr DoMakeManager()
+    {
+        auto context = MakeContext<TExternalStateManagerContext>();
         auto spec = New<TExternalStateManagerSpec>();
         spec->ExternalStateManagerClassName = "NYT::NFlow::TSimpleExternalStateManager";
+        spec->Timestamp = Timestamp_;
         spec->Parameters = BuildYsonNodeFluently()
             .BeginMap()
             .Item("path")
@@ -236,6 +249,7 @@ protected:
                     builder.AddValue(MakeUnversionedUint64Value(hash, 0));
                     builder.AddValue(MakeUnversionedStringValue(word, 1));
                     builder.AddValue(MakeUnversionedStringValue("p:" + word, 2));
+                    builder.AddValue(MakeUnversionedUint64Value(2345, 3));
                     owningRows->push_back(builder.FinishRow());
                     rows.push_back(owningRows->back());
                 }
@@ -309,6 +323,105 @@ protected:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST(TExternalStateTimestampTest, ParseToSystemTimestamp)
+{
+    auto format = ETimestampFormat::Seconds;
+    EXPECT_EQ(ParseToSystemTimestamp(MakeUnversionedNullValue(), format), ZeroSystemTimestamp);
+    EXPECT_EQ(ParseToSystemTimestamp(MakeUnversionedUint64Value(std::numeric_limits<ui64>::max()), format), InfinitySystemTimestamp);
+    format = ETimestampFormat::MilliSeconds;
+    EXPECT_EQ(ParseToSystemTimestamp(MakeUnversionedInt64Value(1999), format), TSystemTimestamp(1));
+    EXPECT_THROW(ParseToSystemTimestamp(MakeUnversionedInt64Value(-1), format), std::exception);
+    EXPECT_THROW(ParseToSystemTimestamp(MakeUnversionedStringValue("1"), format), std::exception);
+}
+
+TEST_F(TSimpleExternalStateManagerTest, ListFiltersTimestampsAndCachesSchema)
+{
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    Timestamp_->Column = "timestamp";
+    auto manager = MakeManager();
+    auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
+        TColumnSchema("hash", EValueType::Uint64, ESortOrder::Ascending),
+        TColumnSchema("key", EValueType::String, ESortOrder::Ascending),
+        TColumnSchema("timestamp", EValueType::Int64),
+    });
+    EXPECT_CALL(*Client_, GetNode(NYPath::TYPath("//table/@schema"), _))
+        .WillOnce(testing::Return(MakeFuture(NYson::ConvertToYsonString(schema))));
+    EXPECT_CALL(*Client_, SelectRows(testing::HasSubstr("is_null(timestamp) or timestamp <= {time_filter_bound}"), _))
+        .Times(2)
+        .WillRepeatedly([this] (const auto&, const auto&) {
+            return MakeFuture(NApi::TSelectRowsResult{
+                .Rowset = NApi::CreateRowset(KeySchema_, TSharedRange<TUnversionedRow>{}),
+            });
+        });
+    manager->ValidateTimestampFilter();
+    IExternalStateManager::TFilter filter;
+    filter.TimestampUpperBound = TSystemTimestamp(10);
+    for (int iteration = 0; iteration < 2; ++iteration) {
+        WaitFor(manager->List(filter, 2, std::nullopt)).ThrowOnError();
+    }
+}
+
+TEST_F(TSimpleExternalStateManagerTest, TimestampSchemaReadFailureIsFinal)
+{
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    Timestamp_->Column = "timestamp";
+    auto manager = MakeManager();
+    EXPECT_CALL(*Client_, GetNode(NYPath::TYPath("//table/@schema"), _))
+        .WillOnce(testing::Return(MakeFuture<NYson::TYsonString>(TError(NYT::EErrorCode::Timeout, "Schema read timed out"))));
+    EXPECT_CALL(*Client_, SelectRows(_, _)).Times(0);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_THROW_WITH_SUBSTRING(manager->ValidateTimestampFilter(), "Schema read timed out");
+    }
+}
+
+TEST_F(TSimpleExternalStateManagerTest, TimestampAfterLookupAndCacheHit)
+{
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    Timestamp_->Column = "updated_at";
+    Timestamp_->Format = ETimestampFormat::MilliSeconds;
+    auto key = MakeKey(1ul, "k1");
+    ExpectLookups(2);
+
+    WaitFor(BIND([&] {
+        auto check = [&] (const auto& provider) {
+            WaitFor(provider->PreloadKeyStates({key})).ThrowOnError();
+            EXPECT_EQ(provider->GetState(key)->GetTimestamp(), TSystemTimestamp(2));
+        };
+        auto manager = DoMakeManager();
+        check(manager);
+        manager->Sync(New<TFakeRetryableTransaction>());
+        check(manager);
+
+        auto context = MakeContext<TExternalStateJoinerContext>();
+        auto spec = New<TExternalStateJoinerSpec>();
+        spec->ExternalStateJoinerClassName = "NYT::NFlow::TSimpleExternalStateJoiner";
+        spec->JoinOn = New<TStateJoinSpec>();
+        spec->Timestamp = Timestamp_;
+        spec->Parameters = ConvertTo<IMapNodePtr>(NYson::TYsonStringBuf(R"({path="<cluster=test>//table";})"));
+        context->ExternalStateJoinerSpec = std::move(spec);
+        auto dynamicContext = New<TDynamicExternalStateJoinerContext>();
+        dynamicContext->DynamicExternalStateJoinerSpec = New<TDynamicExternalStateJoinerSpec>();
+        dynamicContext->DynamicExternalStateJoinerSpec->Parameters = ConvertTo<IMapNodePtr>(NYson::TYsonStringBuf(R"({cache={ttl="1h";};})"));
+        auto joiner = New<TSimpleExternalStateJoiner>(context, dynamicContext);
+        check(joiner);
+        joiner->Reset();
+        check(joiner);
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ThrowOnError();
+}
+
+TEST_F(TSimpleExternalStateManagerTest, FailedTimestampBindingLeavesKeyUnloaded)
+{
+    Timestamp_ = New<TExternalStateTimestampSpec>();
+    Timestamp_->Column = "payload";
+    auto manager = MakeManager();
+    auto key = MakeKey(1ul, "k1");
+    ExpectLookups(2);
+    EXPECT_THROW_WITH_SUBSTRING(Preload(manager, {key}), "integer");
+    EXPECT_THROW_WITH_SUBSTRING(Preload(manager, {key}), "integer");
+}
 
 TEST_F(TSimpleExternalStateManagerTest, GetStateThrowsWithoutPreload)
 {

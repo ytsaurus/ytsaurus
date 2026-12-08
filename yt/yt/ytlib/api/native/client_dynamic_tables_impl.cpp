@@ -20,6 +20,7 @@
 #include <yt/yt/ytlib/chaos_client/chaos_node_service_proxy.h>
 #include <yt/yt/ytlib/chaos_client/chaos_residency_cache.h>
 #include <yt/yt/ytlib/chaos_client/coordinator_service_proxy.h>
+#include <yt/yt/ytlib/chaos_client/master_cache_channel.h>
 
 #include <yt/yt/ytlib/chunk_client/chunk_meta_extensions.h>
 #include <yt/yt/ytlib/chunk_client/chunk_meta_fetcher.h>
@@ -33,6 +34,8 @@
 
 #include <yt/yt/ytlib/cypress_client/cypress_ypath_proxy.h>
 #include <yt/yt/ytlib/cypress_client/rpc_helpers.h>
+
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
 
 #include <yt/yt/ytlib/hive/cell_directory.h>
 #include <yt/yt/ytlib/hive/cluster_directory.h>
@@ -112,7 +115,6 @@
 
 #include <yt/yt/library/heavy_schema_validation/schema_validation.h>
 
-#include <yt/yt/library/query/base/expr_builder_base.h>
 #include <yt/yt/library/query/base/functions.h>
 #include <yt/yt/library/query/base/query_helpers.h>
 #include <yt/yt/library/query/base/query_preparer.h>
@@ -124,8 +126,6 @@
 #include <yt/yt/library/query/secondary_index/transform.h>
 
 #include <yt/yt_proto/yt/client/table_chunk_format/proto/wire_protocol.pb.h>
-
-#include <library/cpp/int128/int128.h>
 
 #include <library/cpp/yt/misc/range_formatters.h>
 
@@ -393,7 +393,8 @@ std::vector<TTabletInfo> GetChaosTabletInfosImpl(
     TClient& client,
     const TTableMountInfoPtr& tableInfo,
     const std::vector<int>& tabletIndexes,
-    const TGetTabletInfosOptions& options)
+    const TGetTabletInfosOptions& options,
+    const TLogger& Logger)
 {
     if (!tableInfo->ReplicationCardId) {
         return {};
@@ -408,6 +409,7 @@ std::vector<TTabletInfo> GetChaosTabletInfosImpl(
     auto clientOptions = NNative::TClientOptions::FromUser(NSecurityClient::ReplicatorUserName);
 
     std::vector<TFuture<std::vector<TTabletInfo>>> tabletInfoFutures;
+    std::vector<TReplicaId> replicaIds;
     std::vector<IClientPtr> clients;
 
     for (const auto& [replicaId, replicaInfo] : replicationCard->Replicas) {
@@ -424,6 +426,7 @@ std::vector<TTabletInfo> GetChaosTabletInfosImpl(
 
         auto alienClient = alienConnection->CreateNativeClient(clientOptions);
         tabletInfoFutures.push_back(alienClient->GetTabletInfos(replicaInfo.ReplicaPath, tabletIndexes, options));
+        replicaIds.push_back(replicaId);
         clients.push_back(std::move(alienClient));
     }
 
@@ -434,16 +437,63 @@ std::vector<TTabletInfo> GetChaosTabletInfosImpl(
             .With("table_replication_card_id", tableInfo->ReplicationCardId);
     }
 
-    auto result = WaitFor(AllSucceeded(std::move(tabletInfoFutures)).AsUnique())
+    auto result = WaitFor(AllSet(std::move(tabletInfoFutures)).AsUnique())
         .ValueOrThrow();
 
+    i64 tabletIndexesSize = std::ssize(tabletIndexes);
+    for (i64 i = 0; i < std::ssize(result); ++i) {
+        if (auto& replicaTabletInfos = result[i]; replicaTabletInfos.IsOK()) {
+            if (i64 replicaTabletInfosSize = std::ssize(replicaTabletInfos.Value());
+                replicaTabletInfosSize != tabletIndexesSize)
+            {
+                replicaTabletInfos = TError("Replica %v returned %v tablet infos for %v requested tablets",
+                    replicaIds[i],
+                    replicaTabletInfosSize,
+                    tabletIndexesSize);
+            }
+        } else {
+            replicaTabletInfos = replicaTabletInfos.With("replica_id", replicaIds[i]);
+        }
+    }
+
+    std::vector<TError> accumulatedErrors;
     auto replicaTabletInfosIt = result.begin();
-    std::vector<TTabletInfo> tabletInfos = std::move(*replicaTabletInfosIt);
+    for (; replicaTabletInfosIt != result.end() && !replicaTabletInfosIt->IsOK(); ++replicaTabletInfosIt) {
+        YT_TLOG_DEBUG("Could not get tablet infos from replica")
+            .With("TablePath", tableInfo->Path)
+            .With("TableId", tableInfo->TableId)
+            .With("ReplicationCardId", tableInfo->ReplicationCardId)
+            .With(*replicaTabletInfosIt);
+
+        accumulatedErrors.push_back(std::move(*replicaTabletInfosIt));
+    }
+
+    if (replicaTabletInfosIt == result.end()) {
+        THROW_ERROR_EXCEPTION("No valid answers from replicas")
+            .With(std::move(accumulatedErrors))
+            .With("table_path", tableInfo->Path)
+            .With("table_id", tableInfo->TableId)
+            .With("table_replication_card_id", tableInfo->ReplicationCardId);
+    }
+
+    auto tabletInfos = std::move(replicaTabletInfosIt->Value());
     ++replicaTabletInfosIt;
+
     for (; replicaTabletInfosIt != result.end(); ++replicaTabletInfosIt) {
-        for (int tabletIndexIndex = 0; tabletIndexIndex < std::ssize(tabletInfos); ++tabletIndexIndex) {
+        if (!replicaTabletInfosIt->IsOK()) {
+            YT_TLOG_DEBUG("Could not get tablet infos from replica")
+                .With("TablePath", tableInfo->Path)
+                .With("TableId", tableInfo->TableId)
+                .With("ReplicationCardId", tableInfo->ReplicationCardId)
+                .With(*replicaTabletInfosIt);
+            continue;
+        }
+
+        const auto& replicaTabletInfos = replicaTabletInfosIt->Value();
+
+        for (int tabletIndexIndex = 0; tabletIndexIndex < tabletIndexesSize; ++tabletIndexIndex) {
             auto& resultTabletInfo = tabletInfos[tabletIndexIndex];
-            const auto& patchTabletInfo = (*replicaTabletInfosIt)[tabletIndexIndex];
+            const auto& patchTabletInfo = replicaTabletInfos[tabletIndexIndex];
 
             resultTabletInfo.BarrierTimestamp = std::min(
                 resultTabletInfo.BarrierTimestamp,
@@ -592,43 +642,6 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::pair<i128, i128> GetUniformReshardColumnBounds(const TColumnSchema& column)
-{
-    auto type = column.CastToV1Type();
-    bool isSigned = IsIntegralTypeSigned(type);
-    i128 size = static_cast<i128>(1) << GetIntegralTypeBitWidth(type);
-    i128 lower = isSigned ? -size / 2 : 0;
-    i128 upper = lower + size - 1;
-
-    if (column.Expression()) {
-        auto parsed = ParseSource(*column.Expression(), EParseMode::Expression);
-        auto* binaryExpression = std::get<NAst::TExpressionPtr>(parsed->AstHead.Ast)->As<NAst::TBinaryOpExpression>();
-        if (binaryExpression && binaryExpression->Opcode == EBinaryOp::Modulo &&
-            binaryExpression->Rhs.size() == 1)
-        {
-            auto* literal = binaryExpression->Rhs.front()->As<NAst::TLiteralExpression>();
-            if (literal && IsIntegralType(GetType(literal->Value))) {
-                auto value = GetValue(literal->Value);
-                i128 modulo = value.Type == EValueType::Int64
-                    ? static_cast<i128>(value.Data.Int64)
-                    : static_cast<i128>(value.Data.Uint64);
-                if (modulo == 0) {
-                    THROW_ERROR_EXCEPTION("Cannot pick uniform pivot keys for a modulo expression with zero divisor")
-                        .With("column", column.Name());
-                }
-                if (modulo > 0) {
-                    lower = std::max(lower, isSigned ? -modulo + 1 : static_cast<i128>(0));
-                    upper = std::min(upper, modulo - 1);
-                }
-            }
-        }
-    }
-
-    return {lower, upper};
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
 } // namespace
 
 std::vector<TTabletInfo> TClient::DoGetTabletInfos(
@@ -641,7 +654,7 @@ std::vector<TTabletInfo> TClient::DoGetTabletInfos(
         .ValueOrThrow();
 
     if (tableInfo->IsChaosReplicated()) {
-        return GetChaosTabletInfosImpl(*this, tableInfo, tabletIndexes, options);
+        return GetChaosTabletInfosImpl(*this, tableInfo, tabletIndexes, options, Logger);
     }
 
     return GetTabletInfosImpl(tableInfo, tabletIndexes, options);
@@ -1146,6 +1159,15 @@ TLookupRowsResult<IRowset> TClient::DoLookupRowsOnce(
     auto tableInfo = WaitFor(tableMountCache->GetTableInfo(path))
         .ValueOrThrow();
     auto mountCacheWaitTime = timer.GetElapsedTime();
+
+    if (const auto& accessLogger = Connection_->TryGetAccessLoggerIfEnabled()) {
+        accessLogger->LogAccess({
+            .User = Options_.GetAuthenticatedUser(),
+            .TableId = tableInfo->TableId,
+            .TablePath = tableInfo->Path,
+            .Method = std::is_same_v<TRow, TVersionedRow> ? "VersionedLookupRows" : "LookupRows",
+        });
+    }
 
     tableInfo->ValidateDynamic();
     tableInfo->ValidateSorted();
@@ -1943,16 +1965,6 @@ TQueryOptions GetQueryOptions(const TSelectRowsOptions& options, const TConnecti
     return queryOptions;
 }
 
-void PreheatCache(NAst::TQuery* query, const ITableMountCachePtr& mountCache)
-{
-    WaitForFast(AllSucceeded(GetQueryTableInfos(
-        query,
-        mountCache,
-        /*omitIndex*/ false,
-        /*allowMissingIndex*/ true)))
-        .ValueOrThrow();
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 
 bool HeavyRangeInferenceImprovesJoinSubquery(
@@ -2043,11 +2055,32 @@ TSelectRowsResult TClient::DoSelectRowsOnce(
     auto mainTable = NAst::GetMainTablePath(*astQuery);
 
     auto mountCache = CreateStickyCache(Connection_->GetTableMountCache());
-    PreheatCache(astQuery, mountCache);
+    auto tableInfos = WaitForFast(AllSucceeded(GetQueryTableInfos(
+        astQuery,
+        mountCache,
+        /*omitIndex*/ false,
+        /*allowMissingIndex*/ true)))
+        .ValueOrThrow();
+
+    if (const auto& accessLogger = Connection_->TryGetAccessLoggerIfEnabled()) {
+        for (const auto& tableInfo : tableInfos) {
+            if (!tableInfo) {
+                continue;
+            }
+
+            accessLogger->LogAccess({
+                .User = Options_.GetAuthenticatedUser(),
+                .TableId = tableInfo->TableId,
+                .TablePath = tableInfo->Path,
+                .Method = "SelectRows",
+            });
+        }
+    }
 
     TransformWithIndexStatement(
         astQuery,
         mountCache,
+        Connection_->FindReplicationCardCache(),
         &parsedQuery->AstHead);
 
     auto replicaStatusCache = GetNativeConnection()->GetTableReplicaSynchronicityCache();
@@ -2258,7 +2291,11 @@ NYson::TYsonString TClient::DoExplainQuery(
     auto singletonsConfig = TSingletonManager::GetDynamicConfig();
     auto queryEngineConfig = singletonsConfig ? singletonsConfig->GetSingletonConfig<TQueryEngineDynamicConfig>() : nullptr;
 
-    TransformWithIndexStatement(astQuery, cache, &parsedQuery->AstHead);
+    TransformWithIndexStatement(
+        astQuery,
+        cache,
+        Connection_->FindReplicationCardCache(),
+        &parsedQuery->AstHead);
 
     auto replicaStatusCache = Connection_->GetTableReplicaSynchronicityCache();
     auto pickReplicaSession = CreatePickReplicaSession(
@@ -2478,11 +2515,6 @@ std::vector<TLegacyOwningKey> TClient::PickUniformPivotKeys(
     const TYPath& path,
     int tabletCount)
 {
-    if (tabletCount > MaxTabletCount) {
-        THROW_ERROR_EXCEPTION("Tablet count cannot exceed the limit of %v",
-            MaxTabletCount);
-    }
-
     auto proxy = CreateObjectServiceReadProxy(TMasterReadOptions());
     auto req = TTableYPathProxy::Get(path + "/@schema");
     auto rspOrError = WaitFor(proxy.Execute(req));
@@ -2490,43 +2522,7 @@ std::vector<TLegacyOwningKey> TClient::PickUniformPivotKeys(
 
     auto schema = ConvertTo<TTableSchemaPtr>(TYsonString(rspOrError.Value()->value()));
 
-    if (schema->IsEmpty()) {
-        THROW_ERROR_EXCEPTION("Table schema is empty");
-    }
-
-    const auto& column = schema->Columns()[0];
-    if (column.SortOrder() != ESortOrder::Ascending) {
-        THROW_ERROR_EXCEPTION("Table is not sorted");
-    }
-    if (!column.IsOfV1Type()) {
-        THROW_ERROR_EXCEPTION("First key column type %Qv is too complex",
-            *column.LogicalType());
-    }
-    if (!IsIntegralType(column.CastToV1Type())) {
-        THROW_ERROR_EXCEPTION("First key column has improper type: expected integral, got %Qv",
-            *column.LogicalType());
-    }
-
-    auto [lower, upper] = GetUniformReshardColumnBounds(column);
-    i128 rangeSize = upper - lower + 1;
-    bool isSigned = IsIntegralTypeSigned(column.CastToV1Type());
-    tabletCount = static_cast<int>(std::min<i128>(tabletCount, rangeSize));
-
-    TUnversionedOwningRowBuilder builder;
-    std::vector<TLegacyOwningKey> pivots;
-    pivots.push_back(builder.FinishRow());
-
-    for (int tabletIndex = 1; tabletIndex < tabletCount; ++tabletIndex) {
-        i128 value = lower + rangeSize * tabletIndex / tabletCount;
-        if (isSigned) {
-            builder.AddValue(MakeUnversionedInt64Value(static_cast<i64>(value)));
-        } else {
-            builder.AddValue(MakeUnversionedUint64Value(static_cast<ui64>(value)));
-        }
-        pivots.push_back(builder.FinishRow());
-    }
-
-    return pivots;
+    return NQueryClient::ComputeUniformPivotKeys(*schema, tabletCount);
 }
 
 void TClient::DoReshardTableWithPivotKeys(
@@ -4441,13 +4437,26 @@ void TClient::DoPingChaosLease(
     TChaosLeaseId chaosLeaseId,
     const TChaosLeasePingOptions& options)
 {
-    auto channel = GetChaosChannelByObjectIdOrThrow(chaosLeaseId);
+    auto channel = options.UseChaosCache
+        ? ChaosCacheChannel_
+        : GetChaosChannelByObjectIdOrThrow(chaosLeaseId);
+
+    if (!channel) {
+        THROW_ERROR_EXCEPTION("Chaos cache is not configured");
+    }
+
     auto proxy = TChaosNodeServiceProxy(std::move(channel));
 
     auto req = proxy.PingChaosLease();
     req->SetTimeout(options.Timeout.value_or(Connection_->GetConfig()->DefaultChaosNodeServiceTimeout));
     ToProto(req->mutable_chaos_lease_id(), chaosLeaseId);
     req->set_ping_ancestors(options.PingAncestors);
+
+    if (options.UseChaosCache) {
+        SetChaosCacheStickyGroupBalancingHint(
+            chaosLeaseId,
+            req->Header().MutableExtension(NRpc::NProto::TBalancingExt::balancing_ext));
+    }
 
     WaitFor(req->Invoke())
         .ThrowOnError();

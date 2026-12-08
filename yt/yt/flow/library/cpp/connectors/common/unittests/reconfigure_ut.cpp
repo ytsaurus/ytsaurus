@@ -280,7 +280,7 @@ TEST(TCommonBaseReconfigureTest, SourceRetainsStateWhenPartitionSpecIsRejected)
     EXPECT_EQ(source->GetDynamicPartitionSpec()->Limit, 6);
 }
 
-TEST(TCommonBaseReconfigureTest, SourceControllerRetainsStateWhenParametersAreRejected)
+TEST(TCommonBaseReconfigureTest, SourceControllerStopsWhenParametersAreRejected)
 {
     auto context = New<TSourceControllerContext>();
     context->SourceSpec = MakeSourceSpec();
@@ -289,15 +289,14 @@ TEST(TCommonBaseReconfigureTest, SourceControllerRetainsStateWhenParametersAreRe
     auto acceptedContext = MakeDynamicSourceControllerContext(2);
     controller->Reconfigure(acceptedContext);
 
-    EXPECT_THROW(controller->Reconfigure(MakeDynamicSourceControllerContext(0)), std::exception);
+    EXPECT_FALSE(controller->GetStatus());
+    controller->Reconfigure(MakeDynamicSourceControllerContext(0));
 
+    auto error = controller->GetStatus();
+    ASSERT_TRUE(error);
+    EXPECT_THROW_WITH_SUBSTRING(error->ThrowOnError(), "/level");
     EXPECT_EQ(controller->GetDynamicContext(), acceptedContext);
     EXPECT_EQ(controller->GetDynamicParameters()->Level, 2);
-
-    auto nextContext = MakeDynamicSourceControllerContext(5);
-    controller->Reconfigure(nextContext);
-    EXPECT_EQ(controller->GetDynamicContext(), nextContext);
-    EXPECT_EQ(controller->GetDynamicParameters()->Level, 5);
 }
 
 TEST(TCommonBaseReconfigureTest, SinkRetainsStateWhenParametersAreRejected)
@@ -320,7 +319,7 @@ TEST(TCommonBaseReconfigureTest, SinkRetainsStateWhenParametersAreRejected)
     EXPECT_EQ(sink->GetDynamicParameters()->Level, 5);
 }
 
-TEST(TCommonBaseReconfigureTest, SinkControllerRetainsStateWhenParametersAreRejected)
+TEST(TCommonBaseReconfigureTest, SinkControllerStopsWhenParametersAreRejected)
 {
     auto context = New<TSinkControllerContext>();
     context->SinkSpec = MakeSinkSpec();
@@ -329,15 +328,14 @@ TEST(TCommonBaseReconfigureTest, SinkControllerRetainsStateWhenParametersAreReje
     auto acceptedContext = MakeDynamicSinkControllerContext(2);
     controller->Reconfigure(acceptedContext);
 
-    EXPECT_THROW(controller->Reconfigure(MakeDynamicSinkControllerContext(0)), std::exception);
+    EXPECT_FALSE(controller->GetStatus());
+    controller->Reconfigure(MakeDynamicSinkControllerContext(0));
 
+    auto error = controller->GetStatus();
+    ASSERT_TRUE(error);
+    EXPECT_THROW_WITH_SUBSTRING(error->ThrowOnError(), "/level");
     EXPECT_EQ(controller->GetDynamicContext(), acceptedContext);
     EXPECT_EQ(controller->GetDynamicParameters()->Level, 2);
-
-    auto nextContext = MakeDynamicSinkControllerContext(5);
-    controller->Reconfigure(nextContext);
-    EXPECT_EQ(controller->GetDynamicContext(), nextContext);
-    EXPECT_EQ(controller->GetDynamicParameters()->Level, 5);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

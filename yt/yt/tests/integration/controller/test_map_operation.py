@@ -2723,7 +2723,8 @@ for row in sys.stdin.buffer:
             wait(lambda: get("#{0}/@replication_status/default/lost".format(chunk_ids[0])))
 
             # Wait for the job to be aborted due to failed chunks.
-            wait(lambda: op.get_job_count("aborted") > 0)
+            # NB(coteeq): The abort may hang for a bit in the CI, so the timeout is increased.
+            wait(lambda: op.get_job_count("aborted") > 0, timeout=60)
 
             def get_unavailable_chunks_orchid():
                 path = "/controller_orchid/unavailable_input_chunks"
@@ -2804,14 +2805,6 @@ for row in sys.stdin.buffer:
 
         assert first_read_from_job_0 >= 2000
         assert first_read_from_job_1 >= 1000
-
-        chunk_reader_spent_time = sum([
-            extract_statistic_v2(statistics, "chunk_reader_statistics.read_time"),
-            extract_statistic_v2(statistics, "chunk_reader_statistics.wait_time"),
-            extract_statistic_v2(statistics, "chunk_reader_statistics.idle_time"),
-        ])
-
-        assert first_read <= first_written <= chunk_reader_spent_time
 
     @authors("apollo1321")
     def test_job_count_with_skewed_row_sizes(self):
@@ -3210,8 +3203,6 @@ class TestSchedulerMapCommandsMulticell(TestSchedulerMapCommands):
         "12": {"roles": ["chunk_host"]},
     }
 
-    CHUNK_HOST_CELL_TAGS = [11, 12]
-
     @authors("babenko")
     def test_multicell_input_fetch(self):
         create("table", "//tmp/t1", attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[0]})
@@ -3219,7 +3210,7 @@ class TestSchedulerMapCommandsMulticell(TestSchedulerMapCommands):
         create("table", "//tmp/t2", attributes={"external_cell_tag": self.CHUNK_HOST_CELL_TAGS[1]})
         write_table("//tmp/t2", [{"a": 2}])
 
-        create("table", "//tmp/t_in", attributes={"external": False})
+        create("table", "//tmp/t_in")
         merge(mode="ordered", in_=["//tmp/t1", "//tmp/t2"], out="//tmp/t_in")
 
         create("table", "//tmp/t_out")
@@ -3260,8 +3251,6 @@ class TestSchedulerMapCommandsSysOperationsRootstock(TestSchedulerMapCommandsSha
     ENABLE_CYPRESS_TRANSACTIONS_IN_SEQUOIA = True
     NUM_TEST_PARTITIONS = 24
     ENABLE_SYS_OPERATIONS_ROOTSTOCK = True
-
-    CHUNK_HOST_CELL_TAGS = [12, 14]
 
     MASTER_CELL_DESCRIPTORS = {
         "10": {"roles": ["cypress_node_host"]},

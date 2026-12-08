@@ -77,6 +77,11 @@ protected:
     {
         return ConvertTo<int>(GetNode(path));
     }
+
+    bool GetZeroDiff(TVersion patchId)
+    {
+        return ConvertTo<bool>(GetNodeByYPath(BuildDynamicSpecPatchesResponse(State_, patchId), "/patches/0/zero_diff"));
+    }
 };
 
 INodePtr MakeNestedMap(int depth)
@@ -120,13 +125,193 @@ TEST_F(TDynamicSpecPatchTest, EqualBaseValueIsPinnedAcrossRelease)
     EXPECT_EQ(State_->Patches[0]->Version, patchVersion);
     EXPECT_EQ(State_->Patches[0]->Comment, "Keep this value");
     EXPECT_EQ(State_->Patches[0]->Timestamp, State_->GetLastUpdate());
+    EXPECT_TRUE(GetZeroDiff(patchVersion));
     SetBase("{x=2;}");
+    EXPECT_FALSE(GetZeroDiff(patchVersion));
     EXPECT_GT(State_->GetVersion(), patchVersion);
     EXPECT_EQ(GetInt("/x"), 1);
     EXPECT_EQ(State_->Patches[0]->Version, patchVersion);
     CancelPatch(patchVersion);
     EXPECT_EQ(GetInt("/x"), 2);
     EXPECT_TRUE(State_->Patches.empty());
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffComparesEachPatchWithBaseIndependently)
+{
+    SetBase("{x=1;}");
+    Set("/x", "2");
+    auto firstPatch = State_->GetVersion();
+    Set("/x", "1");
+    auto secondPatch = State_->GetVersion();
+    auto original = ConvertToNode(State_);
+    auto snapshot = BuildDynamicSpecPatchesResponse(State_);
+    EXPECT_FALSE(ConvertTo<bool>(GetNodeByYPath(snapshot, "/patches/0/zero_diff")));
+    EXPECT_TRUE(ConvertTo<bool>(GetNodeByYPath(snapshot, "/patches/1/zero_diff")));
+    EXPECT_FALSE(GetZeroDiff(firstPatch));
+    EXPECT_TRUE(GetZeroDiff(secondPatch));
+    EXPECT_TRUE(AreNodesEqual(original, ConvertToNode(State_)));
+    EXPECT_FALSE(ConvertTo<bool>(GetNodeByYPath(original, "/patches/0/zero_diff")));
+
+    State_ = ConvertTo<TVersionedDynamicPipelineSpecPtr>(ConvertToYsonString(State_));
+    SetBase("{x=2;}");
+    EXPECT_TRUE(GetZeroDiff(firstPatch));
+    EXPECT_FALSE(GetZeroDiff(secondPatch));
+    EXPECT_EQ(GetInt("/x"), 1);
+    CancelPatch(secondPatch);
+    EXPECT_EQ(GetInt("/x"), 2);
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffRequiresAllChangesToMatchBase)
+{
+    SetBase("{x=1;y=2;}");
+    Patch({
+        .Operation = EDynamicSpecPatchAction::Set,
+        .Changes = {MakeChange("/x", 1), MakeChange("/y", 2)},
+        .Comment = "Pin both values",
+    });
+    auto patchId = State_->GetVersion();
+    EXPECT_TRUE(GetZeroDiff(patchId));
+    SetBase("{x=1;y=3;}");
+    EXPECT_FALSE(GetZeroDiff(patchId));
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffComparesWholeMapReplacement)
+{
+    SetBase("{x={a=1;b=2;};}");
+    Set("/x", "{b=2;a=1;}");
+    EXPECT_TRUE(GetZeroDiff(State_->GetVersion()));
+    Set("/x", "{a=1;}");
+    EXPECT_FALSE(GetZeroDiff(State_->GetVersion()));
+    Set("/x", "{}");
+    auto emptyMapPatch = State_->GetVersion();
+    EXPECT_FALSE(GetZeroDiff(emptyMapPatch));
+    SetBase("{x={};}");
+    EXPECT_TRUE(GetZeroDiff(emptyMapPatch));
+    SetBase("{}");
+    EXPECT_FALSE(GetZeroDiff(emptyMapPatch));
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffNormalizesSpecDefaults)
+{
+    SetBase("{}");
+    Set("/controller_connector", "{}");
+    EXPECT_TRUE(GetZeroDiff(State_->GetVersion()));
+    Set("/controller_connector/controller_wait_timeout", "567");
+    EXPECT_FALSE(GetZeroDiff(State_->GetVersion()));
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffComparesDoubles)
+{
+    SetBase("{computations={noop={tracer={trace_probability=0.0;};};};}");
+    Set("/computations/noop/tracer/trace_probability", "0.5");
+    EXPECT_FALSE(GetZeroDiff(State_->GetVersion()));
+    Set("/computations/noop/tracer/trace_probability", "0.0");
+    EXPECT_TRUE(GetZeroDiff(State_->GetVersion()));
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffComparesAttributes)
+{
+    SetBase("{x=<threshold=1;>1;}");
+    Set("/x", "<threshold=2;>1");
+    EXPECT_FALSE(GetZeroDiff(State_->GetVersion()));
+    Set("/x", "<threshold=1;>1");
+    EXPECT_TRUE(GetZeroDiff(State_->GetVersion()));
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffIsPersistedAndListingDoesNotRecomputeIt)
+{
+    SetBase("{x=1;}");
+    Set("/x", "1");
+    auto patchId = State_->GetVersion();
+    auto serialized = ConvertToYsonString(State_);
+    State_ = ConvertTo<TVersionedDynamicPipelineSpecPtr>(serialized);
+    EXPECT_EQ(State_->Patches[0]->ZeroDiff, true);
+    EXPECT_TRUE(GetZeroDiff(patchId));
+
+    State_->Patches[0]->Changes[0].Value = ConvertToNode(2);
+    EXPECT_TRUE(GetZeroDiff(patchId));
+    auto original = ConvertToNode(State_);
+    auto refreshed = RefreshDynamicSpecPatchZeroDiff(State_, Provider_);
+    EXPECT_GT(refreshed->GetVersion(), State_->GetVersion());
+    EXPECT_EQ(refreshed->Patches[0]->ZeroDiff, false);
+    EXPECT_EQ(refreshed->Patches[0]->Version, patchId);
+    EXPECT_EQ(refreshed->Patches[0]->Timestamp, State_->Patches[0]->Timestamp);
+    EXPECT_EQ(refreshed->Patches[0]->Comment, State_->Patches[0]->Comment);
+    EXPECT_TRUE(AreNodesEqual(original, ConvertToNode(State_)));
+    State_ = refreshed;
+    EXPECT_FALSE(GetZeroDiff(patchId));
+    auto unchanged = RefreshDynamicSpecPatchZeroDiff(State_, Provider_);
+    EXPECT_EQ(unchanged->GetVersion(), State_->GetVersion());
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffRefreshMigratesLegacyPatches)
+{
+    SetBase("{x=1;}");
+    Set("/x", "1");
+    auto firstPatch = State_->GetVersion();
+    Set("/x", "2");
+    auto secondPatch = State_->GetVersion();
+    auto row = ConvertToNode(State_);
+    for (const auto& patch : row->AsMap()->GetChildOrThrow("patches")->AsList()->GetChildren()) {
+        patch->AsMap()->RemoveChild("zero_diff");
+    }
+    State_ = ConvertTo<TVersionedDynamicPipelineSpecPtr>(row);
+    EXPECT_FALSE(State_->Patches[0]->ZeroDiff.has_value());
+    EXPECT_FALSE(State_->Patches[1]->ZeroDiff.has_value());
+    EXPECT_FALSE(GetZeroDiff(firstPatch));
+    State_ = RefreshDynamicSpecPatchZeroDiff(State_, Provider_);
+    EXPECT_TRUE(GetZeroDiff(firstPatch));
+    EXPECT_FALSE(GetZeroDiff(secondPatch));
+    EXPECT_EQ(State_->Patches[1]->ZeroDiff, false);
+    State_ = ConvertTo<TVersionedDynamicPipelineSpecPtr>(ConvertToYsonString(State_));
+    EXPECT_EQ(State_->Patches[0]->ZeroDiff, true);
+    EXPECT_EQ(State_->Patches[1]->ZeroDiff, false);
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffIsUpdatedWhenPatchChanges)
+{
+    SetBase("{x=1;}");
+    Set("/x", "1");
+    auto patchId = State_->GetVersion();
+    EXPECT_TRUE(GetZeroDiff(patchId));
+    Patch({
+        .Operation = EDynamicSpecPatchAction::Set,
+        .Path = "/x",
+        .Value = ConvertToNode(2),
+        .PatchVersion = patchId,
+    });
+    EXPECT_FALSE(GetZeroDiff(patchId));
+    Patch({
+        .Operation = EDynamicSpecPatchAction::Set,
+        .Path = "/x",
+        .Value = ConvertToNode(1),
+        .PatchVersion = patchId,
+    });
+    EXPECT_TRUE(GetZeroDiff(patchId));
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffKeepsPatchesReadableWithInvalidPaths)
+{
+    SetBase("{x=1;}");
+    Set("/x", "1");
+    for (auto path : {"", "/", "x", "/x/*"}) {
+        State_->Patches[0]->Changes[0].Path = path;
+        State_ = RefreshDynamicSpecPatchZeroDiff(State_, Provider_);
+        EXPECT_FALSE(GetZeroDiff(State_->Patches[0]->Version));
+    }
+}
+
+TEST_F(TDynamicSpecPatchTest, ZeroDiffPreservesListOrderAndEscapedPaths)
+{
+    SetBase("{x=[1;2;];\"x/y\"=3;}");
+    Set("/x/0", "1");
+    EXPECT_TRUE(GetZeroDiff(State_->GetVersion()));
+    Set("/x", "[2;1;]");
+    EXPECT_FALSE(GetZeroDiff(State_->GetVersion()));
+    Set("/x\\/y", "3");
+    EXPECT_TRUE(GetZeroDiff(State_->GetVersion()));
+    Set("/x\\/y", "4");
+    EXPECT_FALSE(GetZeroDiff(State_->GetVersion()));
 }
 
 TEST_F(TDynamicSpecPatchTest, PatchesCannotChangeTargetState)
@@ -152,7 +337,7 @@ TEST_F(TDynamicSpecPatchTest, ParentReplacementPreservesOlderChildPatches)
     EXPECT_EQ(State_->Patches[0]->Version, firstChildPatch);
     EXPECT_EQ(State_->Patches[1]->Version, secondChildPatch);
     EXPECT_EQ(State_->Patches[2]->Version, parentPatch);
-    EXPECT_EQ(BuildDynamicSpecPatchesSnapshot(State_)->AsMap()->GetChildOrThrow("patches")->AsList()->GetChildCount(), 3);
+    EXPECT_EQ(BuildDynamicSpecPatchesResponse(State_)->AsMap()->GetChildOrThrow("patches")->AsList()->GetChildCount(), 3);
     EXPECT_EQ(GetInt("/x/a"), 30);
     EXPECT_FALSE(GetNode("/x/b"));
     EXPECT_FALSE(GetNode("/x/c"));
@@ -227,13 +412,13 @@ TEST_F(TDynamicSpecPatchTest, CancelChildPatchRestoresWholeParentPatch)
     auto childPath = "/computations/noop/output_store/table_request/select_limit_multiplier";
     Set(parentPath, "{select_limit_multiplier=10;select_min_limit=20;}", "Replace table request");
     auto parentPatch = State_->GetVersion();
-    auto parentChanges = GetNodeByYPath(BuildDynamicSpecPatchesSnapshot(State_, parentPatch), "/patches/0/changes/0/value");
+    auto parentChanges = GetNodeByYPath(BuildDynamicSpecPatchesResponse(State_, parentPatch), "/patches/0/changes/0/value");
 
     Set(childPath, "45", "Patch limit");
     auto childPatch = State_->GetVersion();
     EXPECT_EQ(GetInt(childPath), 45);
     EXPECT_EQ(ConvertTo<NYTree::TSize>(GetNode(std::string(parentPath) + "/select_min_limit")), NYTree::TSize(20));
-    auto changesWithChild = GetNodeByYPath(BuildDynamicSpecPatchesSnapshot(State_, parentPatch), "/patches/0/changes/0/value");
+    auto changesWithChild = GetNodeByYPath(BuildDynamicSpecPatchesResponse(State_, parentPatch), "/patches/0/changes/0/value");
     EXPECT_TRUE(AreNodesEqual(parentChanges, changesWithChild));
 
     CancelPatch(childPatch);
@@ -242,7 +427,7 @@ TEST_F(TDynamicSpecPatchTest, CancelChildPatchRestoresWholeParentPatch)
     ASSERT_EQ(State_->Patches.size(), 1u);
     EXPECT_EQ(State_->Patches[0]->Version, parentPatch);
     EXPECT_TRUE(AreNodesEqual(parentChanges,
-        GetNodeByYPath(BuildDynamicSpecPatchesSnapshot(State_, parentPatch), "/patches/0/changes/0/value")));
+        GetNodeByYPath(BuildDynamicSpecPatchesResponse(State_, parentPatch), "/patches/0/changes/0/value")));
 }
 
 TEST_F(TDynamicSpecPatchTest, NestedChildPatchLeavesEmptyParentPatchIntact)
@@ -250,14 +435,14 @@ TEST_F(TDynamicSpecPatchTest, NestedChildPatchLeavesEmptyParentPatchIntact)
     SetBase("{x={a={b=1;c=2;};};}");
     Set("/x", "{}", "Replace map");
     auto parentPatch = State_->GetVersion();
-    auto parentChanges = GetNodeByYPath(BuildDynamicSpecPatchesSnapshot(State_, parentPatch), "/patches/0/changes/0/value");
+    auto parentChanges = GetNodeByYPath(BuildDynamicSpecPatchesResponse(State_, parentPatch), "/patches/0/changes/0/value");
 
     Set("/x/a/b", "45", "Add nested value");
     auto childPatch = State_->GetVersion();
     EXPECT_EQ(GetInt("/x/a/b"), 45);
     EXPECT_FALSE(GetNode("/x/a/c"));
     EXPECT_TRUE(AreNodesEqual(parentChanges,
-        GetNodeByYPath(BuildDynamicSpecPatchesSnapshot(State_, parentPatch), "/patches/0/changes/0/value")));
+        GetNodeByYPath(BuildDynamicSpecPatchesResponse(State_, parentPatch), "/patches/0/changes/0/value")));
 
     CancelPatch(childPatch);
     EXPECT_TRUE(GetNode("/x"));
@@ -274,7 +459,7 @@ TEST_F(TDynamicSpecPatchTest, PatchListingKeepsRemainingMapReplacement)
     Set("/x/a", "11", "Change child");
     auto childPatch = State_->GetVersion();
 
-    auto snapshot = BuildDynamicSpecPatchesSnapshot(State_);
+    auto snapshot = BuildDynamicSpecPatchesResponse(State_);
     EXPECT_EQ(snapshot->AsMap()->GetChildValueOrThrow<TVersion>("version"), childPatch);
     auto patches = snapshot->AsMap()->GetChildOrThrow("patches")->AsList();
     ASSERT_EQ(patches->GetChildCount(), 2);
@@ -286,9 +471,9 @@ TEST_F(TDynamicSpecPatchTest, PatchListingKeepsRemainingMapReplacement)
     EXPECT_EQ(ConvertTo<int>(GetNodeByYPath(first, "/changes/0/value/a")), 10);
     EXPECT_EQ(ConvertTo<int>(GetNodeByYPath(first, "/changes/0/value/b")), 20);
 
-    auto selected = BuildDynamicSpecPatchesSnapshot(State_, childPatch);
+    auto selected = BuildDynamicSpecPatchesResponse(State_, childPatch);
     EXPECT_EQ(selected->AsMap()->GetChildOrThrow("patches")->AsList()->GetChildCount(), 1);
-    EXPECT_THROW(BuildDynamicSpecPatchesSnapshot(State_, TVersion(999)), TErrorException);
+    EXPECT_THROW(BuildDynamicSpecPatchesResponse(State_, TVersion(999)), TErrorException);
 }
 
 TEST_F(TDynamicSpecPatchTest, UpdatingCommentKeepsPatchIdAndTimestampAndBumpsStateVersion)
@@ -308,6 +493,86 @@ TEST_F(TDynamicSpecPatchTest, UpdatingCommentKeepsPatchIdAndTimestampAndBumpsSta
     EXPECT_EQ(State_->Patches[0]->Version, patchId);
     EXPECT_EQ(State_->Patches[0]->Comment, "Updated reason");
     EXPECT_EQ(State_->Patches[0]->Timestamp, timestamp);
+}
+
+TEST_F(TDynamicSpecPatchTest, PatchKeepsCreationRevisionAndTracksLastValueAuthor)
+{
+    SetBase("{x=1;}");
+    Patch({
+        .Operation = EDynamicSpecPatchAction::Set,
+        .Path = "/x",
+        .Value = ConvertToNode(2),
+        .Comment = "Initial reason",
+        .Author = "alice",
+    });
+    auto patchId = State_->GetVersion();
+    auto timestamp = State_->Patches[0]->Timestamp;
+    // Simulate a patch created by an earlier controller build.
+    State_->Patches[0]->CommitHash = "a1b2c3";
+    State_->Patches[0]->Revision = 100;
+    Patch({
+        .Operation = EDynamicSpecPatchAction::UpdateComment,
+        .PatchVersion = patchId,
+        .Comment = "Updated reason",
+        .Author = "bob",
+    });
+    EXPECT_EQ(State_->Patches[0]->Author, "alice");
+    EXPECT_EQ(State_->Patches[0]->Revision, 100);
+    State_ = ConvertTo<TVersionedDynamicPipelineSpecPtr>(ConvertToYsonString(State_));
+    EXPECT_EQ(State_->Patches[0]->Timestamp, timestamp);
+    Patch({
+        .Operation = EDynamicSpecPatchAction::Set,
+        .Path = "/x",
+        .Value = ConvertToNode(3),
+        .PatchVersion = patchId,
+        .Author = "carol",
+    });
+    ASSERT_EQ(State_->Patches.size(), 1u);
+    EXPECT_EQ(State_->Patches[0]->Version, patchId);
+    EXPECT_EQ(State_->Patches[0]->Author, "carol");
+    EXPECT_EQ(State_->Patches[0]->CommitHash, "a1b2c3");
+    EXPECT_EQ(State_->Patches[0]->Revision, 100);
+    EXPECT_EQ(State_->Patches[0]->Timestamp, State_->GetLastUpdate());
+    auto blame = BuildDynamicSpecBlameSnapshot(State_)->AsMap()->GetChildOrThrow("/x")->AsMap();
+    EXPECT_EQ(blame->GetChildValueOrThrow<std::string>("author"), "carol");
+    EXPECT_FALSE(blame->FindChild("commit_hash"));
+    EXPECT_FALSE(blame->FindChild("revision"));
+    auto patch = GetNodeByYPath(BuildDynamicSpecPatchesResponse(State_), "/patches/0")->AsMap();
+    EXPECT_EQ(patch->GetChildValueOrThrow<std::string>("author"), "carol");
+    EXPECT_FALSE(patch->FindChild("revision"));
+    EXPECT_FALSE(patch->FindChild("commit_hash"));
+#ifdef YT_INTERNAL_FLOW
+    EXPECT_EQ(patch->GetChildValueOrThrow<std::string>("commit_url"), "https://a.yandex-team.ru/arcadia/commit/a1b2c3");
+    EXPECT_EQ(blame->GetChildValueOrThrow<std::string>("commit_url"), "https://a.yandex-team.ru/arcadia/commit/a1b2c3");
+    EXPECT_EQ(patch->GetChildValueOrThrow<std::string>("revision_url"), "https://a.yandex-team.ru/arcadia/commit/r100");
+    EXPECT_EQ(blame->GetChildValueOrThrow<std::string>("revision_url"), "https://a.yandex-team.ru/arcadia/commit/r100");
+#else
+    EXPECT_FALSE(patch->FindChild("commit_url"));
+    EXPECT_FALSE(blame->FindChild("commit_url"));
+    EXPECT_FALSE(patch->FindChild("revision_url"));
+    EXPECT_FALSE(blame->FindChild("revision_url"));
+#endif
+    EXPECT_FALSE(GetNodeByYPath(ConvertToNode(State_), "/patches/0")->AsMap()->FindChild("revision_url"));
+}
+
+TEST_F(TDynamicSpecPatchTest, EditingLegacyPatchKeepsCreationRevisionUnknown)
+{
+    SetBase("{x=1;}");
+    Set("/x", "2");
+    auto serialized = ConvertToNode(State_);
+    auto patch = GetNodeByYPath(serialized, "/patches/0")->AsMap();
+    patch->RemoveChild("commit_hash");
+    patch->RemoveChild("revision");
+    State_ = ConvertTo<TVersionedDynamicPipelineSpecPtr>(serialized);
+    Patch({
+        .Operation = EDynamicSpecPatchAction::Set,
+        .Path = "/x",
+        .Value = ConvertToNode(3),
+        .PatchVersion = State_->Patches[0]->Version,
+    });
+    EXPECT_TRUE(State_->Patches[0]->CommitHash.empty());
+    EXPECT_FALSE(State_->Patches[0]->Revision);
+    EXPECT_FALSE(GetNodeByYPath(BuildDynamicSpecPatchesResponse(State_), "/patches/0")->AsMap()->FindChild("revision_url"));
 }
 
 TEST_F(TDynamicSpecPatchTest, CancelNewerPatchRestoresOlderPatch)
@@ -349,7 +614,7 @@ TEST_F(TDynamicSpecPatchTest, OnePatchChangesSeveralPathsAndBlamesOnlyChangedFie
 
     State_ = ConvertTo<TVersionedDynamicPipelineSpecPtr>(ConvertToYsonString(State_));
     EXPECT_EQ(GetInt("/x/a"), 10);
-    EXPECT_EQ(BuildDynamicSpecPatchesSnapshot(State_, patchId)->AsMap()->GetChildOrThrow("patches")->AsList()->GetChildOrThrow(0)->AsMap()->GetChildOrThrow("changes")->AsList()->GetChildCount(), 3);
+    EXPECT_EQ(BuildDynamicSpecPatchesResponse(State_, patchId)->AsMap()->GetChildOrThrow("patches")->AsList()->GetChildOrThrow(0)->AsMap()->GetChildOrThrow("changes")->AsList()->GetChildCount(), 3);
     Set("/x/a", "11");
     CancelPatch(State_->GetVersion());
     EXPECT_EQ(GetInt("/x/a"), 10);
@@ -709,7 +974,7 @@ TEST_F(TDynamicSpecPatchTest, FlatChildPatchInheritsNewBaseSiblings)
     EXPECT_EQ(GetInt("/a/x"), 10);
     EXPECT_EQ(GetInt("/a/y"), 20);
     EXPECT_EQ(GetInt("/a/z"), 30);
-    auto patch = BuildDynamicSpecPatchesSnapshot(State_)->AsMap()->GetChildOrThrow("patches")->AsList()->GetChildOrThrow(0)->AsMap();
+    auto patch = BuildDynamicSpecPatchesResponse(State_)->AsMap()->GetChildOrThrow("patches")->AsList()->GetChildOrThrow(0)->AsMap();
     auto changes = patch->GetChildOrThrow("changes")->AsList();
     ASSERT_EQ(changes->GetChildCount(), 1);
     EXPECT_EQ(changes->GetChildOrThrow(0)->AsMap()->GetChildValueOrThrow<std::string>("path"), "/a/x");

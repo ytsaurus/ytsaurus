@@ -92,6 +92,40 @@ struct TFairShareUpdateResult
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TError CheckStaticConfigOptions(
+    const std::string& treeId,
+    const TStrategyTreeConfigPtr& runtimeConfig,
+    const TStrategyTreeConfigPtr& configuredConfig)
+{
+    std::vector<TError> errors;
+
+    auto checkOption = [&] (TStringBuf option, const auto& runtimeValue, const auto& configuredValue) {
+        if (runtimeValue != configuredValue) {
+            errors.push_back(TError("Static pool tree config option %Qv cannot be changed dynamically", option)
+                .With("option", option)
+                .With("runtime_value", runtimeValue)
+                .With("configured_value", configuredValue));
+        }
+    };
+
+    checkOption("policy_kind", runtimeConfig->PolicyKind, configuredConfig->PolicyKind);
+    checkOption(
+        "gpu_scheduling_policy/mode",
+        runtimeConfig->GpuSchedulingPolicy->Mode,
+        configuredConfig->GpuSchedulingPolicy->Mode);
+    checkOption(
+        "gpu_scheduling_policy/full_host_allocation_gpu_demand",
+        runtimeConfig->GpuSchedulingPolicy->FullHostAllocationGpuDemand,
+        configuredConfig->GpuSchedulingPolicy->FullHostAllocationGpuDemand);
+
+    return errors.empty()
+        ? TError()
+        : TError("Static config options of pool tree %Qv differ from their runtime values", treeId)
+            .With(std::move(errors));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TResourceDistributionAccumulator
 {
 public:
@@ -396,7 +430,22 @@ public:
             ESchedulerAlertType::UnrecognizedPoolTreeConfigOptions,
             unrecognizedConfgOptionsError);
 
-        auto configNode = ConvertToNode(config);
+        auto staticConfigOptionsError = CheckStaticConfigOptions(TreeId_, Config_, config);
+        Host_->SetSchedulerTreeAlert(
+            TreeId_,
+            ESchedulerAlertType::StaticPoolTreeConfigMismatch,
+            staticConfigOptionsError);
+
+        auto effectiveConfig = config;
+        if (!staticConfigOptionsError.IsOK()) {
+            effectiveConfig = CloneYsonStruct(config);
+            effectiveConfig->PolicyKind = Config_->PolicyKind;
+            effectiveConfig->GpuSchedulingPolicy->Mode = Config_->GpuSchedulingPolicy->Mode;
+            effectiveConfig->GpuSchedulingPolicy->FullHostAllocationGpuDemand =
+                Config_->GpuSchedulingPolicy->FullHostAllocationGpuDemand;
+        }
+
+        auto configNode = ConvertToNode(effectiveConfig);
         if (AreNodesEqual(configNode, ConfigNode_)) {
             // Offload destroying config node.
             StrategyHost_->GetBackgroundInvoker()->Invoke(BIND([configNode = std::move(configNode)] { }));
@@ -405,7 +454,7 @@ public:
 
         auto oldConfig = Config_;
 
-        Config_ = config;
+        Config_ = std::move(effectiveConfig);
         ConfigNode_ = std::move(configNode);
         RootElement_->UpdateTreeConfig(Config_);
         ResourceTree_->UpdateConfig(Config_);
@@ -2044,6 +2093,8 @@ private:
                                 config->EnableImprovedFairShareByFitFactorComputationDistributionGap,
                             .EnableFastFifoFairShareByFitFactorComputation =
                                 config->EnableFastFifoFairShareByFitFactorComputation,
+                            .EnablePromisedGuaranteeFairShareForLeafPoolsComputation =
+                                config->EnablePromisedGuaranteeFairShareForLeafPoolsComputation,
                         },
                         fairShareUpdateResult.ResourceLimits,
                         now,
@@ -3641,6 +3692,10 @@ private:
             .Item("probing").Value(element->GetRuntimeParameters()->Probing)
             .Item("offloading").Value(element->GetRuntimeParameters()->Offloading)
             .Item("starving_since").Value(element->GetStarvingSince())
+            .Item("below_fair_share_since").Value(element->GetBelowFairShareSince())
+            .Item("below_promised_guarantee_share_since").Value(element->GetBelowPromisedGuaranteeShareSince())
+            .Item("below_fair_share_without_tolerance_since").Value(element->GetBelowFairShareWithoutToleranceSince())
+            .Item("below_promised_guarantee_share_without_tolerance_since").Value(element->GetBelowPromisedGuaranteeShareWithoutToleranceSince())
             .Item("lightweight").Value(element->IsLightweight())
             .Item("is_gang").Value(element->IsGang())
             .Item("disk_request_media").DoListFor(element->DiskRequestMedia(), [&] (TFluentList fluent, int mediumIndex) {
@@ -3669,6 +3724,7 @@ private:
         // Also rethink which scalar fields should be exported to Orchid.
         fluent
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "scheduling_status", element->GetStatus())
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "scheduling_status_without_tolerance", element->GetStatusWithoutTolerance())
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "starvation_status", element->GetStarvationStatus())
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(
                 filter,
@@ -3763,6 +3819,11 @@ private:
                 filter,
                 "detailed_dominant_promised_guarantee_fair_share",
                 std::bind(&SerializeDominant, std::cref(attributes.PromisedGuaranteeFairShare), std::placeholders::_1))
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "promised_guarantee_deficit_share", element->PostUpdateAttributes().PromisedGuaranteeDeficitShare)
+            .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(
+                filter,
+                "promised_guarantee_deficit_resources",
+                element->GetTotalResourceLimits() * element->PostUpdateAttributes().PromisedGuaranteeDeficitShare)
 
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "estimated_guarantee_share", attributes.EstimatedGuaranteeShare)
             .ITEM_VALUE_IF_SUITABLE_FOR_FILTER(filter, "dominant_estimated_guarantee_share", MaxComponent(attributes.EstimatedGuaranteeShare))

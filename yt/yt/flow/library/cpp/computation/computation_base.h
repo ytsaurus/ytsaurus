@@ -81,6 +81,7 @@ public:
     void Reconfigure(TDynamicComputationContextPtr dynamicContext) final;
     void UpdateWatermarkState(TWatermarkStatePtr watermarkState) final;
     void SetInputTraverse(THashMap<TStreamId, TStreamTraverseDataPtr> inputStreams) final;
+    void SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> inputStreams) final;
 
 protected:
     const NLogging::TLogger Logger;
@@ -104,7 +105,10 @@ protected:
     //! Returns schema of key of all input messages. In fact it is equal to GetSpec()->GroupBySchema.
     const NTableClient::TTableSchemaPtr& GetKeySchema() const;
     TWatermarkStatePtr GetWatermarkState() const;
-    const THashMap<TStreamId, TStreamTraverseDataPtr>& GetInputTraverse() const;
+    EStreamState GetInputStreamState(const TStreamId& streamId) const;
+    TSystemTimestamp GetInputStreamSystemWatermark(const TStreamId& streamId) const;
+    TSystemTimestamp GetInputSystemWatermark() const;
+    bool IsFinished(const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights) const;
 
     EPartitionState GetPartitionState() const;
     TJobId GetJobId() const;
@@ -169,7 +173,8 @@ protected:
         TSystemTimestamp reportTime,
         TSystemTimestamp systemWatermark,
         const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights,
-        i64 iterationCycle);
+        i64 iterationCycle,
+        THashMap<TStreamId, TStreamProgressReportPtr>* streamReports = nullptr);
 
     //! Returns the distributed throttler client for the given id.
     //! Throws if |throttlerId| is not in the dynamic pipeline spec's
@@ -193,15 +198,16 @@ private:
     const ITimeProviderPtr TimeProvider_;
     const NTables::TTransactionManagerPtr TransactionManager_;
 
-
     // Written from ControlSerializedInvoker_, read from JobSerializedInvoker_ (in ApplyPendingStates).
     TAtomicIntrusivePtr<TWatermarkState> PendingWatermarkState_;
-    TAtomicObject<std::optional<THashMap<TStreamId, TStreamTraverseDataPtr>>> PendingInputStreams_;
+    TAtomicObject<std::optional<TStreamsTraverse>> PendingInputTraverse_;
+    TAtomicObject<std::optional<TInputProgress>> PendingInputProgress_;
     TAtomicIntrusivePtr<TDynamicComputationContext> PendingDynamicContext_;
 
     // Only from JobSerializedInvoker_.
     TWatermarkStatePtr WatermarkState_;
-    std::optional<THashMap<TStreamId, TStreamTraverseDataPtr>> InputStreams_;
+    TStreamsTraverse InputTraverse_;
+    TInputProgress InputProgress_;
     TDynamicComputationContextPtr DynamicContext_;
     IComputation::TDynamicParametersPtr DynamicParameters_;
     IComputation::TDynamicPartitionSpecPtr DynamicPartitionSpec_;
@@ -215,8 +221,6 @@ private:
 
 private:
     NTables::TTransactionManagerPtr CreateTransactionManager() const;
-
-    static std::vector<TStreamId> BuildTopologicalStreamOrder(TComputationSpecPtr spec);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -433,6 +437,7 @@ public:
     ~TUniversalComputationBase() override;
 
     TComputationStatusPtr GetStatus() override;
+    void TrimInflightHistory(NTransactionClient::TTimestamp timestamp) override;
 
     bool UpdateStatus(
         TSystemTimestamp reportTime,
@@ -440,6 +445,8 @@ public:
         const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights);
 
 protected:
+    void CommitInitialSourceProgress();
+
     //! Override to add extra entries to InputLimits reported via GetStatus().
     //! Called from UpdateStatus() on the serialized invoker.
     //! The returned map is merged into the base input limits (input_buffer_bytes, etc.).
@@ -532,9 +539,7 @@ protected:
     //! Call once per run iteration that had input to process, see #TComputationStatus::NonEmptyIterationCount.
     void NoteNonEmptyRunIteration();
 
-    TCheckOutputLimitsResult CheckOutputLimits(
-        const TDynamicComputationSpecPtr& dynamicSpec,
-        const IComputation::TDynamicPartitionSpecPtr& dynamicPartitionSpec);
+    TCheckOutputLimitsResult CheckOutputLimits(const TDynamicComputationSpecPtr& dynamicSpec);
     void InitBufferWarmupState();
     void RefreshBufferWarmupState();
 
@@ -676,6 +681,8 @@ protected:
     const IEventTimestampAssignerPtr EventTimestampAssigner_;
     const IMessageFilterPtr Filter_;
 
+    TOutputSystemTimestampProvider OutputSystemTimestampProvider_;
+
 private:
     struct TStreamMessageCounters
     {
@@ -698,6 +705,15 @@ private:
     TBlockedTimeAccountant BlockedTimeAccountant_{StartTime_};
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, InflightHistoryLock_);
+    std::vector<TInflightPointPtr> InflightHistory_;
+    TNodeTraverseDataPtr PublishedNodeTraverse_;
+    THashMap<TStreamId, TStreamProgressReportPtr> PublishedStreamReports_;
+
+    bool SourceHealthRefreshPending_ = false;
+    bool SourceHealthRefreshEnabled_ = false;
+    std::optional<NTransactionClient::TTimestamp> CommitTimestamp_;
+
     i64 RunIteration_ = -1;
     std::atomic<i64> NonEmptyRunIterations_ = 0;
     TPromise<void> RunIterationStartPromise_;
@@ -735,6 +751,13 @@ private:
 
     static std::vector<TStreamId> GetInputEventLagStreamIds(const TComputationSpecPtr& spec);
     static std::vector<TStreamId> GetOutputEventLagStreamIds(const TComputationSpecPtr& spec);
+
+    void RefreshSourceHealth();
+    void RecordInflightPoint(
+        THashMap<TStreamId, TStreamProgressReportPtr> streamReports,
+        TSystemTimestamp reportTime,
+        TSystemTimestamp outputSystemWatermark,
+        const THashMap<TStreamId, TInflightStreamTraverseDataPtr>& inflights);
 
     void ObserveEpochEventLags(TInstant commitNow);
 

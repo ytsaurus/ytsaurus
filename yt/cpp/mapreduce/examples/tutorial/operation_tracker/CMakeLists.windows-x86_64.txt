@@ -18,7 +18,7 @@ add_executable(operation_tracker)
 target_link_libraries(operation_tracker PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   cpp-mapreduce-client
   mapreduce-library-operation_tracker

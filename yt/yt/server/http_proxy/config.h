@@ -15,6 +15,8 @@
 
 #include <yt/yt/ytlib/cell_master_client/public.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/public.h>
+
 #include <yt/yt/ytlib/node_tracker_client/public.h>
 
 #include <yt/yt/ytlib/security_client/public.h>
@@ -450,6 +452,8 @@ struct TProxyDynamicConfig
 
     TAccessCheckerDynamicConfigPtr AccessChecker;
 
+    NDynamicTableAccessLog::TAccessLoggerConfigPtr AccessLogger;
+
     NBus::NTcp::TBusServerDynamicConfigPtr BusServer;
 
     TMemoryLimitsConfigPtr MemoryLimits;
@@ -465,6 +469,8 @@ struct TProxyDynamicConfig
     //! Overrides the size of the heavy command thread pool.
     //! Has no effect unless the pool is enabled in the static config.
     std::optional<int> HeavyCommandThreadPoolSize;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TProxyDynamicConfig);
 

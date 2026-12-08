@@ -42,6 +42,8 @@ struct TInflightMetrics
 
 DEFINE_REFCOUNTED_TYPE(TInflightMetrics);
 
+TInflightMetricsPtr MakeCompletedInflightMetrics();
+
 void InPlaceMergeInflightMetrics(
     const TInflightMetricsPtr& current,
     const TInflightMetricsPtr& other,
@@ -267,6 +269,15 @@ struct TPipelineTraverseData
 };
 
 DEFINE_REFCOUNTED_TYPE(TPipelineTraverseData);
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::optional<TSystemTimestamp> GetPartitionLastIdleTimestamp(
+    const TNodeTraverseDataPtr& traverseData,
+    const TComputationSpecPtr& spec,
+    const TStreamId& sourceStreamId,
+    // Return true even if emptiness is not stable.
+    bool relaxed = false);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -18,3 +18,7 @@ IF (NOT OPENSOURCE)
         test_query_tracker
     )
 ENDIF()
+
+RECURSE_FOR_TESTS(
+    tests
+)

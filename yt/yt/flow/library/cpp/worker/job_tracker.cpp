@@ -38,6 +38,7 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/fair_share_thread_pool.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
+#include <yt/yt/core/concurrency/system_invokers.h>
 #include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/misc/collection_helpers.h>
@@ -109,7 +110,7 @@ struct TFailedJob
         return OKFuture;
     }
 
-    TFuture<void> UpdateTraverseData(TToPartitionTraverseDataPtr /*traverse*/) override
+    TFuture<void> UpdateInputProgress(TJobInputProgress /*progress*/) override
     {
         return OKFuture;
     }
@@ -224,6 +225,28 @@ DEFINE_REFCOUNTED_TYPE(TExternalPerformanceMetricsReporter);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TInputProgress BuildWindowInputProgress(
+    const THashSet<TStreamId>& inputIds,
+    const TInputProgress& progress,
+    EPartitionState state,
+    i64 epoch)
+{
+    TInputProgress inputs;
+    for (const auto& streamId : inputIds) {
+        auto it = progress.find(streamId);
+        auto input = it == progress.end() ? New<TStreamProgress>() : it->second;
+        if (state == EPartitionState::Interrupting) {
+            if (it != progress.end()) {
+                input = CloneYsonStruct(input);
+            }
+            input->Epoch = epoch;
+            input->State = EStreamState::Completed;
+        }
+        inputs.emplace(streamId, std::move(input));
+    }
+    return inputs;
+}
+
 int GetJobThreadPoolSize(const TDynamicPipelineSpecPtr& dynamicSpec, const TNodeInfoPtr& nodeInfo)
 {
     if (auto size = dynamicSpec->JobTracker->JobThreads) {
@@ -266,7 +289,8 @@ public:
         , LoadThroughputThrottler_(New<TLoadThroughputThrottler>("yt_load", Logger(), WorkerProfiler()))
         , StateCache_(New<TStateCache>(
             GetDynamicPipelineSpec()->JobTracker->StateCache,
-            WorkerProfiler().WithPrefix("/state_cache")))
+            WorkerProfiler().WithPrefix("/state_cache"),
+            Context_->StateCacheConfig))
         , PerformanceCountersUpdater_(New<TPeriodicExecutor>(
             Context_->ControlInvoker,
             BIND(&TJobTracker::UpdatePerformanceCounters, MakeWeak(this)),
@@ -381,7 +405,12 @@ public:
         if (dynamicPipelineSpecChanged) {
             const auto& jobTrackerSpec = ExecutionSpec_->DynamicPipelineSpec->GetValue()->JobTracker;
             JobControlThreadPool_->SetThreadCount(jobTrackerSpec->JobControlThreads);
-            JobThreadPool_->SetThreadCount(GetJobThreadPoolSize(ExecutionSpec_->DynamicPipelineSpec->GetValue(), Context_->WorkerNodeInfo));
+            // Shrinking joins the removed threads, which may be destroying jobs. The join may block
+            // for long, so it runs on the Shutdown invoker rather than on Control or the Finalizer.
+            GetShutdownInvoker()->Invoke(BIND_NO_PROPAGATE(
+                &IFairShareThreadPool::SetThreadCount,
+                MakeWeak(JobThreadPool_),
+                GetJobThreadPoolSize(ExecutionSpec_->DynamicPipelineSpec->GetValue(), Context_->WorkerNodeInfo)));
             LoadThroughputThrottler_->Reconfigure(jobTrackerSpec->LoadThroughputThrottler);
             StateCache_->Reconfigure(jobTrackerSpec->StateCache);
         }
@@ -424,11 +453,14 @@ public:
             }
         }
 
-        if (oldExecutionSpec->InputStreamsTraverse->GetVersion() != ExecutionSpec_->InputStreamsTraverse->GetVersion()) {
+        if (oldExecutionSpec->InputStreamsProgress->GetVersion() != ExecutionSpec_->InputStreamsProgress->GetVersion() ||
+            oldExecutionSpec->InputStreamsTraverse->GetVersion() != ExecutionSpec_->InputStreamsTraverse->GetVersion() ||
+            (GetPipelineSpec()->ExperimentalProgressMode == EProgressMode::InflightWindows && oldExecutionSpecGeneration != ExecutionSpecGeneration_))
+        {
             for (const auto& [jobId, state] : JobIdToRuntimeState_) {
                 auto job = GetOrCrash(ExecutionSpec_->Layout->Jobs, jobId);
                 auto partitionState = GetOrCrash(ExecutionSpec_->Layout->Partitions, job->PartitionId)->State;
-                YT_UNUSED_FUTURE(UpdateTraverseData(state.Job, partitionState));
+                YT_UNUSED_FUTURE(state.Job->UpdateInputProgress(BuildInputProgress(state.Job->GetComputationId(), partitionState)));
             }
         }
 
@@ -528,6 +560,20 @@ public:
     }
 
 private:
+    // Jobs outliving the tracker are destroyed asynchronously and may still submit work to the pools,
+    // so the job context keeps the pools alive.
+    struct TJobContextWithThreadPools
+        : public TJobContext
+    {
+        const IFairShareThreadPoolPtr JobControlThreadPool;
+        const IFairShareThreadPoolPtr JobThreadPool;
+
+        TJobContextWithThreadPools(IFairShareThreadPoolPtr jobControlThreadPool, IFairShareThreadPoolPtr jobThreadPool)
+            : JobControlThreadPool(std::move(jobControlThreadPool))
+            , JobThreadPool(std::move(jobThreadPool))
+        { }
+    };
+
     // TODO(gryzlov-ad): Add inner invoker for periodic job CPU/memory monitoring and buffer management.
     const TJobTrackerContextPtr Context_;
     TExecutionSpecPtr ExecutionSpec_;
@@ -643,6 +689,7 @@ private:
         context->Profiler = WorkerProfiler();
         context->StatusProfiler = Context_->StatusProfiler->WithPrefix("/resource_manager");
         context->IsController = false;
+        context->Capabilities = Context_->Capabilities;
         return CreateResourceManager(std::move(context));
     }
 
@@ -706,7 +753,7 @@ private:
 
         auto jobSpec = BuildJobSpec(jobId);
 
-        auto jobContext = New<TJobContext>();
+        auto jobContext = New<TJobContextWithThreadPools>(JobControlThreadPool_, JobThreadPool_);
         jobContext->WorkerAddress = Context_->WorkerNodeInfo->RpcAddress;
         jobContext->FlowCoreTarget = ExecutionSpec_->FlowCoreTarget->GetValue();
         jobContext->ClientsCache = Context_->ClientsCache;
@@ -776,7 +823,7 @@ private:
 
         auto dynamicJobSpec = GetOrCrash(DynamicJobSpecs_, jobId);
 
-        auto traverseData = BuildTraverseData(partition->ComputationId, partition->State);
+        auto inputProgress = BuildInputProgress(partition->ComputationId, partition->State);
         auto watermarkState = BuildWatermarkState(partition->ComputationId);
 
         auto preparedJob = [&] () -> IJobPtr {
@@ -792,7 +839,7 @@ private:
                     ExecutionSpec_->GetEpoch(),
                     jobSpec,
                     dynamicJobSpec,
-                    traverseData,
+                    std::move(inputProgress),
                     watermarkState);
             } catch (const std::exception& ex) {
                 YT_TLOG_ERROR("Job creation failed")
@@ -858,11 +905,6 @@ private:
         }
     }
 
-    TFuture<void> UpdateTraverseData(const IJobPtr& job, EPartitionState state)
-    {
-        return job->UpdateTraverseData(BuildTraverseData(job->GetComputationId(), state));
-    }
-
     TFuture<void> UpdateWatermarkState(const IJobPtr& job)
     {
         return job->UpdateWatermarkState(BuildWatermarkState(job->GetComputationId()));
@@ -875,6 +917,7 @@ private:
         auto jobSpec = New<TJobSpec>();
         jobSpec->ComputationSpec = GetOrCrash(ExecutionSpec_->PipelineSpec->GetValue()->Computations, partition->ComputationId);
         jobSpec->FailureHandlerEnabled = ExecutionSpec_->PipelineSpec->GetValue()->FailureHandler->Enabled;
+        jobSpec->ProgressMode = ExecutionSpec_->PipelineSpec->GetValue()->ExperimentalProgressMode;
         jobSpec->ExtendedComputationSpec = GetOrCrash(ExecutionSpec_->ExtendedPipelineSpec->GetValue()->Computations, partition->ComputationId);
         jobSpec->Job = job;
         jobSpec->Partition = partition;
@@ -937,10 +980,16 @@ private:
         return result;
     }
 
-    TToPartitionTraverseDataPtr BuildTraverseData(const TComputationId& computationId, EPartitionState state) const
+    TJobInputProgress BuildInputProgress(const TComputationId& computationId, EPartitionState state) const
     {
+        const auto& pipelineSpec = ExecutionSpec_->PipelineSpec->GetValue();
+        const auto& inputIds = GetOrCrash(pipelineSpec->Computations, computationId)->InputStreamIds;
+        if (pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows) {
+            return BuildWindowInputProgress(inputIds, ExecutionSpec_->InputStreamsProgress->GetValue(), state, ExecutionSpecGeneration_);
+        }
+
         auto traverse = New<TToPartitionTraverseData>();
-        for (const auto& streamId : GetOrCrash(ExecutionSpec_->PipelineSpec->GetValue()->Computations, computationId)->InputStreamIds) {
+        for (const auto& streamId : inputIds) {
             if (state == EPartitionState::Executing || state == EPartitionState::Completing) {
                 traverse->InputStreams[streamId] = GetOrCrash(ExecutionSpec_->InputStreamsTraverse->GetValue(), streamId);
             } else if (state == EPartitionState::Interrupting) {
@@ -977,6 +1026,7 @@ private:
         BuildYsonFluently(consumer)
             .BeginMap()
                 .Item("jobs").Value(jobStates)
+                .OptionalItem("buffer_diagnostics", BufferStateManager_->GetDiagnostics())
             .EndMap();
         // clang-format on
     }

@@ -56,6 +56,7 @@ type Config struct {
 	SpecletConfigExclusionTree                map[string]any                      `yson:"speclet_config_exclusion_tree"`
 	DefaultOpletHealth                        *strawberry.OpletHealth             `yson:"default_oplet_health"`
 	EnableDiscoveryHealthCheck                *bool                               `yson:"enable_discovery_health_check"`
+	DefaultRestartOnVersionDrift              bool                                `yson:"default_restart_on_version_drift"`
 	DefaultClusterConnectionDynamicConfigMode *ClusterConnectionDynamicConfigMode `yson:"default_cluster_connection_dynamic_config_mode"`
 }
 
@@ -461,8 +462,12 @@ func (c *Controller) ParseSpeclet(specletYson yson.RawValue) (any, error) {
 }
 
 func (c *Controller) needsRestart(ctx context.Context, oplet *strawberry.Oplet) (bool, error) {
+	if !oplet.Active() {
+		return false, nil
+	}
+
 	speclet := oplet.ControllerSpeclet().(Speclet)
-	if !speclet.RestartOnVersionDriftOrDefault() {
+	if !speclet.RestartOnVersionDriftOrDefault(c.config.DefaultRestartOnVersionDrift) {
 		return false, nil
 	}
 
@@ -656,7 +661,7 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 					Name:         "restart_on_version_drift",
 					Type:         strawberry.TypeBool,
 					CurrentValue: speclet.RestartOnVersionDrift,
-					DefaultValue: speclet.RestartOnVersionDriftOrDefault(),
+					DefaultValue: c.config.DefaultRestartOnVersionDrift,
 				},
 				{
 					Title:        "Enable geodata",

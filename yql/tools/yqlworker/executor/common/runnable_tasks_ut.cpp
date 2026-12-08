@@ -1,11 +1,13 @@
 #include "runnable_tasks.h"
 
+#include <yql/essentials/core/qplayer/storage/file/yql_qstorage_file.h>
 #include <yql/essentials/core/qplayer/storage/memory/yql_qstorage_memory.h>
 
 #include <library/cpp/yson/node/node.h>
 #include <library/cpp/yson/node/node_io.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/folder/tempdir.h>
 #include <util/generic/yexception.h>
 #include <util/system/thread.h>
 
@@ -25,10 +27,17 @@ public:
         : TTestYqlRunnableTaskFactory([](TGatewaysConfig&) {}) {}
 
     explicit TTestYqlRunnableTaskFactory(TGatewaysConfigModifier modifier, TTaskDataPtr taskData = {},
-            const NProto::TFunctionRegistryData* functionRegistryData = nullptr, const TQContext& qContext = {}) {
+            const NProto::TFunctionRegistryData* functionRegistryData = nullptr, const TQContext& qContext = {},
+            const TString& captureDirectory = {}) {
         NProto::TTaskExecutorConfig executorCfg;
         executorCfg.SetThreads(1);
         executorCfg.SetQueueMaxSize(1);
+        if (!captureDirectory.empty()) {
+            auto* captureConfig = executorCfg.MutableQPlayerConfig();
+            captureConfig->SetDirectory(captureDirectory);
+            captureConfig->SetOperationBytesLimit(1'000'000);
+            captureConfig->SetOperationItemsLimit(1000);
+        }
 
         TGatewaysConfig gatewaysCfg;
         TYtGatewayConfig* ytCfg = gatewaysCfg.MutableYt();
@@ -47,8 +56,11 @@ public:
         fsCfg.SetMaxFiles(64);
         fsCfg.SetMaxSizeMb(512);
 
+        NProto::TDqConfig dqConfig;
+        dqConfig.SetHost("localhost");
+
         auto metrics = CreateMetricsRegistry(GetSensorsRootGroup());
-        Slave_.Reset(new TYqlRunnableTaskFactory(gatewaysCfg, staticGatewaysCfg, fsCfg, executorCfg, NProto::TDqConfig{}, metrics));
+        Slave_.Reset(new TYqlRunnableTaskFactory(gatewaysCfg, staticGatewaysCfg, fsCfg, executorCfg, dqConfig, metrics));
         Slave_->InitGateways(std::move(taskData), functionRegistryData, qContext);
     }
 
@@ -619,6 +631,46 @@ Y_UNIT_TEST_SUITE(TYqlRunnableTasksTest)
         })";
 
         UNIT_ASSERT_EQUAL(NYT::NodeFromYsonString(result.GetResults(0)), NYT::NodeFromYsonString(expectedResult));
+    }
+
+    Y_UNIT_TEST(CaptureStoresFlexibleStatsOnSuccess) {
+        TFsPath("tmp").MkDirs();
+        const auto directory = TTempDir::NewTempDir("tmp");
+        (directory.Path() / "tmp").MkDirs();
+        const auto successDir = directory.Path() / "success";
+        const auto failureDir = directory.Path() / "fail";
+        successDir.MkDirs();
+        failureDir.MkDirs();
+
+        TTestYqlRunnableTaskFactory factory([](TGatewaysConfig& config) {
+            config.MutableYqlCore()->MutableQPlayerActivation()->SetPercentage(100);
+        }, /*taskData=*/{}, /*functionRegistryData=*/nullptr, /*qContext=*/{}, directory.Name());
+
+        const auto checkCapture = [&](const TString& id, const TString& query, NProto::ETaskStatus status, const TFsPath& captureDir) {
+            auto data = std::make_shared<NProto::TTaskData>();
+            data->SetId(id);
+            data->SetUsername("test");
+            data->SetSyntax(NProto::ESyntax::SQLv1);
+            data->SetProgram(query);
+            data->SetResultFormat(NProto::EDataFormat::YSON_TEXT);
+            const auto runnable = factory.Create(NProto::ETaskAction::RUN, data, MakeIntrusive<TCountingWatcher>());
+            UNIT_ASSERT(runnable->Run());
+            UNIT_ASSERT_VALUES_EQUAL(NProto::ETaskStatus_Name(runnable->GetResult().GetStatus()), NProto::ETaskStatus_Name(status));
+
+            const auto reader = MakeFileQStorage((captureDir / id).GetPath())->MakeReader("data", {});
+            const bool success = status == NProto::ETaskStatus::COMPLETED;
+            const auto outcome = reader->Get({.Component = "GeneralInfo", .Label = "IsSuccess"}).GetValueSync();
+            UNIT_ASSERT_C(outcome, "Missing capture for " << id << " in " << captureDir.GetPath());
+            UNIT_ASSERT_VALUES_EQUAL(outcome->Value, success ? "1" : "0");
+            const auto item = reader->Get({.Component = "Facade", .Label = "FlexibleStats"}).GetValueSync();
+            UNIT_ASSERT_C(item.Defined() == success, "Unexpected FlexibleStats presence for " << id);
+            if (item) {
+                UNIT_ASSERT(NYT::NodeFromYsonString(item->Value) == NYT::TNode::CreateMap());
+            }
+        };
+
+        checkCapture("success", "SELECT 1;", NProto::ETaskStatus::COMPLETED, successDir);
+        checkCapture("failure", "SELECT (", NProto::ETaskStatus::ERROR, failureDir);
     }
 
     Y_UNIT_TEST(ExtractParamsFromGoodSQL) {

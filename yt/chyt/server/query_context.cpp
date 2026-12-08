@@ -625,8 +625,26 @@ void TQueryContext::InitializeQueryWriteTransaction()
         .With("ParentTransactionId", ParentTransactionId);
 }
 
+ITransactionPtr TQueryContext::GetOrStartDynamicTableWriteTransaction()
+{
+    YT_VERIFY(QueryKind == EQueryKind::InitialQuery);
+    if (!DynamicTableWriteTransaction_) {
+        DynamicTableWriteTransaction_ = WaitFor(Client()->StartTransaction(ETransactionType::Tablet))
+            .ValueOrThrow();
+
+        YT_TLOG_INFO("Dynamic table write transaction started")
+            .With("WriteTransactionId", DynamicTableWriteTransaction_->GetId());
+    }
+    return DynamicTableWriteTransaction_;
+}
+
 void TQueryContext::CommitWriteTransaction()
 {
+    if (DynamicTableWriteTransaction_) {
+        auto timerGuard = CreateStatisticsTimerGuard("/sink_to_storage/commit_time"_SP);
+        WaitFor(DynamicTableWriteTransaction_->Commit())
+            .ThrowOnError();
+    }
     if (InitialQueryWriteTransaction_) {
         WaitFor(InitialQueryWriteTransaction_->Commit())
             .ThrowOnError();

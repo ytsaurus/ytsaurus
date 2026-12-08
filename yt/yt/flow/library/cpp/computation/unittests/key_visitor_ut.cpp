@@ -34,7 +34,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <set>
 #include <utility>
 
@@ -342,7 +341,9 @@ protected:
         }
     }
 
-    TJobStateManagerPtr MakeStateManagerWithScriptedJoiner(const std::string& joinerName)
+    TJobStateManagerPtr MakeStateManagerWithScriptedJoiner(
+        const std::string& joinerName = {},
+        NTables::IKeyStatesPtr keyStates = nullptr)
     {
         auto context = New<TJobStateManagerContext>();
         context->ComputationId = ComputationId;
@@ -351,7 +352,7 @@ protected:
         context->Profiler = NProfiling::TProfiler();
         context->StatusProfiler = CreateSyncStatusProfiler();
         context->SerializedInvoker = Queue_->GetInvoker();
-        context->KeyStates = KeyStates_;
+        context->KeyStates = keyStates ? std::move(keyStates) : KeyStates_;
         context->PartitionStates = New<NTables::TInMemoryPartitionStates>();
         context->PipelinePath = NYPath::TRichYPath("//pipeline");
         context->PipelinePath.SetCluster("test");
@@ -364,7 +365,9 @@ protected:
             .EndMap()
             ->AsMap();
         // clang-format on
-        context->ExternalStateJoiners[joinerName] = std::move(joinerSpec);
+        if (!joinerName.empty()) {
+            context->ExternalStateJoiners[joinerName] = std::move(joinerSpec);
+        }
 
         auto dynamicContext = New<TDynamicJobStateManagerContext>();
         dynamicContext->StateManager = New<TDynamicStateManagerSpec>();
@@ -390,8 +393,7 @@ protected:
         ctx->StreamId = StreamId;
         ctx->Spec = std::move(spec);
         ctx->PartitionRange = std::move(partitionRange);
-        ctx->KeyStates = KeyStates_;
-        ctx->StateManager = std::move(stateManager);
+        ctx->StateManager = stateManager ? std::move(stateManager) : MakeStateManagerWithScriptedJoiner();
         ctx->KeyVisitorStates = KeyVisitorStates_;
         ctx->TimeProvider = TimeProvider_;
         ctx->SerializedInvoker = Queue_->GetInvoker();
@@ -592,6 +594,14 @@ protected:
 };
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST_F(TKeyVisitorTest, InternalStateManagerRejectsTimestampFiltering)
+{
+    auto manager = MakeStateManagerWithScriptedJoiner();
+    EXPECT_THROW_WITH_SUBSTRING(
+        WaitFor(manager->ListKeyStates({}, 10, TSystemTimestamp(0))).ValueOrThrow(),
+        "Timestamp filtering of internal states is not supported");
+}
 
 TEST_F(TKeyVisitorTest, EachPassEmitsEverySeededKeyWithoutDuplicates)
 {
@@ -878,7 +888,7 @@ TEST_F(TKeyVisitorTest, CompletionAtInitSeedsFinalFirstPass)
     }
 
     auto context = MakeContext(MakeUintKeyRange(1, 100), /*names*/ std::nullopt, /*bucketCount*/ 1);
-    context->KeyStates = keyStates;
+    context->StateManager = MakeStateManagerWithScriptedJoiner({}, keyStates);
     auto dynamicContext = MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
         /*bufferRowLimit*/ 100);
@@ -900,6 +910,60 @@ TEST_F(TKeyVisitorTest, CompletionAtInitSeedsFinalFirstPass)
     StopOnQueue(visitor);
 }
 
+TEST_F(TKeyVisitorTest, MixedPassMergeRequiresFreshFullFinalPassByDefault)
+{
+    const std::vector<TKey> seeded{MakeUintKey(10), MakeUintKey(40), MakeUintKey(60), MakeUintKey(90)};
+    SeedKeys(seeded, "/state");
+    for (bool fullFinalPass : {true, false}) {
+        SCOPED_TRACE(fullFinalPass);
+        KeyVisitorStates_ = New<NTables::TInMemoryKeyVisitorStates>();
+        for (int index = 0; index < 2; ++index) {
+            auto store = New<TKeyVisitorStore>(
+                ComputationId,
+                StreamId,
+                MakeUintKeyRange(1 + 50 * index, 51 + 50 * index),
+                /*bucketCount*/ 1,
+                KeyVisitorStates_,
+                NLogging::TLogger("Test"));
+            WaitFor(store->Init())
+                .ThrowOnError();
+            store->StartNewPass(/*finalPass*/ index == 0);
+            const auto committed = MakeUintKeyRange(1 + 50 * index, 31 + 50 * index);
+            store->MarkBuffered(committed, TSystemTimestamp(100 + index));
+            store->MarkCommitted(committed);
+            store->Sync(/*transaction*/ nullptr);
+        }
+
+        auto dynamicContext = MakeDynamicContext(
+            /*period*/ TDuration::MilliSeconds(10),
+            /*bufferRowLimit*/ 100);
+        if (!fullFinalPass) {
+            dynamicContext->DynamicSpec->FullFinalPass = false;
+        }
+        auto visitor = New<TKeyVisitor>(
+            MakeContext(MakeUintKeyRange(1, 101), /*names*/ std::nullopt, /*bucketCount*/ 2),
+            dynamicContext);
+        WaitFor(visitor->Init(/*upstreamCompleted*/ true))
+            .ThrowOnError();
+
+        std::vector<TKey> remainder;
+        EXPECT_EQ(DrainKeys(visitor, &remainder, /*stopCount*/ 2, /*batchSize*/ 1), 2);
+        EXPECT_EQ(ToSet(remainder), ToSet({MakeUintKey(40), MakeUintKey(90)}));
+        if (fullFinalPass) {
+            EXPECT_FALSE(IsEmptyOnQueue(visitor));
+            std::vector<TKey> finalPass;
+            EXPECT_EQ(DrainKeys(visitor, &finalPass, std::ssize(seeded), /*batchSize*/ 1), std::ssize(seeded));
+            EXPECT_EQ(ToSet(finalPass), ToSet(seeded));
+        }
+
+        std::vector<TKey> extra;
+        DrainKeys(visitor, &extra, /*stopCount*/ 1, /*batchSize*/ 100, /*timeout*/ TDuration::MilliSeconds(500));
+        EXPECT_TRUE(extra.empty());
+        EXPECT_TRUE(IsEmptyOnQueue(visitor));
+        StopOnQueue(visitor);
+    }
+}
+
 // A background read can suspend after taking its snapshot while the last upstream epoch
 // commits. The completion signal must not finalize that still-unrecorded scan in place: the
 // following Final pass is what observes the newly committed key.
@@ -907,7 +971,7 @@ TEST_F(TKeyVisitorTest, CompletionDuringBackgroundReadStartsFreshFinalPass)
 {
     auto keyStates = New<TBlockingListKeyStates>();
     auto context = MakeContext(MakeUintKeyRange(1, 100), /*names*/ std::nullopt, /*bucketCount*/ 1);
-    context->KeyStates = keyStates;
+    context->StateManager = MakeStateManagerWithScriptedJoiner({}, keyStates);
     auto visitor = New<TKeyVisitor>(
         context,
         MakeDynamicContext(
@@ -1477,24 +1541,6 @@ TEST(TKeyVisitorRangeCoverageTest, CoverageNeedsAContiguousUnion)
     EXPECT_FALSE(RangesCoverUintSpan({MakeUintKeyRange(1, 30), MakeUintKeyRange(40, 100)}, 1, 100));
     EXPECT_FALSE(RangesCoverUintSpan({MakeUintKeyRange(1, 99)}, 1, 100));
     EXPECT_FALSE(RangesCoverUintSpan({}, 1, 100));
-}
-
-// Regression: a near-uint64-max hash span produced a rate whose `period * rate`
-// overflowed the throttler's double->i64 cast into a negative value.
-TEST(TKeyVisitorSweepRateTest, LargeSpanIsClampedToI64SafeRate)
-{
-    for (const double period : {1e-6, 0.001, 1.0, 1.5, 1234.5}) {
-        const auto span = static_cast<double>(std::numeric_limits<ui64>::max());
-        const auto rate = ComputeKeyVisitorSweepRate(span, period);
-
-        EXPECT_TRUE(std::isfinite(rate)) << "period=" << period;
-        // The throttler holds up to (1s * rate) tokens as a double and casts to
-        // i64 on acquire; (double)i64::max rounds up to 2^63, so the rate must
-        // stay strictly below 2^63.
-        EXPECT_LT(rate, std::ldexp(1.0, 63)) << "period=" << period;
-        EXPECT_GE(static_cast<i64>(rate), 0)
-            << "the throttler's double->i64 cast must stay non-negative; period=" << period;
-    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

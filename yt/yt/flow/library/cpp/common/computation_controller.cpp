@@ -1,24 +1,10 @@
 #include "computation_controller.h"
 
+#include "spec.h"
+
 namespace NYT::NFlow {
 
 using namespace NApi;
-
-////////////////////////////////////////////////////////////////////////////////
-
-void IComputationController::Stop(const TError& error)
-{
-    GetCancelableContext()->Cancel(error);
-}
-
-std::optional<TError> IComputationController::GetStatus() const
-{
-    const auto& context = GetCancelableContext();
-    if (context->IsCanceled()) {
-        return context->GetCancelationError();
-    }
-    return std::nullopt;
-}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -48,8 +34,16 @@ void IComputationController::TParametersBase::Register(TRegistrar /*registrar*/)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void IComputationController::TDynamicParametersBase::Register(TRegistrar /*registrar*/)
-{ }
+void IComputationController::TDynamicParametersBase::Register(TRegistrar registrar)
+{
+    registrar.Parameter("weight_multiplier", &TThis::WeightMultiplier)
+        .Default(1.0)
+        .GreaterThan(0);
+
+    registrar.Parameter("interrupting_weight_multiplier", &TThis::InterruptingWeightMultiplier)
+        .Default(0.1)
+        .GreaterThan(0);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

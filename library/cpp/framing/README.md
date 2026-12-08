@@ -16,6 +16,8 @@ For more information about `protoseq` format see [wiki](https://wiki.yandex-team
 
 When format of message is unknown, it is recommended to use format `auto` to guess original format automatically. 
 
+`Transparent` disables framing: the packer writes bytes unchanged and the unpacker returns the entire nonempty input as one message. Empty input has no messages. Multiple `Add` calls concatenate bytes without preserving message boundaries. Use one message per transport record; `Auto` does not detect `Transparent`.
+
 ### Examples:
 
 #### Packer

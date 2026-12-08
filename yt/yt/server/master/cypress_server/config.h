@@ -6,8 +6,6 @@
 
 #include <yt/yt/core/ytree/yson_struct.h>
 
-#include <yt/yt/core/compression/public.h>
-
 #include <yt/yt/library/erasure/public.h>
 
 namespace NYT::NCypressServer {
@@ -44,8 +42,8 @@ struct TDynamicCypressManagerConfig
     //! This limit concerns the binary YSON representation of attributes.
     int MaxAttributeSize;
 
-    //! Maximum allowed of a fragment being written to a document.
-    //! This limit concerns the binary YSON representation of attributes.
+    //! Maximum allowed size of a document fragment in bytes.
+    //! This limit concerns the serialized YSON representation of the submitted fragment.
     std::optional<int> MaxDocumentFragmentSize;
 
     //! Maximum allowed length of keys in map nodes.
@@ -57,8 +55,6 @@ struct TDynamicCypressManagerConfig
     TDuration ExpirationBackoffTime;
     TDuration ExpirationAttemptPersistPeriod;
     bool EnableAuthorizedExpiration;
-
-    NCompression::ECodec TreeSerializationCodec;
 
     TDuration RecursiveResourceUsageCacheExpirationTimeout;
 

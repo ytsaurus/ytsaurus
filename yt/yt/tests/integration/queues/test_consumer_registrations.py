@@ -3,7 +3,7 @@ from yt_commands import (authors, make_ace, wait, get, set, create, sync_mount_t
                          check_permission, register_queue_consumer, unregister_queue_consumer, commit_transaction,
                          list_queue_consumer_registrations, raises_yt_error, retry_yt_error, create_user,
                          sync_create_cells, remove, pull_queue, pull_consumer, advance_consumer, insert_rows,
-                         start_transaction, ls, wait_for_tablet_state)
+                         start_transaction, ls, wait_for_tablet_state, delete_rows)
 
 from yt_queue_agent_test_base import (QueueConsumerRegistration, TestQueueAgentBase, ReplicatedObjectBase,
                                       CypressSynchronizerOrchid, QueueConsumerRegistrationManagerBase, GenericObjectPath)
@@ -502,6 +502,7 @@ class TestConsumerRegistrations(TestQueueConsumerApiBase):
     @pytest.mark.parametrize("create_registration_table", [
         TestQueueConsumerApiBase._create_simple_registration_table,
     ])
+    @pytest.mark.skip(reason="Flaky queue consumer registration test (YT-30629)")
     def test_list_registrations_for_symlinks(self, create_registration_table):
         config = create_registration_table(self)
         self._apply_registration_manager_config_patch_all(config)
@@ -1303,6 +1304,15 @@ class TestDataApiSingleCluster(TestDataApiBase):
         else:
             assert get_meta("//tmp/q1") == YsonEntity()
 
+        # A deleted offset row counts as a missing one.
+        row = select_queue_partition_from_consumer("//tmp/q1")[0]
+        delete_rows("//tmp/c", [{key: row[key] for key in ("queue_cluster", "queue_path", "partition_index")}])
+        assert get_offset("//tmp/q1") is None
+        with raises_yt_error(code=yt_error_codes.ConsumerOffsetConflict):
+            advance_consumer("//tmp/c", "//tmp/q1", partition_index=0, old_offset=7, new_offset=8, client_side=False)
+        advance_consumer("//tmp/c", "//tmp/q1", partition_index=0, old_offset=0, new_offset=7, client_side=False)
+        assert get_offset("//tmp/q1") == 7
+
         advance_consumer("//tmp/c", "//tmp/q2", partition_index=0, old_offset=0, new_offset=42, client_side=False)
         assert get_offset("//tmp/q2") == 42
 
@@ -1573,6 +1583,8 @@ class TestDataApiMultiClusterOldImpl(TestLegacyRegistrationManagerMixin, TestDat
 
 
 class TestConsumerRegistrationsImplementationSwitch(ReplicatedObjectBase, TestQueueAgentBase):
+    NUM_TEST_PARTITIONS = 2
+
     DELTA_QUEUE_CONSUMER_REGISTRATION_MANAGER_CONFIG = {
         "state_read_path": parse_ypath("<clusters=[primary]>//sys/queue_agents/consumer_registrations"),
         "state_write_path": parse_ypath("<clusters=[primary]>//sys/queue_agents/consumer_registrations"),

@@ -4,6 +4,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
     buffer_state_manager_ut.cpp
+    controller_connector_ut.cpp
     file_storage_ut.cpp
     input_buffer_ut.cpp
     job_tracker_ut.cpp
@@ -14,6 +15,7 @@ SRCS(
 )
 
 PEERDIR(
+    yt/yt/core/test_framework
     yt/yt/flow/library/cpp/common/unittests/mock
     yt/yt/flow/library/cpp/misc
     yt/yt/flow/library/cpp/worker

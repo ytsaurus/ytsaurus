@@ -7,6 +7,7 @@
 #include "columnar_conversion.h"
 
 #include <yt/yt/client/table_client/helpers.h>
+#include <yt/yt/client/table_client/validate_logical_type.h>
 
 #include <yt/yt/library/decimal/decimal.h>
 #include <yt/yt/library/tz_types/tz_types.h>
@@ -72,6 +73,33 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+ui64 ConvertDateTime64ToYTTimestamp(i64 value)
+{
+    if (value < 0) {
+        THROW_ERROR_EXCEPTION("Negative value of type \"DateTime64\" is not convertible to YT timestamp");
+    } else if (value >= static_cast<i64>(NTableClient::TimestampUpperBound)) {
+        THROW_ERROR_EXCEPTION("Value of type \"DateTime64\" is greater than the max value of YT timestamp");
+    }
+
+    return value;
+}
+
+std::optional<ESimpleLogicalValueType> ExtractSimpleTypeHint(TLogicalTypePtr hint)
+{
+    if (hint) {
+        if (hint->GetMetatype() == ELogicalMetatype::Optional) {
+            hint = hint->AsOptionalTypeRef().GetElement();
+        }
+        if (hint->GetMetatype() == ELogicalMetatype::Simple) {
+            return hint->AsSimpleTypeRef().GetElement();
+        }
+    }
+
+    return std::nullopt;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Node in the conversion tree-like structure. Child nodes are saved by
 //! std::unique_ptr<TConverterBase> in member fields of particular implementations.
 class TConverterBase
@@ -125,7 +153,7 @@ private:
         }
 
         auto name = dataType->getName();
-        if (name.size() > MaxColumnNameLength) {
+        if (std::ssize(name) > MaxColumnNameLength) {
             return dataType->getFamilyName();
         }
         return name;
@@ -136,27 +164,32 @@ using TConverterPtr = std::unique_ptr<TConverterBase>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-static i64 GetTimezoneOffsetAtEpoch(const std::string& timezoneName)
-{
-    if (timezoneName.empty()) {
-        return 0;
-    }
-    return DateLUT::instance(timezoneName).getOffsetAtStartOfEpoch();
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
 //! Value TypeId == Nothing is a special value that corresponds to Bool.
 template <DB::TypeIndex TypeId, ESimpleLogicalValueType LogicalType>
 class TSimpleValueConverter
     : public TConverterBase
 {
 public:
-    explicit TSimpleValueConverter(DB::DataTypePtr dataType, bool adjustTimezoneForDateTypes = false)
+    explicit TSimpleValueConverter(DB::DataTypePtr dataType)
         : TConverterBase(dataType)
         , DataType_(std::move(dataType))
-        , TimezoneAdjustmentSeconds_(ComputeTimezoneAdjustment(DataType_, adjustTimezoneForDateTypes))
-    { }
+    {
+        if constexpr (LogicalType == ESimpleLogicalValueType::TzDate ||
+            LogicalType == ESimpleLogicalValueType::TzDatetime ||
+            LogicalType == ESimpleLogicalValueType::TzDate32 ||
+            LogicalType == ESimpleLogicalValueType::TzTimestamp ||
+            LogicalType == ESimpleLogicalValueType::TzTimestamp64 ||
+            LogicalType == ESimpleLogicalValueType::TzDatetime64)
+        {
+            if (auto type = typeid_cast<const DB::DataTypeDateTime64*>(DataType_.get()); type && type->hasExplicitTimeZone()) {
+                Timezone_ = type->getTimeZone().getTimeZone();
+            } else if (auto type = typeid_cast<const DB::DataTypeDateTime*>(DataType_.get()); type && type->hasExplicitTimeZone()) {
+                Timezone_ = type->getTimeZone().getTimeZone();
+            } else {
+                Timezone_ = DateLUT::instance().getTimeZone();
+            }
+        }
+    }
 
     void InitColumn(const DB::IColumn* column) override
     {
@@ -172,8 +205,6 @@ public:
     {
         YT_VERIFY(values.size() == Column_->size());
 
-        auto timezone = DateLUT::instance().getTimeZone();
-
         for (int index = 0; index < static_cast<int>(values.size()); ++index) {
             #define XX(typeId, TChType, valueType) \
                 if constexpr (TypeId == DB::TypeIndex::typeId) { \
@@ -187,12 +218,12 @@ public:
                     auto* typedData = reinterpret_cast<const TChType*>(Data_); \
                     if constexpr (LogicalType == ESimpleLogicalValueType::Tz##dateType) { \
                         values[index].Type = EValueType::String; \
-                        TzStringHolder_.push_back(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[index], timezone)); \
+                        TzStringHolder_.push_back(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[index], Timezone_)); \
                         values[index].Data.String = TzStringHolder_.back().c_str(); \
                         values[index].Length = TzStringHolder_.back().size(); \
                     } else { \
                         values[index].Type = EValueType::valueType; \
-                        values[index].Data.valueType = static_cast<decltype(typedData[index])>(typedData[index] + TimezoneAdjustmentSeconds_); \
+                        values[index].Data.valueType = static_cast<decltype(typedData[index])>(typedData[index]); \
                     } \
                 } else
 
@@ -228,22 +259,24 @@ public:
             } else if constexpr (TypeId == DB::TypeIndex::DateTime64) {
                 auto* typedData = reinterpret_cast<const DB::DateTime64*>(Data_);
                 if constexpr (LogicalType == ESimpleLogicalValueType::Timestamp) {
-                    auto adjustedValue = static_cast<DB::DateTime64>(typedData[index] + TimezoneAdjustmentSeconds_);
-                    if (adjustedValue < 0) {
-                        THROW_ERROR_EXCEPTION("Cannot convert value %v to YT timestamp", static_cast<i64>(typedData[index]));
-                    }
                     values[index].Type = EValueType::Uint64;
-                    values[index].Data.Uint64 = adjustedValue;
+                    values[index].Data.Uint64 = ConvertDateTime64ToYTTimestamp(typedData[index]);
                 } else if constexpr (LogicalType == ESimpleLogicalValueType::TzTimestamp ||
                     LogicalType == ESimpleLogicalValueType::TzDatetime64 ||
-                    LogicalType == ESimpleLogicalValueType::TzTimestamp64) {
+                    LogicalType == ESimpleLogicalValueType::TzTimestamp64)
+                {
                     values[index].Type = EValueType::String;
-                    TzStringHolder_.push_back(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[index], timezone));
+                    if constexpr (LogicalType == ESimpleLogicalValueType::TzTimestamp) {
+                        auto val = ConvertDateTime64ToYTTimestamp(typedData[index]);
+                        TzStringHolder_.push_back(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(val, Timezone_));
+                    } else {
+                        TzStringHolder_.push_back(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[index], Timezone_));
+                    }
                     values[index].Data.String = TzStringHolder_.back().c_str();
                     values[index].Length = TzStringHolder_.back().size();
                 } else {
                     values[index].Type = EValueType::Int64;
-                    values[index].Data.Int64 = static_cast<i64>(typedData[index] + TimezoneAdjustmentSeconds_);
+                    values[index].Data.Int64 = static_cast<i64>(typedData[index]);
                 }
             } else {
                 THROW_ERROR_EXCEPTION(
@@ -275,9 +308,9 @@ public:
             if constexpr (TypeId == DB::TypeIndex::typeId) { \
                 auto* typedData = reinterpret_cast<const DB::TChType*>(Data_); \
                 if constexpr (LogicalType == ESimpleLogicalValueType::Tz##tzType) { \
-                    writer->WriteBinaryString(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[CurrentValueIndex_], DateLUT::instance().getTimeZone())); \
+                    writer->WriteBinaryString(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[CurrentValueIndex_], Timezone_)); \
                 } else { \
-                    writer->WriteBinary##method(static_cast<decltype(typedData[CurrentValueIndex_])>(typedData[CurrentValueIndex_] + TimezoneAdjustmentSeconds_)); \
+                    writer->WriteBinary##method(static_cast<decltype(typedData[CurrentValueIndex_])>(typedData[CurrentValueIndex_])); \
                 } \
             } else
 
@@ -310,18 +343,20 @@ public:
         } else if constexpr (TypeId == DB::TypeIndex::DateTime64) {
             auto* typedData = reinterpret_cast<const DB::DateTime64*>(Data_);
             if constexpr (LogicalType == ESimpleLogicalValueType::Timestamp) {
-                auto adjustedValue = static_cast<DB::DateTime64>(typedData[CurrentValueIndex_] + TimezoneAdjustmentSeconds_);
-                if (adjustedValue < 0) {
-                    THROW_ERROR_EXCEPTION("Cannot convert value %v to YT timestamp", static_cast<i64>(typedData[CurrentValueIndex_]));
-                }
-                writer->WriteBinaryUint64(adjustedValue);
+                writer->WriteBinaryUint64(ConvertDateTime64ToYTTimestamp(typedData[CurrentValueIndex_]));
             } else if constexpr (LogicalType == ESimpleLogicalValueType::TzTimestamp ||
                 LogicalType == ESimpleLogicalValueType::TzDatetime64 ||
                 LogicalType == ESimpleLogicalValueType::TzTimestamp64)
             {
-                writer->WriteBinaryString(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(typedData[CurrentValueIndex_], DateLUT::instance().getTimeZone()));
+                if constexpr (LogicalType == ESimpleLogicalValueType::TzTimestamp) {
+                    auto val = ConvertDateTime64ToYTTimestamp(typedData[CurrentValueIndex_]);
+                    writer->WriteBinaryString(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(val, Timezone_));
+                } else {
+                    auto val = typedData[CurrentValueIndex_];
+                    writer->WriteBinaryString(NTzTypes::MakeTzString<TTzIntegerType<LogicalType>>(val, Timezone_));
+                }
             } else {
-                writer->WriteBinaryInt64(static_cast<i64>(typedData[CurrentValueIndex_] + TimezoneAdjustmentSeconds_));
+                writer->WriteBinaryInt64(static_cast<i64>(typedData[CurrentValueIndex_]));
             }
         } else {
             THROW_ERROR_EXCEPTION(
@@ -347,48 +382,8 @@ private:
     i64 CurrentValueIndex_ = 0;
     // TzStrings are not stored in ColumnString_ so we need to hold them elsewhere.
     std::vector<std::string> TzStringHolder_;
-
     DB::DataTypePtr DataType_;
-    //! Timezone adjustment in seconds to add to date/datetime values when
-    //! AdjustTimezoneForDateTypes is enabled. Equals (column_tz_offset - default_tz_offset).
-    i64 TimezoneAdjustmentSeconds_ = 0;
-
-    //! For DateTime/DateTime64 types with an explicit timezone that differs from the
-    //! server default, returns the difference in UTC offsets (column_tz - default_tz).
-    //! Returns 0 for all other types or when adjustment is disabled.
-    static i64 ComputeTimezoneAdjustment(const DB::DataTypePtr& dataType, bool adjustTimezoneForDateTypes)
-    {
-        if (!adjustTimezoneForDateTypes) {
-            return 0;
-        }
-
-        // Only adjust for DateTime and DateTime64 types that carry an explicit timezone.
-        std::string columnTimezone;
-        if constexpr (TypeId == DB::TypeIndex::DateTime) {
-            auto* dtType = dynamic_cast<const DB::DataTypeDateTime*>(dataType.get());
-            if (dtType && dtType->hasExplicitTimeZone()) {
-                columnTimezone = dtType->getTimeZone().getTimeZone();
-            }
-        } else if constexpr (TypeId == DB::TypeIndex::DateTime64) {
-            auto* dt64Type = dynamic_cast<const DB::DataTypeDateTime64*>(dataType.get());
-            if (dt64Type && dt64Type->hasExplicitTimeZone()) {
-                columnTimezone = dt64Type->getTimeZone().getTimeZone();
-            }
-        }
-
-        if (columnTimezone.empty()) {
-            return 0;
-        }
-
-        const auto& defaultTimezone = DateLUT::instance().getTimeZone();
-        if (columnTimezone == defaultTimezone) {
-            return 0;
-        }
-
-        i64 columnOffset = GetTimezoneOffsetAtEpoch(columnTimezone);
-        i64 defaultOffset = GetTimezoneOffsetAtEpoch(defaultTimezone);
-        return columnOffset - defaultOffset;
-    }
+    std::string_view Timezone_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1016,10 +1011,10 @@ private:
 class TCHToYTConverter::TImpl
 {
 public:
-    TImpl(DB::DataTypePtr dataType, TConversionSettingsPtr settings)
+    TImpl(DB::DataTypePtr dataType, TLogicalTypePtr logicalTypeHint, TConversionSettingsPtr settings)
         : DataType_(std::move(dataType))
         , Settings_(std::move(settings))
-        , RootConverter_(CreateConverter(DataType_))
+        , RootConverter_(CreateConverter(DataType_, logicalTypeHint))
     { }
 
     TLogicalTypePtr GetLogicalType() const
@@ -1102,23 +1097,19 @@ private:
     std::vector<TUnversionedValue> CurrentValues_;
     TBuffer Buffer_;
 
-    TConverterPtr CreateSimpleValueConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateSimpleValueConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
-        bool adjustTz = Settings_->AdjustTimezoneForDateTypes;
-
         switch (dataType->getTypeId()) {
             #define XX(typeId, simpleLogicalValueType) \
                 case DB::TypeIndex::typeId: \
-                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::typeId, ESimpleLogicalValueType::simpleLogicalValueType>>(dataType, adjustTz);
-
+                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::typeId, ESimpleLogicalValueType::simpleLogicalValueType>>(dataType);
 
             #define TZ_XX(typeId, simpleLogicalValueType) \
                 case DB::TypeIndex::typeId: { \
-                    if (dataType->getName() == ("Tz" + std::string(#simpleLogicalValueType))) { \
+                    if (auto typeHint = ExtractSimpleTypeHint(logicalTypeHint); typeHint.has_value() && *typeHint == ESimpleLogicalValueType::Tz##simpleLogicalValueType) { \
                         return std::make_unique<TSimpleValueConverter<DB::TypeIndex::typeId, ESimpleLogicalValueType::Tz##simpleLogicalValueType>>(dataType); \
-                    } \
-                    else { \
-                        return std::make_unique<TSimpleValueConverter<DB::TypeIndex::typeId, ESimpleLogicalValueType::simpleLogicalValueType>>(dataType, adjustTz); \
+                    } else { \
+                        return std::make_unique<TSimpleValueConverter<DB::TypeIndex::typeId, ESimpleLogicalValueType::simpleLogicalValueType>>(dataType); \
                     } \
                 }
 
@@ -1134,22 +1125,34 @@ private:
             XX(String, String)
             TZ_XX(Date, Date)
             TZ_XX(Date32, Date32)
-            TZ_XX(DateTime, Datetime)
             XX(Interval, Interval64)
 
             case DB::TypeIndex::UInt8:
                 if (DB::isBool(dataType)) {
                     // Nothing is a special value standing for boolean for simplicity.
-                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::Nothing, ESimpleLogicalValueType::Boolean>>(dataType, adjustTz);
+                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::Nothing, ESimpleLogicalValueType::Boolean>>(dataType);
                 } else {
-                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::UInt8, ESimpleLogicalValueType::Uint8>>(dataType, adjustTz);
+                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::UInt8, ESimpleLogicalValueType::Uint8>>(dataType);
                 }
+            case DB::TypeIndex::DateTime:
+            {
+                if (auto typeHint = ExtractSimpleTypeHint(logicalTypeHint); typeHint.has_value() && *typeHint == ESimpleLogicalValueType::TzDatetime) {
+                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime, ESimpleLogicalValueType::TzDatetime>>(dataType);
+                } else {
+                    bool haveTimezone = static_cast<const DB::DataTypeDateTime*>(dataType.get())->hasExplicitTimeZone();
+                    if (haveTimezone) {
+                        return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime, ESimpleLogicalValueType::TzDatetime>>(dataType);
+                    } else {
+                        return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime, ESimpleLogicalValueType::Datetime>>(dataType);
+                    }
+                }
+            }
             case DB::TypeIndex::DateTime64:
             {
                 int scale = DB::getDecimalScale(*dataType);
                 if (scale != 0 && scale != 6) {
                     if (Settings_->Composite->ConvertUnsupportedTypesToString) {
-                        return CreateUnsupportedTypesToStringConverter(dataType);
+                        return CreateUnsupportedTypesToStringConverter(dataType, logicalTypeHint);
                     } else {
                         THROW_ERROR_EXCEPTION("ClickHouse type %Qv with scale %v is not representable as YT type: "
                             "possible scales are 0 for YT Datetime64 and 6 for YT Timestamp64",
@@ -1157,18 +1160,46 @@ private:
                             scale);
                     }
                 }
-                if (dataType->getName() == "YtTimestamp") {
-                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::Timestamp>>(dataType, adjustTz);
-                } else if (dataType->getName() == "TzDateTime64") {
-                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzDatetime64>>(dataType, adjustTz);
-                } else if (dataType->getName() == "TzTimestamp") {
-                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp>>(dataType, adjustTz);
-                } else if (dataType->getName() == "TzTimestamp64") {
-                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp64>>(dataType, adjustTz);
-                } else if (scale == 0) {
-                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::Datetime64>>(dataType, adjustTz);
+
+                if (auto elementType = ExtractSimpleTypeHint(logicalTypeHint); elementType.has_value()) {
+                    if (*elementType == ESimpleLogicalValueType::TzTimestamp) {
+                        return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp>>(dataType);
+                    } else if (*elementType == ESimpleLogicalValueType::TzTimestamp64) {
+                        // Conversion from DateTime64(0) to DateTime64(6) has been done by the CH engine.
+                        YT_ASSERT(scale == 6);
+                        return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp64>>(dataType);
+                    } else if (*elementType == ESimpleLogicalValueType::TzDatetime64) {
+                        return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzDatetime64>>(dataType);
+                    } else if (*elementType == ESimpleLogicalValueType::Timestamp) {
+                        return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::Timestamp>>(dataType);
+                    } else if (*elementType == ESimpleLogicalValueType::Timestamp64) {
+                        // Conversion from DateTime64(0) to DateTime64(6) has been done by the CH engine.
+                        YT_ASSERT(scale == 6);
+                        return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::Timestamp64>>(dataType);
+                    } else if (*elementType == ESimpleLogicalValueType::Datetime64) {
+                        return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::Datetime64>>(dataType);
+                    } else {
+                        THROW_ERROR_EXCEPTION("ClickHouse type %Qv with scale %v is not representable as YT type %Qlv",
+                            DataType_->getName(),
+                            scale,
+                            *elementType);
+                    }
                 } else {
-                    return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::Timestamp64>>(dataType, adjustTz);
+                    bool haveTimezone = static_cast<const DB::DataTypeDateTime64*>(dataType.get())->hasExplicitTimeZone();
+
+                    if (scale == 0) {
+                        if (haveTimezone) {
+                            return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzDatetime64>>(dataType);
+                        } else {
+                            return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::Datetime64>>(dataType);
+                        }
+                    } else {
+                        if (haveTimezone) {
+                            return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::TzTimestamp64>>(dataType);
+                        } else {
+                            return std::make_unique<TSimpleValueConverter<DB::TypeIndex::DateTime64, ESimpleLogicalValueType::Timestamp64>>(dataType);
+                        }
+                    }
                 }
             }
 
@@ -1180,31 +1211,57 @@ private:
         }
     }
 
-    TConverterPtr CreateNullableConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateNullableConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
         auto dataTypeNullable = dynamic_pointer_cast<const DB::DataTypeNullable>(dataType);
         YT_VERIFY(dataTypeNullable);
-        auto underlyingConverter = CreateConverter(dataTypeNullable->getNestedType());
+        TLogicalTypePtr nestedLogicalTypeHint;
+        if (logicalTypeHint && logicalTypeHint->GetMetatype() == ELogicalMetatype::Optional) {
+            nestedLogicalTypeHint = logicalTypeHint->AsOptionalTypeRef().GetElement();
+        }
+        auto underlyingConverter = CreateConverter(dataTypeNullable->getNestedType(), nestedLogicalTypeHint);
         return std::make_unique<TNullableConverter>(dataType, std::move(underlyingConverter));
     }
 
-    TConverterPtr CreateArrayConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateArrayConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
         auto dataTypeArray = dynamic_pointer_cast<const DB::DataTypeArray>(dataType);
         YT_VERIFY(dataTypeArray);
-        auto underlyingConverter = CreateConverter(dataTypeArray->getNestedType());
+        TLogicalTypePtr nestedLogicalTypeHint;
+        if (logicalTypeHint && logicalTypeHint->GetMetatype() == ELogicalMetatype::List) {
+            nestedLogicalTypeHint = logicalTypeHint->AsListTypeRef().GetElement();
+        }
+        auto underlyingConverter = CreateConverter(dataTypeArray->getNestedType(), nestedLogicalTypeHint);
         return std::make_unique<TArrayConverter>(dataType, std::move(underlyingConverter));
     }
 
-    TConverterPtr CreateTupleConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateTupleConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
         auto dataTypeTuple = dynamic_pointer_cast<const DB::DataTypeTuple>(dataType);
         YT_VERIFY(dataTypeTuple);
+
+        const std::vector<TLogicalTypePtr>* nestedLogicalTypeHints = nullptr;
+        std::vector<TLogicalTypePtr> structFieldTypes;
+        if (logicalTypeHint) {
+            if (logicalTypeHint->GetMetatype() == ELogicalMetatype::Struct) {
+                for (const auto& field : logicalTypeHint->AsStructTypeRef().GetFields()) {
+                    structFieldTypes.push_back(field.Type);
+                }
+                nestedLogicalTypeHints = &structFieldTypes;
+            } else if (logicalTypeHint->GetMetatype() == ELogicalMetatype::Tuple) {
+                nestedLogicalTypeHints = &(logicalTypeHint->AsTupleTypeRef().GetElements());
+            }
+        }
+
         std::vector<TConverterPtr> underlyingConverters;
         auto elementNames = dataTypeTuple->getElementNames();
         underlyingConverters.reserve(dataTypeTuple->getElements().size());
-        for (const auto& elementDataType : dataTypeTuple->getElements()) {
-            underlyingConverters.emplace_back(CreateConverter(elementDataType));
+        for (int i = 0; i < std::ssize(dataTypeTuple->getElements()); ++i) {
+            // On `INSERT INTO t VALUES ...` types' sizes are checked before on data parsing, so we can't go out of bounds
+            underlyingConverters.emplace_back(
+                CreateConverter(
+                    dataTypeTuple->getElements()[i],
+                    nestedLogicalTypeHints ? (*nestedLogicalTypeHints)[i] : nullptr));
         }
         return std::make_unique<TTupleConverter>(
             dataType,
@@ -1212,14 +1269,14 @@ private:
             dataTypeTuple->haveExplicitNames() ? std::make_optional(elementNames) : std::nullopt);
     }
 
-    TConverterPtr CreateDecimalConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateDecimalConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
         int precision = DB::getDecimalPrecision(*dataType);
         int scale = DB::getDecimalScale(*dataType);
 
         if (precision > MaxSupportedCHDecimalPrecision) {
             if (Settings_->Composite->ConvertUnsupportedTypesToString) {
-                return CreateUnsupportedTypesToStringConverter(dataType);
+                return CreateUnsupportedTypesToStringConverter(dataType, logicalTypeHint);
             } else {
                 THROW_ERROR_EXCEPTION("ClickHouse type %Qv is not representable as YT type: "
                     "maximum decimal precision in YT is %v",
@@ -1242,7 +1299,7 @@ private:
         }
     }
 
-    TConverterPtr CreateEnumConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateEnumConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& /*logicalTypeHint*/) const
     {
         switch (dataType->getTypeId()) {
             case DB::TypeIndex::Enum8:
@@ -1254,7 +1311,7 @@ private:
         }
     }
 
-    TConverterPtr CreateIPAddressConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateIPAddressConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& /*logicalTypeHint*/) const
     {
         switch (dataType->getTypeId()) {
             case DB::TypeIndex::IPv4:
@@ -1266,21 +1323,32 @@ private:
         }
     }
 
-    TConverterPtr CreateLowCardinalityConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateLowCardinalityConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
         auto dataTypeLowCardinality = dynamic_pointer_cast<const DB::DataTypeLowCardinality>(dataType);
         YT_VERIFY(dataTypeLowCardinality);
-        auto underlyingConverter = CreateConverter(dataTypeLowCardinality->getDictionaryType());
+        auto underlyingConverter = CreateConverter(dataTypeLowCardinality->getDictionaryType(), logicalTypeHint);
         return std::make_unique<TLowCardinalityConverter>(dataType, std::move(underlyingConverter));
     }
 
-    TConverterPtr CreateMapConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateMapConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
         auto dataTypeMap = dynamic_pointer_cast<const DB::DataTypeMap>(dataType);
         YT_VERIFY(dataTypeMap);
-        auto keyConverter = CreateConverter(dataTypeMap->getKeyType());
-        auto valueConverter = CreateConverter(dataTypeMap->getValueType());
-        auto nestedConverter = CreateArrayConverter(dataTypeMap->getNestedType());
+
+        TLogicalTypePtr keyLogicalTypeHint;
+        TLogicalTypePtr valueLogicalTypeHint;
+        TLogicalTypePtr nestedLogicalTypeHint;
+        if (logicalTypeHint && logicalTypeHint->GetMetatype() == ELogicalMetatype::Dict) {
+            const auto& dictTypeHint = logicalTypeHint->AsDictTypeRef();
+            keyLogicalTypeHint = dictTypeHint.GetKey();
+            valueLogicalTypeHint = dictTypeHint.GetValue();
+            nestedLogicalTypeHint = ListLogicalType(TupleLogicalType({keyLogicalTypeHint, valueLogicalTypeHint}));
+        }
+
+        auto keyConverter = CreateConverter(dataTypeMap->getKeyType(), keyLogicalTypeHint);
+        auto valueConverter = CreateConverter(dataTypeMap->getValueType(), valueLogicalTypeHint);
+        auto nestedConverter = CreateArrayConverter(dataTypeMap->getNestedType(), nestedLogicalTypeHint);
         return std::make_unique<TMapConverter>(
             dataType,
             std::move(keyConverter),
@@ -1288,13 +1356,18 @@ private:
             std::move(nestedConverter));
     }
 
-    TConverterPtr CreateUnsupportedTypesToStringConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateUnsupportedTypesToStringConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& /*logicalTypeHint*/) const
     {
         return std::make_unique<TUnsupportedTypesToStringConverter>(dataType);
     }
 
-    TConverterPtr CreateConverter(const DB::DataTypePtr& dataType) const
+    TConverterPtr CreateConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
+        // TODO(ivanzhukov): fully support logicalTypeHint in all converters
+        if (logicalTypeHint && logicalTypeHint->GetMetatype() == ELogicalMetatype::Tagged) {
+            return CreateConverter(dataType, logicalTypeHint->AsTaggedTypeRef().GetElement());
+        }
+
         switch (dataType->getTypeId()) {
             case DB::TypeIndex::Int8:
             case DB::TypeIndex::Int16:
@@ -1312,31 +1385,31 @@ private:
             case DB::TypeIndex::DateTime:
             case DB::TypeIndex::DateTime64:
             case DB::TypeIndex::Interval:
-                return CreateSimpleValueConverter(dataType);
+                return CreateSimpleValueConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Nullable:
-                return CreateNullableConverter(dataType);
+                return CreateNullableConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Array:
-                return CreateArrayConverter(dataType);
+                return CreateArrayConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Tuple:
-                return CreateTupleConverter(dataType);
+                return CreateTupleConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Decimal32:
             case DB::TypeIndex::Decimal64:
             case DB::TypeIndex::Decimal128:
             case DB::TypeIndex::Decimal256:
-                return CreateDecimalConverter(dataType);
+                return CreateDecimalConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Enum8:
             case DB::TypeIndex::Enum16:
-                return CreateEnumConverter(dataType);
+                return CreateEnumConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::IPv4:
             case DB::TypeIndex::IPv6:
-                return CreateIPAddressConverter(dataType);
+                return CreateIPAddressConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::LowCardinality:
-                return CreateLowCardinalityConverter(dataType);
+                return CreateLowCardinalityConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::Map:
-                return CreateMapConverter(dataType);
+                return CreateMapConverter(dataType, logicalTypeHint);
             default:
                 if (Settings_->Composite->ConvertUnsupportedTypesToString) {
-                    return CreateUnsupportedTypesToStringConverter(dataType);
+                    return CreateUnsupportedTypesToStringConverter(dataType, logicalTypeHint);
                 } else {
                     THROW_ERROR_EXCEPTION(
                         "Conversion of ClickHouse type %Qv to YT type system is not supported",
@@ -1350,8 +1423,13 @@ private:
 
 TCHToYTConverter::TCHToYTConverter(
     DB::DataTypePtr dataType,
-    TConversionSettingsPtr settings)
-    : Impl_(std::make_unique<TImpl>(std::move(dataType), std::move(settings)))
+    TConversionSettingsPtr settings,
+    NTableClient::TLogicalTypePtr logicalTypeHint)
+    : Impl_(
+        std::make_unique<TImpl>(
+            std::move(dataType),
+            std::move(logicalTypeHint),
+            std::move(settings)))
 { }
 
 TLogicalTypePtr TCHToYTConverter::GetLogicalType() const

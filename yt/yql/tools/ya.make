@@ -3,6 +3,7 @@ RECURSE(
     mrjob
     mrjob/impl
     qtworker
+    udf_admin
     ytflowrun
     ytflow_worker
     ytrun
@@ -21,7 +22,6 @@ IF (NOT OPENSOURCE)
         query_replay
         query_replay_admin
         s3_backup
-        udf_admin
         ytfilerun
         ytfilerun/impl
         ytflowrun/full

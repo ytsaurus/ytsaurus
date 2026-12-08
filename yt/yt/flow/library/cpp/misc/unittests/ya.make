@@ -9,7 +9,10 @@ SRCS(
     compact_unversioned_owning_row_ut.cpp
     cow_tree_ut.cpp
     cpu_accounting_ut.cpp
+    cow_tree_node_ut.cpp
+    cow_tree_value_ut.cpp
     debug_build_warning_ut.cpp
+    deploy_info_ut.cpp
     destruction_context_ut.cpp
     linear_system_ut.cpp
     crash_recorder_ut.cpp
@@ -17,6 +20,7 @@ SRCS(
     ema_ut.cpp
     exponential_history_ut.cpp
     error_backtrace_enricher_ut.cpp
+    hash_range_throttler_ut.cpp
     indexed_yson_string_ut.cpp
     keyed_heap_ut.cpp
     lexicographically_serialize_ut.cpp
@@ -40,6 +44,8 @@ PEERDIR(
     yt/yt/client/unittests/mock
     yt/yt/flow/library/cpp/common/unittests/mock
     yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/misc/testing
+    yt/yt/library/profiling/solomon
 )
 
 SIZE(SMALL)

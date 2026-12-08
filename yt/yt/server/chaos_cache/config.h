@@ -56,6 +56,10 @@ DEFINE_REFCOUNTED_TYPE(TChaosCacheProgramConfig)
 struct TChaosCacheDynamicConfig
     : public TSingletonsDynamicConfig
 {
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
+    NChaosCache::TChaosCacheServiceDynamicConfigPtr ChaosCache;
+
     REGISTER_YSON_STRUCT(TChaosCacheDynamicConfig);
 
     static void Register(TRegistrar registrar);

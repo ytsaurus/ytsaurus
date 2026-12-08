@@ -8,6 +8,8 @@
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_source_base.h>
 #include <yt/yt/flow/library/cpp/connectors/common/source_controller_base.h>
 
+#include <yt/yt/flow/library/cpp/misc/hash_range_throttler.h>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -50,8 +52,8 @@ public:
     //! Rebuilds ranges when needed and looks for missing ranges (happen after ranges traversal completes and partition dies).
     void EnsurePartitionsPresent();
     std::optional<THashMap<TKey, NYTree::IMapNodePtr>> ListKeys() final;
-    void ProcessPartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) final;
-    std::optional<TStreamTraverseDataPtr> GetFutureKeysStreamTraverseData() override;
+    void UpdatePartitionStatuses(const THashMap<TKey, TExtendedSourcePartitionStatusPtr>& statuses) final;
+    std::optional<TFutureStreamInflight> GetFutureInflight() override;
 
 protected:
     NLogging::TLogger Logger;
@@ -67,9 +69,6 @@ DEFINE_REFCOUNTED_TYPE(TServiceLogSourceController);
 class TServiceLogSource
     : public TOrderedSourceBase
 {
-    static constexpr int HashBlockSize_ = 1000000;
-    static constexpr ui64 HashBlockCount_ = std::numeric_limits<ui64>::max() / HashBlockSize_;
-
 public:
     using TSourceController = TServiceLogSourceController;
     using TOrderedSourceBase::UpdatePartitionInfo;
@@ -112,7 +111,7 @@ protected:
 private:
     TServiceLogRangePtr Range_;
     IServiceLogRowsProviderPtr TableJoiner_;
-    NConcurrency::IReconfigurableThroughputThrottlerPtr Throttler_;
+    THashRangeThrottler Throttler_;
     bool Finished_;
     TFuture<i64> ApproximateRowCountFuture_;
     TFuture<std::tuple<std::vector<TRecord>, bool, ui64>> ReadParsedCachedFuture_;
@@ -127,7 +126,7 @@ private:
 
     TOffset CreateOffset(const TKey& key, i64 shift) const;
 
-    NConcurrency::TThroughputThrottlerConfigPtr MakeThrottleConfig() const;
+    THashRangeThrottler::TConfig MakeThrottleConfig() const;
 };
 
 DEFINE_REFCOUNTED_TYPE(TServiceLogSource);

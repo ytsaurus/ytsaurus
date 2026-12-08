@@ -47,6 +47,7 @@ public:
 
     //! Profiler for the hosted computation.
     NProfiling::TProfiler GetProfiler() const override;
+    IComputationTracerPtr GetComputationTracer() const override;
 
     //! The companion process' shared HTTP clients from #TCompanionServerContext, running
     //! on its HTTP poller; throw when the context was built without one.

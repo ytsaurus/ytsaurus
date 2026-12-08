@@ -84,9 +84,7 @@ TChunk::TChunk(TChunkId id)
     , UncompressedDataSize_(0)
     , DataWeight_(0)
     , ShardIndex_(GetChunkShardIndex(id))
-    , AggregatedRequisitionIndex_(IsErasure()
-        ? MigrationErasureChunkRequisitionIndex
-        : MigrationChunkRequisitionIndex)
+    , AggregatedRequisitionIndex_(EmptyChunkRequisitionIndex)
     , LocalRequisitionIndex_(AggregatedRequisitionIndex_)
 { }
 
@@ -233,8 +231,12 @@ void TChunk::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(8, Schema_);
     PHOENIX_REGISTER_FIELD(9, ErasureCodec_);
 
-#define XX(tag, flag) \
-    registrar.template PropertyField<tag, &TThis::Get##flag, &TThis::Set##flag>(#flag)();
+#define XX(tag, flag)        \
+    registrar.PropertyField( \
+        tag,                 \
+        #flag,               \
+        &TThis::Get##flag,   \
+        &TThis::Set##flag)();
 
     XX(10, Movable)
     XX(11, Overlayed)
@@ -244,36 +246,44 @@ void TChunk::RegisterMetadata(auto&& registrar)
 
 #undef XX
 
-    registrar.template VirtualField<15>("Parents_", [] (TThis* this_, auto& context) {
-        auto parents = NYT::Load<TCompactVector<TChunkTreeRawPtr, TypicalChunkParentCount>>(context);
-        for (auto parent : parents) {
-            ++this_->Parents_[parent];
-        }
-    }, [] (const TThis* this_, auto& context) {
-        // COMPAT(shakurov)
-        TCompactVector<TChunkTreeRawPtr, TypicalChunkParentCount> parents;
-        for (auto [chunkTree, refCount] : this_->Parents_) {
-            for (auto i = 0; i < refCount; ++i) {
-                parents.push_back(chunkTree);
+    registrar.VirtualField(
+        /*tag*/ 15,
+        "Parents_",
+        [] (TThis* this_, auto& context) {
+            auto parents = NYT::Load<TCompactVector<TChunkTreeRawPtr, TypicalChunkParentCount>>(context);
+            for (auto parent : parents) {
+                ++this_->Parents_[parent];
             }
-        }
-        std::sort(parents.begin(), parents.end(), TObjectIdComparer());
-        NYT::Save(context, parents);
-    })();
+        },
+        [] (const TThis* this_, auto& context) {
+            // COMPAT(shakurov)
+            TCompactVector<TChunkTreeRawPtr, TypicalChunkParentCount> parents;
+            for (auto [chunkTree, refCount] : this_->Parents_) {
+                for (auto i = 0; i < refCount; ++i) {
+                    parents.push_back(chunkTree);
+                }
+            }
+            std::sort(parents.begin(), parents.end(), TObjectIdComparer());
+            NYT::Save(context, parents);
+        })();
 
-    registrar.template VirtualField<16>("ReplicasData_", [] (TThis* this_, auto& context) {
-        // NB: Replicas data type depends on ErasureCodec_, which is loaded above.
-        if (NYT::Load<bool>(context)) {
-            this_->MutableReplicasData()->Load(context);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        if (this_->ReplicasData_) {
-            NYT::Save(context, true);
-            this_->ReplicasData_->Save(context);
-        } else {
-            NYT::Save(context, false);
-        }
-    })();
+    registrar.VirtualField(
+        /*tag*/ 16,
+        "ReplicasData_",
+        [] (TThis* this_, auto& context) {
+            // NB: Replicas data type depends on ErasureCodec_, which is loaded above.
+            if (NYT::Load<bool>(context)) {
+                this_->MutableReplicasData()->Load(context);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            if (this_->ReplicasData_) {
+                NYT::Save(context, true);
+                this_->ReplicasData_->Save(context);
+            } else {
+                NYT::Save(context, false);
+            }
+        })();
 
     PHOENIX_REGISTER_FIELD(17, PerCellExportData_,
         .template Serializer<TUniquePtrSerializer<>>());
@@ -287,6 +297,24 @@ void TChunk::RegisterMetadata(auto&& registrar)
                 this_->PerCellExportData_->begin(),
                 this_->PerCellExportData_->end(),
                 [] (auto pair) { return pair.second.RefCounter != 0; }));
+
+        // COMPAT(theevilbird)
+        if (context.GetVersion() < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount ||
+            (NCellMaster::EMasterReign::Start_27_1 <= context.GetVersion() &&
+             context.GetVersion() < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount_27_1))
+        {
+            auto verifyMigrationRequisition = [] (TChunkRequisitionIndex index) {
+                YT_VERIFY(index < MigrationChunkRequisitionIndex || MigrationErasureChunkRequisitionIndex < index);
+            };
+
+            verifyMigrationRequisition(this_->AggregatedRequisitionIndex_);
+            verifyMigrationRequisition(this_->LocalRequisitionIndex_);
+            if (this_->PerCellExportData_) {
+                for (const auto& [_, chunkExportData] : *this_->PerCellExportData_) {
+                    verifyMigrationRequisition(chunkExportData.ChunkRequisitionIndex);
+                }
+            }
+        }
 
         if (auto miscExt = this_->ChunkMeta_->FindExtension<TMiscExt>()) {
             // NB: For hunk chunks can still be not confirmed because we create meta when the chunk is referenced via hunk refs.

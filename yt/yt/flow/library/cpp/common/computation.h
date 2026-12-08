@@ -50,6 +50,7 @@ struct TComputationContextBase
 {
     TComputationSpecPtr ComputationSpec;
     bool FailureHandlerEnabled = false;
+    EProgressMode ProgressMode = EProgressMode::Traverse;
     TFlowCoreTarget FlowCoreTarget;
     NClient::NCache::IClientsCachePtr ClientsCache;
     NYPath::TRichYPath PipelinePath;
@@ -150,8 +151,8 @@ struct IComputationRunContext
 
     virtual void Commit() = 0;
 
-    //! Smallest stabilized event timestamp across pending input messages;
-    virtual TSystemTimestamp GetInputStabilizedEventTimestamp() const = 0;
+    //! Smallest ordering key (stale bit, priority, stabilized timestamp) across pending input messages.
+    virtual TSystemTimestamp GetInputOrderingKey() const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IComputationRunContext);
@@ -163,8 +164,11 @@ struct TComputationStatus
 {
     std::optional<THashMap<TKey, TInstant>> ObservedKeys;
     TNodeTraverseDataPtr NodeTraverse;
+    THashMap<TStreamId, TStreamProgressReportPtr> StreamReports;
+    //! Commit points in timestamp order, including the latest one on every heartbeat.
+    std::vector<TInflightPointPtr> InflightHistory;
     TProcessingObservationPtr ProcessingObservation;
-    NYTree::IMapNodePtr PartitionStatus;
+    TComputationPartitionStatusPtr PartitionStatus;
     //! Run iterations that had input to process; idle ones (no messages, timers or visits) do not count.
     i64 NonEmptyIterationCount{};
     THashMap<std::string, double> EpochPartTimes;
@@ -184,6 +188,7 @@ DEFINE_REFCOUNTED_TYPE(TComputationStatus);
 struct TComputationPartitionStatus
     : public NYTree::TYsonStruct
 {
+    NYTree::IMapNodePtr ComputationStatus;
     std::optional<NYTree::IMapNodePtr> ActiveSourceStatus;
     THashMap<TSinkId, NYTree::IMapNodePtr> SinkStatuses;
 
@@ -230,12 +235,6 @@ private:
     struct TDynamicPartitionSpecBase
         : public virtual NYTree::TYsonStruct
     {
-        NYTree::IMapNodePtr ActiveSource;
-        THashSet<TStreamId> BlockedOutputStreams;
-        //! Every partition of this partition's availability group is unavailable, as decided by the last
-        //! traverse. Passed to the source so it can stop publishing errors, never to be acted upon otherwise.
-        bool AvailabilityGroupUnavailable{};
-
         REGISTER_YSON_STRUCT(TDynamicPartitionSpecBase);
 
         static void Register(TRegistrar registrar);
@@ -287,8 +286,12 @@ public:
 
     virtual void SetInputTraverse(
         THashMap<TStreamId, TStreamTraverseDataPtr> inputStreams) = 0;
+    //! Computations using InflightWindows implement this method to receive their input progress.
+    virtual void SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> inputStreams);
 
     virtual TComputationStatusPtr GetStatus() = 0;
+    //! Keeps the point at |timestamp| and any newer commits for the next status.
+    virtual void TrimInflightHistory(NTransactionClient::TTimestamp timestamp);
 };
 
 DEFINE_REFCOUNTED_TYPE(IComputation);

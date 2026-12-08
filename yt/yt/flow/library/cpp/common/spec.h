@@ -256,14 +256,26 @@ DEFINE_REFCOUNTED_TYPE(TSinkSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TTimerSpec
+struct TTimerCondition
     : public NYTree::TYsonStruct
 {
     ETimeType TimeType{};
-    // By default - timer would use all InputStreams of Computation.
-    // But it could be overriden by specifically setting streams or "streams_with_delays"
+    TDuration Delay;
     std::optional<THashSet<TStreamId>> Streams;
     std::optional<THashMap<TStreamId, TDuration>> StreamsWithDelays;
+
+    REGISTER_YSON_STRUCT(TTimerCondition);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TTimerCondition);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TTimerSpec
+    : public TTimerCondition
+{
     bool DeduplicateEqualTimestamps{};
     // A swift timer is acknowledged once its tasks of #IOutputCollector::Add() complete. It requires disabled
     // DeduplicateEqualTimestamps and the in-memory timer store, and its trigger timestamp must not be ahead
@@ -306,6 +318,8 @@ struct TKeyVisitorStreamSpec
     // Null means all: every input and source stream of the computation; empty means nothing, so
     // the visitor may finalize right away.
     std::optional<THashSet<TStreamId>> UpstreamStreams;
+
+    TTimerConditionPtr TimeFilter;
 
     // Static — changing it invalidates persisted coverage intervals.
     int BucketCount{};
@@ -412,6 +426,8 @@ struct TInputOrderingSpec
 {
     ETimeType TimeType{};
     THashMap<TStreamId, TDuration> StreamDelays;
+    //! Higher value is more important; streams not listed have priority 0. Range [-15, 15].
+    THashMap<TStreamId, int> StreamPriorities;
 
     REGISTER_YSON_STRUCT(TInputOrderingSpec);
 
@@ -422,6 +438,21 @@ DEFINE_REFCOUNTED_TYPE(TInputOrderingSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TExternalStateTimestampSpec
+    : public NYTree::TYsonStruct
+{
+    std::string Column;
+    ETimestampFormat Format{};
+
+    REGISTER_YSON_STRUCT(TExternalStateTimestampSpec);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TExternalStateTimestampSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Spec entry for an external state manager bound to a name inside a computation.
 //! ``ExternalStateManagerClassName`` is ``TypeName<TManager>()`` looked up in
 //! ``TRegistry``; ``Parameters`` is the manager-specific YSON parameters.
@@ -429,6 +460,7 @@ struct TExternalStateManagerSpec
     : public NYTree::TYsonStruct
 {
     std::string ExternalStateManagerClassName;
+    TExternalStateTimestampSpecPtr Timestamp;
     //! When ``true`` (default), the framework preloads every message, timer and visit key of the
     //! epoch before each #DoProcess(); when ``false``, the computation preloads the keys it needs
     //! itself.
@@ -483,6 +515,7 @@ struct TExternalStateJoinerSpec
     : public NYTree::TYsonStruct
 {
     std::string ExternalStateJoinerClassName;
+    TExternalStateTimestampSpecPtr Timestamp;
     //! When set, the framework looks up this static resource (must implement
     //! #IYTClientProvider) and uses its #Get() as the joiner's YT client. The joiner's
     //! ``GetClient(cluster)`` ignores the ``cluster`` argument when this is set.
@@ -617,6 +650,7 @@ struct TDynamicPartitioningSpec
     std::optional<int> MinPartitionCount;
     std::optional<int> MaxPartitionCount;
     std::optional<int> SinkChannelMultiplier;
+    std::optional<int> ResourceBalancingPartitionsPerWorker;
     std::optional<double> DesiredAveragePartitionCpuLoad;
     std::optional<double> DesiredAveragePartitionMemoryUsed;
     std::optional<double> DesiredAveragePartitionMessagesPerSecond;
@@ -705,6 +739,9 @@ struct TComputationSpec
     ETimerStoreBackend TimerStoreBackend{};
     NYTree::TSize TimerPageSize;
 
+    bool UsesRangePartitioning() const;
+    void ValidateRangePartitioning() const;
+
     REGISTER_YSON_STRUCT(TComputationSpec);
 
     static void Register(TRegistrar registrar);
@@ -713,6 +750,8 @@ struct TComputationSpec
 DEFINE_REFCOUNTED_TYPE(TComputationSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+std::vector<TStreamId> BuildTopologicalStreamOrder(const TComputationSpec& spec);
 
 THashSet<TStreamId> ComputeAllowedInputStreams(
     const THashSet<TStreamId>& allowedOutputStreams,
@@ -761,16 +800,12 @@ DEFINE_REFCOUNTED_TYPE(TFailureHandlerSpec);
 struct TPipelineSpec
     : public NYTree::TYsonStruct
 {
-    bool ValidateBinaryVersion{};
-    std::string BinaryVersion;
-    bool ValidateBinaryChecksum{};
-    std::string BinaryChecksum;
-
     THashMap<TComputationId, TComputationSpecPtr> Computations;
     THashMap<TResourceId, TResourceSpecPtr> Resources;
     THashMap<TStreamId, TStreamSpecPtr> Streams;
 
     TFailureHandlerSpecPtr FailureHandler;
+    EProgressMode ExperimentalProgressMode = EProgressMode::Traverse;
 
     REGISTER_YSON_STRUCT(TPipelineSpec);
 
@@ -1060,6 +1095,9 @@ struct TDynamicComputationSpec
     //! Averaging window of the blocked-time shares reported in
     //! #TJobEntityLimitStatus::BlockedTimeShare.
     TDuration BlockedTimeWindow;
+
+    //! Input messages older than this by SystemTimestamp are processed first; zero disables the boost.
+    TDuration StaleInputBoostAge;
 
     //! Optional throttlers for the input batch.
     //! Before each Process step the computation draws its batch row count
@@ -1414,7 +1452,11 @@ struct TDynamicBufferStateManagerSpec
         //! several listed groups takes the max: the pool reflects the memory the
         //! worker actually has, so the largest claim wins.
         THashMap<TWorkerGroupId, NYTree::TSize> WorkerGroupFairSharePoolOverrides;
+        //! Minimal limit of every non-override stream. In V2 it is granted on top
+        //! of FairSharePool.
         NYTree::TSize JobGuarantee;
+        //! Per-stream cap of the sizing; the effective cap is max(JobLimit,
+        //! JobGuarantee), and explicit JobOverrides may exceed both.
         NYTree::TSize JobLimit;
         //! Upper cap on buffered time. V2 may use a shorter automatic per-stream
         //! duration; legacy outputs may probe up to an equal share of half
@@ -1451,8 +1493,9 @@ struct TDynamicBufferStateManagerSpec
     //! or the automatic window when enabled) is raised by announced input backlog
     //! or, for a producing output without automatic window selection, by its equal
     //! share of half the worker pool; demand-backed limits are allocated before
-    //! speculative probes.
-    //! Σissued ≤ pool on both sides.
+    //! speculative probes. Every non-override stream is issued at least
+    //! job_guarantee on top of the pool, so per side
+    //! Σissued ≤ pool + N_streams × job_guarantee.
     bool EnableV2{};
     //! Target buffered time as a count of epochs (the BDP floor is this many
     //! epochs of demand): headroom for speed and latency spikes.
@@ -1461,14 +1504,22 @@ struct TDynamicBufferStateManagerSpec
     //! disabled if a producer's announced backlog over-reports the sustainable rate.
     bool V2UseOfferedRate{};
     //! Minimal grant for a stream with pending backlog; must fit the largest message.
+    //! An oversubscribed pool may scale it down to the side's JobGuarantee, which is
+    //! the hard minimum. For a stream without an override and without pool
+    //! contention, the guaranteed minimum is
+    //! min(max(V2Floor, JobGuarantee), max(JobLimit, JobGuarantee)).
     NYTree::TSize V2Floor;
     //! Headroom multiplies by this factor per manage tick while utilization is high.
     double V2HeadroomGrowthFactor{};
     //! Utilization above this grows headroom; below half of it, headroom decays.
     double V2HighUtilizationThreshold{};
     //! Do not publish a new limit if it differs from the current one by less
-    //! than this fraction (anti-oscillation); shrinks always publish.
+    //! than this fraction (anti-oscillation); shrinks always publish. Growth also
+    //! publishes regardless of it for an explicit override, for a limit below
+    //! JobGuarantee and for a backlogged limit below V2Floor.
     double V2PublishThreshold{};
+    //! Collect per-stream sizing details and expose them in the worker orchid.
+    bool EnableOrchidDiagnostics{};
 
     REGISTER_YSON_STRUCT(TDynamicBufferStateManagerSpec);
 
@@ -1556,6 +1607,21 @@ struct TDynamicControllerConnectorSpec
 };
 
 DEFINE_REFCOUNTED_TYPE(TDynamicControllerConnectorSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TStateCacheConfig
+    : public virtual NYTree::TYsonStruct
+{
+    int UncompressedCacheShardCount{};
+    int CompressedCacheShardCount{};
+
+    REGISTER_YSON_STRUCT(TStateCacheConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TStateCacheConfig);
 
 ////////////////////////////////////////////////////////////////////////////////
 

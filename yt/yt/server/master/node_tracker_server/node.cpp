@@ -714,17 +714,21 @@ void TNode::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(17, Host_);
     PHOENIX_REGISTER_FIELD(18, LeaseTransaction_);
 
-    registrar.template VirtualField<19>("LeaseTransactionTimeoutBeforeExtension_", [] (TThis* this_, auto& context) {
-        NYT::Load(context, this_->LeaseTransactionTimeoutBeforeExtension_);
-        // COMPAT(danilalexeev)
-        if (context.GetVersion() < EMasterReign::PersistNodeLeaseTimeoutBeforeExtension &&
-            !this_->IsPendingRestart())
-        {
-            this_->LeaseTransactionTimeoutBeforeExtension_.reset();
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->LeaseTransactionTimeoutBeforeExtension_);
-    })();
+    registrar.VirtualField(
+        /*tag*/ 19,
+        "LeaseTransactionTimeoutBeforeExtension_",
+        [] (TThis* this_, auto& context) {
+            NYT::Load(context, this_->LeaseTransactionTimeoutBeforeExtension_);
+            // COMPAT(danilalexeev)
+            if (context.GetVersion() < EMasterReign::PersistNodeLeaseTimeoutBeforeExtension &&
+                !this_->IsPendingRestart())
+            {
+                this_->LeaseTransactionTimeoutBeforeExtension_.reset();
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->LeaseTransactionTimeoutBeforeExtension_);
+        })();
 
     PHOENIX_REGISTER_FIELD(20, Cellars_);
     PHOENIX_REGISTER_FIELD(21, Annotations_);

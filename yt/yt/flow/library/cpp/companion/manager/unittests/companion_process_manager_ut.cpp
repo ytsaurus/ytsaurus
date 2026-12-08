@@ -51,7 +51,8 @@ TIntrusivePtr<TTestCompanionProcessManager> CreateManager(
         NLogging::TLogger("Test"),
         NProfiling::TProfiler{},
         CreateSyncStatusProfiler(),
-        entrypoint);
+        entrypoint,
+        New<TCompanionExecutionConfig>());
 }
 
 class TCompanionProcessManagerEnvironmentTest

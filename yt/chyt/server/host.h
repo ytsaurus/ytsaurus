@@ -52,6 +52,7 @@ public:
     void HandleIncomingGossip(const TString& instanceId, EInstanceState state);
 
     TFuture<void> StopDiscovery();
+    TFuture<void> StopElectionManager(TDuration timeout);
 
     void ValidateCliquePermission(const std::string& user, NYTree::EPermission permission) const;
 

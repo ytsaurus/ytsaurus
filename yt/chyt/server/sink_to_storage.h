@@ -37,6 +37,7 @@ DB::SinkToStoragePtr CreateSinkToDynamicTable(
     TDynamicTableSettingsPtr settings,
     TConversionSettingsPtr conversionSettings,
     NApi::NNative::IClientPtr client,
+    NApi::ITransactionPtr writeTransaction,
     std::function<void()> onFinished,
     const NLogging::TLogger& logger,
     TCallback<void(const TStatistics&)> statisticsCallback);

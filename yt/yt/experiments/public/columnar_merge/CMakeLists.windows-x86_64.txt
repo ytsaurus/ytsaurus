@@ -23,7 +23,7 @@ target_include_directories(columnar_merge PRIVATE
 target_link_libraries(columnar_merge PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   yt-server-node
   server-lib-io

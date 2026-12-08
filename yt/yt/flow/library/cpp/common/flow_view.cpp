@@ -1,5 +1,6 @@
 #include "flow_view.h"
 
+#include "computation.h"
 #include "computation_statistics.h"
 
 #include "private.h"
@@ -494,6 +495,11 @@ void TJobEntityLimitStatus::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TInflightPointPtr TJobStatus::GetLatestInflightPoint() const
+{
+    return InflightHistory.empty() ? nullptr : InflightHistory.back();
+}
+
 void TJobStatus::Register(TRegistrar registrar)
 {
     registrar.Parameter("job_id", &TThis::JobId);
@@ -524,6 +530,12 @@ void TJobStatus::Register(TRegistrar registrar)
 
     registrar.Parameter("from_partition_traverse_data", &TThis::FromPartitionTraverseData)
         .Default();
+    registrar.Parameter("stream_reports", &TThis::StreamReports)
+        .Default()
+        .DontSerializeDefault();
+    registrar.Parameter("inflight_history", &TThis::InflightHistory)
+        .Default()
+        .DontSerializeDefault();
     registrar.Parameter("observed_keys", &TThis::ObservedKeys)
         .Optional()
         .DontSerializeDefault();
@@ -1126,6 +1138,9 @@ void TExecutionSpec::Register(TRegistrar registrar)
     registrar.Parameter("input_streams_traverse", &TThis::InputStreamsTraverse)
         .DefaultNew();
 
+    registrar.Parameter("input_streams_progress", &TThis::InputStreamsProgress)
+        .DefaultNew();
+
     registrar.Parameter("watermark_state", &TThis::WatermarkState)
         .DefaultNew();
 
@@ -1202,6 +1217,9 @@ void TExecutionSpecVersions::Register(TRegistrar registrar)
     registrar.Parameter("input_traverse_data_version", &TThis::InputStreamsTraverseVersion)
         .Default();
 
+    registrar.Parameter("input_streams_progress_version", &TThis::InputStreamsProgressVersion)
+        .Default();
+
     registrar.Parameter("watermark_state_version", &TThis::WatermarkStateVersion)
         .Default();
 
@@ -1220,6 +1238,7 @@ TExecutionSpecVersionsPtr BuildExecutionSpecVersions(const TExecutionSpecPtr& ex
     versions->FlowCoreTargetVersion = executionSpec->FlowCoreTarget->GetVersion();
     versions->StreamSpecStorageStateVersion = executionSpec->StreamSpecStorageState->GetVersion();
     versions->InputStreamsTraverseVersion = executionSpec->InputStreamsTraverse->GetVersion();
+    versions->InputStreamsProgressVersion = executionSpec->InputStreamsProgress->GetVersion();
     versions->WatermarkStateVersion = executionSpec->WatermarkState->GetVersion();
     versions->ResourceTargetRevisionsVersion = executionSpec->ResourceTargetRevisions->GetVersion();
     return versions;
@@ -1241,6 +1260,7 @@ std::pair<TExecutionSpecPtr, std::vector<TPersistedStateStorageRow<std::string>>
     FLOW_VIEW_PREPARE_UPDATE(FlowCoreTarget);
     FLOW_VIEW_PREPARE_UPDATE(StreamSpecStorageState);
     FLOW_VIEW_PREPARE_UPDATE(InputStreamsTraverse);
+    FLOW_VIEW_PREPARE_UPDATE(InputStreamsProgress);
     FLOW_VIEW_PREPARE_UPDATE(WatermarkState);
     FLOW_VIEW_PREPARE_UPDATE(ResourceTargetRevisions);
 
@@ -1272,6 +1292,7 @@ TExecutionSpecPtr ApplyExecutionSpecUpdate(const TExecutionSpecPtr& current, con
     FLOW_VIEW_APPLY_UPDATE(FlowCoreTarget);
     FLOW_VIEW_APPLY_UPDATE(StreamSpecStorageState);
     FLOW_VIEW_APPLY_UPDATE(InputStreamsTraverse);
+    FLOW_VIEW_APPLY_UPDATE(InputStreamsProgress);
     FLOW_VIEW_APPLY_UPDATE(WatermarkState);
     FLOW_VIEW_APPLY_UPDATE(ResourceTargetRevisions);
 
@@ -1330,6 +1351,9 @@ void TJobManagerState::Register(TRegistrar registrar)
 {
     registrar.Parameter("computations", &TThis::Computations)
         .Default();
+    registrar.Parameter("projected_legacy_sink_states", &TThis::ProjectedLegacySinkStates)
+        .Default()
+        .DontSerializeDefault();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1338,6 +1362,9 @@ void TPartitionJobStatus::Register(TRegistrar registrar)
 {
     registrar.BaseClassParameter("last_traverse_data", &TThis::LastTraverseData)
         .Default();
+    registrar.BaseClassParameter("last_completed_output_stream_ids", &TThis::LastCompletedOutputStreamIds)
+        .Default()
+        .DontSerializeDefault();
     registrar.BaseClassParameter("last_partition_status", &TThis::LastPartitionStatus)
         .Default();
     registrar.BaseClassParameter("current_job_id", &TThis::CurrentJobId)
@@ -1412,11 +1439,23 @@ void TDynamicPartitionSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("finish_after_current_epoch", &TThis::FinishAfterCurrentEpoch)
         .Default(false);
+    registrar.Parameter("blocked_output_streams", &TThis::BlockedOutputStreams)
+        .Default();
+    registrar.Parameter("availability_group_unavailable", &TThis::AvailabilityGroupUnavailable)
+        .Default(false);
+    registrar.Parameter("active_source", &TThis::ActiveSource)
+        .Default();
     registrar.Parameter("computation_partition_spec", &TThis::ComputationPartitionSpec)
         .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+void TPartitionEphemeralState::ClearGracefulRebalance()
+{
+    PendingGracefulRebalanceWorkerAddress.reset();
+    DynamicPartitionSpec->FinishAfterCurrentEpoch = false;
+}
 
 void TPartitionEphemeralState::Register(TRegistrar registrar)
 {
@@ -1567,6 +1606,9 @@ void TFlowState::Register(TRegistrar registrar)
 
     registrar.Parameter("traverse_data", &TThis::TraverseData)
         .DefaultNew();
+    registrar.Parameter("progress", &TThis::Progress)
+        .Default()
+        .DontSerializeDefault();
 
     registrar.Parameter("job_manager_state", &TThis::JobManagerState)
         .DefaultNew();

@@ -2,8 +2,6 @@
 
 #include "block_cache.h"
 #include "block_reorderer.h"
-#include "chunk_meta_extensions.h"
-#include "chunk_service_proxy.h"
 #include "chunk_writer.h"
 #include "config.h"
 #include "data_node_service_proxy.h"
@@ -17,27 +15,23 @@
 #include <yt/yt/ytlib/api/native/client.h>
 #include <yt/yt/ytlib/api/native/connection.h>
 
+#include <yt/yt/ytlib/chunk_client/medium_descriptor.h>
+#include <yt/yt/ytlib/chunk_client/medium_directory.h>
+#include <yt/yt/ytlib/chunk_client/medium_directory_synchronizer.h>
 #include <yt/yt/ytlib/chunk_client/session_id.h>
-
-#include <yt/yt/ytlib/journal_client/public.h>
 
 #include <yt/yt/ytlib/node_tracker_client/channel.h>
 
-#include <yt/yt/client/node_tracker_client/public.h>
-
-#include <yt/yt/ytlib/chunk_client/medium_directory.h>
-#include <yt/yt/ytlib/chunk_client/medium_descriptor.h>
-#include <yt/yt/ytlib/chunk_client/medium_directory_synchronizer.h>
-
-#include <yt/yt/client/rpc/helpers.h>
-
 #include <yt/yt/client/api/config.h>
-
-#include <yt/yt/client/node_tracker_client/node_directory.h>
 
 #include <yt/yt/client/chunk_client/chunk_replica.h>
 
+#include <yt/yt/client/node_tracker_client/node_directory.h>
+#include <yt/yt/client/node_tracker_client/public.h>
+
 #include <yt/yt/client/object_client/helpers.h>
+
+#include <yt/yt/client/rpc/helpers.h>
 
 #include <yt/yt/core/concurrency/async_semaphore.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
@@ -49,9 +43,8 @@
 
 #include <yt/yt/core/rpc/retrying_channel.h>
 
-#include <yt/yt/core/net/local_address.h>
-
 #include <library/cpp/yt/system/atomic_object.h>
+#include <library/cpp/yt/system/proc.h>
 
 #include <atomic>
 #include <deque>
@@ -138,6 +131,11 @@ public:
         return Channel_;
     }
 
+    const IChannelPtr& GetReplayableChannel() const
+    {
+        return ReplayableChannel_;
+    }
+
     const TChunkLocationUuid& GetTargetLocationUuid() const
     {
         return TargetLocationUuid_;
@@ -160,14 +158,17 @@ public:
 
     void InitializeSession(
         IChannelPtr channel,
+        IChannelPtr replayableChannel,
         TChunkLocationUuid targetLocationUuid,
         TChunkLocationIndex targetLocationIndex,
         bool useProbePutBlocks)
     {
         YT_VERIFY(channel);
+        YT_VERIFY(replayableChannel);
         YT_VERIFY(!Channel_);
 
         Channel_ = channel;
+        ReplayableChannel_ = std::move(replayableChannel);
         TargetLocationUuid_ = targetLocationUuid;
         TargetLocationIndex_ = targetLocationIndex;
         UseProbePutBlocks_ = useProbePutBlocks;
@@ -266,6 +267,7 @@ private:
 
     int Index_ = -1;
     IChannelPtr Channel_;
+    IChannelPtr ReplayableChannel_;
     TChunkLocationUuid TargetLocationUuid_;
     TChunkLocationIndex TargetLocationIndex_;
 
@@ -958,7 +960,7 @@ private:
             .With("Block", blockIndex)
             .With("Address", node->GetDefaultAddress());
 
-        TDataNodeServiceProxy proxy(node->GetChannel());
+        TDataNodeServiceProxy proxy(node->GetReplayableChannel());
         auto req = proxy.FlushBlocks();
         req->SetTimeout(Config_->NodeRpcTimeout);
         ToProto(req->mutable_session_id(), SessionId_);
@@ -1025,8 +1027,10 @@ private:
             target);
 
         IChannelPtr channel;
+        IChannelPtr replayableChannel;
         if (isOffshore) {
             channel = Client_->GetNativeConnection()->GetStickyOffshoreDataGatewayChannel();
+            replayableChannel = channel;
         } else {
             channel = CreateRetryingChannel(
                 Config_->NodeChannel,
@@ -1056,6 +1060,20 @@ private:
 
                     return needRetry;
                 }));
+            // NB: A transport timeout may arrive after the node has executed the request,
+            // so timeouts are only retried for RPCs that the node handles idempotently.
+            replayableChannel = Config_->RetryOnTransportTimeout
+                ? CreateRetryingChannel(
+                    Config_->TransportTimeoutNodeChannel,
+                    channel,
+                    BIND([weakNode = MakeWeak(node)] (const TError& error) {
+                        auto node = weakNode.Lock();
+                        return node &&
+                            node->IsAlive() &&
+                            error.GetCode() == NRpc::EErrorCode::TransportError &&
+                            error.FindMatching(ELinuxErrorCode::TIMEDOUT);
+                    }))
+                : channel;
         }
 
         RegisterCandidateNode(channel);
@@ -1100,6 +1118,7 @@ private:
 
         node->InitializeSession(
             channel,
+            std::move(replayableChannel),
             targetLocationUuid,
             targetLocationIndex,
             rsp->use_probe_put_blocks());
@@ -1124,7 +1143,7 @@ private:
         YT_TLOG_DEBUG("Sending ping")
             .With("Address", node->GetDefaultAddress());
 
-        TDataNodeServiceProxy proxy(node->GetChannel());
+        TDataNodeServiceProxy proxy(node->GetReplayableChannel());
         auto req = proxy.PingSession();
         req->SetTimeout(Config_->NodeRpcTimeout);
         ToProto(req->mutable_session_id(), SessionId_);
@@ -1431,7 +1450,7 @@ void TGroup::ProbePutBlocks(const TReplicationWriterPtr& writer, const IChunkWri
             ProbeStartTime_ = TInstant::Now();
         }
 
-        TDataNodeServiceProxy proxy(node->GetChannel());
+        TDataNodeServiceProxy proxy(node->GetReplayableChannel());
         auto req = proxy.ProbePutBlocks();
         req->set_cumulative_block_size(CumulativeBlockSize_);
         ToProto(req->mutable_session_id(), writer->SessionId_);
@@ -1498,7 +1517,7 @@ void TGroup::PutGroup(const TReplicationWriterPtr& writer, const IChunkWriter::T
 
     std::vector<TFuture<TDataNodeServiceProxy::TRspPutBlocksPtr>> putBlocksFutures;
     for (const auto& node : selectedNodes) {
-        TDataNodeServiceProxy proxy(node->GetChannel());
+        TDataNodeServiceProxy proxy(node->GetReplayableChannel());
         auto req = proxy.PutBlocks();
         req->SetResponseHeavy(true);
         req->SetMultiplexingBand(EMultiplexingBand::Heavy);
@@ -1607,7 +1626,7 @@ void TGroup::SendGroup(
             .With("Size", Size_)
             .With("CumulativeBlockSize", CumulativeBlockSize_);
 
-        TDataNodeServiceProxy proxy(srcNode->GetChannel());
+        TDataNodeServiceProxy proxy(srcNode->GetReplayableChannel());
         auto req = proxy.SendBlocks();
         // Set double timeout for SendBlocks since executing it implies another (src->dst) RPC call.
         req->SetTimeout(writer->Config_->NodeRpcTimeout * 2);

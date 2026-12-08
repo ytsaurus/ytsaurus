@@ -114,6 +114,22 @@ void TWorkersStorage::SetStopping(const TWorkerInfo::TPtr& workerInfo, bool stop
     }
 }
 
+TWorkersStorage::TFreeSlots TWorkersStorage::CountFreeSlotsForAllocation() const
+{
+    TFreeSlots freeSlots;
+    for (const auto& [_, worker] : Workers) {
+        if (!worker->IsDead &&
+            !worker->Stopping &&
+            worker->RunningRequests < worker->Capacity)
+        {
+            const auto count = worker->Capacity - worker->RunningRequests;
+            freeSlots.Total += count;
+            freeSlots.PerCluster[worker->ClusterName] += count;
+        }
+    }
+    return freeSlots;
+}
+
 static void AddWorkerToFileIndex(
     THashMap<TString, THashSet<TWorkerInfo::TPtr>>& index,
     const TWorkerInfo::TPtr& worker)
@@ -996,12 +1012,12 @@ TVector<TWorkerInfo::TPtr> TWorkersStorage::TryAllocateImpl(
     waitInfo.ResLeft.clear();
     if (tasksToAllocate.empty()) {
         retryWithBudgeted = false;
-        auto now = TInstant::Now();
+        const auto requestStartTime = TInstant::Now();
         for (const auto& workerInfo : result) {
             Y_ASSERT(workerInfo != nullptr);
             ConsumeClusterBudget(workerInfo, 1, largeSlotsBudgetByCluster);
             workerInfo->UseCount++;
-            workerInfo->RequestStartTime = now;
+            workerInfo->RequestStartTime = requestStartTime;
         }
         for (const auto& file : request.GetFiles()) {
             auto id = file.GetObjectId();

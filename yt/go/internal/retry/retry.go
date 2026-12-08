@@ -24,6 +24,7 @@ func hasRetriableCode(err error) bool {
 			yterrors.CodeTransportError,
 			yterrors.CodeUnavailable,
 			yterrors.CodeRPCRequestQueueSizeLimitExceeded,
+			yterrors.CodeMemoryPressure,
 			yterrors.CodeTransientFailure,
 			yterrors.CodeMasterDisconnected,
 			yterrors.CodeRequestQueueSizeLimitExceeded,
@@ -119,6 +120,11 @@ func IsRetriableChunkError(err error) bool {
 
 // IsMutationResultUnknown reports whether a mutation may have been applied despite err.
 func IsMutationResultUnknown(err error) bool {
+	var httpErr *yterrors.HTTPError
+	if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusBadGateway || httpErr.StatusCode == http.StatusGatewayTimeout) {
+		return true
+	}
+
 	var ytErr *yterrors.Error
 	if !errors.As(err, &ytErr) {
 		return true

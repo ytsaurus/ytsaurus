@@ -19,7 +19,7 @@ public:
     TAutoMergeChunkPoolAdapter() = default;
 
     TAutoMergeChunkPoolAdapter(
-        NChunkPools::IPersistentChunkPoolPtr underlyingPool,
+        NChunkPools::IUnorderedChunkPoolPtr underlyingPool,
         int poolIndex,
         TAutoMergeTask* task);
 
@@ -38,7 +38,10 @@ public:
 
     void SetShouldScheduleJob(bool shouldScheduleJob);
 
+    void TeleportRemainingChunks(const NChunkPools::TInputChunkMappingPtr& chunkMapping);
+
 private:
+    NChunkPools::IUnorderedChunkPoolPtr UnderlyingPool_;
     TAutoMergeTask* Task_;
     std::vector<int> CookieChunkCount_;
 
@@ -95,6 +98,8 @@ public:
     TJobFinishedResult OnJobCompleted(TJobletPtr joblet, TCompletedJobSummary& jobSummary) override;
 
     void RegisterNewTeleportChunks();
+
+    void TeleportRemainingChunks();
 
     void SetupCallbacks() override;
 

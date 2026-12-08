@@ -31,6 +31,7 @@
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
+#include <Parsers/ASTRefreshStrategy.h>
 #include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
@@ -38,11 +39,14 @@
 #include <Processors/QueryPlan/ExpressionStep.h>
 #include <Processors/QueryPlan/QueryPlan.h>
 
+#include <Storages/MaterializedView/RefreshSchedule.h>
 #include <Storages/SelectQueryDescription.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/StorageFactory.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageSnapshot.h>
+
+#include <util/random/random.h>
 
 #include <optional>
 #include <utility>
@@ -203,6 +207,15 @@ DB::ASTTableExpression* GetSingleTableExpressionOrThrow(DB::ASTSelectQuery* sele
         GetSingleTableExpressionOrThrow(static_cast<const DB::ASTSelectQuery*>(selectQuery)));
 }
 
+TInstant ComputeNextRefreshTime(const DB::RefreshSchedule& schedule, std::chrono::sys_seconds timeslot)
+{
+    constexpr i64 MaxRandomness = 1'000'000'000;
+    auto randomness = static_cast<i64>(RandomNumber<ui64>(2 * MaxRandomness + 1)) - MaxRandomness;
+    auto next = schedule.addRandomSpread(schedule.advance(timeslot), randomness);
+    return TInstant::MicroSeconds(
+        std::chrono::duration_cast<std::chrono::microseconds>(next.time_since_epoch()).count());
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TStorageYtMaterializedView
@@ -227,7 +240,9 @@ public:
 
         DB::SelectQueryDescription selectQueryDescription;
         selectQueryDescription.select_query = createQuery.select->clone();
-        selectQueryDescription.inner_query = GetSingleSelectQuery(createQuery).clone();
+        if (!createQuery.refresh_strategy) {
+            selectQueryDescription.inner_query = GetSingleSelectQuery(createQuery).clone();
+        }
         storageMetadata.setSelectQuery(std::move(selectQueryDescription));
         if (createQuery.sql_security) {
             storageMetadata.setSQLSecurity(createQuery.sql_security->as<DB::ASTSQLSecurity&>());
@@ -373,7 +388,10 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         THROW_ERROR_EXCEPTION("POPULATE is not supported for materialized views in CHYT");
     }
     if (create.refresh_strategy) {
-        THROW_ERROR_EXCEPTION("REFRESH is not supported for materialized views in CHYT");
+        THROW_ERROR_EXCEPTION_IF(create.refresh_strategy->dependencies,
+            "REFRESH DEPENDS ON is not supported in CHYT");
+        THROW_ERROR_EXCEPTION_IF(create.refresh_strategy->settings,
+            "REFRESH SETTINGS are not supported in CHYT");
     }
     if (create.getTargetTableID(DB::ViewTarget::To).empty()) {
         THROW_ERROR_EXCEPTION("Materialized views in CHYT require an explicit TO clause with a target YT table");
@@ -403,7 +421,6 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
             user);
     }
 
-    auto source = GetMaterializedViewSource(clonedCreate, context);
     auto populate = queryContext->GetContextSettings(context)->MaterializedViewPopulate;
 
     auto getSingleTable = [] (const IStorageDistributorPtr& distributor, TStringBuf role) {
@@ -418,6 +435,36 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         return tables[0];
     };
 
+    auto targetTable = getSingleTable(
+        materializedView->ResolveTargetDistributor(context),
+        "target");
+    auto targetPath = targetTable->GetPath();
+    if (targetTable->Dynamic) {
+        THROW_ERROR_EXCEPTION("Materialized view target table must be static")
+            .With("target_path", targetPath);
+    }
+
+    if (clonedCreate.refresh_strategy) {
+        std::optional<TInstant> nextRefreshTime;
+        std::optional<TInstant> lastCompletedTimeslot;
+        if (clonedCreate.is_create_empty) {
+            DB::RefreshSchedule schedule(*clonedCreate.refresh_strategy);
+            auto nowSeconds = TInstant::Now().Seconds();
+            auto nowChrono = std::chrono::sys_seconds(std::chrono::seconds(nowSeconds));
+            nextRefreshTime = ComputeNextRefreshTime(schedule, nowChrono);
+            lastCompletedTimeslot = TInstant::Seconds(nowSeconds);
+        }
+        return {
+            .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
+            .Creator = user,
+            .SourceType = EMaterializedViewSourceType::Query,
+            .TargetPath = targetPath,
+            .NextRefreshTime = nextRefreshTime,
+            .LastCompletedTimeslot = lastCompletedTimeslot,
+        };
+    }
+
+    auto source = GetMaterializedViewSource(clonedCreate, context);
     TTablePtr sourceTable;
     TYPath sourcePath;
     if (source.Type == EMaterializedViewSourceType::StaticTable) {
@@ -430,19 +477,11 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
         sourcePath = source.TableRangePath;
     }
 
-    auto targetTable = getSingleTable(
-        materializedView->ResolveTargetDistributor(context),
-        "target");
-    auto targetPath = targetTable->GetPath();
-    if (targetTable->Dynamic) {
-        THROW_ERROR_EXCEPTION("Materialized view target table must be static")
-            .With("target_path", targetPath);
-    }
-
     if (source.Type == EMaterializedViewSourceType::TableRange) {
         auto sourceObjectId = GetTableRangeObjectId(queryContext, sourcePath);
         return {
             .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
+            .Creator = user,
             .SourceType = source.Type,
             .SourcePath = sourcePath,
             .TargetPath = targetPath,
@@ -464,6 +503,7 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
 
     return {
         .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
+        .Creator = user,
         .SourceType = sourceTable->Dynamic
             ? EMaterializedViewSourceType::Queue
             : EMaterializedViewSourceType::StaticTable,

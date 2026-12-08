@@ -11,6 +11,8 @@
 
 #include <yt/yt/core/concurrency/thread_affinity.h>
 
+#include <yt/yt/core/misc/finally.h>
+
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -41,7 +43,9 @@ TProcessFunctionComputationBase<TBase>::TProcessFunctionComputationBase(
         this->GetContext()->StreamSpecStorage,
         this->GetKeySchema(),
         this->GetContext()->ConverterCache,
-        this->GetThrottlerFactory()))
+        this->GetThrottlerFactory(),
+        /*parameters*/ nullptr,
+        this->Tracer_))
 { }
 
 template <class TBase>
@@ -68,7 +72,8 @@ void TProcessFunctionComputationBase<TBase>::DoInit(IJobInitContextPtr initConte
             YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(this->GetContext()->SerializedInvoker);
             RefreshRuntimeContext();
             return RuntimeContext_;
-        }));
+        }),
+        this->Tracer_);
     context->ClientsCache = this->GetContext()->ClientsCache;
     context->Invoker = this->GetContext()->SerializedInvoker;
     context->RetryableClient =
@@ -88,6 +93,10 @@ void TProcessFunctionComputationBase<TBase>::DoProcess(IInputContextPtr input, I
 {
     YT_VERIFY(Batch_);
     RefreshRuntimeContext();
+    RuntimeContext_->SetOutputSystemTimestampProvider(std::exchange(this->OutputSystemTimestampProvider_, {}));
+    auto resetTimestamp = Finally([runtimeContext = RuntimeContext_] {
+        runtimeContext->SetOutputSystemTimestampProvider({});
+    });
     Batch_->Process(input, output, RuntimeContext_);
 }
 

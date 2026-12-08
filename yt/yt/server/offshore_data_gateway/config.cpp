@@ -27,6 +27,8 @@ void TOffshoreDataGatewayDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("storage_thread_count", &TThis::StorageThreadCount)
         .GreaterThan(0)
         .Default(2);
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

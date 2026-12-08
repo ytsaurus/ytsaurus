@@ -77,6 +77,7 @@ def _get_counter_delta(counters):
 @pytest.mark.parametrize("use_push_based_shuffle", [False, True])
 class TestShuffleService(YTEnvSetup):
     ENABLE_MULTIDAEMON = True
+    NUM_TEST_PARTITIONS = 2
     NUM_MASTERS = 1
     NUM_SCHEDULERS = 1
     NUM_RPC_PROXIES = 1
@@ -1014,6 +1015,40 @@ class TestShuffleServiceMulticell(YTEnvSetup):
             assert get_cell_tag(chunk) in chunk_host_cell_tags
 
         for partition in range(2):
+            assert read_shuffle_data(shuffle_handle, partition) == [rows[partition]]
+
+        commit_transaction(parent_transaction)
+
+    @authors("apollo1321")
+    @pytest.mark.parametrize("cell_count", [1, 2])
+    def test_push_based_chunks_on_chunk_host_cells(self, cell_count):
+        chunk_host_cell_tags = {11, 12}
+        partition_count = 32
+
+        parent_transaction = start_transaction(timeout=60000)
+        chunks_before = builtins.set(get_chunks())
+
+        shuffle_handle = start_shuffle(
+            "intermediate",
+            partition_count=partition_count,
+            parent_transaction_id=parent_transaction,
+            use_push_based_shuffle=True,
+            config={"push": {"master_cell_count": cell_count}},
+            **_maybe_schema(True, [("key", "int64"), ("value", "int64")]))
+
+        shuffle_transaction = parser.loads(shuffle_handle["payload"].encode())["transaction_id"]
+        assert get_cell_tag(shuffle_transaction) not in chunk_host_cell_tags
+
+        rows = [{"key": key, "value": key} for key in range(partition_count)]
+        write_shuffle_data(shuffle_handle, "key", rows)
+
+        chunks = [chunk for chunk in get_chunks() if chunk not in chunks_before]
+        assert len(chunks) >= partition_count
+        chunk_cell_tags = {get_cell_tag(chunk) for chunk in chunks}
+        assert len(chunk_cell_tags) == cell_count
+        assert chunk_cell_tags <= chunk_host_cell_tags
+
+        for partition in range(partition_count):
             assert read_shuffle_data(shuffle_handle, partition) == [rows[partition]]
 
         commit_transaction(parent_transaction)

@@ -75,8 +75,6 @@ static constexpr auto ProfilingPeriod = TDuration::Seconds(1);
 
 namespace {
 
-//! Checks whether the insertion cookie has already resolved to a value inserted by
-//! another insertion, i.e. the artifact is already in the cache.
 template <class TValue>
 bool IsAlreadyInCache(const TFuture<TValue>& value)
 {
@@ -767,6 +765,15 @@ TFuture<IBlockDevicePtr> TNbdVolumeFactory::CreateRWChunkNbdDevice(
     config->DataNodeNbdServiceRpcTimeout = chunkOptions.Spec.DataNodeNbdServiceRpcTimeout;
     config->DataNodeNbdServiceMakeTimeout = chunkOptions.Spec.DataNodeNbdServiceMakeTimeout;
     config->MultiplexingParallelism = chunkOptions.Spec.MultiplexingParallelism;
+    config->PageCache = nbdConfig->PageCache;
+
+    try {
+        config->Postprocess();
+    } catch (const std::exception& ex) {
+        return MakeFuture<IBlockDevicePtr>(
+            TError(NExecNode::EErrorCode::InvalidNbdDiskRequest, "Failed to configure chunk NBD")
+                .With(ex));
+    }
 
     YT_TLOG_DEBUG("Creating NBD device");
 

@@ -28,10 +28,11 @@ NYTree::INodePtr MessageToNode(const TProtoMessage& message)
 {
     TString newYsonString;
     TStringOutput newYsonOutputStream(newYsonString);
-    NYson::TYsonWriter ysonWriter(&newYsonOutputStream, NYson::EYsonFormat::Pretty);
+    NYson::TBufferedYsonWriter ysonWriter(&newYsonOutputStream, NYson::EYsonFormat::Pretty);
     TProtoStringType protobufString = message.SerializeAsString();
     google::protobuf::io::ArrayInputStream protobufInput(protobufString.data(), protobufString.length());
     NYson::ParseProtobuf(&ysonWriter, &protobufInput, NYson::ReflectProtobufMessageType<TProtoMessage>());
+    ysonWriter.Flush();
     return NYTree::ConvertToNode(NYson::TYsonString(newYsonString));
 }
 

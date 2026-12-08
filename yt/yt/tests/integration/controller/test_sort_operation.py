@@ -21,6 +21,7 @@ import random
 import builtins
 import yt.yson as yson
 from copy import deepcopy
+from functools import partial
 
 ##################################################################
 
@@ -174,7 +175,7 @@ def sort_3_phase_depth_2(in_, out, sort_by, spec=None):
     return op
 
 
-def sort_maniac(in_, out, sort_by, validate_types=False):
+def sort_maniac(in_, out, sort_by, validate_types=False, *, single_row_chunks=False):
     if isinstance(sort_by, str):
         sort_by = [sort_by]
 
@@ -202,14 +203,16 @@ def sort_maniac(in_, out, sort_by, validate_types=False):
 
     key_count = len(builtins.set(get_key(r) for r in read_table(in_)))
 
-    tmp = in_ + ".tmp"
-    copy(in_, tmp)
-    write_table(tmp, [])
-    for r in read_table(in_):
-        write_table("<append=%true>" + tmp, [r])
+    if not single_row_chunks:
+        tmp = in_ + ".tmp"
+        copy(in_, tmp)
+        write_table(tmp, [])
+        for r in read_table(in_):
+            write_table("<append=%true>" + tmp, [r])
+        in_ = tmp
 
     op = sort(
-        in_=tmp,
+        in_=in_,
         out=out,
         sort_by=sort_by,
         spec={
@@ -855,42 +858,6 @@ class TestSchedulerSortCommands(TestFastIntermediateMediumBase):
 
         assert read_table("//tmp/t_out") == rows
         assert get("//tmp/t_out/@chunk_count") >= 10
-
-    @authors("dann239")
-    @pytest.mark.timeout(300)
-    def test_shared_job_size_adjuster(self):
-        skip_if_component_old(self.Env, (27, 1), "controller-agent")
-        update_controller_agent_config(
-            "sort_operation_options/enable_sorted_merge_in_sort_job_size_adjustment",
-            True,
-        )
-
-        create("table", "//tmp/t_input")
-        rows = [{"index": i, "foo": "a" * 35000} for i in range(30)]
-        for row in reversed(rows):
-            write_table("<append=true>//tmp/t_input", row)
-
-        job_counts = {}
-        for shared in (False, True):
-            op = sort(
-                in_="//tmp/t_input",
-                out=f"<create=%true>//tmp/t_output_{shared}",
-                sort_by="index",
-                spec={
-                    "resource_limits": {"user_slots": 1},
-                    "partition_job_count": len(rows),
-                    "data_weight_per_sort_job": 36000,
-                    "pivot_keys": [[15]],
-                    "force_job_size_adjuster": True,
-                    "enable_shared_job_size_adjuster": shared,
-                },
-            )
-
-            assert read_table(f"//tmp/t_output_{shared}") == rows
-            assert get(f"{op.get_path()}/@progress/partitions/total") == 2
-            job_counts[shared] = get(f"{op.get_path()}/@progress/sorted_merge/completed/total")
-
-        assert 0 < job_counts[True] < job_counts[False]
 
     @authors("dakovalkov")
     def test_sort_with_row_count_limit(self):
@@ -2373,7 +2340,12 @@ class TestSchedulerSortCommands(TestFastIntermediateMediumBase):
     @pytest.mark.timeout(150)
     @pytest.mark.parametrize(
         "sort_func",
-        [sort_maniac, sort_2_phase_depth_2, sort_3_phase_depth_2, sort_3_phase],
+        [
+            pytest.param(partial(sort_maniac, single_row_chunks=True), id="sort_maniac"),
+            sort_2_phase_depth_2,
+            sort_3_phase_depth_2,
+            sort_3_phase,
+        ],
     )
     def test_sort_key_complex_type_large_input(self, sort_func):
         create(
@@ -2937,3 +2909,48 @@ class TestPartitionJobMemoryEstimation(YTEnvSetup):
         assert estimated_memory("count") == 2
         delta = estimated_memory("max") - estimated_memory("min")
         assert abs(delta - expected_delta_mib * 1024**2) < 1024**2
+
+
+##################################################################
+
+
+class TestSharedJobSizeAdjuster(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 1
+    NUM_SCHEDULERS = 1
+
+    @authors("dann239")
+    @pytest.mark.timeout(300)
+    def test_shared_job_size_adjuster(self):
+        skip_if_component_old(self.Env, (27, 1), "controller-agent")
+        update_controller_agent_config(
+            "sort_operation_options/enable_sorted_merge_in_sort_job_size_adjustment",
+            True,
+        )
+
+        create("table", "//tmp/t_input")
+        rows = [{"index": i, "foo": "a" * 35000} for i in range(30)]
+        for row in reversed(rows):
+            write_table("<append=true>//tmp/t_input", row)
+
+        job_counts = {}
+        for shared in (False, True):
+            op = sort(
+                in_="//tmp/t_input",
+                out=f"<create=%true>//tmp/t_output_{shared}",
+                sort_by="index",
+                spec={
+                    "resource_limits": {"user_slots": 1},
+                    "partition_job_count": len(rows),
+                    "data_weight_per_sort_job": 36000,
+                    "pivot_keys": [[15]],
+                    "force_job_size_adjuster": True,
+                    "enable_shared_job_size_adjuster": shared,
+                },
+            )
+
+            assert read_table(f"//tmp/t_output_{shared}") == rows
+            assert get(f"{op.get_path()}/@progress/partitions/total") == 2
+            job_counts[shared] = get(f"{op.get_path()}/@progress/sorted_merge/completed/total")
+
+        assert 0 < job_counts[True] < job_counts[False]

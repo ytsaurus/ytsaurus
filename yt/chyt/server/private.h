@@ -154,6 +154,7 @@ DECLARE_REFCOUNTED_STRUCT(TExecutionProfilingConfig)
 
 struct TValue;
 struct TSubquerySpec;
+struct TQueryInput;
 struct TSubquery;
 struct TSecondaryQuery;
 struct TQueryAnalysisResult;
@@ -278,6 +279,7 @@ DEFINE_ENUM(EMaterializedViewSourceType,
     (StaticTable)
     (TableRange)
     (Queue)
+    (Query)
 );
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -341,6 +343,7 @@ class Field;
 class IDatabase;
 class KeyCondition;
 class NamesAndTypesList;
+class Pipe;
 class StorageFactory;
 class VirtualColumnsDescription;
 class ActionsDAG;
@@ -350,6 +353,7 @@ struct ProcessListForUserInfo;
 struct QueryStatusInfo;
 struct SelectQueryInfo;
 struct Settings;
+struct RefreshSchedule;
 
 class IQueryTreeNode;
 using QueryTreeNodePtr = std::shared_ptr<IQueryTreeNode>;

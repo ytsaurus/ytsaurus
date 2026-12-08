@@ -11,6 +11,7 @@
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/ypath/rich.h>
 
+#include <yt/yt/core/actions/callback.h>
 #include <yt/yt/core/actions/invoker.h>
 
 #include <yt/yt/core/concurrency/public.h>
@@ -26,6 +27,7 @@ namespace NYT::NFlow::NWorker {
 struct TJobTrackerContext
     : public TRefCounted
 {
+    TStateCacheConfigPtr StateCacheConfig;
     TNodeInfoPtr WorkerNodeInfo;
     NClient::NCache::IClientsCachePtr ClientsCache;
     NYPath::TRichYPath PipelinePath;
@@ -38,6 +40,7 @@ struct TJobTrackerContext
     IJobDirectoryPtr JobDirectory;
     //! Groups this worker belongs to; select the per-group buffer pool overrides.
     std::vector<TWorkerGroupId> WorkerGroups;
+    THashMap<std::string, ssize_t> Capabilities;
     NObjectClient::TCellTag ClockClusterTag;
     NYT::NHttp::IClientPtr HttpClient;
     NYT::NHttp::IClientPtr HttpsClient;
@@ -88,6 +91,12 @@ DEFINE_REFCOUNTED_TYPE(IJobTracker);
 IJobTrackerPtr CreateJobTracker(TJobTrackerContextPtr context);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TInputProgress BuildWindowInputProgress(
+    const THashSet<TStreamId>& inputIds,
+    const TInputProgress& progress,
+    EPartitionState state,
+    i64 epoch);
 
 //! Computes the size of the job thread pool from the dynamic spec and node info.
 int GetJobThreadPoolSize(const TDynamicPipelineSpecPtr& dynamicSpec, const TNodeInfoPtr& nodeInfo);

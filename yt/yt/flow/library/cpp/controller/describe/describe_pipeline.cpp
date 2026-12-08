@@ -26,26 +26,8 @@ using namespace NYTree;
 
 namespace {
 
-constexpr auto& VcsCommitUrlPrefix = NInternalUrls::VcsCommitUrlPrefix;
-constexpr auto& VcsRevisionUrlPrefix = NInternalUrls::VcsRevisionUrlPrefix;
 constexpr auto& VcsBranchUrlPrefix = NInternalUrls::VcsBranchUrlPrefix;
 constexpr auto& FlowCoreTargetDocUrl = NInternalUrls::FlowCoreTargetDocUrl;
-
-TString CommitUrl(const TFlowCoreBuildInfo& buildInfo)
-{
-    if (buildInfo.CommitHash.empty() || VcsCommitUrlPrefix.empty()) {
-        return {};
-    }
-    return Format("%v%v", VcsCommitUrlPrefix, buildInfo.CommitHash);
-}
-
-TString RevisionUrl(const TFlowCoreBuildInfo& buildInfo)
-{
-    if (buildInfo.SvnRevision <= 0 || VcsRevisionUrlPrefix.empty()) {
-        return {};
-    }
-    return Format("%v%v", VcsRevisionUrlPrefix, buildInfo.SvnRevision);
-}
 
 TString BranchUrl(const TFlowCoreBuildInfo& buildInfo)
 {
@@ -72,17 +54,14 @@ TString FormatMaybeLink(std::string_view text, std::string_view url)
 }
 
 //! Parses a `FlowCoreVersion` value and, when the value is a commit hash, returns {hash, commit-url}.
-std::pair<std::string_view, TString> ExtractCommit(std::string_view flowCoreVersion)
+std::pair<std::string_view, std::string> ExtractCommit(std::string_view flowCoreVersion)
 {
     constexpr std::string_view kSuffix = " (commit hash)";
     if (!flowCoreVersion.ends_with(kSuffix)) {
         return {};
     }
     auto hash = flowCoreVersion.substr(0, flowCoreVersion.size() - kSuffix.size());
-    auto url = VcsCommitUrlPrefix.empty()
-        ? TString{}
-        : Format("%v%v", VcsCommitUrlPrefix, hash);
-    return {hash, std::move(url)};
+    return {hash, NInternalUrls::CommitUrl(hash).value_or("")};
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -112,9 +91,9 @@ TString FormatControllerBuildInfo(std::string_view controllerFlowCoreVersion, co
         return out.Flush();
     }
     if (!buildInfo.CommitHash.empty()) {
-        out.AppendFormat("* Commit: %v", FormatMaybeLink(buildInfo.CommitHash, CommitUrl(buildInfo)));
+        out.AppendFormat("* Commit: %v", FormatMaybeLink(buildInfo.CommitHash, NInternalUrls::CommitUrl(buildInfo.CommitHash).value_or("")));
         if (buildInfo.SvnRevision > 0) {
-            out.AppendFormat(" (%v)", FormatMaybeLink(Format("r%v", buildInfo.SvnRevision), RevisionUrl(buildInfo)));
+            out.AppendFormat(" (%v)", FormatMaybeLink(Format("r%v", buildInfo.SvnRevision), NInternalUrls::RevisionUrl(buildInfo.SvnRevision).value_or("")));
         }
         out.AppendChar('\n');
     }
@@ -395,6 +374,16 @@ void TPipelineDescription::Register(TRegistrar registrar)
         .Default(0);
     registrar.Parameter("current_resource_usage", &TThis::CurrentResourceUsage)
         .Default();
+    registrar.Parameter("flow_core_target", &TThis::FlowCoreTarget)
+        .Default();
+    registrar.Parameter("controller_build_info", &TThis::ControllerBuildInfo)
+        .Default();
+    registrar.Parameter("controller_node_info", &TThis::ControllerNodeInfo)
+        .Default();
+    registrar.Parameter("deploy_info", &TThis::DeployInfo)
+        .Default();
+    registrar.Parameter("partial", &TThis::Partial)
+        .Default(false);
 
     registrar.Parameter("streams", &TThis::Streams)
         .Default();
@@ -626,12 +615,17 @@ void FillStreamStateMessage(
             for (const auto& partitionDesc : GetOrDefault(intermediateDescriptions, computationId)) {
                 if (partitionDesc.PartitionJobStatus && partitionDesc.PartitionJobStatus->CurrentJobStatus) {
                     const auto& jobStatus = partitionDesc.PartitionJobStatus->CurrentJobStatus;
-                    if (jobStatus->FromPartitionTraverseData && jobStatus->FromPartitionTraverseData->Node) {
-                        const auto& nodeStreams = jobStatus->FromPartitionTraverseData->Node->Streams;
-                        if (nodeStreams.contains(streamId) && nodeStreams.at(streamId)->State == EStreamState::Active) {
-                            info.ExamplePartition = partitionDesc.Partition->PartitionId;
-                            break;
-                        }
+                    auto isActive = [&] (const auto& streams) {
+                        const auto* stream = streams.FindPtr(streamId);
+                        return stream && *stream && (*stream)->State == EStreamState::Active;
+                    };
+                    const auto& traverse = jobStatus->FromPartitionTraverseData;
+                    const bool active = pipelineSpec->ExperimentalProgressMode == EProgressMode::InflightWindows
+                        ? isActive(jobStatus->StreamReports)
+                        : traverse && traverse->Node && isActive(traverse->Node->Streams);
+                    if (active) {
+                        info.ExamplePartition = partitionDesc.Partition->PartitionId;
+                        break;
                     }
                 }
             }
@@ -689,10 +683,20 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
         pipeline.Authentication = arguments.Authenticator->GetPipelineAuthenticationDescription();
     }
 
+    if (arguments.ControllerNodeInfo) {
+        pipeline.ControllerNodeInfo = CloneYsonStruct(arguments.ControllerNodeInfo);
+        // The certificate is bulky; its hash is enough for describe.
+        pipeline.ControllerNodeInfo->CertificatePem.reset();
+    }
+
+    pipeline.ControllerBuildInfo = arguments.ControllerBuildInfo;
+    pipeline.DeployInfo = arguments.DeployInfo;
+
     if (!flowView && arguments.StatusOnly) {
         auto& message = pipeline.Messages.emplace_back();
         message.Text = Format("Flow view is not available (probably uninitialized)");
         message.Level = ELogLevel::Warning;
+        pipeline.Partial = true;
 
         return pipeline;
     }
@@ -781,15 +785,14 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
         arguments.ControllerFlowCoreVersion,
         *arguments.ControllerBuildInfo,
         pipeline.Messages);
+    pipeline.FlowCoreTarget = flowView->State->ExecutionSpec->FlowCoreTarget->GetValue();
 
     const auto& buildInfo = *arguments.ControllerBuildInfo;
     int revision = buildInfo.BaseSvnRevision;
     if (revision > 0) {
         auto& message = pipeline.Messages.emplace_back();
         message.Text = "FlowCore library revision";
-        auto url = VcsRevisionUrlPrefix.empty()
-            ? TString{}
-            : Format("%v%v", VcsRevisionUrlPrefix, revision);
+        auto url = NInternalUrls::RevisionUrl(revision).value_or("");
         TStringBuilder markdownText;
         markdownText.AppendString(FormatMaybeLink(Format("r%v", revision), url));
         markdownText.AppendString(" -- the base trunk revision of the FlowCore library, excluding commits from the user's branch.");
@@ -958,6 +961,10 @@ TPipelineDescription DescribePipeline(const TDescribePipelineArguments& argument
         filteredPipeline.Authentication = pipeline.Authentication;
         filteredPipeline.WorkerCount = pipeline.WorkerCount;
         filteredPipeline.CurrentResourceUsage = pipeline.CurrentResourceUsage;
+        filteredPipeline.FlowCoreTarget = pipeline.FlowCoreTarget;
+        filteredPipeline.ControllerBuildInfo = pipeline.ControllerBuildInfo;
+        filteredPipeline.ControllerNodeInfo = pipeline.ControllerNodeInfo;
+        filteredPipeline.DeployInfo = pipeline.DeployInfo;
         return filteredPipeline;
     }
 

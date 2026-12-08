@@ -78,6 +78,8 @@
 
 {% include [_](./NYT_NFlow_EProcessingMode.md) %}
 
+{% include [_](./NYT_NFlow_EProgressMode.md) %}
+
 {% include [_](./NYT_NFlow_EQueueTabletIndexRoutingHashPolicy.md) %}
 
 {% include [_](./NYT_NFlow_EThrottlerMode.md) %}
@@ -288,6 +290,8 @@
 
 {% include [_](./NYT_NFlow_TExternalStateManagerSpec.md) %}
 
+{% include [_](./NYT_NFlow_TExternalStateTimestampSpec.md) %}
+
 {% include [_](./NYT_NFlow_TFailureHandlerSpec.md) %}
 
 {% include [_](./NYT_NFlow_TFetcherInJoinerSpec.md) %}
@@ -366,6 +370,8 @@
 
 {% include [_](./NYT_NFlow_TSourceSpec.md) %}
 
+{% include [_](./NYT_NFlow_TStateCacheConfig.md) %}
+
 {% include [_](./NYT_NFlow_TStateJoinSpec.md) %}
 
 {% include [_](./NYT_NFlow_TStateJoinerSpec.md) %}
@@ -385,6 +391,8 @@
 {% include [_](./NYT_NFlow_TThrottlerId.md) %}
 
 {% include [_](./NYT_NFlow_TThroughputSpec.md) %}
+
+{% include [_](./NYT_NFlow_TTimerCondition.md) %}
 
 {% include [_](./NYT_NFlow_TTimerSerializer.md) %}
 

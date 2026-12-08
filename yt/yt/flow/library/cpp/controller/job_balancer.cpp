@@ -90,7 +90,7 @@ struct TPartitionDistributionInfo
     EPartitionState State{};
     //! ComputationId from TPartition.
     TComputationId ComputationId;
-    //! ComputationController->ComputePartitionWeight
+    //! Partition weight used by the balancer.
     double Weight = 0.;
     //! Id of an original job if any.
     TJobId JobId;
@@ -1528,7 +1528,7 @@ void TPartitionDistributionData::CollectPartitions(
             continue;
         }
         auto controller = GetOrCrash(controllers, partition->ComputationId);
-        double weight = controller->ComputePartitionWeight(partitionId, flowView);
+        double weight = ComputePartitionWeight(*partition, *controller);
         THROW_ERROR_EXCEPTION_IF(std::isnan(weight), "Partition weight is none");
         TPartitionDistributionInfo& info = PartitionInfos_[partitionId];
         info.State = partition->State;

@@ -186,10 +186,11 @@ func (c *httpClient) writeParams(req *http.Request, call *internal.Call) error {
 
 	h := req.Header
 	if req.Method == http.MethodPost && req.Body == http.NoBody {
-		req.Body = io.NopCloser(&params)
-		req.ContentLength = int64(params.Len())
+		payload := params.Bytes()
+		req.Body = io.NopCloser(bytes.NewReader(payload))
+		req.ContentLength = int64(len(payload))
 		req.GetBody = func() (body io.ReadCloser, e error) {
-			return io.NopCloser(&params), nil
+			return io.NopCloser(bytes.NewReader(payload)), nil
 		}
 	} else {
 		h.Add("X-YT-Parameters", params.String())
@@ -306,18 +307,35 @@ func (c *httpClient) logResponse(ctx context.Context, rsp *http.Response) {
 		log.String("yt_request_id", rsp.Header.Get("X-YT-Request-Id")))
 }
 
+func responseStatusError(rsp *http.Response, cause error) *yterrors.HTTPError {
+	return &yterrors.HTTPError{
+		StatusCode: rsp.StatusCode,
+		L7Hostname: rsp.Header.Get("X-L7-Hostname"),
+		Err:        cause,
+	}
+}
+
 // unexpectedStatusCode is last effort attempt to get useful error message from a failed request.
 func unexpectedStatusCode(rsp *http.Response) error {
 	body, err := io.ReadAll(rsp.Body)
 	if err != nil {
-		return xerrors.Errorf("failed to read http response body: %w", err)
+		return responseStatusError(rsp, xerrors.Errorf("failed to read http response body: %w", err))
 	}
-	d := json.NewDecoder(bytes.NewReader(body))
-	d.UseNumber()
 
 	var ytErr yterrors.Error
-	if err := d.Decode(&ytErr); err == nil {
-		return &ytErr
+	if json.Unmarshal(body, &ytErr) == nil {
+		if ytErr.Message != "" || len(ytErr.InnerErrors) > 0 {
+			return responseStatusError(rsp, &ytErr)
+		}
+		if ytErr.Code != yterrors.CodeOK {
+			// Gateways may return a numeric code and put their message in "error".
+			var gateway struct {
+				Error json.RawMessage `json:"error"`
+			}
+			if json.Unmarshal(body, &gateway) == nil && gateway.Error == nil {
+				return responseStatusError(rsp, &ytErr)
+			}
+		}
 	}
 
 	return internal.NewHTTPError(rsp.StatusCode, rsp.Header, body)
@@ -336,11 +354,7 @@ func retryableHTTPStatusError(rsp *http.Response) error {
 		return nil
 	}
 
-	httpErr := &yterrors.HTTPError{
-		StatusCode: rsp.StatusCode,
-		L7Hostname: rsp.Header.Get("X-L7-Hostname"),
-		Err:        yterrors.Err(code, http.StatusText(rsp.StatusCode)),
-	}
+	httpErr := responseStatusError(rsp, yterrors.Err(code, http.StatusText(rsp.StatusCode)))
 	headerErr, err := decodeYTErrorFromHeaders(rsp.Header)
 	if err != nil {
 		return httpErr

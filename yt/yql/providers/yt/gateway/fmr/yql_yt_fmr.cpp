@@ -258,17 +258,16 @@ public:
                             }
                         }
                     }
+
+                    // Keep the empty check and the wait under the same lock as operation registration.
+                    if (operationsToCheck.empty() && operationsToAbort.empty() && !StopFmrGateway_) {
+                        YQL_CLOG(TRACE, FastMapReduce) << "No operations to track, waiting for new operations";
+                        TrackingCondVar_.WaitI(Mutex_);
+                    }
                 }
 
                 // Phase 2: long-poll for any operation finishing, then fetch full details for finalized ones
                 std::vector<TCompletedOperation> completedOperations;
-
-                if (operationsToCheck.empty()) {
-                    YQL_CLOG(TRACE, FastMapReduce) << "No operations to track, waiting for new operations";
-                    with_lock(Mutex_) {
-                        TrackingCondVar_.WaitI(Mutex_);
-                    }
-                }
 
                 if (!operationsToCheck.empty()) {
                     std::vector<TString> operationIds;
@@ -620,8 +619,10 @@ public:
     }
 
     ~TFmrYtGateway() {
-        StopFmrGateway_ = true;
-        TrackingCondVar_.BroadCast();
+        with_lock(Mutex_) {
+            StopFmrGateway_ = true;
+            TrackingCondVar_.BroadCast();
+        }
         PingCondVar_.BroadCast();
         GetOperationStatusesThread_.join();
         PingSessionThread_.join();
@@ -1564,7 +1565,7 @@ public:
 
                             // Decode YT table-format rows to YQL result format via codec
                             TScopedAlloc alloc(__LOCATION__);
-                            TMemoryUsageInfo memInfo("FmrPull");
+                            TMemoryUsageHolder memInfo("FmrPull");
                             TTypeEnvironment env(alloc);
                             THolderFactory holderFactory(alloc.Ref(), memInfo, functionRegistry);
                             NCommon::TCodecContext codecCtx(env, *functionRegistry, &holderFactory);

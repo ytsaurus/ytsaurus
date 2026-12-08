@@ -17,6 +17,10 @@ public:
         TComputationContextPtr context,
         TDynamicComputationContextPtr dynamicContext);
 
+    YT_FLOW_EXTEND_SPEC_VALIDATION(ValidateSpec);
+
+    static void ValidateSpec(const TComputationSpec& spec);
+
     //! Adds the epoch watermarks of the input streams to |request|.
     static void AddWatermarks(
         const TCompanionProcessRequestPtr& request,
@@ -26,6 +30,9 @@ public:
     void DoProcess(IInputContextPtr input, IOutputCollectorPtr output) override;
 
     void DoInit(IJobInitContextPtr initContext) override;
+
+private:
+    THashMap<std::string, ICompanionStateAdapterPtr> JoinedStateAdapters_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TSwiftMapCompanionComputation);

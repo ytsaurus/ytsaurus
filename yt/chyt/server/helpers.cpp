@@ -5,6 +5,8 @@
 #include "table.h"
 #include "storage_distributor.h"
 
+#include <yt/yt/client/table_client/logical_type.h>
+
 #include <yt/yt/ytlib/api/native/client.h>
 
 #include <yt/yt/ytlib/object_client/object_service_proxy.h>
@@ -623,6 +625,66 @@ NHydra::TRevision GetRefreshRevision(const NApi::NNative::IClientPtr& client, co
         THROW_ERROR_EXCEPTION("Could not get refresh revision for %v", path);
     }
     return ConvertTo<NHydra::TRevision>(revisionOrError.Value());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+bool IsTzTypeReadAsPlainValue(const TLogicalTypePtr& type)
+{
+    switch (type->GetMetatype()) {
+        case ELogicalMetatype::Simple:
+            return IsTzType(type->AsSimpleTypeRef().GetElement());
+        case ELogicalMetatype::Optional:
+            return IsTzTypeReadAsPlainValue(type->AsOptionalTypeRef().GetElement());
+        case ELogicalMetatype::Tagged:
+            return IsTzTypeReadAsPlainValue(type->AsTaggedTypeRef().GetElement());
+        default:
+            return false;
+    }
+}
+
+std::string MakeTzStringBound(std::string_view tzString, bool upper)
+{
+    constexpr int TzIdSize = sizeof(ui16);
+
+    std::string result(tzString);
+    std::fill(result.end() - TzIdSize, result.end(), upper ? '\xff' : '\0');
+    return result;
+}
+
+bool HasTzType(const TLogicalTypePtr& logicalType)
+{
+    switch (logicalType->GetMetatype()) {
+        case ELogicalMetatype::Simple:
+            return IsTzType(logicalType->AsSimpleTypeRef().GetElement());
+
+        case ELogicalMetatype::Decimal:
+        case ELogicalMetatype::AggregateState:
+            return false;
+
+        case ELogicalMetatype::Optional:
+        case ELogicalMetatype::List:
+        case ELogicalMetatype::Tagged:
+            return HasTzType(logicalType->GetElement());
+
+        case ELogicalMetatype::Struct:
+        case ELogicalMetatype::VariantStruct:
+            return std::any_of(logicalType->GetFields().begin(), logicalType->GetFields().end(), [] (const auto& field) {
+                return HasTzType(field.Type);
+            });
+
+        case ELogicalMetatype::Tuple:
+        case ELogicalMetatype::VariantTuple:
+            return std::any_of(logicalType->GetElements().begin(), logicalType->GetElements().end(), [] (const auto& element) {
+                return HasTzType(element);
+            });
+
+        case ELogicalMetatype::Dict:
+            return HasTzType(logicalType->AsDictTypeRef().GetKey()) ||
+                HasTzType(logicalType->AsDictTypeRef().GetValue());
+    }
+
+    YT_ABORT();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

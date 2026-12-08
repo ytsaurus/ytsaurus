@@ -60,7 +60,8 @@ struct TCaptureProbe
     int Acknowledged = 0;
     int CaptureAttempts = 0;
     ui64 FailureTimestamp = 0;
-    TTimestamp LastCommittedTimestamp = TTimestamp(0);
+    TTimestamp LastCommittedStartTimestamp = TTimestamp(0);
+    TTimestamp LastCommitTimestamp = TTimestamp(0);
 };
 
 class TCaptureRunContext
@@ -108,7 +109,7 @@ public:
     void Commit() override
     { }
 
-    TSystemTimestamp GetInputStabilizedEventTimestamp() const override
+    TSystemTimestamp GetInputOrderingKey() const override
     {
         return ZeroSystemTimestamp;
     }
@@ -173,10 +174,14 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
     ON_CALL(*client, LookupRows(_, _, _, _))
         .WillByDefault([probe] (const auto& path, const auto&, const auto& keys, const auto&) {
             if (path == "//pipeline/partition_transactions") {
-                auto schema = New<TTableSchema>(std::vector{TColumnSchema("last_transaction_start_timestamp", EValueType::Uint64)});
+                auto schema = New<TTableSchema>(std::vector{
+                    TColumnSchema("last_transaction_start_timestamp", EValueType::Uint64),
+                    TColumnSchema("$timestamp:last_transaction_start_timestamp", EValueType::Uint64),
+                });
                 auto buffer = New<TRowBuffer>();
-                auto row = buffer->AllocateUnversioned(1);
-                row[0] = MakeUnversionedUint64Value(probe->LastCommittedTimestamp.Underlying(), 0);
+                auto row = buffer->AllocateUnversioned(2);
+                row[0] = MakeUnversionedUint64Value(probe->LastCommittedStartTimestamp.Underlying(), 0);
+                row[1] = MakeUnversionedUint64Value(probe->LastCommitTimestamp.Underlying(), 1);
                 return MakeFuture(TUnversionedLookupRowsResult{
                     .Rowset = CreateRowset(schema, MakeSharedRange(std::vector<TUnversionedRow>{row}, buffer)),
                 });
@@ -222,7 +227,7 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
                     }
                 });
             ON_CALL(*transaction, Commit(_))
-                .WillByDefault([probe, hasCapture, timestamp = transaction->StartTimestamp] (const auto&) {
+                .WillByDefault([probe, hasCapture, nextTimestamp, timestamp = transaction->StartTimestamp] (const auto&) {
                     if (*hasCapture) {
                         ++probe->CaptureAttempts;
                         EXPECT_EQ(probe->Acknowledged, 0);
@@ -231,11 +236,12 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
                         }
                         probe->Captured = true;
                     }
-                    probe->LastCommittedTimestamp = timestamp;
+                    probe->LastCommittedStartTimestamp = timestamp;
+                    probe->LastCommitTimestamp = TTimestamp((*nextTimestamp)++);
                     if (*hasCapture && probe->Outcome == ECommitOutcome::Uncertain) {
                         return MakeFuture<TTransactionCommitResult>(TError(NYT::EErrorCode::Timeout, "Response lost after commit"));
                     }
-                    return MakeFuture(TTransactionCommitResult{});
+                    return MakeFuture(TTransactionCommitResult{.PrimaryCommitTimestamp = probe->LastCommitTimestamp});
                 });
             return MakeFuture<ITransactionPtr>(transaction);
         });

@@ -47,8 +47,8 @@
 #    include <boost/numeric/conversion/cast.hpp>
 #    include <boost/range/algorithm.hpp>
 #    include <boost/range/algorithm_ext/erase.hpp>
-#    error #include <google/protobuf/descriptor.h>
-#    error #include <google/protobuf/descriptor.pb.h>
+#    include <google/protobuf/descriptor.h>
+#    include <google/protobuf/descriptor.pb.h>
 
 
 namespace DB
@@ -1786,7 +1786,11 @@ namespace
                 return parse<UUID>(text_buffer);
             };
 
-            default_function = [this]() -> UUID { return parse<UUID>(field_descriptor.default_value_string()); };
+            default_function = [this]() -> UUID
+            {
+                const auto & value = field_descriptor.default_value_string();
+                return parse<UUID>(value.data(), value.size());
+            };
         }
 
         static void uuidToString(const UUID & uuid, String & str)
@@ -1869,7 +1873,11 @@ namespace
                 return value;
             };
 
-            default_function = [this]() -> IPv6 { return parse<IPv6>(field_descriptor.default_value_string()); };
+            default_function = [this]() -> IPv6
+            {
+                const auto & value = field_descriptor.default_value_string();
+                return parse<IPv6>(value.data(), value.size());
+            };
         }
 
         std::function<void(IPv6)> write_function;

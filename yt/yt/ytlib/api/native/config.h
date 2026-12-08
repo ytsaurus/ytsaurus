@@ -472,6 +472,9 @@ struct TConnectionDynamicConfig
     // COMPAT(shamteev)
     bool EnableChaosLeaseTransactionParticipants;
 
+    // COMPAT(godgiven)
+    bool UsePrecomputedInputSizeInPartitionTables;
+
     REGISTER_YSON_STRUCT(TConnectionDynamicConfig);
 
     static void Register(TRegistrar registrar);

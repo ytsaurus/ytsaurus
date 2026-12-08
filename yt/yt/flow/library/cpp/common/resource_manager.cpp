@@ -10,12 +10,16 @@
 
 #include <yt/yt/core/actions/invoker_util.h>
 
+#include <yt/yt/core/concurrency/scheduler_api.h>
+
 #include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/ytree/convert.h>
 
 #include <yt/yt/library/profiling/producer.h>
 
 #include <library/cpp/yt/memory/new.h>
+
+#include <limits>
 
 namespace NYT::NFlow {
 
@@ -120,6 +124,145 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TResourceLoadCapacity
+    : public TRefCounted
+{
+public:
+    explicit TResourceLoadCapacity(THashMap<std::string, ssize_t> capabilities);
+
+    void ValidateWithDependencies(
+        std::vector<TResourceId> pending,
+        const THashMap<TResourceId, TResourceSpecPtr>& resourceSpecs) const;
+    void Acquire(const THashMap<std::string, ssize_t>& required, const TFuture<void>& futureDestroyed);
+
+private:
+    const THashMap<std::string, ssize_t> Total_;
+
+    THashMap<std::string, ssize_t> Available_;
+    TPromise<void> Released_ = NewPromise<void>();
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
+
+    void Validate(const THashMap<std::string, ssize_t>& required) const;
+    void Release(const THashMap<std::string, ssize_t>& required, const TError& error);
+};
+
+DEFINE_REFCOUNTED_TYPE(TResourceLoadCapacity)
+
+TResourceLoadCapacity::TResourceLoadCapacity(THashMap<std::string, ssize_t> capabilities)
+    : Total_(std::move(capabilities))
+    , Available_(Total_)
+{ }
+
+void TResourceLoadCapacity::ValidateWithDependencies(
+    std::vector<TResourceId> pending,
+    const THashMap<TResourceId, TResourceSpecPtr>& resourceSpecs) const
+{
+    THashMap<std::string, ssize_t> aggregateRequiredCapabilities;
+    THashSet<TResourceId> visited;
+    while (!pending.empty()) {
+        auto currentResourceId = std::move(pending.back());
+        pending.pop_back();
+        if (!visited.insert(currentResourceId).second) {
+            continue;
+        }
+
+        auto it = resourceSpecs.find(currentResourceId);
+
+        // clang-format off
+        THROW_ERROR_EXCEPTION_UNLESS(it != resourceSpecs.end(), "Resource %Qv has no specification",
+            currentResourceId);
+        // clang-format on
+
+        const auto& currentSpec = it->second;
+        for (const auto& [name, amount] : currentSpec->RequiredCapabilities) {
+            // clang-format off
+            THROW_ERROR_EXCEPTION_IF(amount < 0, "Resource requires negative capability %Qv: %v",
+                name,
+                amount);
+            // clang-format on
+
+            auto& aggregateAmount = aggregateRequiredCapabilities[name];
+            bool fits = amount <= std::numeric_limits<ssize_t>::max() - aggregateAmount;
+
+            // clang-format off
+            THROW_ERROR_EXCEPTION_UNLESS(fits, "Resource dependency closure overflows capability %Qv",
+                name);
+            // clang-format on
+
+            aggregateAmount += amount;
+        }
+
+        for (const auto& [dependencyId, _] : currentSpec->Dependencies) {
+            pending.push_back(dependencyId);
+        }
+    }
+
+    Validate(aggregateRequiredCapabilities);
+}
+
+void TResourceLoadCapacity::Validate(const THashMap<std::string, ssize_t>& required) const
+{
+    for (const auto& [name, amount] : required) {
+        bool feasible = Total_.contains(name) && amount >= 0 && amount <= GetOrDefault(Total_, name);
+
+        // clang-format off
+        THROW_ERROR_EXCEPTION_UNLESS(feasible, "Resource requires unavailable capability %Qv: required %v, total %v",
+            name,
+            amount,
+            GetOrDefault(Total_, name));
+        // clang-format on
+    }
+}
+
+void TResourceLoadCapacity::Acquire(const THashMap<std::string, ssize_t>& required, const TFuture<void>& futureDestroyed)
+{
+    Validate(required);
+
+    while (true) {
+        TFuture<void> futureReleased;
+        {
+            auto guard = Guard(Lock_);
+            bool fits = true;
+            for (const auto& [name, amount] : required) {
+                fits &= amount <= GetOrDefault(Available_, name);
+            }
+
+            if (fits) {
+                for (const auto& [name, amount] : required) {
+                    Available_[name] -= amount;
+                }
+
+                break;
+            }
+
+            futureReleased = Released_.ToFuture().ToImmediatelyCancelable(/*propagateCancelation*/ false);
+        }
+
+        WaitFor(futureReleased)
+            .ThrowOnError();
+    }
+
+    // Retired instances can still be held by computations or unfinished loads.
+    futureDestroyed.Subscribe(BIND(&TResourceLoadCapacity::Release, MakeStrong(this), required));
+}
+
+void TResourceLoadCapacity::Release(const THashMap<std::string, ssize_t>& required, const TError& /*error*/)
+{
+    TPromise<void> promiseReleased;
+    {
+        auto guard = Guard(Lock_);
+        for (const auto& [name, amount] : required) {
+            Available_[name] += amount;
+        }
+
+        promiseReleased = std::exchange(Released_, NewPromise<void>());
+    }
+
+    promiseReleased.Set();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TResourceManager
     : public IResourceManager
 {
@@ -135,6 +278,9 @@ public:
         , Invoker_(ManagerContext_->Invoker)
         , Logger(ManagerContext_->Logger)
         , ExternallyAssigned_(externallyAssigned)
+        , LoadCapacity_(ManagerContext_->Capabilities
+                ? New<TResourceLoadCapacity>(*ManagerContext_->Capabilities)
+                : nullptr)
     {
         ResourceSpecs_ = resources;
         DynamicResourceSpecs_ = dynamicResourceSpecs;
@@ -221,24 +367,7 @@ public:
 
     TFuture<void> Load(const THashSet<TResourceInstanceId>& instanceIds) override
     {
-        try {
-            std::vector<std::pair<IResourcePtr, TFuture<void>>> loads;
-            {
-                auto guard = Guard(Lock_);
-                for (auto instanceId : instanceIds) {
-                    auto resourceId = GetResourceIdOrThrow(instanceId);
-                    auto futureLoaded = LoadGuarded(resourceId, guard);
-                    loads.emplace_back(GetOrCrash(Resources_, resourceId), std::move(futureLoaded));
-                }
-            }
-            std::vector<TFuture<void>> futures;
-            for (const auto& [resource, futureLoaded] : loads) {
-                futures.push_back(ValidateLoadResult(resource, futureLoaded));
-            }
-            return AllSucceeded(std::move(futures));
-        } catch (const std::exception& ex) {
-            return MakeFuture<void>(TError(ex));
-        }
+        return LoadInstances(instanceIds, /*requiredTogether*/ true);
     }
 
     void FeedStatus(TResourceInstanceId instanceId, i64 morePushedToQueue, i64 moreFetchedFromQueue) override
@@ -395,7 +524,7 @@ public:
         for (const auto& [resource, context] : reconfigured) {
             ReconfigureResource(resource, context);
         }
-        YT_UNUSED_FUTURE(Load(eager));
+        YT_UNUSED_FUTURE(LoadInstances(eager, /*requiredTogether*/ false));
     }
 
     IResourcePtr Get(TResourceId resourceId) override
@@ -573,6 +702,7 @@ private:
     const IInvokerPtr Invoker_;
     const TLogger Logger;
     const bool ExternallyAssigned_;
+    const TIntrusivePtr<TResourceLoadCapacity> LoadCapacity_;
 
     THashMap<TResourceId, IResourcePtr> Resources_;
     THashMap<TResourceId, TResourceSpecPtr> ResourceSpecs_;
@@ -602,6 +732,40 @@ private:
             resource->Reconfigure(context);
         } catch (const std::exception& ex) {
             resource->Stop(TError(ex));
+        }
+    }
+
+    TFuture<void> LoadInstances(const THashSet<TResourceInstanceId>& instanceIds, bool requiredTogether)
+    {
+        try {
+            std::vector<std::pair<IResourcePtr, TFuture<void>>> loads;
+            {
+                auto guard = Guard(Lock_);
+                if (LoadCapacity_ && requiredTogether && instanceIds.size() > 1) {
+                    std::vector<TResourceId> roots;
+                    roots.reserve(instanceIds.size());
+                    for (auto instanceId : instanceIds) {
+                        roots.push_back(GetResourceIdOrThrow(instanceId));
+                    }
+
+                    LoadCapacity_->ValidateWithDependencies(std::move(roots), ResourceSpecs_);
+                }
+
+                for (auto instanceId : instanceIds) {
+                    auto resourceId = GetResourceIdOrThrow(instanceId);
+                    auto futureLoaded = LoadGuarded(resourceId, guard);
+                    loads.emplace_back(GetOrCrash(Resources_, resourceId), std::move(futureLoaded));
+                }
+            }
+
+            std::vector<TFuture<void>> futures;
+            for (const auto& [resource, futureLoaded] : loads) {
+                futures.push_back(ValidateLoadResult(resource, futureLoaded));
+            }
+
+            return AllSucceeded(std::move(futures));
+        } catch (const std::exception& ex) {
+            return MakeFuture<void>(TError(ex));
         }
     }
 
@@ -719,6 +883,10 @@ private:
         }
         THashMap<TResourceId, IResourcePtr> readyDependencies;
         try {
+            if (LoadCapacity_) {
+                LoadCapacity_->ValidateWithDependencies({resourceId}, ResourceSpecs_);
+            }
+
             for (const auto& [depResourceId, resourceDescription] : resourceSpec->Dependencies) {
                 dependencyFutures.push_back(LoadGuarded(depResourceId, guard));
                 const auto& aliasResourceId = resourceDescription->Alias ? *resourceDescription->Alias : depResourceId;
@@ -738,8 +906,14 @@ private:
                     resourceId,
                     instanceId,
                     weakResource = MakeWeak(resource),
+                    loadCapacity = LoadCapacity_,
+                    requiredCapabilities = resourceSpec->RequiredCapabilities,
+                    futureDestroyed = resource->GetDestroyedFuture(),
                     readyDependencies = std::move(readyDependencies)
                 ] {
+                    if (loadCapacity) {
+                        loadCapacity->Acquire(requiredCapabilities, futureDestroyed);
+                    }
                     auto strongThis = weakThis.Lock();
                     THROW_ERROR_EXCEPTION_UNLESS(strongThis, "Resource manager is dead");
 
@@ -891,6 +1065,7 @@ private:
         context->PipelinePath = ManagerContext_->PipelinePath;
         context->FileStorage = ManagerContext_->FileStorage;
         context->Invoker = Invoker_;
+        context->IsController = ManagerContext_->IsController;
         context->Logger = Logger.WithTag("Resource", resourceId);
         context->Profiler = ManagerContext_->Profiler.WithTag("resource", resourceId.Underlying()).WithPrefix("/resource");
         context->StatusProfiler = ManagerContext_->StatusProfiler->WithPrefix(

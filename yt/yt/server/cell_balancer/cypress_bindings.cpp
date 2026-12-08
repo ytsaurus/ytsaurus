@@ -93,6 +93,10 @@ void TBundleConfigBase::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("forbidden_data_centers", &TThis::ForbiddenDataCenters)
         .Optional();
+    registrar.Parameter("nodes_forbidden_data_centers", &TThis::NodesForbiddenDataCenters)
+        .Optional();
+    registrar.Parameter("rpc_proxies_forbidden_data_centers", &TThis::RpcProxiesForbiddenDataCenters)
+        .Optional();
 }
 
 void TBundleConfig::Register(TRegistrar registrar)
@@ -172,6 +176,10 @@ void TDataCenterInfo::Register(TRegistrar registrar)
     registrar.Parameter("rpc_proxy_nanny_service", &TThis::RpcProxyNannyService)
         .Default();
     registrar.Parameter("forbidden", &TThis::Forbidden)
+        .Default(false);
+    registrar.Parameter("nodes_forbidden", &TThis::NodesForbidden)
+        .Default(false);
+    registrar.Parameter("rpc_proxies_forbidden", &TThis::RpcProxiesForbidden)
         .Default(false);
 }
 
@@ -407,6 +415,16 @@ void TAllocationRequestState::Register(TRegistrar registrar)
         .Optional();
     registrar.Parameter("data_center", &TThis::DataCenter)
         .Optional();
+}
+
+void TStuckAllocation::Register(TRegistrar registrar)
+{
+    registrar.Parameter("bundle_name", &TThis::BundleName)
+        .NonEmpty();
+    registrar.Parameter("instance_type", &TThis::InstanceType)
+        .NonEmpty();
+    registrar.Parameter("allocation_state", &TThis::AllocationState)
+        .DefaultNew();
 }
 
 void TDeallocationRequestState::Register(TRegistrar registrar)

@@ -29,6 +29,7 @@ struct TTransactionManagerContext
     //! backend, a chaos lease under the Chaos one.
     NTransactionClient::TTransactionId LeaseId;
     TPartitionId PartitionId;
+    NObjectClient::TCellTag ClockClusterTag = NObjectClient::InvalidCellTag;
     IStatusProfilerPtr StatusProfiler;
 
     //! When set, commits are fenced by the pipeline's leases dynamic table (validate + touch the
@@ -40,6 +41,12 @@ struct TTransactionManagerContext
 DEFINE_REFCOUNTED_TYPE(TTransactionManagerContext);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+DEFINE_ENUM(EEmptyTransactionPolicy,
+    (Skip)
+    (GenerateTimestamp)
+    (ForceCommit)
+);
 
 class TTransactionManager
     : public TRefCounted
@@ -54,18 +61,33 @@ public:
     IRetryableTransactionPtr CreateTransaction();
     TFuture<void> CommitTransaction(IRetryableTransactionPtr transaction);
 
+    //! Returns the primary commit timestamp. For a skipped transaction, |emptyTransactionPolicy| selects
+    //! an empty result or a fresh timestamp from the transaction clock.
+    TFuture<std::optional<NTransactionClient::TTimestamp>> CommitTransactionWithTimestamp(
+        IRetryableTransactionPtr transaction,
+        EEmptyTransactionPolicy emptyTransactionPolicy = EEmptyTransactionPolicy::Skip);
+
     // Clear temporary state on YT after the job is completed.
     TFuture<void> Cleanup();
 
 private:
+    struct TCommittedTransaction
+    {
+        NTransactionClient::TTimestamp StartTimestamp;
+        NTransactionClient::TTimestamp CommitTimestamp;
+    };
+
     NApi::ITransactionPtr CreateOrdinaryTransactionSync(TDuration timeout);
     NApi::TTransactionCommitResult CommitOrdinaryTransactionSync(NApi::ITransactionPtr ordinaryTransaction, TDuration timeout);
 
     TError DoCommitWithRetriesSync(TDynamicRetryableRequestSpecPtr spec, std::function<TError(TDuration)> committer);
 
-    TFuture<void> CommitTransactionImpl(IRetryableTransactionPtr retryableTransaction, TDynamicRetryableRequestSpecPtr spec);
+    TFuture<std::optional<NTransactionClient::TTimestamp>> CommitTransactionImpl(
+        IRetryableTransactionPtr retryableTransaction,
+        TDynamicRetryableRequestSpecPtr spec,
+        EEmptyTransactionPolicy emptyTransactionPolicy);
 
-    TFuture<std::optional<NTransactionClient::TTimestamp>> LoadTransactionStartTimestamp(TDuration timeout) const;
+    std::optional<TCommittedTransaction> LookupLastCommittedTransactionSync(TDuration timeout) const;
     void PersistTransactionStartTimestamp(NApi::ITransactionPtr transaction) const;
     void ClearTransactionStartTimestamp(NApi::IDynamicTableTransactionPtr transaction) const;
 

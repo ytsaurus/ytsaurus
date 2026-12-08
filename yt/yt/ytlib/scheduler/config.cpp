@@ -510,6 +510,8 @@ void TAutoMergeConfig::Register(TRegistrar registrar)
         .Default(64_KB);
     registrar.Parameter("single_chunk_teleport_strategy", &TThis::SingleChunkTeleportStrategy)
         .Default(ESingleChunkTeleportStrategy::Enabled);
+    registrar.Parameter("enable_teleport_remaining_chunks", &TThis::EnableTeleportRemainingChunks)
+        .Default(true);
 
     registrar.Preprocessor([] (TAutoMergeConfig* config) {
         config->JobIO->TableWriter->DesiredChunkWeight = 8_GB;
@@ -3275,6 +3277,22 @@ bool TOperationRuntimeParametersUpdate::IsAllowedForPoolManagers() const
     }
 
     return true;
+}
+
+std::optional<THashSet<std::string>> TOperationRuntimeParametersUpdate::ComputePoolTreeIdsForPermissionValidation() const
+{
+    YT_VERIFY(IsAllowedForPoolManagers());
+
+    if (Weight || SchedulingTagFilter || ControllerAgentTag || SchedulingOptionsPerPoolTree.empty()) {
+        return std::nullopt;
+    }
+
+    THashSet<std::string> treeIds;
+    treeIds.reserve(SchedulingOptionsPerPoolTree.size());
+    for (const auto& [treeId, _] : SchedulingOptionsPerPoolTree) {
+        treeIds.insert(treeId);
+    }
+    return treeIds;
 }
 
 EPermissionSet TOperationRuntimeParametersUpdate::GetRequiredPermissions() const

@@ -160,6 +160,8 @@
 
 #include <yt/yt/core/logging/log.h>
 
+#include <yt/yt/core/misc/mex_set.h>
+
 #include <yt/yt/core/yson/string.h>
 
 #include <library/cpp/iterator/zip.h>
@@ -1311,7 +1313,6 @@ public:
     {
         YT_VERIFY(HasMutationContext());
 
-        auto isErasure = IsErasureChunkType(chunkType);
         auto isJournal = IsJournalChunkType(chunkType);
 
         auto* chunk = hintId ? DoCreateChunk(hintId) : DoCreateChunk(chunkType);
@@ -1329,7 +1330,7 @@ public:
 
         UpdateChunkCount(chunk, +1);
 
-        YT_ASSERT(chunk->GetLocalRequisitionIndex() == (isErasure ? MigrationErasureChunkRequisitionIndex : MigrationChunkRequisitionIndex));
+        YT_ASSERT(chunk->GetLocalRequisitionIndex() == EmptyChunkRequisitionIndex);
 
         int mediumIndex = medium->GetIndex();
         TChunkRequisition requisition(
@@ -3031,7 +3032,7 @@ private:
     NHydra::TEntityMap<TMedium, TEntityMapTypeTraits<TMedium>> MediumMap_;
     THashMap<std::string, TMedium*> NameToMediumMap_;
     std::vector<TMedium*> IndexToMediumMap_;
-    TMediumSet UsedMediumIndexes_;
+    TMexIntSet UsedMediumIndexes_;
 
     TMediumId DefaultStoreMediumId_;
     TMedium* DefaultStoreMedium_ = nullptr;
@@ -5161,6 +5162,25 @@ private:
             mediumDistribution.clear();
         }
 
+        TMediumMap<std::vector<TNode*>> mediumToNodes;
+        for (const auto& [_, node] : nodeTracker->Nodes()) {
+            if (!IsObjectAlive(node)) {
+                continue;
+            }
+
+            for (const auto& [mediumIndex, totalSpace] : node->TotalSpace()) {
+                mediumToNodes[mediumIndex].push_back(node);
+            }
+
+            // Include old token entries to clean them up even if the node no longer
+            // reports space on the corresponding medium.
+            for (const auto& [mediumIndex, tokenCount] : node->ConsistentReplicaPlacementTokenCount()) {
+                if (!node->TotalSpace().contains(mediumIndex)) {
+                    mediumToNodes[mediumIndex].push_back(node);
+                }
+            }
+        }
+
         std::vector<std::pair<i64, TNode*>> nodesByTotalSpace;
         nodesByTotalSpace.reserve(nodeTracker->Nodes().size());
 
@@ -5172,11 +5192,12 @@ private:
             auto mediumIndex = medium->GetIndex();
             auto& mediumDistribution = ConsistentReplicaPlacementTokenDistribution_[mediumIndex];
 
-            for (auto [_, node] : nodeTracker->Nodes()) {
-                if (!IsObjectAlive(node)) {
-                    continue;
-                }
+            auto nodesIt = mediumToNodes.find(mediumIndex);
+            if (nodesIt == mediumToNodes.end()) {
+                continue;
+            }
 
+            for (auto* node : nodesIt->second) {
                 if (!node->IsValidWriteTarget()) {
                     // A workaround for diverged snapshots. Not really necessary these days.
                     auto it = node->ConsistentReplicaPlacementTokenCount().find(mediumIndex);
@@ -5740,12 +5761,6 @@ private:
             if (!chunk) {
                 chunk = DoCreateChunk(chunkId);
                 chunk->SetForeign();
-
-                // COMPAT(theevilbird)
-                if (GetDynamicConfig()->SetEmptyRequisitionIndexOnImport) {
-                    const auto& objectManager = Bootstrap_->GetObjectManager();
-                    chunk->SetLocalRequisitionIndex(EmptyChunkRequisitionIndex, GetChunkRequisitionRegistry(), objectManager, /*forceAggregatedRequisitionUpdate*/ true);
-                }
 
                 if (importData.has_chunk_schema_id()) {
                     auto chunkSchemaId = FromProto<TMasterTableSchemaId>(importData.chunk_schema_id());
@@ -6920,7 +6935,7 @@ private:
         MediumMap_.Clear();
         NameToMediumMap_.clear();
         IndexToMediumMap_ = std::vector<TMedium*>(MaxMediumCount, nullptr);
-        UsedMediumIndexes_.reset();
+        UsedMediumIndexes_.Clear();
 
         ChunksCreated_ = 0;
         ChunksDestroyed_ = 0;
@@ -6980,9 +6995,7 @@ private:
         const auto& objectManager = Bootstrap_->GetObjectManager();
 
         // Chunk requisition registry
-        ChunkRequisitionRegistry_.EnsureBuiltinRequisitionsInitialized(
-            securityManager->GetChunkWiseAccountingMigrationAccount(),
-            objectManager);
+        ChunkRequisitionRegistry_.EnsureBuiltinRequisitionsInitialized(objectManager);
 
         // Media
 
@@ -8156,12 +8169,9 @@ private:
 
     int GetFreeMediumIndex()
     {
-        for (int index = 0; index < MaxMediumCount; ++index) {
-            if (!UsedMediumIndexes_[index]) {
-                return index;
-            }
-        }
-        YT_ABORT();
+        auto mediumIndex = UsedMediumIndexes_.GetMex();
+        YT_VERIFY(mediumIndex < MaxMediumCount);
+        return mediumIndex;
     }
 
     TDomesticMedium* DoCreateDomesticMedium(
@@ -8189,7 +8199,7 @@ private:
 
         // Make the fake reference.
         YT_VERIFY(medium->RefObject() == 1);
-        ChunkPlacement_->OnMediumChanged();
+        ChunkPlacement_->OnMediumCreated(medium);
 
         return medium;
     }
@@ -8225,8 +8235,8 @@ private:
         EmplaceOrCrash(NameToMediumMap_, medium->GetName(), medium);
 
         auto mediumIndex = medium->GetIndex();
-        YT_VERIFY(!UsedMediumIndexes_[mediumIndex]);
-        UsedMediumIndexes_.set(mediumIndex);
+        YT_VERIFY(mediumIndex >= 0 && mediumIndex < MaxMediumCount);
+        YT_VERIFY(UsedMediumIndexes_.Insert(mediumIndex));
 
         YT_VERIFY(!IndexToMediumMap_[mediumIndex]);
         IndexToMediumMap_[mediumIndex] = medium;
@@ -8242,8 +8252,7 @@ private:
         EraseOrCrash(NameToMediumMap_, medium->GetName());
 
         auto mediumIndex = medium->GetIndex();
-        YT_VERIFY(UsedMediumIndexes_[mediumIndex]);
-        UsedMediumIndexes_.reset(mediumIndex);
+        YT_VERIFY(UsedMediumIndexes_.Erase(mediumIndex));
 
         YT_VERIFY(IndexToMediumMap_[mediumIndex] == medium);
         IndexToMediumMap_[mediumIndex] = nullptr;

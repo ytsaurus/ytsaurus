@@ -92,10 +92,10 @@
 
 #include <yt/yt/library/coredumper/public.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/helpers.h>
-
-#include <yt/yt/library/profiling/solomon/exporter.h>
 
 #include <yt/yt/library/monitoring/http_integration.h>
 #include <yt/yt/library/monitoring/monitoring_manager.h>
@@ -1399,8 +1399,11 @@ private:
         std::optional<i64> netRxLimit)
     {
         {
-            auto throttlerConfig = New<TFairThrottlerConfig>();
+            auto throttlerConfig = CloneYsonStruct(Config_->InThrottler);
             throttlerConfig->TotalLimit = GetNetworkThrottlerLimit(newConfig, netRxLimit);
+            if (!newConfig->EnableNetworkThrottlerIpc) {
+                throttlerConfig->IpcPath.reset();
+            }
 
             THashMap<std::string, TFairThrottlerBucketConfigPtr> inBucketsConfig;
             for (const auto& bucket : EnabledInThrottlers_) {
@@ -1412,8 +1415,11 @@ private:
             InThrottler_->Reconfigure(throttlerConfig, inBucketsConfig);
         }
         {
-            auto throttlerConfig = New<TFairThrottlerConfig>();
+            auto throttlerConfig = CloneYsonStruct(Config_->OutThrottler);
             throttlerConfig->TotalLimit = GetNetworkThrottlerLimit(newConfig, netTxLimit);
+            if (!newConfig->EnableNetworkThrottlerIpc) {
+                throttlerConfig->IpcPath.reset();
+            }
             THashMap<std::string, TFairThrottlerBucketConfigPtr> outBucketsConfig;
             for (const auto& bucket : EnabledOutThrottlers_) {
                 outBucketsConfig[bucket] = Config_->OutThrottlers[bucket];

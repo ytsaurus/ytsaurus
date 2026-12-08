@@ -50,20 +50,24 @@ TReplicationPolicy& TReplicationPolicy::operator|=(TReplicationPolicy rhs)
 void TReplicationPolicy::RegisterMetadata(auto&& registrar)
 {
     // NB: Bit fields cannot be bound by reference.
-    registrar.template PropertyField<1,
+    registrar.PropertyField(
+        /*tag*/ 1,
+        "ReplicationFactor_",
         [] (const TThis* this_) -> ui8 {
             return this_->ReplicationFactor_;
         },
         [] (TThis* this_, ui8 replicationFactor) {
             this_->ReplicationFactor_ = replicationFactor;
-        }>("ReplicationFactor_")();
-    registrar.template PropertyField<2,
+        })();
+    registrar.PropertyField(
+        /*tag*/ 2,
+        "DataPartsOnly_",
         [] (const TThis* this_) -> bool {
             return this_->DataPartsOnly_;
         },
         [] (TThis* this_, bool dataPartsOnly) {
             this_->DataPartsOnly_ = dataPartsOnly;
-        }>("DataPartsOnly_")();
+        })();
 }
 
 PHOENIX_DEFINE_TYPE(TReplicationPolicy);
@@ -696,71 +700,30 @@ void TChunkRequisitionRegistry::Clear()
 
 void TChunkRequisitionRegistry::EnsureBuiltinRequisitionsInitialized(
     TTestingTag,
-    NSecurityServer::TAccount* chunkWiseAccountingMigrationAccount)
+    NSecurityServer::TAccount* /*chunkWiseAccountingMigrationAccount*/)
 {
-    DoEnsureBuiltinRequisitionsInitialized(
-        chunkWiseAccountingMigrationAccount,
-        /*objectManager*/ nullptr);
+    DoEnsureBuiltinRequisitionsInitialized(/*objectManager*/ nullptr);
 }
 
 void TChunkRequisitionRegistry::EnsureBuiltinRequisitionsInitialized(
-    NSecurityServer::TAccount* chunkWiseAccountingMigrationAccount,
     const NObjectServer::IObjectManagerPtr& objectManager)
 {
     YT_VERIFY(objectManager);
 
-    DoEnsureBuiltinRequisitionsInitialized(
-        chunkWiseAccountingMigrationAccount,
-        objectManager);
+    DoEnsureBuiltinRequisitionsInitialized(objectManager);
 }
 
 void TChunkRequisitionRegistry::DoEnsureBuiltinRequisitionsInitialized(
-    NSecurityServer::TAccount* chunkWiseAccountingMigrationAccount,
     const NObjectServer::IObjectManagerPtr& objectManager)
 {
     if (IndexToItem_.contains(EmptyChunkRequisitionIndex)) {
-        YT_VERIFY(IndexToItem_.contains(MigrationChunkRequisitionIndex));
-        YT_VERIFY(IndexToItem_.contains(MigrationRF2ChunkRequisitionIndex));
-        YT_VERIFY(IndexToItem_.contains(MigrationErasureChunkRequisitionIndex));
-
         return;
     }
 
     YT_VERIFY(Insert(TChunkRequisition(), objectManager) == EmptyChunkRequisitionIndex);
 
-    // When migrating to chunk-wise accounting, assume all chunks belong to a
-    // special migration account.
-    TChunkRequisition defaultRequisition(
-        chunkWiseAccountingMigrationAccount,
-        DefaultStoreMediumIndex,
-        TReplicationPolicy(NChunkClient::DefaultReplicationFactor, false /*dataPartsOnly*/),
-        true /*committed*/);
-    YT_VERIFY(Insert(defaultRequisition, objectManager) == MigrationChunkRequisitionIndex);
-
-    TChunkRequisition rf2Requisition(
-        chunkWiseAccountingMigrationAccount,
-        DefaultStoreMediumIndex,
-        TReplicationPolicy(2 /*replicationFactor*/, false /*dataPartsOnly*/),
-        true /*committed*/);
-    YT_VERIFY(Insert(rf2Requisition, objectManager) == MigrationRF2ChunkRequisitionIndex);
-
-    TChunkRequisition defaultErasureRequisition(
-        chunkWiseAccountingMigrationAccount,
-        DefaultStoreMediumIndex,
-        TReplicationPolicy(1 /*replicationFactor*/, false /*dataPartsOnly*/),
-        true /*committed*/);
-    YT_VERIFY(Insert(defaultErasureRequisition, objectManager) == MigrationErasureChunkRequisitionIndex);
-
-    FakeRefBuiltinRequisitions();
-}
-
-void TChunkRequisitionRegistry::FakeRefBuiltinRequisitions()
-{
-    // Fake reference - always keep builtin requisitions.
+    // Artificial reference - always keep builtin requisitions.
     Ref(EmptyChunkRequisitionIndex);
-    Ref(MigrationChunkRequisitionIndex);
-    Ref(MigrationRF2ChunkRequisitionIndex);
-    Ref(MigrationErasureChunkRequisitionIndex);
 }
 
 void TChunkRequisitionRegistry::RegisterMetadata(auto&& registrar)
@@ -768,31 +731,42 @@ void TChunkRequisitionRegistry::RegisterMetadata(auto&& registrar)
     using TSortedIndexItem = std::pair<TChunkRequisitionIndex, TIndexedItem>;
 
     // NB: Ref counts are persisted as part of indexed items; the reverse index is restored on load.
-    registrar.template VirtualField<1>("IndexToItem_", [] (TThis* this_, auto& context) {
-        auto sortedIndex = NYT::Load<std::vector<TSortedIndexItem>>(context);
+    registrar.VirtualField(
+        /*tag*/ 1,
+        "IndexToItem_",
+        [] (TThis* this_, auto& context) {
+            auto sortedIndex = NYT::Load<std::vector<TSortedIndexItem>>(context);
 
-        this_->IndexToItem_.reserve(sortedIndex.size());
-        this_->RequisitionToIndex_.reserve(sortedIndex.size());
+            this_->IndexToItem_.reserve(sortedIndex.size());
+            this_->RequisitionToIndex_.reserve(sortedIndex.size());
 
-        for (const auto& [requisitionIndex, indexedItem] : sortedIndex) {
-            this_->IndexToItem_.emplace(requisitionIndex, indexedItem);
-            this_->RequisitionToIndex_.emplace(indexedItem.Requisition, requisitionIndex);
-        }
+            auto version = context.GetVersion();
+            for (const auto& [requisitionIndex, indexedItem] : sortedIndex) {
+                // COMPAT(theevilbird)
+                if ((version < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount ||
+                    (NCellMaster::EMasterReign::Start_27_1 <= version && version < NCellMaster::EMasterReign::RemoveChunkWiseAccountingMigrationAccount_27_1)) &&
+                    MigrationChunkRequisitionIndex <= requisitionIndex && requisitionIndex <= MigrationErasureChunkRequisitionIndex)
+                {
+                    YT_VERIFY(indexedItem.RefCount == 1);
+                    continue;
+                }
 
-        YT_VERIFY(this_->IndexToItem_.contains(EmptyChunkRequisitionIndex));
-        YT_VERIFY(this_->IndexToItem_.contains(MigrationChunkRequisitionIndex));
-        YT_VERIFY(this_->IndexToItem_.contains(MigrationRF2ChunkRequisitionIndex));
-        YT_VERIFY(this_->IndexToItem_.contains(MigrationErasureChunkRequisitionIndex));
-    }, [] (const TThis* this_, auto& context) {
-        std::vector<TSortedIndexItem> sortedIndex(this_->IndexToItem_.begin(), this_->IndexToItem_.end());
-        std::sort(
-            sortedIndex.begin(),
-            sortedIndex.end(),
-            [] (const TSortedIndexItem& lhs, const TSortedIndexItem& rhs) {
-                return lhs.first < rhs.first;
-            });
-        NYT::Save(context, sortedIndex);
-    })();
+                this_->IndexToItem_.emplace(requisitionIndex, indexedItem);
+                this_->RequisitionToIndex_.emplace(indexedItem.Requisition, requisitionIndex);
+            }
+
+            YT_VERIFY(this_->IndexToItem_.contains(EmptyChunkRequisitionIndex));
+        },
+        [] (const TThis* this_, auto& context) {
+            std::vector<TSortedIndexItem> sortedIndex(this_->IndexToItem_.begin(), this_->IndexToItem_.end());
+            std::sort(
+                sortedIndex.begin(),
+                sortedIndex.end(),
+                [] (const TSortedIndexItem& lhs, const TSortedIndexItem& rhs) {
+                    return lhs.first < rhs.first;
+                });
+            NYT::Save(context, sortedIndex);
+        })();
 
     PHOENIX_REGISTER_FIELD(2, NextIndex_);
 

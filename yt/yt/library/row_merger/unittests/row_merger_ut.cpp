@@ -2827,6 +2827,70 @@ TEST_P(TVersionedRowMergerTest, WatermarkFullClear)
     EXPECT_FALSE(merger->BuildMergedRow());
 }
 
+TEST_P(TVersionedRowMergerTest, WatermarkAndMinDataVersions)
+{
+    auto retentionConfig = GetRetentionConfig();
+    retentionConfig->MinDataTtl = TDuration::Zero();
+    retentionConfig->MaxDataTtl = TDuration::Max();
+    retentionConfig->MinDataVersions = 10;
+    retentionConfig->MaxDataVersions = 1;
+
+    // Row affected by the watermark: versions marked by it (`n = 0`) lose
+    // MinDataVersions protection and are removed, only versions above the watermark survive.
+    {
+        auto merger = GetTypicalMerger(
+            GetParam() == ERowMergerType::Legacy ? ERowMergerType::Watermark : ERowMergerType::New,
+            retentionConfig,
+            /*currentTimestamp*/ 1000_ts,
+            /*majorTimestamp*/ 900_ts,
+            GetAggregateSumSchema(),
+            TColumnFilter(),
+            false,
+            false,
+            CreateBackgroundDeletePredicateRuntimeData("n = 0"));
+
+        merger->AddPartialRow(BuildVersionedRow(
+            "<id=0> 0",
+            "<id=3;ts=100;aggregate=true> 30; "
+            "<id=3;ts=200;aggregate=true> -20; "
+            "<id=3;ts=300;aggregate=true> -10; "));
+
+        EXPECT_FALSE(merger->BuildMergedRow());
+    }
+
+    // Row unaffected by the watermark: all its versions survive MinDataVersions protection.
+    {
+        auto merger = GetTypicalMerger(
+            GetParam() == ERowMergerType::Legacy ? ERowMergerType::Watermark : ERowMergerType::New,
+            retentionConfig,
+            /*currentTimestamp*/ 1000_ts,
+            /*majorTimestamp*/ 900_ts,
+            GetAggregateSumSchema(),
+            TColumnFilter(),
+            false,
+            false,
+            CreateBackgroundDeletePredicateRuntimeData("n = 0"));
+
+        auto row = BuildVersionedRow(
+            "<id=0> 0",
+            "<id=3;ts=100;aggregate=true> 30; "
+            "<id=3;ts=200;aggregate=true> 20");
+        merger->AddPartialRow(row);
+
+        // New versioned row merger compacts aggregate versions below the major
+        // timestamp into a single state; the data itself must be preserved.
+        auto expectedRow = GetParam() == ERowMergerType::Legacy
+            ? row
+            : BuildVersionedRow(
+                "<id=0> 0",
+                "<id=3;ts=200;aggregate=true> 50");
+
+        EXPECT_EQ(
+            TIdentityComparableVersionedRow{expectedRow},
+            TIdentityComparableVersionedRow{merger->BuildMergedRow()});
+    }
+}
+
 TEST_P(TVersionedRowMergerTest, WatermarkBlocksMaxDataTtlRemoval)
 {
     auto config = GetRetentionConfig();
@@ -3096,6 +3160,53 @@ TEST_P(TVersionedRowMergerTest, WatermarkEvaluatedOnAggrColumn)
         "<id=3;ts=300;aggregate=true> -10;"));
 
     EXPECT_FALSE(static_cast<bool>(merger->BuildMergedRow()));
+}
+
+TEST_P(TVersionedRowMergerTest, WatermarkDeleteTimestampAboveMajor)
+{
+    auto watermarkDataConfig = TWatermarkRuntimeDataConfig();
+    watermarkDataConfig.ColumnName = "watermark";
+    watermarkDataConfig.Watermark = 10;
+    watermarkDataConfig.ComparisonOperator = EWatermarkComparisonOperator::Less;
+
+    auto retentionConfig = GetRetentionConfig();
+    retentionConfig->MinDataTtl = TDuration::Zero();
+    retentionConfig->MaxDataTtl = TDuration::Max();
+    retentionConfig->MinDataVersions = 0;
+    retentionConfig->MaxDataVersions = 1;
+
+    auto merger = GetTypicalMerger(
+        GetParam() == ERowMergerType::Legacy ? ERowMergerType::Watermark : ERowMergerType::New,
+        retentionConfig,
+        1000_ts,
+        100_ts,
+        GetTypicalWatermarkSchema(),
+        TColumnFilter(),
+        false,
+        false,
+        CreateWatermarkRuntimeData(watermarkDataConfig));
+
+    auto row = BuildVersionedRow(
+        "<id=0> 0",
+        "<id=1;ts=60> 5u; <id=1;ts=150> 20u; <id=1;ts=250> 30u;"
+        "<id=2;ts=70> 1; <id=2;ts=300> 2",
+        {50_ts, 200_ts});
+    merger->AddPartialRow(row);
+
+    auto expectedRow = GetParam() == ERowMergerType::Legacy
+        ? BuildVersionedRow(
+            "<id=0> 0",
+            "<id=1;ts=250> 30u; <id=1;ts=150> 20u;"
+            "<id=2;ts=300> 2; <id=2;ts=70> 1",
+            {200_ts})
+        : BuildVersionedRow(
+            "<id=0> 0",
+            "<id=1;ts=250> 30u; <id=2;ts=300> 2",
+            {200_ts});
+
+    EXPECT_EQ(
+        TIdentityComparableVersionedRow{expectedRow},
+        TIdentityComparableVersionedRow{merger->BuildMergedRow()});
 }
 
 INSTANTIATE_TEST_SUITE_P(

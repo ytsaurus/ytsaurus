@@ -2,6 +2,7 @@ import copy
 import json
 import logging
 import time
+from pathlib import Path
 
 import pytest
 import yatest
@@ -9,6 +10,7 @@ import yatest
 from yt.yt.flow.library.python.integration_test_base.yt_flow_base import FlowTestBase
 from yt.yt.flow.library.python.integration_test_base.helpers import get_yson_config
 
+from yt import yson
 from yt.common import wait
 
 from .yt_sync import run_yt_sync, INPUT_QUEUE_SCHEMA
@@ -60,10 +62,14 @@ class TestTableInjectorBase(FlowTestBase):
             vital=True,
         )
 
-    def prepare_pipeline_config(self, select_limit: int, finite: bool = True, use_compact_input_messages=None):
+    def prepare_pipeline_config(
+        self, select_limit: int, finite: bool = True, use_compact_input_messages=None, window_watermarks=False
+    ):
         pipeline_config = get_yson_config(PIPELINE_CONFIG_PATH)
 
         pipeline_config["dynamic_spec"]["computations"]["First"]["max_rows_per_batch"] = select_limit
+        if window_watermarks:
+            pipeline_config["spec"]["experimental_progress_mode"] = "inflight_windows"
 
         pipeline_config["spec"]["computations"]["First"]["source_streams"]["queue"]["parameters"].update(
             {
@@ -91,15 +97,18 @@ class TestTableInjectorBase(FlowTestBase):
 class TestTableInjector(TestTableInjectorBase):
     @pytest.mark.authors(["gryzlov-ad"])
     @pytest.mark.parametrize(
-        ("fresh_queue",),
+        ("fresh_queue", "window_watermarks"),
         [
-            pytest.param(True, id="fresh_queue"),
-            pytest.param(False, id="old_queue"),
+            pytest.param(True, False, id="fresh_queue"),
+            pytest.param(False, False, id="old_queue"),
+            pytest.param(True, True, id="fresh_queue_windows"),
         ],
     )
-    def test_simple(self, fresh_queue):
+    def test_simple(self, fresh_queue, window_watermarks):
         # This test inspects the "input_messages" table key column, so it needs the full table.
-        pipeline_config_path = self.prepare_pipeline_config(select_limit=5, use_compact_input_messages=False)
+        pipeline_config_path = self.prepare_pipeline_config(
+            select_limit=5, use_compact_input_messages=False, window_watermarks=window_watermarks
+        )
 
         data = [{"data": f"hello_{str(i) * (i + 1)}"} for i in range(10)]
 
@@ -199,10 +208,19 @@ class TestTableInjector(TestTableInjectorBase):
 
     @pytest.mark.authors(["gryzlov-ad"])
     def test_worker_dies(self):
-        pipeline_config_path = self.prepare_pipeline_config(select_limit=42, finite=False)
+        self._worker_dies(window_watermarks=False)
+
+    @pytest.mark.authors(["mikari"])
+    def test_worker_dies_with_window_progress(self):
+        self._worker_dies(window_watermarks=True)
+
+    def _worker_dies(self, window_watermarks):
+        pipeline_config_path = self.prepare_pipeline_config(
+            select_limit=42, finite=False, window_watermarks=window_watermarks
+        )
 
         data = [{"data": f"hello_{i}"} for i in range(1000)]
-        self.client.insert_rows(self.input_queue_path, data)
+        self.client.insert_rows(self.input_queue_path, data[:500])
 
         with self.start_flow_process_federation(
             node_config=get_yson_config(NODE_CONFIG_PATH),
@@ -215,7 +233,9 @@ class TestTableInjector(TestTableInjectorBase):
 
             federation.workers[0].stop()
 
-            wait(lambda: len(list(self.client.select_rows(expr))) == 1000, timeout=120)
+            self.client.insert_rows(self.input_queue_path, data[500:])
+            wait(lambda: len(list(self.client.select_rows(expr))) >= len(data), timeout=120)
+            assert sorted(row["data"] for row in self.client.select_rows(expr)) == sorted(row["data"] for row in data)
 
             wait(lambda: len(list(self.client.select_rows(f"data from [{self.pipeline_path}/controller_logs]"))) > 0)
 
@@ -278,13 +298,23 @@ class TestTableInjector(TestTableInjectorBase):
 
     @pytest.mark.authors(["gryzlov-ad"])
     def test_start_stop_pipeline(self):
+        self._start_stop_pipeline(window_watermarks=False)
+
+    @pytest.mark.authors(["mikari"])
+    def test_start_stop_pipeline_with_window_progress(self):
+        self._start_stop_pipeline(window_watermarks=True)
+
+    def _start_stop_pipeline(self, window_watermarks):
+        table = self._prepare_input_messages_for_compaction()
         with self.start_flow_process_federation(
             node_config=get_yson_config(NODE_CONFIG_PATH),
             run_pipeline=False,
         ):
             # This test compacts and inspects the "input_messages" table, so it needs the full table.
             pipeline_config = get_yson_config(
-                self.prepare_pipeline_config(select_limit=5, finite=False, use_compact_input_messages=False)
+                self.prepare_pipeline_config(
+                    select_limit=5, finite=False, use_compact_input_messages=False, window_watermarks=window_watermarks
+                )
             )
             last_version = 0
             for spec_type in ["spec", "dynamic_spec"]:
@@ -329,26 +359,209 @@ class TestTableInjector(TestTableInjectorBase):
             self.client.stop_pipeline(self.pipeline_path)
             wait(lambda: self.client.get_pipeline_state(self.pipeline_path) == "stopped", timeout=_WAIT_TIMEOUT)
 
-            input_messages_table_path = f"{self.pipeline_path}/input_messages"
-            self.client.set(f"{input_messages_table_path}/@mount_config/max_data_ttl", 0)
-            self.client.remount_table(input_messages_table_path)
-            # Flush: freeze + unfreeze
-            self.client.freeze_table(input_messages_table_path, sync=True)
-            self.client.unfreeze_table(input_messages_table_path, sync=True)
-            # Compact: unmount, force compaction, remount
-            chunk_ids = set(self.client.get(f"{input_messages_table_path}/@chunk_ids"))
-            self.client.set(f"{input_messages_table_path}/@forced_compaction_revision", 1)
-            self.client.unmount_table(input_messages_table_path, sync=True)
-            self.client.mount_table(input_messages_table_path, sync=True)
-            wait(
-                lambda: len(chunk_ids.intersection(set(self.client.get(f"{input_messages_table_path}/@chunk_ids"))))
-                == 0
+            if window_watermarks:
+                attribute = f"{table}/@custom_runtime_data/watermark"
+                wait(lambda: self.client.exists(attribute) and self.client.get(attribute)["watermark"] > 0)
+
+        # The controller has stopped publishing, so all three probes use the same GC frontier.
+        expected = []
+        probes = []
+        if window_watermarks:
+            rule = self.client.get(attribute)
+            assert rule["comparison_operator"] == "less"
+            assert rule["column_name"] == "system_timestamp"
+            frontier = int(rule["watermark"])
+            probes = [
+                {
+                    "computation_id": "Second",
+                    "key": [0],
+                    "message_id": f"gc_probe_{offset}",
+                    "system_timestamp": yson.YsonUint64(frontier + offset),
+                }
+                for offset in (-1, 0, 1)
+            ]
+            self.client.insert_rows(table, probes)
+            rows = list(self.client.select_rows(f"message_id, system_timestamp from [{table}]"))
+            expected = sorted(row["message_id"] for row in rows if row["system_timestamp"] >= frontier)
+
+        flushed_ids = self._compact_input_messages(table)
+        assert flushed_ids
+        assert {row["message_id"] for row in probes} <= flushed_ids
+        rows = self.client.select_rows(f"message_id from [{table}] order by message_id limit 100")
+        assert [row["message_id"] for row in rows] == expected
+
+    def _prepare_input_messages_for_compaction(self):
+        table = f"{self.pipeline_path}/input_messages"
+        # Keep the below-watermark markers until the test requests compaction.
+        self.client.unmount_table(table, sync=True)
+        self.client.set(f"{table}/@mount_config/enable_compaction_and_partitioning", False)
+        self.client.mount_table(table, sync=True)
+        return table
+
+    def _compact_input_messages(self, table):
+        # The flush merger applies TTL without the watermark. Enable zero TTL only after the markers are on disk.
+        self.client.unmount_table(table, sync=True)
+        chunks = set(self.client.get(f"{table}/@chunk_ids"))
+        assert chunks
+        flushed_ids = {row["message_id"] for row in self.client.read_table(table)}
+
+        self.client.set(f"{table}/@mount_config/max_data_ttl", 0)
+        self.client.set(f"{table}/@mount_config/enable_compaction_and_partitioning", True)
+        self.client.set(f"{table}/@forced_compaction_revision", 1)
+        self.client.mount_table(table, sync=True)
+        wait(lambda: chunks.isdisjoint(self.client.get(f"{table}/@chunk_ids")), timeout=_WAIT_TIMEOUT)
+        return flushed_ids
+
+    @pytest.mark.authors(["mikari"])
+    def test_replay_after_input_messages_compaction(self):
+        config = get_yson_config(
+            self.prepare_pipeline_config(
+                select_limit=1, finite=False, use_compact_input_messages=False, window_watermarks=True
             )
-            assert list(self.client.select_rows(f"* from [{input_messages_table_path}]")) == []
+        )
+        # The Swift source can advance its offset only after both Second and this sink acknowledge its output.
+        held_queue = self.work_yt_path + "/held_queue"
+        self.client.create("table", held_queue, attributes={"dynamic": True, "schema": INPUT_QUEUE_SCHEMA})
+        self.client.mount_table(held_queue, sync=True)
+        computations = config["spec"]["computations"]
+        sink = copy.deepcopy(computations["Second"]["sinks"]["queue"])
+        sink["input_stream_ids"] = ["first"]
+        sink["parameters"]["queue_path"] = f"<cluster=primary>{held_queue}"
+        computations["First"]["sinks"] = {"held_queue": sink}
+        config["dynamic_spec"]["computations"]["Second"]["parameters"]["desired_partition_count"] = 1
+        config_path = self.dump_config_to_log_dir(config, "replay_gc.yson")
+
+        table = self._prepare_input_messages_for_compaction()
+        watermark = f"{table}/@custom_runtime_data/watermark/watermark"
+
+        def markers():
+            query = f"message_id, system_timestamp from [{table}] where computation_id = 'Second'"
+            return list(self.client.select_rows(query))
+
+        def output(queue):
+            return sorted(row["data"] for row in self.client.select_rows(f"data from [{queue}]"))
+
+        def offsets():
+            return [row["offset"] for row in self.client.select_rows(f"[offset] from [{self.input_consumer_path}]")]
+
+        with self.start_flow_process_federation(
+            node_config=get_yson_config(NODE_CONFIG_PATH),
+            workers_count=1,
+            pipeline_binary_args={"--config": config_path},
+        ) as federation:
+            self.client.insert_rows(self.input_queue_path, [{"data": "before"}])
+            wait(lambda: offsets() == [1], timeout=_WAIT_TIMEOUT)
+            wait(lambda: output(self.output_queue_path) == ["before"], timeout=_WAIT_TIMEOUT)
+            (retired,) = markers()
+            wait(
+                lambda: self.client.exists(watermark) and self.client.get(watermark) > retired["system_timestamp"],
+                timeout=_WAIT_TIMEOUT,
+            )
+
+            self.client.unmount_table(held_queue, sync=True)
+            self.client.insert_rows(self.input_queue_path, [{"data": "pending"}])
+            expected = ["before", "pending"]
+            wait(lambda: output(self.output_queue_path) == expected, timeout=_WAIT_TIMEOUT)
+            (pending,) = [row for row in markers() if row["message_id"] != retired["message_id"]]
+            wait(lambda: self.client.get(watermark) >= pending["system_timestamp"], timeout=_WAIT_TIMEOUT)
+
+            flushed_ids = self._compact_input_messages(table)
+            assert {retired["message_id"], pending["message_id"]} <= flushed_ids
+            assert self.client.get(f"{table}/@chunk_ids")
+            assert markers() == [pending]
+            assert self.client.get(watermark) == pending["system_timestamp"]
+            assert offsets() == [1]
+
+            old_job = self._get_any_partition("Second")["current_job_id"]
+            federation.workers[0].restart()
+
+            def replay_used_marker():
+                job = self._get_any_partition("Second").get("current_job_id")
+                if not job or job == old_job:
+                    return False
+                # The new job must recognize this message by its durable marker.
+                with (Path(self.path_to_flow_logs) / "Worker_0_Stderr.log").open("rb") as log:
+                    return any(
+                        b"filtered by InputMessages" in line
+                        and pending["message_id"].encode() in line
+                        and job.encode() in line
+                        for line in log
+                    )
+
+            wait(replay_used_marker, timeout=_WAIT_TIMEOUT, ignore_exceptions=True)
+            assert offsets() == [1]
+            self.client.mount_table(held_queue, sync=True)
+            wait(lambda: offsets() == [2], timeout=_WAIT_TIMEOUT)
+            self.client.stop_pipeline(self.pipeline_path)
+            self.wait_pipeline_state("stopped", timeout=_WAIT_TIMEOUT)
+            assert output(self.output_queue_path) == expected
+            assert output(held_queue) == expected
+
+    @pytest.mark.authors(["mikari"])
+    def test_publishes_commit_window_watermark(self):
+        config = get_yson_config(self.prepare_pipeline_config(select_limit=5, finite=False, window_watermarks=True))
+        spec = config["spec"]
+        spec["streams"]["forwarded"] = copy.deepcopy(spec["streams"]["first"])
+        spec["computations"]["Forward"] = {
+            "computation_class_name": "NYT::NFlow::TSwiftPassthroughComputation",
+            "group_by_schema": spec["computations"]["Second"]["group_by_schema"],
+            "input_stream_ids": ["first"],
+            "output_stream_ids": ["forwarded"],
+        }
+        spec["computations"]["Second"]["input_stream_ids"] = ["forwarded"]
+        config["dynamic_spec"]["computations"]["Forward"] = {
+            "batch_duration": 3000,
+            "parameters": {"desired_partition_count": 1},
+        }
+        config = self.dump_config_to_log_dir(config, "window_progress.yson")
+        with self.start_flow_process_federation(
+            node_config=get_yson_config(NODE_CONFIG_PATH),
+            pipeline_binary_args={"--config": config},
+        ) as federation:
+            row = {"data": "commit window"}
+            self.client.insert_rows(self.input_queue_path, [row])
+            wait(
+                lambda: list(self.client.select_rows(f"data from [{self.output_queue_path}] limit 2")) == [row],
+                timeout=_WAIT_TIMEOUT,
+            )
+
+            def output_watermark_published():
+                state = self.client.get_flow_view(self.pipeline_path, view_path="/state", cache=False)
+                output = state.get("progress", {}).get("streams", {}).get("output", {})
+                progress = output.get("progress", {})
+                streams = state.get("progress", {}).get("streams", {})
+                upstream = streams.get("first", {}).get("progress", {})
+                forwarded = streams.get("forwarded", {}).get("progress", {})
+                return 0 < progress.get("event_watermark", 0) <= output.get("time", 0) >> 30 and 0 < forwarded.get(
+                    "system_watermark", 0
+                ) <= upstream.get("system_watermark", 0)
+
+            wait(output_watermark_published, timeout=_WAIT_TIMEOUT)
+
+            def event_watermark():
+                return self.client.get_flow_view(
+                    self.pipeline_path, view_path="/state/progress/streams/output/progress/event_watermark", cache=False
+                )
+
+            before_restart = event_watermark()
+            federation.controllers[0].restart()
+            self.client.insert_rows(self.input_queue_path, [{"data": "after controller restart"}])
+            wait(lambda: event_watermark() > before_restart, timeout=_WAIT_TIMEOUT, ignore_exceptions=True)
+            self.client.stop_pipeline(self.pipeline_path)
+            wait(lambda: self.client.get_pipeline_state(self.pipeline_path) == "stopped", timeout=_WAIT_TIMEOUT)
+            self.client.start_pipeline(self.pipeline_path)
+            self.client.insert_rows(self.input_queue_path, [{"data": "after restart"}])
+            wait(
+                lambda: list(self.client.select_rows(f"data from [{self.output_queue_path}] order by data limit 4"))
+                == [{"data": "after controller restart"}, {"data": "after restart"}, row],
+                timeout=_WAIT_TIMEOUT,
+            )
+            wait(output_watermark_published, timeout=_WAIT_TIMEOUT)
 
     @pytest.mark.authors(["pechatnov"])
-    def test_watermark_advancing_when_source_is_unavailable(self):
-        pipeline_config_path = self.prepare_pipeline_config(select_limit=5)
+    @pytest.mark.parametrize("window_watermarks", [False, True])
+    def test_watermark_advancing_when_source_is_unavailable(self, window_watermarks):
+        pipeline_config_path = self.prepare_pipeline_config(select_limit=5, window_watermarks=window_watermarks)
 
         with self.start_flow_process_federation(
             node_config=get_yson_config(NODE_CONFIG_PATH),

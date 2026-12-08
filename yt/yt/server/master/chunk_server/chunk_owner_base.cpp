@@ -78,21 +78,25 @@ void TChunkOwnerBase::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(6, SnapshotStatistics_);
 
     // NB: Delta statistics are only persisted for branched nodes.
-    registrar.template VirtualField<7>("DeltaStatistics_", [] (TThis* this_, auto& context) {
-        if (!this_->IsTrunk()) {
-            NYT::Load(context, *this_->MutableDeltaStatistics());
-        }
-    }, [] (const TThis* this_, auto& context) {
-        if (!this_->IsTrunk()) {
-            NYT::Save(context, this_->DeltaStatistics());
-        } else {
-            YT_TLOG_ALERT_IF(
-                this_->DeltaStatistics() != TChunkOwnerDataStatistics(),
-                "Trunk node has non empty delta statistics, which will be lost during snapshot save")
-                .With("ChunkOwnerNodeId", this_->GetVersionedId())
-                .With("DeltaStatistics", this_->DeltaStatistics());
-        }
-    })();
+    registrar.VirtualField(
+        /*tag*/ 7,
+        "DeltaStatistics_",
+        [] (TThis* this_, auto& context) {
+            if (!this_->IsTrunk()) {
+                NYT::Load(context, *this_->MutableDeltaStatistics());
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            if (!this_->IsTrunk()) {
+                NYT::Save(context, this_->DeltaStatistics());
+            } else {
+                YT_TLOG_ALERT_IF(
+                    this_->DeltaStatistics() != TChunkOwnerDataStatistics(),
+                    "Trunk node has non empty delta statistics, which will be lost during snapshot save")
+                    .With("ChunkOwnerNodeId", this_->GetVersionedId())
+                    .With("DeltaStatistics", this_->DeltaStatistics());
+            }
+        })();
 
     PHOENIX_REGISTER_FIELD(8, CompressionCodec_);
     PHOENIX_REGISTER_FIELD(9, ErasureCodec_);
@@ -102,30 +106,34 @@ void TChunkOwnerBase::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(13, ChunkMergerMode_);
     PHOENIX_REGISTER_FIELD(14, EnableSkynetSharing_);
 
-    registrar.template VirtualField<15>("ChunkMergerInfo_", [] (TThis* this_, auto& context) {
-        if (context.GetVersion() >= EMasterReign::ChunkMergerInfo) {
-            if (NYT::Load<bool>(context)) {
-                NYT::Load(context, *this_->MutableChunkMergerInfo());
+    registrar.VirtualField(
+        /*tag*/ 15,
+        "ChunkMergerInfo_",
+        [] (TThis* this_, auto& context) {
+            if (context.GetVersion() >= EMasterReign::ChunkMergerInfo) {
+                if (NYT::Load<bool>(context)) {
+                    NYT::Load(context, *this_->MutableChunkMergerInfo());
+                }
+            } else {
+                // COMPAT(aleksandra-zh).
+                auto updatedSinceLastMerge = NYT::Load<bool>(context);
+                TChunkMergerTraversalInfo traversalInfo;
+                NYT::Load(context, traversalInfo);
+                if (updatedSinceLastMerge || traversalInfo.ChunkCount > 0) {
+                    auto* info = this_->MutableChunkMergerInfo();
+                    info->UpdatedSinceLastMerge = updatedSinceLastMerge;
+                    info->TraversalInfo = traversalInfo;
+                }
             }
-        } else {
-            // COMPAT(aleksandra-zh).
-            auto updatedSinceLastMerge = NYT::Load<bool>(context);
-            TChunkMergerTraversalInfo traversalInfo;
-            NYT::Load(context, traversalInfo);
-            if (updatedSinceLastMerge || traversalInfo.ChunkCount > 0) {
-                auto* info = this_->MutableChunkMergerInfo();
-                info->UpdatedSinceLastMerge = updatedSinceLastMerge;
-                info->TraversalInfo = traversalInfo;
+        },
+        [] (const TThis* this_, auto& context) {
+            if (this_->ChunkMergerInfo_) {
+                NYT::Save(context, true);
+                NYT::Save(context, *this_->ChunkMergerInfo_);
+            } else {
+                NYT::Save(context, false);
             }
-        }
-    }, [] (const TThis* this_, auto& context) {
-        if (this_->ChunkMergerInfo_) {
-            NYT::Save(context, true);
-            NYT::Save(context, *this_->ChunkMergerInfo_);
-        } else {
-            NYT::Save(context, false);
-        }
-    })();
+        })();
 
     PHOENIX_REGISTER_FIELD(16, HunkReplication_);
     PHOENIX_REGISTER_FIELD(17, HunkPrimaryMediumIndex_);

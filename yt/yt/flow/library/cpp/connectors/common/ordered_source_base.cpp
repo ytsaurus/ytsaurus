@@ -258,8 +258,8 @@ TOrderedSourceBase::TOrderedSourceBase(
     , NextReadOffset_(MakeKey())
     , CommittedOffsetExclusive_(MakeKey())
     , Profiler_(GetContext()->Profiler)
-    , PersistedCountCounter_(Profiler_.Counter("/persisted_count"))
-    , PersistedBytesCounter_(Profiler_.Counter("/persisted_bytes"))
+    , PersistedCountCounter_(Profiler_.WithMemOnly().Counter("/persisted_count"))
+    , PersistedBytesCounter_(Profiler_.WithMemOnly().Counter("/persisted_bytes"))
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
     YT_VERIFY(GetContext()->SerializedInvoker->IsSerialized());
@@ -736,7 +736,7 @@ void TOrderedSourceBase::EnableStableReadGroups()
         className);
 
     StableReadGroups_ = true;
-    ReplayPartialReturnsCounter_ = GetProfiler().Counter("/stable_batch/replay_partial_returns");
+    ReplayPartialReturnsCounter_ = GetProfiler().WithMemOnly().Counter("/stable_batch/replay_partial_returns");
 }
 
 TFuture<std::optional<TOffset>> TOrderedSourceBase::DoFetchTrimmedOffset()
@@ -1047,7 +1047,7 @@ bool TOrderedSourceBase::IsFinite()
     return GetParameters()->Finite;
 }
 
-void TOrderedSourceBase::UpdateUnavailability()
+void TOrderedSourceBase::ObserveUnavailability(TInstant* lastUnavailableInstant, TDuration* observedDuration) const
 {
     NConcurrency::TForbidContextSwitchGuard contextSwitchGuard;
     YT_VERIFY(GetCurrentInvoker() == GetContext()->SerializedInvoker);
@@ -1077,23 +1077,23 @@ void TOrderedSourceBase::UpdateUnavailability()
     }
 
     if (brokenSince == TInstant::Max()) {
-        State_->ObservedUnavailableDuration = TDuration::Zero();
-        State_->LastUnavailableInstant = TInstant::Zero();
+        *observedDuration = TDuration::Zero();
+        *lastUnavailableInstant = TInstant::Zero();
         return;
     }
 
     // Every state was OK at some point after the last failure we recorded, so that failure run has
     // ended and this is a new one. Restarts do not trip this: a fresh instance has never been OK.
-    if (lastOKTime > State_->LastUnavailableInstant) {
-        State_->ObservedUnavailableDuration = TDuration::Zero();
-        State_->LastUnavailableInstant = TInstant::Zero();
+    if (lastOKTime > *lastUnavailableInstant) {
+        *observedDuration = TDuration::Zero();
+        *lastUnavailableInstant = TInstant::Zero();
     }
 
     // Charging from the later of the two is what makes this observed time: a failure recorded before a
     // restart is carried over, but the gap in which no instance was watching is charged to nobody.
     const auto now = TInstant::Now();
-    State_->ObservedUnavailableDuration += now - std::max(State_->LastUnavailableInstant, brokenSince);
-    State_->LastUnavailableInstant = now;
+    *observedDuration += now - std::max(*lastUnavailableInstant, brokenSince);
+    *lastUnavailableInstant = now;
 }
 
 // Mutes the whole source subtree, so every leaf the connector reports through goes quiet at once. The
@@ -1105,7 +1105,8 @@ void TOrderedSourceBase::UpdateStatusProfilerMute()
 
 TInflightStreamTraverseDataPtr TOrderedSourceBase::BuildInflight()
 {
-    UpdateUnavailability();
+    auto& state = *State_;
+    ObserveUnavailability(&state.LastUnavailableInstant, &state.ObservedUnavailableDuration);
     FlushDelayedPartitionInfoUpdates();
 
     auto inflight = New<TInflightStreamTraverseData>();
@@ -1155,18 +1156,7 @@ TInflightStreamTraverseDataPtr TOrderedSourceBase::BuildInflight()
     inflight->InflightMetrics->ProcessedCountPerSec = PersistedCount_.GetDecayedRate();
     inflight->InflightMetrics->ProcessedBytesPerSec = PersistedBytes_.GetDecayedRate();
 
-    if (State_->LastUnavailableInstant) {
-        const auto threshold = GetDynamicParameters()->UnavailableThreshold;
-        const bool isStablyUnavailable = (State_->ObservedUnavailableDuration > threshold);
-        YT_TLOG_DEBUG("Source is unavailable right now")
-            .With("LastUnavailableInstant", State_->LastUnavailableInstant)
-            .With("UnavailableThreshold", threshold)
-            .With("ObservedUnavailableDuration", State_->ObservedUnavailableDuration)
-            .With("IsStablyUnavailable", isStablyUnavailable);
-        if (isStablyUnavailable) {
-            inflight->InflightMetrics->UnavailableTimestamp = TSystemTimestamp(State_->LastUnavailableInstant.Seconds());
-        }
-    }
+    inflight->InflightMetrics->UnavailableTimestamp = GetUnavailableTimestamp(State_->LastUnavailableInstant, State_->ObservedUnavailableDuration);
 
     YT_VERIFY(inflight->InflightMetrics->Count >= 0);
     AdjustInflight(inflight);
@@ -1174,6 +1164,34 @@ TInflightStreamTraverseDataPtr TOrderedSourceBase::BuildInflight()
         .With("Inflight", NYson::ConvertToYsonString(inflight, NYson::EYsonFormat::Text))
         .With("State", NYson::ConvertToYsonString(State_, NYson::EYsonFormat::Text));
     return inflight;
+}
+
+void TOrderedSourceBase::RefreshUnavailableTimestamp(std::optional<TSystemTimestamp>* timestamp)
+{
+    const auto& state = *State_;
+    auto lastUnavailableInstant = state.LastUnavailableInstant;
+    auto observedDuration = state.ObservedUnavailableDuration;
+    ObserveUnavailability(&lastUnavailableInstant, &observedDuration);
+    *timestamp = GetUnavailableTimestamp(lastUnavailableInstant, observedDuration);
+}
+
+std::optional<TSystemTimestamp> TOrderedSourceBase::GetUnavailableTimestamp(
+    TInstant lastUnavailableInstant,
+    TDuration observedDuration) const
+{
+    if (lastUnavailableInstant) {
+        const auto threshold = GetDynamicParameters()->UnavailableThreshold;
+        const bool isStablyUnavailable = (observedDuration > threshold);
+        YT_TLOG_DEBUG("Source is unavailable right now")
+            .With("LastUnavailableInstant", lastUnavailableInstant)
+            .With("UnavailableThreshold", threshold)
+            .With("ObservedUnavailableDuration", observedDuration)
+            .With("IsStablyUnavailable", isStablyUnavailable);
+        if (isStablyUnavailable) {
+            return TSystemTimestamp(lastUnavailableInstant.Seconds());
+        }
+    }
+    return std::nullopt;
 }
 
 void TOrderedSourceBase::AdjustInflight(const TInflightStreamTraverseDataPtr& /*inflight*/)

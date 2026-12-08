@@ -46,6 +46,29 @@ static const std::string InvalidCustomProfilingTag("invalid");
 
 ////////////////////////////////////////////////////////////////////////////////
 
+static void UpdateBelowStatusSinceTimestamps(
+    ESchedulableStatus status,
+    TInstant now,
+    std::optional<TInstant>* belowFairShareSince,
+    std::optional<TInstant>* belowPromisedGuaranteeShareSince)
+{
+    if (status == ESchedulableStatus::Normal) {
+        belowFairShareSince->reset();
+    } else if (!*belowFairShareSince) {
+        *belowFairShareSince = now;
+    }
+
+    if (status == ESchedulableStatus::BelowPromisedGuaranteeShare) {
+        if (!*belowPromisedGuaranteeShareSince) {
+            *belowPromisedGuaranteeShareSince = now;
+        }
+    } else {
+        belowPromisedGuaranteeShareSince->reset();
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TPersistentAttributes::ResetOnElementEnabled()
 {
     // NB: We don't want to reset all attributes.
@@ -294,6 +317,16 @@ i64 TPoolTreeElement::GetPendingAllocationCount() const
 
 ESchedulableStatus TPoolTreeElement::GetStatus() const
 {
+    return DoGetStatus(/*ignoreTolerance*/ false);
+}
+
+ESchedulableStatus TPoolTreeElement::GetStatusWithoutTolerance() const
+{
+    return DoGetStatus(/*ignoreTolerance*/ true);
+}
+
+ESchedulableStatus TPoolTreeElement::DoGetStatus(bool /*ignoreTolerance*/) const
+{
     return ESchedulableStatus::Normal;
 }
 
@@ -481,9 +514,25 @@ bool TPoolTreeElement::IsStrictlyDominatesNonBlocked(const TResourceVector& lhs,
 
 ESchedulableStatus TPoolTreeElement::GetStatusImpl(double tolerance) const
 {
+    auto usageShare = Attributes_.UsageShare + TResourceVector::ComputeAdaptiveEpsilon(TotalResourceLimits_);
+
     // Fair share may be slightly greater than demand share due to precision errors. See: YT-15359.
     auto adjustedFairShareBound = TResourceVector::Min(Attributes_.FairShare.Total * tolerance, Attributes_.DemandShare);
-    if (IsStrictlyDominatesNonBlocked(adjustedFairShareBound, Attributes_.UsageShare)) {
+
+    // NB: This check must never return Normal by itself: a zero promised guarantee fair share
+    // (element not covered by the promised guarantee computation) must fall through to the regular
+    // fair share check below. The clamp by the fair share keeps the invariant that
+    // BelowPromisedGuaranteeShare implies being below the fair share as well.
+    if (TreeConfig_->UseBelowPromisedGuaranteeShareStatus) {
+        auto adjustedPromisedGuaranteeBound = TResourceVector::Min(
+            TResourceVector::Min(Attributes_.PromisedGuaranteeFairShare.Total, Attributes_.FairShare.Total) * tolerance,
+            Attributes_.DemandShare);
+        if (IsStrictlyDominatesNonBlocked(adjustedPromisedGuaranteeBound, usageShare)) {
+            return ESchedulableStatus::BelowPromisedGuaranteeShare;
+        }
+    }
+
+    if (IsStrictlyDominatesNonBlocked(adjustedFairShareBound, usageShare)) {
         return ESchedulableStatus::BelowFairShare;
     }
 
@@ -497,25 +546,28 @@ void TPoolTreeElement::CheckForStarvationImpl(
 {
     YT_VERIFY(Mutable_);
 
+    UpdateBelowStatusSinceTimestamps(
+        GetStatusWithoutTolerance(),
+        now,
+        &PersistentAttributes_.BelowFairShareWithoutToleranceSince,
+        &PersistentAttributes_.BelowPromisedGuaranteeShareWithoutToleranceSince);
+
     auto status = GetStatus();
-    switch (status) {
-        case ESchedulableStatus::BelowFairShare:
-            if (!PersistentAttributes_.BelowFairShareSince) {
-                PersistentAttributes_.BelowFairShareSince = now;
-            } else if (EffectiveAggressiveStarvationEnabled_ && now > *PersistentAttributes_.BelowFairShareSince + fairShareAggressiveStarvationTimeout) {
-                SetStarvationStatus(EStarvationStatus::AggressivelyStarving, now);
-            } else if (now > *PersistentAttributes_.BelowFairShareSince + fairShareStarvationTimeout) {
-                SetStarvationStatus(EStarvationStatus::Starving, now);
-            }
-            break;
+    UpdateBelowStatusSinceTimestamps(
+        status,
+        now,
+        &PersistentAttributes_.BelowFairShareSince,
+        &PersistentAttributes_.BelowPromisedGuaranteeShareSince);
 
-        case ESchedulableStatus::Normal:
-            PersistentAttributes_.BelowFairShareSince = std::nullopt;
-            SetStarvationStatus(EStarvationStatus::NonStarving, now);
-            break;
+    if (status == ESchedulableStatus::Normal) {
+        SetStarvationStatus(EStarvationStatus::NonStarving, now);
+        return;
+    }
 
-        default:
-            YT_ABORT();
+    if (EffectiveAggressiveStarvationEnabled_ && now > *PersistentAttributes_.BelowFairShareSince + fairShareAggressiveStarvationTimeout) {
+        SetStarvationStatus(EStarvationStatus::AggressivelyStarving, now);
+    } else if (now > *PersistentAttributes_.BelowFairShareSince + fairShareStarvationTimeout) {
+        SetStarvationStatus(EStarvationStatus::Starving, now);
     }
 }
 
@@ -1179,8 +1231,10 @@ void TPoolTreeCompositeElement::UpdateRecursiveAttributes()
 
     TPoolTreeElement::UpdateRecursiveAttributes();
 
+    PostUpdateAttributes_.PromisedGuaranteeDeficitShare = TResourceVector::Zero();
     for (const auto& child : EnabledChildren_) {
         child->UpdateRecursiveAttributes();
+        PostUpdateAttributes_.PromisedGuaranteeDeficitShare += child->PostUpdateAttributes().PromisedGuaranteeDeficitShare;
     }
 }
 
@@ -1375,9 +1429,9 @@ TIntegralResourcesState& TPoolTreePoolElement::IntegralResourcesState()
     return PersistentAttributes_.IntegralResourcesState;
 }
 
-ESchedulableStatus TPoolTreePoolElement::GetStatus() const
+ESchedulableStatus TPoolTreePoolElement::DoGetStatus(bool ignoreTolerance) const
 {
-    return TPoolTreeElement::GetStatusImpl(EffectiveFairShareStarvationTolerance_);
+    return TPoolTreeElement::GetStatusImpl(ignoreTolerance ? 1.0 : EffectiveFairShareStarvationTolerance_);
 }
 
 void TPoolTreePoolElement::UpdateRecursiveAttributes()
@@ -1531,7 +1585,7 @@ std::optional<bool> TPoolTreePoolElement::GetSpecifiedFifoChildrenReorderingForG
     return Config_->EnableFifoChildrenReorderingForGuaranteeUtilization;
 }
 
-bool TPoolTreePoolElement::ShouldComputePromisedGuaranteeFairShare() const
+bool TPoolTreePoolElement::IsPromisedGuaranteeFairShareComputationEnabled() const
 {
     return Config_->ComputePromisedGuaranteeFairShare;
 }
@@ -1933,6 +1987,10 @@ void TPoolTreeOperationElement::UpdateRecursiveAttributes()
 {
     TPoolTreeElement::UpdateRecursiveAttributes();
 
+    PostUpdateAttributes_.PromisedGuaranteeDeficitShare = TResourceVector::Max(
+        Attributes_.PromisedGuaranteeFairShare.Total - Attributes_.UsageShare,
+        TResourceVector::Zero());
+
     // These attributes can be overwritten in operations, but only if the new values are more conservative.
     EffectiveFairShareStarvationTolerance_ = Parent_->GetEffectiveFairShareStarvationTolerance();
     if (const auto& specifiedTolerance = GetSpecifiedFairShareStarvationTolerance()) {
@@ -2059,10 +2117,14 @@ const TSchedulingTagFilter& TPoolTreeOperationElement::GetSchedulingTagFilter() 
     return SchedulingTagFilter_;
 }
 
-ESchedulableStatus TPoolTreeOperationElement::GetStatus() const
+ESchedulableStatus TPoolTreeOperationElement::DoGetStatus(bool ignoreTolerance) const
 {
     if (UnschedulableReason_) {
         return ESchedulableStatus::Normal;
+    }
+
+    if (ignoreTolerance) {
+        return TPoolTreeElement::GetStatusImpl(/*tolerance*/ 1.0);
     }
 
     double tolerance = EffectiveFairShareStarvationTolerance_;
@@ -2202,6 +2264,26 @@ std::optional<TInstant> TPoolTreeOperationElement::GetStarvingSince() const
     return PersistentAttributes_.StarvingSince;
 }
 
+std::optional<TInstant> TPoolTreeOperationElement::GetBelowFairShareSince() const
+{
+    return PersistentAttributes_.BelowFairShareSince;
+}
+
+std::optional<TInstant> TPoolTreeOperationElement::GetBelowPromisedGuaranteeShareSince() const
+{
+    return PersistentAttributes_.BelowPromisedGuaranteeShareSince;
+}
+
+std::optional<TInstant> TPoolTreeOperationElement::GetBelowFairShareWithoutToleranceSince() const
+{
+    return PersistentAttributes_.BelowFairShareWithoutToleranceSince;
+}
+
+std::optional<TInstant> TPoolTreeOperationElement::GetBelowPromisedGuaranteeShareWithoutToleranceSince() const
+{
+    return PersistentAttributes_.BelowPromisedGuaranteeShareWithoutToleranceSince;
+}
+
 int TPoolTreeOperationElement::GetSlotIndex() const
 {
     return SlotIndex_;
@@ -2236,12 +2318,6 @@ bool TPoolTreeOperationElement::IsGangLike() const
 bool TPoolTreeOperationElement::IsGang() const
 {
     return Spec_->IsGang;
-}
-
-bool TPoolTreeOperationElement::IsDefaultGpuFullHost() const
-{
-    return Spec_->SchedulingSegment.value_or(ESchedulingSegment::Default) == ESchedulingSegment::Default &&
-        AggregatedInitialMinNeededAllocationResources_.GetGpu() == FullHostGpuAllocationGpuDemand;
 }
 
 
@@ -2858,7 +2934,7 @@ THashSet<std::string> TPoolTreeRootElement::GetAllowedProfilingTags() const
     return {};
 }
 
-bool TPoolTreeRootElement::ShouldComputePromisedGuaranteeFairShare() const
+bool TPoolTreeRootElement::IsPromisedGuaranteeFairShareComputationEnabled() const
 {
     return false;
 }

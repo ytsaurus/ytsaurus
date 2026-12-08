@@ -18,7 +18,7 @@ add_executable(uring)
 target_link_libraries(uring PUBLIC
   contrib-libs-cxxsupp
   yutil
-  build-cow-on
+  build-cow-off
   library-cpp-cpuid_check
   contrib-libs-liburing
 )

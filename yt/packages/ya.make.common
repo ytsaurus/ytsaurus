@@ -1,4 +1,8 @@
-BUILD_ONLY_IF(WARNING OS_LINUX)
+IF (YT_PACKAGE_SUPPORTS_DARWIN)
+    BUILD_ONLY_IF(WARNING OS_LINUX OS_DARWIN)
+ELSE()
+    BUILD_ONLY_IF(STRICT OS_LINUX)
+ENDIF()
 
 IF (USE_SYSTEM_PYTHON != "3.8")
     PEERDIR(
@@ -7,7 +11,8 @@ IF (USE_SYSTEM_PYTHON != "3.8")
     )
 ENDIF()
 
-IF (NOT OPENSOURCE)
+# logrotate is only supported on Linux.
+IF (NOT OPENSOURCE AND OS_LINUX)
     PEERDIR(
         contrib/tools/logrotate
     )

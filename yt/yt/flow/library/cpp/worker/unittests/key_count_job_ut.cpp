@@ -24,9 +24,13 @@
 
 #include <yt/yt/client/table_client/schema.h>
 
+#include <yt/yt/core/actions/invoker_util.h>
+
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/delayed_executor.h>
+#include <yt/yt/core/concurrency/fair_share_thread_pool.h>
 #include <yt/yt/core/concurrency/serialized_invoker.h>
+#include <yt/yt/core/concurrency/system_invokers.h>
 
 #include <yt/yt/core/misc/finally.h>
 
@@ -35,8 +39,12 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <library/cpp/yt/system/thread_id.h>
+#include <library/cpp/yt/system/thread_name.h>
+
+#include <util/system/event.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <future>
 
 namespace NYT::NFlow::NWorker {
@@ -46,12 +54,20 @@ using namespace NConcurrency;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TComputationDestructionProbe
+    : public TRefCounted
+{
+    const TPromise<TThreadName> ThreadName = NewPromise<TThreadName>();
+    std::atomic<int> Count = 0;
+};
+
 struct TKeySnapshotProbe
 {
     TPromise<void> Started = NewPromise<void>();
     TPromise<void> Finish = NewPromise<void>();
     std::atomic<bool> Constructed = false;
     bool Enable = true;
+    TIntrusivePtr<TComputationDestructionProbe> Destruction;
 };
 
 std::atomic<TKeySnapshotProbe*>& GetActiveKeySnapshotProbe()
@@ -143,10 +159,28 @@ class TSuccessfulKeySnapshotComputation
     : public TTerminalKeySnapshotComputation
 {
 public:
-    using TTerminalKeySnapshotComputation::TTerminalKeySnapshotComputation;
-
-    void Run(const IComputationRunContextPtr&) override
+    TSuccessfulKeySnapshotComputation(TComputationContextPtr context, TDynamicComputationContextPtr dynamicContext)
+        : TTerminalKeySnapshotComputation(std::move(context), std::move(dynamicContext))
+        , DestructionProbe_(Probe_->Destruction)
     { }
+
+    ~TSuccessfulKeySnapshotComputation() override
+    {
+        if (DestructionProbe_) {
+            ++DestructionProbe_->Count;
+            DestructionProbe_->ThreadName.TrySet(GetCurrentThreadName());
+        }
+    }
+
+    void Run(const IComputationRunContextPtr& /*context*/) override
+    {
+        if (DestructionProbe_) {
+            Probe_->Started.Set();
+        }
+    }
+
+private:
+    const TIntrusivePtr<TComputationDestructionProbe> DestructionProbe_;
 };
 
 YT_FLOW_DEFINE_COMPUTATION(TOrdinaryFailureKeySnapshotComputation);
@@ -238,6 +272,7 @@ protected:
     IJobPtr Job_;
     TActionQueuePtr InputBufferQueue_;
     IInvokerPtr InputBufferPoolInvoker_;
+    IInvokerPtr JobPoolInvoker_;
     TJobCpuTimeAccountantPtr CpuTimeAccountant_;
     TJobSpecPtr Spec_;
 
@@ -276,16 +311,15 @@ protected:
             {},
             NRpc::CreateRoamingChannel(New<TControllerChannelProvider>()));
         jobContext->ControlSerializedInvoker = Queue_->GetInvoker();
-        jobContext->SerializedInvoker = Queue_->GetInvoker();
-        jobContext->PoolInvoker = Queue_->GetInvoker();
+        jobContext->PoolInvoker = JobPoolInvoker_ ? JobPoolInvoker_ : Queue_->GetInvoker();
         jobContext->InputBufferPoolInvoker = InputBufferPoolInvoker_ ? InputBufferPoolInvoker_ : Queue_->GetInvoker();
         if (CpuTimeAccountant_) {
             jobContext->PoolInvoker = CreateTracedInvoker(
                 jobContext->PoolInvoker,
                 NTracing::TTraceContext::NewRoot("JobTest"),
                 CpuTimeAccountant_);
-            jobContext->SerializedInvoker = CreateSerializedInvoker(jobContext->PoolInvoker);
         }
+        jobContext->SerializedInvoker = CreateSerializedInvoker(jobContext->PoolInvoker);
         auto resourceContext = New<TResourceManagerContext>();
         resourceContext->Invoker = Queue_->GetInvoker();
         resourceContext->StatusProfiler = CreateSyncStatusProfiler();
@@ -383,6 +417,74 @@ protected:
     }
 };
 
+TEST_F(TKeyCountJobTest, DiscardingLastJobReferenceDestroysComputationOnFinalizer)
+{
+    auto shutDownJobs = [&] {
+        constexpr auto timeout = TDuration::Seconds(10);
+        auto pool = CreateFairShareThreadPool(1, "Jobs");
+        JobPoolInvoker_ = pool->GetInvoker("job");
+        Probe_.Destruction = New<TComputationDestructionProbe>();
+        Create(TypeName<TSuccessfulKeySnapshotComputation>());
+        WaitFor(Job_->Start().WithTimeout(timeout))
+            .ThrowOnError();
+        WaitFor(Probe_.Started.ToFuture().WithTimeout(timeout))
+            .ThrowOnError();
+
+        // Keep the only worker occupied until Shutdown discards the queued job reference.
+        TManualEvent releaseWorker;
+        auto release = Finally([&] {
+            releaseWorker.Signal();
+        });
+        auto workerBlocked = NewPromise<void>();
+        JobPoolInvoker_->Invoke(BIND([releaseWorker, workerBlocked] () mutable {
+            workerBlocked.Set();
+            releaseWorker.Wait();
+        }));
+        WaitFor(workerBlocked.ToFuture().WithTimeout(timeout))
+            .ThrowOnError();
+        auto status = WaitFor(Job_->GetStatus().WithTimeout(timeout))
+            .ValueOrThrow();
+        ASSERT_TRUE(status->IsFinished);
+        // Flush the Control callback that held a job reference while reading the status.
+        WaitFor(BIND([] {
+        })
+                .AsyncVia(Queue_->GetInvoker())
+                .Run()
+                .WithTimeout(timeout))
+            .ThrowOnError();
+
+        JobPoolInvoker_->Invoke(MakeGuardedCallback(
+            BIND([job = std::move(Job_)] {
+                ADD_FAILURE() << "Unexpected execution of queued job " << ToString(job->GetJobId());
+            }),
+            BIND([releaseWorker] () mutable {
+                releaseWorker.Signal();
+            })));
+        TDelayedExecutor::Submit(BIND([] {
+            Cerr << "Timed out in Jobs shutdown or Finalizer cleanup" << Endl;
+            std::_Exit(EXIT_FAILURE);
+        }),
+            timeout);
+        pool->Shutdown();
+
+        auto threadName = WaitFor(Probe_.Destruction->ThreadName.ToFuture().WithTimeout(timeout))
+            .ValueOrThrow();
+        WaitFor(BIND([] {
+        })
+                .AsyncVia(NConcurrency::GetFinalizerInvoker())
+                .Run()
+                .WithTimeout(timeout))
+            .ThrowOnError();
+        EXPECT_EQ(threadName.ToStringBuf(), "Finalizer");
+        EXPECT_EQ(Probe_.Destruction->Count.load(), 1);
+    };
+
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT({
+        shutDownJobs();
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS); }, ::testing::ExitedWithCode(0), "");
+}
+
 TEST_F(TKeyCountJobTest, FinishedJobsReleaseCancellationContexts)
 {
     auto context = New<TResourceManagerContext>();
@@ -408,11 +510,10 @@ TEST_F(TKeyCountJobTest, FinishedJobsReleaseCancellationContexts)
         EXPECT_FALSE(resource->GetCancelableContext()->IsCanceled());
         auto weakContext = MakeWeak(Job_->GetCancelableContext());
         Job_.Reset();
-        WaitFor(BIND([] {
-        }).AsyncVia(Queue_->GetInvoker())
-                .Run())
-            .ThrowOnError();
-        EXPECT_TRUE(weakContext.IsExpired());
+        WaitForPredicate([&] {
+            return weakContext.IsExpired();
+        },
+            Format("Finished job %v still retains its cancellation context", className));
     }
 }
 

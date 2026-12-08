@@ -85,6 +85,7 @@ TJobSummary::TJobSummary(NProto::TJobStatus* status)
     Error = FromProto<TError>(Result->error());
 
     TimeStatistics = FromProto<NJobAgent::TTimeStatistics>(status->time_statistics());
+    HasJobProxyStatistics = status->has_job_proxy_statistics();
     if (status->has_statistics()) {
         auto mutableStatistics = std::make_shared<TStatistics>();
         *mutableStatistics = DecodeJobStatisticsFromHeartbeat(*status);

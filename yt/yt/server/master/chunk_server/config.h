@@ -358,6 +358,8 @@ struct TDynamicDataNodeTrackerConfig
 
     bool EnableLocationIndexesInDataNodeHeartbeats;
 
+    bool SendFullMediumDirectoryToNodes;
+
     // COMPAT(cherepashka)
     bool UseLocationIndexesInSequoiaChunkConfirmation;
 
@@ -976,10 +978,6 @@ struct TDynamicChunkManagerConfig
 
     int MaxVerboselyLoggedChunks;
     TDuration MaxVerboseLoggingEnabledDuration;
-
-    // COMPAT(theevilbird): Get rid of it. Remove requisitions for chunk_wise_accounting_migration
-    // account and set |AggregatedRequisitionIndex_| to |EmptyChunkRequisitionIndex| in TChunk constructor.
-    bool SetEmptyRequisitionIndexOnImport;
 
     // Reset HNV on requisition update once the chunk requires durability again.
     bool RecomputeHistoricallyNonVitalOnRequisitionUpdate;

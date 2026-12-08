@@ -60,6 +60,7 @@ To start an internal Spark cluster, use the `spark-launch-yt` command and pass a
 | `--pool` | no | - | {{product-name}} compute pool that will be used to start the cluster. | - |
 | `--operation-title` | no | `spark_<username>` | The name of the {{product-name}} operation with a Spark cluster | 2.9.0 |
 | `--operation-alias` | no | - | Alias for the {{product-name}} operation with a Spark cluster. The operation alias must start with the `*` character | - |
+| `--docker-image` | no | - | Docker image for cluster tasks. See [Start a cluster with a Docker image](../../../../../user-guide/data-processing/spyt/cluster/configuration.md#docker-image). | 2.12.0 |
 | `--params` | no | - | Additional {{product-name}} operation parameters specified as a YSON string. Learn more on the [configuration](../../../../../user-guide/data-processing/spyt/cluster/configuration.md#add) page. | - |
 | `--spyt-version` | no | Version of the `ytsaurus-spyt` package on the client. | SPYT version that will be used to start the cluster. | - |
 | `--preemption-mode` | no | normal | Preemption mode used by the {{product-name}} scheduler. Possible values: "normal" or "graceful". | - |

@@ -145,6 +145,8 @@ struct TBundleConfigBase
     std::optional<int> RedundantRpcProxyDataCenterCount;
 
     THashSet<std::string> ForbiddenDataCenters;
+    THashSet<std::string> NodesForbiddenDataCenters;
+    THashSet<std::string> RpcProxiesForbiddenDataCenters;
 
     REGISTER_YSON_STRUCT(TBundleConfigBase);
 
@@ -356,6 +358,8 @@ struct TDataCenterInfo
     std::string RpcProxyNannyService;
 
     bool Forbidden;
+    bool NodesForbidden;
+    bool RpcProxiesForbidden;
 
     REGISTER_YSON_STRUCT(TDataCenterInfo);
 
@@ -514,6 +518,22 @@ struct TAllocationRequestState
 };
 
 DEFINE_REFCOUNTED_TYPE(TAllocationRequestState)
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TStuckAllocation
+    : public NYTree::TYsonStruct
+{
+    std::string BundleName;
+    std::string InstanceType;
+    TAllocationRequestStatePtr AllocationState;
+
+    REGISTER_YSON_STRUCT(TStuckAllocation);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TStuckAllocation)
 
 ////////////////////////////////////////////////////////////////////////////////
 

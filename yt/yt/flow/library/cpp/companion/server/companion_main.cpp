@@ -38,6 +38,7 @@ protected:
         ConfigureExitZeroOnSigterm();
 
         auto config = LoadCompanionExecutionConfigFromEnv();
+        THROW_ERROR_EXCEPTION_UNLESS(config->Transport == NCompanion::ECompanionTransport::YTRpc, "The C++ companion requires transport yt_rpc, got %Qlv", config->Transport);
         auto server = New<TCompanionServer>(std::move(config), std::move(Pipeline_));
         server->Start();
 

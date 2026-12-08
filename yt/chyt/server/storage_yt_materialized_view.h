@@ -8,12 +8,16 @@
 #include <Parsers/ASTSelectQuery.h>
 #include <Storages/IStorage.h>
 
+#include <chrono>
+
 namespace NYT::NClickHouseServer {
 
 ////////////////////////////////////////////////////////////////////////////////
 
 const DB::ASTTableExpression* GetSingleTableExpressionOrThrow(const DB::ASTSelectQuery* select);
 DB::ASTTableExpression* GetSingleTableExpressionOrThrow(DB::ASTSelectQuery* select);
+
+TInstant ComputeNextRefreshTime(const DB::RefreshSchedule& schedule, std::chrono::sys_seconds timeslot);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -27,11 +31,14 @@ struct IStorageYtMaterializedView
 struct TMaterializedViewConfiguration
 {
     std::string CreateStatement;
+    std::string Creator;
     EMaterializedViewSourceType SourceType;
     NYPath::TYPath SourcePath;
     NYPath::TYPath TargetPath;
     NObjectClient::TObjectId SourceObjectId;
     bool Populate = false;
+    std::optional<TInstant> NextRefreshTime;
+    std::optional<TInstant> LastCompletedTimeslot;
 };
 
 TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
@@ -43,7 +50,7 @@ void RegisterStorageYtMaterializedView(DB::StorageFactory& factory);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-//! CHYT-side counterpart of DB::StorageMaterializedView (TO-form only, no refresh).
+//! CHYT-side counterpart of DB::StorageMaterializedView (TO-form only).
 //! The native storage resolves its target through the global context, which carries
 //! no user identity: the target would be fetched under the root client, bypassing
 //! the ACLs. This storage resolves the target with the query context.

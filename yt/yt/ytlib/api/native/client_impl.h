@@ -469,10 +469,6 @@ public: \
         NObjectClient::TCellTag cellTag,
         const TExternalizeNodeOptions& options),
         (path, cellTag, options))
-    IMPLEMENT_METHOD(void, InternalizeNode, (
-        const NYPath::TYPath& path,
-        const TInternalizeNodeOptions& options),
-        (path, options))
     IMPLEMENT_METHOD(bool, NodeExists, (
         const NYPath::TYPath& path,
         const TNodeExistsOptions& options),
@@ -1167,6 +1163,7 @@ private:
     IClientPtr OperationsArchiveClient_;
     NNodeTrackerClient::INodeChannelFactoryPtr ChannelFactory_;
     NTransactionClient::TTransactionManagerPtr TransactionManager_;
+    NRpc::IChannelPtr ChaosCacheChannel_;
     TLazyIntrusivePtr<NQueryClient::TFunctionImplCache> FunctionImplCache_;
     TLazyIntrusivePtr<NQueryClient::IFunctionRegistry> FunctionRegistry_;
     std::unique_ptr<NScheduler::TOperationServiceProxy> SchedulerOperationProxy_;

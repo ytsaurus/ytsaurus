@@ -873,27 +873,24 @@ public:
             bool(parent),
             hintId);
 
-        // COMPAT(h0pless): Replace this with ThrowErrorException when CTxS will be used by all clients.
         // NB: Upload transaction can be nested to both system and Cypress transaction.
         if (parent && !IsUploadTransactionType(transactionObjectType)) {
             auto parentType = TypeFromId(parent->GetId());
 
             if (IsSystemTransactionType(transactionObjectType) && !IsSystemTransactionType(parentType)) {
-                YT_TLOG_ALERT("An attempt to create a system transaction nested inside of non-system parent was made")
+                THROW_ERROR_EXCEPTION("Cannot create a system transaction nested inside of non-system parent")
                     .With("ParentId", parent->GetId())
                     .With("ParentType", parentType)
                     .With("RequestedChildType", transactionObjectType)
                     .With("HintId", hintId);
-                transactionObjectType = EObjectType::NestedTransaction;
             }
 
             if (!IsSystemTransactionType(transactionObjectType) && IsSystemTransactionType(parentType)) {
-                YT_TLOG_ALERT("An attempt to create a non-system transaction nested inside of system parent was made")
+                THROW_ERROR_EXCEPTION("Cannot create a non-system transaction nested inside of system parent")
                     .With("ParentId", parent->GetId())
                     .With("ParentType", parentType)
                     .With("RequestedChildType", transactionObjectType)
                     .With("HintId", hintId);
-                transactionObjectType = EObjectType::SystemNestedTransaction;
             }
         }
 
@@ -1372,7 +1369,7 @@ public:
 
         TTransactionContextGuard guard(Bootstrap_, transaction, /*commitTimestamp*/ std::nullopt);
         TransactionAborted_.Fire(transaction);
-        RunAbortTransactionActions(transaction, options, /*requireLegacyBehavior*/ false);
+        RunAbortTransactionActions(transaction, options);
 
         const auto& objectManager = Bootstrap_->GetObjectManager();
         for (const auto& entry : transaction->ExportedObjects()) {
@@ -2164,8 +2161,6 @@ public:
         for (const auto& protoId : context->Request().prerequisite_transaction_ids()) {
             auto transactionId = FromProto<TTransactionId>(protoId);
             if (IsSystemTransactionType(TypeFromId(transactionId))) {
-                YT_TLOG_ALERT("Attempt to use system transaction as a prerequisite for Cypress one")
-                    .With("SystemTransactionId", transactionId);
                 THROW_ERROR_EXCEPTION("System transactions cannot be prerequisites for Cypress ones")
                     .With("system_transaction_id", transactionId);
             } else {
@@ -2176,8 +2171,6 @@ public:
         auto parentId = FromProto<TTransactionId>(context->Request().parent_id());
         if (parentId) {
             if (IsSystemTransactionType(TypeFromId(parentId))) {
-                YT_TLOG_ALERT("Attempt to use system transaction as parent for Cypress one")
-                    .With("SystemTransactionId", parentId);
                 THROW_ERROR_EXCEPTION("System transactions cannot be parent for Cypress ones")
                     .With("system_transaction_id", parentId);
             } else {

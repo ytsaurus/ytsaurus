@@ -13,6 +13,7 @@
 
 #include <yt/yt/server/scheduler/strategy/policy/scheduling_policy_detail.h>
 #include <yt/yt/server/scheduler/strategy/policy/pool_tree_snapshot_state.h>
+#include <yt/yt/server/scheduler/strategy/policy/scheduling_segment_manager.h>
 
 #include <yt/yt/server/scheduler/common/public.h>
 #include <yt/yt/server/scheduler/common/exec_node.h>
@@ -701,7 +702,112 @@ MATCHER_P2(ResourceVectorNear, vec, absError, "") {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TDefaultGpuFullHostTest
+    : public TSchedulingPolicyTest
+    , public testing::WithParamInterface<std::pair<std::optional<ESchedulingSegment>, int>>
+{ };
+
+TEST_P(TDefaultGpuFullHostTest, UsesEffectiveSchedulingSegment)
+{
+    const auto [specifiedSegment, gpuDemand] = GetParam();
+    TreeConfig_->GpuSchedulingPolicy->FullHostAllocationGpuDemand = 4;
+    TreeConfig_->SchedulingSegments->Mode = ESegmentedSchedulingMode::LargeGpu;
+
+    TJobResourcesWithQuota resources;
+    resources.SetUserSlots(1);
+    resources.SetCpu(1);
+    resources.SetMemory(1);
+    resources.SetGpu(gpuDemand);
+    auto strategyHost = CreateTestStrategyHost(CreateTestExecNodeList(1, resources));
+    InitializeTestSchedulingPolicy(strategyHost);
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList{resources});
+    auto spec = New<TStrategyOperationSpec>();
+    spec->IsGang = true;
+    spec->SchedulingSegment = specifiedSegment;
+    auto element = CreateTestOperationElement(strategyHost.Get(), operation, rootElement.Get(), nullptr, spec);
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+    SchedulingPolicy_->OnOperationMaterialized(element.Get(), /*revivedFromSnapshot*/ false)
+        .ThrowOnError();
+    auto treeSnapshot = DoFairShareUpdate(strategyHost.Get(), rootElement);
+    const auto& state = GetPoolTreeSnapshotState(treeSnapshot)->GetEnabledOperationState(element.Get());
+
+    auto expectedSegment = specifiedSegment.value_or(
+        gpuDemand == 4 ? ESchedulingSegment::LargeGpu : ESchedulingSegment::Default);
+    EXPECT_EQ(state->SchedulingSegment, expectedSegment);
+    EXPECT_EQ(
+        TSchedulingPolicy::IsDefaultGpuFullHostOperation(element.Get(), *state),
+        expectedSegment == ESchedulingSegment::Default && gpuDemand == 4);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DefaultGpuFullHost,
+    TDefaultGpuFullHostTest,
+    testing::Values(
+        std::pair{std::optional<ESchedulingSegment>{}, 4},
+        std::pair{std::optional{ESchedulingSegment::Default}, 4},
+        std::pair{std::optional<ESchedulingSegment>{}, 8}));
+
+////////////////////////////////////////////////////////////////////////////////
+
 // Schedule allocations tests.
+
+class TFullHostDiskAccountingTest
+    : public TSchedulingPolicyTest
+    , public testing::WithParamInterface<std::pair<int, i64>>
+{ };
+
+TEST_P(TFullHostDiskAccountingTest, UsesAllocationDemandForDiskAccounting)
+{
+    const auto [allocationGpuCount, diskRequest] = GetParam();
+    TreeConfig_->GpuSchedulingPolicy->FullHostAllocationGpuDemand = 4;
+
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetUserSlots(10);
+    nodeResources.SetCpu(10);
+    nodeResources.SetMemory(100_MB);
+    nodeResources.SetGpu(4);
+    nodeResources.DiskQuota() = CreateDiskQuota(100_MB);
+
+    auto nodes = CreateTestExecNodeList(1, nodeResources);
+    const auto& node = nodes.front();
+    node->DiskResources().DiskLocationResources.front().Usage = 80_MB;
+    auto strategyHost = CreateTestStrategyHost(nodes);
+    InitializeTestSchedulingPolicy(strategyHost);
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetUserSlots(1);
+    allocationResources.SetCpu(1);
+    allocationResources.SetMemory(10_MB);
+    allocationResources.SetGpu(allocationGpuCount);
+    allocationResources.DiskQuota() = CreateDiskQuota(diskRequest);
+    auto operation = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList{allocationResources});
+    auto operationElement = CreateTestOperationElement(strategyHost.Get(), operation, rootElement.Get());
+    auto treeSnapshot = DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    // Whole-host allocations ignore stale disk usage; smaller allocations must fit the free space.
+    bool fullHost = allocationGpuCount == 4;
+    bool canSchedule = fullHost || diskRequest <= static_cast<i64>(20_MB);
+    auto& controller = operation->GetSchedulingOperationController();
+    if (canSchedule) {
+        EXPECT_CALL(controller, ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+            .WillOnce(testing::WithArg<2>([&] (const TDiskResources& diskResources) {
+                EXPECT_EQ(diskResources.DiskLocationResources.front().Usage, fullHost ? 0 : 80_MB);
+                return MakeFuture(New<TControllerScheduleAllocationResult>());
+            }));
+    } else {
+        EXPECT_CALL(controller, ScheduleAllocation(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+            .Times(0);
+    }
+
+    DoTestSchedule(strategyHost.Get(), treeSnapshot, node, operationElement);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FullHostDiskAccounting,
+    TFullHostDiskAccountingTest,
+    testing::Values(std::pair{4, 50_MB}, std::pair{1, 50_MB}, std::pair{1, 10_MB}));
 
 TEST_F(TSchedulingPolicyTest, UpdatePreemptibleAllocationsList)
 {
@@ -1791,6 +1897,93 @@ TEST_F(TSchedulingPolicyTest, GuaranteePriorityScheduling)
         /*expectedMediumPriorityOperations*/ {operationElementA1, operationElementA2, operationElementB1, operationElementB2});
 }
 
+TEST_F(TSchedulingPolicyTest, PromisedGuaranteeDeficitShare)
+{
+    TJobResourcesWithQuota nodeResources;
+    nodeResources.SetCpu(100);
+    nodeResources.SetMemory(100);
+    nodeResources.DiskQuota() = CreateDiskQuota(100);
+    auto execNode = CreateTestExecNode(nodeResources);
+
+    auto strategyHost = CreateTestStrategyHost({execNode});
+    InitializeTestSchedulingPolicy(strategyHost);
+
+    auto rootElement = CreateTestRootElement(strategyHost.Get());
+    auto poolA = CreateTestPool(strategyHost.Get(), "poolA");
+    poolA->AttachParent(rootElement.Get());
+
+    auto poolBGuaranteeConfig = New<TJobResourcesConfig>();
+    poolBGuaranteeConfig->Cpu = 70;
+
+    auto parentPoolConfig = New<TPoolConfig>();
+    parentPoolConfig->StrongGuaranteeResources = poolBGuaranteeConfig;
+    auto parentPool = CreateTestPool(strategyHost.Get(), "parentPool", parentPoolConfig);
+    parentPool->AttachParent(rootElement.Get());
+
+    auto poolBConfig = New<TPoolConfig>();
+    poolBConfig->ComputePromisedGuaranteeFairShare = true;
+    poolBConfig->StrongGuaranteeResources = poolBGuaranteeConfig;
+    auto poolB = CreateTestPool(strategyHost.Get(), "poolB", poolBConfig);
+    poolB->AttachParent(parentPool.Get());
+
+    TJobResourcesWithQuota allocationResources;
+    allocationResources.SetCpu(10);
+    allocationResources.SetMemory(10);
+    allocationResources.DiskQuota() = CreateDiskQuota(0);
+
+    // Operation in an uncovered pool: the promised guarantee fair share is zero, so is the deficit.
+    auto operationA1 = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(2, allocationResources));
+    auto operationElementA1 = CreateTestOperationElement(strategyHost.Get(), operationA1, poolA.Get());
+
+    // Demand 40 CPU, usage 10 CPU, promised guarantee 35 CPU: deficit is 25 CPU.
+    auto operationB1 = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(3, allocationResources));
+    auto operationElementB1 = CreateTestOperationElement(strategyHost.Get(), operationB1, poolB.Get());
+    // Demand 60 CPU, usage 50 CPU, promised guarantee 35 CPU: the deficit is clamped to zero.
+    auto operationB2 = New<TOperationStrategyHostMock>(TJobResourcesWithQuotaList(1, allocationResources));
+    auto operationElementB2 = CreateTestOperationElement(strategyHost.Get(), operationB2, poolB.Get());
+
+    auto startAllocations = [&] (const TPoolTreeOperationElementPtr& operationElement, int allocationCount) {
+        for (int allocationIndex = 0; allocationIndex < allocationCount; ++allocationIndex) {
+            SchedulingPolicy_->OnAllocationStartedInTest(operationElement.Get(), TAllocationId(TGuid::Create()), allocationResources);
+        }
+    };
+    startAllocations(operationElementA1, /*allocationCount*/ 1);
+    startAllocations(operationElementB1, /*allocationCount*/ 1);
+    startAllocations(operationElementB2, /*allocationCount*/ 5);
+
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    auto getCpuDeficit = [] (const TPoolTreeElementPtr& element) {
+        return element->PostUpdateAttributes().PromisedGuaranteeDeficitShare[EJobResourceType::Cpu];
+    };
+
+    EXPECT_NEAR(0.0, getCpuDeficit(operationElementA1), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(poolA), 1e-7);
+
+    EXPECT_NEAR(0.25, getCpuDeficit(operationElementB1), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(operationElementB2), 1e-7);
+    // Clamp-then-sum: the pool aggregates per-operation deficits, so B2's overshoot
+    // does not cancel B1's deficit (the pool-level gap would only be 0.1).
+    EXPECT_NEAR(0.25, getCpuDeficit(poolB), 1e-7);
+    EXPECT_NEAR(0.0, parentPool->Attributes().PromisedGuaranteeFairShare.Total[EJobResourceType::Cpu], 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(parentPool), 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(rootElement), 1e-7);
+
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    EXPECT_NEAR(0.25, getCpuDeficit(poolB), 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(parentPool), 1e-7);
+    EXPECT_NEAR(0.25, getCpuDeficit(rootElement), 1e-7);
+
+    startAllocations(operationElementB1, /*allocationCount*/ 3);
+    DoFairShareUpdate(strategyHost.Get(), rootElement);
+
+    EXPECT_NEAR(0.0, getCpuDeficit(operationElementB1), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(poolB), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(parentPool), 1e-7);
+    EXPECT_NEAR(0.0, getCpuDeficit(rootElement), 1e-7);
+}
+
 TEST_F(TSchedulingPolicyTest, BuildDynamicAttributesListFromSnapshot)
 {
     TJobResourcesWithQuota nodeResources;
@@ -1935,6 +2128,30 @@ TEST_F(TSchedulingPolicyTest, BuildDynamicAttributesListFromSnapshot)
         },
         treeSnapshot,
         resourceUsageSnapshot);
+}
+
+TEST(TSchedulingSegmentManagerTest, ConfigurableFullHostAllocationGpuDemand)
+{
+    auto config = New<TStrategySchedulingSegmentsConfig>();
+    config->Mode = ESegmentedSchedulingMode::LargeGpu;
+    config->AllowOnlyGangOperationsInLargeSegment = true;
+
+    TSchedulingSegmentManager manager(
+        "default",
+        config,
+        SchedulerLogger(),
+        NProfiling::TProfiler());
+
+    auto operationState = New<TOperationState>(New<TStrategyOperationSpec>(), /*isGang*/ true);
+    TJobResources resources;
+    resources.SetGpu(4);
+    operationState->AggregatedInitialMinNeededResources = resources;
+
+    EXPECT_TRUE(manager.InitOrUpdateOperationSchedulingSegment(
+        TOperationId(TGuid::Create()),
+        operationState,
+        /*fullHostAllocationGpuDemand*/ 4).IsOK());
+    EXPECT_EQ(operationState->SchedulingSegment, ESchedulingSegment::LargeGpu);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

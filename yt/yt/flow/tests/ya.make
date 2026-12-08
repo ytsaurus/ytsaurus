@@ -82,6 +82,11 @@ IF (NOT OPENSOURCE)
         write_chaos_sorted_table
     )
 
+    # Uses yt_sync nodes — out of yt_sync_mini's scope.
+    RECURSE(
+        flow_agent_standalone
+    )
+
     RECURSE(
         key_visitor/go
         key_visitor/go/pipeline
