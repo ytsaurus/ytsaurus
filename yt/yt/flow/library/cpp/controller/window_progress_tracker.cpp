@@ -5,6 +5,7 @@
 #include <yt/yt/core/misc/collection_helpers.h>
 
 #include <deque>
+#include <functional>
 #include <map>
 #include <set>
 #include <utility>
@@ -23,15 +24,6 @@ TSystemTimestamp PhysicalTime(TTimestamp time)
     return TSystemTimestamp(UnixTimeFromTimestamp(time));
 }
 
-// Consecutive worker heartbeats overlap at the last sampled commit.
-std::optional<TTimestamp> FindHeartbeatGap(TTimestamp previous, TTimestamp first)
-{
-    if (first > previous && first.Underlying() - previous.Underlying() > 1) {
-        return TTimestamp(previous.Underlying() + 1);
-    }
-    return std::nullopt;
-}
-
 struct TOwner
 {
     TPartitionId Id;
@@ -44,13 +36,13 @@ struct TOwner
 struct TMembership
 {
     TTimestamp Time;
-    bool Known = false;
+    i64 Epoch = -1;
     bool HasCompletedPartition = false;
     std::vector<TOwner> Owners;
 
     bool SameAs(const TMembership& other) const
     {
-        return Known == other.Known && Owners == other.Owners &&
+        return Epoch == other.Epoch && Owners == other.Owners &&
             HasCompletedPartition == other.HasCompletedPartition;
     }
 };
@@ -130,7 +122,7 @@ struct TStreamBoundsIndex
 
 struct TSnapshot
 {
-    bool Full = false;
+    i64 Epoch = -1;
     bool MatchesCurrentReports = false;
     TTimestamp LatestCommit = NullTimestamp;
     TTimestamp ParentLimit = MaxTimestamp;
@@ -171,7 +163,7 @@ struct TSnapshot
 
     bool HasSameCoverage(const TSnapshot& other) const
     {
-        return Full == other.Full && MembershipTime == other.MembershipTime && CoverageSince == other.CoverageSince;
+        return MembershipTime == other.MembershipTime && CoverageSince == other.CoverageSince;
     }
 };
 
@@ -184,7 +176,7 @@ struct TAggregatePoint
 
     bool CanExtendTo(const TSnapshot& next) const
     {
-        return ValidBefore == MaxTimestamp && Snapshot.HasSameCoverage(next) &&
+        return ValidBefore == MaxTimestamp && Snapshot.Epoch == next.Epoch && Snapshot.HasSameCoverage(next) &&
             Snapshot.ParentLimit == next.ParentLimit && Snapshot.Streams == next.Streams;
     }
 
@@ -195,8 +187,10 @@ struct TAggregatePoint
             const auto* nextStream = next.Snapshot.Streams.FindPtr(streamId);
             return !nextStream || nextStream->Event < stream.Event;
         };
-        if (!Snapshot.HasSameCoverage(next.Snapshot) || std::ranges::any_of(Snapshot.Streams, eventBoundDecreases)) {
+        if (next.Snapshot.Epoch < 0 || !Snapshot.HasSameCoverage(next.Snapshot) || std::ranges::any_of(Snapshot.Streams, eventBoundDecreases)) {
             ValidBefore = std::min(ValidBefore, next.Time);
+        } else {
+            Snapshot.Epoch = std::min(Snapshot.Epoch, next.Snapshot.Epoch);
         }
         ValidBefore = std::min(ValidBefore, next.ValidBefore);
         ++Level;
@@ -225,13 +219,6 @@ void TrimBefore(C* entries, TTimestamp time, TProjection projection)
     }
 }
 
-struct TRawPoint
-{
-    TTimestamp Time;
-    // A null point marks the first skipped commit.
-    TInflightPointPtr Point;
-};
-
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace
@@ -240,27 +227,16 @@ void AppendPendingInflightPoints(
     TPendingInflightPoints* pending,
     const std::vector<TInflightPointPtr>& history)
 {
-    auto& points = pending->Points;
-    bool first = true;
     for (const auto& point : history) {
-        if (!point || point->CommitTimestamp == NullTimestamp) {
+        if (!point || point->CommitTimestamp == NullTimestamp ||
+            (!pending->empty() && point->CommitTimestamp <= pending->back()->CommitTimestamp))
+        {
             continue;
         }
-        const auto timestamp = point->CommitTimestamp;
-        const bool firstInHeartbeat = std::exchange(first, false);
-        if (!points.empty() && timestamp <= points.back()->CommitTimestamp) {
-            continue;
-        }
-        if (pending->FirstSkippedTimestamp == MaxTimestamp && std::ssize(points) < MaxPendingInflightPointsPerJob) {
-            if (points.empty()) {
-                pending->FirstReportedCommitTimestamp = timestamp;
-            } else if (firstInHeartbeat) {
-                pending->FirstSkippedTimestamp = FindHeartbeatGap(points.back()->CommitTimestamp, timestamp).value_or(MaxTimestamp);
-            }
-            points.push_back(point);
+        if (std::ssize(*pending) < MaxPendingInflightPointsPerJob) {
+            pending->push_back(point);
         } else {
-            pending->FirstSkippedTimestamp = std::min(pending->FirstSkippedTimestamp, points.back()->CommitTimestamp);
-            points.back() = point;
+            pending->back() = point;
         }
     }
 }
@@ -271,7 +247,7 @@ struct TWindowProgressTracker::TComputationHistory
 {
     struct TJobHistory
     {
-        std::deque<TRawPoint> Points;
+        std::deque<TInflightPointPtr> Points;
         std::vector<TEventObservation> Events;
         // The last committed layout snapshot that names this job.
         std::optional<TTimestamp> LastMembershipTime;
@@ -312,22 +288,6 @@ struct TWindowProgressTracker::TComputationHistory
         KeepFrom = observedAt;
     }
 
-    void AddGap(std::deque<TRawPoint>* points, TTimestamp time)
-    {
-        // An overlapping heartbeat may already have supplied a point in the missing interval.
-        points->erase(std::ranges::lower_bound(*points, time, {}, &TRawPoint::Time), points->end());
-        points->push_back({time, nullptr});
-        if (time < AggregateBarrierTimestamp) {
-            // A delayed heartbeat can invalidate an interval already compacted past this commit.
-            auto next = After(Aggregates, time, &TAggregatePoint::Time);
-            if (next != Aggregates.begin()) {
-                auto& prior = *std::prev(next);
-                prior.ValidBefore = std::min(prior.ValidBefore, time);
-            }
-            Aggregates.erase(next, Aggregates.end());
-        }
-    }
-
     void Observe(
         const TComputationSpecPtr& spec,
         const TComputationProgressObservation* observation,
@@ -342,7 +302,7 @@ struct TWindowProgressTracker::TComputationHistory
         }
         TMembership members;
         members.Time = observedAt;
-        members.Known = observation != nullptr;
+        members.Epoch = observation ? epoch : -1;
         for (const auto& partition : partitions) {
             if (partition->State == EPartitionState::Completed) {
                 members.HasCompletedPartition = true;
@@ -382,7 +342,7 @@ struct TWindowProgressTracker::TComputationHistory
         std::ranges::sort(members.Owners, {}, &TOwner::Id);
         // Range jobs identify their partition throughout the first immutable layout epoch.
         // Dynamic source keys and partition completion only become known at their observation.
-        if (Membership.empty() && spec->SourceStreams.empty() && !members.HasCompletedPartition && members.Known) {
+        if (Membership.empty() && spec->SourceStreams.empty() && !members.HasCompletedPartition && members.Epoch >= 0) {
             members.Time = NullTimestamp;
         }
         const auto time = members.Time;
@@ -412,7 +372,7 @@ struct TWindowProgressTracker::TComputationHistory
         }
         const auto* members = At(Membership, time);
         const auto* future = At(Future, time);
-        if (!members || !members->Known || !future ||
+        if (!members || members->Epoch < 0 || !future ||
             (members->Owners.empty() && !members->HasCompletedPartition && future->Bounds.empty()))
         {
             return {};
@@ -430,6 +390,7 @@ struct TWindowProgressTracker::TComputationHistory
         const auto& generator = spec->WatermarkStrategy->WatermarkGenerator;
         const bool useSourceRules = generator && HasSourceWatermarkRules(generator);
         TSnapshot result;
+        result.Epoch = members->Epoch;
         result.MembershipTime = members->Time;
         result.CoverageSince = std::max(members->Time, future->Time);
         result.MatchesCurrentReports = observation != nullptr;
@@ -438,20 +399,18 @@ struct TWindowProgressTracker::TComputationHistory
             if (!job) {
                 return {};
             }
-            auto next = After(job->Points, time, &TRawPoint::Time);
+            auto next = After(job->Points, time, &TInflightPoint::CommitTimestamp);
             if (next == job->Points.begin()) {
                 return {};
             }
-            const auto& point = std::prev(next)->Point;
-            if (!point) {
-                return {};
-            }
+            const auto& point = *std::prev(next);
             if (result.MatchesCurrentReports) {
                 const auto* report = observation->JobReports.FindPtr(owner.Job);
                 const auto latest = report && *report ? (*report)->GetLatestInflightPoint() : nullptr;
                 result.MatchesCurrentReports = latest && (*report)->Epoch == point->Epoch &&
                     latest->CommitTimestamp == point->CommitTimestamp;
             }
+            result.Epoch = std::min(result.Epoch, point->Epoch);
             result.LatestCommit = std::max(result.LatestCommit, point->CommitTimestamp);
             result.ParentLimit = std::min(result.ParentLimit, point->CommitTimestamp);
             auto* event = At(job->Events, time);
@@ -459,8 +418,6 @@ struct TWindowProgressTracker::TComputationHistory
             {
                 event = nullptr;
             }
-            // A missing commit may already appear in the current status. Its health evidence
-            // cannot amend the older point. A recovery also cancels stale suppression.
             const bool sameCommit = event && event->CommitTimestamp == point->CommitTimestamp;
             selected.push_back({&owner, point.Get(), sameCommit ? event : nullptr});
             if (owner.Origin && useSourceRules) {
@@ -471,18 +428,12 @@ struct TWindowProgressTracker::TComputationHistory
                         eventBound = std::min({eventBound, value, PhysicalTime(point->CommitTimestamp)});
                     }
                 }
-                auto idle = point->IdleTimestamp;
-                auto unavailable = point->UnavailableTimestamp;
-                if (event) {
-                    idle = sameCommit ? point->IdleTimestamp : std::nullopt;
-                    unavailable = sameCommit ? event->Unavailable : std::nullopt;
-                }
                 policyPartitions.push_back({
                     .PartitionId = owner.Id,
                     .Origin = *owner.Origin,
                     .EventWatermark = eventBound,
-                    .IdleTimestamp = idle,
-                    .UnavailableTimestamp = unavailable,
+                    .IdleTimestamp = point->IdleTimestamp,
+                    .UnavailableTimestamp = sameCommit ? event->Unavailable : point->UnavailableTimestamp,
                 });
             }
         }
@@ -523,7 +474,6 @@ struct TWindowProgressTracker::TComputationHistory
         if (currentPolicy) {
             *currentPolicy = std::move(policy);
         }
-        result.Full = true;
         return result;
     }
 
@@ -533,7 +483,7 @@ struct TWindowProgressTracker::TComputationHistory
         const auto* members = At(Membership, begin);
         const auto nextLayout = After(Membership, begin, &TMembership::Time);
         auto nextFuture = After(Future, begin, &TFutureBounds::Time);
-        if (!members || !members->Known || members->Owners.empty() || nextFuture == Future.begin() ||
+        if (!members || members->Epoch < 0 || members->Owners.empty() || nextFuture == Future.begin() ||
             (nextLayout != Membership.end() && nextLayout->Time < end) || (generator && generator->LateDataPartitions))
         {
             return false;
@@ -578,17 +528,17 @@ struct TWindowProgressTracker::TComputationHistory
                     }
                 }
             }
-            auto it = After(job->Points, begin, &TRawPoint::Time);
+            auto it = After(job->Points, begin, &TInflightPoint::CommitTimestamp);
             if (it != job->Points.begin()) {
                 --it;
             }
-            for (; it != job->Points.end() && it->Time < end; ++it) {
-                const auto& point = it->Point;
-                if (point && generator && owner.Origin && ((generator->IdlePartitions && point->IdleTimestamp) || (generator->UnavailablePartitionGroups && point->UnavailableTimestamp)))
+            for (; it != job->Points.end() && (*it)->CommitTimestamp < end; ++it) {
+                const auto& point = *it;
+                if (generator && owner.Origin && ((generator->IdlePartitions && point->IdleTimestamp) || (generator->UnavailablePartitionGroups && point->UnavailableTimestamp)))
                 {
                     policyOwners.insert(owner.Id);
                 }
-                changes.push_back({std::max(begin, it->Time), index, point.Get()});
+                changes.push_back({std::max(begin, point->CommitTimestamp), index, point.Get()});
             }
             if (policyOwners.contains(owner.Id)) {
                 for (auto event = After(job->Events, begin, &TEventObservation::Time); event != job->Events.end() && event->Time < end; ++event) {
@@ -605,6 +555,7 @@ struct TWindowProgressTracker::TComputationHistory
         std::vector<TSelected> selected(owners.size());
         TCommits regularCommits;
         TCommits policyCommits;
+        std::multiset<i64> olderEpochs;
         THashMap<TStreamId, TStreamBoundsIndex> streams;
         std::optional<THashMap<TStreamId, TLocalAggregate>> policyStreams;
         auto next = changes.begin();
@@ -624,6 +575,9 @@ struct TWindowProgressTracker::TComputationHistory
                 auto& previous = selected[next->OwnerIndex];
                 if (previous.Point) {
                     commits.erase(previous.Commit);
+                    if (previous.Point->Epoch < members->Epoch) {
+                        olderEpochs.erase(olderEpochs.find(previous.Point->Epoch));
+                    }
                     if (!usesPolicy) {
                         for (const auto& [streamId, bounds] : previous.Point->Bounds) {
                             GetOrCrash(streams, streamId).Update(bounds, /*add*/ false);
@@ -632,11 +586,11 @@ struct TWindowProgressTracker::TComputationHistory
                 }
                 const auto* point = next->Point;
                 previous.Point = point;
+                if (point->Epoch < members->Epoch) {
+                    olderEpochs.insert(point->Epoch);
+                }
                 if (usesPolicy) {
                     policyStreams.reset();
-                }
-                if (!point) {
-                    continue;
                 }
                 previous.Commit = commits.emplace(point->CommitTimestamp, owner.Id);
                 if (!usesPolicy) {
@@ -648,7 +602,7 @@ struct TWindowProgressTracker::TComputationHistory
 
             TSnapshot snapshot;
             if (regularCommits.size() + policyCommits.size() == owners.size()) {
-                snapshot.Full = true;
+                snapshot.Epoch = olderEpochs.empty() ? members->Epoch : *olderEpochs.begin();
                 snapshot.MembershipTime = members->Time;
                 snapshot.CoverageSince = std::max(members->Time, future.Time);
                 snapshot.ParentLimit = regularCommits.begin()->first;
@@ -684,7 +638,7 @@ struct TWindowProgressTracker::TComputationHistory
         constexpr ui64 RawHistorySeconds = 30;
         const auto seconds = UnixTimeFromTimestamp(now);
         const auto ageLimit = TimestampFromUnixTime(seconds - std::min(seconds, RawHistorySeconds));
-        const auto last = current.Full && current.ParentLimit != MaxTimestamp ? current.ParentLimit : NullTimestamp;
+        const auto last = current.Epoch >= 0 && current.ParentLimit != MaxTimestamp ? current.ParentLimit : NullTimestamp;
         PreparedBarrier = std::max({AggregateBarrierTimestamp, ageLimit, last});
         const auto begin = std::max(AggregateBarrierTimestamp, std::min(KeepFrom, PreparedBarrier));
         if (begin >= PreparedBarrier) {
@@ -698,7 +652,7 @@ struct TWindowProgressTracker::TComputationHistory
         std::vector<TTimestamp> times{begin};
         auto addChanges = [&] (const auto& entries, auto projection) {
             for (auto it = After(entries, begin, projection); it != entries.end(); ++it) {
-                const auto time = projection(*it);
+                const auto time = std::invoke(projection, *it);
                 if (time >= PreparedBarrier) {
                     break;
                 }
@@ -711,7 +665,7 @@ struct TWindowProgressTracker::TComputationHistory
         addChanges(Membership, observed);
         addChanges(Future, observed);
         for (const auto& [_, job] : Jobs) {
-            addChanges(job.Points, observed);
+            addChanges(job.Points, &TInflightPoint::CommitTimestamp);
             addChanges(job.Events, observed);
         }
         std::ranges::sort(times);
@@ -723,7 +677,7 @@ struct TWindowProgressTracker::TComputationHistory
 
     void AppendAggregate(TAggregatePoint point)
     {
-        if (Aggregates.empty() && !point.Snapshot.Full) {
+        if (Aggregates.empty() && point.Snapshot.Epoch < 0) {
             return;
         }
         if (!Aggregates.empty() && Aggregates.back().CanExtendTo(point.Snapshot)) {
@@ -773,7 +727,7 @@ struct TWindowProgressTracker::TComputationHistory
         // A query at the boundary still needs the last observation at or before it.
         for (auto& [_, job] : Jobs) {
             const auto rawFloor = std::max(RetainedFrom, AggregateBarrierTimestamp);
-            TrimBefore(&job.Points, rawFloor, &TRawPoint::Time);
+            TrimBefore(&job.Points, rawFloor, &TInflightPoint::CommitTimestamp);
             TrimBefore(&job.Events, rawFloor, &TEventObservation::Time);
             count += std::ssize(job.Points);
         }
@@ -831,6 +785,7 @@ TWindowProgressResult TWindowProgressTracker::Process(
     TTimestamp observedAt)
 {
     TWindowProgressResult result;
+    result.InputSystemWatermark = state.CurrentTimestamp;
     const auto& execution = state.ExecutionSpec;
     const auto epoch = execution->GetEpoch();
     if (PreparedEpoch_ != epoch) {
@@ -860,35 +815,27 @@ TWindowProgressResult TWindowProgressTracker::Process(
                 continue;
             }
             auto& points = history->Jobs[*partition->CurrentJobId].Points;
-            if (!points.empty()) {
-                if (auto gap = FindHeartbeatGap(points.back().Time, batch->FirstReportedCommitTimestamp)) {
-                    history->AddGap(&points, *gap);
-                }
-            }
-            for (const auto& point : batch->Points) {
+            for (const auto& point : *batch) {
                 if (!point || point->CommitTimestamp == NullTimestamp ||
-                    (!points.empty() && point->CommitTimestamp <= points.back().Time))
+                    (!points.empty() && point->CommitTimestamp <= points.back()->CommitTimestamp))
                 {
                     continue;
                 }
-                if (batch->FirstSkippedTimestamp != MaxTimestamp && point == batch->Points.back()) {
-                    history->AddGap(&points, batch->FirstSkippedTimestamp);
-                }
-                if (point->Epoch != epoch || point->Bounds.size() != streamIds.size() ||
+                if (point->Epoch < 0 || point->Epoch > epoch || point->Bounds.size() != streamIds.size() ||
                     std::ranges::any_of(streamIds, [&] (const auto& streamId) {
                         return !point->Bounds.contains(streamId);
                     }))
                 {
                     continue;
                 }
-                points.push_back({point->CommitTimestamp, point});
+                points.push_back(point);
             }
         }
         const auto* observation = observations.FindPtr(computationId);
         history->Observe(spec, observation, partitions[computationId], observedAt, epoch);
         TSourceWatermarkPolicyResult policy;
         auto snapshot = history->Collect(observedAt, spec, observation, &policy);
-        if (snapshot.Full && snapshot.MatchesCurrentReports && !spec->SourceStreams.empty() && spec->WatermarkStrategy->WatermarkGenerator) {
+        if (snapshot.Epoch == epoch && snapshot.MatchesCurrentReports && !spec->SourceStreams.empty() && spec->WatermarkStrategy->WatermarkGenerator) {
             result.SourcePolicies.emplace(computationId, std::move(policy));
         }
         current.emplace(computationId, std::move(snapshot));
@@ -898,7 +845,7 @@ TWindowProgressResult TWindowProgressTracker::Process(
     {
         TSystemTimestamp Event;
         EStreamState State = EStreamState::Active;
-        bool Covered = true;
+        i64 Epoch;
     };
 
     std::vector<THashMap<TTimestamp, std::optional<TResolution>>> resolved(Streams_.size());
@@ -923,7 +870,7 @@ TWindowProgressResult TWindowProgressTracker::Process(
         const auto& [computationId, localId, parents] = Streams_[index];
         const auto& snapshot = snapshotAt(computationId, limit);
         const auto* stream = snapshot.Streams.FindPtr(localId);
-        if (!snapshot.Full || !stream) {
+        if (snapshot.Epoch < 0 || !stream) {
             cache.emplace(limit, std::nullopt);
             return std::nullopt;
         }
@@ -931,8 +878,8 @@ TWindowProgressResult TWindowProgressTracker::Process(
         history.KeepFrom = std::min(history.KeepFrom, limit);
         const auto& latest = GetOrCrash(current, computationId);
         TResolution result{
-            .Event = std::min(PhysicalTime(limit), stream->Event),
-            .Covered = latest.MatchesCurrentReports && snapshot.MembershipTime == latest.MembershipTime,
+            .Event = snapshot.Epoch == epoch ? std::min(PhysicalTime(limit), stream->Event) : ZeroSystemTimestamp,
+            .Epoch = latest.Epoch >= 0 && snapshot.MembershipTime == latest.MembershipTime ? snapshot.Epoch : -1,
         };
         const auto parentLimit = snapshot.ParentLimit;
         const auto bounds = stream->Bounds;
@@ -947,7 +894,7 @@ TWindowProgressResult TWindowProgressTracker::Process(
             }
             result.Event = std::min(result.Event, prior->Event);
             parentState = std::min(parentState, prior->State);
-            result.Covered &= prior->Covered;
+            result.Epoch = std::min(result.Epoch, prior->Epoch);
         }
         if (bounds.Empty && parentState == EStreamState::Completed) {
             result.State = EStreamState::Completed;
@@ -958,10 +905,14 @@ TWindowProgressResult TWindowProgressTracker::Process(
         return result;
     };
 
-    std::vector<bool> incomplete(Streams_.size());
+    std::vector<i64> streamEpochs(Streams_.size());
     for (int index = 0; index < std::ssize(Streams_); ++index) {
         const auto progress = resolve(resolve, index, observedAt);
-        incomplete[index] = !progress || !progress->Covered;
+        auto& streamEpoch = streamEpochs[index];
+        streamEpoch = progress ? progress->Epoch : -1;
+        for (int parent : Streams_[index].Parents) {
+            streamEpoch = std::min(streamEpoch, streamEpochs[parent]);
+        }
         const auto& computationId = Streams_[index].ComputationId;
         const auto& localId = Streams_[index].StreamId;
         const auto& spec = GetOrCrash(Specs_, computationId);
@@ -988,32 +939,38 @@ TWindowProgressResult TWindowProgressTracker::Process(
         }
         const auto& snapshot = GetOrCrash(current, computationId);
         const auto* local = snapshot.Streams.FindPtr(localId);
-        if (snapshot.Full && local) {
+        if (local) {
             status->Time = snapshot.LatestCommit == NullTimestamp ? observedAt : snapshot.LatestCommit;
             status->Bounds = local->Bounds;
-            if (snapshot.MatchesCurrentReports) {
+            if (snapshot.Epoch == epoch && snapshot.MatchesCurrentReports) {
                 status->Progress->SystemWatermark = std::max(
                     status->Progress->SystemWatermark,
                     std::min(PhysicalTime(observedAt), local->System));
             }
             if (progress) {
-                if (progress->Covered) {
-                    status->Progress->Epoch = epoch;
+                status->Progress->Epoch = streamEpoch;
+                if (streamEpoch == epoch) {
                     status->Progress->State = progress->State;
                 }
                 status->Progress->EventWatermark = std::max(status->Progress->EventWatermark, progress->Event);
             }
+        }
+        if (input || spec->OutputStreamIds.contains(localId)) {
+            const auto watermark = streamEpoch == epoch && snapshot.MatchesCurrentReports
+                ? status->Progress->SystemWatermark
+                : ZeroSystemTimestamp;
+            result.InputSystemWatermark = std::min(result.InputSystemWatermark, watermark);
         }
         result.Streams[computationId].emplace(localId, std::move(status));
     }
 
     // An incomplete child can still need a parent that its traversal has not reached.
     for (int index = std::ssize(Streams_) - 1; index >= 0; --index) {
-        if (incomplete[index]) {
+        if (streamEpochs[index] != epoch) {
             const auto& stream = Streams_[index];
             GetOrCrash(histories, stream.ComputationId)->KeepFrom = NullTimestamp;
             for (int parent : stream.Parents) {
-                incomplete[parent] = true;
+                streamEpochs[parent] = -1;
             }
         }
     }

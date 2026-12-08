@@ -492,14 +492,12 @@ public:
         const bool replay = PendingProgressFacts_ && PendingProgressFacts_->Epoch == execution->GetEpoch();
         auto observations = CollectWindowObservations(flowView, PartitioningCoordinator_.Get(), jobReports);
         if (replay) {
-            // Older facts keep their timestamp on retry. Only matching live owners and
-            // source coverage can authorize drain, suppression and GC in this iteration.
+            // Keep fresh local bounds for drain. GC and suppression require the sampled reports.
             for (const auto& [computationId, fresh] : observations.Computations) {
                 const auto* sampled = PendingProgressFacts_->Computations.FindPtr(computationId);
                 if (!sampled || !HasSameProgressCoverage(*sampled, fresh)) {
                     flowView->EphemeralState->TraverseUncoveredComputations.insert(computationId);
                     observations.PartitionReports.erase(computationId);
-                    observations.LocalStates.erase(computationId);
                 }
             }
         }
@@ -531,6 +529,7 @@ public:
         }
         auto progress = New<TPipelineStatus>();
         progress->Epoch = execution->GetEpoch();
+        progress->InputSystemWatermark = result.InputSystemWatermark;
         for (const auto& [computationId, streams] : result.Streams) {
             const auto& spec = GetOrCrash(Spec_->Computations, computationId);
             for (const auto& [localId, status] : streams) {

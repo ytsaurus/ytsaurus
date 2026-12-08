@@ -53,6 +53,7 @@
 
 #include <yt/yt/core/ytree/convert.h>
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -442,6 +443,7 @@ struct TSinkInitProbe
     std::vector<TTimestamp> CommitTimestamps;
     std::vector<TComputationStatusPtr> ProcessingStatuses;
     TComputationStatusPtr StatusAfterTrim;
+    int HeartbeatEpoch = 0;
     bool PersistOutputMessages = false;
     bool AckOnDistribute = true;
     bool AckInPreSyncFlush = false;
@@ -750,7 +752,7 @@ private:
                 auto detachedStatus = GetStatus();
                 if (epoch + 1 == Probe_->EpochCount) {
                     // A heartbeat prepared before the last commit may finish trimming after it.
-                    TrimInflightHistory(Probe_->ProcessingStatuses[2]->InflightHistory.back()->CommitTimestamp);
+                    TrimInflightHistory(Probe_->ProcessingStatuses[4 * Probe_->HeartbeatEpoch + 2]->InflightHistory.back()->CommitTimestamp);
                 }
                 detachedStatus->NodeTraverse.Reset();
                 detachedStatus->StreamReports.clear();
@@ -1315,7 +1317,7 @@ void CheckCommittedStatusPublication(EProgressMode mode)
     EXPECT_EQ(first.front()->CommitTimestamp, probe.CommitTimestamps[probe.CommitTimestamps.size() - 2]);
     EXPECT_EQ(second.back()->CommitTimestamp, probe.CommitTimestamps.back());
     EXPECT_TRUE(first.front()->Bounds.contains(OutputStreamId));
-    EXPECT_THAT(probe.ProcessingStatuses[7]->InflightHistory, ElementsAre(first.back(), second.back()));
+    EXPECT_THAT(probe.ProcessingStatuses[7]->InflightHistory, ElementsAre(second.back()));
 
     ASSERT_TRUE(probe.StatusAfterTrim);
     EXPECT_THAT(probe.StatusAfterTrim->InflightHistory, ElementsAre(second.back()));
@@ -1331,6 +1333,44 @@ TEST(TComputationStatusPublicationTest, PublishesCommittedObservationWithTravers
         SCOPED_TRACE(ToString(mode));
         CheckCommittedStatusPublication(mode);
     }
+}
+
+TEST(TComputationStatusPublicationTest, ThinsCommitsBetweenHeartbeats)
+{
+    TSinkInitProbe probe;
+    probe.StatusProgressMode = EProgressMode::InflightWindows;
+    probe.EpochCount = 128;
+    probe.HeartbeatEpoch = 1;
+    auto error = RunProductionWiredComputation(MakeSpec({}), std::nullopt, &probe, false, true);
+    ASSERT_EQ(error.GetMessage(), "Processing status test completed");
+    ASSERT_EQ(probe.ProcessingStatuses.size(), 4u * probe.EpochCount);
+
+    std::vector<TInflightPointPtr> commits;
+    for (int epoch = 0; epoch < probe.EpochCount; ++epoch) {
+        commits.push_back(probe.ProcessingStatuses[4 * epoch + 2]->InflightHistory.back());
+    }
+    const auto& sampled = probe.ProcessingStatuses[4 * (probe.EpochCount - 1) + 2]->InflightHistory;
+    ASSERT_GE(sampled.size(), 2u);
+    EXPECT_LE(sampled.size(), 24u);
+    EXPECT_EQ(sampled.front(), commits.front());
+    EXPECT_EQ(sampled.back(), commits.back());
+    auto next = commits.begin();
+    for (const auto& point : sampled) {
+        auto it = std::find(next, commits.end(), point);
+        ASSERT_NE(it, commits.end());
+        if (it != next) {
+            EXPECT_LE(2 * (it - next + 1), commits.end() - it - 1);
+        }
+        next = it + 1;
+    }
+
+    // The last point in the first heartbeat was thinned before the job trimmed its history.
+    const auto& sent = commits[probe.HeartbeatEpoch];
+    ASSERT_LT(sent->CommitTimestamp, sampled[1]->CommitTimestamp);
+    auto expected = sampled;
+    expected.erase(expected.begin());
+    EXPECT_EQ(probe.ProcessingStatuses.back()->InflightHistory, expected);
+    EXPECT_THAT(probe.StatusAfterTrim->InflightHistory, ElementsAre(commits.back()));
 }
 
 TEST(TComputationStatusPublicationTest, SkippedTraverseTransactionKeepsPreviousPoint)
