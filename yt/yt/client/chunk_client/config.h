@@ -16,6 +16,9 @@ struct TFetchChunkSpecConfig
     int MaxChunksPerFetch;
     int MaxChunksPerLocateRequest;
 
+    //! Maximum number of tables whose metadata is fetched concurrently.
+    int MaxConcurrentTableFetches;
+
     REGISTER_YSON_STRUCT(TFetchChunkSpecConfig);
 
     static void Register(TRegistrar registrar);

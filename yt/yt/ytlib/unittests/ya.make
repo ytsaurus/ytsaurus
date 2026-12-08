@@ -23,6 +23,7 @@ SRCS(
     erasure_parts_reader_ut.cpp
     file_partition_utils_ut.cpp
     input_chunk_ut.cpp
+    input_table_info_ut.cpp
     job_phase_ut.cpp
     job_resources_ut.cpp
     journal_chunk_writer_ut.cpp

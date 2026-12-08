@@ -193,26 +193,23 @@ void TMultiTablePartitioner::CollectInput()
         inputTableNodeDirectory = Client_->GetNativeConnection()->GetNodeDirectory();
     }
 
-    for (const auto& [tableIndex, path] : Enumerate(Paths_)) {
-        auto transactionId = path.GetTransactionId();
+    auto inputTableInfos = CollectInputTablesInfo(
+        Paths_,
+        Client_,
+        inputTableNodeDirectory,
+        Options_.FetchChunkSpecConfig,
+        Options_.TransactionId,
+        {
+            TProtoExtensionTag<NTableClient::NProto::TBoundaryKeysExt>::Value,
+            TProtoExtensionTag<NTableClient::NProto::THeavyColumnStatisticsExt>::Value,
+        },
+        TGetUserObjectBasicAttributesOptions{
+            .OmitInaccessibleRows = Options_.OmitInaccessibleRows,
+        },
+        Logger);
 
-        // TODO(galtsev): make these requests asynchronously; see https://a.yandex-team.ru/review/2564596/details#comment-3570976
-        auto inputTableInfo = CollectInputTableInfo(
-            path,
-            Client_,
-            inputTableNodeDirectory,
-            Options_.FetchChunkSpecConfig,
-            transactionId
-                ? *transactionId
-                : Options_.TransactionId,
-            {
-                TProtoExtensionTag<NTableClient::NProto::TBoundaryKeysExt>::Value,
-                TProtoExtensionTag<NTableClient::NProto::THeavyColumnStatisticsExt>::Value,
-            },
-            TGetUserObjectBasicAttributesOptions{
-                .OmitInaccessibleRows = Options_.OmitInaccessibleRows,
-            },
-            Logger);
+    for (const auto& [tableIndex, path] : Enumerate(Paths_)) {
+        auto& inputTableInfo = inputTableInfos[tableIndex];
 
         YT_TLOG_DEBUG("Input chunks fetched")
             .With("TableIndex", tableIndex)

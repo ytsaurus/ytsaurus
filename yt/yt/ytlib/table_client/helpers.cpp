@@ -429,6 +429,48 @@ TInputTableInfo CollectInputTableInfo(
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::vector<TInputTableInfo> CollectInputTablesInfo(
+    const std::vector<TRichYPath>& paths,
+    const NNative::IClientPtr& client,
+    const TNodeDirectoryPtr& nodeDirectory,
+    const TFetchChunkSpecConfigPtr& config,
+    TTransactionId transactionId,
+    const std::vector<i32>& extensionTags,
+    const TGetUserObjectBasicAttributesOptions& getBasicAttributesOptions,
+    const TLogger& logger)
+{
+    std::vector<TCallback<TFuture<TInputTableInfo>()>> callbacks;
+    callbacks.reserve(paths.size());
+    for (const auto& path : paths) {
+        // Own all arguments: cancellation may outlive the caller's stack frame.
+        callbacks.push_back(BIND(
+            &CollectInputTableInfo,
+            path,
+            client,
+            nodeDirectory,
+            config,
+            path.GetTransactionId().value_or(transactionId),
+            extensionTags,
+            getBasicAttributesOptions,
+            logger)
+            .AsyncVia(GetCurrentInvoker()));
+    }
+
+    auto results = WaitFor(RunWithAllSucceededBoundedConcurrency(
+        std::move(callbacks),
+        config->MaxConcurrentTableFetches))
+        .ValueOrThrow();
+
+    std::vector<TInputTableInfo> inputTables;
+    inputTables.reserve(results.size());
+    for (auto& result : results) {
+        inputTables.push_back(std::move(result.Value()));
+    }
+    return inputTables;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void CheckUnavailableChunks(
     EUnavailableChunkStrategy strategy,
     EChunkAvailabilityPolicy policy,

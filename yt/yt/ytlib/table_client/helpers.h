@@ -105,6 +105,17 @@ TInputTableInfo CollectInputTableInfo(
     const NChunkClient::TGetUserObjectBasicAttributesOptions& getBasicAttributesOptions,
     const NLogging::TLogger& logger);
 
+//! Collect metadata concurrently, returning results in the same order as paths.
+std::vector<TInputTableInfo> CollectInputTablesInfo(
+    const std::vector<NYPath::TRichYPath>& paths,
+    const NApi::NNative::IClientPtr& client,
+    const NNodeTrackerClient::TNodeDirectoryPtr& nodeDirectory,
+    const NChunkClient::TFetchChunkSpecConfigPtr& config,
+    NObjectClient::TTransactionId transactionId,
+    const std::vector<i32>& extensionTags,
+    const NChunkClient::TGetUserObjectBasicAttributesOptions& getBasicAttributesOptions,
+    const NLogging::TLogger& logger);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void CheckUnavailableChunks(
