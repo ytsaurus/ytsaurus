@@ -492,6 +492,53 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TNullStatusErrorState
+    : public IStatusErrorState
+{
+public:
+    void SetError(TError /*error*/) override
+    { }
+
+    void ClearError() override
+    { }
+
+    IStatusErrorState::TStatus GetStatus() const override
+    {
+        return {};
+    }
+};
+
+class TNullStatusProfiler
+    : public IStatusProfiler
+{
+public:
+    IStatusErrorStatePtr ErrorState(TStringBuf /*name*/) override
+    {
+        static const IStatusErrorStatePtr state = New<TNullStatusErrorState>();
+        return state;
+    }
+
+    IStatusProfilerPtr WithPrefix(TStringBuf /*prefix*/) override
+    {
+        return this;
+    }
+
+    void Mute(bool /*muted*/) override
+    { }
+
+    bool IsMuted() const override
+    {
+        return false;
+    }
+
+    IStatusProfiler::TUnitedProfilerStatus GetStatus() const override
+    {
+        return {};
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -542,6 +589,12 @@ IStatusProfilerPtr CreateSyncStatusProfiler(const NLogging::TLogger& logger)
             .LogThrottle = TDuration::Zero(),
             .ReportPeriod = TDuration::Zero(),
         });
+}
+
+IStatusProfilerPtr GetNullStatusProfiler()
+{
+    static const IStatusProfilerPtr profiler = New<TNullStatusProfiler>();
+    return profiler;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
