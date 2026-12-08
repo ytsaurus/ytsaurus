@@ -12,10 +12,12 @@ class TDistributedThrottlerServiceProxy
     : public NRpc::TProxyBase
 {
 public:
-    DEFINE_RPC_PROXY(TDistributedThrottlerServiceProxy, DistributedThrottlerService,
+    DEFINE_RPC_PROXY(TDistributedThrottlerServiceProxy, FlowDistributedThrottlerService,
         .SetProtocolVersion(1));
 
     DEFINE_RPC_PROXY_METHOD(NProto, RequestQuota);
+    DEFINE_RPC_PROXY_METHOD(NProto, AdaptiveHandshake);
+    DEFINE_RPC_PROXY_METHOD(NProto, AdaptiveHeartbeat);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

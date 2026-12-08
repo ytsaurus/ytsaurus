@@ -2476,10 +2476,51 @@ TEST(TDynamicSpecTest, ClientConfigEqualityIgnoresServerOnlyFields)
     });
 }
 
-TEST(TDynamicSpecTest, ThrottlerModeDefaultsToPrefetching)
+TEST(TDynamicSpecTest, AdaptiveThrottlerDefaultsAndValidation)
 {
     EXPECT_EQ(New<TDynamicThrottlerSpec>()->Mode, EThrottlerMode::Prefetching);
-    EXPECT_ANY_THROW(ConvertTo<TDynamicThrottlerSpecPtr>(TYsonStringBuf("{mode=unknown;}")));
+    auto dynamicSpec = New<TDynamicPipelineSpec>();
+    auto& spec = dynamicSpec->Throttlers[TThrottlerId("api")];
+    spec = ConvertTo<TDynamicThrottlerSpecPtr>(TYsonStringBuf("{mode=adaptive;limit=6000;}"));
+    EXPECT_NO_THROW(ValidateDynamicPipelineSpec(dynamicSpec));
+    EXPECT_EQ(spec->Adaptive->LocalBucketPeriod, TDuration::MilliSeconds(100));
+    EXPECT_EQ(spec->ThrottleTimeout, TDuration::Minutes(5));
+    EXPECT_EQ(spec->Adaptive->HeartbeatPeriod, TDuration::Seconds(10));
+    EXPECT_EQ(spec->Adaptive->RateLeaseTimeout, TDuration::Seconds(30));
+    EXPECT_EQ(spec->Adaptive->AcceptableLag, TDuration::Minutes(2));
+    EXPECT_EQ(spec->Adaptive->DoublingBoost, 0.3);
+    spec = ConvertTo<TDynamicThrottlerSpecPtr>(TYsonStringBuf(
+        "{mode=adaptive;limit=6000;adaptive={local_bucket_period=250;doubling_boost=0;};}"));
+    EXPECT_EQ(spec->Adaptive->LocalBucketPeriod, TDuration::MilliSeconds(250));
+    EXPECT_EQ(spec->Adaptive->DoublingBoost, 0);
+    for (auto valid : {
+            "{mode=adaptive;limit=0;}",
+            "{mode=adaptive;limit=0.5;}",
+            "{mode=adaptive;limit=1e20;adaptive={local_bucket_period=1;};}",
+            "{mode=adaptive;use_class_weights_as_limit=%true;classes={small={weight=0.5;};};}"})
+    {
+        spec = ConvertTo<TDynamicThrottlerSpecPtr>(TYsonStringBuf(valid));
+        EXPECT_NO_THROW(ValidateDynamicPipelineSpec(dynamicSpec)) << valid;
+    }
+    for (auto invalid : {
+            "{mode=unknown;}",
+            "{adaptive={local_bucket_period=0;};}",
+            "{adaptive={local_bucket_period=-1;};}",
+            "{throttle_timeout=0;}",
+            "{throttle_timeout=-1;}",
+            "{mode=adaptive;}",
+            "{mode=adaptive;limit=1.7976931348623157e308;}",
+            "{mode=adaptive;limit=9223372036854775808.;adaptive={local_bucket_period=1000;};}",
+            "{limit=-1;}",
+            "{limit=%nan;}",
+            "{limit=%inf;}",
+            "{adaptive={heartbeat_period=0;};}",
+            "{adaptive={rate_lease_timeout=0;};}",
+            "{adaptive={acceptable_lag=0;};}",
+            "{adaptive={doubling_boost=%nan;};}"})
+    {
+        EXPECT_ANY_THROW(ConvertTo<TDynamicThrottlerSpecPtr>(TYsonStringBuf(invalid))) << invalid;
+    }
 }
 
 TEST(TDynamicSpecTest, ClassWeightsAsLimitSumsDeclaredWeights)

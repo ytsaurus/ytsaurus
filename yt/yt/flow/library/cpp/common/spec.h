@@ -1197,10 +1197,29 @@ DEFINE_REFCOUNTED_TYPE(TDynamicThrottlerClassSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TAdaptiveThrottlerConfig
+    : public NYTree::TYsonStruct
+{
+    TDuration AcceptableLag;
+    double DoublingBoost{};
+    TDuration HeartbeatPeriod;
+    TDuration RateLeaseTimeout;
+    TDuration LocalBucketPeriod;
+
+    REGISTER_YSON_STRUCT(TAdaptiveThrottlerConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TAdaptiveThrottlerConfig);
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TDynamicThrottlerSpec
     : public NYTree::TYsonStruct
 {
     EThrottlerMode Mode = EThrottlerMode::Prefetching;
+    TAdaptiveThrottlerConfigPtr Adaptive;
 
     //! Quota emitted globally per second. Null means unlimited, unless
     //! |UseClassWeightsAsLimit| derives the rate from the class weights.
@@ -1211,16 +1230,16 @@ struct TDynamicThrottlerSpec
     //! its weight in quota units per second. Mutually exclusive with |Limit|.
     bool UseClassWeightsAsLimit{};
 
-    //! Quota bucket refill window on the server.
+    //! Server bucket refill window in Prefetching mode.
     TDuration Period;
 
-    //! How often a client fetches a fresh batch of quota from the server.
+    //! Target interval between quota requests in Prefetching mode.
     TDuration RequestPeriod;
 
     //! Retrying channel for tolerating transient RPC errors and controller failover.
     NRpc::TRetryingChannelConfigPtr RetryingChannel;
 
-    //! Per-RPC timeout for RequestQuota calls.
+    //! RPC timeout for a Prefetching quota request or an Adaptive heartbeat.
     TDuration RpcTimeout;
 
     //! Maximum wait for a local Throttle call.
@@ -1228,6 +1247,7 @@ struct TDynamicThrottlerSpec
 
     THashMap<TQuotaClassId, TDynamicThrottlerClassSpecPtr> Classes;
 
+    //! Maximum quota granted in one server scheduling step in Prefetching mode.
     std::optional<i64> MaxGrantAmount;
 
     //! Quota emitted globally per second once |UseClassWeightsAsLimit| is

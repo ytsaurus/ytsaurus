@@ -1,14 +1,18 @@
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
+#include <yt/yt/flow/library/cpp/distributed_throttler/adaptive/controller.h>
+
 #include <yt/yt/flow/library/cpp/distributed_throttler/factory.h>
 #include <yt/yt/flow/library/cpp/distributed_throttler/server.h>
 
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 #include <yt/yt/core/concurrency/suspendable_invoker.h>
 
+#include <yt/yt/core/rpc/config.h>
 #include <yt/yt/core/rpc/local_channel.h>
 #include <yt/yt/core/rpc/local_server.h>
 #include <yt/yt/core/rpc/server.h>
@@ -29,6 +33,7 @@ protected:
     TActionQueuePtr Queue_;
     ISuspendableInvokerPtr ServerInvoker_;
     NRpc::IServerPtr Server_;
+    TAdaptiveThrottlerControllerPtr AdaptiveController_;
     IDistributedThrottlerServicePtr Service_;
     IWorkerThrottlerFactoryPtr WorkerFactory_;
     int NextClientId_ = 0;
@@ -38,11 +43,13 @@ protected:
         Queue_ = New<TActionQueue>("Test");
         ServerInvoker_ = CreateSuspendableInvoker(Queue_->GetInvoker());
         Server_ = NRpc::CreateLocalServer();
-        Service_ = CreateDistributedThrottlerService(
+        AdaptiveController_ = New<TAdaptiveThrottlerController>(ServerInvoker_);
+        Service_ = CreateDistributedThrottlerServiceWithAdaptiveController(
             New<TDistributedThrottlerServiceConfig>(),
             ServerInvoker_,
             {},
-            {});
+            {},
+            AdaptiveController_);
         Server_->RegisterService(Service_->GetRpcService());
         Server_->Start();
         WorkerFactory_ = CreateWorkerThrottlerFactory({}, NRpc::CreateLocalChannel(Server_));
@@ -60,12 +67,18 @@ protected:
         std::initializer_list<std::pair<std::string, TDynamicThrottlerSpecPtr>> specs)
     {
         auto config = New<TDistributedThrottlerServiceConfig>();
+        THashMap<TThrottlerId, TDynamicThrottlerSpecPtr> adaptiveSpecs;
         for (const auto& [id, spec] : specs) {
-            auto bucket = New<TDistributedThrottlerBucketConfig>();
-            bucket->Throttler = spec->BuildThroughputConfig();
-            bucket->ClassWeights = spec->BuildClassWeights();
-            config->Throttlers.emplace(id, bucket);
+            if (spec->Mode == EThrottlerMode::Adaptive) {
+                adaptiveSpecs.emplace(id, spec);
+            } else {
+                auto bucket = New<TDistributedThrottlerBucketConfig>();
+                bucket->Throttler = spec->BuildThroughputConfig();
+                bucket->ClassWeights = spec->BuildClassWeights();
+                config->Throttlers.emplace(id, bucket);
+            }
         }
+        AdaptiveController_->Reconfigure(adaptiveSpecs);
         Service_->Reconfigure(config);
     }
 
@@ -120,6 +133,7 @@ TEST_F(TDistributedThrottlerFactoryTest, WorkerReconfigurationPreservesHandlesAn
     EXPECT_THROW_WITH_SUBSTRING(factory->GetClientOrThrow("api"), "not configured");
 
     auto spec = MakeSpec(1000);
+    spec->RequestPeriod = TDuration::Minutes(20);
     ReconfigureServer({{"api", spec}});
     WorkerFactory_->Reconfigure(MakeSpecs({{"api", spec}}));
     auto handle = factory->GetClientOrThrow("api");
@@ -137,6 +151,58 @@ TEST_F(TDistributedThrottlerFactoryTest, WorkerReconfigurationPreservesHandlesAn
     EXPECT_FALSE(WaitFor(handle->Throttle(1)).IsOK());
     WorkerFactory_->Reconfigure(MakeSpecs({{"api", spec}}));
     EXPECT_EQ(handle, factory->TryGetClient("api"));
+}
+
+TEST_F(TDistributedThrottlerFactoryTest, AdaptiveHelpersExposeCreditAndJobQueue)
+{
+    auto spec = MakeSpec(10, EThrottlerMode::Adaptive);
+    ReconfigureServer({{"api", spec}});
+    auto factory = MakeFactory({{"api", spec}});
+    auto client = factory->GetClientOrThrow("api");
+
+    EXPECT_TRUE(client->IsOverdraft());
+    EXPECT_EQ(TDuration::Max(), client->GetEstimatedOverdraftDuration());
+    EXPECT_EQ(0, client->TryAcquireAvailable(0));
+    client->Acquire(1);
+    client->Release(1);
+
+    WaitFor(client->Throttle(1000).WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    EXPECT_LT(client->GetAvailable(), 0);
+    EXPECT_TRUE(client->IsOverdraft());
+    EXPECT_EQ(0, client->TryAcquireAvailable(10));
+    EXPECT_EQ(TDuration::Zero(), client->GetEstimatedOverdraftDuration());
+
+    auto pending = client->Throttle(20);
+    EXPECT_EQ(20, client->GetQueueTotalAmount());
+    EXPECT_EQ(TDuration::Seconds(2), client->GetEstimatedOverdraftDuration());
+    pending.Cancel(TError("Test finished"));
+}
+
+TEST_F(TDistributedThrottlerFactoryTest, ModeChangesRebindExistingHandle)
+{
+    auto prefetching = MakeSpec(100);
+    auto factory = MakeFactory({{"api", prefetching}});
+    auto handle = factory->GetClientOrThrow("api");
+    handle->Release(7);
+    EXPECT_EQ(handle->GetAvailable(), 7);
+
+    auto adaptive = MakeSpec(0, EThrottlerMode::Adaptive);
+    ReconfigureServer({{"api", adaptive}});
+    WorkerFactory_->Reconfigure(MakeSpecs({{"api", adaptive}}));
+    EXPECT_EQ(handle, factory->GetClientOrThrow("api"));
+    EXPECT_EQ(handle->GetAvailable(), 0);
+    EXPECT_FALSE(handle->TryAcquire(1));
+    auto pending = handle->Throttle(1);
+    EXPECT_FALSE(pending.IsSet());
+
+    WorkerFactory_->Reconfigure(MakeSpecs({{"api", prefetching}}));
+    auto error = WaitFor(pending.WithTimeout(TDuration::Seconds(5)));
+    EXPECT_TRUE(error.FindMatching(EErrorCode::ThrottlerConfigurationMismatch)) << ToString(error);
+    EXPECT_EQ(handle, factory->GetClientOrThrow("api"));
+    EXPECT_EQ(handle->GetAvailable(), 0);
+    handle->Release(3);
+    EXPECT_TRUE(handle->TryAcquire(3));
 }
 
 TEST_F(TDistributedThrottlerFactoryTest, TerminalQuotaErrorPersistsUntilClientReplacement)
@@ -215,6 +281,183 @@ TEST_F(TDistributedThrottlerFactoryTest, PendingRequestKeepsOriginalTimeout)
 
     ReconfigureServer({{"api", MakeSpec(1000)}});
     EXPECT_TRUE(WaitFor(handle->Throttle(1).WithTimeout(TDuration::Seconds(3))).IsOK());
+}
+
+TEST_F(TDistributedThrottlerFactoryTest, ModeMismatchFailsPendingRequest)
+{
+    for (auto mode : {EThrottlerMode::Adaptive, EThrottlerMode::Prefetching}) {
+        SCOPED_TRACE(ToString(mode));
+        auto otherMode = mode == EThrottlerMode::Adaptive ? EThrottlerMode::Prefetching : EThrottlerMode::Adaptive;
+        ReconfigureServer({{"api", MakeSpec(100, otherMode)}});
+        auto factory = MakeFactory({{"api", MakeSpec(100, mode)}});
+        auto result = WaitFor(factory->GetClientOrThrow("api")->Throttle(1).WithTimeout(TDuration::Seconds(5)));
+        EXPECT_TRUE(result.FindMatching(EErrorCode::ThrottlerConfigurationMismatch)) << ToString(result);
+    }
+}
+
+TEST_F(TDistributedThrottlerFactoryTest, NewJobReplacesFailedAdaptivePool)
+{
+    auto spec = MakeSpec(100, EThrottlerMode::Adaptive);
+    auto failedJob = MakeFactory({{"api", spec}});
+    auto failed = failedJob->GetClientOrThrow("api");
+    auto error = WaitFor(failed->Throttle(1).WithTimeout(TDuration::Seconds(5)));
+    ASSERT_TRUE(error.FindMatching(EErrorCode::ThrottlerConfigurationMismatch)) << ToString(error);
+
+    ReconfigureServer({{"api", spec}});
+    auto restartedJob = WorkerFactory_->CreateFactory("restarted", CreateSyncStatusProfiler(), {}, {});
+    auto restarted = restartedJob->GetClientOrThrow("api");
+    EXPECT_TRUE(WaitFor(restarted->Throttle(1).WithTimeout(TDuration::Seconds(30))).IsOK());
+    EXPECT_TRUE(WaitFor(failed->Throttle(1)).FindMatching(EErrorCode::ThrottlerConfigurationMismatch));
+    EXPECT_THROW_WITH_SUBSTRING(failed->GetQueueTotalAmount(), "not configured");
+    EXPECT_THROW(failed->Release(1), std::exception);
+}
+
+TEST_F(TDistributedThrottlerFactoryTest, AdaptiveJobsReportControlRpcRetries)
+{
+    auto spec = MakeSpec(100, EThrottlerMode::Adaptive);
+    spec->Adaptive->HeartbeatPeriod = TDuration::MilliSeconds(50);
+    spec->RetryingChannel->EnableExponentialRetryBackoffs = false;
+    spec->RetryingChannel->RetryAttempts = 100;
+    spec->RetryingChannel->RetryBackoffTime = TDuration::MilliSeconds(100);
+    ReconfigureServer({{"api", spec}});
+    WorkerFactory_->Reconfigure(MakeSpecs({{"api", spec}}));
+
+    auto firstStatus = CreateSyncStatusProfiler();
+    auto firstJob = WorkerFactory_->CreateFactory("first", firstStatus, {}, {});
+    auto first = firstJob->GetClientOrThrow("api");
+    ASSERT_TRUE(Server_->UnregisterService(Service_->GetRpcService()));
+    auto pending = first->Throttle(1);
+    auto hasRpcError = [] (const IStatusProfilerPtr& profiler) {
+        auto status = profiler->GetStatus();
+        auto* error = status.Errors.FindPtr("/api/control_rpc");
+        return error && error->FindMatching(NRpc::EErrorCode::NoSuchService);
+    };
+    WaitForPredicate([&] {
+        return hasRpcError(firstStatus);
+    },
+        "Handshake retry");
+    EXPECT_FALSE(pending.IsSet());
+
+    WaitFor(ServerInvoker_->Suspend())
+        .ThrowOnError();
+    Server_->RegisterService(Service_->GetRpcService());
+    auto secondStatus = CreateSyncStatusProfiler();
+    auto secondJob = WorkerFactory_->CreateFactory("second", secondStatus, {}, {});
+    auto second = secondJob->GetClientOrThrow("api");
+    WaitForPredicate([&] {
+        return hasRpcError(secondStatus);
+    },
+        "New client during handshake retry");
+
+    ServerInvoker_->Resume();
+    WaitFor(pending.WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    auto recovered = [&] {
+        return firstStatus->GetStatus().Errors.empty() && secondStatus->GetStatus().Errors.empty();
+    };
+    WaitForPredicate(recovered, "Jobs recovered after handshake");
+
+    ASSERT_TRUE(Server_->UnregisterService(Service_->GetRpcService()));
+    WaitForPredicate([&] {
+        return hasRpcError(firstStatus) && hasRpcError(secondStatus);
+    },
+        "Heartbeat retry");
+    second.Reset();
+    secondJob.Reset();
+    WaitForPredicate([&] {
+        return secondStatus->GetStatus().Errors.empty();
+    },
+        "Detached client");
+    Server_->RegisterService(Service_->GetRpcService());
+    WaitForPredicate(recovered, "Job recovered after heartbeat");
+}
+
+TEST_F(TDistributedThrottlerFactoryTest, AdaptiveClientKeepsFinalRpcError)
+{
+    auto spec = MakeSpec(100, EThrottlerMode::Adaptive);
+    spec->RetryingChannel->EnableExponentialRetryBackoffs = false;
+    spec->RetryingChannel->RetryAttempts = 2;
+    spec->RetryingChannel->RetryBackoffTime = TDuration::MilliSeconds(1);
+    ReconfigureServer({{"api", spec}});
+    auto factory = MakeFactory({{"api", spec}});
+    auto client = factory->GetClientOrThrow("api");
+    ASSERT_TRUE(Server_->UnregisterService(Service_->GetRpcService()));
+    auto error = WaitFor(client->Throttle(1).WithTimeout(TDuration::Seconds(5)));
+    EXPECT_TRUE(error.FindMatching(NRpc::EErrorCode::NoSuchService)) << ToString(error);
+
+    Server_->RegisterService(Service_->GetRpcService());
+    EXPECT_TRUE(WaitFor(client->Throttle(1)).FindMatching(NRpc::EErrorCode::NoSuchService));
+    EXPECT_THROW(client->TryAcquire(1), std::exception);
+    EXPECT_THROW(client->TryAcquireAvailable(1), std::exception);
+    EXPECT_THROW(client->Acquire(1), std::exception);
+    EXPECT_THROW(client->Release(1), std::exception);
+    EXPECT_THROW(client->IsOverdraft(), std::exception);
+    EXPECT_THROW(client->GetEstimatedOverdraftDuration(), std::exception);
+}
+
+TEST_F(TDistributedThrottlerFactoryTest, AdaptiveWorkerRejoinsAfterControllerLosesSession)
+{
+    auto spec = MakeSpec(100, EThrottlerMode::Adaptive);
+    spec->Adaptive->HeartbeatPeriod = TDuration::MilliSeconds(50);
+    spec->Adaptive->RateLeaseTimeout = TDuration::MilliSeconds(150);
+    ReconfigureServer({{"api", spec}});
+    auto factory = MakeFactory({{"api", spec}});
+    auto client = factory->GetClientOrThrow("api");
+    WaitFor(client->Throttle(1).WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+
+    WaitFor(ServerInvoker_->Suspend())
+        .ThrowOnError();
+    AdaptiveController_->Reconfigure({});
+    ReconfigureServer({{"api", spec}});
+    WaitFor(TDelayedExecutor::MakeDelayed(spec->Adaptive->RateLeaseTimeout * 2))
+        .ThrowOnError();
+    auto pending = client->Throttle(1);
+    EXPECT_FALSE(pending.IsSet());
+    ServerInvoker_->Resume();
+    EXPECT_TRUE(WaitFor(pending.WithTimeout(TDuration::Seconds(5))).IsOK());
+}
+
+TEST_F(TDistributedThrottlerFactoryTest, AdaptiveUsesSetPriorityAsTheReferenceForOtherWorkers)
+{
+    auto spec = MakeSpec(1000, EThrottlerMode::Adaptive);
+    ReconfigureServer({{"api", spec}});
+    WorkerFactory_->Reconfigure(MakeSpecs({{"api", spec}}));
+    auto leader = WorkerFactory_->CreateFactoryForComputation("leader", CreateSyncStatusProfiler(), {}, {}, "stage");
+    leader->SetPriority(220);
+    WaitFor(leader->GetClientOrThrow("api")->Throttle(1).WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+
+    // Only the first peer shares a computation with the leader.
+    TPartitionSample peer{
+        .ClientId = "peer",
+        .ComputationId = "stage",
+        .ClassId = DefaultQuotaClassId,
+        .Priority = 100,
+        .Active = true,
+    };
+    auto other = peer;
+    other.ClientId = "other";
+    other.ComputationId = "other_stage";
+    auto reply = AdaptiveController_->Request({
+            .ThrottlerId = "api",
+            .WorkerId = "other_worker",
+            .SessionId = AdaptiveController_->Handshake("api", "other_worker")
+                .ValueOrThrow(),
+            .Sequence = 1,
+            .Samples = {peer, other},
+                                              })
+        .ValueOrThrow();
+    EXPECT_NEAR(reply.ClientWeights.at("peer") / reply.ClientWeights.at("other"), 1.3, 1e-9);
+}
+
+TEST_F(TDistributedThrottlerFactoryTest, AdmitsWholeBatchAboveConfiguredRate)
+{
+    auto spec = MakeSpec(100, EThrottlerMode::Adaptive);
+    ReconfigureServer({{"api", spec}});
+    auto factory = MakeFactory({{"api", spec}});
+    auto result = WaitFor(factory->GetClientOrThrow("api")->Throttle(101).WithTimeout(TDuration::Seconds(5)));
+    EXPECT_TRUE(result.IsOK()) << ToString(result);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

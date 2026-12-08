@@ -116,6 +116,8 @@
 
 {% include [_](./NYT_NFlow_NWorker_TWorkerConfig.md) %}
 
+{% include [_](./NYT_NFlow_TAdaptiveThrottlerConfig.md) %}
+
 {% include [_](./NYT_NFlow_TAtMostOnceStrategyDynamicParameters.md) %}
 
 {% include [_](./NYT_NFlow_TAtMostOnceStrategyParameters.md) %}

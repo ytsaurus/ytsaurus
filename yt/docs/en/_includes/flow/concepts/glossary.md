@@ -106,7 +106,7 @@ Currently, resources can only be static (that is, unchangeable without a restart
 
 ## Distributed Throttler {#distributed-throttler}
 
-In Flow, you can create named distributed throttlers that are shared across all [jobs](#job) in a pipeline. They’re used to limit the load on external APIs, balance throughput between [partitions](#partition) of a single [computation](#computation), or slow down reading from sources. They’re implemented as a [token bucket](https://en.wikipedia.org/wiki/Token_bucket) on the controller; jobs request a quota before processing messages or manually from user code. For more details, see the [Distributed Throttler](../../../flow/concepts/distributed_throttler.md) section.
+In Flow, you can create named distributed throttlers that are shared across all [jobs](#job) in a pipeline. They’re used to limit the load on external APIs, balance throughput between [partitions](#partition) of a single [computation](#computation), or slow down reading from sources. The `prefetching` mode uses a [token bucket](https://en.wikipedia.org/wiki/Token_bucket) on the controller. Adaptive shares quota by the cost of advancing each partition’s job priority and by its lag behind other active partitions in the same computation. Jobs request quota before processing messages or manually from user code. For more details, see the [Distributed Throttler](../../../flow/concepts/distributed_throttler.md) section.
 
 ## State {#state}
 

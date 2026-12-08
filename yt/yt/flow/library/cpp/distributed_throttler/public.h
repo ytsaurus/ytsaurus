@@ -12,6 +12,9 @@ namespace NYT::NFlow::NDistributedThrottler {
 
 inline const TQuotaClassId DefaultQuotaClassId = NFlow::DefaultQuotaClassName;
 
+DECLARE_REFCOUNTED_CLASS(TAdaptiveThrottlerController);
+DECLARE_REFCOUNTED_CLASS(TAdaptiveThrottlerWorker);
+DECLARE_REFCOUNTED_CLASS(TInputAdmissionPool);
 DECLARE_REFCOUNTED_STRUCT(IDistributedThrottlerService);
 DECLARE_REFCOUNTED_STRUCT(TDistributedThrottlerServiceConfig);
 
