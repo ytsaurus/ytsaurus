@@ -641,6 +641,7 @@ ITransactionPtr TQueryContext::GetOrStartDynamicTableWriteTransaction()
 void TQueryContext::CommitWriteTransaction()
 {
     if (DynamicTableWriteTransaction_) {
+        auto timerGuard = CreateStatisticsTimerGuard("/sink_to_storage/commit_time"_SP);
         WaitFor(DynamicTableWriteTransaction_->Commit())
             .ThrowOnError();
     }
