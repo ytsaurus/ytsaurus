@@ -14,6 +14,8 @@
 
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
+#include <any>
+
 namespace NYT::NChunkPools {
 
 ////////////////////////////////////////////////////////////////////////////////
