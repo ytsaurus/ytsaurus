@@ -122,6 +122,19 @@ TCypressObjectRepository::TObjectSnapshotPtr TCypressObjectRepository::BuildSnap
         const auto& attributes = child->Attributes();
         auto name = attributes.Get<std::string>("key");
 
+        // COMPAT(buyval01): Documents without the type attribute are dictionaries.
+        if (auto serializedType = attributes.FindYson("chyt_object_type")) {
+            auto type = ConvertToNode(serializedType);
+            if (type->GetType() != ENodeType::String ||
+                type->AsString()->GetValue() != DictionaryObjectType)
+            {
+                YT_LOG_WARNING("Skipping clique object with unsupported type (Name: %v, Type: %v)",
+                    name,
+                    ConvertToYsonString(serializedType, NYson::EYsonFormat::Text));
+                continue;
+            }
+        }
+
         auto value = attributes.Find<std::string>("value");
         if (!value) {
             YT_LOG_WARNING("Clique object node is missing \"value\" attribute, skipping (Name: %v)",
@@ -130,17 +143,14 @@ TCypressObjectRepository::TObjectSnapshotPtr TCypressObjectRepository::BuildSnap
         }
 
         TObjectSnapshot::TEntry entry;
-        // COMPAT(buyval01): Documents without the type attribute are dictionaries.
-        entry.Type = attributes.Find<std::string>("chyt_object_type").value_or(DictionaryObjectType);
+        entry.Type = DictionaryObjectType;
         entry.Value = std::move(*value);
         entry.Revision = attributes.Get<NHydra::TRevision>("revision");
         if (auto modificationTime = attributes.Find<TInstant>("modification_time")) {
             entry.UpdateTime = DBPoco::Timestamp::fromEpochTime(modificationTime->TimeT());
         }
 
-        if (entry.Type == DictionaryObjectType) {
-            snapshot->DictionaryNames.insert(name);
-        }
+        snapshot->DictionaryNames.insert(name);
         snapshot->Entries.emplace(std::move(name), std::move(entry));
     }
 
