@@ -29,6 +29,13 @@ struct IWorkerThrottlerFactory
 
     virtual void Reconfigure(
         const THashMap<NFlow::TThrottlerId, TDynamicThrottlerSpecPtr>& specs) = 0;
+
+    virtual IJobThrottlerFactoryPtr CreateFactoryForComputation(
+        std::string clientId,
+        IStatusProfilerPtr statusProfiler,
+        NLogging::TLogger logger,
+        NProfiling::TProfiler profiler,
+        std::string computationId);
 };
 
 DEFINE_REFCOUNTED_TYPE(IWorkerThrottlerFactory);

@@ -2,10 +2,14 @@
 
 #include "service_proxy.h"
 
+#include <yt/yt/flow/library/cpp/distributed_throttler/adaptive/controller.h>
+
 #include <yt/yt/flow/library/cpp/distributed_throttler/prefetching/bucket.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 #include <yt/yt/core/concurrency/serialized_invoker.h>
+
+#include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/rpc/response_keeper.h>
 #include <yt/yt/core/rpc/service_detail.h>
@@ -15,6 +19,8 @@
 namespace NYT::NFlow::NDistributedThrottler {
 
 using namespace NRpc;
+
+using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -31,13 +37,15 @@ public:
         TDistributedThrottlerServiceConfigPtr config,
         IInvokerPtr invoker,
         NLogging::TLogger logger,
-        NProfiling::TProfiler profiler)
+        NProfiling::TProfiler profiler,
+        TAdaptiveThrottlerControllerPtr adaptiveController)
         : TServiceBase(
             invoker,
             TDistributedThrottlerServiceProxy::GetDescriptor(),
             logger ? logger : DefaultLogger)
         , Invoker_(std::move(invoker))
         , Profiler_(std::move(profiler))
+        , AdaptiveController_(std::move(adaptiveController))
         , ResponseKeeper_(CreateResponseKeeper(
             config->ResponseKeeper,
             NConcurrency::CreateSerializedInvoker(Invoker_),
@@ -48,6 +56,11 @@ public:
         // handler: ReplyFrom then forwards it to the bucket, which refunds the
         // request instead of granting quota nobody is waiting for any more.
         RegisterMethod(RPC_SERVICE_METHOD_DESC(RequestQuota)
+                .SetCancelable(true));
+
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(AdaptiveHandshake)
+                .SetCancelable(true));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(AdaptiveHeartbeat)
                 .SetCancelable(true));
 
         ResponseKeeper_->Start();
@@ -114,7 +127,8 @@ public:
         }
 
         for (const auto& bucket : toStop) {
-            bucket->Stop();
+            bucket->Stop(TError(NFlow::EErrorCode::ThrottlerConfigurationMismatch,
+                "Prefetching throttler was removed or replaced"));
         }
     }
 
@@ -128,12 +142,15 @@ public:
 private:
     const IInvokerPtr Invoker_;
     const NProfiling::TProfiler Profiler_;
+    const TAdaptiveThrottlerControllerPtr AdaptiveController_;
     const IResponseKeeperPtr ResponseKeeper_;
 
     YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, BucketsLock_);
     THashMap<std::string, TDistributedThrottlerBucketPtr> Buckets_;
 
     DECLARE_RPC_SERVICE_METHOD(NProto, RequestQuota);
+    DECLARE_RPC_SERVICE_METHOD(NProto, AdaptiveHandshake);
+    DECLARE_RPC_SERVICE_METHOD(NProto, AdaptiveHeartbeat);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -169,7 +186,9 @@ DEFINE_RPC_SERVICE_METHOD(TDistributedThrottlerService, RequestQuota)
 
     auto bucket = FindBucket(throttlerId);
     if (!bucket) {
-        context->Reply(TError("Unknown throttler %Qv", throttlerId));
+        context->Reply(TError(NFlow::EErrorCode::ThrottlerConfigurationMismatch,
+            "Unknown throttler %Qv in prefetching mode",
+            throttlerId));
         return;
     }
 
@@ -184,17 +203,84 @@ DEFINE_RPC_SERVICE_METHOD(TDistributedThrottlerService, RequestQuota)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+DEFINE_RPC_SERVICE_METHOD(TDistributedThrottlerService, AdaptiveHandshake)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(AdaptiveController_, NFlow::EErrorCode::ThrottlerConfigurationMismatch, "Adaptive throttler coordinator is not configured");
+
+    response->set_session_id(AdaptiveController_->Handshake(request->throttler_id(), request->worker_id())
+            .ValueOrThrow());
+    context->Reply();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+DEFINE_RPC_SERVICE_METHOD(TDistributedThrottlerService, AdaptiveHeartbeat)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(AdaptiveController_, NFlow::EErrorCode::ThrottlerConfigurationMismatch, "Adaptive throttler coordinator is not configured");
+
+    TRateExchangeRequest exchange{
+        .ThrottlerId = request->throttler_id(),
+        .WorkerId = request->worker_id(),
+        .SessionId = request->session_id(),
+        .Sequence = request->sequence(),
+    };
+    exchange.Samples.reserve(request->samples_size());
+    for (const auto& sample : request->samples()) {
+        exchange.Samples.push_back({
+            .ClientId = sample.client_id(),
+            .ComputationId = sample.computation_id(),
+            .ClassId = sample.class_id(),
+            .Priority = sample.priority(),
+            .Admitted = sample.admitted(),
+            .Active = sample.active(),
+            .QuotaLimited = sample.quota_limited(),
+            .NeedsWholeToken = sample.needs_whole_token(),
+            .UnmetImmediateDemand = sample.unmet_immediate_demand(),
+        });
+    }
+    auto reply = AdaptiveController_->Request(std::move(exchange))
+        .ValueOrThrow();
+    response->set_handshake_required(reply.HandshakeRequired);
+    response->set_rate(reply.Rate);
+    response->set_lease_timeout(ToProto(reply.LeaseTimeout));
+    for (const auto& [classId, weight] : reply.ClassWeights) {
+        (*response->mutable_class_weights())[classId] = weight;
+    }
+    for (const auto& [clientId, weight] : reply.ClientWeights) {
+        (*response->mutable_client_weights())[clientId] = weight;
+    }
+    context->Reply();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 IDistributedThrottlerServicePtr CreateDistributedThrottlerService(
     TDistributedThrottlerServiceConfigPtr config,
     IInvokerPtr invoker,
     NLogging::TLogger logger,
     NProfiling::TProfiler profiler)
 {
+    return CreateDistributedThrottlerServiceWithAdaptiveController(
+        std::move(config),
+        std::move(invoker),
+        std::move(logger),
+        std::move(profiler),
+        nullptr);
+}
+
+IDistributedThrottlerServicePtr CreateDistributedThrottlerServiceWithAdaptiveController(
+    TDistributedThrottlerServiceConfigPtr config,
+    IInvokerPtr invoker,
+    NLogging::TLogger logger,
+    NProfiling::TProfiler profiler,
+    TAdaptiveThrottlerControllerPtr adaptiveController)
+{
     return New<TDistributedThrottlerService>(
         std::move(config),
         std::move(invoker),
         std::move(logger),
-        std::move(profiler));
+        std::move(profiler),
+        std::move(adaptiveController));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

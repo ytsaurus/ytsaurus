@@ -113,11 +113,12 @@ TComputationBase::TComputationBase(
         StandaloneThrottlerFactory_ = NDistributedThrottler::CreateWorkerThrottlerFactory(
             DynamicContext_->Throttlers,
             NRpc::CreateRoamingChannel(New<TControllerChannelProvider>(Context_->DistributedThrottlerControllerChannelProvider)));
-        JobThrottlerFactory_ = StandaloneThrottlerFactory_->CreateFactory(
+        JobThrottlerFactory_ = StandaloneThrottlerFactory_->CreateFactoryForComputation(
             ToString(Context_->Job->JobId),
             Context_->StatusProfiler->WithPrefix("/throttlers"),
             Logger.WithTag("Factory", "Throttler"),
-            Context_->Profiler.WithPrefix("/throttlers"));
+            Context_->Profiler.WithPrefix("/throttlers"),
+            std::string(Context_->Partition->ComputationId.Underlying()));
         JobThrottlerFactory_->SetQuotaClasses(GetDynamicSpec()->GetThrottlerQuotaClasses());
     }
 

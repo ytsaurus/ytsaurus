@@ -1,5 +1,7 @@
 from collections import Counter
+import json
 import time
+from urllib.request import Request, urlopen
 
 import pytest
 import yatest.common
@@ -77,7 +79,9 @@ class Test(FlowTestBase):
         classes = pipeline_config["dynamic_spec"]["throttlers"]["output_quota"]["classes"]
         return sum(class_spec["weight"] for class_spec in classes.values())
 
-    def prepare_pipeline_config(self, finite=True, watermark_alignment=None, class_weights_as_limit=False):
+    def prepare_pipeline_config(
+        self, finite=True, watermark_alignment=None, class_weights_as_limit=False, mode="prefetching"
+    ):
         pipeline_config = get_yson_config(PIPELINE_CONFIG_PATH)
 
         for source, computation in [
@@ -117,6 +121,7 @@ class Test(FlowTestBase):
             "queue_path"
         ] = self.output_queue
         output_quota = pipeline_config["dynamic_spec"]["throttlers"]["output_quota"]
+        output_quota["mode"] = mode
         if class_weights_as_limit:
             # The class weights become absolute rates and the only source of the
             # bucket's limit.
@@ -163,12 +168,13 @@ class Test(FlowTestBase):
         wait(is_applied, timeout=180)
 
     @pytest.mark.authors(["mikari"])
-    def test_computation_uses_throttler(self):
+    @pytest.mark.parametrize("mode", ["prefetching", "adaptive"])
+    def test_computation_uses_throttler(self, mode):
         """Pipeline with a throttler-using computation completes and emits all messages."""
         run_yt_sync("primary", self.work_yt_path)
 
         self.write_input_data(EVENT_COUNT)
-        pipeline_config_path = self.prepare_pipeline_config()
+        pipeline_config_path = self.prepare_pipeline_config(mode=mode)
 
         with self.start_flow_process_federation(
             pipeline_binary_args={"--config": pipeline_config_path},
@@ -178,6 +184,109 @@ class Test(FlowTestBase):
             self.wait_pipeline_state("completed", timeout=180)
 
         assert self.count_output_rows() == EVENT_COUNT
+
+    def get_running_job_ids(self):
+        statuses = self.client.get_flow_view(
+            self.pipeline_path, view_path="/feedback/partition_job_statuses", cache=False
+        )
+        return {
+            status["current_job_status"]["job_id"]
+            for status in statuses.values()
+            if status.get("current_job_status", {}).get("inited_time") is not None
+        }
+
+    def wait_for_running_job_ids(self, pipeline_config):
+        # Each input queue has one tablet and contributes one reader job.
+        throttled = pipeline_config["dynamic_spec"]["computations"]["Throttled"]
+        expected_count = len(self.input_queues) + throttled["parameters"]["desired_partition_count"]
+        jobs = set()
+
+        def all_jobs_running():
+            nonlocal jobs
+            jobs = self.get_running_job_ids()
+            return len(jobs) == expected_count
+
+        wait(all_jobs_running, timeout=180, error_message=f"Expected {expected_count} initialized jobs")
+        return jobs
+
+    @pytest.mark.authors(["mikari"])
+    def test_throttler_dynamic_lifecycle(self):
+        run_yt_sync("primary", self.work_yt_path)
+        pipeline_config = get_yson_config(self.prepare_pipeline_config(finite=False, mode="prefetching"))
+        for name in ("ReaderVip", "ReaderRegular", "ReaderBulk"):
+            computation = pipeline_config["dynamic_spec"]["computations"][name]
+            computation.pop("input_rows_throttler_id")
+            computation.pop("input_rows_throttler_class_id")
+        del pipeline_config["dynamic_spec"]["throttlers"]["output_quota"]
+        pipeline_config_path = self.dump_config_to_log_dir(pipeline_config, "dynamic_lifecycle.yson")
+
+        with self.start_flow_process_federation(
+            pipeline_binary_args={"--config": pipeline_config_path},
+            workers_count=1,
+            controllers_count=1,
+        ) as federation:
+            self.write_input_data(30)
+            wait(lambda: self.count_output_rows() == 30, timeout=180)
+            jobs = self.wait_for_running_job_ids(pipeline_config)
+            partitions = self.client.get_flow_view(
+                self.pipeline_path, view_path="/state/execution_spec/layout/partitions", cache=False
+            )
+            reader_partition_id = next(
+                partition_id
+                for partition_id, partition in partitions.items()
+                if partition["computation_id"] == "ReaderVip"
+            )
+
+            def reader_applied_spec(epoch):
+                status = self.client.get_flow_view(
+                    self.pipeline_path,
+                    view_path=f"/feedback/partition_job_statuses/{reader_partition_id}/current_job_status",
+                    cache=False,
+                )
+                return (status.get("processing_observation") or {}).get("spec_generation", -1) >= epoch
+
+            for index, mode in enumerate(("adaptive", "prefetching", None, "adaptive"), start=1):
+                dynamic = self.client.get_pipeline_dynamic_spec(self.pipeline_path)
+                spec = dynamic["spec"]
+                if mode is None:
+                    del spec["throttlers"]["added_quota"]
+                else:
+                    spec["throttlers"]["added_quota"] = {"mode": mode, "limit": THROTTLER_LIMIT}
+                for name in ("ReaderVip", "ReaderRegular", "ReaderBulk"):
+                    computation = spec["computations"][name]
+                    if mode is None:
+                        computation.pop("input_rows_throttler_id")
+                    else:
+                        computation["input_rows_throttler_id"] = "added_quota"
+                self.client.set_pipeline_dynamic_spec(self.pipeline_path, spec, expected_version=dynamic["version"])
+                self.wait_dynamic_spec_sync()
+                epoch = self.client.get_flow_view(self.pipeline_path, view_path="/state/epoch", cache=False)
+                wait(lambda: reader_applied_spec(epoch), timeout=180)
+                self.write_input_data(30, start=30 * index)
+                wait(lambda: self.count_output_rows() == 30 * (index + 1), timeout=180)
+                assert self.get_running_job_ids() == jobs
+
+                if index == 1:
+
+                    def has_consumed_added_quota():
+                        request = Request(
+                            f"http://localhost:{federation.workers[0].monitoring_port}/solomon_proxy/sensors",
+                            headers={"X-YT-IsSolomonPull": "0"},
+                        )
+                        with urlopen(request, timeout=5) as response:
+                            sensors = json.load(response)["sensors"]
+                        return any(
+                            sensor["labels"].get("sensor") == "yt.flow.worker.computation.throttlers.consumed"
+                            and sensor["labels"].get("computation_id") == "ReaderVip"
+                            and sensor["labels"].get("throttler_id") == "added_quota"
+                            and sensor["value"] >= 30
+                            for sensor in sensors
+                        )
+
+                    wait(has_consumed_added_quota, timeout=60, sleep_backoff=1)
+
+            values = self.client.select_rows(f"value from [{self.output_queue}]")
+            assert sorted(row["value"] for row in values) == list(range(150))
 
     @pytest.mark.authors(["sergeypozdeev"])
     def test_weighted_split(self):
@@ -234,12 +343,13 @@ class Test(FlowTestBase):
         assert counts["vip"] > counts["bulk"], counts
 
     @pytest.mark.authors(["sergeypozdeev"])
-    def test_idle_class_share_is_redistributed(self):
+    @pytest.mark.parametrize("mode", ["prefetching", "adaptive"])
+    def test_idle_class_share_is_redistributed(self, mode):
         run_yt_sync("primary", self.work_yt_path)
         backlog_size = max(EVENT_COUNT * 5, 500)
         self.write_input_data(backlog_size, "regular")
         self.write_input_data(backlog_size, "bulk")
-        pipeline_config_path = self.prepare_pipeline_config(finite=False)
+        pipeline_config_path = self.prepare_pipeline_config(finite=False, mode=mode)
 
         with self.start_flow_process_federation(
             pipeline_binary_args={"--config": pipeline_config_path},
@@ -375,36 +485,27 @@ class Test(FlowTestBase):
             assert stalled_delta <= MAX_ROWS_PER_BATCH
 
     @pytest.mark.authors(["mikari"])
-    def test_throttler_survives_leader_switch(self):
-        """A throttler-using computation keeps working after a controller leader switch.
-
-        A new leader rebuilds the throttler host from scratch while the dynamic-spec
-        version is unchanged, so the throttlers must be re-registered; otherwise the
-        computation gets "Unknown throttler".
-        """
+    @pytest.mark.parametrize("mode", ["prefetching", "adaptive"])
+    def test_throttler_survives_leader_switch(self, mode):
         run_yt_sync("primary", self.work_yt_path)
-
-        # Streaming source: the pipeline stays "working" so we can hand it over to a
-        # fresh leader, and all input is processed only after the switch.
-        pipeline_config_path = self.prepare_pipeline_config(finite=False)
-
-        # First leader: reaching "working" persists the dynamic-spec version as equal
-        # to the Cypress one, which is the condition that exposed the bug.
+        pipeline_config = get_yson_config(self.prepare_pipeline_config(finite=False, mode=mode))
+        pipeline_config["dynamic_spec"]["throttlers"]["api"]["mode"] = mode
+        # Keep the existing worker clients alive across the controller restart.
+        pipeline_config["dynamic_spec"]["controller_connector"]["controller_wait_timeout"] = "300s"
+        pipeline_config_path = self.dump_config_to_log_dir(pipeline_config, "leader_switch.yson")
         with self.start_flow_process_federation(
             pipeline_binary_args={"--config": pipeline_config_path},
             workers_count=1,
             controllers_count=1,
-        ):
-            self.wait_pipeline_state("working")
-
-        self.write_input_data(EVENT_COUNT)
-
-        # Second leader recovers the persisted "working" state without a dynamic-spec
-        # change and must still serve throttler quota for the whole input.
-        with self.start_flow_process_federation(
-            pipeline_binary_args={"--config": pipeline_config_path},
-            workers_count=1,
-            controllers_count=1,
-            run_pipeline=False,
-        ):
-            wait(lambda: self.count_output_rows() == EVENT_COUNT, timeout=180)
+        ) as federation:
+            self.write_input_data(30)
+            wait(lambda: self.count_output_rows() == 30, timeout=180)
+            jobs = self.wait_for_running_job_ids(pipeline_config)
+            federation.controllers[0].restart()
+            self.write_input_data(EVENT_COUNT, start=30)
+            wait(lambda: self.count_output_rows() == EVENT_COUNT + 30, timeout=180)
+            # Prefetching may restart jobs when the controller loses RPC response history.
+            if mode == "adaptive":
+                assert self.get_running_job_ids() == jobs
+            values = self.client.select_rows(f"value from [{self.output_queue}]")
+            assert sorted(row["value"] for row in values) == list(range(EVENT_COUNT + 30))

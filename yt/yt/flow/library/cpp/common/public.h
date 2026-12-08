@@ -63,6 +63,7 @@ YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TQuotaClassId);
 
 DEFINE_ENUM(EThrottlerMode,
     (Prefetching)
+    (Adaptive)
 );
 
 //! Reserved quota class: requests without a declared class fall into it;
@@ -354,6 +355,7 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicComputationSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPartitionTracerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicFileProviderSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicResourceSpec);
+DECLARE_REFCOUNTED_STRUCT(TAdaptiveThrottlerConfig);
 DECLARE_REFCOUNTED_STRUCT(TDynamicThrottlerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicThrottlerClassSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicJobBalancerSpec);
