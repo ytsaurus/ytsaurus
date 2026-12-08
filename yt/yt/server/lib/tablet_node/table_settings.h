@@ -206,6 +206,12 @@ struct TRawTableSettings
     // set difference and set intersection.
     std::map<std::string, TTableConfigExperimentPtr> Experiments;
 
+    std::vector<TError> DeserializationErrors;
+
+    void DeserializePatches(
+        const NYson::TYsonString& globalPatch,
+        const NYson::TYsonString& experiments);
+
     void CreateNewProvidedConfigs();
 
     //! Removes from the |Experiments| map all experiments which do not match |descriptor|.

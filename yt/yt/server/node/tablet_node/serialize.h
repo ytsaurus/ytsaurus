@@ -64,6 +64,7 @@ DEFINE_ENUM(ETabletReign,
     ((ReplicationStreamFences)                     (101608)) // tea-mur
     ((DiscardHunkChunksOnOverwrite)                (101609)) // akozhikhov
     ((FixCommitCausalTimeRecovery)                 (101610)) // danilalexeev
+    ((ResilientTableConfigPatches)                 (101611)) // dave11ar
 );
 
 static_assert(TEnumTraits<ETabletReign>::IsMonotonic, "Tablet reign enum is not monotonic");
