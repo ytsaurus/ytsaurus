@@ -1,5 +1,7 @@
 #include "companion_proxy.h"
 
+#include "config.h"
+
 #include <yt/yt/core/bus/tcp/client.h>
 #include <yt/yt/core/bus/tcp/config.h>
 
@@ -36,22 +38,38 @@ NRpc::NGrpc::TChannelConfigPtr BuildCompanionChannelConfig(const std::string& ad
 
 TCompanionProxy CreateCompanionProxy(const std::string& address)
 {
-    return CreateCompanionProxy(address, ECompanionTransport::Grpc);
+    return TCompanionProxy(NRpc::NGrpc::CreateGrpcChannel(BuildCompanionChannelConfig(address)));
 }
 
 TCompanionProxy CreateCompanionProxy(const std::string& address, ECompanionTransport transport)
 {
     switch (transport) {
         case ECompanionTransport::Grpc:
-            return TCompanionProxy(NRpc::NGrpc::CreateGrpcChannel(BuildCompanionChannelConfig(address)));
+            return CreateCompanionProxy(address);
 
         case ECompanionTransport::YTRpc: {
-            auto config = NBus::NTcp::TBusClientConfig::CreateTcp(address);
-            return TCompanionProxy(NRpc::NBus::CreateBusChannel(NBus::NTcp::CreateBusClient(std::move(config))));
+            auto busConfig = NBus::NTcp::TBusClientConfig::CreateTcp(address);
+            return TCompanionProxy(NRpc::NBus::CreateBusChannel(NBus::NTcp::CreateBusClient(std::move(busConfig))));
         }
     }
 
     YT_ABORT();
+}
+
+TCompanionProxy CreateCompanionProxy(const TCompanionExecutionConfig& config, const std::string& address)
+{
+    if (config.Transport == ECompanionTransport::YTRpc && config.UnixDomainSocketPath) {
+        return CreateUnixSocketCompanionProxy(*config.UnixDomainSocketPath);
+    }
+
+    return CreateCompanionProxy(address, config.Transport);
+}
+
+TCompanionProxy CreateUnixSocketCompanionProxy(const std::string& socketPath)
+{
+    THROW_ERROR_EXCEPTION_IF(socketPath.empty(), "Companion Unix domain socket path is empty");
+    auto busConfig = NBus::NTcp::TBusClientConfig::CreateUds(socketPath);
+    return TCompanionProxy(NRpc::NBus::CreateBusChannel(NBus::NTcp::CreateBusClient(std::move(busConfig))));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

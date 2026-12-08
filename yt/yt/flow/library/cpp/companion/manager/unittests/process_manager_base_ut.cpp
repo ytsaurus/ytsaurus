@@ -20,6 +20,9 @@
 #include <util/folder/tempdir.h>
 #include <util/stream/file.h>
 
+#include <util/system/fs.h>
+#include <util/system/getpid.h>
+
 #include <stdexcept>
 
 namespace NYT::NFlow::NCompanion {
@@ -316,43 +319,90 @@ TEST_F(TProcessManagerBaseTest, EachIncarnationGetsANewSessionThatFinishesOnExit
     EXPECT_FALSE(uniqueSessionIds.contains(""));
 }
 
-TEST_F(TProcessManagerBaseTest, CompanionProcessReceivesItsSession)
+TEST_F(TProcessManagerBaseTest, RestartsPortlessCompanionAtTheSameSocket)
 {
     TTempDir directory;
-    auto configPath = (TFsPath(directory.Name()) / "config").GetPath();
+    auto configPath = (directory.Path() / "config").GetPath();
+    auto socketDirectory = std::make_shared<TTempDir>();
+    auto socketPath = (socketDirectory->Path() / "rpc.sock").GetPath();
     auto entrypoint = New<TCompanionEntrypoint>();
     entrypoint->Executable = "/bin/sh";
-    // Publish the config atomically, then stay alive so that the session does not change.
+    // Leave a filesystem entry behind on SIGKILL and check that it is gone
+    // before publishing the new incarnation's config.
     entrypoint->Args = {
         "-c",
-        Format("printenv YT_FLOW_COMPANION_CONFIG > %v.tmp && mv %v.tmp %v && exec sleep 30", configPath, configPath, configPath),
+        R"(test ! -e "$1" && touch "$1" && printenv YT_FLOW_COMPANION_CONFIG > "$2.tmp" && mv "$2.tmp" "$2" && exec sleep 30)",
+        "companion",
+        socketPath,
+        configPath,
     };
+    CompanionConfig_->Port = 0;
     CompanionConfig_->Transport = ECompanionTransport::YTRpc;
+    CompanionConfig_->UnixDomainSocketPath = socketPath;
+    auto statusProfiler = CreateSyncStatusProfiler();
     auto manager = New<THealthyCompanionProcessManager>(
         ActionQueue_->GetInvoker(),
         /*companionClient*/ nullptr,
-        TExponentialBackoffOptions{},
+        TExponentialBackoffOptions{
+            .MinBackoff = TDuration::MilliSeconds(20),
+            .MaxBackoff = TDuration::MilliSeconds(40),
+        },
         /*restartDelay*/ TDuration::MilliSeconds(10),
         /*healthCheckInterval*/ TDuration::Hours(1),
         /*startupGracePeriod*/ TDuration::Minutes(1),
         /*metricsCollectionInterval*/ TDuration::Hours(1),
         NLogging::TLogger("CompanionProcessManager"),
         NProfiling::TProfiler(),
-        CreateSyncStatusProfiler(),
+        statusProfiler,
         entrypoint,
-        CompanionConfig_);
+        CompanionConfig_,
+        socketDirectory);
     manager->Start();
 
+    auto readConfig = [&] {
+        return NYTree::ConvertTo<TCompanionExecutionConfigPtr>(
+            NYson::TYsonString(TUnbufferedFileInput(configPath).ReadAll()));
+    };
     WaitForPredicate([&] {
         return TFsPath(configPath).Exists();
     });
-    auto config = NYTree::ConvertTo<TCompanionExecutionConfigPtr>(
-        NYson::TYsonString(TUnbufferedFileInput(configPath).ReadAll()));
+    auto config = readConfig();
     EXPECT_FALSE(config->SessionId.empty());
     EXPECT_EQ(manager->GetSessionId(), config->SessionId);
     EXPECT_EQ(ECompanionTransport::YTRpc, config->Transport);
+    EXPECT_EQ(config->UnixDomainSocketPath, socketPath);
+    EXPECT_EQ(0, config->Port);
+    EXPECT_EQ(config->WorkerPid, GetPID());
+
+    ASSERT_TRUE(NFs::Remove(socketPath));
+    TFsPath(socketPath).MkDir();
+    auto blocker = TFsPath(socketPath) / "blocker";
+    TFileOutput(blocker.GetPath()).Finish();
+
+    manager->Restart();
+    WaitForPredicate([&] {
+        const auto& errors = statusProfiler->GetStatus().Errors;
+        for (const auto& [name, error] : errors) {
+            if (ToString(error).find("Cannot remove") != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    });
+    ASSERT_TRUE(NFs::Remove(blocker.GetPath()));
+    WaitForPredicate([&] {
+        return config->SessionId != readConfig()->SessionId;
+    });
+    auto restarted = readConfig();
+    EXPECT_EQ(manager->GetSessionId(), restarted->SessionId);
+    EXPECT_EQ(restarted->UnixDomainSocketPath, socketPath);
 
     manager->Shutdown();
+    manager.Reset();
+    socketDirectory.reset();
+    WaitForPredicate([&] {
+        return !TFsPath(socketPath).Parent().Exists();
+    });
 }
 
 TEST_F(TProcessManagerBaseTest, ThrowsOnInvalidParameters)

@@ -37,6 +37,8 @@
 
 #include <library/cpp/testing/common/network.h>
 
+#include <util/folder/tempdir.h>
+
 #include <util/generic/map.h>
 #include <util/string/subst.h>
 #include <util/system/datetime.h>
@@ -371,7 +373,8 @@ class TProcessBatchTest
 {
 protected:
     const size_t MaxBatchRpcSize_;
-    ::NTesting::TPortHolder Port_;
+    TTempDir SocketDirectory_;
+    const std::string SocketPath_ = (SocketDirectory_.Path() / "rpc.sock").GetPath();
     TCompanionServerPtr Server_;
     std::optional<NCompanion::TCompanionProxy> Proxy_;
 
@@ -387,19 +390,15 @@ protected:
 
     void SetUp() override
     {
-        Port_ = ::NTesting::GetFreePort();
-
         auto config = New<NCompanion::TCompanionExecutionConfig>();
-        config->Port = Port_;
+        config->UnixDomainSocketPath = SocketPath_;
 
         TPipeline pipeline;
         pipeline.AddTransform<TUnittestPassthroughFunction>("my_computation");
 
         Server_ = New<TCompanionServer>(config, pipeline, nullptr, MaxBatchRpcSize_);
         Server_->Start();
-        Proxy_.emplace(NCompanion::CreateCompanionProxy(
-            Format("localhost:%v", static_cast<int>(Port_)),
-            NCompanion::ECompanionTransport::YTRpc));
+        Proxy_.emplace(NCompanion::CreateUnixSocketCompanionProxy(SocketPath_));
 
         THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>> streamSpecMap;
         for (const auto& [streamId, specId, schema] : {
@@ -644,12 +643,16 @@ TEST_F(TProcessBatchTest, ClientRemoveJob)
         ASSERT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
     }
 
+    auto config = New<NCompanion::TCompanionExecutionConfig>();
+    config->Transport = NCompanion::ECompanionTransport::YTRpc;
+    config->UnixDomainSocketPath = SocketPath_;
     auto client = New<NCompanion::TCompanionClient>(
-        Format("localhost:%v", static_cast<int>(Port_)),
-        NCompanion::ECompanionTransport::YTRpc,
+        *config,
+        /*address*/ "",
         /*timeout*/ TDuration::Seconds(5),
         TExponentialBackoffOptions{},
-        /*statusProfiler*/ nullptr);
+        /*statusProfiler*/ nullptr,
+        NProfiling::TProfiler{});
     client->RemoveJob(JobId_).BlockingGet().ThrowOnError();
 
     {

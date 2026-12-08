@@ -32,6 +32,8 @@
 
 #include <library/cpp/testing/common/network.h>
 
+#include <util/folder/tempdir.h>
+
 #include <util/generic/map.h>
 #include <util/stream/str.h>
 
@@ -231,7 +233,8 @@ class TProfilingTest
     : public ::testing::Test
 {
 protected:
-    ::NTesting::TPortHolder Port_;
+    TTempDir SocketDirectory_;
+    const std::string SocketPath_ = (SocketDirectory_.Path() / "rpc.sock").GetPath();
     ::NTesting::TPortHolder MonitoringPort_;
     NProfiling::TSolomonRegistryPtr Registry_ = New<NProfiling::TSolomonRegistry>();
     TCompanionServerPtr Server_;
@@ -245,11 +248,10 @@ protected:
     void SetUp() override
     {
         TBufferedProducingFunction::ProducerCount = 1;
-        Port_ = ::NTesting::GetFreePort();
         MonitoringPort_ = ::NTesting::GetFreePort();
 
         auto config = New<NCompanion::TCompanionExecutionConfig>();
-        config->Port = Port_;
+        config->UnixDomainSocketPath = SocketPath_;
         config->MonitoringPort = MonitoringPort_;
         config->PipelinePath = "//tmp/pipeline";
         config->ClusterUrl = "test-cluster";
@@ -267,9 +269,7 @@ protected:
         Server_->Start();
         // Collect synchronously so summaries belong to the batch under test.
         Server_->GetMonitoring()->GetSolomonExporter()->Stop();
-        Proxy_.emplace(NCompanion::CreateCompanionProxy(
-            Format("localhost:%v", static_cast<int>(Port_)),
-            NCompanion::ECompanionTransport::YTRpc));
+        Proxy_.emplace(NCompanion::CreateUnixSocketCompanionProxy(SocketPath_));
 
         THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>> streamSpecMap;
         for (const auto& [streamId, specId, schema] : {

@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <yt/yt/core/misc/fs.h>
+
 #include <yt/yt/core/ytree/convert.h>
 
 #include <util/system/env.h>
@@ -33,9 +35,11 @@ NCompanion::TCompanionExecutionConfigPtr LoadCompanionExecutionConfigFromEnv()
             .With(ex);
     }
 
-    THROW_ERROR_EXCEPTION_UNLESS(config->Port > 0,
-        "YT_FLOW_COMPANION_CONFIG must specify a positive port, got %v",
-        config->Port);
+    if (config->Transport != NCompanion::ECompanionTransport::YTRpc) {
+        THROW_ERROR_EXCEPTION("The C++ companion requires transport yt_rpc, got %Qlv",
+            config->Transport);
+    }
+    ValidateCompanionRpcEndpoint(*config);
     // 0 means "auto" in the shared companion config vocabulary; the C++
     // companion resolves auto to a single multithreaded process.
     THROW_ERROR_EXCEPTION_UNLESS(config->CompanionProcessCount <= 1,
@@ -43,6 +47,15 @@ NCompanion::TCompanionExecutionConfigPtr LoadCompanionExecutionConfigFromEnv()
         config->CompanionProcessCount);
 
     return config;
+}
+
+void ValidateCompanionRpcEndpoint(const NCompanion::TCompanionExecutionConfig& config)
+{
+    if (config.UnixDomainSocketPath) {
+        THROW_ERROR_EXCEPTION_UNLESS(NFS::IsAbsolutePath(*config.UnixDomainSocketPath), "Companion unix_domain_socket_path must be absolute");
+    } else {
+        THROW_ERROR_EXCEPTION_UNLESS(config.Port > 0 && config.Port < 65536, "Companion TCP RPC requires a port between 1 and 65535");
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

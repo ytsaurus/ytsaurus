@@ -27,11 +27,13 @@ The steps below use an executable installed at an absolute path. If Vanilla ship
 1. For each hosted computation, select a [companion computation class](../concepts/companion.md#computation-types) in `computation_class_name`, set `processing_function`, and require the manager on the worker under alias `CompanionManager` (`worker = %true`, `controller = %false`). Keep the computation id consistent with `AddTransform` or `AddSource`.
 1. When using the standard `flow_server` runner with function types registered only in the companion, set the runner configuration's `abort_on_specs_parseability_error` to `%false`. The runner cannot parse a function type absent from its own registry. The companion executable must still register the selected function and parameter schemas correctly.
 
+The manager uses a Unix domain socket by default. For YT RPC over TCP, set `parameters.use_unix_domain_socket` to `%false` in the static spec. Set `companion.port` in the node config or allocate at least three worker ports in Vanilla to receive the RPC port through `YT_PORT_2`. Stop the worker jobs before applying a change to this setting.
+
 The [C++ companion test harness]({{source-root}}/yt/yt/flow/library/python/integration_test_base/yt_flow_cpp_base.py) shows this separation: `flow_server` acts as the runner, while the manager entrypoint points to the C++ executable. Its integration test checks output that includes values loaded in the serving companion process.
 
 ## Startup and execution boundaries {#execution}
 
-`RunCompanionMain` starts the companion server. It requires worker-supplied `YT_FLOW_MODE=Worker` and `YT_FLOW_COMPANION_CONFIG` containing `transport = "yt_rpc"` and a positive RPC `port`. Use the runner to launch the pipeline; the companion entry point does not implement the runner's pipeline-launch command.
+`RunCompanionMain` starts the companion server. It requires worker-supplied `YT_FLOW_MODE=Worker` and `YT_FLOW_COMPANION_CONFIG` containing `transport = "yt_rpc"`. In Unix-socket mode, the worker supplies an absolute `unix_domain_socket_path` inside the job sandbox. For shell wrappers in this mode, use `exec` so the companion runs as a direct child of the worker. In TCP mode, the worker supplies a positive `port`. Use the runner to launch the pipeline; the companion entry point does not implement the runner's pipeline-launch command.
 
 The C++ companion uses one multithreaded process. Make shared objects safe for concurrent use.
 

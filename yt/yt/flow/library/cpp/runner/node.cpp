@@ -453,17 +453,15 @@ private:
             "/backtraces",
             CreateVirtualNode(CreateBacktraceYPathService()));
 
-        if (Config_->Companion) {
+        if (Config_->Companion || Any(Mode_ & EFlowRunMode::Worker)) {
             ForceYPath(OrchidRoot_, "/companion/jfr");
             SetNodeByYPath(
                 OrchidRoot_,
                 "/companion/jfr",
                 CreateVirtualNode(
                     IYPathService::FromProducer(
-                        BIND([port = Config_->Companion->Port] (IYsonConsumer* consumer) {
-                            auto proxy = NCompanion::CreateCompanionProxy(
-                                Format("localhost:%v", port),
-                                NCompanion::TCompanionManager::GetLoadedTransport(port));
+                        BIND([port = Config_->Companion ? Config_->Companion->Port : 0] (IYsonConsumer* consumer) {
+                            auto proxy = NCompanion::TCompanionManager::CreateLoadedCompanionProxy(port);
                             auto req = proxy.GetJfr();
                             auto rsp = WaitFor(req->Invoke()).ValueOrThrow();
 
@@ -745,14 +743,13 @@ private:
     //! Must be called before CreateJobTracker().
     void PrepareCompanion()
     {
-        if (Config_->Companion) {
-            NCompanion::SetCompanionExecutionConfig(
-                NCompanion::BuildCompanionExecutionConfig(
-                    Config_->Companion,
-                    Config_->ClusterUrl,
-                    Config_->Path,
-                    Config_->SolomonExporter));
-        }
+        auto config = Config_->Companion ? Config_->Companion : New<NCompanion::TCompanionConfig>();
+        NCompanion::SetCompanionExecutionConfig(
+            NCompanion::BuildCompanionExecutionConfig(
+                config,
+                Config_->ClusterUrl,
+                Config_->Path,
+                Config_->SolomonExporter));
     }
 
     EFlowRunMode ParseMode()

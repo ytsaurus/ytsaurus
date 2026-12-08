@@ -13,6 +13,8 @@ namespace NYT::NFlow::NCompanionServer {
 //! startup contract; throws with an actionable message on violation.
 NCompanion::TCompanionExecutionConfigPtr LoadCompanionExecutionConfigFromEnv();
 
+void ValidateCompanionRpcEndpoint(const NCompanion::TCompanionExecutionConfig& config);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NFlow::NCompanionServer

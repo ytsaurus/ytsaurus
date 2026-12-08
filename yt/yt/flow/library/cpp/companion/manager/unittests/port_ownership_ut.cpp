@@ -12,7 +12,11 @@
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler.h>
+
+#include <yt/yt/core/misc/finally.h>
+
 #include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/library/process/process.h>
 
@@ -30,11 +34,64 @@ using namespace NConcurrency;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+DECLARE_REFCOUNTED_CLASS(TPendingExitProcess);
+
+class TPendingExitProcess
+    : public TProcessBase
+{
+public:
+    TPendingExitProcess()
+        : TProcessBase("/bin/true")
+    { }
+
+    void Finish()
+    {
+        Finished_ = true;
+        FinishedPromise_.Set();
+    }
+
+    void Kill(int /*signal*/) override
+    { }
+
+    NNet::IConnectionWriterPtr GetStdInWriter() override
+    {
+        return nullptr;
+    }
+
+    NNet::IConnectionReaderPtr GetStdOutReader() override
+    {
+        return nullptr;
+    }
+
+    NNet::IConnectionReaderPtr GetStdErrReader() override
+    {
+        return nullptr;
+    }
+
+private:
+    void DoSpawn() override
+    {
+        Started_ = true;
+    }
+
+    void CleanUpParent() override
+    { }
+};
+
+DEFINE_REFCOUNTED_TYPE(TPendingExitProcess);
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TPortTestProcessManager
     : public TProcessManagerBase
 {
 public:
-    TPortTestProcessManager(IInvokerPtr invoker, bool fail, TCompanionExecutionConfigPtr companionConfig)
+    TPortTestProcessManager(
+        IInvokerPtr invoker,
+        bool fail,
+        TCompanionExecutionConfigPtr companionConfig,
+        const std::shared_ptr<TTempDir>& socketDirectory,
+        TPendingExitProcessPtr pendingExitProcess)
         : TProcessManagerBase(
             invoker,
             nullptr,
@@ -46,8 +103,10 @@ public:
             {},
             {},
             CreateSyncStatusProfiler(),
-            std::move(companionConfig))
+            std::move(companionConfig),
+            socketDirectory)
         , Fail_(fail)
+        , PendingExitProcess_(std::move(pendingExitProcess))
     { }
 
     TIntrusivePtr<TProcessBase> Process;
@@ -62,6 +121,10 @@ protected:
 
     TIntrusivePtr<TProcessBase> CreateProcessIncarnation(const TCompanionExecutionConfigPtr&) override
     {
+        if (PendingExitProcess_) {
+            Process = PendingExitProcess_;
+            return Process;
+        }
         auto process = New<TSimpleProcess>("/bin/sleep");
         process->AddArgument("60");
         Process = process;
@@ -75,28 +138,45 @@ protected:
 
 private:
     const bool Fail_;
+    const TPendingExitProcessPtr PendingExitProcess_;
 };
 
 class TPortTestManager
     : public TCompanionManager
 {
 public:
-    TPortTestManager(TResourceContextPtr context, TDynamicResourceContextPtr dynamic, bool fail)
+    TPortTestManager(
+        TResourceContextPtr context,
+        TDynamicResourceContextPtr dynamic,
+        bool fail,
+        TPendingExitProcessPtr pendingExitProcess)
         : TCompanionManager(std::move(context), std::move(dynamic))
         , Fail_(fail)
+        , PendingExitProcess_(std::move(pendingExitProcess))
     { }
+
+    TFsPath GetSocketDirectory() const
+    {
+        return SocketDirectory_->Path();
+    }
 
     TIntrusivePtr<TPortTestProcessManager> ProcessManager;
 
 protected:
     TProcessManagerBasePtr CreateProcessManager() override
     {
-        ProcessManager = New<TPortTestProcessManager>(GetContext()->Invoker, Fail_, CompanionConfig_);
+        ProcessManager = New<TPortTestProcessManager>(
+            GetContext()->Invoker,
+            Fail_,
+            CompanionConfig_,
+            SocketDirectory_,
+            PendingExitProcess_);
         return ProcessManager;
     }
 
 private:
     const bool Fail_;
+    const TPendingExitProcessPtr PendingExitProcess_;
 };
 
 class TCompanionPortOwnershipTest
@@ -119,18 +199,31 @@ protected:
         SetCompanionExecutionConfig(PreviousConfig_);
     }
 
-    TIntrusivePtr<TPortTestManager> MakeManager(bool fail = false)
+    TIntrusivePtr<TPortTestManager> MakeManager(
+        bool fail = false,
+        TPendingExitProcessPtr pendingExitProcess = {},
+        bool useUnixDomainSocket = true)
     {
         auto context = New<TResourceContext>();
         context->ResourceId = "companion";
         context->ResourceInstanceId = TResourceInstanceId(TGuid::Create());
         context->ResourceSpec = New<TResourceSpec>();
         context->ResourceSpec->ResourceClassName = "NYT::NFlow::NCompanion::TCompanionManager";
+        if (pendingExitProcess) {
+            context->ResourceSpec->Parameters = NYTree::BuildYsonNodeFluently()
+                .BeginMap()
+                .Item("transport")
+                .Value(ECompanionTransport::YTRpc)
+                .Item("use_unix_domain_socket")
+                .Value(useUnixDomainSocket)
+                .EndMap()
+                ->AsMap();
+        }
         context->Invoker = Queue_->GetInvoker();
         context->StatusProfiler = CreateSyncStatusProfiler();
         auto dynamic = New<TDynamicResourceContext>();
         dynamic->DynamicResourceSpec = New<TDynamicResourceSpec>();
-        return New<TPortTestManager>(context, dynamic, fail);
+        return New<TPortTestManager>(context, dynamic, fail, std::move(pendingExitProcess));
     }
 
     static void DestroyManager(TIntrusivePtr<TPortTestManager>& manager)
@@ -217,6 +310,88 @@ TEST_W(TCompanionPortOwnershipTest, StartupFailureReleasesPort)
     EXPECT_THROW_WITH_SUBSTRING(WaitFor(failed->Load({})).ThrowOnError(), "Test startup failure");
     WaitFor(replacement->Load({})).ThrowOnError();
     EXPECT_TRUE(replacement->ProcessManager->Process);
+}
+
+TEST_W(TCompanionPortOwnershipTest, ReplacementWaitsForPreviousSocketOwnerToExit)
+{
+    auto process = New<TPendingExitProcess>();
+    auto replacementProcess = New<TPendingExitProcess>();
+    auto owner = MakeManager(/*fail*/ false, process);
+    auto replacement = MakeManager(/*fail*/ false, replacementProcess);
+    WaitFor(owner->Load({}))
+        .ThrowOnError();
+    auto socketDirectory = owner->GetSocketDirectory();
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        WaitFor(replacement->Load({}))
+            .ThrowOnError(),
+        "Another loaded companion manager");
+
+    DestroyManager(owner);
+    EXPECT_TRUE(socketDirectory.Exists());
+
+    auto load = replacement->Load({});
+    WaitFor(BIND([] {
+    }).AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ThrowOnError();
+    EXPECT_FALSE(load.IsSet());
+    EXPECT_FALSE(replacementProcess->IsStarted());
+
+    process->Finish();
+    WaitFor(load.WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    EXPECT_TRUE(replacementProcess->IsStarted());
+    EXPECT_FALSE(socketDirectory.Exists());
+
+    DestroyManager(replacement);
+    replacementProcess->Finish();
+}
+
+TEST_W(TCompanionPortOwnershipTest, CanceledSocketReplacementReleasesItsWaitForTcpOwner)
+{
+    auto process = New<TPendingExitProcess>();
+    auto finishProcess = Finally([&] {
+        if (!process->IsFinished()) {
+            process->Finish();
+        }
+    });
+    auto owner = MakeManager(/*fail*/ false, process, /*useUnixDomainSocket*/ false);
+    WaitFor(owner->Load({}))
+        .ThrowOnError();
+    DestroyManager(owner);
+
+    auto canceledProcess = New<TPendingExitProcess>();
+    auto canceled = MakeManager(/*fail*/ false, canceledProcess);
+    auto canceledLoad = canceled->Load({});
+    WaitFor(BIND([] {
+    })
+            .AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ThrowOnError();
+    ASSERT_FALSE(canceledLoad.IsSet());
+    ASSERT_TRUE(canceledLoad.Cancel(TError("Cancel replacement before the TCP owner exits")));
+    DestroyManager(canceled);
+    EXPECT_FALSE(canceledProcess->IsStarted());
+    EXPECT_FALSE(process->IsFinished());
+
+    auto replacementProcess = New<TPendingExitProcess>();
+    auto replacement = MakeManager(/*fail*/ false, replacementProcess);
+    auto load = replacement->Load({});
+    WaitFor(BIND([] {
+    })
+            .AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ThrowOnError();
+    EXPECT_FALSE(load.IsSet());
+    EXPECT_FALSE(replacementProcess->IsStarted());
+
+    process->Finish();
+    WaitFor(load.WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    EXPECT_TRUE(replacementProcess->IsStarted());
+    DestroyManager(replacement);
+    replacementProcess->Finish();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
