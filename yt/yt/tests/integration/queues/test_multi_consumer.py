@@ -149,16 +149,10 @@ class TestMultiConsumerController(TestQueueAgentBase):
             key=lambda r: r["name"],
         ))
 
-        self.wait_fresh_pass([
-            self._get_orchid().get_queue_orchid(GenericObjectPath(queue_path, "primary"))
-            for queue_path in name_to_queue_path.values()
-        ])
-        orchid.wait_fresh_pass()
-
-        assert orchid.get_status() == get(f"{path}/@queue_consumer_status")
-        named_consumer_status = orchid.get_named_consumer_status("my_1")
-        assert named_consumer_status == get(f"{path}/@queue_consumer_status/consumers/my_1")
-        assert named_consumer_status["registrations"] == [
+        wait(lambda: orchid.get_status() == get(f"{path}/@queue_consumer_status"))
+        wait(lambda: orchid.get_named_consumer_status("my_1") == get(
+            f"{path}/@queue_consumer_status/consumers/my_1"))
+        assert orchid.get_named_consumer_status("my_1")["registrations"] == [
             {
                 "vital": False,
                 "consumer": GenericObjectPath(path, "primary", "my_1").to_yson_type(),
@@ -166,12 +160,11 @@ class TestMultiConsumerController(TestQueueAgentBase):
             }
         ]
 
-        status = orchid.get_status()
         instances = ls("//sys/queue_agents/instances")
         for instance in instances:
             instance_orchid = QueueAgentOrchid(agent_id=instance)
             multi_consumer_orchid = instance_orchid.get_multi_consumer_orchid(multi_consumer_ref)
-            assert status == multi_consumer_orchid.get_status()
+            wait(lambda: orchid.get_status() == multi_consumer_orchid.get_status())
 
         # Delete all rows and check table is cleaned up
         for name, queue_path in name_to_queue_path.items():
