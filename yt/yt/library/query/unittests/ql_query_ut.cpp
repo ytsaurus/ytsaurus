@@ -3571,11 +3571,13 @@ TEST_F(TQueryEvaluateTest, GroupByCoordinatedWithTotalsWithLimitNoPrimaryKeyInGr
                 split,
                 sources,
                 [&] (TRange<TRow> actual, const TTableSchema& /*schema*/) {
-                    EXPECT_EQ(std::ssize(actual), std::min(21l, limit + 1));
+                    EXPECT_EQ(std::ssize(actual), std::min<i64>(std::ssize(expected), limit + 1));
                     for (const auto& row : actual) {
                         auto key = (row[0].Type == EValueType::Null) ? std::nullopt : std::optional(row[0].Data.Int64);
                         i64 value = row[1].Data.Int64;
-                        EXPECT_EQ(value, expected[key]);
+                        auto expectedIt = expected.find(key);
+                        ASSERT_NE(expectedIt, expected.end());
+                        EXPECT_EQ(value, expectedIt->second);
                     }
                 });
         }
