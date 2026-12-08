@@ -4,6 +4,7 @@
 #include <yt/yt/server/node/tablet_node/cached_row.h>
 #include <yt/yt/server/node/tablet_node/store_manager_detail.h>
 #include <yt/yt/server/node/tablet_node/structured_logger.h>
+#include <yt/yt/server/node/tablet_node/tablet_profiling.h>
 #include <yt/yt/server/node/tablet_node/tablet_reader.h>
 
 #include <yt/yt/server/lib/tablet_node/proto/tablet_manager.pb.h>
@@ -17,6 +18,8 @@
 
 #include <yt/yt/library/row_merger/row_merger.h>
 
+#include <yt/yt/library/profiling/testing.h>
+
 #include <yt/yt/client/object_client/public.h>
 
 #include <yt/yt/client/table_client/helpers.h>
@@ -28,6 +31,8 @@
 #include <yt/yt/core/misc/slab_allocator.h>
 
 #include <yt/yt/core/test_framework/framework.h>
+
+#include <yt/yt/core/tracing/trace_context.h>
 
 #include <algorithm>
 #include <array>
@@ -42,6 +47,9 @@ using namespace NChunkClient;
 using namespace NObjectClient;
 
 using namespace NTableClient::NProto;
+
+using NProfiling::TTesting;
+using NTableClient::EDataSource;
 
 using NTransactionClient::operator""_ts;
 using NYT::ToProto;
@@ -1490,6 +1498,78 @@ TEST_F(TLookupTest, WaitForPrefetchedPartitionStoreSessions)
     EXPECT_EQ(
         (std::vector{BuildRow("k=0;v=0"), BuildRow("k=1;v=1")}),
         WaitFor(lookupRowsFuture).ValueOrThrow());
+}
+
+TEST_F(TLookupTest, CanceledLookupProfiling)
+{
+    AddChunkStore(
+        /*eden*/ false,
+        {
+            YsonToVersionedRow("<id=0> 0", "<id=1;ts=100> 0"),
+            YsonToVersionedRow("<id=0> 2", "<id=1;ts=100> 2"),
+        });
+
+    auto metaReadStartedPromise = NewPromise<void>();
+    auto metaReadAllowedToProceedPromise = NewPromise<void>();
+    AddChunkStore(
+        /*eden*/ false,
+        {YsonToVersionedRow("<id=0> 4", "<id=1;ts=100> 4")},
+        /*chunkSchema*/ nullptr,
+        metaReadAllowedToProceedPromise.ToFuture(),
+        metaReadStartedPromise);
+
+    TableSettings_.MountConfig->MinPartitionDataSize = 1;
+    TableSettings_.MountConfig->PartitionReaderPrefetchKeyLimit = 0;
+    OnChunkStoresAdded();
+    ASSERT_EQ(2, std::ssize(Tablet_->PartitionList()));
+
+    WriteRow(BuildRow("k=5;v=5"));
+
+    auto snapshot = Tablet_->BuildSnapshot(nullptr);
+    auto profiler = NProfiling::TProfiler("/lookup_test");
+    snapshot->TableProfiler = New<TTableProfiler>(profiler, profiler, profiler, profiler, snapshot->TableSchema);
+    auto* counters = snapshot->TableProfiler->GetLookupCounters(std::nullopt);
+
+    std::vector<TUnversionedOwningRow> keys;
+    for (int key = 0; key < 6; ++key) {
+        keys.push_back(YsonToKey(ToString(key)));
+    }
+
+    TFuture<std::vector<TUnversionedOwningRow>> future;
+    {
+        NTracing::TTraceContextGuard guard(NTracing::TTraceContext::NewRoot("CanceledLookupProfiling"));
+        future = StartDoLookupRows(
+            std::vector<TUnversionedRow>(keys.begin(), keys.end()),
+            SyncLastCommittedTimestamp,
+            /*retentionTimestamp*/ std::nullopt,
+            /*columnIndexes*/ {},
+            snapshot);
+    }
+
+    WaitFor(metaReadStartedPromise.ToFuture().WithTimeout(TDuration::Seconds(10)))
+        .ThrowOnError();
+    future.Cancel(TError(NYT::EErrorCode::Canceled, "Cancel lookup after the first partition"));
+    EXPECT_FALSE(WaitFor(future).IsOK());
+    metaReadAllowedToProceedPromise.TrySet();
+
+    WaitForPredicate([&] { return TTesting::ReadTimeCounter(counters->WastedCpuTime) > TDuration::Zero(); });
+    EXPECT_EQ(2, TTesting::ReadCounter(counters->RowCount));
+    EXPECT_EQ(2, TTesting::ReadCounter(counters->MissingRowCount));
+    EXPECT_EQ(1, TTesting::ReadCounter(counters->UnmergedRowCount[EDataSource::DynamicStore]));
+    EXPECT_EQ(2, TTesting::ReadCounter(counters->UnmergedRowCount[EDataSource::ChunkStore]));
+
+    auto dynamicDataWeight = TTesting::ReadCounter(counters->UnmergedDataWeight[EDataSource::DynamicStore]);
+    auto chunkDataWeight = TTesting::ReadCounter(counters->UnmergedDataWeight[EDataSource::ChunkStore]);
+    EXPECT_GT(dynamicDataWeight, 0);
+    EXPECT_GT(chunkDataWeight, 0);
+    EXPECT_EQ(dynamicDataWeight + chunkDataWeight, TTesting::ReadCounter(counters->WastedUnmergedDataWeight));
+    EXPECT_EQ(
+        TTesting::ReadTimeCounter(counters->CpuTime),
+        TTesting::ReadTimeCounter(counters->WastedCpuTime));
+
+    WaitForPredicate([&] {
+        return snapshot->PerformanceCounters->LookupCpuTime.Counter.load(std::memory_order::relaxed) > 0;
+    });
 }
 
 TEST_F(TLookupTest, VersionedLookup)

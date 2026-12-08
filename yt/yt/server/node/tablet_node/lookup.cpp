@@ -49,6 +49,8 @@
 
 #include <yt/yt/core/profiling/timing.h>
 
+#include <yt/yt/core/tracing/trace_context.h>
+
 #include <yt/yt/library/row_merger/row_merger.h>
 #include <yt/yt/library/row_merger/versioned_row_merger.h>
 
@@ -266,15 +268,20 @@ protected:
     TRowHeavyHittersPtr WeightedLookupHeavyHitters_;
     std::vector<std::pair<TUnversionedOwningRow, double>> WeightedLookupKeys_;
 
+    int GetMissingRowCount() const
+    {
+        return KeyIndex_ - FoundRowCount_;
+    }
+
     void OnRowWritten(i64 dataWeight)
     {
         FoundDataWeight_ += dataWeight;
+        auto keyIndex = KeyIndex_++;
 
         if (WeightedLookupHeavyHitters_) {
-            WeightedLookupKeys_.emplace_back(TUnversionedOwningRow(LookupKeys_[KeyIndex_]), dataWeight);
+            WeightedLookupKeys_.emplace_back(TUnversionedOwningRow(LookupKeys_[keyIndex]), dataWeight);
         }
 
-        ++KeyIndex_;
         if (WeightedLookupHeavyHitters_ && std::ssize(LookupKeys_) == KeyIndex_) {
             WeightedLookupHeavyHitters_->RegisterWeighted(
                 WeightedLookupKeys_,
@@ -714,7 +721,9 @@ protected:
             }
         }
 
-        Merger_->AddPartialRow(lookupedRow, NTransactionClient::TTimestamp(Timestamp_.Underlying() + 1));
+        Merger_->AddPartialRow(
+            lookupedRow,
+            NTransactionClient::TTimestamp(Timestamp_.Underlying() + 1));
 
         if (const auto* cachedItem = RowsFromCache_[WriteRowIndex_].Get()) {
             if (Timestamp_ < cachedItem->RetainedTimestamp) {
@@ -730,9 +739,13 @@ protected:
                 .With("Outdated", cachedItem->Outdated.load())
                 .With("ReadTimestamp", Timestamp_);
 
-            Merger_->AddPartialRow(cachedItem->GetVersionedRow(), NTransactionClient::TTimestamp(Timestamp_.Underlying() + 1));
+            Merger_->AddPartialRow(
+                cachedItem->GetVersionedRow(),
+                NTransactionClient::TTimestamp(Timestamp_.Underlying() + 1));
         } else {
-            Merger_->AddPartialRow(RowsFromActiveStore_[WriteRowIndex_], NTransactionClient::TTimestamp(Timestamp_.Underlying() + 1));
+            Merger_->AddPartialRow(
+                RowsFromActiveStore_[WriteRowIndex_],
+                NTransactionClient::TTimestamp(Timestamp_.Underlying() + 1));
 
             auto newItem = CachedRowFromVersionedRow(
                 RowCache_->GetAllocator(),
@@ -1106,8 +1119,6 @@ public:
             return true;
         }
 
-        RowIndex_ = 0;
-
         auto rowBatch = Reader_->Read(TRowBatchReadOptions{
             .MaxRowsPerRead = RowBufferCapacity,
         });
@@ -1119,6 +1130,8 @@ public:
         }
 
         Rows_ = rowBatch->MaterializeRows();
+        RowIndex_ = 0;
+
         return true;
     }
 
@@ -1256,9 +1269,8 @@ private:
     std::atomic<int> FoundRowCount_ = 0;
     std::atomic<i64> FoundDataWeight_ = 0;
     std::atomic<int> MissingRowCount_ = 0;
-    std::atomic<int> UnmergedRowCount_ = 0;
-    std::atomic<int> UnmergedMissingRowCount_ = 0;
-    std::atomic<i64> UnmergedDataWeight_ = 0;
+    TEnumIndexedArray<EDataSource, std::atomic<int>> UnmergedRowCount_;
+    TEnumIndexedArray<EDataSource, std::atomic<i64>> UnmergedDataWeight_;
     std::atomic<TDuration::TValue> DecompressionCpuTime_ = 0;
     std::atomic<int> RetryCount_ = 0;
 
@@ -1273,7 +1285,7 @@ private:
         const TError& error);
     TFuture<TSharedRef> OnTabletLookupFailed(TTabletId tabletId, TError error);
 
-    std::vector<TSharedRef> ProcessResults(std::vector<TErrorOr<TSharedRef>>&& resultOrErrors);
+    std::vector<TSharedRef> ProcessResults(TErrorOr<std::vector<TErrorOr<TSharedRef>>>&& completeResultOrError);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1338,6 +1350,7 @@ private:
     int OpenedPartitionSessionCount_ = 0;
 
     using TPipeline::FoundRowCount_;
+    using TPipeline::GetMissingRowCount;
     using TPipeline::FoundDataWeight_;
     using TPipeline::DataStatistics_;
     using TPipeline::DecompressionStatistics_;
@@ -1345,7 +1358,8 @@ private:
     using TPipeline::ResponseCompressionTime_;
     using TPipeline::TAdapter::ResultPromise_;
 
-    int RequestedUnmergedRowCount_ = 0;
+    TEnumIndexedArray<EDataSource, TDataStatistics> StoreDataStatistics_;
+    bool UnmergedStatisticsUpdated_ = false;
 
     TWallTimer Timer_;
     TDuration InitializationDuration_;
@@ -1380,7 +1394,7 @@ private:
 
     void FinishSession(const TError& error);
 
-    void UpdateUnmergedStatistics(const TStoreSessionList& sessions);
+    void UpdateUnmergedStatistics();
 
     void OnCanceled(const TError& error);
     void SetSessionFuture(TFuture<void> sessionFuture);
@@ -1609,24 +1623,24 @@ TFuture<TSharedRef> TLookupSession::OnTabletLookupFailed(TTabletId tabletId, TEr
 }
 
 std::vector<TSharedRef> TLookupSession::ProcessResults(
-    std::vector<TErrorOr<TSharedRef>>&& resultOrErrors)
+    TErrorOr<std::vector<TErrorOr<TSharedRef>>>&& completeResultOrError)
 {
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
     // NB: No trace context is available in dtor so we have to fetch cpu time here.
-    if (const auto* traceContext = NTracing::TryGetCurrentTraceContext()) {
-        NTracing::FlushCurrentTraceContextElapsedTime();
+    if (const auto* traceContext = TryGetCurrentTraceContext()) {
+        FlushCurrentTraceContextElapsedTime();
         CpuTime_ = traceContext->GetElapsedTime();
     }
+
+    auto& resultOrErrors = completeResultOrError.ValueOrThrow();
 
     std::vector<TSharedRef> results;
     results.reserve(resultOrErrors.size());
 
-    int skippedTabletResultCount = 0;
     for (auto& resultOrError : resultOrErrors) {
         if (!resultOrError.IsOK()) {
             if (EnablePartialResult_) {
-                ++skippedTabletResultCount;
                 results.emplace_back();
                 continue;
             } else {
@@ -1641,17 +1655,19 @@ std::vector<TSharedRef> TLookupSession::ProcessResults(
 
     FinishedSuccessfully_ = true;
 
-    YT_TLOG_DEBUG("Lookup session finished successfully")
-        .With("CpuTime", CpuTime_)
-        .With("RemoteCpuTime", ChunkReadOptions_.ChunkReaderStatistics->RemoteCpuTime.load(std::memory_order::relaxed))
-        .With("WallTime", WallTimer_.GetElapsedTime())
-        .With("SkippedTabletResultCount", skippedTabletResultCount);
-
     return results;
 }
 
 TLookupSession::~TLookupSession()
 {
+    if (FinishedSuccessfully_) {
+        YT_TLOG_DEBUG("Lookup session finished successfully")
+            .With("CpuTime", CpuTime_)
+            .With("RemoteCpuTime", TDuration::FromValue(
+                ChunkReadOptions_.ChunkReaderStatistics->RemoteCpuTime.load(std::memory_order::relaxed)))
+            .With("WallTime", WallTimer_.GetElapsedTime());
+    }
+
     if (!ProfilerGuard_) {
         return;
     }
@@ -1660,20 +1676,29 @@ TLookupSession::~TLookupSession()
 
     auto* counters = tabletSnapshot->TableProfiler->GetLookupCounters(ProfilingUser_);
 
+    // TODO(akozhikhov): Also support missing unmerged row count
+    // (old version had problems with partition boundaries and partially canceled requests).
     counters->RowCount.Increment(FoundRowCount_.load(std::memory_order::relaxed));
     counters->MissingRowCount.Increment(MissingRowCount_.load(std::memory_order::relaxed));
     counters->DataWeight.Increment(FoundDataWeight_.load(std::memory_order::relaxed));
-    counters->UnmergedRowCount.Increment(UnmergedRowCount_.load(std::memory_order::relaxed));
-    counters->UnmergedMissingRowCount.Increment(UnmergedMissingRowCount_.load(std::memory_order::relaxed));
-    counters->UnmergedDataWeight.Increment(UnmergedDataWeight_.load(std::memory_order::relaxed));
-    if (!FinishedSuccessfully_) {
-        counters->WastedUnmergedDataWeight.Increment(UnmergedDataWeight_.load(std::memory_order::relaxed));
+    for (auto dataSource : TEnumTraits<EDataSource>::GetDomainValues()) {
+        auto rowCount = UnmergedRowCount_[dataSource].load(std::memory_order::relaxed);
+        auto dataWeight = UnmergedDataWeight_[dataSource].load(std::memory_order::relaxed);
+
+        counters->UnmergedRowCount[dataSource].Increment(rowCount);
+        counters->UnmergedDataWeight[dataSource].Increment(dataWeight);
+        if (!FinishedSuccessfully_) {
+            counters->WastedUnmergedDataWeight.Increment(dataWeight);
+        }
     }
 
     counters->DecompressionCpuTime.Add(
         TDuration::MicroSeconds(DecompressionCpuTime_.load(std::memory_order::relaxed)));
     if (CpuTime_) {
         counters->CpuTime.Add(*CpuTime_);
+        if (!FinishedSuccessfully_) {
+            counters->WastedCpuTime.Add(*CpuTime_);
+        }
         tabletSnapshot->PerformanceCounters->LookupCpuTime.Counter.fetch_add(
             CpuTime_->MicroSeconds(),
             std::memory_order::relaxed);
@@ -1938,17 +1963,17 @@ TTabletLookupSession<TPipeline>::TTabletLookupSession(
         lookupSession->FoundRowCount_.fetch_add(FoundRowCount_, std::memory_order::relaxed);
         lookupSession->FoundDataWeight_.fetch_add(FoundDataWeight_, std::memory_order::relaxed);
         lookupSession->MissingRowCount_.fetch_add(
-            LookupKeys_.size() - FoundRowCount_,
+            GetMissingRowCount(),
             std::memory_order::relaxed);
-        lookupSession->UnmergedRowCount_.fetch_add(
-            DataStatistics_.row_count(),
-            std::memory_order::relaxed);
-        lookupSession->UnmergedMissingRowCount_.fetch_add(
-            RequestedUnmergedRowCount_ - DataStatistics_.row_count(),
-            std::memory_order::relaxed);
-        lookupSession->UnmergedDataWeight_.fetch_add(
-            DataStatistics_.data_weight(),
-            std::memory_order::relaxed);
+        for (auto dataSource : TEnumTraits<EDataSource>::GetDomainValues()) {
+            const auto& statistics = StoreDataStatistics_[dataSource];
+            lookupSession->UnmergedRowCount_[dataSource].fetch_add(
+                statistics.row_count(),
+                std::memory_order::relaxed);
+            lookupSession->UnmergedDataWeight_[dataSource].fetch_add(
+                statistics.data_weight(),
+                std::memory_order::relaxed);
+        }
         lookupSession->DecompressionCpuTime_.fetch_add(
             DecompressionStatistics_.GetTotalDuration().MicroSeconds(),
             std::memory_order::relaxed);
@@ -2001,15 +2026,14 @@ TTabletLookupSession<TPipeline>::TTabletLookupSession(
         auto* counters = TabletSnapshot_->TableProfiler->GetSelectRowsCounters(profilingUser);
 
         // The following counters are normally accounted for in TProfilingReaderWrapper,
-        // except for MissingRowCount and UnmergedMissingRowCount which are lookup-specific.
+        // except for MissingRowCount which is lookup-specific.
 
         // TODO(sabdenovch): support SelectDuration if detailed profiling is enabled.
 
         counters->RowCount.Increment(FoundRowCount_);
-        counters->MissingRowCount.Increment(std::ssize(LookupKeys_) - FoundRowCount_);
+        counters->MissingRowCount.Increment(GetMissingRowCount());
         counters->DataWeight.Increment(FoundDataWeight_);
         counters->UnmergedRowCount.Increment(DataStatistics_.row_count());
-        counters->UnmergedMissingRowCount.Increment(RequestedUnmergedRowCount_ - DataStatistics_.row_count());
         counters->UnmergedDataWeight.Increment(DataStatistics_.data_weight());
         counters->DecompressionCpuTime.Add(DecompressionStatistics_.GetTotalDuration());
         if (auto errorOrOK = ResultPromise_.TryGet(); !errorOrOK || !errorOrOK->IsOK()) {
@@ -2145,8 +2169,6 @@ TStoreSessionList TTabletLookupSession<TPipeline>::CreateStoreSessions(
             .With("KeyCount", keys.Size())
             .With("StoreFlushIndex", storeFlushIndex);
 
-        RequestedUnmergedRowCount_ += keys.Size();
-
         sessions.emplace_back(store->CreateReader(
             TabletSnapshot_,
             keys,
@@ -2260,8 +2282,7 @@ void TTabletLookupSession<TPipeline>::LookupInPartitions(const TError& error)
         return;
     }
 
-    UpdateUnmergedStatistics(DynamicEdenSessions_);
-    UpdateUnmergedStatistics(ChunkEdenSessions_);
+    UpdateUnmergedStatistics();
 
     PartitionsLookupDuration_ = Timer_.GetElapsedTime();
     Timer_.Restart();
@@ -2406,8 +2427,6 @@ bool TTabletLookupSession<TPipeline>::DoLookupInCurrentPartition()
         }
     }
 
-    UpdateUnmergedStatistics(partitionSession.StoreSessions);
-
     InflightKeyLookupCount_ -= std::ssize(PartitionSessions_[CurrentPartitionSessionIndex_].ChunkLookupKeys);
     MaybePrefetchPartitionSessions();
     ++CurrentPartitionSessionIndex_;
@@ -2443,8 +2462,12 @@ void TTabletLookupSession<TPipeline>::LookupFromStoreSessions(
             readyEvent.GetOrCrash().ThrowOnError();
             YT_VERIFY(session.PrepareBatch());
         }
+
         auto row = session.FetchRow();
-        TPipeline::AddPartialRow(row, NTransactionClient::TTimestamp(Timestamp_.Underlying() + 1), activeStoreIndex == sessionIndex);
+        TPipeline::AddPartialRow(
+            row,
+            NTransactionClient::TTimestamp(Timestamp_.Underlying() + 1),
+            /*activeStore*/ activeStoreIndex == sessionIndex);
     }
 }
 
@@ -2469,7 +2492,6 @@ void TTabletLookupSession<TPipeline>::FinishSession(const TError& error)
         .With("EnableDetailedProfiling", TabletSnapshot_->Settings.MountConfig->EnableDetailedProfiling)
         .With("FoundRowCount", FoundRowCount_)
         .With("FoundDataWeight", FoundDataWeight_)
-        .With("DecompressionCpuTime", DecompressionStatistics_.GetTotalDuration())
         .With("InitializationTime", InitializationDuration_)
         .With("PartitionsLookupTime", PartitionsLookupDuration_)
         .With("HunksDecodingTime", HunksDecodingTime_)
@@ -2479,17 +2501,34 @@ void TTabletLookupSession<TPipeline>::FinishSession(const TError& error)
 }
 
 template <class TPipeline>
-void TTabletLookupSession<TPipeline>::UpdateUnmergedStatistics(const TStoreSessionList& sessions)
+void TTabletLookupSession<TPipeline>::UpdateUnmergedStatistics()
 {
-    for (const auto& session : sessions) {
-        DataStatistics_ += session.GetDataStatistics();
-        DecompressionStatistics_ += session.GetDecompressionStatistics();
+    if (std::exchange(UnmergedStatisticsUpdated_, true)) {
+        return;
+    }
+
+    auto updateFromStoreSessions = [&] (const TStoreSessionList& sessions, EDataSource dataSource) {
+        for (const auto& session : sessions) {
+            StoreDataStatistics_[dataSource] += session.GetDataStatistics();
+            DecompressionStatistics_ += session.GetDecompressionStatistics();
+        }
+    };
+
+    updateFromStoreSessions(DynamicEdenSessions_, EDataSource::DynamicStore);
+    updateFromStoreSessions(ChunkEdenSessions_, EDataSource::ChunkStore);
+    for (const auto& partitionSession : PartitionSessions_) {
+        updateFromStoreSessions(partitionSession.StoreSessions, EDataSource::ChunkStore);
+    }
+
+    for (const auto& statistics : StoreDataStatistics_) {
+        DataStatistics_ += statistics;
     }
 }
 
 template <class TPipeline>
 TTabletLookupSession<TPipeline>::~TTabletLookupSession()
 {
+    UpdateUnmergedStatistics();
     if (OnDestruction_) {
         OnDestruction_();
     }
@@ -2611,15 +2650,10 @@ protected:
     {
         HunksDecodingTime_ = timer->GetElapsedTime();
         timer->Restart();
+
+        Pipe_->SetReaderDataStatistics(DataStatistics_);
         return Writer_->Close().Apply(
-            BIND([
-                pipe = Pipe_,
-                resultPromise = ResultPromise_,
-                dataStatistics = std::move(DataStatistics_)
-            ] (const TError& error) mutable {
-                if (error.IsOK()) {
-                    pipe->SetReaderDataStatistics(std::move(dataStatistics));
-                }
+            BIND([resultPromise = ResultPromise_] (const TError& error) {
                 resultPromise.TrySet(error);
             }));
     }
