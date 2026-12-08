@@ -164,7 +164,7 @@ private:
         auto queryId = FromProto<TQueryId>(rpcRequest.query_id());
 
         TGetQueryResultOptions options;
-        options.RawResult = rpcRequest.raw_result();
+        options.UseRawResult = rpcRequest.use_raw_result();
 
         auto resultIndex = rpcRequest.result_index();
         auto user = context->GetAuthenticationIdentity().User;
@@ -172,7 +172,7 @@ private:
         context->AnnotateRequest()
             .With("QueryId", queryId)
             .With("ResultIndex", resultIndex)
-            .With("RawResult", options.RawResult);
+            .With("UseRawResult", options.UseRawResult);
 
         auto queryResult = QueryTracker_->GetQueryResult(queryId, resultIndex, options, user);
 
@@ -202,7 +202,7 @@ private:
         auto queryId = FromProto<TQueryId>(rpcRequest.query_id());
 
         TReadQueryResultOptions options;
-        options.RawResult = rpcRequest.raw_result();
+        options.UseRawResult = rpcRequest.use_raw_result();
         if (rpcRequest.has_query_tracker_stage()) {
             options.QueryTrackerStage = rpcRequest.query_tracker_stage();
         }
@@ -222,7 +222,7 @@ private:
         context->AnnotateRequest()
             .With("QueryId", queryId)
             .With("ResultIndex", resultIndex)
-            .With("RawResult", options.RawResult);
+            .With("UseRawResult", options.UseRawResult);
 
         auto rowset = QueryTracker_->ReadQueryResult(queryId, resultIndex, options, user);
 
