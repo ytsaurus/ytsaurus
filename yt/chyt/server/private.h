@@ -279,6 +279,7 @@ DEFINE_ENUM(EMaterializedViewSourceType,
     (StaticTable)
     (TableRange)
     (Queue)
+    (Query)
 );
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -352,6 +353,7 @@ struct ProcessListForUserInfo;
 struct QueryStatusInfo;
 struct SelectQueryInfo;
 struct Settings;
+struct RefreshSchedule;
 
 class IQueryTreeNode;
 using QueryTreeNodePtr = std::shared_ptr<IQueryTreeNode>;

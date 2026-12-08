@@ -120,6 +120,11 @@ bool TYtDatabaseBase::canContainDistributedTables() const
     return false;
 }
 
+bool TYtDatabaseBase::supportsAtomicTableReplacement() const
+{
+    return true;
+}
+
 DB::ASTPtr TYtDatabaseBase::getCreateDatabaseQuery() const
 {
     THROW_ERROR_EXCEPTION("Getting CREATE DATABASE query is not supported");
