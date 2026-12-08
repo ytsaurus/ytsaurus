@@ -145,6 +145,9 @@ bool TSchedulingHeartbeatContextBase::CanStartAllocation(
         if (it != diskRequest.DiskSpacePerMedium.end()) {
             i64& diskSpace = it->second;
             diskSpace = std::max(diskSpace - Discount_.DiscountMediumDiskQuota, i64{0});
+        } else if (!diskRequest && DiskResources_.DefaultMediumIndex == *DiscountMediumIndex_) {
+            // An empty quota still requires nonnegative space in the default medium.
+            diskRequest.DiskSpacePerMedium.emplace(*DiscountMediumIndex_, 0);
         }
     }
 
