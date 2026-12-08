@@ -311,7 +311,7 @@ private:
 
     void VisitAtomExpr(const TRule_atom_expr& msg) {
         switch (msg.Alt_case()) {
-            case TRule_atom_expr::kAltAtomExpr7: {
+            case TRule_atom_expr::kAltAtomExpr8: {
                 FuncCall_ = true;
                 break;
             }
@@ -324,7 +324,7 @@ private:
 
     void VisitInAtomExpr(const TRule_in_atom_expr& msg) {
         switch (msg.Alt_case()) {
-            case TRule_in_atom_expr::kAltInAtomExpr6: {
+            case TRule_in_atom_expr::kAltInAtomExpr7: {
                 FuncCall_ = true;
                 break;
             }
@@ -585,7 +585,7 @@ private:
             ForceExpandedLine_ = ParsedTokens_[prevIndex].Line;
         } else if (descr == TRule_in_atom_expr::GetDescriptor()) {
             const auto& value = dynamic_cast<const TRule_in_atom_expr&>(msg);
-            if (value.Alt_case() == TRule_in_atom_expr::kAltInAtomExpr7) {
+            if (value.Alt_case() == TRule_in_atom_expr::kAltInAtomExpr8) {
                 suppressExpr = true;
             }
         } else if (descr == TRule_select_kind_parenthesis::GetDescriptor()) {
@@ -621,6 +621,11 @@ private:
         } else if (descr == TRule_case_expr::GetDescriptor()) {
             const auto& value = dynamic_cast<const TRule_case_expr&>(msg);
             auto& token = value.GetToken1();
+            ForceExpandedColumn_ = token.GetColumn();
+            ForceExpandedLine_ = token.GetLine();
+        } else if (descr == TRule_match_expr::GetDescriptor()) {
+            const auto& value = dynamic_cast<const TRule_match_expr&>(msg);
+            const auto& token = value.GetToken1();
             ForceExpandedColumn_ = token.GetColumn();
             ForceExpandedLine_ = token.GetLine();
         }
@@ -2954,6 +2959,39 @@ private:
         Visit(msg.GetToken5());
     }
 
+    void VisitMatchExpr(const TRule_match_expr& msg) {
+        VisitKeyword(msg.GetToken1());
+        Visit(msg.GetRule_expr2());
+        NewLine();
+        PushCurrentIndent();
+
+        for (const auto& block : msg.GetBlock3()) {
+            Visit(block.GetRule_match_case1());
+            NewLine();
+        }
+
+        if (msg.HasBlock4()) {
+            const auto& block = msg.GetBlock4();
+            VisitKeyword(block.GetToken1());
+            Visit(block.GetRule_expr2());
+        }
+
+        PopCurrentIndent();
+        NewLine();
+        VisitKeyword(msg.GetToken5());
+    }
+
+    void VisitPatternConstructor(const TRule_pattern_constructor& msg) {
+        Visit(msg.GetRule_id1());
+        if (msg.HasBlock2()) {
+            const auto& args = msg.GetBlock2();
+            AfterInvokeExpr_ = true;
+            Visit(args.GetToken1());
+            Visit(args.GetRule_pattern2());
+            Visit(args.GetToken3());
+        }
+    }
+
     void VisitWithTableSettingsExpr(const TRule_with_table_settings& msg) {
         VisitKeyword(msg.GetToken1());
         Visit(msg.GetToken2());
@@ -3361,6 +3399,8 @@ TStaticData::TStaticData()
           {TRule_define_action_or_subquery_body::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDefineActionOrSubqueryBody)},
           {TRule_exists_expr::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitExistsExpr)},
           {TRule_case_expr::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitCaseExpr)},
+          {TRule_match_expr::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitMatchExpr)},
+          {TRule_pattern_constructor::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitPatternConstructor)},
           {TRule_with_table_settings::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitWithTableSettingsExpr)},
           {TRule_table_setting_value::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitTableSettingValue)},
           {TRule_ttl_tier_action::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitTtlTierAction)},

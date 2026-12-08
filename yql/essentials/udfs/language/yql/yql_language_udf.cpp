@@ -246,20 +246,20 @@ private:
     }
 
     bool ParseUdf(const TRule_atom_expr& msg, TString& module, TString& func) {
-        if (msg.Alt_case() != TRule_atom_expr::kAltAtomExpr7) {
+        if (msg.Alt_case() != TRule_atom_expr::kAltAtomExpr8) {
             return false;
         }
 
-        const auto& alt = msg.GetAlt_atom_expr7();
+        const auto& alt = msg.GetAlt_atom_expr8();
         module = Id(alt.GetRule_an_id_or_type1(), Translation_);
         switch (alt.GetBlock3().Alt_case()) {
-            case TRule_atom_expr::TAlt7::TBlock3::kAlt1:
+            case TRule_atom_expr::TAlt8::TBlock3::kAlt1:
                 func = Id(alt.GetBlock3().GetAlt1().GetRule_id_or_type1(), Translation_);
                 break;
-            case TRule_atom_expr::TAlt7::TBlock3::kAlt2: {
+            case TRule_atom_expr::TAlt8::TBlock3::kAlt2: {
                 return false;
             }
-            case TRule_atom_expr::TAlt7::TBlock3::ALT_NOT_SET:
+            case TRule_atom_expr::TAlt8::TBlock3::ALT_NOT_SET:
                 Y_ABORT("Unsigned number: you should change implementation according to grammar changes");
         }
 
@@ -267,20 +267,20 @@ private:
     }
 
     bool ParseUdf(const TRule_in_atom_expr& msg, TString& module, TString& func) {
-        if (msg.Alt_case() != TRule_in_atom_expr::kAltInAtomExpr6) {
+        if (msg.Alt_case() != TRule_in_atom_expr::kAltInAtomExpr7) {
             return false;
         }
 
-        const auto& alt = msg.GetAlt_in_atom_expr6();
+        const auto& alt = msg.GetAlt_in_atom_expr7();
         module = Id(alt.GetRule_an_id_or_type1(), Translation_);
         switch (alt.GetBlock3().Alt_case()) {
-            case TRule_in_atom_expr::TAlt6::TBlock3::kAlt1:
+            case TRule_in_atom_expr::TAlt7::TBlock3::kAlt1:
                 func = Id(alt.GetBlock3().GetAlt1().GetRule_id_or_type1(), Translation_);
                 break;
-            case TRule_in_atom_expr::TAlt6::TBlock3::kAlt2: {
+            case TRule_in_atom_expr::TAlt7::TBlock3::kAlt2: {
                 return false;
             }
-            case TRule_in_atom_expr::TAlt6::TBlock3::ALT_NOT_SET:
+            case TRule_in_atom_expr::TAlt7::TBlock3::ALT_NOT_SET:
                 Y_ABORT("You should change implementation according to grammar changes");
         }
 

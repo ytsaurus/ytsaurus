@@ -164,6 +164,7 @@ atom_expr:
   | cast_expr
   | exists_expr
   | case_expr
+  | match_expr
   | an_id_or_type NAMESPACE (id_or_type | STRING_VALUE)
   | value_constructor
   | bitcast_expr
@@ -178,8 +179,9 @@ in_atom_expr:
   | lambda
   | cast_expr
   | case_expr
+  | match_expr
   | an_id_or_type NAMESPACE (id_or_type | STRING_VALUE)
-// TODO: resolve ANTLR error: rule in_atom_expr has non-LL(*) decision due to recursive rule invocations reachable from alts 3,8
+// TODO: resolve ANTLR error: rule in_atom_expr has non-LL(*) decision due to recursive rule invocations reachable from alts 3,9
 //  | LPAREN values_stmt RPAREN
   | value_constructor
   | bitcast_expr
@@ -195,6 +197,18 @@ bitcast_expr: BITCAST LPAREN expr AS type_name_simple RPAREN;
 exists_expr: EXISTS LPAREN (select_stmt | values_stmt) RPAREN;
 
 case_expr: CASE expr? when_expr+ (ELSE expr)? END;
+
+match_expr: MATCH expr match_case+ (ELSE expr)? END;
+match_case: WHEN pattern (AND or_subexpr)? THEN expr;
+pattern:
+    pattern_constructor
+  | pattern_binding
+  | pattern_integer
+;
+
+pattern_constructor: id (LPAREN pattern RPAREN)?;
+pattern_binding: bind_parameter;
+pattern_integer: integer;
 
 lambda: smart_parenthesis (ARROW (LPAREN expr RPAREN | LBRACE_CURLY lambda_body RBRACE_CURLY) )?;
 
