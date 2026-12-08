@@ -24,6 +24,7 @@ DEFINE_ENUM(ETransactionSupervisorReign,
     ((RenameReadyToCommit)                                          (21))  // h0pless
     ((CommitApprovalCount)                                          (22))  // kvk1920
     ((CausalTimestamps)                                             (23))  // danilalexeev
+    ((FixCommitCausalTimeRecovery)                                  (24))  // danilalexeev
 );
 
 static_assert(
