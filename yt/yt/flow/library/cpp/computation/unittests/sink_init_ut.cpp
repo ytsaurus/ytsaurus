@@ -1341,7 +1341,12 @@ TEST(TComputationStatusPublicationTest, ThinsCommitsBetweenHeartbeats)
     probe.StatusProgressMode = EProgressMode::InflightWindows;
     probe.EpochCount = 128;
     probe.HeartbeatEpoch = 1;
-    auto error = RunProductionWiredComputation(MakeSpec({}), std::nullopt, &probe, false, true);
+    auto error = RunProductionWiredComputation(
+        MakeSpec({}),
+        std::nullopt,
+        &probe,
+        /*distributeOnPrepare*/ false,
+        /*runOneEpoch*/ true);
     ASSERT_EQ(error.GetMessage(), "Processing status test completed");
     ASSERT_EQ(probe.ProcessingStatuses.size(), 4u * probe.EpochCount);
 
@@ -1354,14 +1359,14 @@ TEST(TComputationStatusPublicationTest, ThinsCommitsBetweenHeartbeats)
     EXPECT_LE(sampled.size(), 24u);
     EXPECT_EQ(sampled.front(), commits.front());
     EXPECT_EQ(sampled.back(), commits.back());
-    auto next = commits.begin();
+    auto nextIt = commits.begin();
     for (const auto& point : sampled) {
-        auto it = std::find(next, commits.end(), point);
+        auto it = std::find(nextIt, commits.end(), point);
         ASSERT_NE(it, commits.end());
-        if (it != next) {
-            EXPECT_LE(2 * (it - next + 1), commits.end() - it - 1);
+        if (it != nextIt) {
+            EXPECT_LE(2 * (it - nextIt + 1), commits.end() - it - 1);
         }
-        next = it + 1;
+        nextIt = it + 1;
     }
 
     // The last point in the first heartbeat was thinned before the job trimmed its history.

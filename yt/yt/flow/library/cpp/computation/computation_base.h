@@ -690,6 +690,12 @@ private:
         NProfiling::TCounter LateMessages;
     };
 
+    struct TInflightSample
+    {
+        TInflightPointPtr Point;
+        i64 Index = 0;
+    };
+
     const TInstant StartTime_;
     const NProfiling::TCounter InputSkippedByExpressionCounter_;
 
@@ -706,12 +712,6 @@ private:
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     YT_DECLARE_SPIN_LOCK(TSpinLock, InflightHistoryLock_);
-
-    struct TInflightSample
-    {
-        TInflightPointPtr Point;
-        i64 Index;
-    };
 
     TInflightPointPtr LatestInflightPoint_;
     std::vector<TInflightSample> InflightHistory_;
