@@ -162,6 +162,30 @@ using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+void DeserializeTableConfigPatches(
+    TRawTableSettings* settings,
+    const TYsonString& globalPatch,
+    const TYsonString& experiments)
+{
+    // COMPAT(dave11ar): Old mutations must still fail before changing tablet state.
+    if (GetCurrentMutationEffectiveReign() < ETabletReign::ResilientTableConfigPatches) {
+        settings->GlobalPatch = globalPatch
+            ? ConvertTo<TTableConfigPatchPtr>(globalPatch)
+            : New<TTableConfigPatch>();
+        settings->Experiments = experiments
+            ? ConvertTo<std::map<std::string, TTableConfigExperimentPtr>>(experiments)
+            : std::map<std::string, TTableConfigExperimentPtr>();
+    } else {
+        settings->DeserializePatches(globalPatch, experiments);
+    }
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TTabletManager
     : public TTabletAutomatonPart
     , public virtual ITabletCellWriteManagerHost
@@ -1859,9 +1883,10 @@ private:
 
         TRawTableSettings newRawSettings(tablet->RawSettings());
 
-        newRawSettings.Experiments = ConvertTo<std::map<std::string, TTableConfigExperimentPtr>>(
+        DeserializeTableConfigPatches(
+            &newRawSettings,
+            TYsonString(request->global_patch()),
             TYsonString(request->experiments()));
-        newRawSettings.GlobalPatch = ConvertTo<TTableConfigPatchPtr>(TYsonString(request->global_patch()));
 
         auto descriptor = GetTableConfigExperimentDescriptor(tablet);
         newRawSettings.DropIrrelevantExperiments(descriptor);
@@ -5189,17 +5214,12 @@ private:
                     TYsonString(tableSettings.hunk_writer_options()), tabletId),
                 .TabletBalancerConfig = tabletBalancerConfig,
             },
-            // COMPAT(ifsmirnov)
-            .GlobalPatch = tableSettings.has_global_patch()
-                ? ConvertTo<TTableConfigPatchPtr>(TYsonString(tableSettings.global_patch()))
-                : New<TTableConfigPatch>(),
         };
 
-        // COMPAT(ifsmirnov)
-        if (tableSettings.has_experiments()) {
-            settings.Experiments = ConvertTo<std::map<std::string, TTableConfigExperimentPtr>>(
-                TYsonString(tableSettings.experiments()));
-        }
+        DeserializeTableConfigPatches(
+            &settings,
+            TYsonString(tableSettings.global_patch()),
+            TYsonString(tableSettings.experiments()));
 
         // COMPAT(ifsmirnov)
         if (GetCurrentMutationEffectiveReign() < ETabletReign::RawIOConfigNodes) {
@@ -5793,6 +5813,7 @@ private:
         // Applying new settings is a rather expensive operation: it is a mutation to say the least.
         // Even more, this mutation restarts replication pipelines and other background processes,
         // so we'd like to avoid unnecessary reconfigurations. It is necessary if:
+        //   - previous patches failed to deserialize and now obsolete error should be dropped;
         //   - global config has changed;
         //   - the set of matching experiments has changed;
         //   - a patch of a matching auto-applied experiment has changed.
@@ -5811,6 +5832,12 @@ private:
         }
 
         const auto& currentSettings = tablet->RawSettings();
+
+        // Background config updates have already passed deserialization and validation
+        // in the dynamic config manager, so applying one clears stale deserialization errors.
+        if (!currentSettings.DeserializationErrors.empty()) {
+            return scheduleUpdate();
+        }
 
         // Check for global config changes.
         if (!static_cast<TTableConfigPatchPtr>(patch)->IsEqual(currentSettings.GlobalPatch)) {
