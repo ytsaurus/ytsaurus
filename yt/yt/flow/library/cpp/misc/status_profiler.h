@@ -79,6 +79,10 @@ IStatusProfilerPtr CreateStatusProfiler(
 //! Logs every change and runs no background report; for tests.
 IStatusProfilerPtr CreateSyncStatusProfiler(const NLogging::TLogger& logger = {});
 
+//! A profiler that records nothing and reports nothing; a shared singleton so callers can
+//! always hold a non-null profiler instead of guarding every use with a null check.
+IStatusProfilerPtr GetNullStatusProfiler();
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NFlow
