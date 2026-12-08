@@ -258,6 +258,9 @@ void TClickHouseConfig::Register(TRegistrar registrar)
             userDefaultProfile[key] = value;
         }
 
+        userDefaultProfile.try_emplace("max_bytes_before_external_group_by", NYTree::ConvertToNode(0));
+        userDefaultProfile.try_emplace("max_bytes_ratio_before_external_group_by", NYTree::ConvertToNode(0.0));
+
         config->Settings = userDefaultProfile;
 
         // See DB::Context::setPath.
