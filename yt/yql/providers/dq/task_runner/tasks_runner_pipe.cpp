@@ -174,12 +174,23 @@ public:
         }
     }
 
-    void Add(const TString& objectId) {
-        Files.emplace(objectId);
+    TString AcquireFile(const TString& objectId)
+    {
+        auto path = FileCache->AcquireFile(objectId);
+        if (!path) {
+            throw std::runtime_error("Cannot find object `" + objectId + "` in cache");
+        }
+        try {
+            Files.push_back(objectId);
+        } catch (...) {
+            FileCache->ReleaseFile(objectId);
+            throw;
+        }
+        return std::move(*path);
     }
 
 private:
-    std::unordered_set<TString> Files;
+    TVector<TString> Files;
     const IFileCache::TPtr FileCache;
 };
 
@@ -2355,16 +2366,12 @@ private:
         YQL_CLOG(TRACE, ProviderDq) << "PrepareTask: files " << files->size();
         for (auto& file : *files) {
             if (file.GetObjectType() != Yql::DqsProto::TFile::EEXE_FILE) {
-                auto maybeFile = FileCache->AcquireFile(file.GetObjectId());
-                if (!maybeFile) {
-                    throw std::runtime_error("Cannot find object `" + file.GetObjectId() + "` in cache");
-                }
-                filesHolder->Add(file.GetObjectId());
+                const auto path = filesHolder->AcquireFile(file.GetObjectId());
                 auto name = file.GetName();
                 switch (file.GetObjectType()) {
                     case Yql::DqsProto::TFile::EUDF_FILE:
                     case Yql::DqsProto::TFile::EUSER_FILE:
-                        file.SetLocalPath(InitializeLocalFile(result->ExternalWorkDir(), *maybeFile, name));
+                        file.SetLocalPath(InitializeLocalFile(result->ExternalWorkDir(), path, name));
                         YQL_CLOG(TRACE, ProviderDq) << "PrepareTask: Add file.SetLocalPath: " << name << ", local path: " << file.GetLocalPath();
                         break;
                     default:
