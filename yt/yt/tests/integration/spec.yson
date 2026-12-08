@@ -6,6 +6,13 @@
     ];
     cypress_root="//home/yt-integration-tests";
     operation_spec={
+        acl=[
+            {
+                action=allow;
+                subjects=["robot-ydb-ci";];
+                permissions=[read;];
+            };
+        ];
         scheduling_tag_filter="internal";
         job_cpu_monitor={
             enable_cpu_reclaim=%false;
