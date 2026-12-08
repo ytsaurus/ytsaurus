@@ -10,7 +10,7 @@ import cyson
 from yql_utils import KSV_ATTR, execute_sql, get_supported_providers, get_test_prefix, log, replace_vals, is_xfail, \
     yql_binary_path, normalize_yson, normalize_plan_ids, normalize_source_code_path, get_tables, \
     get_files, get_http_files, get_yt_files, get_pragmas, is_canonize_yt, skip_test_if_required, do_custom_error_check, \
-    get_gateway_cfg_patch, normalize_result, dump_table_yson
+    get_gateway_cfg_patch, normalize_result, dump_table_yson, is_unordered_result_bytes
 
 from test_utils import get_config, get_parameters_json, get_case_file, replace_vars
 
@@ -34,17 +34,6 @@ def _prepare_result_for_custom_check(res_bytes):
             if b'Unordered' in r and b'Data' in data:
                 data[b'Data'] = sorted(data[b'Data'], key=cyson.dumps)
     return res
-
-
-def _is_unordered_result_bytes(res_bytes):
-    res = cyson.loads(res_bytes)
-    for r in res:
-        if b'Unordered' in r:
-            return True
-        for data in r[b'Write']:
-            if b'Unordered' in data:
-                return True
-    return False
 
 
 def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, yt, yql_api):
@@ -151,7 +140,7 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
     if custom_check:
         custom_check = custom_check.group(1)
         yt_res_yson_for_check = _prepare_result_for_custom_check(yt_res_bytes)
-    yt_res_yson = normalize_result(yt_res_bytes, _is_unordered_result_bytes(yt_res_bytes))
+    yt_res_yson = normalize_result(yt_res_bytes, is_unordered_result_bytes(yt_res_bytes))
 
     # File run
     yqlrun = YQLRun(
@@ -174,7 +163,7 @@ def run_test(provider, prepare, suite, case, cfg, tmpdir, tmpdir_module, mongo, 
     file_res_bytes = file_res.results if file_res.results else b'[]'
     file_res_yson = normalize_result(
         file_res_bytes,
-        _is_unordered_result_bytes(file_res_bytes),
+        is_unordered_result_bytes(file_res_bytes),
     )
 
     if custom_check:
