@@ -37,8 +37,10 @@ from typing import Any
 import collections
 import json
 import os
-import struct
+import random
 import socket
+import string
+import struct
 import time
 import uuid
 
@@ -2644,9 +2646,10 @@ class TestHttpsProxy(HttpProxyTestBase):
         rsp = requests.get(self._get_https_proxy_url() + "/ping", verify=self._get_https_ca_cert())
         rsp.raise_for_status()
 
-    @authors("yuryalekseev")
+    @authors("yuryalekseev", "aleksandr.gaev")
     def test_connection_close_delivers_full_response(self):
-        payload = "abcd" * (1024 * 1024)
+        # Distinct chunks make a duplicated or reordered write visible in the response.
+        payload = "".join(random.Random(0).choices(string.ascii_letters, k=4 * 1024 * 1024))
         path = "//tmp/https_close"
         create("map_node", path, attributes={"payload": payload}, verbose=False)
 
