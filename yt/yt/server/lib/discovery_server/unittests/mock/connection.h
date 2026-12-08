@@ -479,6 +479,11 @@ public:
         YT_UNIMPLEMENTED();
     }
 
+    const NDynamicTableAccessLog::IAccessLoggerPtr& TryGetAccessLoggerIfEnabled() override
+    {
+        YT_UNIMPLEMENTED();
+    }
+
 private:
     const NDiscoveryClient::TDiscoveryConnectionConfigPtr Config_;
 };

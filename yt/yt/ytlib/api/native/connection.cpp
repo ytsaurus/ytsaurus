@@ -31,6 +31,8 @@
 
 #include <yt/yt/ytlib/cypress_client/proto/rpc.pb.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/access_logger.h>
+
 #include <yt/yt/ytlib/hive/config.h>
 #include <yt/yt/ytlib/hive/cell_directory.h>
 #include <yt/yt/ytlib/hive/cell_directory_synchronizer.h>
@@ -137,6 +139,7 @@ using namespace NChaosClient;
 using namespace NChunkClient;
 using namespace NConcurrency;
 using namespace NDiscoveryClient;
+using namespace NDynamicTableAccessLog;
 using namespace NHiveClient;
 using namespace NHydra;
 using namespace NJobProberClient;
@@ -256,6 +259,7 @@ public:
         , SignatureGenerator_(Options_.SignatureGenerator
             ? Options_.SignatureGenerator
             : GetDummySignatureGenerator())
+        , AccessLogger_(Options_.AccessLogger)
     { }
 
     void Initialize()
@@ -1189,6 +1193,8 @@ private:
 
     TAtomicIntrusivePtr<ISignatureGenerator> SignatureGenerator_;
 
+    const IAccessLoggerPtr AccessLogger_;
+
     NSequoiaClient::ISequoiaConnectionPtr SequoiaConnection_;
 
     std::atomic<bool> Terminated_ = false;
@@ -1580,6 +1586,12 @@ private:
     void SetSignatureGenerator(ISignatureGeneratorPtr signatureGenerator) override
     {
         SignatureGenerator_.Store(signatureGenerator);
+    }
+
+    const IAccessLoggerPtr& TryGetAccessLoggerIfEnabled() override
+    {
+        static const IAccessLoggerPtr NullAccessLogger;
+        return AccessLogger_ && AccessLogger_->IsEnabled() ? AccessLogger_ : NullAccessLogger;
     }
 
     void SetupSequoiaConnectionSynchronization()

@@ -190,6 +190,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("access_checker", &TThis::AccessChecker)
         .DefaultNew();
 
+    registrar.Parameter("access_logger", &TThis::AccessLogger)
+        .DefaultNew();
+
     registrar.Parameter("bus_server", &TThis::BusServer)
         .DefaultNew();
 

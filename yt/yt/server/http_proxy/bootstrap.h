@@ -12,6 +12,8 @@
 
 #include <yt/yt/ytlib/api/native/public.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/public.h>
+
 #include <yt/yt/ytlib/misc/public.h>
 
 #include <yt/yt/client/driver/public.h>
@@ -148,6 +150,7 @@ private:
     NProfiling::TSolomonProxyPtr SolomonProxy_;
 
     IAccessCheckerPtr AccessChecker_;
+    NDynamicTableAccessLog::IAccessLoggerPtr AccessLogger_;
 
     INodeMemoryTrackerPtr MemoryUsageTracker_;
 

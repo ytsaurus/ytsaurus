@@ -10,6 +10,8 @@
 
 #include <yt/yt/ytlib/api/native/config.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/config.h>
+
 #include <yt/yt/ytlib/misc/memory_usage_tracker.h>
 
 #include <yt/yt/ytlib/security_client/config.h>
@@ -463,6 +465,9 @@ void TProxyDynamicConfig::Register(TRegistrar registrar)
         .DefaultNew();
 
     registrar.Parameter("access_checker", &TThis::AccessChecker)
+        .DefaultNew();
+
+    registrar.Parameter("access_logger", &TThis::AccessLogger)
         .DefaultNew();
 
     registrar.Parameter("bus_server", &TThis::BusServer)

@@ -277,6 +277,9 @@ SRCS(
 
     driver/config.cpp
 
+    dynamic_table_access_log/access_logger.cpp
+    dynamic_table_access_log/config.cpp
+
     election/cell_manager.cpp
     election/config.cpp
     election/public.cpp

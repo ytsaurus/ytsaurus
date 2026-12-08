@@ -15,6 +15,8 @@
 
 #include <yt/yt/ytlib/cell_master_client/public.h>
 
+#include <yt/yt/ytlib/dynamic_table_access_log/public.h>
+
 #include <yt/yt/ytlib/node_tracker_client/public.h>
 
 #include <yt/yt/ytlib/security_client/public.h>
@@ -449,6 +451,8 @@ struct TProxyDynamicConfig
     NClickHouse::TDynamicClickHouseConfigPtr ClickHouse;
 
     TAccessCheckerDynamicConfigPtr AccessChecker;
+
+    NDynamicTableAccessLog::TAccessLoggerConfigPtr AccessLogger;
 
     NBus::NTcp::TBusServerDynamicConfigPtr BusServer;
 
