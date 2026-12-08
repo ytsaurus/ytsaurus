@@ -252,13 +252,26 @@ TEST_W(TKeyStatesTest, ListAll)
         .Name = "state-name",
     };
 
+    auto otherName = key1;
+    otherName.Name = "state-name-2";
     WriteState(table, key1, MakeUpdateMutation());
+    WriteState(table, otherName, MakeUpdateMutation());
     WriteState(table, key2, MakeUpdateMutation());
 
-    auto result = WaitFor(table->ListAll(NTables::TKeyStates::TTableKeyFilter{
-            .ComputationId = computationId}))
+    NTables::TKeyStates::TTableKeyFilter filter{.ComputationId = computationId};
+    auto result = WaitFor(table->ListAll(filter))
         .ValueOrThrow();
-    ASSERT_EQ(std::ssize(result), 2);
+    const std::vector expected{key1, otherName, key2};
+    ASSERT_EQ(result, expected);
+
+    std::optional<NTables::TKeyStates::TTableKey> offset;
+    for (const auto& key : expected) {
+        auto page = WaitFor(table->List(filter, /*limit*/ 1, offset))
+            .ValueOrThrow();
+        ASSERT_EQ(page.Keys, std::vector{key});
+        ASSERT_EQ(page.ContinuationOffsetExclusive, key);
+        offset = std::move(page.ContinuationOffsetExclusive);
+    }
 }
 
 TEST_W(TKeyStatesTest, ListWithFilter)

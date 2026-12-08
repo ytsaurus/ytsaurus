@@ -86,7 +86,8 @@ public:
     TFuture<NTables::IKeyStates::TListResult> ListKeyStates(
         NTables::IKeyStates::TTableKeyFilter filter,
         i64 limit,
-        std::optional<TSystemTimestamp> timestampUpperBound = std::nullopt) const;
+        std::optional<TSystemTimestamp> timestampUpperBound = std::nullopt,
+        std::optional<NTables::IKeyStates::TTableKey> offsetExclusive = std::nullopt) const;
 
     bool HasPreloadCallbacks() const;
     TFuture<void> PreloadKeyStates(const IInputContextPtr& inputContext);

@@ -83,14 +83,13 @@ public:
 
     TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive) override
     {
-        YT_VERIFY(!offsetExclusive);
         auto lower = filter.LowerKey.value_or(MinKey());
         auto upper = filter.UpperKey.value_or(MaxKey());
         auto guard = Guard(Lock());
         ListedRanges().push_back(TKeyRange{.Lower = lower, .Upper = upper});
         TListResult result;
         for (const auto& key : Keys()) {
-            if (key < lower || key >= upper) {
+            if (key < lower || key >= upper || (offsetExclusive && key <= *offsetExclusive)) {
                 continue;
             }
             if (std::ssize(result.Keys) == limit) {
@@ -735,7 +734,8 @@ TEST_F(TKeyVisitorTest, MultiNameRowsEmitEveryKeyOncePerPass)
     auto context = MakeContext(MakeUintKeyRange(1, 100), /*names*/ std::nullopt, /*bucketCount*/ 1);
     auto dynamicContext = MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
-        /*bufferRowLimit*/ 100);
+        /*bufferRowLimit*/ 100,
+        /*maxScanRowsPerIteration*/ 1);
     auto visitor = New<TKeyVisitor>(context, dynamicContext);
     WaitFor(visitor->Init()).ThrowOnError();
 
@@ -1344,6 +1344,36 @@ TEST_F(TKeyVisitorTest, BackgroundFillListFailureSurfacesAsStatusErrorWithoutCra
     StopOnQueue(visitor);
 }
 
+TEST_F(TKeyVisitorTest, FailedBucketDoesNotBlockOtherBuckets)
+{
+    class TFailingBucketKeyStates
+        : public NTables::TInMemoryKeyStates
+    {
+    public:
+        TFuture<TListResult> List(TTableKeyFilter filter, i64 limit, std::optional<TTableKey> offset) override
+        {
+            if (filter.LowerKey && *filter.LowerKey < MakeUintKey(50)) {
+                return MakeFuture<TListResult>(TError("First bucket is unavailable"));
+            }
+            return TInMemoryKeyStates::List(std::move(filter), limit, std::move(offset));
+        }
+    };
+
+    auto keyStates = New<TFailingBucketKeyStates>();
+    const auto key = MakeUintKey(75);
+    keyStates->Set({ComputationId, key, "/state"});
+    auto context = MakeContext(MakeUintKeyRange(1, 101), /*names*/ std::nullopt, /*bucketCount*/ 2, MakeStateManagerWithScriptedJoiner({}, keyStates));
+    auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(TDuration::MilliSeconds(10), 100, 1));
+    WaitFor(visitor->Init(/*upstreamCompleted*/ true))
+        .ThrowOnError();
+
+    std::vector<TKey> drained;
+    DrainKeys(visitor, &drained, 1);
+    EXPECT_EQ(drained, (std::vector{key}));
+    EXPECT_FALSE(IsEmptyOnQueue(visitor));
+    StopOnQueue(visitor);
+}
+
 // Once the List backend recovers, the next iteration clears /background_fill and
 // the visitor resumes emitting every seeded key.
 TEST_F(TKeyVisitorTest, BackgroundFillErrorClearsAfterListRecovers)
@@ -1484,17 +1514,50 @@ TEST_F(TKeyVisitorTest, WeakJoinerIsSweptWithoutContributingKeys)
     EXPECT_EQ(TScriptedVisitorDrivenJoiner::TakeRetainedKeys(), std::set<TKey>(seeded.begin(), seeded.end()));
 }
 
+TEST_F(TKeyVisitorTest, EmptyPagesRespectBufferLimitUntilConsumed)
+{
+    const auto visitKey = MakeUintKey(90);
+    SeedKeys({visitKey}, "/state");
+    TScriptedVisitorDrivenJoiner::Script({MakeUintKey(10), MakeUintKey(20), MakeUintKey(30)});
+    auto context = MakeContext(
+        MakeUintKeyRange(1, 100),
+        /*names*/ std::nullopt,
+        /*bucketCount*/ 1,
+        MakeStateManagerWithScriptedJoiner("/weak"),
+        /*externalNames*/ std::nullopt,
+        /*weakExternalNames*/ THashSet<std::string>{"/weak"});
+    auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
+        /*period*/ TDuration::MilliSeconds(10),
+        /*bufferRowLimit*/ 1,
+        /*maxScanRowsPerIteration*/ 1));
+    WaitFor(visitor->Init(/*upstreamCompleted*/ true))
+        .ThrowOnError();
+
+    int pages = 0;
+    const auto deadline = TInstant::Now() + TDuration::Seconds(5);
+    while (pages == 0 && TInstant::Now() < deadline) {
+        pages += TScriptedVisitorDrivenJoiner::TakeRetainCalls();
+        TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(20));
+    }
+    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(100));
+    EXPECT_EQ(pages + TScriptedVisitorDrivenJoiner::TakeRetainCalls(), 1);
+    std::vector<TKey> keys;
+    DrainKeys(visitor, &keys, /*stopCount*/ 1);
+    EXPECT_EQ(keys, std::vector{visitKey});
+    StopOnQueue(visitor);
+}
+
 TEST_F(TKeyVisitorTest, CapHitOnWeakJoinerKeepsEveryOwnKeyOncePerPass)
 {
-    // 5 is where the joiner's first capped read stops, and 9 lies past it: neither may be visited
-    // before a read of the joiner reaches it.
+    auto keyStates = New<TBlockingListKeyStates>();
+    KeyStates_ = keyStates;
     std::vector<TKey> seeded;
     for (int value : {1, 3, 5, 9}) {
         seeded.push_back(MakeUintKey(value));
     }
     SeedKeys(seeded, "/state");
 
-    // Dense enough that every List of the joiner hits the scan cap while the state never does.
+    // The weak source is denser than the key source.
     std::vector<TKey> joinerKeys;
     for (int value = 1; value <= 60; ++value) {
         joinerKeys.push_back(MakeUintKey(value));
@@ -1511,9 +1574,19 @@ TEST_F(TKeyVisitorTest, CapHitOnWeakJoinerKeepsEveryOwnKeyOncePerPass)
     auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
         /*bufferRowLimit*/ 100,
-        /*maxScanRowsPerIteration*/ 5));
+        /*maxScanRowsPerIteration*/ 1));
     WaitFor(visitor->Init())
         .ThrowOnError();
+
+    WaitFor(keyStates->GetBlockedListStartedFuture().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    // The internal read holds the only row of this iteration's budget.
+    auto firstReads = WaitFor(BIND(&TScriptedVisitorDrivenJoiner::TakeListedRanges)
+            .AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ValueOrThrow();
+    keyStates->ReleaseList();
+    EXPECT_TRUE(firstReads.empty());
 
     for (int pass = 1; pass <= 2; ++pass) {
         std::vector<TKey> keys;

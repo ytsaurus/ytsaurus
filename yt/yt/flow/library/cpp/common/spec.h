@@ -291,6 +291,20 @@ DEFINE_REFCOUNTED_TYPE(TTimerSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TKeyVisitorTimeFilterSpec
+    : public TTimerCondition
+{
+    EKeyVisitorMatchMode MatchMode{};
+
+    REGISTER_YSON_STRUCT(TKeyVisitorTimeFilterSpec);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TKeyVisitorTimeFilterSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TKeyVisitorStreamSpec
     : public NYTree::TYsonStruct
 {
@@ -319,7 +333,7 @@ struct TKeyVisitorStreamSpec
     // the visitor may finalize right away.
     std::optional<THashSet<TStreamId>> UpstreamStreams;
 
-    TTimerConditionPtr TimeFilter;
+    TKeyVisitorTimeFilterSpecPtr TimeFilter;
 
     // Static — changing it invalidates persisted coverage intervals.
     int BucketCount{};
@@ -350,14 +364,11 @@ struct TDynamicKeyVisitorStreamSpec
     //! and the consumer, in rows.
     NYTree::TSize BufferRowLimit;
 
+    //! Maximum total number of source rows read in one background fill iteration, before filtering.
     NYTree::TSize MaxScanRowsPerIteration;
 
-    //! Idle delay between background fill iterations. Each idle iteration issues
-    //! one read per swept source, so this sets the visitor's baseline read
-    //! cadence (~1/BackgroundFillPeriod per source) independently of `Period`,
-    //! which only shapes the hash-range slice width of each read. Cap-hit and
-    //! pass-rollover iterations reschedule immediately, so the actual rate can
-    //! be higher under load.
+    //! Delay between idle background fill iterations. Unfinished pages and pass
+    //! rollover schedule the next iteration immediately.
     TDuration BackgroundFillPeriod;
 
     //! Schedule-lag threshold above which the visitor switches into catch-up

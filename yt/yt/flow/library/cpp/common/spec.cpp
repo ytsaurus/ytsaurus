@@ -313,6 +313,14 @@ void TTimerSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TKeyVisitorTimeFilterSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("match_mode", &TThis::MatchMode)
+        .Default(EKeyVisitorMatchMode::Any);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TKeyVisitorStreamSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("time_filter", &TThis::TimeFilter)

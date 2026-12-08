@@ -5,10 +5,10 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 
 #|
 || **Parameter** | **Description** ||
-|| `time_filter` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TTimerCondition](./all_yson_structs#NYT_NFlow_TTimerCondition)`>`
-Visits states whose timestamp in whole seconds is at or below the selected watermark. Millisecond timestamps are rounded down to seconds. A `null` timestamp counts as zero. The bound is recomputed before each range read; by default it follows the computation's input and source streams, independently of `upstream_streams`.
-The filter also applies to the final pass using the watermark available at each range read; completion does not wait for later watermark advances.
-Each scanned external manager or joiner must configure `timestamp.column`. The optional `timestamp.format` supports `seconds` (default) and `milli_seconds`. The column must have an integer type. Dynamic tables apply the predicate before the row limit; static-table joiners count only matching rows toward the limit.
+|| `time_filter` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TKeyVisitorTimeFilterSpec](./all_yson_structs#NYT_NFlow_TKeyVisitorTimeFilterSpec)`>`
+Visits states whose timestamp in whole seconds is at or below the selected watermark. Millisecond timestamps are rounded down to seconds. A `null` timestamp counts as zero. The visitor computes the cutoff when it starts scanning a range and reuses it for every page and retry in that range. By default the cutoff follows the computation's input and source streams, independently of `upstream_streams`.
+The final pass uses the same cutoff rule and completes without waiting for the watermark to advance.
+Each external manager or joiner that contributes keys must configure `timestamp.column`. The optional `timestamp.format` supports `seconds` (default) and `milli_seconds`. The column must have an integer type. Flow applies the filter after reading each page. The row limit counts all rows read.
 Filtering internal states is not supported yet: listing them with this option returns an error from the state manager. Set `names = []` and select external sources with `external_names`.
 For example, `time_filter = {delay = "7d";}` selects states at least seven days older than the minimum input event watermark. ||
 || `names` | **Type**: `std::optional<THashSet<std::string>>`
