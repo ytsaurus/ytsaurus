@@ -1480,7 +1480,7 @@ TEST_P(TPartitionFeedbackTest, AppliesSinkReportsAndSourceGroupsInTheSameIterati
         GetOrCrash(status->StreamReports, TStreamId("source_stream"))->InflightMetrics->UnavailableTimestamp =
             FlowView->State->CurrentTimestamp;
         status->InflightHistory = {point};
-        points[status->JobId].Points.push_back(std::move(point));
+        points[status->JobId].push_back(std::move(point));
     }
     FlowView->Feedback->PartitionJobStatuses[id] = std::move(feedback);
 
@@ -2183,7 +2183,7 @@ TEST_F(TReadAlignment, CommitPointsKeepBlockedChildInPublishedProgress)
         status->Epoch = epoch;
         status->InflightHistory = {point};
         FlowView->Feedback->PartitionJobStatuses[partitionId] = std::move(feedback);
-        points[jobId].Points.push_back(std::move(point));
+        points[jobId].push_back(std::move(point));
     }
 
     SetExcluded(ComputationId, BlockedChildKey, true);

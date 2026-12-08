@@ -706,7 +706,15 @@ private:
 
     YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     YT_DECLARE_SPIN_LOCK(TSpinLock, InflightHistoryLock_);
-    std::vector<TInflightPointPtr> InflightHistory_;
+
+    struct TInflightSample
+    {
+        TInflightPointPtr Point;
+        i64 Index;
+    };
+
+    TInflightPointPtr LatestInflightPoint_;
+    std::vector<TInflightSample> InflightHistory_;
     TNodeTraverseDataPtr PublishedNodeTraverse_;
     THashMap<TStreamId, TStreamProgressReportPtr> PublishedStreamReports_;
 
