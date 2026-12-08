@@ -2770,15 +2770,29 @@ private:
         }
 
         auto tabletId = FromProto<TTabletId>(request->tablet_id());
-        auto* tablet = FindTablet(tabletId);
+        auto lock = request->lock();
+        // COMPAT(akozhikhov).
+        auto* tablet = lock && request->has_mount_revision()
+            ? GetTabletOrThrow(tabletId)
+            : FindTablet(tabletId);
         if (!tablet) {
             return;
+        }
+
+        // COMPAT(akozhikhov): In newer version has_mount_revision is always true.
+        if (request->has_mount_revision()) {
+            auto mountRevision = FromProto<NHydra::TRevision>(request->mount_revision());
+            if (lock) {
+                tablet->ValidateMountRevision(mountRevision);
+                ValidateTabletMounted(tablet);
+            } else if (tablet->GetMountRevision() != mountRevision) {
+                return;
+            }
         }
 
         const auto& hunkLockManager = tablet->GetHunkLockManager();
 
         auto hunkStoreId = FromProto<THunkStoreId>(request->store_id());
-        auto lock = request->lock();
         if (!lock) {
             auto lockCount = hunkLockManager->GetPersistentLockCount(hunkStoreId);
             if (lockCount > 0) {
@@ -2793,7 +2807,7 @@ private:
 
         auto hunkCellId = FromProto<TCellId>(request->hunk_cell_id());
         auto hunkTabletId = FromProto<TTabletId>(request->hunk_tablet_id());
-        auto hunkMountRevision = FromProto<NHydra::TRevision>(request->mount_revision());
+        auto hunkMountRevision = FromProto<NHydra::TRevision>(request->hunk_mount_revision());
 
         if (lock) {
             hunkLockManager->RegisterHunkStore(hunkStoreId, hunkCellId, hunkTabletId, hunkMountRevision);
@@ -2859,7 +2873,7 @@ private:
 
         auto hunkCellId = FromProto<TCellId>(request->hunk_cell_id());
         auto hunkTabletId = FromProto<TTabletId>(request->hunk_tablet_id());
-        auto hunkMountRevision = FromProto<NHydra::TRevision>(request->mount_revision());
+        auto hunkMountRevision = FromProto<NHydra::TRevision>(request->hunk_mount_revision());
         auto hunkStoreId = FromProto<THunkStoreId>(request->store_id());
         auto lock = request->lock();
 

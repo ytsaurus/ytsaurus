@@ -475,18 +475,21 @@ private:
         YT_ASSERT_THREAD_AFFINITY(AutomatonThread);
 
         auto term = Context_->GetAutomatonTerm();
+        auto tabletCellId = Context_->GetCellId();
+        auto tabletId = Tablet_->GetId();
+        auto tabletMountRevision = Tablet_->GetMountRevision();
+        auto epochInvoker = Tablet_->GetEpochAutomatonInvoker();
+
         auto transactionFuture = Context_->GetClient()->StartNativeTransaction(
             ETransactionType::Tablet,
             /*options*/ {});
 
         transactionFuture
-            .Apply(BIND([=, this] (const NNative::ITransactionPtr& transaction) {
-                auto tabletCellId = Context_->GetCellId();
-
+            .Apply(BIND([=] (const NNative::ITransactionPtr& transaction) {
                 NTabletClient::NProto::TReqToggleHunkTabletStoreLock hunkRequest;
                 ToProto(hunkRequest.mutable_tablet_id(), hunkTabletId);
                 ToProto(hunkRequest.mutable_store_id(), hunkStoreId);
-                ToProto(hunkRequest.mutable_locker_tablet_id(), Tablet_->GetId());
+                ToProto(hunkRequest.mutable_locker_tablet_id(), tabletId);
                 hunkRequest.set_lock(lock);
                 hunkRequest.set_mount_revision(ToProto(hunkMountRevision));
                 transaction->AddAction(hunkCellId, MakeTransactionActionData(hunkRequest));
@@ -494,10 +497,11 @@ private:
                 NTabletClient::NProto::TReqBoggleHunkTabletStoreLock localRequest;
                 ToProto(localRequest.mutable_hunk_tablet_id(), hunkTabletId);
                 ToProto(localRequest.mutable_store_id(), hunkStoreId);
-                ToProto(localRequest.mutable_tablet_id(), Tablet_->GetId());
+                ToProto(localRequest.mutable_tablet_id(), tabletId);
                 ToProto(localRequest.mutable_hunk_cell_id(), hunkCellId);
                 localRequest.set_lock(lock);
-                localRequest.set_mount_revision(ToProto(hunkMountRevision));
+                localRequest.set_hunk_mount_revision(ToProto(hunkMountRevision));
+                localRequest.set_mount_revision(ToProto(tabletMountRevision));
                 localRequest.set_term(term);
                 transaction->AddAction(tabletCellId, MakeTransactionActionData(localRequest));
 
@@ -508,12 +512,14 @@ private:
                 };
                 return transaction->Commit(commitOptions);
             }))
-            .Subscribe(BIND([=, this] (const TErrorOr<NApi::TTransactionCommitResult>& resultOrError) {
-                if (!resultOrError.IsOK()) {
-                    OnBoggleLockFailed(hunkStoreId, lock, resultOrError);
+            .Subscribe(BIND([
+                weakThis = MakeWeak(this), hunkStoreId, lock
+            ] (const TErrorOr<NApi::TTransactionCommitResult>& resultOrError) {
+                if (auto this_ = weakThis.Lock(); this_ && !resultOrError.IsOK()) {
+                    this_->OnBoggleLockFailed(hunkStoreId, lock, resultOrError);
                 }
             })
-                .Via(GetCurrentInvoker()));
+                .Via(std::move(epochInvoker)));
     }
 
     void UnlockStaleHunkStores()
