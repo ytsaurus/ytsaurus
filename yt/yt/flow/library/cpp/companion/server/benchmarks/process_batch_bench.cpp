@@ -30,6 +30,8 @@
 
 #include <library/cpp/testing/common/network.h>
 
+#include <util/folder/tempdir.h>
+
 #include <util/generic/map.h>
 
 namespace NYT::NFlow::NCompanionServer {
@@ -117,10 +119,9 @@ public:
     TBenchmarkServer()
     {
         auto config = New<NCompanion::TCompanionExecutionConfig>();
-        config->Port = RpcPort_;
+        config->UnixDomainSocketPath = SocketPath_;
         config->ClusterUrl = "benchmark";
         config->PipelinePath = "//benchmark";
-        // The merge-base companion ignores this port.
         config->MonitoringPort = MonitoringPort_;
         TPipeline pipeline;
         pipeline.AddTransform<TBenchmarkFunction, TBenchmarkParameters>("benchmark");
@@ -135,13 +136,12 @@ public:
 
     NCompanion::TCompanionProxy CreateProxy() const
     {
-        return NCompanion::CreateCompanionProxy(
-            Format("localhost:%v", static_cast<int>(RpcPort_)),
-            NCompanion::ECompanionTransport::YTRpc);
+        return NCompanion::CreateUnixSocketCompanionProxy(SocketPath_);
     }
 
 private:
-    ::NTesting::TPortHolder RpcPort_ = ::NTesting::GetFreePort();
+    TTempDir SocketDirectory_;
+    const std::string SocketPath_ = (SocketDirectory_.Path() / "rpc.sock").GetPath();
     ::NTesting::TPortHolder MonitoringPort_ = ::NTesting::GetFreePort();
     TCompanionServerPtr Server_;
 };

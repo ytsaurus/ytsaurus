@@ -31,7 +31,8 @@ public:
         const NProfiling::TProfiler profiler,
         const IStatusProfilerPtr& statusProfiler,
         const TCompanionEntrypointPtr& entrypoint,
-        TCompanionExecutionConfigPtr companionConfig);
+        TCompanionExecutionConfigPtr companionConfig,
+        std::shared_ptr<TTempDir> socketDirectory = {});
 
 protected:
     //! Validates that the entrypoint is configured (executable non-empty and exists on disk).

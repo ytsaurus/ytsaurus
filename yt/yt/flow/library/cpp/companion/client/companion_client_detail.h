@@ -38,6 +38,15 @@ public:
         NProfiling::TProfiler profiler = {},
         size_t maxBatchRpcSize = MaxCompanionBatchRpcSize);
 
+    TCompanionClient(
+        const TCompanionExecutionConfig& config,
+        const std::string& address,
+        const TDuration& timeout,
+        const TExponentialBackoffOptions& backoffOptions,
+        const IStatusProfilerPtr& statusProfiler,
+        NProfiling::TProfiler profiler,
+        size_t maxBatchRpcSize = MaxCompanionBatchRpcSize);
+
     ~TCompanionClient() override = default;
 
     TCompanionResponsePtr DoProcessWithCompanionSync(
@@ -60,6 +69,15 @@ public:
         const NYson::TYsonString& argument) override;
 
 private:
+    TCompanionClient(
+        TCompanionProxy proxy,
+        ECompanionTransport transport,
+        const TDuration& timeout,
+        const TExponentialBackoffOptions& backoffOptions,
+        const IStatusProfilerPtr& statusProfiler,
+        NProfiling::TProfiler profiler,
+        size_t maxBatchRpcSize);
+
     template <typename TResponse>
     TFuture<TResponse> ExecuteWithRetry(
         const TCallback<TFuture<TResponse>()>& callback,

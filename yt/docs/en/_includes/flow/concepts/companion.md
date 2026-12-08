@@ -22,13 +22,13 @@ You develop all business logic in the chosen programming language on the compani
 
 {% endnote %}
 
-The Computation on the Worker side collects a batch of messages, enriches it with all the information needed for processing (states, parameters, watermark values, and so on), and sends it to the companion on the same host. C++ companions use YT RPC. Python, Go, and JVM companions use gRPC.
+The Computation on the Worker side collects a batch of messages, enriches it with all the information needed for processing (states, parameters, watermark values, and so on), and sends it to the companion on the same host. C++ companions use YT RPC over a Unix domain socket by default. The C++ companion manager also supports YT RPC over TCP. Python, Go, and JVM companions use gRPC.
 
 The batch is formed without regard to [keys](../../../flow/concepts/glossary.md#key) — one request may contain messages with different keys; this is how the worker collects batches for all computations. There is no per-key grouping in the companion protocol: if the business logic needs per-key processing, it is done in the companion code — see the [Python](../../../flow/python/computation.md#batch-function) example.
 
 The companion returns its output in groups; each group carries [lineage](../../../flow/concepts/lineage.md) — the list of ids of the input messages of the batch its output was derived from (lineage is unrelated to keys). For when lineage must be set explicitly and what exactly to pass, see [When to set lineage explicitly](../../../flow/concepts/lineage.md#explicit-lineage).
 
-In the future, you’ll also be able to use Unix sockets.
+In Unix-socket mode, the worker creates the socket in a directory with permissions `0700` inside the job sandbox. The socket isolates jobs that run under different UIDs or have separate filesystem views. Jobs that share a UID and can see the same filesystem can access each other’s sockets.
 
 ![](../../../flow/_images/companion_v1.svg)
 

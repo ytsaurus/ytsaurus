@@ -11,6 +11,10 @@
 
 #include <library/cpp/yt/system/spin_lock.h>
 
+#include <util/folder/fwd.h>
+
+#include <memory>
+
 namespace NYT::NFlow::NCompanion {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -22,7 +26,10 @@ struct TCompanionManagerParameters
     //! Timeout for individual RPC calls to the companion process.
     TDuration Timeout;
 
-    ECompanionTransport Transport;
+    ECompanionTransport Transport = ECompanionTransport::Grpc;
+
+    //! Selects a Unix domain socket instead of TCP when Transport is YT RPC.
+    bool UseUnixDomainSocket = true;
 
     //! Exponential backoff options used when retrying failed companion requests.
     TExponentialBackoffOptions Backoff;
@@ -61,11 +68,6 @@ DEFINE_REFCOUNTED_TYPE(TCompanionManagerParameters);
 
 //! Resource that launches and supervises a companion process described by a
 //! language-agnostic entrypoint and exposes an RPC client to it.
-/*!
- *  Resolves the companion port from the singleton state, constructs a gRPC client
- *  bound to the local companion address, and launches and supervises the companion
- *  process with auto-restart and health-checks.
- */
 class TCompanionManager
     : public TResourceBase
 {
@@ -110,7 +112,7 @@ public:
      */
     void UnregisterLiveJob(const TJobId& jobId, const ICompanionClientPtr& client);
 
-    static ECompanionTransport GetLoadedTransport(int port);
+    static TCompanionProxy CreateLoadedCompanionProxy(int port);
 
 protected:
     //! Creates the process manager responsible for spawning and supervising the companion.
@@ -120,7 +122,9 @@ protected:
     //! computation no longer exists in this worker process.
     void ReconcileJobs();
 
-    //! Companion config with port, monitoring port, cluster url and pipeline path.
+    const std::shared_ptr<TTempDir> SocketDirectory_;
+
+    //! Companion config with its RPC endpoint, monitoring port, cluster URL and pipeline path.
     const TCompanionExecutionConfigPtr CompanionConfig_;
 
     //! Full local address (host:port) used to connect to the companion process.

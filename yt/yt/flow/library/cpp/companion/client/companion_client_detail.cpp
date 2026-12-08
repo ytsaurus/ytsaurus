@@ -2,6 +2,7 @@
 
 #include "batch_codec.h"
 #include "companion_model.h"
+#include "config.h"
 #include "state_codec.h"
 
 #include "private.h"
@@ -197,12 +198,48 @@ TCompanionClient::TCompanionClient(
     const IStatusProfilerPtr& statusProfiler,
     NProfiling::TProfiler profiler,
     size_t maxBatchRpcSize)
+    : TCompanionClient(
+        CreateCompanionProxy(address, transport),
+        transport,
+        timeout,
+        backoffOptions,
+        statusProfiler,
+        std::move(profiler),
+        maxBatchRpcSize)
+{ }
+
+TCompanionClient::TCompanionClient(
+    const TCompanionExecutionConfig& config,
+    const std::string& address,
+    const TDuration& timeout,
+    const TExponentialBackoffOptions& backoffOptions,
+    const IStatusProfilerPtr& statusProfiler,
+    NProfiling::TProfiler profiler,
+    size_t maxBatchRpcSize)
+    : TCompanionClient(
+        CreateCompanionProxy(config, address),
+        config.Transport,
+        timeout,
+        backoffOptions,
+        statusProfiler,
+        std::move(profiler),
+        maxBatchRpcSize)
+{ }
+
+TCompanionClient::TCompanionClient(
+    TCompanionProxy proxy,
+    ECompanionTransport transport,
+    const TDuration& timeout,
+    const TExponentialBackoffOptions& backoffOptions,
+    const IStatusProfilerPtr& statusProfiler,
+    NProfiling::TProfiler profiler,
+    size_t maxBatchRpcSize)
     : Transport_(transport)
     , MaxBatchRpcSize_(maxBatchRpcSize)
     , Timeout_(timeout)
     , BackoffOptions_(backoffOptions)
     , Logger(CompanionLogger().WithTag("Client", "Companion"))
-    , CompanionProxy_(CreateCompanionProxy(address, transport))
+    , CompanionProxy_(std::move(proxy))
     , StatusProfiler_(statusProfiler)
     , Profiler_(profiler.WithPrefix("/companion_client"))
 {

@@ -57,6 +57,7 @@ DECLARE_REFCOUNTED_STRUCT(TCompanionResourceExecuteResponse);
 DECLARE_REFCOUNTED_STRUCT(ICompanionClient);
 struct TCompanionJobList;
 DECLARE_REFCOUNTED_CLASS(TCompanionClient);
+class TCompanionProxy;
 
 DECLARE_REFCOUNTED_STRUCT(TCompanionConfig);
 DECLARE_REFCOUNTED_STRUCT(TCompanionMonitoringConfig);

@@ -4,6 +4,7 @@ import gzip
 import json
 import logging
 import random
+import socket
 import string
 import time
 from pathlib import Path
@@ -110,6 +111,7 @@ class Test(FlowTestCppCompanionBase):
         word_state,
         tag_metadata,
         finite,
+        use_unix_domain_socket,
     ):
         pipeline_config = get_yson_config(PIPELINE_CONFIG_PATH)
 
@@ -130,13 +132,23 @@ class Test(FlowTestCppCompanionBase):
         counter["external_state_managers"]["/word-state-external"]["parameters"]["path"] = word_state
         counter["external_state_joiners"]["/tag-metadata"]["parameters"]["path"] = tag_metadata
 
+        if not use_unix_domain_socket:
+            pipeline_config["spec"]["resources"]["CompanionManager"]["parameters"]["use_unix_domain_socket"] = False
+
         self.patch_config(pipeline_config)
 
         return self.dump_config_to_log_dir(pipeline_config, "pipeline.yson")
 
     @pytest.mark.authors(["sergeypozdeev"])
-    @pytest.mark.parametrize("finite", [True, False])
-    def test_all_states(self, finite):
+    @pytest.mark.parametrize(
+        ("finite", "use_unix_domain_socket"),
+        [
+            pytest.param(True, True, id="True"),
+            pytest.param(False, True, id="False"),
+            pytest.param(True, False, id="tcp"),
+        ],
+    )
+    def test_all_states(self, finite, use_unix_domain_socket):
         input_queue = f"{self.work_yt_path}/input_queue"
         input_consumer = f"{self.work_yt_path}/consumer"
         source_output_queue = f"{self.work_yt_path}/source_output_queue"
@@ -155,13 +167,27 @@ class Test(FlowTestCppCompanionBase):
             word_state,
             tag_metadata,
             finite,
+            use_unix_domain_socket,
         )
 
         with self.start_flow_process_federation(
             pipeline_binary_args={"--config": pipeline_config_path},
             workers_count=1,
             controllers_count=1,
+            worker_node_config_overrides=[{"companion": {"port": 0}}] if use_unix_domain_socket else None,
         ) as federation:
+            if not use_unix_domain_socket:
+                port = federation.workers[0].companion_port
+
+                def companion_accepts_tcp():
+                    try:
+                        with socket.create_connection(("localhost", port), timeout=1):
+                            return True
+                    except OSError:
+                        return False
+
+                wait(companion_accepts_tcp, timeout=30)
+
             if not finite:
                 self._check_companion_sensors(federation)
                 self._check_companion_profiles(federation)
@@ -296,10 +322,13 @@ class Test(FlowTestCppCompanionBase):
         def read_outputs(word):
             return list(self.client.select_rows(f"tag_weight FROM [{output_queue}] WHERE word = '{word}'"))
 
-        def read_attempts():
+        def read_observations():
             if not observations.exists():
                 return []
             return [line.split("\t") for line in observations.read_text().split("\n")[:-1]]
+
+        def read_attempts():
+            return [row[:-1] for row in read_observations()]
 
         self.client.insert_rows(reference_table, [{"tag": "reference", "weight": 11}])
         self.client.insert_rows(input_queue, [{"word": "filtered"}])
@@ -334,8 +363,17 @@ class Test(FlowTestCppCompanionBase):
                 def restart_join(expected_rows):
                     # Wait for this worker to reach the still-closed downstream gate.
                     entered.unlink()
-                    federation.workers[0].restart()
+                    old_pid = int(read_observations()[-1][-1])
+                    worker = federation.workers[0]
+                    worker.restart()
                     wait(lambda: entered.exists() and len(read_attempts()) >= expected_rows, timeout=90)
+                    assert int(read_observations()[-1][-1]) != old_pid
+                    wait(lambda: not Path(f"/proc/{old_pid}/exe").exists(), timeout=10)
+                    response = requests.get(
+                        f"http://localhost:{worker.monitoring_port}/companion/ytprof/version", timeout=10
+                    )
+                    response.raise_for_status()
+                    assert response.text
                     job = self._get_swift_join_job()
                     assert job
                     assert not read_outputs("replay")
