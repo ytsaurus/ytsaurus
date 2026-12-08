@@ -293,10 +293,10 @@ void VerifyAllAccessControlObjectsExist(const std::vector<std::string>& accessCo
         .ThrowOnError();
 }
 
-TColumnFilter GetQueryResultColumnFilter(bool rawResult)
+TColumnFilter GetQueryResultColumnFilter(bool useRawResult)
 {
     const auto& idMapping = TFinishedQueryResultDescriptor::Get()->GetIdMapping();
-    if (rawResult) {
+    if (useRawResult) {
         return {
             idMapping.QueryId,
             idMapping.Index,
@@ -315,10 +315,10 @@ TColumnFilter GetQueryResultColumnFilter(bool rawResult)
     };
 }
 
-TColumnFilter ReadQueryResultColumnFilter(bool rawResult)
+TColumnFilter ReadQueryResultColumnFilter(bool useRawResult)
 {
     const auto& idMapping = TFinishedQueryResultDescriptor::Get()->GetIdMapping();
-    if (rawResult) {
+    if (useRawResult) {
         return {
             idMapping.QueryId,
             idMapping.Index,
@@ -781,14 +781,14 @@ TQueryResult TQueryTrackerProxy::GetQueryResult(
     YT_TLOG_DEBUG("Getting query result")
         .With("QueryId", queryId)
         .With("ResultIndex", resultIndex)
-        .With("RawResult", options.RawResult);
+        .With("UseRawResult", options.UseRawResult);
 
     TQueryResult queryResult;
     {
         auto rowBuffer = New<TRowBuffer>();
         TLookupRowsOptions lookupOptions;
         lookupOptions.KeepMissingRows = true;
-        lookupOptions.ColumnFilter = GetQueryResultColumnFilter(options.RawResult);
+        lookupOptions.ColumnFilter = GetQueryResultColumnFilter(options.UseRawResult);
 
         ValidateQueryPermissions(
             queryId,
@@ -825,7 +825,7 @@ TQueryResult TQueryTrackerProxy::GetQueryResult(
 
         queryResult.Id = queryId;
         queryResult.ResultIndex = resultIndex;
-        if (options.RawResult) {
+        if (options.UseRawResult) {
             queryResult.IsTruncated = record.IsRawTruncated;
             queryResult.Schema = CreateRawResultSchema();
             return queryResult;
@@ -850,7 +850,7 @@ IUnversionedRowsetPtr TQueryTrackerProxy::ReadQueryResult(
     YT_TLOG_DEBUG("Reading query result")
         .With("QueryId", queryId)
         .With("ResultIndex", resultIndex)
-        .With("RawResult", options.RawResult)
+        .With("UseRawResult", options.UseRawResult)
         .With("LowerRowIndex", options.LowerRowIndex)
         .With("UpperRowIndex", options.UpperRowIndex);
 
@@ -863,7 +863,7 @@ IUnversionedRowsetPtr TQueryTrackerProxy::ReadQueryResult(
         auto rowBuffer = New<TRowBuffer>();
         TLookupRowsOptions lookupOptions;
         lookupOptions.KeepMissingRows = true;
-        lookupOptions.ColumnFilter = ReadQueryResultColumnFilter(options.RawResult);
+        lookupOptions.ColumnFilter = ReadQueryResultColumnFilter(options.UseRawResult);
 
         ValidateQueryPermissions(
             queryId,
@@ -897,7 +897,7 @@ IUnversionedRowsetPtr TQueryTrackerProxy::ReadQueryResult(
                 resultIndex);
         }
         const auto& record = *optionalRecords[0];
-        if (options.RawResult) {
+        if (options.UseRawResult) {
             if (!record.RawResult) {
                 THROW_ERROR_EXCEPTION(
                     NQueryTrackerClient::EErrorCode::QueryResultNotFound,

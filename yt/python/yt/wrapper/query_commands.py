@@ -84,7 +84,7 @@ def abort_query(query_id, message=None, stage=None, client=None):
     return make_request("abort_query", params, client=client)
 
 
-def read_query_result(query_id, result_index=None, stage=None, format=None, raw=None, raw_result=None, client=None):
+def read_query_result(query_id, result_index=None, stage=None, format=None, raw=None, use_raw_result=None, client=None):
     """Read query result.
 
     :param query_id: id of a query to read result
@@ -93,8 +93,8 @@ def read_query_result(query_id, result_index=None, stage=None, format=None, raw=
     :type result_index: int
     :param stage: query tracker stage, defaults to "production"
     :type stage: str
-    :param raw_result: return one row with the raw query result in the raw_result column
-    :type raw_result: bool
+    :param use_raw_result: return one row with the raw query result in the raw_result column
+    :type use_raw_result: bool
     """
 
     if raw is None:
@@ -107,7 +107,7 @@ def read_query_result(query_id, result_index=None, stage=None, format=None, raw=
         "output_format": format.to_yson_type(),
         "stage": get_value(stage, "production"),
     }
-    set_param(params, "raw_result", raw_result)
+    set_param(params, "use_raw_result", use_raw_result)
 
     response = make_request(
         "read_query_result",
@@ -122,7 +122,7 @@ def read_query_result(query_id, result_index=None, stage=None, format=None, raw=
         return format.load_rows(response)
 
 
-def get_query_result(query_id, result_index=None, stage=None, format=None, raw_result=None, client=None):
+def get_query_result(query_id, result_index=None, stage=None, format=None, use_raw_result=None, client=None):
     """Get query result.
 
     :param query_id: id of a query to get result
@@ -131,8 +131,8 @@ def get_query_result(query_id, result_index=None, stage=None, format=None, raw_r
     :type result_index: int
     :param stage: query tracker stage, defaults to "production"
     :type stage: str
-    :param raw_result: return metadata for the raw query result
-    :type raw_result: bool
+    :param use_raw_result: return metadata for the raw query result
+    :type use_raw_result: bool
     """
 
     params = {
@@ -140,7 +140,7 @@ def get_query_result(query_id, result_index=None, stage=None, format=None, raw_r
         "result_index": get_value(result_index, 0),
         "stage": get_value(stage, "production"),
     }
-    set_param(params, "raw_result", raw_result)
+    set_param(params, "use_raw_result", use_raw_result)
 
     return make_formatted_request("get_query_result", params, format=format, client=client)
 
@@ -339,29 +339,29 @@ class QueryResult:
         self.client = client
         self._cached_query_result = {}
 
-    def get_meta(self, raw_result: bool = False) -> Dict:
+    def get_meta(self, use_raw_result: bool = False) -> Dict:
         """Returns query result attributes."""
-        if raw_result not in self._cached_query_result:
-            self._cached_query_result[raw_result] = get_query_result(
+        if use_raw_result not in self._cached_query_result:
+            self._cached_query_result[use_raw_result] = get_query_result(
                 self.query_id,
                 self.result_index,
                 stage=self.query_tracker_stage,
-                raw_result=raw_result,
+                use_raw_result=use_raw_result,
                 client=self.client,
             )
 
-        return self._cached_query_result[raw_result]
+        return self._cached_query_result[use_raw_result]
 
-    def get_error(self, raw_result: bool = False) -> Optional[YtError]:
+    def get_error(self, use_raw_result: bool = False) -> Optional[YtError]:
         """Returns error of the query result."""
-        meta = self.get_meta(raw_result=raw_result)
+        meta = self.get_meta(use_raw_result=use_raw_result)
         if "error" in meta:
             return YtError.from_dict(meta["error"])
         return None
 
-    def is_truncated(self, raw_result: bool = False) -> bool:
+    def is_truncated(self, use_raw_result: bool = False) -> bool:
         """Returns whether the result is truncated."""
-        return self.get_meta(raw_result=raw_result).get("is_truncated", False)
+        return self.get_meta(use_raw_result=use_raw_result).get("is_truncated", False)
 
     def full_result(self) -> Optional[Dict]:
         """Returns table with full result. For yql it's yson containing 'cluster' and 'table_path'"""
@@ -369,15 +369,15 @@ class QueryResult:
 
     def read_rows(self, validate_not_truncated: bool = True, format: Optional[str] = None,
                   raw: Optional[bool] = None,
-                  raw_result: bool = False):
-        error = self.get_error(raw_result=raw_result)
+                  use_raw_result: bool = False):
+        error = self.get_error(use_raw_result=use_raw_result)
         if error:
             raise error
-        if validate_not_truncated and self.is_truncated(raw_result=raw_result):
+        if validate_not_truncated and self.is_truncated(use_raw_result=use_raw_result):
             raise YtError("Query result is truncated, use get_rows(validate_not_truncated=False) to get the truncated "
                           "result")
         return read_query_result(self.query_id, self.result_index, stage=self.query_tracker_stage,
-                                 format=format, raw=raw, client=self.client, raw_result=raw_result)
+                                 format=format, raw=raw, client=self.client, use_raw_result=use_raw_result)
 
     def __iter__(self):
         return self.read_rows()
