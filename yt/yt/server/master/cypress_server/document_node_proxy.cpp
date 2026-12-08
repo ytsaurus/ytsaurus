@@ -172,6 +172,15 @@ private:
         return TBase::GetBuiltinAttribute(key, consumer);
     }
 
+    void ValidateBuiltinAttributeUpdate(TInternedAttributeKey key, const TYsonString& value) override
+    {
+        TBase::ValidateBuiltinAttributeUpdate(key, value);
+
+        if (key == EInternedAttributeKey::Value) {
+            ValidateDocumentFragmentSize(value.AsStringBuf());
+        }
+    }
+
     bool SetBuiltinAttribute(TInternedAttributeKey key, const TYsonString& value, bool force) override
     {
         switch (key) {
