@@ -251,7 +251,7 @@ DEFINE_ENUM(EMasterReign,
     ((TransactionSupervisorCausalTimestamps_26_2)                   (3376))  // danilalexeev
     ((CleanupCrossCellCopyCompats)                                  (3377))  // h0pless
     ((RemoveChunkWiseAccountingMigrationAccount)                    (3378))  // theevilbird
-    ((ForbidNonExternalSequoiaChunkOwners)                           (3379))  // babenko
+    ((ForbidNonExternalSequoiaChunkOwners)                          (3379))  // babenko
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");
