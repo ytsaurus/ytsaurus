@@ -254,6 +254,7 @@ DEFINE_ENUM(EMasterReign,
     ((RemoveChunkWiseAccountingMigrationAccount)                    (3378))  // theevilbird
     ((ConfigureSolomonExporterViaDynConfig)                         (3379))  // ivanzhukov
     ((ValidateDesiredTabletCountBeforeSet)                          (3380))  // alexelexa
+    ((XorAndEvenOddErasureCodecs_26_3)                              (3381))  // babenko
 
     // 27.1 starts here.
     ((Start_27_1)                                                   (3400))  // ermolovd
@@ -269,6 +270,7 @@ DEFINE_ENUM(EMasterReign,
     ((ConfigureSolomonExporterViaDynConfig_27_1)                    (3410))  // ivanzhukov
     ((ReplaceAlertsWithThrowsInTxManager)                           (3411))  // h0pless
     ((ValidateDesiredTabletCountBeforeSet_27_1)                     (3412))  // alexelexa
+    ((XorAndEvenOddErasureCodecs)                                   (3413))  // babenko
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");

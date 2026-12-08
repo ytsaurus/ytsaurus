@@ -37,6 +37,7 @@ target_link_libraries(library-erasure-impl PUBLIC
 target_sources(library-erasure-impl PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/library/erasure/impl/codec.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/erasure/impl/codec_detail.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/library/erasure/impl/xor_codec.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/erasure/impl/codec_opensource.cpp
 )
 
