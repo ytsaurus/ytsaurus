@@ -34,7 +34,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <set>
 #include <utility>
 
@@ -1542,24 +1541,6 @@ TEST(TKeyVisitorRangeCoverageTest, CoverageNeedsAContiguousUnion)
     EXPECT_FALSE(RangesCoverUintSpan({MakeUintKeyRange(1, 30), MakeUintKeyRange(40, 100)}, 1, 100));
     EXPECT_FALSE(RangesCoverUintSpan({MakeUintKeyRange(1, 99)}, 1, 100));
     EXPECT_FALSE(RangesCoverUintSpan({}, 1, 100));
-}
-
-// Regression: a near-uint64-max hash span produced a rate whose `period * rate`
-// overflowed the throttler's double->i64 cast into a negative value.
-TEST(TKeyVisitorSweepRateTest, LargeSpanIsClampedToI64SafeRate)
-{
-    for (const double period : {1e-6, 0.001, 1.0, 1.5, 1234.5}) {
-        const auto span = static_cast<double>(std::numeric_limits<ui64>::max());
-        const auto rate = ComputeKeyVisitorSweepRate(span, period);
-
-        EXPECT_TRUE(std::isfinite(rate)) << "period=" << period;
-        // The throttler holds up to (1s * rate) tokens as a double and casts to
-        // i64 on acquire; (double)i64::max rounds up to 2^63, so the rate must
-        // stay strictly below 2^63.
-        EXPECT_LT(rate, std::ldexp(1.0, 63)) << "period=" << period;
-        EXPECT_GE(static_cast<i64>(rate), 0)
-            << "the throttler's double->i64 cast must stay non-negative; period=" << period;
-    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

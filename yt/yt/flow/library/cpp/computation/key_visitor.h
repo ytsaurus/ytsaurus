@@ -12,6 +12,7 @@
 #include <yt/yt/flow/library/cpp/common/visit.h>
 
 #include <yt/yt/flow/library/cpp/misc/counter.h>
+#include <yt/yt/flow/library/cpp/misc/hash_range_throttler.h>
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/key_states.h>
@@ -23,7 +24,6 @@
 #include <yt/yt/core/actions/future.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
-#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/logging/log.h>
 
@@ -62,12 +62,6 @@ struct TDynamicKeyVisitorContext
     TDynamicKeyVisitorStreamSpecPtr DynamicSpec;
     bool Draining = false;
 };
-
-////////////////////////////////////////////////////////////////////////////////
-
-//! Per-second hash-units sweep rate that covers |span| in one |periodSeconds|,
-//! clamped so the throttler's `period * rate` stays i64-safe.
-double ComputeKeyVisitorSweepRate(double span, double periodSeconds);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -129,7 +123,7 @@ public:
 private:
     const TKeyVisitorContextPtr Context_;
     TDynamicKeyVisitorContextPtr DynamicContext_;
-    const NConcurrency::IReconfigurableThroughputThrottlerPtr Throttler_;
+    THashRangeThrottler Throttler_;
     const NLogging::TLogger Logger;
 
     const TKeyVisitorStorePtr Store_;
@@ -149,7 +143,7 @@ private:
     //! Catch-up mode toggle. Flips to true when the schedule lag exceeds
     //! `CatchupLagThreshold` and scales the throttler by `CatchupSpeedupMultiplier`.
     //! Mutated only on transitions in DoRunBackgroundFillIteration to avoid
-    //! churning Throttler_->Reconfigure on every iteration.
+    //! churning Throttler_.Reconfigure on every iteration.
     bool InCatchup_ = false;
 
     //! One chunk of background-prefetched coverage: the sub-range that the
@@ -199,7 +193,7 @@ private:
     void RunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIterationGuarded();
-    NConcurrency::TThroughputThrottlerConfigPtr BuildThrottlerConfig() const;
+    THashRangeThrottler::TConfig BuildThrottlerConfig() const;
 };
 
 DEFINE_REFCOUNTED_TYPE(TKeyVisitor);
