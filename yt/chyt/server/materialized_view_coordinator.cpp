@@ -209,7 +209,7 @@ DEFINE_REFCOUNTED_TYPE(TMaterializedViewProgress)
 
 NSecurityClient::TSerializableAccessControlList BuildCreatorAcl(
     const std::string& creator,
-    EPermissionSet permissions)
+    const EPermissionSet permissions)
 {
     NSecurityClient::TSerializableAccessControlList acl;
     acl.Entries.emplace_back(
@@ -439,7 +439,8 @@ std::vector<TPartitionInfo> FetchPartitionInfos(
             }
             auto objectId = attributes.Get<TObjectId>("id");
             THROW_ERROR_EXCEPTION_IF(attributes.Find<bool>("dynamic").value_or(false),
-                "Materialized view source partition %v must be static", objectId)
+                "Materialized view source partition %v must be static",
+                objectId)
                 .With("source_path", sourcePath)
                 .With("child_object_id", objectId);
             auto rowCount = attributes.Find<i64>("row_count");
@@ -899,6 +900,7 @@ private:
                 View_.SourcePath);
             RecoverConsumerOffsetsIfNeeded(nextProgress ? nextProgress : CurrentProgress_);
         }
+
         if (!nextProgress) {
             return;
         }
