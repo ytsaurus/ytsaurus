@@ -2211,6 +2211,99 @@ class TestOrderedDynamicTablesHunks(TestSortedDynamicTablesBase):
             sync_mount_table("//tmp/t")
         assert_items_equal(select_rows("key, value from [//tmp/t]"), rows)
 
+    def _disable_transactions_prepare(self, target_config=None):
+        old_config = get("//sys/cluster_nodes/@config/%true/rpc_server", default={})
+        if target_config is None:
+            update_nodes_dynamic_config({"concurrency_limit": 0}, path=(
+                "rpc_server/services/TransactionParticipantService/methods/PrepareTransaction"
+            ))
+        else:
+            update_nodes_dynamic_config(target_config, path="rpc_server", replace=True)
+        return old_config
+
+    def _disable_store_flusher(self, target_config=None):
+        old_config = get("//sys/cluster_nodes/@config/%true/tablet_node/store_flusher", default={})
+        if target_config is None:
+            update_nodes_dynamic_config({"enable": False}, path="tablet_node/store_flusher")
+        else:
+            update_nodes_dynamic_config(target_config, path="tablet_node/store_flusher", replace=True)
+        return old_config
+
+    @authors("akozhikhov")
+    @pytest.mark.parametrize("unmount_mode", ["force", "remount", "graceful"])
+    def test_hunk_lock_acquisition_after_locker_unmount(self, unmount_mode):
+        update_nodes_dynamic_config({
+            "unlock_check_period": 600000,
+            "hunk_store_extra_lifetime": 600000,
+        }, path="tablet_node/hunk_lock_manager")
+
+        locker_cell_id, hunk_cell_id = sync_create_cells(2)
+        self._create_table()
+        hunk_storage_id = create("hunk_storage", "//tmp/h", attributes={
+            "store_rotation_period": 600000,
+        })
+        set("//tmp/t/@hunk_storage_id", hunk_storage_id)
+        sync_mount_table("//tmp/h", cell_id=hunk_cell_id)
+        sync_mount_table("//tmp/t", cell_id=locker_cell_id)
+
+        hunk_store_id = self._write_hunks_with_retries("//tmp/h", ["warmup"])[0]["chunk_id"]
+        tablet_id = get("//tmp/t/@tablets/0/tablet_id")
+        tablet_path = f"#{locker_cell_id}/orchid/tablets/{tablet_id}"
+        mount_revision = get("//tmp/t/@tablets/0/mount_revision")
+        hunk_tablet_id = get("//tmp/h/@tablets/0/tablet_id")
+        locks_path = f"//sys/tablets/{hunk_tablet_id}/orchid/stores/{hunk_store_id}/tablet_locks"
+
+        commits_path = f"#{locker_cell_id}/orchid/transaction_supervisor/persistent_commits"
+        wait(lambda: get(commits_path) == {})
+        term_path = f"#{locker_cell_id}/orchid/hydra/term"
+        term = get(term_path)
+        old_rpc_config = None
+        old_flusher_config = None
+        try:
+            if unmount_mode == "graceful":
+                old_flusher_config = self._disable_store_flusher()
+                insert_rows("//tmp/t", [{"key": -1, "value": "inline"}])
+
+            old_rpc_config = self._disable_transactions_prepare()
+            response = insert_rows("//tmp/t", [{"key": 0, "value": "x" * 100}], return_response=True)
+            wait(lambda: len(get(commits_path)) == 1)
+            transaction_id, = get(commits_path)
+            commit_path = f"{commits_path}/{transaction_id}"
+            participant_transaction_path = f"#{hunk_cell_id}/orchid/transactions/{transaction_id}"
+
+            if unmount_mode == "graceful":
+                unmount_table("//tmp/t")
+                wait(lambda: get(f"{tablet_path}/state") == "unmount_flushing")
+            else:
+                sync_unmount_table("//tmp/t", force=True)
+                response.wait()
+                if unmount_mode == "remount":
+                    sync_mount_table("//tmp/t", cell_id=locker_cell_id)
+                    assert get("//tmp/t/@tablets/0/tablet_id") == tablet_id
+                    assert get("//tmp/t/@tablets/0/mount_revision") != mount_revision
+
+            assert get(f"{commit_path}/persistent_state") == "prepare"
+
+            self._disable_transactions_prepare(old_rpc_config)
+            wait(lambda: not exists(commit_path))
+            wait(lambda: not exists(participant_transaction_path))
+            assert get(term_path) == term
+            if unmount_mode == "graceful":
+                assert get(f"{tablet_path}/state") == "unmount_flushing"
+                assert get(f"{tablet_path}/mount_revision") == mount_revision
+            locks = get(locks_path)
+            assert tablet_id not in locks, locks
+        finally:
+            if old_rpc_config is not None:
+                self._disable_transactions_prepare(old_rpc_config)
+            if old_flusher_config is not None:
+                self._disable_store_flusher(old_flusher_config)
+
+        if unmount_mode == "graceful":
+            wait(lambda: get("//tmp/t/@tablet_state") == "unmounted")
+            response.wait()
+        assert not response.is_ok()
+
     @authors("akozhikhov", "aleksandra-zh")
     @pytest.mark.parametrize("optimize_for", ["scan", "lookup"])
     @pytest.mark.parametrize("enable_dynamic_store_read", [True, False])
