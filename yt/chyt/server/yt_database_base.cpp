@@ -222,8 +222,9 @@ void TYtDatabaseBase::renameTable(
             WaitFor(transaction->Commit())
                 .ThrowOnError();
         } catch (const std::exception&) {
-            auto abortError = WaitFor(transaction->Abort()
-                .ToImmediatelyCancelable(/*propagateCancelation*/ false));
+            auto abortError = WaitFor(
+                transaction->Abort()
+                    .ToImmediatelyCancelable(/*propagateCancelation*/ false));
             if (!abortError.IsOK()) {
                 YT_TLOG_WARNING("Failed to abort table exchange transaction")
                     .With("TransactionId", transaction->GetId())

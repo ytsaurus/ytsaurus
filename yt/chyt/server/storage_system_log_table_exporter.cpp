@@ -433,6 +433,7 @@ private:
 
     const NProfiling::TProfiler Profiler_;
     const NProfiling::TCounter MountRetryCount_;
+
     const TLogger Logger;
 
     TFuture<void> TablePreparationFuture_;

@@ -153,7 +153,7 @@ private:
         }
 
         auto name = dataType->getName();
-        if (name.size() > MaxColumnNameLength) {
+        if (std::ssize(name) > MaxColumnNameLength) {
             return dataType->getFamilyName();
         }
         return name;
