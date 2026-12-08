@@ -18,6 +18,7 @@
 
 #include <yt/yt/library/orchid/orchid_service.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
 #include <yt/yt/library/profiling/solomon/public.h>
 
 #include <yt/yt/library/monitoring/http_integration.h>
@@ -56,6 +57,7 @@ using namespace NConcurrency;
 using namespace NCoreDump;
 using namespace NMonitoring;
 using namespace NOrchid;
+using namespace NProfiling;
 using namespace NYTree;
 using namespace NYPath;
 using namespace NFusion;
@@ -259,6 +261,8 @@ private:
 
         Poller_->SetThreadCount(newConfig->PollerThreadCount);
         Acceptor_->SetThreadCount(newConfig->AcceptorThreadCount);
+
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 };
 

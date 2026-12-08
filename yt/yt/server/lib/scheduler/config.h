@@ -1168,6 +1168,8 @@ struct TSchedulerConfig
 
     NRpc::TServerDynamicConfigPtr RpcServer;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     NCellMasterClient::TCellDirectorySynchronizerOverrideDynamicConfigPtr MasterCellDirectorySynchronizer;
 
     int OperationSpecTreeSizeLimit;

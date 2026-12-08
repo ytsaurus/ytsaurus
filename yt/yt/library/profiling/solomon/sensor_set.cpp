@@ -436,6 +436,18 @@ void TSensorSet::DumpCube(NProto::TCube *cube, const std::vector<TTagIdList>& ex
     RateHistogramsCube_.DumpCube(cube, extraProjections);
 }
 
+void TSensorSet::ReconfigureWindowSize(int newWindowSize)
+{
+    CountersCube_.ReconfigureWindowSize(newWindowSize);
+    TimeCountersCube_.ReconfigureWindowSize(newWindowSize);
+    GaugesCube_.ReconfigureWindowSize(newWindowSize);
+    SummariesCube_.ReconfigureWindowSize(newWindowSize);
+    TimersCube_.ReconfigureWindowSize(newWindowSize);
+    TimeHistogramsCube_.ReconfigureWindowSize(newWindowSize);
+    GaugeHistogramsCube_.ReconfigureWindowSize(newWindowSize);
+    RateHistogramsCube_.ReconfigureWindowSize(newWindowSize);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NProfiling

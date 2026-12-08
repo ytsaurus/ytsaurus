@@ -33,6 +33,8 @@
 
 #include <yt/yt/library/orchid/orchid_service.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/library/program/build_attributes.h>
 #include <yt/yt/library/program/config.h>
 #include <yt/yt/library/program/helpers.h>
@@ -385,6 +387,8 @@ private:
         if (QueryTrackerProxy_) {
             QueryTrackerProxy_->Reconfigure(newConfig->QueryTracker);
         }
+
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
 
         YT_TLOG_DEBUG("Updated query tracker server dynamic config")
             .With("OldConfig", ConvertToYsonString(oldConfig, EYsonFormat::Text))

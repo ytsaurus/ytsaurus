@@ -510,6 +510,8 @@ void TDynamicClusterConfig::Register(TRegistrar registrar)
         .DefaultNew();
     registrar.Parameter("hydra_manager", &TThis::HydraManager)
         .DefaultNew();
+    registrar.Parameter("solomon_exporter", &TThis::SolomonExporter)
+        .DefaultNew();
 
     registrar.Postprocessor([] (TThis* config) {
         if (config->EnableDescendingSortOrderDynamic && !config->EnableDescendingSortOrder) {

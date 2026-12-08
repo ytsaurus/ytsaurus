@@ -130,8 +130,10 @@ public:
     void DumpCube(NProto::TCube* cube, const std::vector<TTagIdList>& extraProjections) const;
     void DumpCube(NProto::TCube* cube, const TTagIdList& extraTagIds = {}) const;
 
+    void ReconfigureWindowSize(int newWindowSize);
+
 private:
-    const int WindowSize_;
+    int WindowSize_;
 
     i64 NextIteration_;
     i64 BaseIteration_;

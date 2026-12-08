@@ -358,6 +358,8 @@ struct TQueueAgentComponentDynamicConfig
 
     NQueueClient::TQueueAgentDynamicStateDynamicConfigPtr DynamicState;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     REGISTER_YSON_STRUCT(TQueueAgentComponentDynamicConfig);
 
     static void Register(TRegistrar registrar);

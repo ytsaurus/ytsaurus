@@ -45,6 +45,7 @@
 
 #include <yt/yt/library/monitoring/http_integration.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
 #include <yt/yt/library/profiling/solomon/public.h>
 
 #include <yt/yt/library/program/build_attributes.h>
@@ -58,6 +59,7 @@ using namespace NCypressClient;
 using namespace NCypressElection;
 using namespace NHiveClient;
 using namespace NNodeTrackerClient;
+using namespace NProfiling;
 using namespace NYPath;
 using namespace NYTree;
 using namespace NYson;
@@ -267,6 +269,7 @@ private:
         HttpServer_ = NHttp::CreateServer(Config_->CreateMonitoringHttpServerConfig());
 
         DynamicConfigManager_ = New<TDynamicConfigManager>(Config_, this);
+        DynamicConfigManager_->SubscribeBeforeConfigChanged(BIND_NO_PROPAGATE(&TBootstrap::OnDynamicConfigChanged, MakeStrong(this)));
         DynamicConfigManager_->Start();
 
         TabletBalancer_ = CreateTabletBalancer(
@@ -375,6 +378,13 @@ private:
                     .With(error);
             }
         }
+    }
+
+    void OnDynamicConfigChanged(
+        const TTabletBalancerDynamicConfigPtr& /*oldConfig*/,
+        const TTabletBalancerDynamicConfigPtr& newConfig)
+    {
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 
     TTabletBalancerDynamicConfigPtr GetDynamicConfigForDryRun(const TDryRunConfigPtr& dryRunConfig) const

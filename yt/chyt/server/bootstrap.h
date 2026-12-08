@@ -8,6 +8,10 @@
 
 #include <yt/yt/library/coredumper/public.h>
 
+#include <yt/yt/library/dynamic_config/dynamic_config_manager.h>
+
+#include <yt/yt/library/profiling/solomon/exporter.h>
+
 #include <yt/yt/core/bus/public.h>
 #include <yt/yt/core/rpc/public.h>
 #include <yt/yt/core/http/public.h>
@@ -32,6 +36,7 @@ private:
     const NYTree::INodePtr ConfigNode_;
     NApi::NNative::IConnectionPtr Connection_;
     THostPtr Host_;
+    TIntrusivePtr<NDynamicConfig::TDynamicConfigManagerBase<TClickHouseServerDynamicConfig>> DynamicConfigManager_;
     IClickHouseServerPtr ClickHouseServer_;
 
     NConcurrency::TActionQueuePtr ControlQueue_;
@@ -40,6 +45,7 @@ private:
     NBus::IBusServerPtr BusServer_;
     NRpc::IServerPtr RpcServer_;
     NHttp::IServerPtr HttpServer_;
+    NProfiling::TSolomonExporterPtr SolomonExporter_;
     NMonitoring::IMonitoringManagerPtr MonitoringManager_;
     NCoreDump::ICoreDumperPtr CoreDumper_;
 

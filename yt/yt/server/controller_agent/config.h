@@ -1384,6 +1384,8 @@ struct TControllerAgentConfig
 
     NRpc::TServerDynamicConfigPtr RpcServer;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     NCellMasterClient::TCellDirectorySynchronizerOverrideDynamicConfigPtr MasterCellDirectorySynchronizer;
 
     //! How many initial successive job aborts are needed to fail operation.

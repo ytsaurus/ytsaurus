@@ -44,6 +44,7 @@ target_link_libraries(yt-chyt-server PUBLIC
   yt-library-clickhouse_discovery
   yt-library-clickhouse_functions
   yt-library-cypress_election
+  yt-library-dynamic_config
   yt-library-orchid
   yt-library-monitoring
   library-tracing-jaeger
@@ -171,6 +172,7 @@ target_link_libraries(yt-chyt-server.global PUBLIC
   yt-library-clickhouse_discovery
   yt-library-clickhouse_functions
   yt-library-cypress_election
+  yt-library-dynamic_config
   yt-library-orchid
   yt-library-monitoring
   library-tracing-jaeger

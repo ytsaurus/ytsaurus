@@ -225,6 +225,7 @@ struct TQueryTrackerComponentDynamicConfig
 {
     NAlertManager::TAlertManagerDynamicConfigPtr AlertManager;
     TQueryTrackerDynamicConfigPtr QueryTracker;
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TQueryTrackerComponentDynamicConfig);
 

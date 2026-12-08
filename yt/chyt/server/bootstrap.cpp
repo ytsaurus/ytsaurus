@@ -127,13 +127,15 @@ void TBootstrap::DoRun()
     InitializeConnection();
 
     HttpServer_ = NHttp::CreateServer(Config_->CreateMonitoringHttpServerConfig());
+    SolomonExporter_ = New<NProfiling::TSolomonExporter>(Config_->SolomonExporter);
 
     NYTree::IMapNodePtr orchidRoot;
     NMonitoring::Initialize(
         HttpServer_,
-        Config_->SolomonExporter,
+        SolomonExporter_,
         &MonitoringManager_,
         &orchidRoot);
+    SolomonExporter_->Start();
 
     if (Config_->ExposeConfigInOrchid) {
         SetNodeByYPath(
@@ -194,6 +196,27 @@ void TBootstrap::DoRun()
     RpcServer_->RegisterService(CreateClickHouseService(Host_.Get()));
     RpcServer_->RegisterService(CreateQueryService(Host_.Get(), RpcQueryServiceThreadPool_->GetInvoker()));
 
+    if (Config_->DynamicConfigPath) {
+        DynamicConfigManager_ = New<NDynamicConfig::TDynamicConfigManagerBase<TClickHouseServerDynamicConfig>>(
+            NDynamicConfig::TDynamicConfigManagerOptions{
+                .ConfigPath = *Config_->DynamicConfigPath,
+                .Name = "Chyt",
+            },
+            Config_->DynamicConfigManager,
+            Host_->GetRootClient(),
+            GetControlInvoker());
+        DynamicConfigManager_->SubscribeBeforeConfigChanged(BIND_NO_PROPAGATE(
+            [exporter = SolomonExporter_] (
+                const TClickHouseServerDynamicConfigPtr& /*oldConfig*/,
+                const TClickHouseServerDynamicConfigPtr& newConfig) {
+                exporter->Reconfigure(newConfig->SolomonExporter);
+            }));
+        SetNodeByYPath(
+            orchidRoot,
+            "/dynamic_config",
+            CreateVirtualNode(DynamicConfigManager_->GetOrchidService()));
+    }
+
     SetNodeByYPath(
         orchidRoot,
         "/queries",
@@ -214,6 +237,10 @@ void TBootstrap::DoRun()
     YT_TLOG_INFO("Monitoring HTTP server set up")
         .With("Port", Config_->MonitoringPort);
     HttpServer_->Start();
+
+    if (DynamicConfigManager_) {
+        DynamicConfigManager_->Start();
+    }
 
     YT_TLOG_INFO("RPC server set up")
         .With("Port", Config_->RpcPort);
@@ -322,6 +349,11 @@ void TBootstrap::HandleSigint()
         if (HttpServer_) {
             HttpServer_->Stop();
         }
+
+        if (SolomonExporter_) {
+            SolomonExporter_->Stop();
+        }
+
         NLogging::TLogManager::Get()->Shutdown();
         WriteToStderr("*** Server gracefully stopped ***\n");
         _exit(ToUnderlying(EServerExitCode::GracefulInterruption));

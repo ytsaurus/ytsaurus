@@ -38,6 +38,8 @@
 
 #include <yt/yt/library/cypress_election/config.h>
 
+#include <yt/yt/library/dynamic_config/config.h>
+
 #include <yt/yt/library/re2/public.h>
 
 #include <yt/yt/library/tvm/public.h>
@@ -1029,6 +1031,9 @@ struct TClickHouseServerBootstrapConfig
 
     int RpcQueryServiceThreadCount;
 
+    std::optional<NYPath::TYPath> DynamicConfigPath;
+    NDynamicConfig::TDynamicConfigManagerConfigPtr DynamicConfigManager;
+
     TPorts GetPorts() const;
 
     REGISTER_YSON_STRUCT(TClickHouseServerBootstrapConfig);
@@ -1037,6 +1042,20 @@ struct TClickHouseServerBootstrapConfig
 };
 
 DEFINE_REFCOUNTED_TYPE(TClickHouseServerBootstrapConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TClickHouseServerDynamicConfig
+    : public NYTree::TYsonStruct
+{
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
+    REGISTER_YSON_STRUCT(TClickHouseServerDynamicConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TClickHouseServerDynamicConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 

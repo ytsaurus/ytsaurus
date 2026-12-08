@@ -32,6 +32,7 @@
 
 #include <yt/yt/library/cypress_election/election_manager.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
 #include <yt/yt/library/profiling/solomon/public.h>
 
 #include <yt/yt/library/monitoring/http_integration.h>
@@ -61,10 +62,13 @@ namespace NYT::NReplicatedTableTracker {
 using namespace NApi::NNative;
 using namespace NConcurrency;
 using namespace NCypressElection;
+
 using namespace NHttp;
+
 using namespace NTabletServer;
 using namespace NYTree;
 using namespace NFusion;
+using namespace NProfiling;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -188,6 +192,7 @@ private:
             Config_->DynamicConfigManager,
             NativeClient_,
             ControlInvoker_);
+        DynamicConfigManager_->SubscribeBeforeConfigChanged(BIND_NO_PROPAGATE(&TBootstrap::OnDynamicConfigChanged, MakeStrong(this)));
         DynamicConfigManager_->Start();
 
         {
@@ -306,6 +311,13 @@ private:
                     .With(error);
             }
         }
+    }
+
+    void OnDynamicConfigChanged(
+        const TDynamicReplicatedTableTrackerConfigPtr& /*oldConfig*/,
+        const TDynamicReplicatedTableTrackerConfigPtr& newConfig)
+    {
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 
     void OnLeadingStarted() const

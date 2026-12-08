@@ -60,6 +60,8 @@ struct TOffshoreDataGatewayDynamicConfig
     //! chunk slices, columnar statistic etc).
     int StorageThreadCount;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     REGISTER_YSON_STRUCT(TOffshoreDataGatewayDynamicConfig);
 
     static void Register(TRegistrar registrar);

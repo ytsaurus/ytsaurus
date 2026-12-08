@@ -841,6 +841,31 @@ void TCube<T>::DumpCube(NProto::TCube *cube, const std::vector<TTagIdList>& extr
 }
 
 template <class T>
+void TCube<T>::ReconfigureWindowSize(int newWindowSize)
+{
+    for (auto& [tagIds, projection] : Projections_) {
+        std::vector<T> values(newWindowSize);
+        std::vector<bool> hasValue(newWindowSize);
+        for (auto iteration = std::max<i64>(0, NextIteration_ - WindowSize_); iteration < NextIteration_; ++iteration) {
+            auto oldIndex = GetIndex(iteration);
+            if (iteration < NextIteration_ - newWindowSize) {
+                projection.Rollup += projection.Values[oldIndex];
+            } else {
+                auto newIndex = iteration % newWindowSize;
+                values[newIndex] = std::move(projection.Values[oldIndex]);
+                hasValue[newIndex] = projection.HasValue[oldIndex];
+            }
+        }
+        projection.Values = std::move(values);
+        projection.HasValue = std::move(hasValue);
+    }
+
+    WindowSize_ = newWindowSize;
+    Index_ = NextIteration_ == 0 ? 0 : GetIndex(NextIteration_ - 1);
+    BaseIteration_ = NextIteration_ - (NextIteration_ % WindowSize_);
+}
+
+template <class T>
 void TCube<T>::DumpCube(NProto::TCube *cube, const TTagIdList& extraTagIds) const
 {
     for (const auto& [tagIds, window] : Projections_) {

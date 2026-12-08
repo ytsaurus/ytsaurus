@@ -10,6 +10,8 @@
 
 #include <yt/yt/core/ytree/yson_struct.h>
 
+#include <yt/yt/library/profiling/solomon/config.h>
+
 namespace NYT::NTabletServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -44,6 +46,8 @@ struct TDynamicReplicatedTableTrackerConfig
     i64 MaxActionQueueSize;
 
     TDuration ClientExpirationTime;
+
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
 
     REGISTER_YSON_STRUCT(TDynamicReplicatedTableTrackerConfig);
 

@@ -52,6 +52,7 @@
 
 #include <yt/yt/library/monitoring/http_integration.h>
 
+#include <yt/yt/library/profiling/solomon/exporter.h>
 #include <yt/yt/library/profiling/solomon/public.h>
 
 #include <yt/yt/library/program/build_attributes.h>
@@ -90,13 +91,16 @@ using namespace NAdmin;
 using namespace NConcurrency;
 using namespace NCoreDump;
 using namespace NDistributedThrottler;
+
 using namespace NMonitoring;
 using namespace NNet;
 using namespace NOrchid;
+
 using namespace NSequoiaClient;
 using namespace NYTree;
 using namespace NFusion;
 using namespace NServer;
+using namespace NProfiling;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -512,6 +516,7 @@ private:
         ResponseKeeper_->Reconfigure(newConfig->ResponseKeeper);
         BanService_->Reconfigure(newConfig->BanService);
         ApiService_->OnDynamicConfigChanged(newConfig->ApiService);
+        ServiceLocator_->GetServiceOrThrow<TSolomonExporterPtr>()->Reconfigure(newConfig->SolomonExporter);
     }
 };
 

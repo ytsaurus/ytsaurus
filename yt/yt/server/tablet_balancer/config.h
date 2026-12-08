@@ -98,6 +98,8 @@ struct TTabletBalancerDynamicConfig
 
     NConcurrency::TThroughputThrottlerConfigPtr MasterRequestThrottler;
 
+    NProfiling::TSolomonExporterDynamicConfigPtr SolomonExporter;
+
     REGISTER_YSON_STRUCT(TTabletBalancerDynamicConfig);
 
     static void Register(TRegistrar registrar);
