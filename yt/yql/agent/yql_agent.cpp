@@ -342,6 +342,7 @@ public:
             /*enableClique*/ Config_->UseQtWorkerYqlPlugin,
             Config_->UseTokenResolver,
             tokenServiceSocketPath);
+        options.DqProfiler = YqlAgentProfiler().WithPrefix("/dq");
 
         if (Config_->UseQtWorkerYqlPlugin) {
             auto qtOptions = ConvertToQtWorkerPluginOptions(
@@ -372,7 +373,7 @@ public:
                             singletonsConfigDefaultLogging,
                             pluginInitialDynamicConfig,
                             bootstrap->GetClusterConnectionConfig(),
-                            YqlAgentProfiler().WithPrefix("/process_yql_plugin"),
+                            YqlAgentProfiler(),
                             self->Config_->UseTokenResolver,
                             tokenServiceSocketPath)
                         : CreateYqlPlugin(std::move(options));
