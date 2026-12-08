@@ -148,19 +148,16 @@ IGranuleFilterPtr CreateGranuleMinMaxFilter(
     auto primaryKeyExpression = std::make_shared<DB::ExpressionActions>(DB::ActionsDAG(
         ToNamesAndTypesList(*filteredSchema, conversionSettings)));
 
-    std::shared_ptr<DB::ActionsDAG> whereFilters = (queryInfo.filter_actions_dag != nullptr) ?
-        std::make_shared<DB::ActionsDAG>(queryInfo.filter_actions_dag->clone())
-        : nullptr;
-    std::shared_ptr<DB::ActionsDAG> prewhereFilters = (queryInfo.prewhere_info != nullptr) ?
-        std::make_shared<DB::ActionsDAG>(queryInfo.prewhere_info->prewhere_actions.clone())
-        : nullptr;
-    std::shared_ptr<DB::ActionsDAG> mergedFilters;
-    if (whereFilters && prewhereFilters) {
-        mergedFilters = std::make_shared<DB::ActionsDAG>(DB::ActionsDAG::merge(std::move(*whereFilters.get()), std::move(*prewhereFilters.get())));
-    } else {
-        mergedFilters = whereFilters ? whereFilters : prewhereFilters;
+    DB::ActionsDAG::NodeRawConstPtrs filterNodes;
+    if (queryInfo.filter_actions_dag && !queryInfo.filter_actions_dag->getOutputs().empty()) {
+        filterNodes.push_back(queryInfo.filter_actions_dag->getOutputs().front());
+    }
+    if (const auto& prewhereInfo = queryInfo.prewhere_info) {
+        filterNodes.push_back(&prewhereInfo->prewhere_actions.findInOutputs(prewhereInfo->prewhere_column_name));
     }
 
+    auto filterDag = DB::ActionsDAG::buildFilterActionsDAG(filterNodes);
+    auto mergedFilters = filterDag ? std::make_shared<DB::ActionsDAG>(std::move(*filterDag)) : nullptr;
     DB::ActionsDAGWithInversionPushDown invertedDAG(mergedFilters ? mergedFilters->getOutputs().front() : nullptr, context);
     DB::KeyCondition keyCondition(invertedDAG, context, std::move(columnNames), primaryKeyExpression);
 

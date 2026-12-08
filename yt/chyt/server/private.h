@@ -342,6 +342,7 @@ class Field;
 class IDatabase;
 class KeyCondition;
 class NamesAndTypesList;
+class Pipe;
 class StorageFactory;
 class VirtualColumnsDescription;
 class ActionsDAG;

@@ -185,7 +185,14 @@ class TestClickHousePrewhere(ClickHouseTestBase):
                 f"select index from \"{self.tmp_path}/test_table\" prewhere key = 'b_key'", exact=1
             )
 
-    @pytest.mark.skipif(True, reason="CHYT-1263")
+    @staticmethod
+    def _has_secondary_prewhere(clique, query):
+        plan = clique.make_query("explain actions=1, distributed=1 " + query)
+        lines = [row["explain"].strip() for row in plan]
+        source_index = lines.index("ReadFromYTExecutor")
+        return lines[source_index + 1:source_index + 2] == ["Prewhere info"]
+
+    @with_tablet_cell
     @authors("ivanzhukov", "max42")
     def test_prewhere_optimizer_static(self):
         create("table", f"{self.tmp_path}/t", attributes={
@@ -201,10 +208,8 @@ class TestClickHousePrewhere(ClickHouseTestBase):
         write_table(f"{self.tmp_path}/t", rows, table_writer={"block_size": 1024, "desired_chunk_size": 10 * 1024})
 
         with Clique(1, export_query_log=True, config_patch=self.get_config_patch(True)) as clique:
-            query = f"select light from `{self.tmp_path}/t` where heavy == '{{}}'".format(rows[42]["heavy"])
-            explain_result = clique.make_query("explain syntax " + query)
-            print_debug(explain_result)
-            assert any("PREWHERE" in row["explain"] for row in explain_result)
+            query = f"select light from `{self.tmp_path}/t` where heavy == '{rows[42]['heavy']}'"
+            assert self._has_secondary_prewhere(clique, query)
 
             result = clique.make_query_and_validate_prewhered_row_count(
                 query,
@@ -212,6 +217,73 @@ class TestClickHousePrewhere(ClickHouseTestBase):
                 verbose=False)
             assert len(result) == 1
             assert result[0]["light"] == 42
+
+    @with_tablet_cell
+    @authors("buyval01")
+    def test_prewhere_optimizer_block_sampling(self):
+        table_path = f"{self.tmp_path}/t"
+        create("table", table_path, attributes={
+            "schema": [{"name": "heavy", "type": "string"}, {"name": "light", "type": "int64"}],
+        })
+        write_table(table_path, [{"heavy": "abc", "light": 1}])
+        write_table(f"<append=%true>{table_path}", [{"heavy": "bcd", "light": 2}])
+
+        config_patch = self.get_config_patch(
+            optimize_move_to_prewhere=True, prefilter_data_slices=True
+        )
+        config_patch["yt"]["settings"]["use_block_sampling"] = True
+        with Clique(1, export_query_log=True, config_patch=config_patch) as clique:
+            # SAMPLE 1 enables block sampling with deterministic row counts.
+            for sample_clause, step_row_count in [("", 3), (" sample 1", 2)]:
+                query = f"select heavy from `{table_path}`{sample_clause} where light = 1"
+                assert self._has_secondary_prewhere(clique, query)
+
+                result = clique.make_query(query, full_response=True)
+                assert result.json()["data"] == [{"heavy": "abc"}]
+                query_log_rows = clique.wait_and_get_query_log_rows(
+                    result.headers["X-ClickHouse-Query-Id"]
+                )
+                assert self._extract_step_summary(query_log_rows, 0, "block_rows") == step_row_count
+
+    @with_tablet_cell
+    @authors("buyval01")
+    def test_prewhere_optimizer_granule_filter(self):
+        table_path = f"{self.tmp_path}/t"
+        create("table", table_path, attributes={
+            "schema": [{"name": "heavy", "type": "string"}, {"name": "light", "type": "int64"}],
+        })
+        write_table(table_path, [{"heavy": "abc", "light": 1}])
+        write_table(f"<append=%true>{table_path}", [{"heavy": "bcd", "light": 2}])
+
+        config_patch = self.get_config_patch(optimize_move_to_prewhere=True)
+        config_patch["yt"]["settings"]["execution"]["enable_min_max_filtering"] = True
+        with Clique(1, export_query_log=True, config_patch=config_patch) as clique:
+            query = f"select light, heavy from `{table_path}` where light = 1"
+            assert self._has_secondary_prewhere(clique, query)
+            result = clique.make_query(query, full_response=True)
+            assert result.json()["data"] == [{"light": 1, "heavy": "abc"}]
+            query_log_rows = clique.wait_and_get_query_log_rows(result.headers["X-ClickHouse-Query-Id"])
+            assert self._extract_step_summary(query_log_rows, 0, "block_rows") == 1
+
+    @with_tablet_cell
+    @authors("buyval01")
+    def test_prewhere_optimizer_ordered_dynamic(self):
+        table_path = f"{self.tmp_path}/t"
+        create("table", table_path, attributes={
+            "schema": [
+                {"name": "light", "type": "int64", "required": True},
+                {"name": "heavy", "type": "string", "required": True},
+            ],
+            "dynamic": True,
+            "enable_dynamic_store_read": True,
+        })
+        sync_mount_table(table_path)
+        insert_rows(table_path, [{"light": 0, "heavy": "a"}, {"light": 1, "heavy": "b"}])
+
+        query = f"select heavy from `{table_path}` where light = 1"
+        with Clique(1, config_patch=self.get_config_patch(True)) as clique:
+            assert not self._has_secondary_prewhere(clique, query)
+            assert clique.make_query(query) == [{"heavy": "b"}]
 
     @with_tablet_cell
     @authors("ivanzhukov", "max42")

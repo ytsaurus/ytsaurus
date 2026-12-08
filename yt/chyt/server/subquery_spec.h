@@ -39,6 +39,7 @@ struct TSubqueryOptions {
     bool UseDistinctReadOptimization = false;
     bool UseMinMaxOptimization = false;
     DB::SortDescription SortDescription;
+    bool AllTablesStatic = false;
 };
 
 struct TSubquerySpec
