@@ -407,7 +407,7 @@ func (p *prepare) prepare(opts []OperationOption) error {
 	}
 
 	if p.spec.SecureVault == nil {
-		p.spec.SecureVault = map[string]string{}
+		p.spec.SecureVault = map[string]any{}
 	}
 
 	var jobStateKey bytes.Buffer
