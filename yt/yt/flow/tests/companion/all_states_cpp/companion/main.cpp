@@ -19,6 +19,7 @@
 
 #include <util/system/file.h>
 #include <util/system/fs.h>
+#include <util/system/getpid.h>
 
 namespace NYT::NFlow::NCompanionTest {
 
@@ -241,7 +242,7 @@ public:
 
                 auto parentIdHex = HexEncode(parentId);
                 auto messageIdHex = HexEncode(message->MessageId.Underlying());
-                auto line = Format("%v\t%v\t%v\t%v\t%v\n", parentIdHex, messageIdHex, message->Key, ordinal, weight);
+                auto line = Format("%v\t%v\t%v\t%v\t%v\t%v\n", parentIdHex, messageIdHex, message->Key, ordinal, weight, GetPID());
                 TFile::ForAppend(TString(*Parameters_->ObservationsPath)).Write(line.data(), line.size());
             }
 

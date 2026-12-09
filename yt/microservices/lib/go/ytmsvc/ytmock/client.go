@@ -233,6 +233,9 @@ func normalizeACL(acl []yt.ACE) []yt.ACE {
 		if acl[i].InheritanceMode == yt.InheritanceModeNone {
 			acl[i].InheritanceMode = yt.InheritanceModeObjectAndDescendants
 		}
+		if acl[i].RowAccessPredicate != "" && acl[i].InapplicableRowAccessPredicateMode == "" {
+			acl[i].InapplicableRowAccessPredicateMode = yt.InapplicableRowAccessPredicateModeFail
+		}
 	}
 	return acl
 }

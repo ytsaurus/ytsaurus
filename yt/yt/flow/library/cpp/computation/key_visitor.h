@@ -12,6 +12,7 @@
 #include <yt/yt/flow/library/cpp/common/visit.h>
 
 #include <yt/yt/flow/library/cpp/misc/counter.h>
+#include <yt/yt/flow/library/cpp/misc/hash_range_throttler.h>
 #include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/key_states.h>
@@ -23,13 +24,14 @@
 #include <yt/yt/core/actions/future.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
-#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/logging/log.h>
 
 #include <yt/yt/library/profiling/sensor.h>
 
 #include <deque>
+#include <functional>
+#include <map>
 
 namespace NYT::NFlow {
 
@@ -62,12 +64,6 @@ struct TDynamicKeyVisitorContext
     TDynamicKeyVisitorStreamSpecPtr DynamicSpec;
     bool Draining = false;
 };
-
-////////////////////////////////////////////////////////////////////////////////
-
-//! Per-second hash-units sweep rate that covers |span| in one |periodSeconds|,
-//! clamped so the throttler's `period * rate` stays i64-safe.
-double ComputeKeyVisitorSweepRate(double span, double periodSeconds);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -127,29 +123,49 @@ public:
     bool IsInCatchup() const;
 
 private:
+    struct TScanSource
+    {
+        std::function<TFuture<TListStateKeysResult>(i64, const std::optional<TKey>&)> List;
+        bool ContributesKeys = true;
+        IExternalStateJoinerPtr Joiner;
+        //! Last raw key of a full page, or the end of the range when exhausted.
+        std::optional<TKey> ReadThrough;
+        std::optional<TKey> OffsetExclusive;
+    };
+
+    struct TScan
+    {
+        TKeyRange Range;
+        std::optional<TSystemTimestamp> TimestampUpperBound;
+        std::vector<TScanSource> Sources;
+        //! Keys read ahead of the common cursor and their combined match results.
+        std::map<TKey, bool> Matches;
+        //! A strong source could not finish reading the remaining range in all mode.
+        bool Unreadable = false;
+    };
+
     const TKeyVisitorContextPtr Context_;
     TDynamicKeyVisitorContextPtr DynamicContext_;
-    const NConcurrency::IReconfigurableThroughputThrottlerPtr Throttler_;
+    THashRangeThrottler Throttler_;
     const NLogging::TLogger Logger;
 
     const TKeyVisitorStorePtr Store_;
-    const IStatusErrorStatePtr ScanCapStallError_;
     //! Holds the most recent background-fill failure (List/seqno).
     const IStatusErrorStatePtr BackgroundFillError_;
 
     TWatermarkStatePtr WatermarkState_;
 
     bool UpstreamCompleted_ = false;
-    //! True after a Pending range has been chosen and until its read snapshot is
-    //! recorded as Buffered. Such a scan may predate an upstream-completion signal.
-    bool BackgroundFillInProgress_ = false;
+
+    //! Partial scans indexed by the next pending lower bound in the coverage store.
+    std::map<TKey, TScan> Scans_;
 
     THashSet<std::string> NonVisitorJoinerWarned_;
 
     //! Catch-up mode toggle. Flips to true when the schedule lag exceeds
     //! `CatchupLagThreshold` and scales the throttler by `CatchupSpeedupMultiplier`.
     //! Mutated only on transitions in DoRunBackgroundFillIteration to avoid
-    //! churning Throttler_->Reconfigure on every iteration.
+    //! churning Throttler_.Reconfigure on every iteration.
     bool InCatchup_ = false;
 
     //! One chunk of background-prefetched coverage: the sub-range that the
@@ -196,10 +212,12 @@ private:
         ContinueImmediately,
     };
 
+    TScan StartScan(TKeyRange range);
+    TKey ReadScanPages(TScan* scan, i64 rowBudget);
     void RunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIterationGuarded();
-    NConcurrency::TThroughputThrottlerConfigPtr BuildThrottlerConfig() const;
+    THashRangeThrottler::TConfig BuildThrottlerConfig() const;
 };
 
 DEFINE_REFCOUNTED_TYPE(TKeyVisitor);

@@ -290,7 +290,7 @@ public:
     virtual void SetInputProgress(THashMap<TStreamId, TStreamProgressPtr> inputStreams);
 
     virtual TComputationStatusPtr GetStatus() = 0;
-    //! Keeps the point at |timestamp| and any newer commits for the next status.
+    //! Discards pending commits through |timestamp|, inclusive.
     virtual void TrimInflightHistory(NTransactionClient::TTimestamp timestamp);
 };
 

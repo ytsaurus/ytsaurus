@@ -141,6 +141,7 @@ message TDqConfig {
         // leader only.
         optional uint32 DqLiteralReservePercent = 48 [default = 0];
         optional uint64 DqLiteralReserveMinSlots = 49 [default = 0];
+        optional bool UseLocalJobProxyForTableWrites = 50 [default = false];
     }
 
     repeated TYtBackend YtBackends = 5;

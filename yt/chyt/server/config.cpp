@@ -554,6 +554,28 @@ void TCypressObjectRepositoryConfig::Register(TRegistrar registrar)
         .Default(TDuration::Seconds(30));
 }
 
+////////////////////////////////////////////////////////////////////////////////
+
+void TBrokerReaderConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("metadata_request_timeout", &TThis::MetadataRequestTimeout)
+        .Default(TDuration::Seconds(10))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("poll_timeout", &TThis::PollTimeout)
+        .Default(TDuration::Seconds(10))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("poll_retry_count", &TThis::PollRetryCount)
+        .Default(1)
+        .GreaterThanOrEqual(0);
+    registrar.Parameter("poll_retry_backoff", &TThis::PollRetryBackoff)
+        .Default(TDuration::MilliSeconds(100));
+    registrar.Parameter("max_poll_batch_size", &TThis::MaxPollBatchSize)
+        .Default(64)
+        .GreaterThan(0);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TMaterializedViewsConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("root_path", &TThis::RootPath)
@@ -786,6 +808,9 @@ void TYtConfig::Register(TRegistrar registrar)
         // COMPAT(buyval01)
         .Alias("dictionary_repository")
         .Default();
+
+    registrar.Parameter("broker_reader", &TThis::BrokerReader)
+        .DefaultNew();
 
     registrar.Parameter("materialized_views", &TThis::MaterializedViews)
         .Default();

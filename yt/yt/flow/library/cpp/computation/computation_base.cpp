@@ -20,6 +20,7 @@
 
 #include <yt/yt/flow/library/cpp/distributed_throttler/factory.h>
 
+#include <yt/yt/flow/library/cpp/misc/exponential_history.h>
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
@@ -113,11 +114,12 @@ TComputationBase::TComputationBase(
         StandaloneThrottlerFactory_ = NDistributedThrottler::CreateWorkerThrottlerFactory(
             DynamicContext_->Throttlers,
             NRpc::CreateRoamingChannel(New<TControllerChannelProvider>(Context_->DistributedThrottlerControllerChannelProvider)));
-        JobThrottlerFactory_ = StandaloneThrottlerFactory_->CreateFactory(
+        JobThrottlerFactory_ = StandaloneThrottlerFactory_->CreateFactoryForComputation(
             ToString(Context_->Job->JobId),
             Context_->StatusProfiler->WithPrefix("/throttlers"),
             Logger.WithTag("Factory", "Throttler"),
-            Context_->Profiler.WithPrefix("/throttlers"));
+            Context_->Profiler.WithPrefix("/throttlers"),
+            std::string(Context_->Partition->ComputationId.Underlying()));
         JobThrottlerFactory_->SetQuotaClasses(GetDynamicSpec()->GetThrottlerQuotaClasses());
     }
 
@@ -852,7 +854,13 @@ TComputationStatusPtr TUniversalComputationBase::GetStatus()
     bool refreshSourceHealth = false;
     {
         auto guard = Guard(InflightHistoryLock_);
-        status->InflightHistory = InflightHistory_;
+        status->InflightHistory.reserve(InflightHistory_.size());
+        for (const auto& sample : InflightHistory_) {
+            status->InflightHistory.push_back(sample.Point);
+        }
+        if (InflightHistory_.empty() && LatestInflightPoint_) {
+            status->InflightHistory.push_back(LatestInflightPoint_);
+        }
         status->NodeTraverse = PublishedNodeTraverse_;
         status->StreamReports = PublishedStreamReports_;
         refreshSourceHealth = SourceHealthRefreshEnabled_ && !std::exchange(SourceHealthRefreshPending_, true);
@@ -963,11 +971,8 @@ double TBlockedTimeAccountant::GetShare(const TSimpleEmaCounter& blocked) const
 void TUniversalComputationBase::TrimInflightHistory(NTransactionClient::TTimestamp timestamp)
 {
     auto guard = Guard(InflightHistoryLock_);
-    if (InflightHistory_.size() < 2) {
-        return;
-    }
-    const auto end = std::lower_bound(InflightHistory_.begin(), std::prev(InflightHistory_.end()), timestamp, [] (const auto& point, auto time) {
-        return point->CommitTimestamp < time;
+    auto end = std::ranges::partition_point(InflightHistory_, [&] (const TInflightSample& sample) {
+        return sample.Point->CommitTimestamp <= timestamp;
     });
     InflightHistory_.erase(InflightHistory_.begin(), end);
 }
@@ -1077,10 +1082,29 @@ void TUniversalComputationBase::RecordInflightPoint(
     const auto& generator = GetSpec()->WatermarkStrategy->WatermarkGenerator;
     SourceHealthRefreshEnabled_ = point && ActiveSource_ && generator && generator->UnavailablePartitionGroups &&
         GetContext()->ProgressMode == EProgressMode::InflightWindows;
+    const bool windowMode = GetContext()->ProgressMode == EProgressMode::InflightWindows;
+    if (commitTimestamp) {
+        if (!point || (windowMode && LatestInflightPoint_ && LatestInflightPoint_->Epoch != point->Epoch)) {
+            InflightHistory_.clear();
+        }
+        LatestInflightPoint_ = point;
+    }
     if (point) {
-        InflightHistory_.push_back(std::move(point));
-    } else if (commitTimestamp) {
-        InflightHistory_.clear();
+        TInflightSample sample{std::move(point), InflightHistory_.empty() ? 0 : InflightHistory_.back().Index + 1};
+        if (windowMode) {
+            AppendToExponentialHistory(
+                &InflightHistory_,
+                std::move(sample),
+                [] (const TInflightSample& entry) {
+                    return entry.Index;
+                },
+                [] (const TInflightSample&, const TInflightSample& newer) {
+                    return newer;
+                },
+                /*thinningFactor*/ 2);
+        } else {
+            InflightHistory_.push_back(std::move(sample));
+        }
     }
 }
 

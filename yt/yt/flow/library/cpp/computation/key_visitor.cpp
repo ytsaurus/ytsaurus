@@ -14,7 +14,6 @@
 
 #include <yt/yt/core/actions/future.h>
 
-#include <yt/yt/core/concurrency/config.h>
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <algorithm>
@@ -70,26 +69,6 @@ TKeyRange TruncateRangeHashLength(const TKeyRange& range, ui64 length)
     };
 }
 
-} // namespace
-
-////////////////////////////////////////////////////////////////////////////////
-
-double ComputeKeyVisitorSweepRate(double span, double periodSeconds)
-{
-    YT_VERIFY(periodSeconds > 0);
-    // Floor at 1/period: a sub-1 limit never lets anything through.
-    const auto rate = std::max(1.0 / periodSeconds, span / periodSeconds);
-    // The throttler holds up to (1s * limit) tokens as a double and casts them to
-    // i64 on acquire; cap the rate at half of i64::max so that product never
-    // overflows the cast (which would wrap negative and trip YT_VERIFY).
-    const auto maxRate = std::numeric_limits<i64>::max() / 2.0;
-    return std::min(rate, maxRate);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-namespace {
-
 ////////////////////////////////////////////////////////////////////////////////
 
 bool NamesContain(const std::optional<THashSet<std::string>>& names, const std::string& name)
@@ -108,10 +87,10 @@ TKeyVisitor::TKeyVisitor(
     TDynamicKeyVisitorContextPtr dynamicContext)
     : Context_(std::move(context))
     , DynamicContext_(std::move(dynamicContext))
-    , Throttler_(CreateReconfigurableThroughputThrottler(
+    , Throttler_(
         BuildThrottlerConfig(),
         Context_->Logger,
-        Context_->Profiler.WithPrefix("/throttler").WithMemOnly()))
+        Context_->Profiler.WithPrefix("/throttler").WithMemOnly())
     , Logger(Context_->Logger)
     , Store_(New<TKeyVisitorStore>(
         Context_->ComputationId,
@@ -120,7 +99,6 @@ TKeyVisitor::TKeyVisitor(
         Context_->Spec->BucketCount,
         Context_->KeyVisitorStates,
         Logger))
-    , ScanCapStallError_(Context_->StatusProfiler->ErrorState("/scan_cap_stall"))
     , BackgroundFillError_(Context_->StatusProfiler->ErrorState("/background_fill"))
     , RegisteredCounter_(Context_->Profiler.WithMemOnly().Counter("/registered_count"))
     , PersistedCounter_(Context_->Profiler.WithMemOnly().Counter("/persisted_count"))
@@ -161,7 +139,7 @@ TKeyVisitor::TKeyVisitor(
                 continue;
             }
             try {
-                if (Context_->Spec->TimeFilter) {
+                if (Context_->Spec->TimeFilter && NamesContain(externalNames, name)) {
                     joiner->ValidateTimestampFilter();
                 }
                 joiner->ValidateListable();
@@ -211,7 +189,7 @@ void TKeyVisitor::Reconfigure(TDynamicKeyVisitorContextPtr dynamicContext)
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
     YT_VERIFY(dynamicContext);
     DynamicContext_ = std::move(dynamicContext);
-    Throttler_->Reconfigure(BuildThrottlerConfig());
+    Throttler_.Reconfigure(BuildThrottlerConfig());
     if (BackgroundFillExecutor_) {
         BackgroundFillExecutor_->SetPeriod(DynamicContext_->DynamicSpec->BackgroundFillPeriod);
     }
@@ -241,7 +219,7 @@ void TKeyVisitor::SetUpstreamCompleted()
     // already in flight: it may have started before the last upstream write became visible.
     const bool canFinalizeCurrentPass =
         Store_->HasCurrentPassSweptNothing() &&
-        !BackgroundFillInProgress_;
+        Scans_.empty();
     if (canFinalizeCurrentPass || !DynamicContext_->DynamicSpec->FullFinalPass) {
         Store_->MarkCurrentPassFinal();
     }
@@ -349,29 +327,200 @@ void TKeyVisitor::Commit()
     PendingProcessedCount_ = 0;
 }
 
-NConcurrency::TThroughputThrottlerConfigPtr TKeyVisitor::BuildThrottlerConfig() const
+THashRangeThrottler::TConfig TKeyVisitor::BuildThrottlerConfig() const
 {
-    auto config = New<NConcurrency::TThroughputThrottlerConfig>();
-    if (DynamicContext_ && DynamicContext_->DynamicSpec) {
-        const auto period = DynamicContext_->DynamicSpec->Period.SecondsFloat();
-        if (period > 0) {
-            // Cover the partition's hash range in one period.
-            const auto lower = ExtractFirstUintFromKey(Context_->PartitionRange.Lower)
-                .value_or(std::numeric_limits<ui64>::min());
-            const auto upper = ExtractFirstUintFromKey(Context_->PartitionRange.Upper)
-                .value_or(std::numeric_limits<ui64>::max());
-            YT_VERIFY(upper >= lower);
-            const auto span = static_cast<double>(upper - lower);
-            config->Limit = ComputeKeyVisitorSweepRate(span, period);
-        }
-    }
-    return config;
+    return {
+        .HashCount = GetRangeHashLength(Context_->PartitionRange),
+        .SweepPeriod = DynamicContext_ && DynamicContext_->DynamicSpec
+            ? DynamicContext_->DynamicSpec->Period
+            : TDuration::Zero(),
+    };
 }
 
 bool TKeyVisitor::IsInCatchup() const
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
     return InCatchup_;
+}
+
+TKeyVisitor::TScan TKeyVisitor::StartScan(TKeyRange range)
+{
+    const auto& names = Context_->Spec->Names;
+    const auto& externalNames = Context_->Spec->ExternalNames;
+    const auto& weakExternalNames = Context_->Spec->WeakExternalNames;
+    const bool scanAll = !names && !externalNames;
+    const bool scanInternal = scanAll || (names && !names->empty());
+    const bool scanExternal = scanAll || (externalNames && !externalNames->empty());
+    const bool scanJoiners = (externalNames && !externalNames->empty()) ||
+        (weakExternalNames && !weakExternalNames->empty());
+
+    std::optional<TSystemTimestamp> timestampUpperBound;
+    if (Context_->Spec->TimeFilter) {
+        YT_VERIFY(WatermarkState_);
+        timestampUpperBound = ComputeTriggerWatermark(*WatermarkState_, Context_->TimeFilterCondition);
+    }
+
+    TScan scan{.Range = range, .TimestampUpperBound = timestampUpperBound};
+    if (scanInternal) {
+        NTables::IKeyStates::TTableKeyFilter filter;
+        filter.ComputationId = Context_->ComputationId;
+        if (names && !names->empty()) {
+            filter.Names = std::vector<std::string>(names->begin(), names->end());
+        }
+        filter.LowerKey = range.Lower;
+        filter.UpperKey = range.Upper;
+        scan.Sources.push_back({
+            .List = [manager = Context_->StateManager, filter, timestampUpperBound] (i64 limit, const std::optional<TKey>& offset) {
+                std::optional<NTables::IKeyStates::TTableKey> tableOffset;
+                if (offset) {
+                    const auto& row = offset->Underlying();
+                    const auto nameIndex = row.GetCount() - 1;
+                    tableOffset = NTables::IKeyStates::TTableKey{
+                        .ComputationId = *filter.ComputationId,
+                        .Key = TKey(TKey::TUnderlying(row.FirstNElements(nameIndex))),
+                        .Name = NTableClient::FromUnversionedValue<std::string>(row[nameIndex]),
+                    };
+                }
+                return manager->ListKeyStates(filter, limit, timestampUpperBound, std::move(tableOffset))
+                    .AsUnique()
+                    .Apply(BIND([] (NTables::IKeyStates::TListResult&& result) {
+                        TListStateKeysResult listed;
+                        if (const auto& next = result.ContinuationOffsetExclusive) {
+                            listed.OffsetExclusive = ConcatenateKeys(next->Key, MakeKey(next->Name));
+                        }
+                        listed.Keys.reserve(result.Keys.size());
+                        for (auto& tableKey : result.Keys) {
+                            listed.Keys.push_back(std::move(tableKey.Key));
+                        }
+                        return listed;
+                    }));
+            },
+        });
+    }
+    if (scanExternal && Context_->StateManager) {
+        IExternalStateManager::TFilter managerFilter;
+        managerFilter.LowerKey = range.Lower;
+        managerFilter.UpperKey = range.Upper;
+        managerFilter.TimestampUpperBound = timestampUpperBound;
+        for (const auto& [name, manager] : Context_->StateManager->GetExternalStateManagers()) {
+            if (externalNames && !externalNames->contains(name)) {
+                continue;
+            }
+            scan.Sources.push_back({
+                .List = [manager, managerFilter] (i64 limit, const std::optional<TKey>& offset) {
+                    return manager->List(managerFilter, limit, offset);
+                },
+            });
+        }
+    }
+    if (scanJoiners && Context_->StateManager) {
+        IExternalStateJoiner::TFilter joinerFilter;
+        joinerFilter.LowerKey = range.Lower;
+        joinerFilter.UpperKey = range.Upper;
+        for (const auto& [name, joiner] : Context_->StateManager->GetExternalStateJoiners()) {
+            // Unlike a state manager, a joiner is swept only when explicitly named in
+            // external_names or weak_external_names — scan-all never sweeps joiners. A
+            // visitor-driven joiner holds a single sweep cursor and is bound to at most one
+            // stream (validated at construction).
+            const bool contributesKeys = NamesContain(externalNames, name);
+            if (!contributesKeys && !NamesContain(weakExternalNames, name)) {
+                continue;
+            }
+            if (!joiner->IsVisitorDriven()) {
+                if (NonVisitorJoinerWarned_.insert(name).second) {
+                    YT_TLOG_WARNING(
+                        "Joiner referenced by key_visitor_stream external_names is "
+                        "not visitor-driven and will not be swept")
+                        .With("Joiner", name);
+                }
+                continue;
+            }
+            joinerFilter.TimestampUpperBound = contributesKeys ? timestampUpperBound : std::nullopt;
+            scan.Sources.push_back({
+                .List = [joiner, joinerFilter] (i64 limit, const std::optional<TKey>& offset) {
+                    return joiner->List(joinerFilter, limit, offset);
+                },
+                .ContributesKeys = contributesKeys,
+                .Joiner = (!contributesKeys || timestampUpperBound) ? joiner : nullptr,
+            });
+        }
+    }
+
+    return scan;
+}
+
+TKey TKeyVisitor::ReadScanPages(TScan* scan, i64 rowBudget)
+{
+    YT_VERIFY(rowBudget > 0);
+    std::vector<TScanSource*> pending;
+    for (auto& source : scan->Sources) {
+        if (!source.ReadThrough || *source.ReadThrough == scan->Range.Lower) {
+            pending.push_back(&source);
+        }
+    }
+
+    // Split a single iteration's budget among the sources at the common cursor.
+    // Other sources keep their page until the cursor catches up with them.
+    std::vector<TFuture<TListStateKeysResult>> reads;
+    const auto sourceCount = std::ssize(pending);
+    auto pageSize = [&] (int index) {
+        return rowBudget / sourceCount + (index < rowBudget % sourceCount);
+    };
+    for (int sourceIndex = 0; sourceIndex < std::min<i64>(sourceCount, rowBudget); ++sourceIndex) {
+        try {
+            reads.push_back(pending[sourceIndex]->List(pageSize(sourceIndex), pending[sourceIndex]->OffsetExclusive));
+        } catch (const std::exception& ex) {
+            reads.push_back(MakeFuture<TListStateKeysResult>(TError(ex)));
+        }
+    }
+
+    const bool matchAll = Context_->Spec->TimeFilter && Context_->Spec->TimeFilter->MatchMode == EKeyVisitorMatchMode::All;
+    auto pages = WaitFor(AllSet(std::move(reads)))
+        .ValueOrThrow();
+    TError error;
+    for (int pageIndex = 0; pageIndex < std::ssize(pages); ++pageIndex) {
+        if (!pages[pageIndex].IsOK()) {
+            error = pages[pageIndex];
+            continue;
+        }
+        auto& source = *pending[pageIndex];
+        const auto& listed = pages[pageIndex].Value();
+        std::optional<TKey> lastKey;
+        if (!listed.Keys.empty()) {
+            lastKey = listed.Keys.back();
+        }
+        if (!listed.NonMatchingKeys.empty() && (!lastKey || *lastKey < listed.NonMatchingKeys.back())) {
+            lastKey = listed.NonMatchingKeys.back();
+        }
+        auto offset = listed.OffsetExclusive;
+        if (!offset && std::ssize(listed.Keys) + std::ssize(listed.NonMatchingKeys) == pageSize(pageIndex)) {
+            offset = lastKey;
+        }
+        if (offset && (!lastKey || !scan->Range.Contains(*lastKey) || (source.OffsetExclusive && *offset <= *source.OffsetExclusive))) {
+            THROW_ERROR_EXCEPTION("Key visitor source returned an invalid continuation offset %v",
+                *offset);
+        }
+        if (source.ContributesKeys) {
+            for (const auto& key : listed.Keys) {
+                scan->Matches.emplace(key, true);
+            }
+            if (matchAll) {
+                for (const auto& key : listed.NonMatchingKeys) {
+                    scan->Matches[key] = false;
+                }
+                scan->Unreadable |= listed.Unreadable;
+            }
+        }
+        source.ReadThrough = offset ? *lastKey : scan->Range.Upper;
+        source.OffsetExclusive = std::move(offset);
+    }
+    error.ThrowOnError();
+
+    auto upper = scan->Range.Upper;
+    for (const auto& source : scan->Sources) {
+        upper = std::min(upper, source.ReadThrough.value_or(scan->Range.Lower));
+    }
+    return upper;
 }
 
 void TKeyVisitor::RunBackgroundFillIteration()
@@ -409,199 +558,62 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
     if (DynamicContext_->Draining) {
         return EIterationOutcome::Idle;
     }
-    if (BufferRowCount_ >= DynamicContext_->DynamicSpec->BufferRowLimit) {
+    // Empty pages retain coverage until the consumer drains them.
+    const auto bufferLimit = DynamicContext_->DynamicSpec->BufferRowLimit;
+    if (BufferRowCount_ >= bufferLimit || std::ssize(Buffer_) >= bufferLimit) {
         return EIterationOutcome::Idle;
     }
 
     auto range = Store_->GetNextRange();
     if (!range) {
-        if (!Store_->IsAllCommitted()) {
-            return EIterationOutcome::Idle;
-        }
-        if (Store_->IsCurrentPassFinal()) {
+        if (!Store_->IsAllCommitted() || Store_->IsCurrentPassFinal()) {
             return EIterationOutcome::Idle;
         }
         Store_->StartNewPass(/*finalPass*/ UpstreamCompleted_);
         return EIterationOutcome::ContinueImmediately;
     }
 
-    // Catch-up scales the scanned slice (not the throttler config) — Reconfigure
-    // would drop accumulated delays and briefly free-run.
-    ui64 acquired = Throttler_->TryAcquireAvailable(static_cast<i64>(
-        std::min<ui64>(GetRangeHashLength(*range), std::numeric_limits<i64>::max())));
-    if (acquired == 0) {
-        return EIterationOutcome::Idle;
+    auto scanIt = Scans_.find(range->Lower);
+    if (scanIt == Scans_.end()) {
+        // Catch-up scales the scanned slice (not the throttler config) — Reconfigure
+        // would drop accumulated delays and briefly free-run.
+        const auto length = GetRangeHashLength(*range);
+        auto acquired = Throttler_.TryAcquireAvailable(length);
+        if (acquired == 0) {
+            return EIterationOutcome::Idle;
+        }
+        if (InCatchup_) {
+            const auto scaled = acquired * DynamicContext_->DynamicSpec->CatchupSpeedupMultiplier;
+            acquired = scaled >= length ? length : static_cast<ui64>(scaled);
+        }
+        scanIt = Scans_.emplace(range->Lower, StartScan(TruncateRangeHashLength(*range, acquired))).first;
     }
-    if (InCatchup_) {
-        acquired = static_cast<ui64>(acquired * DynamicContext_->DynamicSpec->CatchupSpeedupMultiplier);
-    }
-    auto throttledRange = TruncateRangeHashLength(*range, acquired);
 
-    const auto& names = Context_->Spec->Names;
-    const auto& externalNames = Context_->Spec->ExternalNames;
-    const auto& weakExternalNames = Context_->Spec->WeakExternalNames;
-    const bool scanAll = !names && !externalNames;
-    const bool scanInternal = scanAll || (names && !names->empty());
-    const bool scanExternal = scanAll || (externalNames && !externalNames->empty());
-    const bool scanJoiners = (externalNames && !externalNames->empty()) ||
-        (weakExternalNames && !weakExternalNames->empty());
-
-    YT_VERIFY(!BackgroundFillInProgress_);
-    BackgroundFillInProgress_ = true;
-    auto fillGuard = Finally([this] {
-        BackgroundFillInProgress_ = false;
-    });
-
-    const i64 maxRows = DynamicContext_->DynamicSpec->MaxScanRowsPerIteration;
-    YT_VERIFY(maxRows > 0);
-
-    //! One swept source: its keys in the range, and whether they become visits. A weak joiner is
-    //! read so that its rows are served to the visits of the range, but contributes no keys.
-    struct TSweptSource
-    {
-        TFuture<std::vector<TKey>> Keys;
-        bool ContributesKeys = true;
-        //! Set for a weak joiner, which is told which of its listed keys got visits.
-        IExternalStateJoinerPtr WeakJoiner;
+    auto& scan = scanIt->second;
+    const TKeyRange readRange{
+        .Lower = scan.Range.Lower,
+        .Upper = ReadScanPages(&scan, DynamicContext_->DynamicSpec->MaxScanRowsPerIteration),
     };
-
-    std::optional<TSystemTimestamp> timestampUpperBound;
-    if (Context_->Spec->TimeFilter) {
-        YT_VERIFY(WatermarkState_);
-        timestampUpperBound = ComputeTriggerWatermark(*WatermarkState_, Context_->TimeFilterCondition);
+    if (readRange.Lower == readRange.Upper) {
+        return EIterationOutcome::ContinueImmediately;
     }
-
-    std::vector<TSweptSource> sources;
-    if (scanInternal) {
-        NTables::IKeyStates::TTableKeyFilter filter;
-        filter.ComputationId = Context_->ComputationId;
-        if (names && !names->empty()) {
-            filter.Names = std::vector<std::string>(names->begin(), names->end());
-        }
-        filter.LowerKey = throttledRange.Lower;
-        filter.UpperKey = throttledRange.Upper;
-        sources.push_back({
-            .Keys = Context_->StateManager->ListKeyStates(filter, maxRows, timestampUpperBound)
-                .AsUnique()
-                .Apply(BIND([] (NTables::IKeyStates::TListResult&& result) {
-                    std::vector<TKey> keys;
-                    keys.reserve(result.Keys.size());
-                    for (auto& tableKey : result.Keys) {
-                        keys.push_back(std::move(tableKey.Key));
-                    }
-                    return keys;
-                })),
-        });
-    }
-    if (scanExternal && Context_->StateManager) {
-        IExternalStateManager::TFilter managerFilter;
-        managerFilter.LowerKey = throttledRange.Lower;
-        managerFilter.UpperKey = throttledRange.Upper;
-        managerFilter.TimestampUpperBound = timestampUpperBound;
-        for (const auto& [name, manager] : Context_->StateManager->GetExternalStateManagers()) {
-            if (externalNames && !externalNames->contains(name)) {
-                continue;
-            }
-            sources.push_back({
-                .Keys = manager->List(managerFilter, maxRows, std::nullopt)
-                    .AsUnique()
-                    .Apply(BIND([] (IExternalStateManager::TListResult&& result) {
-                        return std::move(result.Keys);
-                    })),
-            });
-        }
-    }
-    if (scanJoiners && Context_->StateManager) {
-        IExternalStateJoiner::TFilter joinerFilter;
-        joinerFilter.LowerKey = throttledRange.Lower;
-        joinerFilter.UpperKey = throttledRange.Upper;
-        joinerFilter.TimestampUpperBound = timestampUpperBound;
-        for (const auto& [name, joiner] : Context_->StateManager->GetExternalStateJoiners()) {
-            // Unlike a state manager, a joiner is swept only when explicitly named in
-            // external_names or weak_external_names — scan-all never sweeps joiners. A
-            // visitor-driven joiner holds a single sweep cursor and is bound to at most one
-            // stream (validated at construction).
-            const bool contributesKeys = NamesContain(externalNames, name);
-            if (!contributesKeys && !NamesContain(weakExternalNames, name)) {
-                continue;
-            }
-            if (!joiner->IsVisitorDriven()) {
-                if (NonVisitorJoinerWarned_.insert(name).second) {
-                    YT_TLOG_WARNING(
-                        "Joiner referenced by key_visitor_stream external_names is "
-                        "not visitor-driven and will not be swept")
-                        .With("Joiner", name);
-                }
-                continue;
-            }
-            sources.push_back({
-                .Keys = joiner->List(joinerFilter, maxRows, std::nullopt)
-                    .AsUnique()
-                    .Apply(BIND([] (IExternalStateJoiner::TListResult&& result) {
-                        return std::move(result.Keys);
-                    })),
-                .ContributesKeys = contributesKeys,
-                .WeakJoiner = contributesKeys ? nullptr : joiner,
-            });
-        }
-    }
-
-    std::vector<TFuture<void>> waits;
-    waits.reserve(sources.size());
-    for (const auto& source : sources) {
-        waits.push_back(source.Keys.AsVoid());
-    }
-    WaitFor(AllSucceeded(std::move(waits))).ThrowOnError();
-
-    // Cap-hit invariant: a source that returned exactly `maxRows` may have
-    // unread rows past its last returned key. Truncating the read-range at
-    // the smallest such last-key across all hit-cap sources keeps the tail
-    // Pending in the store so the next iteration re-reads it from scratch —
-    // no keys are lost. A weak source takes part in the truncation too: a
-    // visit must not run ahead of the rows the weak joiner has read for it.
-    std::set<TKey> sortedKeys;
-    std::optional<TKey> truncationUpper;
-    for (auto& source : sources) {
-        auto keys = WaitFor(source.Keys)
-            .ValueOrThrow();
-        if (std::ssize(keys) >= maxRows) {
-            auto& candidate = keys.back();
-            if (!truncationUpper || candidate < *truncationUpper) {
-                truncationUpper = candidate;
-            }
-        }
-        if (!source.ContributesKeys) {
-            continue;
-        }
-        for (auto& key : keys) {
-            sortedKeys.insert(std::move(key));
-        }
-    }
-
-    TKeyRange readRange = throttledRange;
-    if (truncationUpper) {
-        sortedKeys.erase(sortedKeys.lower_bound(*truncationUpper), sortedKeys.end());
-        readRange.Upper = *truncationUpper;
-    }
-
-    // Over the whole throttled range: what lies past a truncation is listed again with the
-    // Pending tail, and a key with no visit here would otherwise stay cached in the joiner.
-    for (const auto& source : sources) {
-        if (source.WeakJoiner) {
-            source.WeakJoiner->RetainListed(throttledRange, sortedKeys);
-        }
-    }
-
-    if (truncationUpper && readRange.Upper == readRange.Lower) {
-        ScanCapStallError_->SetError(TError(
-            "Key visitor stalled: a single key has more than max_scan_rows_per_iteration = %v rows",
-            maxRows));
-        return EIterationOutcome::Idle;
-    }
-    ScanCapStallError_->ClearError();
 
     const auto [now, uniqueSeqNo] = WaitFor(Context_->TimeProvider->GenerateGlobalUniqueSeqNo())
         .ValueOrThrow();
+
+    std::set<TKey> sortedKeys;
+    auto end = scan.Matches.lower_bound(readRange.Upper);
+    for (auto it = scan.Matches.begin(); it != end; ++it) {
+        if (it->second && !scan.Unreadable) {
+            sortedKeys.insert(it->first);
+        }
+    }
+    for (const auto& source : scan.Sources) {
+        if (source.Joiner) {
+            source.Joiner->RetainListed(readRange, sortedKeys);
+        }
+    }
+    scan.Matches.erase(scan.Matches.begin(), end);
     Store_->MarkBuffered(readRange, now);
 
     const auto observationTime = TInstant::Now();
@@ -647,6 +659,7 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
             visit.AlignmentTimestamp = now;
             visit.StreamId = Context_->StreamId;
             visit.Key = key;
+            visit.TimestampUpperBound = scan.TimestampUpperBound;
             entry.Visits.push_back(std::move(visit));
             ++index;
         }
@@ -656,7 +669,15 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
     }
     BufferRowCount_ += std::ssize(entry.Visits);
     Buffer_.push_back(std::move(entry));
-    return truncationUpper ? EIterationOutcome::ContinueImmediately : EIterationOutcome::Idle;
+    if (readRange.Upper < scan.Range.Upper) {
+        scan.Range.Lower = readRange.Upper;
+        auto node = Scans_.extract(scanIt);
+        node.key() = readRange.Upper;
+        Scans_.insert(std::move(node));
+        return EIterationOutcome::ContinueImmediately;
+    }
+    Scans_.erase(scanIt);
+    return EIterationOutcome::Idle;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

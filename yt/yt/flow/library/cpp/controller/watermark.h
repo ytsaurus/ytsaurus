@@ -39,6 +39,12 @@ struct TSourceWatermarkPolicyResult
     TPartitionRuleCounters LateData;
 };
 
+struct TLateDataCutoff
+{
+    TSystemTimestamp Threshold;
+    TSystemTimestamp LowerBound;
+};
+
 bool HasSourceWatermarkRules(const TWatermarkGeneratorSpecPtr& spec);
 
 //! Includes the active source and local output, timer and key visitor streams.
@@ -46,6 +52,18 @@ bool IsAffectedBySourceWatermarkRules(
     const TComputationSpecPtr& spec,
     const TStreamId& sourceStreamId,
     const TStreamId& streamId);
+
+i64 GetLateDataPartitionRank(const TLateDataPartitionsSpec& rule, i64 count);
+
+TLateDataCutoff GetLateDataCutoff(TSystemTimestamp percentile, const TWatermarkGeneratorSpec& generator);
+
+//! Returns watermarks in input order after applying unavailable-group and idle rules.
+//! Pass partitions in partition-id order to break idle ties by id.
+std::vector<TSystemTimestamp> ComputePartitionHealthWatermarks(
+    const TStreamId& sourceStreamId,
+    const std::vector<TSourceWatermarkPartition>& partitions,
+    const TWatermarkGeneratorSpecPtr& spec,
+    TSourceWatermarkPolicyResult* result);
 
 //! Returns effective event watermarks in partition order. That order also breaks idle ties.
 std::vector<TSystemTimestamp> ComputePartitionEventWatermarks(

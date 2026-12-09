@@ -33,6 +33,25 @@ const NLogging::TLogger Logger("PageCacheTest");
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TChunkBlockDeviceConfigTest, SizeMustBeMultipleOfCachePageSize)
+{
+    auto config = New<TChunkBlockDeviceConfig>();
+    config->PageCache = New<TPageCacheConfig>();
+    config->PageCache->PageSize = 4_KB;
+    config->Size = 64_MB;
+    EXPECT_NO_THROW(config->Postprocess());
+
+    config->Size = 64_MB + 1;
+    EXPECT_THROW_WITH_SUBSTRING(config->Postprocess(), "must be a multiple of the page cache");
+
+    config->Size = 64_MB + 4_KB;
+    EXPECT_NO_THROW(config->Postprocess());
+    config->PageCache->PageSize = 8_KB;
+    EXPECT_THROW_WITH_SUBSTRING(config->Postprocess(), "must be a multiple of the page cache");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! A mock backend implementing IChunkHandler over an in-memory byte buffer.
 //! Records all writes and counts calls for test assertions.
 class TMockChunkHandler

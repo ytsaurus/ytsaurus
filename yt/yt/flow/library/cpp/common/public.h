@@ -63,6 +63,7 @@ YT_FLOW_DEFINE_IDENTIFIER_TYPEDEF(TQuotaClassId);
 
 DEFINE_ENUM(EThrottlerMode,
     (Prefetching)
+    (Adaptive)
 );
 
 //! Reserved quota class: requests without a declared class fall into it;
@@ -189,6 +190,11 @@ DEFINE_ENUM(ETimeType,
     ((CurrentTime)    (2))
 );
 
+DEFINE_ENUM(EKeyVisitorMatchMode,
+    ((Any) (0))
+    ((All) (1))
+);
+
 DEFINE_ENUM(ETimestampFormat,
     ((Seconds)      (0))
     ((MilliSeconds) (1))
@@ -288,6 +294,7 @@ DECLARE_REFCOUNTED_STRUCT(TSourceSpec);
 DECLARE_REFCOUNTED_STRUCT(TSinkSpec);
 DECLARE_REFCOUNTED_STRUCT(TTimerCondition);
 DECLARE_REFCOUNTED_STRUCT(TTimerSpec);
+DECLARE_REFCOUNTED_STRUCT(TKeyVisitorTimeFilterSpec);
 DECLARE_REFCOUNTED_STRUCT(TKeyVisitorStreamSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicKeyVisitorStreamSpec);
 DECLARE_REFCOUNTED_STRUCT(TInputOrderingSpec);
@@ -348,6 +355,7 @@ DECLARE_REFCOUNTED_STRUCT(TDynamicComputationSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPartitionTracerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicFileProviderSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicResourceSpec);
+DECLARE_REFCOUNTED_STRUCT(TAdaptiveThrottlerConfig);
 DECLARE_REFCOUNTED_STRUCT(TDynamicThrottlerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicThrottlerClassSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicJobBalancerSpec);

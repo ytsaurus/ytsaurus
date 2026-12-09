@@ -43,7 +43,8 @@ public:
     void StartGlobalWorker(
         NActors::TActorSystem* actorSystem,
         const TVector<TResourceManagerOptions>& resourceUploaderOptions,
-        IMetricsRegistryPtr metricsRegistry) override;
+        IMetricsRegistryPtr metricsRegistry,
+        TGlobalWorkerManagerSchedulingOptions schedulingOptions) override;
     void StartCleaner(NActors::TActorSystem* actorSystem, const TMaybe<TString>& role) override;
 
     IServiceNodeResolver::TPtr CreateServiceNodeResolver(

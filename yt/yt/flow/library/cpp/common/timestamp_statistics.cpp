@@ -88,7 +88,7 @@ TSystemTimestamp GetStaleInputBoostBound(TInstant now, TDuration staleInputBoost
 
 TSystemTimestamp ComputeThrottlerPriority(TSystemTimestamp inputKey, TSystemTimestamp sourceTimestamp)
 {
-    // Zero means the source has not read anything yet; keep it raw so the job gets top priority.
+    // Preserve the raw zero until the source has read its first timestamp.
     // The read timestamp is not an in-flight message, so it is never stale.
     auto sourceKey = sourceTimestamp;
     if (sourceTimestamp != InfinitySystemTimestamp && sourceTimestamp != ZeroSystemTimestamp) {
@@ -96,8 +96,7 @@ TSystemTimestamp ComputeThrottlerPriority(TSystemTimestamp inputKey, TSystemTime
     }
 
     auto priority = std::min(inputKey, sourceKey);
-    // InfinitySystemTimestamp means we don't have any information yet.
-    // So it's better to have top priority to get at least some data to process.
+    // Without an input key or a source timestamp, report the same missing-value marker.
     if (priority == InfinitySystemTimestamp) {
         priority = ZeroSystemTimestamp;
     }

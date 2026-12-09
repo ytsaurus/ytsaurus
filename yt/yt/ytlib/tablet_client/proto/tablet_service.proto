@@ -158,7 +158,8 @@ message TReqToggleHunkTabletStoreLock
 message TReqBoggleHunkTabletStoreLock
 {
     required NYT.NProto.TGuid hunk_tablet_id = 1;
-    required uint64 mount_revision = 2;
+    optional uint64 mount_revision = 8;
+    required uint64 hunk_mount_revision = 2;
     required NYT.NProto.TGuid store_id = 3;
     required NYT.NProto.TGuid hunk_cell_id = 4;
     required NYT.NProto.TGuid tablet_id = 6;

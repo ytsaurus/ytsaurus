@@ -291,6 +291,20 @@ DEFINE_REFCOUNTED_TYPE(TTimerSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TKeyVisitorTimeFilterSpec
+    : public TTimerCondition
+{
+    EKeyVisitorMatchMode MatchMode{};
+
+    REGISTER_YSON_STRUCT(TKeyVisitorTimeFilterSpec);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TKeyVisitorTimeFilterSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TKeyVisitorStreamSpec
     : public NYTree::TYsonStruct
 {
@@ -319,7 +333,7 @@ struct TKeyVisitorStreamSpec
     // the visitor may finalize right away.
     std::optional<THashSet<TStreamId>> UpstreamStreams;
 
-    TTimerConditionPtr TimeFilter;
+    TKeyVisitorTimeFilterSpecPtr TimeFilter;
 
     // Static — changing it invalidates persisted coverage intervals.
     int BucketCount{};
@@ -350,14 +364,11 @@ struct TDynamicKeyVisitorStreamSpec
     //! and the consumer, in rows.
     NYTree::TSize BufferRowLimit;
 
+    //! Maximum total number of source rows read in one background fill iteration, before filtering.
     NYTree::TSize MaxScanRowsPerIteration;
 
-    //! Idle delay between background fill iterations. Each idle iteration issues
-    //! one read per swept source, so this sets the visitor's baseline read
-    //! cadence (~1/BackgroundFillPeriod per source) independently of `Period`,
-    //! which only shapes the hash-range slice width of each read. Cap-hit and
-    //! pass-rollover iterations reschedule immediately, so the actual rate can
-    //! be higher under load.
+    //! Delay between idle background fill iterations. Unfinished pages and pass
+    //! rollover schedule the next iteration immediately.
     TDuration BackgroundFillPeriod;
 
     //! Schedule-lag threshold above which the visitor switches into catch-up
@@ -1186,10 +1197,29 @@ DEFINE_REFCOUNTED_TYPE(TDynamicThrottlerClassSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TAdaptiveThrottlerConfig
+    : public NYTree::TYsonStruct
+{
+    TDuration AcceptableLag;
+    double DoublingBoost{};
+    TDuration HeartbeatPeriod;
+    TDuration RateLeaseTimeout;
+    TDuration LocalBucketPeriod;
+
+    REGISTER_YSON_STRUCT(TAdaptiveThrottlerConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TAdaptiveThrottlerConfig);
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TDynamicThrottlerSpec
     : public NYTree::TYsonStruct
 {
     EThrottlerMode Mode = EThrottlerMode::Prefetching;
+    TAdaptiveThrottlerConfigPtr Adaptive;
 
     //! Quota emitted globally per second. Null means unlimited, unless
     //! |UseClassWeightsAsLimit| derives the rate from the class weights.
@@ -1200,16 +1230,16 @@ struct TDynamicThrottlerSpec
     //! its weight in quota units per second. Mutually exclusive with |Limit|.
     bool UseClassWeightsAsLimit{};
 
-    //! Quota bucket refill window on the server.
+    //! Server bucket refill window in Prefetching mode.
     TDuration Period;
 
-    //! How often a client fetches a fresh batch of quota from the server.
+    //! Target interval between quota requests in Prefetching mode.
     TDuration RequestPeriod;
 
     //! Retrying channel for tolerating transient RPC errors and controller failover.
     NRpc::TRetryingChannelConfigPtr RetryingChannel;
 
-    //! Per-RPC timeout for RequestQuota calls.
+    //! RPC timeout for a Prefetching quota request or an Adaptive heartbeat.
     TDuration RpcTimeout;
 
     //! Maximum wait for a local Throttle call.
@@ -1217,6 +1247,7 @@ struct TDynamicThrottlerSpec
 
     THashMap<TQuotaClassId, TDynamicThrottlerClassSpecPtr> Classes;
 
+    //! Maximum quota granted in one server scheduling step in Prefetching mode.
     std::optional<i64> MaxGrantAmount;
 
     //! Quota emitted globally per second once |UseClassWeightsAsLimit| is

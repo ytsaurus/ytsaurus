@@ -1,5 +1,6 @@
 import os
 import re
+from contextlib import ExitStack
 from unittest.mock import Mock
 
 import pytest
@@ -25,7 +26,6 @@ PARTITION_MESSAGE_COUNT = 50
 EXPECTED_COUNT = PARTITION_COUNT * PARTITION_MESSAGE_COUNT
 
 DATABASE = "default"
-TABLE = "flow_sink"
 
 # Loopback address the recipe's ClickHouse never binds, so connecting to it on the shared
 # native port is refused rather than timing out.
@@ -53,19 +53,38 @@ class TestClickHouseSink(FlowTestBase):
     FLOW_BINARY_PATH = yatest.common.binary_path(f"{yatest.common.context.project_path}/pipeline/pipeline")
     DRIVER_BACKEND = "rpc"
 
+    @pytest.fixture(scope="class", autouse=True)
+    def clickhouse_cluster(self, request):
+        cluster = ClickHouseCluster(int(os.environ["RECIPE_CLICKHOUSE_NATIVE_PORT"]))
+        cluster.start()
+        try:
+            request.cls.cluster = cluster
+            yield
+        finally:
+            cluster.close()
+
     def setup_method(self, method):
-        super(TestClickHouseSink, self).setup_method(method)
-        self.ch_port = int(os.environ["RECIPE_CLICKHOUSE_NATIVE_PORT"])
-        self.cluster = ClickHouseCluster(self.ch_port)
-        self.cluster.start()
+        super().setup_method(method)
+        self.ch_port = self.cluster.native_port
         self.ch_host = self.cluster.hosts["a1"]
         self.ch = self.cluster.clients["a1"]
+        suffix = re.sub(r"[^A-Za-z0-9_]", "_", self.test_name)
+        self.table = f"flow_sink_{suffix}"
+        self.truth_table = f"{self.table}_truth"
+        self.fault_view = f"{self.table}_fail_after_insert"
 
     def teardown_method(self, method):
-        try:
-            self.cluster.close()
-        finally:
-            super(TestClickHouseSink, self).teardown_method(method)
+        with ExitStack() as cleanup:
+            cleanup.callback(super().teardown_method, method)
+            for name in self.cluster.hosts:
+                cleanup.callback(self.cleanup_tables, name)
+
+    def cleanup_tables(self, name):
+        if self.cluster.processes[name].poll() is not None:
+            self.cluster.restart(name)
+        client = self.cluster.clients[name]
+        for table in (self.fault_view, self.truth_table, self.table):
+            client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{table} SYNC")
 
     def two_shard_hosts(self):
         return {"a": [self.cluster.hosts["a1"]], "b": [self.cluster.hosts["b1"]]}
@@ -78,15 +97,14 @@ class TestClickHouseSink(FlowTestBase):
             "sharding_key_columns": ["id"],
         }
 
-    def keeper_path(self, name, table=TABLE):
-        suffix = re.sub(r"[^A-Za-z0-9_]", "_", self.test_name)
-        return f"/clickhouse/tables/{suffix}/{name[0]}/{table}"
+    def keeper_path(self, shard, table=None):
+        return f"/clickhouse/tables/{table or self.table}_{shard}"
 
     def recreate_target_table(self, name, keeper_path=None):
         client = self.cluster.clients[name]
-        client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{TABLE} SYNC")
+        client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{self.table} SYNC")
         client.execute(f"""
-            CREATE TABLE {DATABASE}.{TABLE} (
+            CREATE TABLE {DATABASE}.{self.table} (
                 id String,
                 seq Int64,
                 flag Bool,
@@ -97,7 +115,7 @@ class TestClickHouseSink(FlowTestBase):
                 source String DEFAULT 'flow',
                 parity UInt8 MATERIALIZED seq % 2
             )
-            ENGINE = ReplicatedMergeTree('{keeper_path or self.keeper_path(name)}', '{name}')
+            ENGINE = ReplicatedMergeTree('{keeper_path or self.keeper_path(name[0])}', '{name}')
             ORDER BY id
             SETTINGS replicated_deduplication_window = 100000,
                      replicated_deduplication_window_seconds = 604800
@@ -107,13 +125,11 @@ class TestClickHouseSink(FlowTestBase):
         for name in self.cluster.hosts:
             self.recreate_target_table(name)
 
-    TRUTH_TABLE = "flow_truth"
-
     def create_constrained_target_table(self):
         for name, client in self.cluster.clients.items():
-            client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{TABLE} SYNC")
+            client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{self.table} SYNC")
             client.execute(f"""
-                CREATE TABLE {DATABASE}.{TABLE} (
+                CREATE TABLE {DATABASE}.{self.table} (
                     id String,
                     seq Int64,
                     flag Bool,
@@ -122,7 +138,7 @@ class TestClickHouseSink(FlowTestBase):
                     note Nullable(String),
                     CONSTRAINT even_only CHECK flag = false
                 )
-                ENGINE = ReplicatedMergeTree('{self.keeper_path(name)}', '{name}')
+                ENGINE = ReplicatedMergeTree('{self.keeper_path(name[0])}', '{name}')
                 ORDER BY id
                 SETTINGS replicated_deduplication_window = 100000,
                          replicated_deduplication_window_seconds = 604800
@@ -130,9 +146,9 @@ class TestClickHouseSink(FlowTestBase):
 
     def create_plain_target_table(self):
         for client in self.cluster.clients.values():
-            client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{TABLE} SYNC")
+            client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{self.table} SYNC")
             client.execute(f"""
-                CREATE TABLE {DATABASE}.{TABLE} (
+                CREATE TABLE {DATABASE}.{self.table} (
                     id String,
                     seq Int64,
                     flag Bool,
@@ -146,9 +162,9 @@ class TestClickHouseSink(FlowTestBase):
 
     def create_truth_table(self):
         for name, client in self.cluster.clients.items():
-            client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{self.TRUTH_TABLE} SYNC")
+            client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{self.truth_table} SYNC")
             client.execute(f"""
-                CREATE TABLE {DATABASE}.{self.TRUTH_TABLE} (
+                CREATE TABLE {DATABASE}.{self.truth_table} (
                     id String,
                     seq Int64,
                     flag Bool,
@@ -156,7 +172,7 @@ class TestClickHouseSink(FlowTestBase):
                     code FixedString(4),
                     note Nullable(String)
                 )
-                ENGINE = ReplicatedMergeTree('{self.keeper_path(name, self.TRUTH_TABLE)}', '{name}')
+                ENGINE = ReplicatedMergeTree('{self.keeper_path(name[0], self.truth_table)}', '{name}')
                 ORDER BY id
                 SETTINGS replicated_deduplication_window = 100000,
                          replicated_deduplication_window_seconds = 604800
@@ -165,7 +181,7 @@ class TestClickHouseSink(FlowTestBase):
     def read_back_ids(self):
         result = []
         for name in ("a1", "b1"):
-            rows = self.cluster.clients[name].execute(f"SELECT id FROM {DATABASE}.{TABLE}")
+            rows = self.cluster.clients[name].execute(f"SELECT id FROM {DATABASE}.{self.table}")
             result.extend(row[0] for row in rows)
         return result
 
@@ -174,7 +190,7 @@ class TestClickHouseSink(FlowTestBase):
         for name in ("a1", "b1"):
             rows.extend(
                 self.cluster.clients[name].execute(
-                    f"SELECT flag, category, length(code), note, source FROM {DATABASE}.{TABLE}"
+                    f"SELECT flag, category, length(code), note, source FROM {DATABASE}.{self.table}"
                 )
             )
         assert rows
@@ -208,7 +224,7 @@ class TestClickHouseSink(FlowTestBase):
             {
                 "port": self.ch_port,
                 "database": DATABASE,
-                "table": TABLE,
+                "table": self.table,
             }
         )
         if shard_hosts is not None:
@@ -274,7 +290,7 @@ class TestClickHouseSink(FlowTestBase):
 
     def assert_no_rows(self, names):
         for name in names:
-            assert self.cluster.clients[name].execute(f"SELECT count() FROM {DATABASE}.{TABLE}") == [(0,)]
+            assert self.cluster.clients[name].execute(f"SELECT count() FROM {DATABASE}.{self.table}") == [(0,)]
 
     @pytest.mark.authors(["blinkov"])
     @pytest.mark.parametrize("problems", [False, True], ids=["stable", "unstable"])
@@ -296,7 +312,7 @@ class TestClickHouseSink(FlowTestBase):
         delivered = {
             row
             for shard in ("a1", "b1")
-            for row in self.cluster.clients[shard].execute(f"SELECT source_partition, seq FROM {DATABASE}.{TABLE}")
+            for row in self.cluster.clients[shard].execute(f"SELECT source_partition, seq FROM {DATABASE}.{self.table}")
         }
         assert delivered == {
             (partition, offset) for partition in range(PARTITION_COUNT) for offset in range(PARTITION_MESSAGE_COUNT)
@@ -339,14 +355,14 @@ class TestClickHouseSink(FlowTestBase):
         started_at = {}
         for name in names:
             client = self.cluster.clients[name]
-            client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{TABLE} SYNC")
+            client.execute(f"DROP TABLE IF EXISTS {DATABASE}.{self.table} SYNC")
             client.execute(f"""
-                CREATE TABLE {DATABASE}.{TABLE} (
+                CREATE TABLE {DATABASE}.{self.table} (
                     id String,
                     seq Int64,
                     advertiser_tokens {column_type}
                 )
-                ENGINE = ReplicatedMergeTree('{self.keeper_path(name)}', '{name}')
+                ENGINE = ReplicatedMergeTree('{self.keeper_path(name[0])}', '{name}')
                 ORDER BY id
             """)
             started_at[name] = client.execute("SELECT toUnixTimestamp64Micro(now64(6))")[0][0]
@@ -367,7 +383,7 @@ class TestClickHouseSink(FlowTestBase):
         queries = []
         for name in names:
             client = self.cluster.clients[name]
-            rows.extend(client.execute(f"SELECT seq, advertiser_tokens FROM {DATABASE}.{TABLE}"))
+            rows.extend(client.execute(f"SELECT seq, advertiser_tokens FROM {DATABASE}.{self.table}"))
             client.execute("SYSTEM FLUSH LOGS")
             queries.extend(
                 query
@@ -380,7 +396,7 @@ class TestClickHouseSink(FlowTestBase):
                     """,
                     {
                         "started_at": started_at[name],
-                        "insert_prefix": f"INSERT INTO `{DATABASE}`.`{TABLE}` (",
+                        "insert_prefix": f"INSERT INTO `{DATABASE}`.`{self.table}` (",
                     },
                 )
             )
@@ -406,8 +422,8 @@ class TestClickHouseSink(FlowTestBase):
         names = ("a1", "b1")
         replica_names = sorted({*names, replay_replica})
         clients = {name: self.cluster.clients[name] for name in replica_names}
-        table = f"{DATABASE}.{TABLE}"
-        fault_view = f"{DATABASE}.{TABLE}_fail_after_insert"
+        table = f"{DATABASE}.{self.table}"
+        fault_view = f"{DATABASE}.{self.fault_view}"
         fault = "flow test: rejected after source insert"
         started_at = {}
         for name, client in clients.items():
@@ -424,7 +440,7 @@ class TestClickHouseSink(FlowTestBase):
                     bid UInt64,
                     impressions_in_top UInt64
                 )
-                ENGINE = ReplicatedSummingMergeTree('{self.keeper_path(name)}', '{name}',
+                ENGINE = ReplicatedSummingMergeTree('{self.keeper_path(name[0])}', '{name}',
                     (advertiser_tokens, clicks, impressions, cost, bid, impressions_in_top))
                 ORDER BY category
             """)
@@ -460,7 +476,7 @@ class TestClickHouseSink(FlowTestBase):
                   AND startsWith(query, %(insert_prefix)s)
                   AND type IN ('QueryFinish', 'ExceptionWhileProcessing')
                 """,
-                {"insert_prefix": f"INSERT INTO `{DATABASE}`.`{TABLE}` (", "started_at": started_at[name]},
+                {"insert_prefix": f"INSERT INTO `{DATABASE}`.`{self.table}` (", "started_at": started_at[name]},
             )
 
             attempts = []
@@ -584,7 +600,7 @@ class TestClickHouseSink(FlowTestBase):
         assert len(ids) == EXPECTED_COUNT
         assert len(set(ids)) == EXPECTED_COUNT
         for name in ("a1", "b1"):
-            assert self.cluster.clients[name].execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0] > 0
+            assert self.cluster.clients[name].execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0] > 0
 
     @pytest.mark.authors(["blinkov"])
     def test_wholly_unavailable_shard_rejects_startup(self):
@@ -611,8 +627,7 @@ class TestClickHouseSink(FlowTestBase):
     def test_unavailable_sibling_does_not_hide_incompatible_peer(self, dead_first):
         run_yt_sync("primary", self.work_yt_path)
         self.create_target_table()
-        suffix = re.sub(r"[^A-Za-z0-9_]", "_", self.test_name)
-        self.recreate_target_table("a2", f"/clickhouse/tables/{suffix}/distinct/{TABLE}")
+        self.recreate_target_table("a2", self.keeper_path("distinct"))
         hosts = [self.cluster.hosts["a1"], self.cluster.hosts["a2"]]
         hosts.insert(0 if dead_first else 2, DEAD_HOST)
         pipeline_config_path = self.prepare_pipeline_config(
@@ -631,7 +646,7 @@ class TestClickHouseSink(FlowTestBase):
             identities.append(
                 self.cluster.clients[name].execute(
                     "SELECT zookeeper_name, zookeeper_path, replica_name "
-                    f"FROM system.replicas WHERE database = '{DATABASE}' AND table = '{TABLE}'"
+                    f"FROM system.replicas WHERE database = '{DATABASE}' AND table = '{self.table}'"
                 )[0]
             )
         assert identities[0][:2] == identities[1][:2]
@@ -664,18 +679,18 @@ class TestClickHouseSink(FlowTestBase):
         ):
             replica = self.cluster.clients["a2"]
             wait(
-                lambda: replica.execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0] > 0,
+                lambda: replica.execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0] > 0,
                 timeout=120,
             )
-            before = replica.execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0]
+            before = replica.execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0]
             self.cluster.stop("a1")
             wait(
-                lambda: replica.execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0] > before,
+                lambda: replica.execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0] > before,
                 timeout=120,
             )
             self.client.stop_pipeline(self.pipeline_path)
             self.wait_pipeline_state("stopped", timeout=300)
-            ids = [row[0] for row in replica.execute(f"SELECT id FROM {DATABASE}.{TABLE}")]
+            ids = [row[0] for row in replica.execute(f"SELECT id FROM {DATABASE}.{self.table}")]
         assert len(ids) == len(set(ids))
 
     @pytest.mark.authors(["blinkov"])
@@ -701,26 +716,27 @@ class TestClickHouseSink(FlowTestBase):
             replica = self.cluster.clients["a2"]
             independent_shard = self.cluster.clients["b1"]
             wait(
-                lambda: replica.execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0] > 0
-                and independent_shard.execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0] > 0,
+                lambda: replica.execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0] > 0
+                and independent_shard.execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0] > 0,
                 timeout=120,
             )
-            replica_before = replica.execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0]
-            independent_before = independent_shard.execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0]
+            replica_before = replica.execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0]
+            independent_before = independent_shard.execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0]
             self.cluster.stop("a1")
             wait(
-                lambda: replica.execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0] > replica_before
-                and independent_shard.execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0] > independent_before,
+                lambda: replica.execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0] > replica_before
+                and independent_shard.execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0]
+                > independent_before,
                 timeout=120,
             )
             self.client.stop_pipeline(self.pipeline_path)
             self.wait_pipeline_state("stopped", timeout=300)
-            ids = [row[0] for row in replica.execute(f"SELECT id FROM {DATABASE}.{TABLE}")]
-            ids.extend(row[0] for row in independent_shard.execute(f"SELECT id FROM {DATABASE}.{TABLE}"))
+            ids = [row[0] for row in replica.execute(f"SELECT id FROM {DATABASE}.{self.table}")]
+            ids.extend(row[0] for row in independent_shard.execute(f"SELECT id FROM {DATABASE}.{self.table}"))
         assert len(ids) == len(set(ids))
 
     def count_rows(self, name):
-        return self.cluster.clients[name].execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0]
+        return self.cluster.clients[name].execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0]
 
     def start_failover_from_restored_replica(self, config_name):
         run_yt_sync("primary", self.work_yt_path)
@@ -745,13 +761,13 @@ class TestClickHouseSink(FlowTestBase):
         ):
             wait(lambda: self.count_rows("a2") > 0, timeout=120)
             self.cluster.restart("a1")
-            self.cluster.clients["a1"].execute(f"SYSTEM SYNC REPLICA {DATABASE}.{TABLE}")
+            self.cluster.clients["a1"].execute(f"SYSTEM SYNC REPLICA {DATABASE}.{self.table}")
             self.cluster.stop("a2")
             restored_before = self.count_rows("a1")
             wait(lambda: self.count_rows("a1") > restored_before, timeout=120)
             self.client.stop_pipeline(self.pipeline_path)
             self.wait_pipeline_state("stopped", timeout=300)
-            ids = [row[0] for row in self.cluster.clients["a1"].execute(f"SELECT id FROM {DATABASE}.{TABLE}")]
+            ids = [row[0] for row in self.cluster.clients["a1"].execute(f"SELECT id FROM {DATABASE}.{self.table}")]
         assert len(ids) == len(set(ids))
 
     @pytest.mark.authors(["blinkov"])
@@ -765,8 +781,7 @@ class TestClickHouseSink(FlowTestBase):
         ):
             wait(lambda: self.count_rows("a2") > 0, timeout=120)
             self.cluster.restart("a1")
-            suffix = re.sub(r"[^A-Za-z0-9_]", "_", self.test_name)
-            self.recreate_target_table("a1", f"/clickhouse/tables/{suffix}/restored/{TABLE}")
+            self.recreate_target_table("a1", self.keeper_path("restored"))
             self.cluster.stop("a2")
 
             def rejected():
@@ -784,8 +799,7 @@ class TestClickHouseSink(FlowTestBase):
     def test_failover_rejects_distinct_keeper_path(self):
         run_yt_sync("primary", self.work_yt_path)
         self.create_target_table()
-        suffix = re.sub(r"[^A-Za-z0-9_]", "_", self.test_name)
-        self.recreate_target_table("a2", f"/clickhouse/tables/{suffix}/distinct/{TABLE}")
+        self.recreate_target_table("a2", self.keeper_path("distinct"))
         pipeline_config_path = self.prepare_pipeline_config(
             "NYT::NFlow::TClickHouseBatchingSink",
             hosts=[self.cluster.hosts["a1"], self.cluster.hosts["a2"]],
@@ -804,16 +818,18 @@ class TestClickHouseSink(FlowTestBase):
         self.create_target_table()
         if expression_kind == "default":
             self.cluster.clients["b1"].execute(
-                f"ALTER TABLE {DATABASE}.{TABLE} MODIFY COLUMN source String DEFAULT 'other'"
+                f"ALTER TABLE {DATABASE}.{self.table} MODIFY COLUMN source String DEFAULT 'other'"
             )
         elif expression_kind == "materialized":
             self.cluster.clients["b1"].execute(
-                f"ALTER TABLE {DATABASE}.{TABLE} " "MODIFY COLUMN parity UInt8 MATERIALIZED (seq + 1) % 2"
+                f"ALTER TABLE {DATABASE}.{self.table} " "MODIFY COLUMN parity UInt8 MATERIALIZED (seq + 1) % 2"
             )
         else:
-            self.cluster.clients["a1"].execute(f"ALTER TABLE {DATABASE}.{TABLE} ADD COLUMN alias_seq Int64 ALIAS seq")
+            self.cluster.clients["a1"].execute(
+                f"ALTER TABLE {DATABASE}.{self.table} ADD COLUMN alias_seq Int64 ALIAS seq"
+            )
             self.cluster.clients["b1"].execute(
-                f"ALTER TABLE {DATABASE}.{TABLE} ADD COLUMN alias_seq Int64 ALIAS seq + 1"
+                f"ALTER TABLE {DATABASE}.{self.table} ADD COLUMN alias_seq Int64 ALIAS seq + 1"
             )
         pipeline_config_path = self.prepare_pipeline_config(
             "NYT::NFlow::TShardedClickHouseBatchingSink",
@@ -848,7 +864,7 @@ class TestClickHouseSink(FlowTestBase):
     def test_endpoint_missing_table_is_rejected(self):
         run_yt_sync("primary", self.work_yt_path)
         self.create_target_table()
-        self.cluster.clients["a2"].execute(f"DROP TABLE {DATABASE}.{TABLE} SYNC")
+        self.cluster.clients["a2"].execute(f"DROP TABLE {DATABASE}.{self.table} SYNC")
         pipeline_config_path = self.prepare_pipeline_config(
             "NYT::NFlow::TClickHouseBatchingSink",
             hosts=[self.cluster.hosts["a1"], self.cluster.hosts["a2"]],
@@ -991,7 +1007,7 @@ class TestClickHouseSink(FlowTestBase):
             problems=False,
         ):
             wait(
-                lambda: self.cluster.clients["a1"].execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0]
+                lambda: self.cluster.clients["a1"].execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0]
                 >= EXPECTED_COUNT,
                 timeout=300,
             )
@@ -1001,7 +1017,7 @@ class TestClickHouseSink(FlowTestBase):
             drained_ids = self.read_back_ids()
             old_categories = {
                 row[0]
-                for row in self.cluster.clients["a1"].execute(f"SELECT DISTINCT category FROM {DATABASE}.{TABLE}")
+                for row in self.cluster.clients["a1"].execute(f"SELECT DISTINCT category FROM {DATABASE}.{self.table}")
             }
 
         second_config = self.prepare_pipeline_config(
@@ -1018,12 +1034,12 @@ class TestClickHouseSink(FlowTestBase):
             problems=False,
         ):
             wait(
-                lambda: self.cluster.clients["b1"].execute(f"SELECT count() FROM {DATABASE}.{TABLE}")[0][0] > 0,
+                lambda: self.cluster.clients["b1"].execute(f"SELECT count() FROM {DATABASE}.{self.table}")[0][0] > 0,
                 timeout=300,
             )
             new_categories = {
                 row[0]
-                for row in self.cluster.clients["b1"].execute(f"SELECT DISTINCT category FROM {DATABASE}.{TABLE}")
+                for row in self.cluster.clients["b1"].execute(f"SELECT DISTINCT category FROM {DATABASE}.{self.table}")
             }
 
         all_ids = self.read_back_ids()
@@ -1054,7 +1070,7 @@ class TestClickHouseSink(FlowTestBase):
             self.wait_for_pipeline_error("Giving up insert into ClickHouse", timeout=120)
             assert self.client.get_pipeline_state(self.pipeline_path) != "completed"
 
-        rows = self.ch.execute(f"SELECT id, flag FROM {DATABASE}.{TABLE}")
+        rows = self.ch.execute(f"SELECT id, flag FROM {DATABASE}.{self.table}")
         assert all(not flag for _, flag in rows)
         ids = [row[0] for row in rows]
         assert len(ids) == len(set(ids))

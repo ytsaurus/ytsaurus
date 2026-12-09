@@ -35,6 +35,7 @@ TWindowObservations CollectWindowObservations(
     const auto minUpdate = TInstant::Now() - execution->DynamicPipelineSpec->GetValue()->JobManager->LostJobTimeout;
     auto& uncovered = view->EphemeralState->TraverseUncoveredComputations;
     uncovered.clear();
+    THashSet<TComputationId> olderReports;
     TWindowObservations result;
     for (const auto& [partitionId, partition] : execution->Layout->Partitions) {
         const auto& computation = partition->ComputationId;
@@ -47,19 +48,19 @@ TWindowObservations CollectWindowObservations(
             continue;
         }
         const auto& status = view->Feedback->GetFreshCurrentJobStatus(partitionId, minUpdate);
-        if (!status || !status->Error.IsOK() || status->IsFinished || status->Epoch != epoch ||
+        if (!status || !status->Error.IsOK() || status->IsFinished || status->Epoch < 0 || status->Epoch > epoch ||
             !partition->CurrentJobId || status->JobId != *partition->CurrentJobId) {
             uncovered.insert(computation);
             continue;
         }
         const auto& report = GetOrDefault(jobReports, status->JobId, status);
-        if (!report || report->JobId != status->JobId || !report->Error.IsOK() || report->IsFinished || report->Epoch != epoch) {
+        if (!report || report->JobId != status->JobId || !report->Error.IsOK() || report->IsFinished || report->Epoch < 0 || report->Epoch > epoch) {
             uncovered.insert(computation);
             continue;
         }
         const auto point = report->GetLatestInflightPoint();
         const auto& ids = (*spec)->AllStreamIds;
-        if (report->StreamReports.size() != ids.size() || (point && (point->Epoch != epoch || point->Bounds.size() != ids.size())) ||
+        if (report->StreamReports.size() != ids.size() || (point && (point->Epoch < 0 || point->Epoch > report->Epoch || point->Bounds.size() != ids.size())) ||
             std::ranges::any_of(ids, [&] (const auto& stream) {
                 const auto* feedback = report->StreamReports.FindPtr(stream);
                 return !feedback || !*feedback || !(*feedback)->InflightMetrics || (point && !point->Bounds.contains(stream));
@@ -67,6 +68,9 @@ TWindowObservations CollectWindowObservations(
         {
             uncovered.insert(computation);
             continue;
+        }
+        if (status->Epoch != epoch || report->Epoch != epoch || (point && point->Epoch != epoch)) {
+            olderReports.insert(computation);
         }
         result.Computations[computation].JobReports.emplace(status->JobId, report);
         if (point) {
@@ -108,6 +112,10 @@ TWindowObservations CollectWindowObservations(
     }
     for (const auto& computationId : uncovered) {
         result.Computations.erase(computationId);
+    }
+    // Older reports identify the owners of historical points. Live metrics and GC require the current epoch.
+    uncovered.insert(olderReports.begin(), olderReports.end());
+    for (const auto& computationId : uncovered) {
         result.PartitionReports.erase(computationId);
         result.LocalStates.erase(computationId);
     }
@@ -229,7 +237,9 @@ void ClampWindowStates(const TFlowViewPtr& view, const TWindowObservations& obse
         for (const auto& localId : GetOrCrash(extended->Computations, computationId)->AllStreamIds) {
             auto* status = getStatus(localId);
             auto& node = nodes[status];
-            if (!observations.PartitionReports.contains(computationId) || status->Progress->Epoch != execution->GetEpoch()) {
+            if (status->Progress->Epoch != execution->GetEpoch() ||
+                (!observations.PartitionReports.contains(computationId) && !observations.LocalStates.contains(computationId)))
+            {
                 status->Progress->State = EStreamState::Active;
             } else if (const auto* states = observations.LocalStates.FindPtr(computationId)) {
                 node.Local = GetOrDefault(*states, localId, TCurrentStreamState{});
@@ -348,8 +358,7 @@ void FinalizeWindowStatus(
     std::vector<TStreamStatusPtr> visitors;
     std::vector<TStreamStatusPtr> outputs;
     const auto completedMetrics = MakeCompletedInflightMetrics();
-    auto inputWatermark = now;
-    bool gcCovered = !execution->Layout->GetUpdated() && view->EphemeralState->TraverseUncoveredComputations.empty();
+    const bool gcCovered = !execution->Layout->GetUpdated() && view->EphemeralState->TraverseUncoveredComputations.empty();
     ClampWindowStates(view, observations);
     auto consumerState = EStreamState::Completed;
     auto consumerEpoch = epoch;
@@ -415,10 +424,6 @@ void FinalizeWindowStatus(
             if (condition && !status->ReadyWatermarkUnknown) {
                 status->ReadyWatermark = std::max(ready, status->Progress->SystemWatermark);
             }
-            if (input || spec->OutputStreamIds.contains(streamId)) {
-                gcCovered &= status->Progress->Epoch == epoch && status->Time != NTransactionClient::NullTimestamp;
-                inputWatermark = std::min(inputWatermark, status->Progress->SystemWatermark);
-            }
             if (input) {
                 consumerState = std::min(consumerState, status->Progress->State);
                 consumerEpoch = std::min(consumerEpoch, status->Progress->Epoch);
@@ -442,7 +447,7 @@ void FinalizeWindowStatus(
     pipeline->UnitedStream = MergeStatuses(GetValues(pipeline->Streams), epoch, now);
     pipeline->UnitedStream->Progress->State = std::min(pipeline->UnitedStream->Progress->State, consumerState);
     pipeline->UnitedStream->Progress->Epoch = std::min(pipeline->UnitedStream->Progress->Epoch, consumerEpoch);
-    pipeline->InputSystemWatermark = gcCovered ? std::max(previousInputWatermark, inputWatermark) : previousInputWatermark;
+    pipeline->InputSystemWatermark = gcCovered ? std::max(previousInputWatermark, pipeline->InputSystemWatermark) : previousInputWatermark;
 
     // Keep the legacy FlowView readable for clients that consume TraverseData.
     for (const auto& [computation, spec] : execution->PipelineSpec->GetValue()->Computations) {

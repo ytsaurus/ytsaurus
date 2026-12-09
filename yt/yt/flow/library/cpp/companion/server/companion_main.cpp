@@ -5,7 +5,17 @@
 
 #include "private.h"
 
+#include <yt/yt/core/actions/invoker.h>
+
+#include <yt/yt/core/concurrency/periodic_executor.h>
+
 #include <yt/yt/library/program/program.h>
+
+#include <library/cpp/yt/system/exit.h>
+
+#ifdef _unix_
+    #include <unistd.h>
+#endif
 
 #include <util/system/thread.h>
 
@@ -38,7 +48,28 @@ protected:
         ConfigureExitZeroOnSigterm();
 
         auto config = LoadCompanionExecutionConfigFromEnv();
-        THROW_ERROR_EXCEPTION_UNLESS(config->Transport == NCompanion::ECompanionTransport::YTRpc, "The C++ companion requires transport yt_rpc, got %Qlv", config->Transport);
+#ifdef _unix_
+        NConcurrency::TPeriodicExecutorPtr parentWatcher;
+        if (config->WorkerPid) {
+            const auto parentPid = ::getppid();
+            THROW_ERROR_EXCEPTION_UNLESS(parentPid == *config->WorkerPid,
+                "Companion parent PID %v differs from worker PID %v. Use exec in shell entrypoints",
+                parentPid,
+                *config->WorkerPid);
+
+            auto checkParent = BIND([workerPid = *config->WorkerPid] {
+                if (::getppid() != workerPid) {
+                    AbortProcessSilently(EProcessExitCode::OK);
+                }
+            });
+            // A new worker may be waiting for our monitoring port during server startup.
+            parentWatcher = New<NConcurrency::TPeriodicExecutor>(
+                GetSyncInvoker(),
+                std::move(checkParent),
+                TDuration::MilliSeconds(100));
+            parentWatcher->Start();
+        }
+#endif
         auto server = New<TCompanionServer>(std::move(config), std::move(Pipeline_));
         server->Start();
 

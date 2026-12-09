@@ -18,6 +18,7 @@
 #include <yt/yt/flow/library/cpp/companion/client/companion_client.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_client_detail.h>
 #include <yt/yt/flow/library/cpp/companion/client/companion_model.h>
+#include <yt/yt/flow/library/cpp/companion/client/config.h>
 #include <yt/yt/flow/library/cpp/companion/proto/companion_service.pb.h>
 
 #include <yt/yt/flow/library/cpp/common/key.h>
@@ -31,7 +32,7 @@
 
 #include <yt/yt/library/profiling/solomon/registry.h>
 
-#include <library/cpp/testing/common/network.h>
+#include <util/folder/tempdir.h>
 
 #include <library/cpp/yt/yson_string/convert.h>
 
@@ -154,9 +155,10 @@ private:
 
 TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
 {
-    auto port = ::NTesting::GetFreePort();
+    TTempDir socketDirectory;
+    const auto socketPath = (socketDirectory.Path() / "rpc.sock").GetPath();
     auto server = NRpc::NBus::CreateBusServer(
-        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateTcp(port)));
+        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateUds(socketPath)));
     auto service = New<TBatchSizeLimitTestService>();
     server->RegisterService(service);
     server->Start();
@@ -164,7 +166,9 @@ TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
         NConcurrency::WaitFor(server->Stop()).ThrowOnError();
     });
 
-    const auto address = Format("localhost:%v", static_cast<int>(port));
+    auto config = New<TCompanionExecutionConfig>();
+    config->Transport = ECompanionTransport::YTRpc;
+    config->UnixDomainSocketPath = socketPath;
     const auto backoffOptions = TExponentialBackoffOptions{
         .InvocationCount = 2,
         .MinBackoff = TDuration::MilliSeconds(1),
@@ -187,8 +191,8 @@ TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
         .Format = EStateFormat::Proto,
     };
     auto limitedClient = New<TCompanionClient>(
-        address,
-        ECompanionTransport::YTRpc,
+        *config,
+        /*address*/ "",
         TDuration::Seconds(5),
         backoffOptions,
         statusProfiler,
@@ -200,11 +204,12 @@ TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
     EXPECT_EQ(service->GetAttemptCount(), 0);
 
     auto client = New<TCompanionClient>(
-        address,
-        ECompanionTransport::YTRpc,
+        *config,
+        /*address*/ "",
         TDuration::Seconds(5),
         backoffOptions,
-        statusProfiler);
+        statusProfiler,
+        NProfiling::TProfiler{});
     EXPECT_THROW_WITH_ERROR_CODE(
         client->DoProcessWithCompanionSync(request, nullptr),
         EErrorCode::CompanionBatchTooLarge);

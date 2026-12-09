@@ -41,6 +41,9 @@ namespace {
 
 using namespace NKikimr::NMiniKQL;
 
+const TString AliasedFileId = "shared";
+constexpr const char* FileAliases[] = {"first", "second"};
+
 NDqProto::TDqTask BuildTask(bool fail, bool block)
 {
     TScopedAlloc alloc(__LOCATION__);
@@ -78,23 +81,41 @@ NDqProto::TDqTask BuildTask(bool fail, bool block)
     return task;
 }
 
+NDqProto::TDqTask BuildTaskWithFileAliases()
+{
+    auto task = BuildTask(/*fail*/ false, /*block*/ false);
+    Yql::DqsProto::TTaskMeta meta;
+    for (const auto* name : FileAliases) {
+        auto* file = meta.AddFiles();
+        file->SetObjectType(Yql::DqsProto::TFile::EUSER_FILE);
+        file->SetObjectId(AliasedFileId);
+        file->SetName(name);
+    }
+    task.MutableMeta()->PackFrom(meta);
+    return task;
+}
+
 class TPipeExecutionTest
 {
 public:
     const TTempDir Directory;
-    const TString PortoContainer = GetTestParam("porto-container", "");
-    const TString PidFile = Directory.Name() + "/cache/Slot-1/child.pid";
-    const TString RunningFile = Directory.Name() + "/cache/Slot-1/running";
+    const TString PortoContainer;
+    const TFsPath WorkDir = Directory.Path() / "cache/Slot-1";
+    const TString PidFile = (WorkDir / "child.pid").GetPath();
+    const TString RunningFile = (WorkDir / "running").GetPath();
+    const IFileCache::TPtr FileCache;
     const IProxyFactory::TPtr Factory;
     const std::shared_ptr<TScopedAlloc> Alloc = std::make_shared<TScopedAlloc>(
         __LOCATION__,
         NKikimr::TAlignedPagePoolCounters(),
         /*initiallyAcquired*/ false);
 
-    TPipeExecutionTest()
-        : Factory(CreatePipeFactory(TPipeFactoryOptions{
+    explicit TPipeExecutionTest(i64 cacheSize = 1_MB, TString portoContainer = GetTestParam("porto-container", ""))
+        : PortoContainer(std::move(portoContainer))
+        , FileCache(new TFileCache(Directory.Name() + "/cache", cacheSize))
+        , Factory(CreatePipeFactory(TPipeFactoryOptions{
             .ExecPath = BinaryPath("yt/yql/providers/dq/task_runner/ut/execution/child/pipe_smoke_child"),
-            .FileCache = new TFileCache(Directory.Name() + "/cache", /*size*/ 1_MB),
+            .FileCache = FileCache,
             .Env = {
                 {"DQ_PIPE_SMOKE_PID_FILE", PortoContainer.empty() ? PidFile : "/mnt/work/child.pid"},
                 {"DQ_PIPE_SMOKE_RUNNING_FILE", PortoContainer.empty() ? RunningFile : "/mnt/work/running"},
@@ -106,17 +127,29 @@ public:
         }))
     { }
 
-    ITaskRunner::TPtr CreateRunner(bool fail = false, bool block = false)
+    ITaskRunner::TPtr CreateRunner(NDqProto::TDqTask task)
     {
-        auto task = BuildTask(fail, block);
         if (!PortoContainer.empty()) {
             Yql::DqsProto::TTaskMeta meta;
+            task.GetMeta().UnpackTo(&meta);
             auto* setting = meta.AddSettings();
             setting->SetName("_EnablePorto");
             setting->SetValue("true");
             task.MutableMeta()->PackFrom(meta);
         }
         return Factory->GetOld(Alloc, NDq::TDqTaskSettings(&task));
+    }
+
+    ITaskRunner::TPtr CreateRunner(bool fail = false, bool block = false)
+    {
+        return CreateRunner(BuildTask(fail, block));
+    }
+
+    void AddCachedFile(const TString& id) const
+    {
+        const auto path = Directory.Path() / "download";
+        TFileOutput(path).Write("x");
+        FileCache->AddFile(path.GetPath(), id);
     }
 
     int ReadPid() const
@@ -146,6 +179,34 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(errno, ESRCH);
     }
 };
+
+void CheckRunnerReleasesAliasedFileReferences(bool keepExternalReference)
+{
+    TPipeExecutionTest test(/*cacheSize*/ 2);
+    test.AddCachedFile(AliasedFileId);
+    auto runner = test.CreateRunner(BuildTaskWithFileAliases());
+    if (!test.PortoContainer.empty()) {
+        runner->GetProtocolVersion();
+    }
+
+    if (keepExternalReference) {
+        UNIT_ASSERT(test.FileCache->AcquireFile(AliasedFileId));
+    }
+    test.AddCachedFile("other");
+    test.AddCachedFile("last");
+    UNIT_ASSERT(!test.FileCache->Contains(AliasedFileId));
+    UNIT_ASSERT_VALUES_EQUAL(test.FileCache->UsedDiskSize(), 3);
+    for (const auto* name : FileAliases) {
+        const auto path = test.WorkDir / name;
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(path.GetPath()).ReadAll(), "x");
+    }
+    runner.Reset();
+    if (keepExternalReference) {
+        UNIT_ASSERT_VALUES_EQUAL(test.FileCache->UsedDiskSize(), 3);
+        test.FileCache->ReleaseFile(AliasedFileId);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(test.FileCache->UsedDiskSize(), 2);
+}
 
 } // namespace
 
@@ -195,6 +256,31 @@ Y_UNIT_TEST_SUITE(PipeExecution)
         const int pid = test.ReadPid();
         runner.Reset();
         test.VerifyReaped(pid);
+    }
+
+    Y_UNIT_TEST(ReleasesCacheEntriesSharedByFileAliases)
+    {
+        CheckRunnerReleasesAliasedFileReferences(/*keepExternalReference*/ false);
+    }
+
+    Y_UNIT_TEST(ReleasesOnlyRunnerReferencesToAliasedFile)
+    {
+        CheckRunnerReleasesAliasedFileReferences(/*keepExternalReference*/ true);
+    }
+
+    Y_UNIT_TEST(ReleasesAliasedFileReferencesOnConstructorFailure)
+    {
+        TPipeExecutionTest test(/*cacheSize*/ 2, /*portoContainer*/ {});
+        test.AddCachedFile(AliasedFileId);
+
+        auto task = BuildTaskWithFileAliases();
+        task.ClearOutputs();
+        UNIT_ASSERT_EXCEPTION_CONTAINS(test.CreateRunner(std::move(task)), yexception, "Task.OutputsSize() == 1");
+
+        test.AddCachedFile("other");
+        test.AddCachedFile("last");
+        UNIT_ASSERT(!test.FileCache->Contains(AliasedFileId));
+        UNIT_ASSERT_VALUES_EQUAL(test.FileCache->UsedDiskSize(), 2);
     }
 
     Y_UNIT_TEST(ReportsChildComputationFailure)

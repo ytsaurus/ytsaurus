@@ -37,6 +37,8 @@
 
 #include <library/cpp/testing/common/network.h>
 
+#include <util/folder/tempdir.h>
+
 #include <util/generic/map.h>
 #include <util/system/type_name.h>
 
@@ -1637,7 +1639,8 @@ class TResourceServiceTest
     : public ::testing::Test
 {
 protected:
-    ::NTesting::TPortHolder Port_;
+    TTempDir SocketDirectory_;
+    const std::string SocketPath_ = (SocketDirectory_.Path() / "rpc.sock").GetPath();
     ::NTesting::TPortHolder MonitoringPort_;
     NProfiling::TSolomonRegistryPtr Registry_ = New<NProfiling::TSolomonRegistry>();
     NProfiling::TGauge CollectionBarrier_;
@@ -1655,11 +1658,10 @@ protected:
 
     void SetUp() override
     {
-        Port_ = ::NTesting::GetFreePort();
         MonitoringPort_ = ::NTesting::GetFreePort();
 
         auto config = New<NCompanion::TCompanionExecutionConfig>();
-        config->Port = Port_;
+        config->UnixDomainSocketPath = SocketPath_;
         config->MonitoringPort = MonitoringPort_;
         config->Monitoring->GridStep = TDuration::Seconds(1);
 
@@ -1673,9 +1675,7 @@ protected:
 
         Server_ = New<TCompanionServer>(config, pipeline, Registry_);
         Server_->Start();
-        Proxy_.emplace(NCompanion::CreateCompanionProxy(
-            Format("localhost:%v", static_cast<int>(Port_)),
-            NCompanion::ECompanionTransport::YTRpc));
+        Proxy_.emplace(NCompanion::CreateUnixSocketCompanionProxy(SocketPath_));
 
         THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>> streamSpecMap;
         for (const auto& [streamId, specId, schema] : {

@@ -33,6 +33,7 @@ target_link_libraries(library-cpp-distributed_throttler PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
+  library-cpp-int128
   library-cpp-common
   cpp-distributed_throttler-proto
   library-cpp-misc
@@ -40,6 +41,11 @@ target_link_libraries(library-cpp-distributed_throttler PUBLIC
 )
 
 target_sources(library-cpp-distributed_throttler PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/distributed_throttler/adaptive/admission_pool.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/distributed_throttler/adaptive/class_limits.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/distributed_throttler/adaptive/client.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/distributed_throttler/adaptive/controller.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/distributed_throttler/adaptive/worker.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/distributed_throttler/config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/distributed_throttler/factory.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/distributed_throttler/local_throttler.cpp

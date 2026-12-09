@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace NYT::NFlow {
 
@@ -309,6 +310,14 @@ void TTimerSpec::Register(TRegistrar registrar)
         .Default(true);
     registrar.Parameter("swift", &TThis::Swift)
         .Default(false);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TKeyVisitorTimeFilterSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("match_mode", &TThis::MatchMode)
+        .Default(EKeyVisitorMatchMode::All);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1275,12 +1284,36 @@ void TDynamicThrottlerClassSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TAdaptiveThrottlerConfig::Register(TRegistrar registrar)
+{
+    registrar.Parameter("acceptable_lag", &TThis::AcceptableLag)
+        .Default(TDuration::Minutes(2))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("doubling_boost", &TThis::DoublingBoost)
+        .Default(0.3)
+        .InRange(0.0, 1.0);
+    registrar.Parameter("heartbeat_period", &TThis::HeartbeatPeriod)
+        .Default(TDuration::Seconds(10))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("rate_lease_timeout", &TThis::RateLeaseTimeout)
+        .Default(TDuration::Seconds(30))
+        .GreaterThan(TDuration::Zero());
+    registrar.Parameter("local_bucket_period", &TThis::LocalBucketPeriod)
+        .Default(TDuration::MilliSeconds(100))
+        .GreaterThan(TDuration::Zero());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TDynamicThrottlerSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("mode", &TThis::Mode)
         .Default(EThrottlerMode::Prefetching);
+    registrar.Parameter("adaptive", &TThis::Adaptive)
+        .DefaultNew();
     registrar.Parameter("limit", &TThis::Limit)
-        .Default();
+        .Default()
+        .InRange(0.0, std::numeric_limits<double>::max());
     registrar.Parameter("period", &TThis::Period)
         .Default(TDuration::Seconds(10))
         .GreaterThanOrEqual(TDuration::MilliSeconds(1));
@@ -1329,6 +1362,14 @@ void TDynamicThrottlerSpec::Register(TRegistrar registrar)
                 "use_class_weights_as_limit",
                 "classes");
         }
+        if (spec->Mode == EThrottlerMode::Adaptive) {
+            auto limit = spec->GetEffectiveLimit();
+            THROW_ERROR_EXCEPTION_IF(!limit, "Adaptive throttler requires a limit or use_class_weights_as_limit");
+
+            // GetAvailable returns the worker bucket's credit in signed quota units.
+            const auto capacity = *limit * spec->Adaptive->LocalBucketPeriod.SecondsFloat();
+            THROW_ERROR_EXCEPTION_IF(capacity >= std::ldexp(1.0, 63), "Adaptive throttler bucket capacity must fit in a signed 64-bit quota amount");
+        }
     });
 }
 
@@ -1361,8 +1402,10 @@ NConcurrency::TPrefetchingThrottlerConfigPtr TDynamicThrottlerSpec::BuildPrefetc
     if (auto limit = GetEffectiveLimit()) {
         // The limit is already a per-second rate, and |Period| is only the leaky
         // bucket's refill granularity, so it must not divide the rate here.
-        auto maxPrefetch = static_cast<i64>(std::ceil(*limit * RequestPeriod.SecondsFloat()));
-        config->MaxPrefetchAmount = std::max<i64>(maxPrefetch, 1);
+        auto maxPrefetch = std::ceil(*limit * RequestPeriod.SecondsFloat());
+        config->MaxPrefetchAmount = maxPrefetch >= static_cast<double>(std::numeric_limits<i64>::max())
+            ? std::numeric_limits<i64>::max()
+            : std::max<i64>(static_cast<i64>(maxPrefetch), 1);
     } else {
         // Unlimited: no meaningful upper bound; pick a large batch so the
         // prefetcher does not call into the server for every unit.

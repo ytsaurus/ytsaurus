@@ -3188,11 +3188,11 @@ private:
         auto* mutationContext = GetCurrentMutationContext();
 
         // COMPAT(danilalexeev): Match the zero timestamps loaded from legacy snapshots.
-        constexpr TReign TabletReignRemoveHiveLogicalTime = 101607;
-        constexpr TReign ChaosReignRemoveHiveLogicalTime = 300509;
+        constexpr TReign TabletReignFixCommitCausalTimeRecovery = 101610;
+        constexpr TReign ChaosReignFixCommitCausalTimeRecovery = 300510;
         auto reign = mutationContext->Request().Reign;
-        if ((IsTabletReign(reign) && reign < TabletReignRemoveHiveLogicalTime) ||
-            (IsChaosReign(reign) && reign < ChaosReignRemoveHiveLogicalTime))
+        if ((IsTabletReign(reign) && reign < TabletReignFixCommitCausalTimeRecovery) ||
+            (IsChaosReign(reign) && reign < ChaosReignFixCommitCausalTimeRecovery))
         {
             return TCausalTime(0);
         }
@@ -3407,7 +3407,14 @@ private:
 
     int GetCurrentSnapshotVersion() override
     {
-        return GetCurrentReign();
+        auto reign = GetCurrentReign();
+        // This migration only changes tablet and chaos cells. Keep master snapshots readable by older masters.
+        if (TypeFromId(SelfCellId_) == EObjectType::MasterCell &&
+            reign == static_cast<int>(ETransactionSupervisorReign::FixCommitCausalTimeRecovery))
+        {
+            return static_cast<int>(ETransactionSupervisorReign::CausalTimestamps);
+        }
+        return reign;
     }
 
 
@@ -3489,10 +3496,19 @@ private:
     void LoadValues(TLoadContext& context)
     {
         PersistentCommitMap_.LoadValues(context);
+
+        // COMPAT(danilalexeev): Reign 23 persisted causal times before cell mutations had a matching reign.
+        auto reign = static_cast<ETransactionSupervisorReign>(context.GetVersion());
+        if (reign == ETransactionSupervisorReign::CausalTimestamps && TypeFromId(SelfCellId_) != EObjectType::MasterCell) {
+            for (auto [transactionId, commit] : PersistentCommitMap_) {
+                commit->SetCausalTime(TCausalTime(0));
+            }
+        }
+
         Load(context, Decommissioned_);
 
         // COMPAT(h0pless): Remove after 26.2.
-        if (static_cast<ETransactionSupervisorReign>(context.GetVersion()) < ETransactionSupervisorReign::StrongOrderingTags) {
+        if (reign < ETransactionSupervisorReign::StrongOrderingTags) {
             i64 nextStronglyOrderedTransactionSequenceNumber;
             std::map<TTimestamp, int> preparedTransactionsTimestamps;
             std::set<i64> uncommittedTransactionSequenceNumbers;

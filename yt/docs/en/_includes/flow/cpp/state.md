@@ -316,6 +316,7 @@ You bind the joiner to a visit stream by listing its name in the `external_names
 Requirements for the source table:
 
 - It must be static; the system rejects a dynamic table when reading the schema.
+- Keep the source table and the rows at its path unchanged throughout each pass. The joiner resumes a partially read group at its physical row position.
 - It must be sorted so that the prefix of its key columns matches the `group_by_schema` of the `Computation` by name and type. The table can reside on another cluster (`<cluster=...>` in the rich path).
 
 {% note warning %}

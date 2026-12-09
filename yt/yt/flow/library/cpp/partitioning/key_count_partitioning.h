@@ -24,8 +24,6 @@ struct TKeyCountPartitioningState
 
 DEFINE_REFCOUNTED_TYPE(TKeyCountPartitioningState);
 
-i64 CountExecutableKeyCountOwners(const TFlowViewPtr& flowView, const TComputationId& computationId);
-
 void IngestObservedKeys(
     const TKeyCountPartitioningStatePtr& state,
     const THashMap<TKey, TInstant>& keys);

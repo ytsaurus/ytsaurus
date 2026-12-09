@@ -706,6 +706,24 @@ DEFINE_REFCOUNTED_TYPE(TCypressObjectRepositoryConfig)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TBrokerReaderConfig
+    : public NYTree::TYsonStruct
+{
+    TDuration MetadataRequestTimeout;
+    TDuration PollTimeout;
+    int PollRetryCount;
+    TDuration PollRetryBackoff;
+    i64 MaxPollBatchSize;
+
+    REGISTER_YSON_STRUCT(TBrokerReaderConfig);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TBrokerReaderConfig)
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TMaterializedViewsConfig
     : public NYTree::TYsonStruct
 {
@@ -907,6 +925,8 @@ struct TYtConfig
     TUserDefinedSqlObjectsStorageConfigPtr UserDefinedSqlObjectsStorage;
 
     TCypressObjectRepositoryConfigPtr CypressObjectRepository;
+
+    TBrokerReaderConfigPtr BrokerReader;
 
     TMaterializedViewsConfigPtr MaterializedViews;
 

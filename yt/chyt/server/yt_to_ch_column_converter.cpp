@@ -309,9 +309,8 @@ class TSimpleValueConverter
     : public IConverter
 {
 public:
-    TSimpleValueConverter(TComplexTypeFieldDescriptor descriptor, DB::DataTypePtr dataType)
-        : Descriptor_(std::move(descriptor))
-        , DataType_(std::move(dataType))
+    explicit TSimpleValueConverter(DB::DataTypePtr dataType)
+        : DataType_(std::move(dataType))
     { }
 
     void InitColumn() override
@@ -324,58 +323,24 @@ public:
     {
         auto ysonItem = cursor->GetCurrent();
 
-        if constexpr (
-            LogicalType == ESimpleLogicalValueType::Int8 ||
-            LogicalType == ESimpleLogicalValueType::Int16 ||
-            LogicalType == ESimpleLogicalValueType::Int32 ||
-            LogicalType == ESimpleLogicalValueType::Int64 ||
-            LogicalType == ESimpleLogicalValueType::Interval ||
-            LogicalType == ESimpleLogicalValueType::Interval64 ||
-            LogicalType == ESimpleLogicalValueType::Date32)
-        {
+        if constexpr (IsSignedIntegerType) {
             Data_->insertValue(ysonItem.UncheckedAsInt64());
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::Timestamp)
-        {
+        } else if constexpr (LogicalType == ESimpleLogicalValueType::Timestamp) {
             ui64 ytValue = ysonItem.UncheckedAsUint64();
             Data_->insertValue(static_cast<i64>(ytValue));
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::Datetime64 ||
-            LogicalType == ESimpleLogicalValueType::Timestamp64)
-        {
-            Data_->insertValue(ysonItem.UncheckedAsInt64());
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::Uint8 ||
-            LogicalType == ESimpleLogicalValueType::Uint16 ||
-            LogicalType == ESimpleLogicalValueType::Uint32 ||
-            LogicalType == ESimpleLogicalValueType::Uint64 ||
-            LogicalType == ESimpleLogicalValueType::Date ||
-            LogicalType == ESimpleLogicalValueType::Datetime)
-        {
+        } else if constexpr (IsUnsignedIntegerType) {
             Data_->insertValue(ysonItem.UncheckedAsUint64());
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::Float ||
-            LogicalType == ESimpleLogicalValueType::Double)
-        {
+        } else if constexpr (IsFloatingPointType) {
             Data_->insertValue(ysonItem.UncheckedAsDouble());
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Boolean) {
             Data_->insertValue(ysonItem.UncheckedAsBoolean());
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::String ||
-            LogicalType == ESimpleLogicalValueType::Utf8 ||
-            LogicalType == ESimpleLogicalValueType::Json)
-        {
+        } else if constexpr (IsStringType) {
             auto data = ysonItem.UncheckedAsString();
             Data_->insertData(data.data(), data.size());
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
             YT_VERIFY(ysonItem.GetType() == EYsonItemType::EntityValue);
             Data_->insertDefault();
-        } else if constexpr (LogicalType == ESimpleLogicalValueType::TzDate ||
-            LogicalType == ESimpleLogicalValueType::TzDatetime ||
-            LogicalType == ESimpleLogicalValueType::TzTimestamp ||
-            LogicalType == ESimpleLogicalValueType::TzDate32 ||
-            LogicalType == ESimpleLogicalValueType::TzDatetime64 ||
-            LogicalType == ESimpleLogicalValueType::TzTimestamp64) {
+        } else if constexpr (IsTzType(LogicalType)) {
             Data_->insertValue(GetTimestampFromTzString<LogicalType>(ysonItem.UncheckedAsString()));
         } else {
             YT_ABORT();
@@ -392,54 +357,22 @@ public:
                 constexpr auto physicalType = GetPhysicalType(LogicalType);
                 YT_VERIFY(value.Type == physicalType);
 
-                if constexpr (
-                    LogicalType == ESimpleLogicalValueType::Int8 ||
-                    LogicalType == ESimpleLogicalValueType::Int16 ||
-                    LogicalType == ESimpleLogicalValueType::Int32 ||
-                    LogicalType == ESimpleLogicalValueType::Int64 ||
-                    LogicalType == ESimpleLogicalValueType::Interval ||
-                    LogicalType == ESimpleLogicalValueType::Interval64 ||
-                    LogicalType == ESimpleLogicalValueType::Date32)
-                {
+                if constexpr (IsSignedIntegerType) {
                     Data_->insertValue(value.Data.Int64);
                 } else if constexpr (LogicalType == ESimpleLogicalValueType::Timestamp) {
                     ui64 ytValue = value.Data.Uint64;
                     Data_->insertValue(static_cast<i64>(ytValue));
-                } else if constexpr (
-                    LogicalType == ESimpleLogicalValueType::Datetime64 ||
-                    LogicalType == ESimpleLogicalValueType::Timestamp64)
-                {
-                    Data_->insertValue(value.Data.Int64);
-                } else if constexpr (
-                    LogicalType == ESimpleLogicalValueType::Uint8 ||
-                    LogicalType == ESimpleLogicalValueType::Uint16 ||
-                    LogicalType == ESimpleLogicalValueType::Uint32 ||
-                    LogicalType == ESimpleLogicalValueType::Uint64 ||
-                    LogicalType == ESimpleLogicalValueType::Date ||
-                    LogicalType == ESimpleLogicalValueType::Datetime)
-                {
+                } else if constexpr (IsUnsignedIntegerType) {
                     Data_->insertValue(value.Data.Uint64);
-                } else if constexpr (
-                    LogicalType == ESimpleLogicalValueType::Float ||
-                    LogicalType == ESimpleLogicalValueType::Double)
-                {
+                } else if constexpr (IsFloatingPointType) {
                     Data_->insertValue(value.Data.Double);
                 } else if constexpr (LogicalType == ESimpleLogicalValueType::Boolean) {
                     Data_->insertValue(value.Data.Boolean);
-                } else if constexpr (
-                    LogicalType == ESimpleLogicalValueType::String ||
-                    LogicalType == ESimpleLogicalValueType::Utf8 ||
-                    LogicalType == ESimpleLogicalValueType::Json)
-                {
+                } else if constexpr (IsStringType) {
                     Data_->insertData(value.Data.String, value.Length);
                 } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
                     Data_->insertDefault();
-                } else if constexpr (LogicalType == ESimpleLogicalValueType::TzDate ||
-                    LogicalType == ESimpleLogicalValueType::TzDatetime ||
-                    LogicalType == ESimpleLogicalValueType::TzTimestamp ||
-                    LogicalType == ESimpleLogicalValueType::TzDate32 ||
-                    LogicalType == ESimpleLogicalValueType::TzDatetime64 ||
-                    LogicalType == ESimpleLogicalValueType::TzTimestamp64) {
+                } else if constexpr (IsTzType(LogicalType)) {
                     Data_->insertValue(GetTimestampFromTzString<LogicalType>(std::string_view(value.Data.String, value.Length)));
                 } else {
                     YT_ABORT();
@@ -450,24 +383,7 @@ public:
 
     void ConsumeYtColumn(const IUnversionedColumnarRowBatch::TColumn& column, TRange<DB::UInt8> filterHint) override
     {
-        if constexpr (
-            LogicalType == ESimpleLogicalValueType::Int8 ||
-            LogicalType == ESimpleLogicalValueType::Int16 ||
-            LogicalType == ESimpleLogicalValueType::Int32 ||
-            LogicalType == ESimpleLogicalValueType::Int64 ||
-            LogicalType == ESimpleLogicalValueType::Interval ||
-            LogicalType == ESimpleLogicalValueType::Interval64 ||
-            LogicalType == ESimpleLogicalValueType::Uint8 ||
-            LogicalType == ESimpleLogicalValueType::Uint16 ||
-            LogicalType == ESimpleLogicalValueType::Uint32 ||
-            LogicalType == ESimpleLogicalValueType::Uint64 ||
-            LogicalType == ESimpleLogicalValueType::Date ||
-            LogicalType == ESimpleLogicalValueType::Date32 ||
-            LogicalType == ESimpleLogicalValueType::Datetime ||
-            LogicalType == ESimpleLogicalValueType::Datetime64 ||
-            LogicalType == ESimpleLogicalValueType::Timestamp ||
-            LogicalType == ESimpleLogicalValueType::Timestamp64)
-        {
+        if constexpr (IsSignedIntegerType || IsUnsignedIntegerType) {
             ReplaceColumnTypeChecked(Column_, ConvertIntegerYTColumnToCHColumn(column, LogicalType));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Float) {
             ReplaceColumnTypeChecked(Column_, ConvertFloatYTColumnToCHColumn(column));
@@ -475,21 +391,11 @@ public:
             ReplaceColumnTypeChecked(Column_, ConvertDoubleYTColumnToCHColumn(column));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Boolean) {
             ReplaceColumnTypeChecked(Column_, ConvertBooleanYTColumnToCHColumn(column));
-        } else if constexpr (
-            LogicalType == ESimpleLogicalValueType::String ||
-            LogicalType == ESimpleLogicalValueType::Utf8 ||
-            LogicalType == ESimpleLogicalValueType::Json)
-        {
+        } else if constexpr (IsStringType) {
             ReplaceColumnTypeChecked<DB::MutableColumnPtr>(Column_, ConvertStringLikeYTColumnToCHColumn(column, filterHint));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
             // AssumeNothingColumn()->insertDefault(column);
-        } else if constexpr (LogicalType == ESimpleLogicalValueType::TzDate ||
-            LogicalType == ESimpleLogicalValueType::TzDatetime ||
-            LogicalType == ESimpleLogicalValueType::TzTimestamp ||
-            LogicalType == ESimpleLogicalValueType::TzDate32 ||
-            LogicalType == ESimpleLogicalValueType::TzDatetime64 ||
-            LogicalType == ESimpleLogicalValueType::TzTimestamp64)
-        {
+        } else if constexpr (IsTzType(LogicalType)) {
             ReplaceColumnTypeChecked(Column_, ConvertTzYTColumnToCHColumn(column, filterHint, LogicalType));
         } else {
             YT_ABORT();
@@ -514,16 +420,38 @@ public:
     }
 
 private:
-    TComplexTypeFieldDescriptor Descriptor_;
+    static constexpr bool IsSignedIntegerType =
+        LogicalType == ESimpleLogicalValueType::Int8 ||
+        LogicalType == ESimpleLogicalValueType::Int16 ||
+        LogicalType == ESimpleLogicalValueType::Int32 ||
+        LogicalType == ESimpleLogicalValueType::Int64 ||
+        LogicalType == ESimpleLogicalValueType::Date32 ||
+        LogicalType == ESimpleLogicalValueType::Datetime64 ||
+        LogicalType == ESimpleLogicalValueType::Timestamp64 ||
+        LogicalType == ESimpleLogicalValueType::Interval ||
+        LogicalType == ESimpleLogicalValueType::Interval64;
+
+    static constexpr bool IsUnsignedIntegerType =
+        LogicalType == ESimpleLogicalValueType::Uint8 ||
+        LogicalType == ESimpleLogicalValueType::Uint16 ||
+        LogicalType == ESimpleLogicalValueType::Uint32 ||
+        LogicalType == ESimpleLogicalValueType::Uint64 ||
+        LogicalType == ESimpleLogicalValueType::Date ||
+        LogicalType == ESimpleLogicalValueType::Datetime ||
+        LogicalType == ESimpleLogicalValueType::Timestamp;
+
+    static constexpr bool IsFloatingPointType =
+        LogicalType == ESimpleLogicalValueType::Float ||
+        LogicalType == ESimpleLogicalValueType::Double;
+
+    static constexpr bool IsStringType =
+        LogicalType == ESimpleLogicalValueType::String ||
+        LogicalType == ESimpleLogicalValueType::Utf8 ||
+        LogicalType == ESimpleLogicalValueType::Json;
+
     DB::DataTypePtr DataType_;
     DB::IColumn::MutablePtr Column_;
     TColumn* Data_;
-
-    void SetColumnChecked(DB::IColumn::MutablePtr column)
-    {
-        YT_VERIFY(Column_->structureEquals(*column));
-        Column_.swap(column);
-    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1402,7 +1330,6 @@ private:
             #define CASE(caseValueType, TColumn, dataType)                                       \
                 case ESimpleLogicalValueType::caseValueType:                                                                        \
                     converter = std::make_unique<TSimpleValueConverter<ESimpleLogicalValueType::caseValueType, TColumn>>( \
-                        descriptor,                                                                        \
                         dataType);                                                                         \
                     break;
 
@@ -1461,7 +1388,7 @@ private:
             case ESimpleLogicalValueType::Json: {
                 ValidateReadOnly(descriptor);
                 converter = std::make_unique<TSimpleValueConverter<ESimpleLogicalValueType::Json, DB::ColumnString>>(
-                    descriptor, std::make_shared<DB::DataTypeString>());
+                    std::make_shared<DB::DataTypeString>());
                 break;
             }
 

@@ -701,7 +701,8 @@ class TestLookup(TestSortedDynamicTablesBase):
         wait(lambda: request_counter.get_delta() > 0)
 
     @authors("akozhikhov")
-    def test_lookup_row_count_sensors(self):
+    @pytest.mark.parametrize("query_type", ["lookup", "select"])
+    def test_lookup_row_count_sensors(self, query_type):
         table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         self._create_simple_table(table_path)
@@ -709,19 +710,15 @@ class TestLookup(TestSortedDynamicTablesBase):
 
         row_count_sensor = self._init_tablet_sensor(
             table_path,
-            "lookup/row_count",
+            f"{query_type}/row_count",
             fixed_tags={"table_path": table_path})
         missing_row_count_sensor = self._init_tablet_sensor(
             table_path,
-            "lookup/missing_row_count",
+            f"{query_type}/missing_row_count",
             fixed_tags={"table_path": table_path})
         unmerged_row_count_sensor = self._init_tablet_sensor(
             table_path,
-            "lookup/unmerged_row_count",
-            fixed_tags={"table_path": table_path})
-        unmerged_missing_row_count_sensor = self._init_tablet_sensor(
-            table_path,
-            "lookup/unmerged_missing_row_count",
+            f"{query_type}/unmerged_row_count",
             fixed_tags={"table_path": table_path})
 
         insert_rows(table_path, [{"key": 0, "value": "0"}, {"key": 2, "value": "2"}])
@@ -729,13 +726,27 @@ class TestLookup(TestSortedDynamicTablesBase):
 
         insert_rows(table_path, [{"key": 1, "value": "1"}, {"key": 2, "value": "22"}])
 
-        assert lookup_rows(table_path, [{"key": 0}, {"key": 1}, {"key": 2}, {"key": 3}]) == \
-            [{"key": 0, "value": "0"}, {"key": 1, "value": "1"}, {"key": 2, "value": "22"}]
+        if query_type == "lookup":
+            rows = lookup_rows(table_path, [{"key": 0}, {"key": 1}, {"key": 2}, {"key": 3}])
+        else:
+            rows = select_rows(f"* from [{table_path}] where key in (0, 1, 2, 3)")
+        assert_items_equal(rows, [
+            {"key": 0, "value": "0"},
+            {"key": 1, "value": "1"},
+            {"key": 2, "value": "22"}
+        ])
 
         wait(lambda: row_count_sensor.get_delta() == 3)
         wait(lambda: missing_row_count_sensor.get_delta() == 1)
         wait(lambda: unmerged_row_count_sensor.get_delta() == 4)
-        wait(lambda: unmerged_missing_row_count_sensor.get_delta() == 4)
+
+        profiling = self._get_table_profiling(table_path)
+        wait(lambda: profiling.get_counter(f"{query_type}/unmerged_data_weight") == 101)
+        if query_type == "lookup":
+            for store_type, data_weight in [("dynamic", 51), ("chunk", 50)]:
+                tags = {"store_type": store_type}
+                wait(lambda: profiling.get_counter("lookup/unmerged_row_count", tags) == 2)
+                wait(lambda: profiling.get_counter("lookup/unmerged_data_weight", tags) == data_weight)
 
     @authors("akozhikhov")
     def test_lookup_overflow(self):

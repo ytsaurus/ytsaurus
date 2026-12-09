@@ -6,6 +6,8 @@
 
 namespace NYql::NDq {
 
-TDqTaskPreprocessorFactory CreateYtDqTaskPreprocessorFactory(bool ytEmulationMode, NKikimr::NMiniKQL::IFunctionRegistry::TPtr funcRegistry);
+TDqTaskPreprocessorFactory CreateYtDqTaskPreprocessorFactory(
+    bool ytEmulationMode,
+    NKikimr::NMiniKQL::IFunctionRegistry::TPtr funcRegistry);
 
 } // namespace NYql::NDq

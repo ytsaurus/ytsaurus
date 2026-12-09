@@ -57,7 +57,11 @@ DEFINE_REFCOUNTED_TYPE(TCompanionConfig);
 struct TCompanionExecutionConfig
     : public TCompanionConfig
 {
-    ECompanionTransport Transport;
+    ECompanionTransport Transport = ECompanionTransport::Grpc;
+    //! Filesystem socket selected by the worker for YT RPC.
+    std::optional<std::string> UnixDomainSocketPath;
+    //! PID of the worker that spawned the C++ companion.
+    std::optional<int> WorkerPid;
     std::string ClusterUrl;
     NYPath::TYPath PipelinePath;
     TCompanionMonitoringConfigPtr Monitoring;

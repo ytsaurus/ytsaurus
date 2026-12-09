@@ -1963,7 +1963,7 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
             bounds.Empty = streamState == EStreamState::Completed;
             bounds.Suspended = streamState == EStreamState::Drained;
         }
-        batch[*GetOrCrash(layout->Partitions, partitionId)->CurrentJobId].Points.push_back(std::move(point));
+        batch[*GetOrCrash(layout->Partitions, partitionId)->CurrentJobId].push_back(std::move(point));
     };
     auto publish = [&] {
         JobManager->AggregateTraverseData(FlowView, batch);
@@ -2020,10 +2020,11 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
     waiting.back() = CloneYsonStruct(waiting.back());
     waiting.back()->CommitTimestamp = timestamp(107, 17);
     // The current heartbeat identifies a commit whose delta is missing. The old event
-    // witness still bounds the child, but cannot authorize GC or termination.
+    // witness still bounds the child and covers its epoch for drain. GC waits for confirmation.
     EXPECT_EQ(publish()->GetEventWatermark("result"), TSystemTimestamp(65));
     const auto& incomplete = GetOrCrash(FlowView->State->Progress->Streams, TStreamId("stream"));
-    EXPECT_EQ(incomplete->Progress->Epoch, -1);
+    EXPECT_EQ(incomplete->Time, timestamp(100, 17));
+    EXPECT_EQ(incomplete->Progress->Epoch, epoch);
     EXPECT_EQ(incomplete->Progress->State, EStreamState::Active);
 
     // An older event witness remains admissible after a missing intermediate delta.
@@ -2058,6 +2059,18 @@ TEST_F(TInputSystemWatermarkTest, PublishesCommitPointsWithIndependentPartitionT
     EXPECT_EQ(FlowView->State->Progress->InputSystemWatermark, TSystemTimestamp(40));
     add("producer", 0, 111, 101, EStreamState::Completed);
     publish();
+    EXPECT_EQ(FlowView->State->Progress->InputSystemWatermark, TSystemTimestamp(110));
+
+    // On a persistence retry the same owner reports another empty commit in the same epoch.
+    auto retryView = FlowView->CopyPtr();
+    retryView->State = FlowView->State->Clone();
+    retryView->State->StartMutation();
+    JobManager->AggregateTraverseData(retryView, {});
+    auto& fresh = GetOrCrash(FlowView->Feedback->PartitionJobStatuses, firstProducer)->CurrentJobStatus;
+    fresh = CloneYsonStruct(fresh);
+    fresh->InflightHistory.back()->CommitTimestamp = timestamp(112, 17);
+    publish();
+    EXPECT_EQ(GetOrCrash(FlowView->State->Progress->Streams, TStreamId("result"))->Progress->State, EStreamState::Drained);
     EXPECT_EQ(FlowView->State->Progress->InputSystemWatermark, TSystemTimestamp(110));
 
     const auto& completed = GetOrCrash(partitions, TComputationId("producer")).front();
@@ -2147,7 +2160,7 @@ protected:
             for (const auto& stream : extended->AllStreamIds) {
                 point->Bounds[stream].MinEventTimestamp = TSystemTimestamp(second);
             }
-            Batch_[job].Points.push_back(std::move(point));
+            Batch_[job].push_back(std::move(point));
         }
     }
 
@@ -2179,16 +2192,15 @@ TEST(TPendingInflightPointsTest, KeepsOldestPrefixAndNewestCommitAcrossOverlappi
     TPendingInflightPoints pending;
     AppendPendingInflightPoints(&pending, {heartbeat[0], heartbeat[1]});
     AppendPendingInflightPoints(&pending, {heartbeat[0], heartbeat[1], heartbeat[2]});
-    ASSERT_THAT(pending.Points, ::testing::ElementsAre(heartbeat[0], heartbeat[1], heartbeat[2]));
+    ASSERT_THAT(pending, ::testing::ElementsAre(heartbeat[0], heartbeat[1], heartbeat[2]));
     AppendPendingInflightPoints(&pending, heartbeat);
     AppendPendingInflightPoints(&pending, heartbeat);
-    ASSERT_EQ(std::ssize(pending.Points), MaxPendingInflightPointsPerJob);
-    EXPECT_TRUE(std::equal(pending.Points.begin(), std::prev(pending.Points.end()), heartbeat.begin()));
-    EXPECT_EQ(pending.Points.back(), heartbeat.back());
-    EXPECT_EQ(pending.FirstSkippedTimestamp, heartbeat[MaxPendingInflightPointsPerJob - 1]->CommitTimestamp);
+    ASSERT_EQ(std::ssize(pending), MaxPendingInflightPointsPerJob);
+    EXPECT_TRUE(std::equal(pending.begin(), std::prev(pending.end()), heartbeat.begin()));
+    EXPECT_EQ(pending.back(), heartbeat.back());
 }
 
-TEST(TPendingInflightPointsTest, MultipleMissingHeartbeatsKeepThePrefixAndNewestCommit)
+TEST(TPendingInflightPointsTest, AcceptsNonoverlappingHeartbeats)
 {
     TPendingInflightPoints pending;
     auto append = [&] (std::initializer_list<ui64> timestamps) {
@@ -2204,19 +2216,18 @@ TEST(TPendingInflightPointsTest, MultipleMissingHeartbeatsKeepThePrefixAndNewest
     append({10, 11});
     append({});
     append({12});
-    EXPECT_EQ(pending.FirstSkippedTimestamp, NTransactionClient::MaxTimestamp);
     append({15, 16});
     append({15, 16});
     append({16, 17});
     append({21, 22});
-    EXPECT_EQ(pending.FirstReportedCommitTimestamp, NTransactionClient::TTimestamp(10));
-    EXPECT_EQ(pending.FirstSkippedTimestamp, NTransactionClient::TTimestamp(13));
-    ASSERT_EQ(pending.Points.size(), 4u);
-    EXPECT_EQ(pending.Points[2]->CommitTimestamp, NTransactionClient::TTimestamp(12));
-    EXPECT_EQ(pending.Points.back()->CommitTimestamp, NTransactionClient::TTimestamp(22));
+    std::vector<ui64> received;
+    for (const auto& point : pending) {
+        received.push_back(point->CommitTimestamp.Underlying());
+    }
+    EXPECT_THAT(received, ::testing::ElementsAre(10, 11, 12, 15, 16, 17, 21, 22));
 }
 
-TEST_F(TInputSystemWatermarkTest, PendingOverflowEndsTheHistoricalIdleFloorAtTheFirstSkippedCommit)
+TEST_F(TInputSystemWatermarkTest, UsesLastKnownSourcePointAcrossMissingCommits)
 {
     const TComputationId sourceId("source");
     const TComputationId earlyId("early");
@@ -2307,17 +2318,17 @@ TEST_F(TInputSystemWatermarkTest, PendingOverflowEndsTheHistoricalIdleFloorAtThe
     for (int attempt = 0; attempt < 2; ++attempt) {
         const auto raw = process(Newest + 1);
         EXPECT_EQ(event(raw, earlyId), TSystemTimestamp(100));
-        EXPECT_EQ(event(raw, lateId), ZeroSystemTimestamp);
+        EXPECT_EQ(event(raw, lateId), TSystemTimestamp(100));
         EXPECT_EQ(event(raw, sourceId), TSystemTimestamp(20));
     }
     tracker.Commit();
     batch.clear();
 
-    // The slow reader now reaches the compacted gap. The other reaches the retained commit.
+    // The slow reader still sees the last retained idle commit. The other reaches the retained commit.
     add(earlyId, Newest - 1);
     add(lateId, Newest);
     const auto compacted = process(Newest + 2);
-    EXPECT_EQ(event(compacted, earlyId), ZeroSystemTimestamp);
+    EXPECT_EQ(event(compacted, earlyId), TSystemTimestamp(100));
     EXPECT_EQ(event(compacted, lateId), TSystemTimestamp(20));
     tracker.Commit();
     batch.clear();
@@ -2339,7 +2350,7 @@ TEST_F(TInputSystemWatermarkTest, PendingOverflowEndsTheHistoricalIdleFloorAtThe
         add(lateId, idle);
         for (int attempt = 0; attempt < 2; ++attempt) {
             const auto result = process(idle + 7);
-            EXPECT_EQ(event(result, earlyId), ZeroSystemTimestamp);
+            EXPECT_EQ(event(result, earlyId), TSystemTimestamp(100));
             EXPECT_EQ(event(result, lateId), TSystemTimestamp(100));
             EXPECT_EQ(event(result, sourceId), TSystemTimestamp(20));
         }
@@ -2352,7 +2363,7 @@ TEST_F(TInputSystemWatermarkTest, PendingOverflowEndsTheHistoricalIdleFloorAtThe
     }
 }
 
-TEST_F(TWindowHistoryTest, IndexedCompactionPreservesPendingOverflowGaps)
+TEST_F(TWindowHistoryTest, IndexedCompactionUsesLastPointAcrossPendingOverflow)
 {
     constexpr int FirstSkipped = 2 * MaxPendingInflightPointsPerJob;
     constexpr int Newest = FirstSkipped + 4;
@@ -2360,15 +2371,152 @@ TEST_F(TWindowHistoryTest, IndexedCompactionPreservesPendingOverflowGaps)
         AddCommit("producer", second);
     }
     for (auto& [_, batch] : Batch_) {
-        auto heartbeat = std::move(batch.Points);
-        batch.Points.clear();
+        auto heartbeat = std::move(batch);
+        batch.clear();
         AppendPendingInflightPoints(&batch, heartbeat);
     }
     AddCommit("slow", FirstSkipped - 1);
     Process(Newest);
-    EXPECT_EQ(QueryProducerFromSlowSubscriber(FirstSkipped)->EventWatermark, ZeroSystemTimestamp);
-    EXPECT_EQ(QueryProducerFromSlowSubscriber(Newest - 1)->EventWatermark, ZeroSystemTimestamp);
+    EXPECT_EQ(QueryProducerFromSlowSubscriber(FirstSkipped)->EventWatermark, TSystemTimestamp(FirstSkipped - 2));
+    EXPECT_EQ(QueryProducerFromSlowSubscriber(Newest - 1)->EventWatermark, TSystemTimestamp(FirstSkipped - 2));
     EXPECT_EQ(QueryProducerFromSlowSubscriber(Newest)->EventWatermark, TSystemTimestamp(Newest));
+}
+
+TEST_F(TWindowHistoryTest, LateCommitUpdatesOpenCutsAndFutureAggregates)
+{
+    AddCommit("producer", 700);
+    AddCommit("consumer", 703);
+    AddCommit("slow", 707);
+    auto check = [&] (ui64 now, ui64 producer, ui64 later) {
+        const auto result = Process(now);
+        const auto watermark = [&] (TComputationId computationId, TStreamId stream) {
+            return GetOrCrash(GetOrCrash(result.Streams, computationId), stream)->Progress->EventWatermark;
+        };
+        EXPECT_EQ(watermark("producer", "stream"), TSystemTimestamp(producer));
+        EXPECT_EQ(watermark("consumer", "result"), TSystemTimestamp(700));
+        EXPECT_EQ(watermark("slow", "slow_result"), TSystemTimestamp(later));
+    };
+    check(708, 700, 700);
+    AddCommit("producer", 706);
+    check(709, 706, 706);
+    check(750, 706, 706);
+
+    // Cut 707 is now sealed. The late commit participates in subsequent aggregates.
+    AddCommit("producer", 707);
+    check(751, 707, 706);
+    AddCommit("slow", 752);
+    check(753, 707, 707);
+}
+
+TEST_F(TWindowHistoryTest, PublishesOldestOwnerEpochThroughJobManager)
+{
+    const auto& execution = FlowView->State->ExecutionSpec;
+    const auto epoch = execution->GetEpoch();
+    const TComputationId producer("producer");
+    for (const auto& [computation, _] : Jobs_) {
+        AddCommit(computation, 1);
+    }
+    auto producerEpoch = epoch;
+    for (const auto& [partitionId, partition] : execution->Layout->Partitions) {
+        const auto& report = GetOrCrash(Observations_[partition->ComputationId].JobReports, *partition->CurrentJobId);
+        report->JobId = *partition->CurrentJobId;
+        if (partition->ComputationId == producer) {
+            report->Epoch = --producerEpoch;
+        }
+        const auto point = report->GetLatestInflightPoint();
+        point->Epoch = report->Epoch;
+        point->CommitTimestamp = NTransactionClient::TTimestamp(1);
+        for (auto& [stream, bounds] : point->Bounds) {
+            bounds.Empty = true;
+            report->StreamReports[stream] = New<TStreamProgressReport>();
+        }
+        auto& feedback = FlowView->Feedback->PartitionJobStatuses[partitionId] = New<TPartitionJobStatus>();
+        feedback->CurrentJobId = partition->CurrentJobId;
+        feedback->CurrentJobStatus = report;
+        feedback->CurrentJobStatusUpdateTime = TInstant::Now();
+    }
+    JobManager->AggregateTraverseData(FlowView, Batch_);
+    const auto& progress = FlowView->State->Progress;
+    EXPECT_EQ(GetOrCrash(progress->Streams, TStreamId("result"))->Progress->Epoch, epoch - 2);
+    EXPECT_EQ(progress->UnitedStream->Progress->Epoch, epoch - 2);
+    EXPECT_FALSE(JobManager->CheckPipelineStopped(FlowView));
+}
+
+TEST_F(TWindowHistoryTest, DrainWaitsForCurrentEpochAlongTheParentChain)
+{
+    const auto epoch = FlowView->State->ExecutionSpec->GetEpoch();
+    const auto streamState = [&] (ui64 now) {
+        const auto result = Process(now);
+        return GetOrCrash(GetOrCrash(result.Streams, TComputationId("consumer")), TStreamId("result"))->Progress;
+    };
+    auto addEmptyCommit = [&] (TComputationId computation, ui64 second) {
+        AddCommit(computation, second);
+        for (const auto& job : GetOrCrash(Jobs_, computation)) {
+            for (auto& [_, bounds] : Batch_[job].back()->Bounds) {
+                bounds.Empty = true;
+            }
+        }
+    };
+    addEmptyCommit("consumer", 707);
+    EXPECT_EQ(streamState(707)->Epoch, -1);
+    addEmptyCommit("slow", 703);
+    addEmptyCommit("producer", 700);
+    const auto& job = GetOrCrash(Jobs_, TComputationId("producer")).front();
+    Batch_[job].back()->Epoch = epoch - 1;
+    const auto waiting = streamState(710);
+    EXPECT_EQ(waiting->Epoch, epoch - 1);
+    EXPECT_EQ(waiting->State, EStreamState::Active);
+
+    addEmptyCommit("producer", 706);
+    // The report is newer than the points that cover the parent's cut.
+    auto& report = Observations_[TComputationId("producer")].JobReports[job];
+    auto later = CloneYsonStruct(report->InflightHistory.back());
+    later->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(708);
+    report->InflightHistory = {later};
+    const auto covered = streamState(711);
+    EXPECT_EQ(covered->Epoch, epoch);
+    EXPECT_EQ(covered->State, EStreamState::Completed);
+
+    // The parent has advanced but the slow subscriber still reads the archived cut at 703.
+    const auto result = Process(750);
+    const auto& slow = GetOrCrash(GetOrCrash(result.Streams, TComputationId("slow")), TStreamId("slow_result"));
+    EXPECT_EQ(slow->Progress->Epoch, epoch - 1);
+    addEmptyCommit("slow", 708);
+    const auto advanced = Process(751);
+    EXPECT_EQ(GetOrCrash(GetOrCrash(advanced.Streams, TComputationId("slow")), TStreamId("slow_result"))->Progress->Epoch, epoch);
+}
+
+TEST_F(TWindowHistoryTest, RequiresCurrentWatermarkOnEveryParent)
+{
+    const auto& execution = FlowView->State->ExecutionSpec;
+    auto spec = CloneYsonStruct(execution->PipelineSpec->GetValue());
+    auto& slow = GetOrCrash(spec->Computations, TComputationId("slow"));
+    slow->InputStreamIds = {"result"};
+    slow->StreamsDependency["slow_result"] = {"result"};
+    auto extended = BuildExtendedPipelineSpec(spec);
+    execution->PipelineSpec->TrySetValue(spec, TestVersionProvider());
+    execution->ExtendedPipelineSpec->TrySetValue(extended, TestVersionProvider());
+    Tracker_.emplace(*spec, *extended);
+
+    AddCommit("consumer", 1);
+    AddCommit("slow", 1);
+    for (int second = 1; second <= HistoryLength; ++second) {
+        AddCommit("producer", second);
+        Observations_[TComputationId("producer")].FutureBounds[TStreamId("stream")].MinEventTimestamp =
+            TSystemTimestamp(second % 2 == 0 ? second : 1);
+        Process(second);
+    }
+
+    bool sawOldParent = false;
+    for (int second = 2; second <= HistoryLength; ++second) {
+        AddCommit("consumer", second);
+        const auto result = Process(HistoryLength + second);
+        const auto parentEpoch = GetOrCrash(GetOrCrash(result.Streams, TComputationId("consumer")), TStreamId("result"))->Progress->Epoch;
+        const auto childEpoch = GetOrCrash(GetOrCrash(result.Streams, TComputationId("slow")), TStreamId("slow_result"))->Progress->Epoch;
+        EXPECT_EQ(childEpoch, parentEpoch) << second;
+        sawOldParent |= parentEpoch == -1;
+    }
+    EXPECT_TRUE(sawOldParent);
 }
 
 TEST_F(TWindowHistoryTest, SlowSubscriberReadsCompactedComputationHistory)
@@ -2402,12 +2550,12 @@ TEST_F(TWindowHistoryTest, ReplacesOnlyTheCommittingPartitionInHistoricalMinima)
     // Both owners start with the same commit and event bound.
     AddCommit(producer, 10);
     for (const auto& job : jobs) {
-        Batch_[job].Points.back()->Bounds["stream"].MinEventTimestamp = TSystemTimestamp(3);
+        Batch_[job].back()->Bounds["stream"].MinEventTimestamp = TSystemTimestamp(3);
     }
     AddCommit(producer, 20);
-    Batch_[jobs[0]].Points.back()->Bounds["stream"].MinEventTimestamp.reset();
-    Batch_[jobs[1]].Points.back()->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(25);
-    Batch_[jobs[1]].Points.back()->Bounds["stream"].MinEventTimestamp = TSystemTimestamp(22);
+    Batch_[jobs[0]].back()->Bounds["stream"].MinEventTimestamp.reset();
+    Batch_[jobs[1]].back()->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(25);
+    Batch_[jobs[1]].back()->Bounds["stream"].MinEventTimestamp = TSystemTimestamp(22);
     AddCommit(producer, 40);
     Process(45);
 
@@ -2519,7 +2667,7 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
             point->Bounds[local].MinEventTimestamp = local == TStreamId("side") ? TSystemTimestamp(65) : TSystemTimestamp(20);
             report->StreamReports[local] = New<TStreamProgressReport>();
         }
-        batch[job].Points.push_back(std::move(point));
+        batch[job].push_back(std::move(point));
         GetOrCrash(observations, computationId).JobReports.emplace(job, std::move(report));
     }
     auto& healthyReport = observations[sourceId].JobReports[healthyJob] = New<TJobStatus>();
@@ -2537,7 +2685,7 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
                 }
             }
             healthyReport->InflightHistory = {point};
-            batch[healthyJob].Points.push_back(std::move(point));
+            batch[healthyJob].push_back(std::move(point));
         }
         auto result = tracker.Process(*state, batch, observations, timestamp(now));
         tracker.Commit();
@@ -2575,7 +2723,7 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
             point->Bounds[local] = {};
         }
         subscriberReport->InflightHistory = {point};
-        batch[subscriberJob].Points.push_back(std::move(point));
+        batch[subscriberJob].push_back(std::move(point));
         const auto streams = process(clockOffset + cut);
         return GetOrCrash(GetOrCrash(streams, subscriberId), TStreamId("plain"))->Progress->EventWatermark;
     };
@@ -2598,9 +2746,9 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
         if (second % 6 <= 3) {
             point->IdleTimestamp = TSystemTimestamp(second);
         }
-        batch[sourceJob].Points.push_back(std::move(point));
+        batch[sourceJob].push_back(std::move(point));
         if (second == 700 || second == 900) {
-            report->InflightHistory = {batch[sourceJob].Points.back()};
+            report->InflightHistory = {batch[sourceJob].back()};
             process(second + 1);
         }
     }
@@ -2618,6 +2766,147 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
     }
     EXPECT_TRUE(usedEarlierIdlePoint);
     EXPECT_EQ(historicalEvent(900, /*clockOffset*/ 905), TSystemTimestamp(895));
+}
+
+TEST_F(TInputSystemWatermarkTest, ArchivedLateDataWatermarkTracksChangingPartitionRanks)
+{
+    const TComputationId sourceId("source");
+    const TComputationId childId("subscriber");
+    const TStreamId queue("queue");
+    const TStreamId output("output");
+    auto spec = New<TPipelineSpec>();
+    auto& source = spec->Computations[sourceId] = New<TComputationSpec>();
+    source->SourceStreams[queue] = New<TSourceSpec>();
+    source->OutputStreamIds.insert(output);
+    source->StreamsDependency[output] = {queue};
+    auto generator = source->WatermarkStrategy->WatermarkGenerator = New<TWatermarkGeneratorSpec>();
+    generator->OutOfOrdernessBound = TDuration::Seconds(2);
+    generator->IdlePartitions = New<TIdlePartitionsSpec>();
+    generator->IdlePartitions->MaxRatio = 0.25;
+    generator->LateDataPartitions = New<TLateDataPartitionsSpec>();
+    generator->LateDataPartitions->Value = TWatermarkPercentile(50);
+    generator->LateDataPartitions->Delay = TDuration::Seconds(3);
+    auto& child = spec->Computations[childId] = New<TComputationSpec>();
+    child->InputStreamIds.insert(output);
+
+    const auto extended = BuildExtendedPipelineSpec(spec);
+    const auto& state = FlowView->State;
+    const auto& execution = state->ExecutionSpec;
+    execution->PipelineSpec->TrySetValue(spec, TestVersionProvider());
+    execution->ExtendedPipelineSpec->TrySetValue(extended, TestVersionProvider());
+    THashMap<TComputationId, TComputationProgressObservation> observations;
+    auto addJob = [&] (const TComputationId& computationId, std::optional<ui32> sourceKey) {
+        auto partition = New<TPartition>();
+        partition->PartitionId = TPartitionId(TGuid::Create());
+        partition->ComputationId = computationId;
+        partition->State = EPartitionState::Executing;
+        partition->StateTimestamp = TInstant::Now();
+        if (sourceKey) {
+            partition->SourceKey = MakeKey(*sourceKey);
+            observations[computationId].Groups.emplace(*partition->SourceKey, TAvailabilityGroupOrigin{queue, *sourceKey % 2 == 0 ? "even" : "odd"});
+        }
+        execution->Layout->CreatePartition(partition);
+        auto job = New<TJob>();
+        job->JobId = TJobId(TGuid::Create());
+        job->PartitionId = partition->PartitionId;
+        execution->Layout->CreateJob(job);
+        observations[computationId].JobReports[job->JobId] = New<TJobStatus>();
+        return job->JobId;
+    };
+
+    state->StartMutation();
+    std::vector<TJobId> jobs;
+    for (ui32 key = 0; key < 4; ++key) {
+        jobs.push_back(addJob(sourceId, key));
+    }
+    const auto childJob = addJob(childId, std::nullopt);
+    state->CommitMutation();
+    state->StartMutation();
+
+    TWindowProgressTracker tracker(*spec, *extended);
+    TJobInflightPoints batch;
+    auto addPoint = [&] (
+        const TComputationId& computationId,
+        TJobId job,
+        ui64 second,
+        TSystemTimestamp event,
+        std::optional<TSystemTimestamp> idleTimestamp = std::nullopt) {
+        auto point = New<TInflightPoint>();
+        point->Epoch = execution->GetEpoch();
+        point->IdleTimestamp = idleTimestamp;
+        point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(second);
+        for (const auto& stream : GetOrCrash(extended->Computations, computationId)->AllStreamIds) {
+            point->Bounds[stream].MinEventTimestamp = event;
+        }
+        const auto& report = GetOrCrash(observations[computationId].JobReports, job);
+        auto heartbeat = report->InflightHistory;
+        heartbeat.push_back(point);
+        AppendPendingInflightPoints(&batch[job], heartbeat);
+        report->Epoch = point->Epoch;
+        report->InflightHistory = {point};
+    };
+    auto process = [&] (ui64 second) {
+        auto result = tracker.Process(*state, batch, observations, NTransactionClient::TimestampFromUnixTime(second));
+        tracker.Commit();
+        batch.clear();
+        return result;
+    };
+    process(50);
+    const ui64 initialEvents[] = {10, 20, 20, 90};
+    for (int index = 0; index < 4; ++index) {
+        addPoint(sourceId, jobs[index], 100, TSystemTimestamp(initialEvents[index]));
+    }
+    addPoint(childId, childJob, 100, InfinitySystemTimestamp);
+    process(100);
+
+    addPoint(sourceId, jobs[0], 105, TSystemTimestamp(10), TSystemTimestamp(100));
+    addPoint(sourceId, jobs[0], 108, TSystemTimestamp(10));
+    addPoint(sourceId, jobs[0], 111, TSystemTimestamp(60));
+    addPoint(sourceId, jobs[3], 112, TSystemTimestamp(20));
+    addPoint(sourceId, jobs[2], 113, TSystemTimestamp(70));
+    observations[sourceId].FutureBounds[queue].MinEventTimestamp = TSystemTimestamp(33);
+    process(115);
+    observations[sourceId].FutureBounds.clear();
+    process(200);
+    ASSERT_GT(tracker.GetAggregatePointCount(), 0);
+
+    auto query = [&] (ui64 cut) {
+        addPoint(childId, childJob, cut, InfinitySystemTimestamp);
+        const auto result = process(200 + cut);
+        return GetOrCrash(GetOrCrash(result.Streams, childId), output)->Progress;
+    };
+    // While the first partition is idle, the percentile rises from 20 to 90.
+    for (const auto [cut, expected] : {std::pair{104, 15}, {105, 85}, {108, 15}, {110, 15}, {111, 55}, {112, 20}, {113, 55}, {115, 33}}) {
+        const auto progress = query(cut);
+        EXPECT_EQ(progress->Epoch, execution->GetEpoch()) << cut;
+        EXPECT_EQ(progress->EventWatermark, TSystemTimestamp(expected)) << cut;
+    }
+
+    // The unavailable group raises the percentile. The healthy owners still have witnesses at 115.
+    const auto setUnavailable = [&] (std::optional<TSystemTimestamp> timestamp) {
+        for (int index : {1, 3}) {
+            auto& report = GetOrCrash(observations[sourceId].JobReports, jobs[index])->StreamReports[queue];
+            if (!report) {
+                report = New<TStreamProgressReport>();
+            }
+            report->InflightMetrics->UnavailableTimestamp = timestamp;
+        }
+    };
+    setUnavailable(TSystemTimestamp(240));
+    process(340);
+    setUnavailable(std::nullopt);
+    process(380);
+    process(450);
+    EXPECT_EQ(query(339)->EventWatermark, TSystemTimestamp(55));
+    EXPECT_EQ(query(340)->EventWatermark, TSystemTimestamp(115));
+    EXPECT_EQ(query(380)->EventWatermark, TSystemTimestamp(55));
+
+    addPoint(sourceId, jobs[0], 640, TSystemTimestamp(5));
+    process(645);
+    process(700);
+    // The subscriber uses the last available sample until the next partition commit.
+    EXPECT_EQ(query(620)->EventWatermark, TSystemTimestamp(55));
+    EXPECT_EQ(query(640)->EventWatermark, TSystemTimestamp(15));
 }
 
 TEST_F(TInputSystemWatermarkTest, SourceCoverageAfterOwnerChangeAndKeyDiscovery)
@@ -2668,7 +2957,7 @@ TEST_F(TInputSystemWatermarkTest, SourceCoverageAfterOwnerChangeAndKeyDiscovery)
         report = New<TJobStatus>();
         report->Epoch = point->Epoch;
         report->InflightHistory = {point};
-        batch[job].Points.push_back(std::move(point));
+        batch[job].push_back(std::move(point));
     };
     auto process = [&] (ui64 second) {
         auto result = tracker.Process(*state, batch, observations, NTransactionClient::TimestampFromUnixTime(second));
@@ -5795,24 +6084,6 @@ TEST_F(TJobBalancerTest, InvalidGracefulRebalanceIsCancelledBeforeJobFinishes)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST_F(TJobBalancerTest, KeyCountCreationCountsNewJobsWithinPass)
-{
-    PrepareBalancerTest(2, {{.PartitionCount = 3}});
-    auto dynamic = CloneYsonStruct(FlowView->CurrentDynamicSpec->GetValue());
-    const auto& controller = GetOrCrash(JobManager->GetComputationControllers(), GetComputationId(0));
-    DynamicPointerCast<TPartitioningSpec>(controller->GetParametersBase())->KeyCountPartitioning->Enable = true;
-    GetOrCrash(dynamic->Computations, GetComputationId(0))->Parameters->AddChild("max_partition_count", NYTree::ConvertToNode(2));
-    JobManager->Reconfigure(dynamic);
-
-    const auto& layout = FlowView->State->ExecutionSpec->Layout;
-    FlowView->State->StartMutation();
-    JobManager->DistributeJobs(FlowView);
-    EXPECT_EQ(layout->Jobs.size(), 2u);
-    JobManager->DistributeJobs(FlowView);
-    EXPECT_EQ(layout->Jobs.size(), 2u);
-    FlowView->State->CommitMutation();
-}
-
 TEST_F(TJobBalancerTest, KeyCountImmediateMoveReusesReleasedCapacity)
 {
     PrepareBalancerTest(2, {{.PartitionCount = 4}});
@@ -5843,7 +6114,7 @@ TEST_F(TJobBalancerTest, KeyCountImmediateMoveReusesReleasedCapacity)
     FlowView->State->CommitMutation();
 }
 
-TEST_F(TJobBalancerTest, KeyCountCreationHonorsCapDuringInheritedHandoff)
+TEST_F(TJobBalancerTest, KeyCountSchedulesReplacementWhilePreviousPartitionDrains)
 {
     PrepareBalancerTest(2, {{.PartitionCount = 2}});
     auto dynamic = CloneYsonStruct(FlowView->CurrentDynamicSpec->GetValue());
@@ -5861,9 +6132,9 @@ TEST_F(TJobBalancerTest, KeyCountCreationHonorsCapDuringInheritedHandoff)
     retiring->State = EPartitionState::Interrupting;
     layout->UpdatePartition(retiring);
     JobManager->DistributeJobs(FlowView);
-    EXPECT_EQ(layout->Jobs.size(), 1u);
+    EXPECT_EQ(layout->Jobs.size(), 2u);
     EXPECT_TRUE(GetOrCrash(layout->Partitions, ids[0])->CurrentJobId);
-    EXPECT_FALSE(GetOrCrash(layout->Partitions, ids[1])->CurrentJobId);
+    EXPECT_TRUE(GetOrCrash(layout->Partitions, ids[1])->CurrentJobId);
     FlowView->State->CommitMutation();
 }
 

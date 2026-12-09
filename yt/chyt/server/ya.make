@@ -30,12 +30,15 @@ PEERDIR(
     yt/yt/library/signals
     library/cpp/yt/mlock
     contrib/clickhouse/src
+    contrib/libs/cppkafka
     contrib/clickhouse/base/base
 )
 
 ADDINCL(
     contrib/clickhouse/src
     contrib/clickhouse/base
+    contrib/libs/cppkafka/include
+    contrib/libs/librdkafka/include
     contrib/libs/double-conversion
     contrib/clickhouse/base/poco/Foundation/include
     contrib/clickhouse/base/poco/Net/include
@@ -48,6 +51,7 @@ ADDINCL(
 
 SRCS(
     bootstrap.cpp
+    broker_topic.cpp
     ch_to_yt_converter.cpp
     chunk_spec_cache.cpp
     clickhouse_config.cpp

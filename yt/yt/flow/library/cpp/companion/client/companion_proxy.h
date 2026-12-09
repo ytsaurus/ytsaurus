@@ -48,6 +48,8 @@ NRpc::NGrpc::TChannelConfigPtr BuildCompanionChannelConfig(const std::string& ad
 
 TCompanionProxy CreateCompanionProxy(const std::string& address);
 TCompanionProxy CreateCompanionProxy(const std::string& address, ECompanionTransport transport);
+TCompanionProxy CreateCompanionProxy(const TCompanionExecutionConfig& config, const std::string& address);
+TCompanionProxy CreateUnixSocketCompanionProxy(const std::string& socketPath);
 
 ////////////////////////////////////////////////////////////////////////////////
 

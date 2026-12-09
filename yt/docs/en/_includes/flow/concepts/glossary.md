@@ -106,7 +106,7 @@ Currently, resources can only be static (that is, unchangeable without a restart
 
 ## Distributed Throttler {#distributed-throttler}
 
-In Flow, you can create named distributed throttlers that are shared across all [jobs](#job) in a pipeline. They’re used to limit the load on external APIs, balance throughput between [partitions](#partition) of a single [computation](#computation), or slow down reading from sources. They’re implemented as a [token bucket](https://en.wikipedia.org/wiki/Token_bucket) on the controller; jobs request a quota before processing messages or manually from user code. For more details, see the [Distributed Throttler](../../../flow/concepts/distributed_throttler.md) section.
+In Flow, you can create named distributed throttlers that are shared across all [jobs](#job) in a pipeline. They’re used to limit the load on external APIs, balance throughput between [partitions](#partition) of a single [computation](#computation), or slow down reading from sources. The `prefetching` mode uses a [token bucket](https://en.wikipedia.org/wiki/Token_bucket) on the controller. Adaptive shares quota by the cost of advancing each partition’s job priority and by its lag behind other active partitions in the same computation. Jobs request quota before processing messages or manually from user code. For more details, see the [Distributed Throttler](../../../flow/concepts/distributed_throttler.md) section.
 
 ## State {#state}
 
@@ -202,7 +202,7 @@ A component responsible for creating and maintaining the current sizes of all (o
 
 ### Companion {#companion}
 
-A separate process launched on the same host as the [worker](#worker) and executing user code in [Python](../../../flow/python/getting-started.md), [Go](../../../flow/go/getting-started.md), [Java or Kotlin](../../../flow/java/getting-started.md), or C++. It runs [computations](#computation) outside the worker process, including non-C++ implementations and C++ code through the [C++ companion](../../../flow/concepts/companion.md#cpp-companion). C++ companions communicate with the worker over YT RPC. Python, Go, and JVM companions use gRPC.
+A separate process launched on the same host as the [worker](#worker) and executing user code in [Python](../../../flow/python/getting-started.md), [Go](../../../flow/go/getting-started.md), [Java or Kotlin](../../../flow/java/getting-started.md), or C++. It runs [computations](#computation) outside the worker process, including non-C++ implementations and C++ code through the [C++ companion](../../../flow/concepts/companion.md#cpp-companion). C++ companions communicate with the worker over YT RPC, using a Unix domain socket by default. Python, Go, and JVM companions use gRPC.
 
 For more details, see the [Companion](../../../flow/concepts/companion.md) section.
 

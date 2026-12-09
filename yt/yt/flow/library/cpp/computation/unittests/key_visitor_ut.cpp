@@ -1,6 +1,7 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/flow/library/cpp/common/external_state_manager.h>
+#include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
@@ -34,7 +35,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <set>
 #include <utility>
 
@@ -84,14 +84,13 @@ public:
 
     TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive) override
     {
-        YT_VERIFY(!offsetExclusive);
         auto lower = filter.LowerKey.value_or(MinKey());
         auto upper = filter.UpperKey.value_or(MaxKey());
         auto guard = Guard(Lock());
         ListedRanges().push_back(TKeyRange{.Lower = lower, .Upper = upper});
         TListResult result;
         for (const auto& key : Keys()) {
-            if (key < lower || key >= upper) {
+            if (key < lower || key >= upper || (offsetExclusive && key <= *offsetExclusive)) {
                 continue;
             }
             if (std::ssize(result.Keys) == limit) {
@@ -604,6 +603,52 @@ TEST_F(TKeyVisitorTest, InternalStateManagerRejectsTimestampFiltering)
         "Timestamp filtering of internal states is not supported");
 }
 
+TEST_F(TKeyVisitorTest, VisitKeepsTimestampUpperBoundAcrossPages)
+{
+    auto key = MakeUintKey(5);
+    TScriptedVisitorDrivenJoiner::Script({key});
+    auto context = MakeContext(
+        MakeUintKeyRange(1, 10),
+        /*names*/ std::nullopt,
+        /*bucketCount*/ 1,
+        MakeStateManagerWithScriptedJoiner("/strong"),
+        /*externalNames*/ THashSet<std::string>{"/strong"});
+    context->Spec->TimeFilter = New<TKeyVisitorTimeFilterSpec>();
+    context->TimeFilterCondition.TimeType = ETimeType::CurrentTime;
+    auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
+        /*period*/ TDuration::Zero(),
+        /*bufferRowLimit*/ 1,
+        /*maxScanRowsPerIteration*/ 1));
+    auto setWatermark = [&] (TSystemTimestamp timestamp) {
+        auto state = New<TWatermarkState>();
+        state->CurrentTimestamp = timestamp;
+        WaitFor(BIND(&TKeyVisitor::UpdateWatermarkState, visitor, state)
+                .AsyncVia(Queue_->GetInvoker())
+                .Run())
+            .ThrowOnError();
+    };
+    auto nextBatch = [&] {
+        return WaitFor(BIND(&TKeyVisitor::GetNextBatch, visitor, 1)
+                .AsyncVia(Queue_->GetInvoker())
+                .Run())
+            .ValueOrThrow();
+    };
+
+    setWatermark(TSystemTimestamp(10));
+    WaitFor(visitor->Init(/*upstreamCompleted*/ true))
+        .ThrowOnError();
+    WaitForListedCoverage(1, 10);
+    setWatermark(TSystemTimestamp(20));
+    // The full first page leaves the last key pending until the next page.
+    EXPECT_TRUE(nextBatch().empty());
+    WaitForListedCoverage(5, 10);
+    auto visits = nextBatch();
+    StopOnQueue(visitor);
+    ASSERT_EQ(std::ssize(visits), 1);
+    EXPECT_EQ(visits.front().Key, key);
+    EXPECT_EQ(visits.front().TimestampUpperBound, TSystemTimestamp(10));
+}
+
 TEST_F(TKeyVisitorTest, EachPassEmitsEverySeededKeyWithoutDuplicates)
 {
     std::vector<TKey> seeded;
@@ -736,7 +781,8 @@ TEST_F(TKeyVisitorTest, MultiNameRowsEmitEveryKeyOncePerPass)
     auto context = MakeContext(MakeUintKeyRange(1, 100), /*names*/ std::nullopt, /*bucketCount*/ 1);
     auto dynamicContext = MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
-        /*bufferRowLimit*/ 100);
+        /*bufferRowLimit*/ 100,
+        /*maxScanRowsPerIteration*/ 1);
     auto visitor = New<TKeyVisitor>(context, dynamicContext);
     WaitFor(visitor->Init()).ThrowOnError();
 
@@ -1345,6 +1391,36 @@ TEST_F(TKeyVisitorTest, BackgroundFillListFailureSurfacesAsStatusErrorWithoutCra
     StopOnQueue(visitor);
 }
 
+TEST_F(TKeyVisitorTest, FailedBucketDoesNotBlockOtherBuckets)
+{
+    class TFailingBucketKeyStates
+        : public NTables::TInMemoryKeyStates
+    {
+    public:
+        TFuture<TListResult> List(TTableKeyFilter filter, i64 limit, std::optional<TTableKey> offset) override
+        {
+            if (filter.LowerKey && *filter.LowerKey < MakeUintKey(50)) {
+                return MakeFuture<TListResult>(TError("First bucket is unavailable"));
+            }
+            return TInMemoryKeyStates::List(std::move(filter), limit, std::move(offset));
+        }
+    };
+
+    auto keyStates = New<TFailingBucketKeyStates>();
+    const auto key = MakeUintKey(75);
+    keyStates->Set({ComputationId, key, "/state"});
+    auto context = MakeContext(MakeUintKeyRange(1, 101), /*names*/ std::nullopt, /*bucketCount*/ 2, MakeStateManagerWithScriptedJoiner({}, keyStates));
+    auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(TDuration::MilliSeconds(10), 100, 1));
+    WaitFor(visitor->Init(/*upstreamCompleted*/ true))
+        .ThrowOnError();
+
+    std::vector<TKey> drained;
+    DrainKeys(visitor, &drained, 1);
+    EXPECT_EQ(drained, (std::vector{key}));
+    EXPECT_FALSE(IsEmptyOnQueue(visitor));
+    StopOnQueue(visitor);
+}
+
 // Once the List backend recovers, the next iteration clears /background_fill and
 // the visitor resumes emitting every seeded key.
 TEST_F(TKeyVisitorTest, BackgroundFillErrorClearsAfterListRecovers)
@@ -1485,17 +1561,50 @@ TEST_F(TKeyVisitorTest, WeakJoinerIsSweptWithoutContributingKeys)
     EXPECT_EQ(TScriptedVisitorDrivenJoiner::TakeRetainedKeys(), std::set<TKey>(seeded.begin(), seeded.end()));
 }
 
+TEST_F(TKeyVisitorTest, EmptyPagesRespectBufferLimitUntilConsumed)
+{
+    const auto visitKey = MakeUintKey(90);
+    SeedKeys({visitKey}, "/state");
+    TScriptedVisitorDrivenJoiner::Script({MakeUintKey(10), MakeUintKey(20), MakeUintKey(30)});
+    auto context = MakeContext(
+        MakeUintKeyRange(1, 100),
+        /*names*/ std::nullopt,
+        /*bucketCount*/ 1,
+        MakeStateManagerWithScriptedJoiner("/weak"),
+        /*externalNames*/ std::nullopt,
+        /*weakExternalNames*/ THashSet<std::string>{"/weak"});
+    auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
+        /*period*/ TDuration::MilliSeconds(10),
+        /*bufferRowLimit*/ 1,
+        /*maxScanRowsPerIteration*/ 1));
+    WaitFor(visitor->Init(/*upstreamCompleted*/ true))
+        .ThrowOnError();
+
+    int pages = 0;
+    const auto deadline = TInstant::Now() + TDuration::Seconds(5);
+    while (pages == 0 && TInstant::Now() < deadline) {
+        pages += TScriptedVisitorDrivenJoiner::TakeRetainCalls();
+        TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(20));
+    }
+    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(100));
+    EXPECT_EQ(pages + TScriptedVisitorDrivenJoiner::TakeRetainCalls(), 1);
+    std::vector<TKey> keys;
+    DrainKeys(visitor, &keys, /*stopCount*/ 1);
+    EXPECT_EQ(keys, std::vector{visitKey});
+    StopOnQueue(visitor);
+}
+
 TEST_F(TKeyVisitorTest, CapHitOnWeakJoinerKeepsEveryOwnKeyOncePerPass)
 {
-    // 5 is where the joiner's first capped read stops, and 9 lies past it: neither may be visited
-    // before a read of the joiner reaches it.
+    auto keyStates = New<TBlockingListKeyStates>();
+    KeyStates_ = keyStates;
     std::vector<TKey> seeded;
     for (int value : {1, 3, 5, 9}) {
         seeded.push_back(MakeUintKey(value));
     }
     SeedKeys(seeded, "/state");
 
-    // Dense enough that every List of the joiner hits the scan cap while the state never does.
+    // The weak source is denser than the key source.
     std::vector<TKey> joinerKeys;
     for (int value = 1; value <= 60; ++value) {
         joinerKeys.push_back(MakeUintKey(value));
@@ -1512,9 +1621,19 @@ TEST_F(TKeyVisitorTest, CapHitOnWeakJoinerKeepsEveryOwnKeyOncePerPass)
     auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
         /*bufferRowLimit*/ 100,
-        /*maxScanRowsPerIteration*/ 5));
+        /*maxScanRowsPerIteration*/ 1));
     WaitFor(visitor->Init())
         .ThrowOnError();
+
+    WaitFor(keyStates->GetBlockedListStartedFuture().WithTimeout(TDuration::Seconds(5)))
+        .ThrowOnError();
+    // The internal read holds the only row of this iteration's budget.
+    auto firstReads = WaitFor(BIND(&TScriptedVisitorDrivenJoiner::TakeListedRanges)
+            .AsyncVia(Queue_->GetInvoker())
+            .Run())
+        .ValueOrThrow();
+    keyStates->ReleaseList();
+    EXPECT_TRUE(firstReads.empty());
 
     for (int pass = 1; pass <= 2; ++pass) {
         std::vector<TKey> keys;
@@ -1542,24 +1661,6 @@ TEST(TKeyVisitorRangeCoverageTest, CoverageNeedsAContiguousUnion)
     EXPECT_FALSE(RangesCoverUintSpan({MakeUintKeyRange(1, 30), MakeUintKeyRange(40, 100)}, 1, 100));
     EXPECT_FALSE(RangesCoverUintSpan({MakeUintKeyRange(1, 99)}, 1, 100));
     EXPECT_FALSE(RangesCoverUintSpan({}, 1, 100));
-}
-
-// Regression: a near-uint64-max hash span produced a rate whose `period * rate`
-// overflowed the throttler's double->i64 cast into a negative value.
-TEST(TKeyVisitorSweepRateTest, LargeSpanIsClampedToI64SafeRate)
-{
-    for (const double period : {1e-6, 0.001, 1.0, 1.5, 1234.5}) {
-        const auto span = static_cast<double>(std::numeric_limits<ui64>::max());
-        const auto rate = ComputeKeyVisitorSweepRate(span, period);
-
-        EXPECT_TRUE(std::isfinite(rate)) << "period=" << period;
-        // The throttler holds up to (1s * rate) tokens as a double and casts to
-        // i64 on acquire; (double)i64::max rounds up to 2^63, so the rate must
-        // stay strictly below 2^63.
-        EXPECT_LT(rate, std::ldexp(1.0, 63)) << "period=" << period;
-        EXPECT_GE(static_cast<i64>(rate), 0)
-            << "the throttler's double->i64 cast must stay non-negative; period=" << period;
-    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

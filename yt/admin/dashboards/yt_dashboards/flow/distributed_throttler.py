@@ -208,20 +208,18 @@ def build_throttler_client(backend="monitoring"):
     )
 
 
-# RPC-level view: prefetch requests from workers to the controller and their
-# error counters. Filtered to the distributed throttler service so that other
-# worker→controller RPCs don't pollute the graphs.
+# Both service names occur during a rolling update.
 def build_throttler_rpc():
-    service = "DistributedThrottlerService"
-    method = "RequestQuota"
+    service = "DistributedThrottlerService|FlowDistributedThrottlerService"
+    methods = "RequestQuota|AdaptiveHandshake|AdaptiveHeartbeat"
 
-    def metric(sensor_suffix, alias_title):
+    def metric(sensor_suffix):
         return (
             MonitoringExpr(FlowWorker(f"yt.rpc.client.{sensor_suffix}.rate"))
             .value("yt_service", service)
-            .value("method", method)
+            .value("method", methods)
             .aggr("host")
-            .alias(alias_title)
+            .alias("{{method}}")
             .unit("UNIT_REQUESTS_PER_SECOND")
             .stack(False)
             .precision(1)
@@ -231,35 +229,26 @@ def build_throttler_rpc():
         Rowset()
         .row()
         .cell(
-            "Prefetch requests per second",
-            metric("request_count", "requests"),
-            description="Rate of RequestQuota RPCs from workers to the controller — the "
-            "cadence at which the prefetching layer refills local pools.",
+            "Throttler RPCs per second",
+            metric("request_count"),
+            description="Prefetching workers request quota chunks. Adaptive workers open a session "
+            "and report demand in periodic heartbeats.",
         )
+        .cell("Failed throttler RPCs", metric("failed_request_count"))
+        .cell("Timed-out throttler RPCs", metric("timed_out_request_count"))
         .cell(
-            "Failed prefetch requests",
-            metric("failed_request_count", "failed"),
-            description="Non-retryable failures on RequestQuota.",
-        )
-        .cell(
-            "Timed-out prefetch requests",
-            metric("timed_out_request_count", "timed out"),
-            description="RequestQuota hitting the per-RPC timeout. Expected briefly during "
-            "controller failover; sustained non-zero is a problem.",
-        )
-        .cell(
-            "Prefetch request time, max",
+            "Throttler RPC time, max",
             MonitoringExpr(FlowWorker("yt.rpc.client.request_time.total.max"))
             .value("yt_service", service)
-            .value("method", method)
+            .value("method", methods)
             .all("host")
-            .alias("{{host}}")
+            .alias("{{method}} - {{host}}")
             .top(50)
             .unit("UNIT_SECONDS")
             .stack(False)
             .precision(2),
-            description="How long a RequestQuota call spent in-flight. Includes both time "
-            "the controller queued the request and network. Per-host top.",
+            description="End-to-end time per method and worker. RequestQuota includes time "
+            "waiting for quota on the controller.",
         )
     )
 

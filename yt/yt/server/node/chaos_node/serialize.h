@@ -46,6 +46,7 @@ DEFINE_ENUM(EChaosReign,
     ((CheckReplicaPathBeforeApplying)           (300507)) // osidorkin
     ((RemoveOnlyConfirmedMigratedCards)         (300508)) // savrus
     ((RemoveHiveLogicalTime)                    (300509)) // danilalexeev
+    ((FixCommitCausalTimeRecovery)              (300510)) // danilalexeev
 );
 
 static_assert(TEnumTraits<EChaosReign>::IsMonotonic, "Chaos reign enum is not monotonic");

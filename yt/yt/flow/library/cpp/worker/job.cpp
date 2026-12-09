@@ -151,11 +151,12 @@ public:
                 .WithTag("computation_id", JobSpec_->Partition->ComputationId.Underlying())
                 .WithPrefix("/computation"))
         , JobRootStatusProfiler_(CreateStatusProfiler(JobContext_->ControlSerializedInvoker, Logger, {}, WorkerProfiler()))
-        , ThrottlerFactory_(JobContext_->ThrottlerFactory->CreateFactory(
+        , ThrottlerFactory_(JobContext_->ThrottlerFactory->CreateFactoryForComputation(
             ToString(JobSpec_->Job->JobId),
             JobRootStatusProfiler_->WithPrefix("/throttlers"),
             Logger.WithTag("Factory", "Throttler"),
-            Profiler.WithPrefix("/throttlers")))
+            Profiler.WithPrefix("/throttlers"),
+            std::string(JobSpec_->Partition->ComputationId.Underlying())))
         , Distributor_(JobContext_->MessageDistributor)
         , InputBuffer_(
             CreateInputBuffer(

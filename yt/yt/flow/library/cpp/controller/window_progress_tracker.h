@@ -8,14 +8,7 @@ namespace NYT::NFlow::NController {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TPendingInflightPoints
-{
-    std::vector<TInflightPointPtr> Points;
-    // The first worker report starts with the commit retained from its previous heartbeat.
-    NTransactionClient::TTimestamp FirstReportedCommitTimestamp = NTransactionClient::NullTimestamp;
-    NTransactionClient::TTimestamp FirstSkippedTimestamp = NTransactionClient::MaxTimestamp;
-};
-
+using TPendingInflightPoints = std::vector<TInflightPointPtr>;
 using TJobInflightPoints = THashMap<TJobId, TPendingInflightPoints>;
 
 constexpr int MaxPendingInflightPointsPerJob = 256;
@@ -33,6 +26,7 @@ struct TComputationProgressObservation
 
 struct TWindowProgressResult
 {
+    TSystemTimestamp InputSystemWatermark;
     THashMap<TComputationId, THashMap<TStreamId, TStreamStatusPtr>> Streams;
     THashMap<TComputationId, TSourceWatermarkPolicyResult> SourcePolicies;
 };

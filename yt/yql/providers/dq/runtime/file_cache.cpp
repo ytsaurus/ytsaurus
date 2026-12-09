@@ -151,14 +151,12 @@ void TFileCache::AddFile(const TString& path, const TString& objectId)
 
 THashMap<TString, TFileCache::TFileObject>::iterator TFileCache::FindFileObject(const TString& objectId)
 {
-    auto maybeFile = Files.find(objectId);
-    if (maybeFile == Files.end() || maybeFile->second.Position == LRU.end()) {
+    auto fileIt = Files.find(objectId);
+    if (fileIt == Files.end() || fileIt->second.Position == LRU.end()) {
         return Files.end();
     }
-    LRU.erase(maybeFile->second.Position);
-    LRU.push_back(objectId);
-    maybeFile->second.Position = --LRU.end();
-    return maybeFile;
+    LRU.splice(LRU.end(), LRU, fileIt->second.Position);
+    return fileIt;
 }
 
 TMaybe<TString> TFileCache::FindFile(const TString& objectId)
@@ -178,18 +176,14 @@ TMaybe<TString> TFileCache::FindFile(const TString& objectId)
 
 TMaybe<TString> TFileCache::AcquireFile(const TString& objectId)
 {
-    TString fileName;
-    {
-        TGuard<TMutex> guard(Mutex);
-        auto maybeFile = FindFileObject(objectId);
-        if (maybeFile == Files.end()) {
-            return { };
-        }
-        maybeFile->second.UseCount ++;
-        fileName = maybeFile->second.Name;
+    TGuard<TMutex> guard(Mutex);
+    auto fileIt = FindFileObject(objectId);
+    if (fileIt == Files.end()) {
+        return {};
     }
-
-    return {GetDir(objectId) + "/" + fileName};
+    TString path = GetDir(objectId) + "/" + fileIt->second.Name;
+    ++fileIt->second.UseCount;
+    return {std::move(path)};
 }
 
 void TFileCache::ReleaseFile(const TString& objectId) {

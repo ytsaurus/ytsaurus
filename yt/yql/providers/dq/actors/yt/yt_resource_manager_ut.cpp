@@ -107,7 +107,7 @@ public:
 
     void StartRegistrator(NActors::TActorSystem*) override {}
     void StartGlobalWorker(NActors::TActorSystem*, const TVector<TResourceManagerOptions>&,
-                           IMetricsRegistryPtr) override {}
+                           IMetricsRegistryPtr, TGlobalWorkerManagerSchedulingOptions) override {}
     void StartCleaner(NActors::TActorSystem*, const TMaybe<TString>&) override {}
     NYql::IServiceNodeResolver::TPtr CreateServiceNodeResolver(
         NActors::TActorSystem*, const TVector<TString>&) override { return {}; }

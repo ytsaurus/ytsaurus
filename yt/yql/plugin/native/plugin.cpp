@@ -534,7 +534,7 @@ public:
 
             if (DqManagerConfig_ && !DqManagerConfig_->YtBackends.empty()) {
                 DqManagerConfig_->FileStorage = FileStorage_;
-                DqManager_ = New<TDqManager>(DqManagerConfig_);
+                DqManager_ = New<TDqManager>(DqManagerConfig_, options.DqProfiler);
             }
 
             LoadYqlDefaultMounts(UserDataTable_);

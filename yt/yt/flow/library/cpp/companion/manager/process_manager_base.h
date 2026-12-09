@@ -4,9 +4,12 @@
 
 #include <yt/yt/flow/library/cpp/companion/client/companion_client.h>
 
-#include <yt/yt/core/misc/config.h>
+#include <yt/yt/core/misc/backoff_strategy.h>
+
+#include <util/folder/fwd.h>
 
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace NYT::NFlow::NCompanion {
@@ -38,7 +41,8 @@ public:
         const NLogging::TLogger logger,
         const NProfiling::TProfiler profiler,
         const IStatusProfilerPtr& statusProfiler,
-        TCompanionExecutionConfigPtr companionConfig);
+        TCompanionExecutionConfigPtr companionConfig,
+        std::shared_ptr<TTempDir> socketDirectory = {});
 
     //! Starts auto-restartable companion process.
     void Start();
@@ -49,6 +53,9 @@ public:
     //! Stops auto-restartable companion process.
     //! Never blocks and never throws: it is called from a destructor.
     virtual void Shutdown();
+
+    //! Returns the exit future of the last spawned child, if any.
+    TFuture<void> GetProcessExitFuture();
 
     //! Returns the session of the most recently spawned incarnation; empty before the first spawn.
     std::string GetSessionId();
@@ -85,6 +92,9 @@ private:
     //! Shutdown() has not.
     bool IsStarted();
 
+    //! Returns whether the process-exit callback is responsible for a restart.
+    bool IsRestartPending();
+
     //! Returns true while the current incarnation is alive and younger than the
     //! startup grace period. Health check failures are expected within this window
     //! and must not trigger a restart.
@@ -100,7 +110,7 @@ private:
     void OnProcessStopped(const TError& error, const std::string& commandLine);
 
     //! Schedules companion process incarnation start after configured delay.
-    void ScheduleRestart();
+    void ScheduleRestart(TDuration delay, TBackoffStrategy backoff);
 
     //! Stops current incarnation of companion process.
     void StopIncarnation();
@@ -117,6 +127,7 @@ private:
 private:
     const IInvokerPtr Invoker_;
     const ICompanionClientPtr CompanionClient_;
+    const std::shared_ptr<TTempDir> SocketDirectory_;
     const TExponentialBackoffOptions BackoffOptions_;
     const TDuration RestartDelay_;
     const TDuration HealthCheckInterval_;
@@ -129,7 +140,7 @@ private:
     bool Started_ = false;
     bool RestartOnStop_ = false;
     TIntrusivePtr<TProcessBase> CurrentProcess_;
-    TFuture<void> CurrentSpawnFuture_;
+    TFuture<void> ProcessExitFuture_;
     TInstant IncarnationSpawnTime_;
     std::string SessionId_;
 

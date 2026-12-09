@@ -45,13 +45,14 @@ TJobStateManager::TJobStateManager(
 TFuture<NTables::IKeyStates::TListResult> TJobStateManager::ListKeyStates(
     NTables::IKeyStates::TTableKeyFilter filter,
     i64 limit,
-    std::optional<TSystemTimestamp> timestampUpperBound) const
+    std::optional<TSystemTimestamp> timestampUpperBound,
+    std::optional<NTables::IKeyStates::TTableKey> offsetExclusive) const
 {
     if (timestampUpperBound) {
         return MakeFuture<NTables::IKeyStates::TListResult>(TError(
             "Timestamp filtering of internal states is not supported"));
     }
-    return Context_->KeyStates->List(std::move(filter), limit, std::nullopt);
+    return Context_->KeyStates->List(std::move(filter), limit, std::move(offsetExclusive));
 }
 
 THashMap<std::string, IExternalStateManagerPtr> TJobStateManager::CreateExternalStateManagers(
