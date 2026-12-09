@@ -216,6 +216,14 @@ private:
 
         TTabletAutomatonPart::OnLeaderActive();
 
+        // NB: Postpone hunk chunk removal for better resilience.
+        auto now = TInstant::Now();
+        for (auto [tabletId, tablet] : TabletMap_) {
+            for (const auto& store : tablet->PassiveStores()) {
+                store->SetLastWriteTime(now);
+            }
+        }
+
         HunkTabletScanner_ = CreateHunkTabletScanner(Bootstrap_, Slot_);
         ScannerExecutor_ = New<TPeriodicExecutor>(
             EpochAutomatonInvoker_,
