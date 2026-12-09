@@ -79,6 +79,19 @@ public:
     void string(std::string_view unescaped)
     {
         oneChar('\"');
+#ifdef SIMDJSON_INTERNAL_JSON_ESCAPE_H
+        // simdjson 5.1.1+ shares the DOM string escaper. Bound the six-byte worst-case expansion per reservation.
+        constexpr size_t chunk_size = 4096;
+        while (!unescaped.empty())
+        {
+            const auto part = unescaped.substr(0, chunk_size);
+            const size_t offset = buffer.size();
+            buffer.reserve(offset + 6 * part.size());
+            const size_t written = simdjson::internal::escape_best::write_string_escaped(part, reinterpret_cast<char *>(buffer.end()));
+            buffer.resize_assume_reserved(offset + written);
+            unescaped.remove_prefix(part.size());
+        }
+#else
         size_t i = 0;
         // Fast path for the case where we have no control character, no ", and no backslash.
         // This should include most keys.
@@ -157,6 +170,7 @@ public:
                     }
             } // switch
         } // for
+#endif
         oneChar('\"');
     }
 
