@@ -21,6 +21,7 @@
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/schema.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
+#include <yt/yt/flow/library/cpp/common/stream_inflight.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 #include <yt/yt/flow/library/cpp/common/timer.h>
@@ -688,12 +689,6 @@ private:
     {
         NProfiling::TCounter TotalMessages;
         NProfiling::TCounter LateMessages;
-    };
-
-    struct TInflightSample
-    {
-        TInflightPointPtr Point;
-        i64 Index = 0;
     };
 
     const TInstant StartTime_;
