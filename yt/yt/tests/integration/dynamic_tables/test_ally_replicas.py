@@ -81,12 +81,12 @@ class TestAllyReplicas(YTEnvSetup):
         wait(lambda: self._check_ally_replicas_consistency(chunk_id))
 
     def _get_endorsement_count(self, chunk_id):
-        cell_tag = self._get_cell_tag(chunk_id)
-        if cell_tag == "0":
+        cell_tag = int(self._get_cell_tag(chunk_id), 16)
+        if cell_tag == get("//sys/@primary_cell_tag"):
             master = ls("//sys/primary_masters")[0]
             master_orchid_path = "//sys/primary_masters/{}/orchid".format(master)
         else:
-            master = ls("//sys/secondary_masters/" + cell_tag)[0]
+            master = ls("//sys/secondary_masters/{}".format(cell_tag))[0]
             master_orchid_path = "//sys/secondary_masters/{}/{}/orchid".format(cell_tag, master)
         return get(master_orchid_path + "/chunk_manager/endorsement_count")
 
