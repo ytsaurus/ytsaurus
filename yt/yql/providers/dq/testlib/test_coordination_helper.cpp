@@ -127,7 +127,8 @@ void TTestCoordinationHelper::StartRegistrator(NActors::TActorSystem* actorSyste
 void TTestCoordinationHelper::StartGlobalWorker(
     NActors::TActorSystem* actorSystem,
     const TVector<TResourceManagerOptions>& resourceUploaderOptions,
-    IMetricsRegistryPtr metricsRegistry)
+    IMetricsRegistryPtr metricsRegistry,
+    TGlobalWorkerManagerSchedulingOptions /*schedulingOptions*/)
 {
     Y_UNUSED(actorSystem);
     Y_UNUSED(resourceUploaderOptions);

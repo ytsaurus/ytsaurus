@@ -196,7 +196,8 @@ public:
     void StartGlobalWorker(
         NActors::TActorSystem* actorSystem,
         const TVector<TResourceManagerOptions>& resourceUploaderOptions,
-        IMetricsRegistryPtr metricsRegistry) override
+        IMetricsRegistryPtr metricsRegistry,
+        TGlobalWorkerManagerSchedulingOptions schedulingOptions) override
     {
         Y_ABORT_UNLESS(ActorIdOptions.RegisterLegacyActorId || ActorIdOptions.UseGlobalActorId);
         const auto& config = GetConfig();
@@ -210,7 +211,8 @@ public:
             std::move(metricsRegistry),
             SchedulerConfig,
             /*scheduleInterval*/ TDuration::MilliSeconds(100),
-            ActorIdOptions));
+            ActorIdOptions,
+            std::move(schedulingOptions)));
         const auto legacyServiceActorId = NDqs::MakeWorkerManagerActorID(NodeId);
         const auto globalServiceActorId = NDqs::MakeGlobalWorkerManagerActorID(NodeId);
         YQL_CLOG(INFO, ProviderDq) << "StartGlobalWorker: legacyServiceActorId: " << legacyServiceActorId
