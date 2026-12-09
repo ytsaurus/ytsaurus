@@ -14,5 +14,8 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 || `select_max_limit` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
 **Default value**: `10K`
  ||
+|| `select_max_data_weight` | **Type**: [NYT::NYTree::TSize](./all_yson_structs#NYT_NYTree_TSize)
+**Default value**: `128M`
+Maximum total size in bytes of the stored `data` column values per payload read request. The size of each value is taken after compression, as recorded in `data_size`. Keys, `processed_mask` and other returned columns are not counted, so a response may be larger than this limit. Each payload request also reads at most `select_max_limit` rows, and the queries that read sizes are paged by row count. Currently applies only to compact output messages when the table schema contains `data_size`. A single chunk may exceed this limit. Tables without `data_size` use row-count pagination, so this setting has no effect on them. ||
 |#
 

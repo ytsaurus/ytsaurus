@@ -12,6 +12,8 @@ catalogue and cpp agree on:
   the log tables and failed_messages, respectively. Both lack repaired_messages;
   only those resources are exempt from checking the corresponding tables' presence.
 * The column schema of each table, including canonical logical types.
+  Both known prebuilt resources lack the compact output ``data_size`` column;
+  only those resources are exempt from checking it.
 * Schema strictness and the unique-key flag.
 
 The test does NOT compare richer per-column attributes (``group``,
@@ -46,29 +48,56 @@ LOG_TABLE_PATHS = {
 TABLE_NODE_TYPES = {"table", "replicated_table", "chaos_replicated_table"}
 PREBUILT_YTSERVER_WITHOUT_LOG_TABLES = "13574877676"
 PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES = "14153084700"
+COMPACT_OUTPUT_DATA_SIZE_COLUMNS = {
+    "compact_output_messages": {"data_size"},
+    "compact_partition_output_messages": {"data_size"},
+}
+
+
+def _prebuilt_ytserver_resource(definition, server_binary):
+    if not os.path.isfile(server_binary) or not os.path.isfile(definition):
+        return None
+    with open(definition) as source:
+        resource = re.search(r"FROM_SANDBOX\(\s*(?:FILE\s+)?(\d+)\b", source.read())
+    return resource[1] if resource else None
 
 
 def _tables_missing_from_prebuilt_ytserver(definition, server_binary):
-    if not os.path.isfile(server_binary) or not os.path.isfile(definition):
-        return set()
-    with open(definition) as source:
-        resource = re.search(r"FROM_SANDBOX\(\s*(?:FILE\s+)?(\d+)\b", source.read())
-    if resource:
-        if resource[1] == PREBUILT_YTSERVER_WITHOUT_LOG_TABLES:
-            return LOG_TABLE_PATHS | {"repaired_messages"}
-        if resource[1] == PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES:
-            return {"failed_messages", "repaired_messages"}
+    resource = _prebuilt_ytserver_resource(definition, server_binary)
+    if resource == PREBUILT_YTSERVER_WITHOUT_LOG_TABLES:
+        return LOG_TABLE_PATHS | {"repaired_messages"}
+    if resource == PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES:
+        return {"failed_messages", "repaired_messages"}
     return set()
 
 
+def _columns_missing_from_prebuilt_ytserver(definition, server_binary):
+    resource = _prebuilt_ytserver_resource(definition, server_binary)
+    if resource in (PREBUILT_YTSERVER_WITHOUT_LOG_TABLES, PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES):
+        return COMPACT_OUTPUT_DATA_SIZE_COLUMNS
+    return {}
+
+
 @pytest.mark.parametrize(
-    "resource,definition_exists,binary_exists,expected",
+    "resource,definition_exists,binary_exists,expected,expected_columns",
     [
-        (PREBUILT_YTSERVER_WITHOUT_LOG_TABLES, True, True, LOG_TABLE_PATHS | {"repaired_messages"}),
-        (PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES, True, True, {"failed_messages", "repaired_messages"}),
-        ("13970901195", True, True, set()),
-        (PREBUILT_YTSERVER_WITHOUT_LOG_TABLES, True, False, set()),
-        (PREBUILT_YTSERVER_WITHOUT_LOG_TABLES, False, True, set()),
+        (
+            PREBUILT_YTSERVER_WITHOUT_LOG_TABLES,
+            True,
+            True,
+            LOG_TABLE_PATHS | {"repaired_messages"},
+            COMPACT_OUTPUT_DATA_SIZE_COLUMNS,
+        ),
+        (
+            PREBUILT_YTSERVER_WITHOUT_FAILED_MESSAGES,
+            True,
+            True,
+            {"failed_messages", "repaired_messages"},
+            COMPACT_OUTPUT_DATA_SIZE_COLUMNS,
+        ),
+        ("13970901195", True, True, set(), {}),
+        (PREBUILT_YTSERVER_WITHOUT_LOG_TABLES, True, False, set(), {}),
+        (PREBUILT_YTSERVER_WITHOUT_LOG_TABLES, False, True, set(), {}),
     ],
     ids=[
         "prebuilt_without_logs",
@@ -78,7 +107,7 @@ def _tables_missing_from_prebuilt_ytserver(definition, server_binary):
         "no_internal_package",
     ],
 )
-def test_prebuilt_table_exemptions(tmp_path, resource, definition_exists, binary_exists, expected):
+def test_prebuilt_table_exemptions(tmp_path, resource, definition_exists, binary_exists, expected, expected_columns):
     definition = tmp_path / "ya.make"
     server_binary = tmp_path / "ytserver-all"
     if definition_exists:
@@ -86,6 +115,7 @@ def test_prebuilt_table_exemptions(tmp_path, resource, definition_exists, binary
     if binary_exists:
         server_binary.touch()
     assert _tables_missing_from_prebuilt_ytserver(definition, server_binary) == expected
+    assert _columns_missing_from_prebuilt_ytserver(definition, server_binary) == expected_columns
 
 
 @pytest.fixture(scope="module")
@@ -149,10 +179,10 @@ def test_python_catalogue_matches_cpp(yt_client):
         )
 
     package = "yt/packages/ytflow_latest"
-    allowed_missing = _tables_missing_from_prebuilt_ytserver(
-        yatest.common.source_path(f"{package}/ya.make"),
-        yatest.common.build_path(f"{package}/ytserver-all"),
-    )
+    package_definition = yatest.common.source_path(f"{package}/ya.make")
+    package_server_binary = yatest.common.build_path(f"{package}/ytserver-all")
+    allowed_missing = _tables_missing_from_prebuilt_ytserver(package_definition, package_server_binary)
+    allowed_missing_columns = _columns_missing_from_prebuilt_ytserver(package_definition, package_server_binary)
     missing_in_cpp = sorted(python_known - cpp_table_paths - allowed_missing)
     if missing_in_cpp:
         errors.append(
@@ -164,7 +194,10 @@ def test_python_catalogue_matches_cpp(yt_client):
 
     for table_path in sorted(cpp_table_paths & python_known):
         entry = python_entries[table_path]
-        python_columns = [_normalise_column(column) for column in entry["schema"]]
+        skipped_columns = allowed_missing_columns.get(table_path, set())
+        python_columns = [
+            _normalise_column(column) for column in entry["schema"] if column["name"] not in skipped_columns
+        ]
         server_schema = yt_client.get(f"{server_path}/{table_path}/@schema")
         server_columns = [_normalise_column(dict(column)) for column in server_schema]
         if python_columns != server_columns:

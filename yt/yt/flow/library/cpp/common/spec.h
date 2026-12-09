@@ -910,6 +910,8 @@ struct TDynamicTableRequestSpec
     NYTree::TSize SelectMinLimit;
     i64 SelectLimitMultiplier{};
     NYTree::TSize SelectMaxLimit;
+    //! Byte budget of a page when the loaded rows carry their sizes.
+    NYTree::TSize SelectMaxDataWeight;
 
     REGISTER_YSON_STRUCT(TDynamicTableRequestSpec);
 

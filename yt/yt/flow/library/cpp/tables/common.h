@@ -2,6 +2,10 @@
 
 #include "public.h"
 
+#include <yt/yt/client/api/public.h>
+
+#include <yt/yt/core/ypath/public.h>
+
 namespace NYT::NFlow::NTables {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -21,6 +25,37 @@ private:
     TDynamicTableRequestSpecPtr Spec_;
     i64 Current_;
 };
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Bounds a page by total stored data size.
+class TDataSizeLimiter
+{
+public:
+    explicit TDataSizeLimiter(i64 budget);
+
+    // Allows a single oversized row to make progress.
+    bool TryAdd(i64 size);
+
+    void Reset();
+
+private:
+    const i64 Budget_;
+
+    i64 PageBytes_ = 0;
+    bool PageEmpty_ = true;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::string MakeSelectQuery(
+    const NYPath::TYPath& path,
+    TStringBuf projection,
+    const std::vector<std::string>& conditions,
+    std::optional<i64> limit);
+
+//! Checks whether the table at |path| has the optional data_size column.
+bool IsDataSizeColumnPresent(const NApi::IClientPtr& client, const NYPath::TYPath& path);
 
 ////////////////////////////////////////////////////////////////////////////////
 
