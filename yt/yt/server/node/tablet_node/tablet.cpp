@@ -2207,6 +2207,7 @@ void TTablet::StopEpoch()
         CancelableContext_.Reset();
     }
 
+    ChaosData_->LastSuccessfulTrimTimestamp.store(MinTimestamp);
     ChaosData_->IsTrimInProgress.store(false);
 
     std::fill(EpochAutomatonInvokers_.begin(), EpochAutomatonInvokers_.end(), GetNullInvoker());

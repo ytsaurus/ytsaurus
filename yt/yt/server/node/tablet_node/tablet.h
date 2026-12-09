@@ -111,6 +111,7 @@ struct TChaosTabletData
     TAtomicObject<THashMap<TTabletId, i64>> CurrentReplicationRowIndexes;
     TAtomicObject<TTransactionId> PreparedWritePulledRowsTransactionId;
     TAtomicObject<TTransactionId> PreparedAdvanceReplicationProgressTransactionId;
+    std::atomic<TTimestamp> LastSuccessfulTrimTimestamp = MinTimestamp;
     std::atomic<bool> IsTrimInProgress = false;
     TAtomicIntrusivePtr<IPullerReplicaCache> PullerReplicaCache{GetDisabledPullerReplicaCache()};
 };
