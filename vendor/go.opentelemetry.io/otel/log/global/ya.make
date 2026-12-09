@@ -5,17 +5,13 @@ LICENSE(
     BSD-3-Clause
 )
 
-VERSION(v1.45.0)
+VERSION(v0.19.0)
 
 SRCS(
-    features.go
-    x.go
+    log.go
 )
 
-GO_TEST_SRCS(
-    features_test.go
-    x_test.go
-)
+GO_TEST_SRCS(log_test.go)
 
 END()
 
