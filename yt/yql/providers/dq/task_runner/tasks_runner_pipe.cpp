@@ -1,5 +1,7 @@
 #include "tasks_runner_pipe.h"
 
+#include "proportional_runner_executable.h"
+#include "proportional_runner_pool.h"
 #include "tasks_runner_pipe_process.h"
 
 #include <contrib/ydb/library/yql/dq/runtime/dq_input_channel.h>
@@ -221,8 +223,9 @@ public:
         return WorkDir;
     }
 
-    void Run()
+    void Run(TProportionalExecutable lease)
     {
+        ExecutableLease = std::move(lease);
 #ifdef _win_
         Y_ABORT_UNLESS(false);
 #else
@@ -232,11 +235,19 @@ public:
         int output[2];
         int error[2];
 
-        Y_ABORT_UNLESS(pipe(input) == 0);
+        const auto check = [this] (int result, const char* operation) {
+            if (result < 0) {
+                if (ExecutableLease) {
+                    ythrow TSystemError() << "Cannot " << operation << " for runner";
+                }
+                Y_ABORT("Cannot %s for runner", operation);
+            }
+        };
+        check(pipe(input), "pipe");
         TPipeHandle childInput(input[0]), parentInput(input[1]);
-        Y_ABORT_UNLESS(pipe(output) == 0);
+        check(pipe(output), "pipe");
         TPipeHandle parentOutput(output[0]), childOutput(output[1]);
-        Y_ABORT_UNLESS(pipe(error) == 0);
+        check(pipe(error), "pipe");
         TPipeHandle parentError(error[0]), childError(error[1]);
 
         Stdin.emplace(parentInput.Release());
@@ -247,7 +258,7 @@ public:
         Stderr.emplace(parentError.Release());
 
         const int pid = fork();
-        Y_ABORT_UNLESS(pid >= 0);
+        check(pid, "fork");
 
         if (pid == 0) {
             try {
@@ -278,6 +289,23 @@ public:
 #endif
     }
 
+    TString AcquireTaskFile(const IFileCache::TPtr& cache, const TString& objectId) {
+        if (!TaskFiles) {
+            TaskFiles = std::make_unique<TFilesHolder>(cache);
+        }
+        return TaskFiles->AcquireFile(objectId);
+    }
+
+    void ClosePipes() noexcept {
+        Stdin.reset();
+        Stdout.reset();
+        Stderr.reset();
+    }
+
+    bool HasExecutableLease() const noexcept {
+        return static_cast<bool>(ExecutableLease);
+    }
+
     virtual void Kill() {
         ProcessState.Kill();
     }
@@ -303,6 +331,10 @@ public:
     }
 
 protected:
+    // Retired processes keep task files charged until the destructor cleans up WorkDir.
+    TFilesHolder::TPtr TaskFiles;
+    // An issued runner may outlive both the cache entry and its factory.
+    TProportionalExecutable ExecutableLease;
     TString ExeName;
     const TVector<TString> Args;
     const THashMap<TString, TString> Env;
@@ -457,6 +489,7 @@ struct TPortoSettings {
     TString ContainerNamePrefix;
     bool EnableAnonLimitRaiseBeforeDestroy;
     TMaybe<TLocalJobProxySettings> LocalJobProxy;
+    bool HasPrivateExecutableDirectory = false;
 
     bool operator == (const TPortoSettings& o) const {
         return Enable == o.Enable && MemoryLimit == o.MemoryLimit && Layer == o.Layer && UseJobRoot == o.UseJobRoot;
@@ -489,18 +522,21 @@ public:
         , TmpDir("TmpDir" + ContainerName)
     {
         NFs::MakeDirectory(TmpDir);
-        auto pos = ExeName.rfind("/");
-        TString name = ExeName.substr(pos + 1);
 
         if (portoSettings.ContainerNamePrefix) {
             ContainerName = portoSettings.ContainerNamePrefix + "/" + ContainerName;
         }
 
-        YQL_CLOG(DEBUG, ProviderDq) << "HardLink " << ExeName << " -> '" << WorkDir << "/" << name << "'";
-        if (NFs::HardLink(ExeName, WorkDir + "/" + name)) {
-            ExeName = WorkDir + "/" + name;
-        } else {
-            YQL_CLOG(DEBUG, ProviderDq) << "HardLink Failed " << ExeName << "'" << WorkDir << "/" << name << "'";
+        // A pinned cache executable already has a private bind source. A second
+        // link in Slot-N would survive a worker crash and be indexed by the cache.
+        if (!portoSettings.HasPrivateExecutableDirectory) {
+            const auto name = ExeName.substr(ExeName.rfind("/") + 1);
+            YQL_CLOG(DEBUG, ProviderDq) << "HardLink " << ExeName << " -> '" << WorkDir << "/" << name << "'";
+            if (NFs::HardLink(ExeName, WorkDir + "/" + name)) {
+                ExeName = WorkDir + "/" + name;
+            } else {
+                YQL_CLOG(DEBUG, ProviderDq) << "HardLink Failed " << ExeName << "'" << WorkDir << "/" << name << "'";
+            }
         }
     }
 
@@ -1591,29 +1627,33 @@ public:
     TTaskRunner(
         std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc,
         const NDqProto::TDqTask& task,
-        TFilesHolder::TPtr&& filesHolder,
         THolder<TChildProcess>&& command,
         ui64 stageId,
         const TString& traceId)
         : TraceId(traceId)
         , Task(task)
         , RuntimeSettings(DeserializeRuntimeSettingsFromProto(Task.GetProgram().GetRuntimeSettings()))
-        , FilesHolder(std::move(filesHolder))
         , Alloc(alloc)
         , AllocatedHolder(std::make_optional<TAllocatedHolder>(*Alloc, "TDqTaskRunnerProxy"))
         , Running(true)
-        , Command(std::move(command))
         , StderrReader(MakeHolder<TThread>([this] () { ReadStderr(); }))
-        , Output(Command->GetStdin())
-        , Input(Command->GetStdout())
+        , Output(command->GetStdin())
+        , Input(command->GetStdout())
         , TaskId(Task.GetId())
         , StageId(stageId)
     {
+        // The caller retains ownership until all throwing member initializers finish.
+        Command = std::move(command);
         try {
             InitTaskMeta();
             InitChannels();
             StderrReader->Start();
         } catch (...) {
+            if (Command->HasExecutableLease()) {
+                // The factory closes the pipes and schedules cleanup without waiting for Porto.
+                command = std::move(Command);
+                throw;
+            }
             try {
                 Command->Kill();
             } catch (...) { }
@@ -1916,7 +1956,6 @@ private:
     const TString TraceId;
     NDqProto::TDqTask Task;
     TRuntimeSettings::TConstPtr RuntimeSettings;
-    TFilesHolder::TPtr FilesHolder;
     THashMap<TString, TString> SecureParams;
     THashMap<TString, TString> TaskParams;
     TVector<TString> ReadRanges;
@@ -1961,16 +2000,18 @@ public:
     TDqTaskRunner(
         std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc,
         const NDqProto::TDqTask& task,
-        TFilesHolder::TPtr&& filesHolder,
         THolder<TChildProcess>&& command,
-        ui64 stageId,
+        ui64 metaStageId,
         const TString& traceId)
-        : Delegate(new TTaskRunner(alloc, task, std::move(filesHolder), std::move(command), stageId, traceId))
-        , Task(task)
-    { }
+        : TaskId(task.GetId())
+        , StageId(task.GetStageId())
+    {
+        // Keep the process with the factory until all wrapper members have been initialized.
+        Delegate = MakeIntrusive<TTaskRunner>(alloc, task, std::move(command), metaStageId, traceId);
+    }
 
     ui64 GetTaskId() const override {
-        return Task.GetId();
+        return TaskId;
     }
 
     void SetSpillerFactory(std::shared_ptr<ISpillerFactory>) override {
@@ -1990,7 +2031,7 @@ public:
         Y_UNUSED(execCtx);
         Y_UNUSED(watermarksTracker);
         Y_UNUSED(sourceWatermarksTracker);
-        Y_ABORT_UNLESS(Task.GetId() == task.GetId());
+        Y_ABORT_UNLESS(TaskId == task.GetId());
         try {
             auto result = Delegate->Prepare(memoryLimits);
             Y_UNUSED(result);
@@ -2020,11 +2061,11 @@ public:
         if (!channel) {
             channel = new TDqInputChannel(
                 Delegate->GetInputChannel(channelId),
-                Task.GetId(),
+                TaskId,
                 channelId,
-                Task.GetStageId(),
+                StageId,
                 Delegate.Get());
-            Stats.InputChannels[Task.GetStageId()][channelId] = channel;
+            Stats.InputChannels[StageId][channelId] = channel;
         }
         return channel;
     }
@@ -2039,11 +2080,11 @@ public:
         if (!channel) {
             channel = new TDqOutputChannel(
                 Delegate->GetOutputChannel(channelId),
-                Task.GetId(),
+                TaskId,
                 channelId,
-                Task.GetStageId(),
+                StageId,
                 Delegate.Get());
-            Stats.OutputChannels[Task.GetStageId()][channelId] = channel;
+            Stats.OutputChannels[StageId][channelId] = channel;
         }
         return channel;
     }
@@ -2109,7 +2150,7 @@ public:
             NDqProto::TCommandHeader header;
             header.SetVersion(3);
             header.SetCommand(NDqProto::TCommandHeader::GET_METERING_STATS);
-            header.SetTaskId(Task.GetId());
+            header.SetTaskId(TaskId);
             header.Save(&Delegate->GetOutput());
 
             NDqProto::TMeteringStatsResponse response;
@@ -2133,7 +2174,7 @@ public:
             NDqProto::TCommandHeader header;
             header.SetVersion(3);
             header.SetCommand(NDqProto::TCommandHeader::GET_STATS);
-            header.SetTaskId(Task.GetId());
+            header.SetTaskId(TaskId);
             header.Save(&Delegate->GetOutput());
 
             NDqProto::TGetStatsResponse response;
@@ -2201,7 +2242,8 @@ public:
 
 private:
     TIntrusivePtr<TTaskRunner> Delegate;
-    NDqProto::TDqTask Task;
+    const ui64 TaskId;
+    const ui32 StageId;
     mutable TDqTaskRunnerStats Stats;
     mutable TDqMeteringStats MeteringStats;
 
@@ -2283,54 +2325,105 @@ public:
         , Revision(options.Revision
             ? *options.Revision
             : GetProgramHash())
-        , Counters(std::make_shared<TPipeFactoryCounters>(
-              options.Counters ? options.Counters : MakeIntrusive<NMonitoring::TDynamicCounters>()))
-        , ProcessHolder(Counters)
-        , TaskScheduler(1)
+        , CounterRoot(options.Counters ? options.Counters : MakeIntrusive<NMonitoring::TDynamicCounters>())
+        , Counters(std::make_shared<TPipeFactoryCounters>(CounterRoot))
         , MaxProcesses(options.MaxProcesses)
         , PortoCtlPath(options.PortoCtlPath)
     {
-        Start(ExePath, PortoSettings);
-        TaskScheduler.Start();
+        if (options.EnableProportionalRunnerPool) {
+            const auto builtin = std::make_shared<const TString>(ExePath);
+            const auto initialKey = MakeProportionalKey(/*objectId=*/{}, PortoSettings);
+            ProportionalPool = MakeHolder<TProportionalPool>(MaxProcesses, options.ProportionalRunnerPoolWindowSize,
+                ExePath.empty() ? Nothing() : MakeMaybe(initialKey), CounterRoot,
+                TProportionalPool::TCallbacks{
+                    .Pin = [this, builtin] (const TProportionalRunnerKey& key) {
+                        return key.ObjectId.empty() ? builtin : AcquireProportionalExecutable(FileCache, key.ObjectId);
+                    },
+                    .Launch = [this] (const TProportionalRunnerKey& key, const TProportionalExecutable& lease) {
+                        auto settings = PortoSettings;
+                        settings.Enable = key.EnablePorto;
+                        settings.MemoryLimit = key.MemoryLimit;
+                        settings.HasPrivateExecutableDirectory = !key.ObjectId.empty();
+                        return StartOne(*lease, settings, lease);
+                    },
+                    .IsAlive = [] (auto& process) { return process->IsAlive(); },
+                    .Stop = [] (auto& process) {
+                        process->ClosePipes();
+                        try {
+                            process->Kill();
+                        } catch (...) {
+                            YQL_CLOG(ERROR, ProviderDq) << "Failed to kill unused runner: " << CurrentExceptionMessage();
+                        }
+                        process->Wait(TDuration::Seconds(1));
+                    },
+                });
+            YQL_CLOG(INFO, ProviderDq) << "Proportional runner pool enabled, budget " << MaxProcesses
+                << ", demand window " << options.ProportionalRunnerPoolWindowSize;
+        } else {
+            ProcessHolder = MakeHolder<TProcessHolder>(Counters);
+            TaskScheduler = MakeHolder<TTaskScheduler>(1);
+            Start(ExePath, PortoSettings);
+            TaskScheduler->Start();
+        }
     }
 
     ~TPipeFactory() override {
         // Refill callbacks capture this: finish them while all members are alive.
-        TaskScheduler.Stop();
+        if (TaskScheduler) {
+            TaskScheduler->Stop();
+        }
     }
 
     ITaskRunner::TPtr GetOld(std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc, const NDq::TDqTaskSettings& tmp, const TString& traceId) override {
-        Y_UNUSED(alloc);
-        Yql::DqsProto::TTaskMeta taskMeta;
-        tmp.GetMeta().UnpackTo(&taskMeta);
-        ui64 stageId = taskMeta.GetStageId();
-        auto result = GetExecutorForTask(taskMeta.GetFiles(), taskMeta.GetSettings());
-        auto [task, filesHolder] = PrepareTask(tmp, result.Get());
-        return new TTaskRunner(alloc, task, std::move(filesHolder), std::move(result), stageId, traceId);
+        return CreateRunner<TTaskRunner>(alloc, tmp, traceId);
     }
 
-    TIntrusivePtr<NDq::IDqTaskRunner> Get(std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc, const NDq::TDqTaskSettings& tmp, NDqProto::EDqStatsMode statsMode, const TString& traceId) override
-    {
+    TIntrusivePtr<NDq::IDqTaskRunner> Get(std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc, const NDq::TDqTaskSettings& tmp, NDqProto::EDqStatsMode statsMode, const TString& traceId) override {
         Y_UNUSED(statsMode);
-        Y_UNUSED(alloc);
-        Yql::DqsProto::TTaskMeta taskMeta;
-        tmp.GetMeta().UnpackTo(&taskMeta);
-
-        auto result = GetExecutorForTask(taskMeta.GetFiles(), taskMeta.GetSettings());
-        auto [task, filesHolder] = PrepareTask(tmp, result.Get());
-        return new TDqTaskRunner(alloc, task, std::move(filesHolder), std::move(result), taskMeta.GetStageId(), traceId);
+        return CreateRunner<TDqTaskRunner>(alloc, tmp, traceId);
     }
 
 private:
-    THolder<TChildProcess> StartOne(const TString& exePath, const TPortoSettings& portoSettings) {
-        return CreateChildProcess(PortoCtlPath, FileCache->GetDir(), exePath, Args, Env, ContainerId++, portoSettings, Counters);
+    using TProportionalPool = TProportionalRunnerPool<THolder<TChildProcess>, TProportionalExecutable>;
+
+    static TProportionalRunnerKey MakeProportionalKey(const TString& objectId, const TPortoSettings& settings) {
+        if (settings.Enable) {
+            return {
+                .ObjectId = objectId,
+                .EnablePorto = true,
+                .MemoryLimit = settings.MemoryLimit,
+                .Layer = settings.Layer,
+            };
+        }
+        return {.ObjectId = objectId};
+    }
+
+    template <class TRunner>
+    TRunner* CreateRunner(const std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc>& alloc, const NDq::TDqTaskSettings& tmp, const TString& traceId) {
+        Yql::DqsProto::TTaskMeta taskMeta;
+        tmp.GetMeta().UnpackTo(&taskMeta);
+        auto process = GetExecutorForTask(taskMeta.GetFiles(), taskMeta.GetSettings());
+        try {
+            auto task = PrepareTask(tmp, process.Get());
+            return new TRunner(alloc, task, std::move(process), taskMeta.GetStageId(), traceId);
+        } catch (...) {
+            if (ProportionalPool && process) {
+                process->ClosePipes();
+                ProportionalPool->Retire(std::move(process));
+            }
+            throw;
+        }
+    }
+
+    THolder<TChildProcess> StartOne(const TString& exePath, const TPortoSettings& portoSettings, TProportionalExecutable lease = {}) {
+        return CreateChildProcess(PortoCtlPath, FileCache->GetDir(), exePath, Args, Env, ContainerId++, portoSettings, Counters, std::move(lease));
     }
 
     void Start(const TString& exePath, const TPortoSettings& portoSettings) {
         const auto key = GetKey(exePath, portoSettings);
-        while (static_cast<int>(ProcessHolder.Size()) < MaxProcesses) {
+        while (static_cast<int>(ProcessHolder->Size()) < MaxProcesses) {
             auto process = StartOne(exePath, portoSettings);
-            ProcessHolder.Put(key, std::move(process));
+            ProcessHolder->Put(key, std::move(process));
         }
     }
 
@@ -2341,12 +2434,12 @@ private:
             Start(exePath, portoSettings);
         });
 
-        Y_ABORT_UNLESS(TaskScheduler.Add(MakeIntrusive<TJob>(promise), TInstant()));
+        Y_ABORT_UNLESS(TaskScheduler->Add(MakeIntrusive<TJob>(promise), TInstant()));
     }
 
     void StopJobs(TList<THolder<TChildProcess>>&& stopList) {
         *Counters->ProcessesPendingStop += stopList.size();
-        Y_ABORT_UNLESS(TaskScheduler.Add(MakeIntrusive<TStopJob>(std::move(stopList), Counters), TInstant()));
+        Y_ABORT_UNLESS(TaskScheduler->Add(MakeIntrusive<TStopJob>(std::move(stopList), Counters), TInstant()));
     }
 
     TString GetKey(const TString& exePath, const TPortoSettings& settings)
@@ -2354,10 +2447,9 @@ private:
         return exePath + "," + settings.ToString();
     }
 
-    std::tuple<NDqProto::TDqTask, TFilesHolder::TPtr> PrepareTask(const NDq::TDqTaskSettings& tmp, TChildProcess* result) {
+    NDqProto::TDqTask PrepareTask(const NDq::TDqTaskSettings& tmp, TChildProcess* result) {
         // get files from fileCache
         auto task = tmp.GetSerializedTask();
-        auto filesHolder = std::make_unique<TFilesHolder>(FileCache);
         Yql::DqsProto::TTaskMeta taskMeta;
 
         task.GetMeta().UnpackTo(&taskMeta);
@@ -2366,7 +2458,7 @@ private:
         YQL_CLOG(TRACE, ProviderDq) << "PrepareTask: files " << files->size();
         for (auto& file : *files) {
             if (file.GetObjectType() != Yql::DqsProto::TFile::EEXE_FILE) {
-                const auto path = filesHolder->AcquireFile(file.GetObjectId());
+                const auto path = result->AcquireTaskFile(FileCache, file.GetObjectId());
                 auto name = file.GetName();
                 switch (file.GetObjectType()) {
                     case Yql::DqsProto::TFile::EUDF_FILE:
@@ -2385,7 +2477,7 @@ private:
         taskParams[WorkingDirectoryDontInitParamName] = "true";
         task.MutableMeta()->PackFrom(taskMeta);
 
-        return std::make_tuple(task, std::move(filesHolder));
+        return task;
     }
 
     TFsPath MakeLocalPath(TString fileName) {
@@ -2431,8 +2523,13 @@ private:
             YQL_CLOG(DEBUG, ProviderDq) << "Porto enabled";
         }
 
+        const bool builtin = executorId.empty() || Revision.empty() || executorId == Revision;
+        if (ProportionalPool) {
+            return ProportionalPool->Acquire(MakeProportionalKey(builtin ? TString{} : executorId, portoSettings));
+        }
+
         TString exePath;
-        if (executorId.empty() || Revision.empty() || executorId == Revision) {
+        if (builtin) {
             exePath = ExePath;
         } else {
             auto maybeExeFile = FileCache->FindFile(executorId);
@@ -2444,7 +2541,7 @@ private:
 
         auto key = GetKey(exePath, portoSettings);
         TList<THolder<TChildProcess>> stopList;
-        THolder<TChildProcess> result = ProcessHolder.Acquire(key, &stopList);
+        THolder<TChildProcess> result = ProcessHolder->Acquire(key, &stopList);
         // Transfer evicted runners to cleanup before preparing their replacement,
         // which can throw while creating Porto bind targets.
         if (!stopList.empty()) {
@@ -2465,7 +2562,8 @@ private:
         const THashMap<TString, TString>& env,
         i64 containerId,
         const TPortoSettings& portoSettings,
-        const TPipeFactoryCountersPtr& counters)
+        const TPipeFactoryCountersPtr& counters,
+        TProportionalExecutable lease)
     {
         THolder<TChildProcess> command;
         if (portoSettings.Enable) {
@@ -2477,7 +2575,7 @@ private:
         for (const auto& arg: args) {
             YQL_CLOG(DEBUG, ProviderDq) << "Arg: " << arg;
         }
-        command->Run();
+        command->Run(std::move(lease));
         return command;
     }
 
@@ -2493,11 +2591,14 @@ private:
 
     const TString Revision;
 
+    const NMonitoring::TDynamicCounterPtr CounterRoot;
     const TPipeFactoryCountersPtr Counters;
-    TProcessHolder ProcessHolder;
-    TTaskScheduler TaskScheduler;
+    THolder<TProcessHolder> ProcessHolder;
+    THolder<TTaskScheduler> TaskScheduler;
     const int MaxProcesses;
     const TString PortoCtlPath;
+    // Destroy first: the pool joins its worker before the captured factory state goes away.
+    THolder<TProportionalPool> ProportionalPool;
 };
 
 IProxyFactory::TPtr CreatePipeFactory(

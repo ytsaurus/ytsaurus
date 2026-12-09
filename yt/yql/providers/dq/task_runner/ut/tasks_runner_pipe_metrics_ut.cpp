@@ -38,6 +38,7 @@ public:
     TMaybe<TString> FindFile(const TString&) override { return Nothing(); }
     TMaybe<TString> AcquireFile(const TString&) override { return Nothing(); }
     void ReleaseFile(const TString&) override { }
+    std::shared_ptr<const TString> AcquireFileLink(const TString&, const TString&, TFileHandle&&) override { return {}; }
     bool Contains(const TString&) override { return false; }
     void Walk(const std::function<void(const TString&)>&) override { }
     i64 FreeDiskSize() override { return 0; }
@@ -162,7 +163,47 @@ private:
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPipeMetricsTest) {
-    Y_UNIT_TEST(MetricBudgetIsSixteenScalars)
+    Y_UNIT_TEST(ProportionalIsOptInAndCleansUpFailedDemandWithZeroBudget)
+    {
+        TTempDir directory;
+        TPipeFactoryOptions options;
+        options.ExecPath = "/bin/cat";
+        options.FileCache = MakeIntrusive<TEmptyFileCache>(directory.Name());
+        options.MaxProcesses = 0;
+        options.Counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        options.ProportionalRunnerPoolWindowSize = 2;
+        {
+            auto legacy = CreatePipeFactory(options);
+            UNIT_ASSERT(!options.Counters->FindCounter("PoolPolicyEvictions"));
+        }
+        options.EnableProportionalRunnerPool = true;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(CreatePipeFactory(options), yexception, "window");
+        options.ProportionalRunnerPoolWindowSize = 3;
+        auto factory = CreatePipeFactory(options);
+        Yql::DqsProto::TTaskMeta meta;
+        auto* missing = meta.AddFiles();
+        missing->SetObjectType(Yql::DqsProto::TFile::EUSER_FILE);
+        missing->SetObjectId("missing");
+        NDqProto::TDqTask task;
+        task.MutableMeta()->PackFrom(meta);
+        const NDq::TDqTaskSettings settings(&task);
+        const auto missesWithoutTarget = options.Counters->FindCounter("PoolAcquireMissesWithoutTarget");
+        UNIT_ASSERT(missesWithoutTarget);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(factory->GetOld(nullptr, settings), std::runtime_error, "Cannot find object");
+        UNIT_ASSERT_VALUES_EQUAL(missesWithoutTarget->Val(), 1);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(factory->Get(nullptr, settings, NDqProto::DQ_STATS_MODE_NONE), std::runtime_error, "Cannot find object");
+        factory.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(options.Counters->FindCounter("PoolAcquireMisses")->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(missesWithoutTarget->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(options.Counters->FindCounter("PoolStopDelayCount")->Val(), 2);
+        for (const auto* name : {"PoolPolicyEvictions", "PoolRefillErrors", "ProcessesPendingStop"}) {
+            auto counter = options.Counters->FindCounter(name);
+            UNIT_ASSERT_C(counter, name);
+            UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 0);
+        }
+    }
+
+    Y_UNIT_TEST(MetricBudgetByPoolStrategy)
     {
         struct TCounterVisitor: public NMonitoring::ICountableConsumer {
             int Scalars = 0;
@@ -180,17 +221,36 @@ Y_UNIT_TEST_SUITE(TPipeMetricsTest) {
 
             void OnGroupBegin(const TString&, const TString&, const NMonitoring::TDynamicCounters*) override { }
             void OnGroupEnd(const TString&, const TString&, const NMonitoring::TDynamicCounters*) override { }
-        } visitor;
+        };
 
-        TPipeMetricsFixture fixture(/*poolSize*/ 0);
-        fixture.Counters->Accept({}, {}, visitor);
-        UNIT_ASSERT_VALUES_EQUAL(visitor.Histograms, 0);
-        UNIT_ASSERT_VALUES_EQUAL(visitor.Scalars, 16);
-        for (const auto* name : {"PoolStopDelayCount", "PoolStopDelayTotalUs", "PortoCleanupCount", "PortoCleanupTotalUs"}) {
-            const auto counter = fixture.Counters->FindCounter(name);
-            UNIT_ASSERT_C(counter, name);
-            UNIT_ASSERT_C(counter->ForDerivative(), name);
-            UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 0);
+        TTempDir directory;
+        TPipeFactoryOptions options;
+        options.ExecPath = "/bin/cat";
+        options.FileCache = MakeIntrusive<TEmptyFileCache>(directory.Name());
+        options.MaxProcesses = 0;
+        for (bool proportional : {false, true}) {
+            options.Counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+            options.EnableProportionalRunnerPool = proportional;
+            auto factory = CreatePipeFactory(options);
+            TCounterVisitor visitor;
+            options.Counters->Accept({}, {}, visitor);
+            UNIT_ASSERT_VALUES_EQUAL(visitor.Histograms, 0);
+            UNIT_ASSERT_VALUES_EQUAL(visitor.Scalars, proportional ? 19 : 16);
+            UNIT_ASSERT(!options.Counters->FindCounter("PoolWarmProcessesInFlight"));
+            for (const auto* name : {"PoolPolicyEvictions", "PoolRefillErrors", "PoolAcquireMissesWithoutTarget"}) {
+                const auto counter = options.Counters->FindCounter(name);
+                UNIT_ASSERT_VALUES_EQUAL_C(bool(counter), proportional, name);
+                if (proportional) {
+                    UNIT_ASSERT_C(counter->ForDerivative(), name);
+                    UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 0);
+                }
+            }
+            for (const auto* name : {"PoolStopDelayCount", "PoolStopDelayTotalUs", "PortoCleanupCount", "PortoCleanupTotalUs"}) {
+                const auto counter = options.Counters->FindCounter(name);
+                UNIT_ASSERT_C(counter, name);
+                UNIT_ASSERT_C(counter->ForDerivative(), name);
+                UNIT_ASSERT_VALUES_EQUAL(counter->Val(), 0);
+            }
         }
     }
 
