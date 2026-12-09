@@ -785,6 +785,7 @@ TFuture<IBlockDevicePtr> TNbdVolumeFactory::CreateRWChunkNbdDevice(
         Bootstrap_->GetNbdServer()->GetInvoker(),
         std::move(chunkOptions.DataNodeChannel),
         std::move(chunkOptions.SessionId),
+        Bootstrap_->GetNodeMemoryUsageTracker()->WithCategory(EMemoryCategory::NbdPageCache),
         Bootstrap_->GetNbdServer()->GetLogger());
 
     YT_TLOG_DEBUG("Created NBD device");

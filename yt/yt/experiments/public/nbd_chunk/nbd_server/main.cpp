@@ -101,6 +101,7 @@ protected:
                 threadPool->GetInvoker(),
                 std::move(channel),
                 /*sessionId*/ NChunkClient::TSessionId(),
+                /*pageCacheMemoryTracker*/ nullptr,
                 logger);
 
             NConcurrency::WaitFor(device->Initialize()).ThrowOnError();
