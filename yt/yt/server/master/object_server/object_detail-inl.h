@@ -69,7 +69,7 @@ template <class T>
         THROW_ERROR_EXCEPTION(
             NSecurityClient::EErrorCode::SafeModeEnabled,
             "Permission check is not possible: cluster is in safe mode; "
-            "check for announces at https://infra.yandex-team.ru before reporting any issues");
+            "check for announces at https://idp.yandex-team.ru/infralenta before reporting any issues");
     }
 
     auto* user = securityManager->GetUserByNameOrThrow(userName, true /*activeLifeStageOnly*/);
