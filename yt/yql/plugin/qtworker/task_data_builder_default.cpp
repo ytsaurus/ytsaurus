@@ -52,6 +52,7 @@ public:
             ? NYql::NProto::ESyntax::UDF_META
             : NYql::NProto::ESyntax::SQLv1);
         data.SetProgram(context.QueryText);
+        data.SetTaskProducer(NYql::NProto::TTaskData::QT);
         data.SetUsername(context.UserContext.User);
         data.SetStaffAffiliation(context.UserContext.IsExternal() ? NYql::NProto::EXTERNAL : NYql::NProto::YANDEX);
         data.SetUserIsRobot(context.UserContext.IsRobot());
