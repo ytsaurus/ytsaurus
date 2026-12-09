@@ -224,6 +224,7 @@ FROM base-ytsaurus-python-packages AS base-server
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get install -y \
   containerd \
+  isal \
   openjdk-11-jdk \
   openjdk-17-jdk \
   java-common
