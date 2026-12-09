@@ -1,4 +1,4 @@
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/logging/config.h>
@@ -195,7 +195,6 @@ int CountLinesContaining(const TString& path, TStringBuf marker)
     return count;
 }
 
-// Local poll loop: linking test_framework's WaitForPredicate breaks the backtrace enricher test.
 template <typename TPredicate>
 bool PollUntil(TPredicate predicate)
 {

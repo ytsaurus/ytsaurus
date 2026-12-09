@@ -47,6 +47,7 @@ target_link_libraries(library-cpp-misc PUBLIC
   yt-yt-core
   cpp-misc-proto
   library-cpp-client
+  library-cpp-status_profiler
   yt-library-backtrace_introspector
 )
 
@@ -76,7 +77,6 @@ target_sources(library-cpp-misc PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/retryable_client.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/retryable_transaction.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/self_signed_certificate.cpp
-  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/status_profiler.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/misc/weighted_random.cpp
 )
 
@@ -110,6 +110,7 @@ target_link_libraries(library-cpp-misc.global PUBLIC
   yt-yt-core
   cpp-misc-proto
   library-cpp-client
+  library-cpp-status_profiler
   yt-library-backtrace_introspector
 )
 

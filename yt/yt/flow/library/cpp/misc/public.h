@@ -2,6 +2,8 @@
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
 #include <library/cpp/yt/error/error.h>
 #include <library/cpp/yt/memory/ref_counted.h>
 
@@ -21,8 +23,6 @@ DECLARE_REFCOUNTED_STRUCT(TBacktraceEnricherDynamicSpec);
 
 DECLARE_REFCOUNTED_CLASS(IRetryableClient)
 DECLARE_REFCOUNTED_CLASS(TRetryableErrorHolder);
-DECLARE_REFCOUNTED_STRUCT(IStatusErrorState);
-DECLARE_REFCOUNTED_STRUCT(IStatusProfiler);
 DECLARE_REFCOUNTED_STRUCT(TDynamicRetryableClientSpec)
 
 DECLARE_REFCOUNTED_CLASS(IRetryableTransaction)
