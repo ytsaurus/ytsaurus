@@ -2689,7 +2689,7 @@ public:
             error = TError(
                 NSecurityClient::EErrorCode::SafeModeEnabled,
                 "Access denied for user %Qv: cluster is in safe mode; "
-                "check for announces at https://infra.yandex-team.ru before reporting any issues",
+                "check for announces at https://idp.yandex-team.ru/infralenta before reporting any issues",
                 user->GetName());
             return ThrowAuthorizationError(
                 std::move(error),
