@@ -317,7 +317,7 @@ void TTimerSpec::Register(TRegistrar registrar)
 void TKeyVisitorTimeFilterSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("match_mode", &TThis::MatchMode)
-        .Default(EKeyVisitorMatchMode::Any);
+        .Default(EKeyVisitorMatchMode::All);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
