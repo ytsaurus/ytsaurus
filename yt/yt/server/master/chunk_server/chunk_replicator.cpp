@@ -1120,6 +1120,7 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
 
     auto* node = context->GetNode();
     auto nodeHolder = TEphemeralObjectPtr<TNode>(node);
+    auto nodeRegistrationRevision = node->GetRegistrationRevision();
 
     const auto& resourceUsage = context->GetNodeResourceUsage();
     const auto& resourceLimits = context->GetNodeResourceLimits();
@@ -1184,6 +1185,10 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
     }
 
     auto pullReplicas = chunkReplicaFetcher->GetChunkReplicas(pullChunks, /*includeUnapproved*/ false);
+    // Replica fetching may switch context, allowing the node to be unregistered or removed.
+    if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+        return;
+    }
 
     // Move CRP-enabled chunks from pull to push queues.
     for (const auto& [chunkId, replicasOrError] : pullReplicas) {
@@ -1288,6 +1293,10 @@ void TChunkReplicator::ScheduleReplicationJobs(IJobSchedulingContext* context)
 
     // TODO(aleksandra-zh): maybe unite this with getting pull chunk replicas.
     auto chunkReplicas = chunkReplicaFetcher->GetChunkReplicas(chunksToReplicate, /*includeUnapproved*/ false);
+    // Replica fetching may switch context, allowing the node to be unregistered or removed.
+    if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+        return;
+    }
 
     // Schedule replication jobs. Iterate chunks to preserve order.
     for (const auto& chunk : chunksToReplicate) {
@@ -1528,6 +1537,8 @@ void TChunkReplicator::ScheduleRepairJobs(IJobSchedulingContext* context)
     const auto& chunkReplicaFetcher = chunkManager->GetChunkReplicaFetcher();
 
     auto* node = context->GetNode();
+    auto nodeHolder = TEphemeralObjectPtr<TNode>(node);
+    auto nodeRegistrationRevision = node->GetRegistrationRevision();
 
     const auto& resourceUsage = context->GetNodeResourceUsage();
     const auto& resourceLimits = context->GetNodeResourceLimits();
@@ -1594,6 +1605,10 @@ void TChunkReplicator::ScheduleRepairJobs(IJobSchedulingContext* context)
     }
 
     auto replicas = chunkReplicaFetcher->GetChunkReplicas(chunks, /*includeUnapproved*/ false);
+    // Replica fetching may switch context, allowing the node to be unregistered or removed.
+    if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+        return;
+    }
 
     // Schedule repair jobs.
     for (const auto& chunk : chunks) {

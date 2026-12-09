@@ -1451,6 +1451,14 @@ i64 TNode::ComputeTotalDestroyedReplicaCount() const
         });
 }
 
+bool TNode::CheckDataNodeIsAliveAndUnchanged(NHydra::TRevision revision) const
+{
+    return IsObjectAlive(this) &&
+        HasAliveLocalState() &&
+        ReportedDataNodeHeartbeat() &&
+        RegistrationRevision_ == revision;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void TNodePtrAddressFormatter::operator()(TStringBuilderBase* builder, TNode* node) const
