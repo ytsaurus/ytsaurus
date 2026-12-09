@@ -471,6 +471,10 @@ void TDynamicChunkTreeBalancerConfig::Register(TRegistrar registrar)
 
 void TDynamicAllyReplicaManagerConfig::Register(TRegistrar registrar)
 {
+    registrar.Parameter("max_replica_announcements_per_heartbeat", &TThis::MaxReplicaAnnouncementsPerHeartbeat)
+        .GreaterThan(0)
+        .Default(50'000);
+
     registrar.Parameter("underreplicated_chunk_announcement_request_delay", &TThis::UnderreplicatedChunkAnnouncementRequestDelay)
         .Default(TDuration::Seconds(60));
 

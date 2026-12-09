@@ -485,6 +485,10 @@ DEFINE_REFCOUNTED_TYPE(TDynamicChunkTreeBalancerConfig)
 struct TDynamicAllyReplicaManagerConfig
     : public NYTree::TYsonStruct
 {
+    //! Maximum number of replica announcements in a data node heartbeat reply.
+    //! Excess new announcements are scheduled as endorsements.
+    int MaxReplicaAnnouncementsPerHeartbeat;
+
     //! When a chunk is not fully replicated by approved replicas, its new replicas
     //! still announce replicas to allies but with a certain delay.
     TDuration UnderreplicatedChunkAnnouncementRequestDelay;

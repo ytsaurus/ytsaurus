@@ -4,6 +4,8 @@ from yt_commands import (
     authors, wait, create, ls, get, set, exists, write_table,
     get_singular_chunk_id, set_node_banned)
 
+from yt.environment.helpers import Restarter, NODES_SERVICE
+
 
 import pytest
 
@@ -194,3 +196,54 @@ class TestAllyReplicasMulticell(TestAllyReplicas):
         "11": {"roles": ["chunk_host"]},
         "12": {"roles": ["chunk_host"]},
     }
+
+##################################################################
+
+
+class TestAllyReplicasHeartbeatLimit(TestAllyReplicas):
+    ENABLE_MULTIDAEMON = False  # There are component restarts.
+    NUM_NODES = 3
+    STORE_LOCATION_COUNT = 2
+
+    ANNOUNCEMENT_LIMIT = 2
+    FULL_HEARTBEAT_COUNT = STORE_LOCATION_COUNT
+    DELTA_DYNAMIC_MASTER_CONFIG = {
+        "chunk_manager": {
+            "ally_replica_manager": {
+                "max_replica_announcements_per_heartbeat": ANNOUNCEMENT_LIMIT,
+                "safe_online_node_count": 4,
+                "underreplicated_chunk_announcement_request_delay": 0,
+            },
+        },
+    }
+
+    @authors("khlebnikov")
+    def test_ally_replicas(self):
+        self._create_table("//tmp/t")
+        for index in range(12):
+            write_table("<append=%true>//tmp/t", [{"a": index}])
+        chunk_ids = get("//tmp/t/@chunk_ids")
+        assert len(chunk_ids) == 12
+        for chunk_id in chunk_ids:
+            wait(lambda: get("#{}/@approved_replica_count".format(chunk_id)) == 3)
+
+        with Restarter(self.Env, NODES_SERVICE):
+            pass
+
+        for chunk_id in chunk_ids:
+            wait(lambda: get("#{}/@approved_replica_count".format(chunk_id)) == 3)
+
+        # Endorsements and peer announcements remain paused, exposing only the
+        # requests received in the full heartbeat replies after the restart.
+        for node in ls("//sys/cluster_nodes"):
+            orchid = "//sys/cluster_nodes/{}/orchid/data_node/stored_chunks".format(node)
+            announced_chunk_count = sum(
+                bool(get("{}/{}/ally_replicas".format(orchid, chunk_id)))
+                for chunk_id in chunk_ids)
+            assert 0 < announced_chunk_count <= self.ANNOUNCEMENT_LIMIT * self.FULL_HEARTBEAT_COUNT
+
+        wait(lambda: self._get_endorsement_count(chunk_ids[0]) > 0)
+        set("//sys/@config/chunk_manager/ally_replica_manager/safe_online_node_count", 0)
+        for chunk_id in chunk_ids:
+            self._wait_ally_replicas_consistency(chunk_id)
+        wait(lambda: self._get_endorsement_count(chunk_ids[0]) == 0)
