@@ -189,6 +189,9 @@ void WriteInteger(TCheckedSkiffWriter* writer, EWireType wireType, T value)
         case EWireType::Int64:
             writer->WriteInt64(static_cast<i64>(value));
             break;
+        case EWireType::VarInt32:
+            writer->WriteVarInt32(static_cast<i32>(value));
+            break;
         case EWireType::Uint8:
             writer->WriteUint8(static_cast<ui8>(value));
             break;
@@ -329,6 +332,40 @@ struct TExpectedError
     std::string Substring;
 };
 
+constexpr TStringBuf QuotedEncodedSurrogates = "\"\xED\xA0\xBD\xED\xB8\x80\"";
+constexpr TStringBuf InvalidUtf8Error = R"(Value of wire type "utf8_var" contains an invalid UTF-8 sequence)";
+
+struct TInvalidUtf8Case
+{
+    std::string CaseName;
+    TSkiffSchemaPtr SkiffSchema;
+    TTableSchemaPtr TableSchema;
+    TStringBuf Value;
+};
+
+std::vector<TInvalidUtf8Case> MakeInvalidUtf8Cases()
+{
+    std::vector<TInvalidUtf8Case> result;
+    auto skiffSchema = CreateTupleSchema({CreateSimpleTypeSchema(EWireType::Utf8Var)->SetName("column")});
+    for (const auto& logicalType : {String(), Utf8(), Json(), Optional(Yson())}) {
+        auto name = MakeTypeCaseName(*logicalType);
+        auto tableSchema = MakeTableSchema({{"column", logicalType}});
+        result.push_back({
+            .CaseName = name + "_invalid_byte",
+            .SkiffSchema = skiffSchema,
+            .TableSchema = tableSchema,
+            .Value = "\"\xFF\"",
+        });
+        result.push_back({
+            .CaseName = name + "_encoded_surrogates",
+            .SkiffSchema = skiffSchema,
+            .TableSchema = tableSchema,
+            .Value = QuotedEncodedSurrogates,
+        });
+    }
+    return result;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Round trip: rows --writer--> bytes --parser--> rows.
 
@@ -415,13 +452,20 @@ struct TValueCaseBuilder
         auto listValue = TNamedValue::TComposite{
             BuildYsonStringFluently().BeginList().Item().Value(value).EndList().ToString(),
         };
+        const bool isElementOptional = logicalType->GetMetatype() == ELogicalMetatype::Optional;
+        auto elementSchema = isElementOptional
+            ? CreateVariant8OptionalSchema(wireType)
+            : CreateSimpleTypeSchema(wireType);
         Add(
             "list_" + name,
-            CreateRepeatedVariant8Schema({CreateSimpleTypeSchema(wireType)}),
+            CreateRepeatedVariant8Schema({elementSchema}),
             List(logicalType),
             listValue,
             [&] (TCheckedSkiffWriter* writer) {
                 writer->WriteVariant8Tag(0);
+                if (isElementOptional) {
+                    writer->WriteVariant8Tag(1);
+                }
                 writeValue(writer);
                 writer->WriteVariant8Tag(EndOfSequenceTag<ui8>());
             });
@@ -581,10 +625,52 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::ValuesIn(MakeWireTypeCases()),
     GetCaseName<TRoundTripCase>);
 
+std::vector<TRoundTripCase> MakeUtf8VarCases()
+{
+    TValueCaseBuilder builder;
+    const std::string quotedEmoji = "\"\U0001F600\"";
+    for (const auto& logicalType : {String(), Utf8(), Json(), Optional(Yson())}) {
+        builder.AddSimpleAndList(
+            MakeTypeCaseName(*logicalType) + "_as_utf8_var",
+            EWireType::Utf8Var,
+            logicalType,
+            quotedEmoji,
+            [&] (TCheckedSkiffWriter* writer) {
+                writer->WriteUtf8Var(quotedEmoji);
+            });
+    }
+
+    const std::string escapedJson = R"("\uD83D\uDE00")";
+    builder.Add(
+        "json_escaped_surrogates_as_utf8_var",
+        CreateSimpleTypeSchema(EWireType::Utf8Var),
+        Json(),
+        escapedJson,
+        [&] (TCheckedSkiffWriter* writer) {
+            writer->WriteUtf8Var(escapedJson);
+        });
+    builder.Add(
+        "utf8_encoded_surrogates_as_string_var",
+        CreateSimpleTypeSchema(EWireType::StringVar),
+        Utf8(),
+        std::string(QuotedEncodedSurrogates),
+        [] (TCheckedSkiffWriter* writer) {
+            writer->WriteStringVar(QuotedEncodedSurrogates);
+        });
+    return builder.Cases;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Utf8Var,
+    TSkiffRoundTripTest,
+    ::testing::ValuesIn(MakeUtf8VarCases()),
+    GetCaseName<TRoundTripCase>);
+
 constexpr auto SignedSmallIntLimits = std::to_array<std::tuple<EWireType, i64, i64>>({
     {EWireType::Int8, Min<i8>(), Max<i8>()},
     {EWireType::Int16, Min<i16>(), Max<i16>()},
     {EWireType::Int32, Min<i32>(), Max<i32>()},
+    {EWireType::VarInt32, Min<i32>(), Max<i32>()},
 });
 
 constexpr auto UnsignedSmallIntLimits = std::to_array<std::pair<EWireType, ui64>>({
@@ -596,15 +682,16 @@ constexpr auto UnsignedSmallIntLimits = std::to_array<std::pair<EWireType, ui64>
 std::vector<TRoundTripCase> MakeSmallIntCases()
 {
     TValueCaseBuilder builder;
+    const auto optionalYson = Optional(Yson());
     auto addInt = [&] (EWireType wireType, auto value) {
         auto suffix = MakeValueCaseName(value) + "_as_" + std::string(ToString(wireType));
         auto writeValue = [&] (TCheckedSkiffWriter* writer) {
             WriteInteger(writer, wireType, value);
         };
         builder.Add(
-            MakeTypeCaseName(*Yson()) + "_" + suffix,
+            MakeTypeCaseName(*optionalYson) + "_" + suffix,
             CreateSimpleTypeSchema(wireType),
-            Yson(),
+            optionalYson,
             value,
             writeValue);
 
@@ -1295,6 +1382,27 @@ TEST_P(TSkiffWriterTest, Write)
     }
 }
 
+std::vector<TWriterCase> MakeUtf8VarWriterCases()
+{
+    std::vector<TWriterCase> result;
+    for (const auto& testCase : MakeInvalidUtf8Cases()) {
+        result.push_back({
+            .CaseName = testCase.CaseName,
+            .SkiffSchema = testCase.SkiffSchema,
+            .TableSchema = testCase.TableSchema,
+            .Rows = {{{"column", testCase.Value}}},
+            .Expected = TExpectedError{std::string(InvalidUtf8Error)},
+        });
+    }
+    return result;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Utf8Var,
+    TSkiffWriterTest,
+    ::testing::ValuesIn(MakeUtf8VarWriterCases()),
+    GetCaseName<TWriterCase>);
+
 std::vector<TWriterCase> MakeSmallIntWriterCases()
 {
     std::vector<TWriterCase> result;
@@ -1360,7 +1468,7 @@ std::vector<TWriterCase> MakeCompositeWriterCases()
         .Expected = TExpectedError{
             "Unexpected wire type: expected one of \"nothing\", \"boolean\", \"int8\", \"int16\", "
             "\"int32\", \"int64\", \"var_int32\", \"var_int64\", \"uint8\", \"uint16\", \"uint32\", "
-            "\"uint64\", \"float\", \"double\", \"string32\", \"string_var\", \"string_fixed\", "
+            "\"uint64\", \"float\", \"double\", \"string32\", \"string_var\", \"utf8_var\", \"string_fixed\", "
             "\"yson32\", got \"repeated_variant8\""},
     });
 
@@ -1391,6 +1499,21 @@ INSTANTIATE_TEST_SUITE_P(
 std::vector<TWriterCase> MakeColumnWriterCases()
 {
     std::vector<TWriterCase> result;
+
+    result.push_back({
+        .CaseName = "double_column_rejects_float_wire_type",
+        .SkiffSchema = CreateTupleSchema({CreateSimpleTypeSchema(EWireType::Float)->SetName("column")}),
+        .TableSchema = MakeTableSchema({{"column", Double()}}),
+        .Expected = TExpectedError{R"(Unexpected wire type: expected one of "double", "yson32", got "float")"},
+    });
+
+    result.push_back({
+        .CaseName = "yson_value_out_of_float_range",
+        .SkiffSchema = CreateTupleSchema({CreateSimpleTypeSchema(EWireType::Float)->SetName("column")}),
+        .TableSchema = MakeTableSchema({{"column", Optional(Yson())}}),
+        .Rows = {{{"column", 1e100}}},
+        .Expected = TExpectedError{R"(Value 1e+100 is out of range of wire type "float")"},
+    });
 
     auto ysonSchema = CreateTupleSchema({
         CreateSimpleTypeSchema(EWireType::Yson32)->SetName("yson32"),
@@ -1463,7 +1586,7 @@ std::vector<TWriterCase> MakeColumnWriterCases()
         .Expected = TExpectedError{
             "Unexpected wire type: expected one of \"nothing\", \"boolean\", \"int8\", \"int16\", "
             "\"int32\", \"int64\", \"var_int32\", \"var_int64\", \"uint8\", \"uint16\", \"uint32\", "
-            "\"uint64\", \"float\", \"double\", \"string32\", \"string_var\", \"string_fixed\", "
+            "\"uint64\", \"float\", \"double\", \"string32\", \"string_var\", \"utf8_var\", \"string_fixed\", "
             "\"yson32\", got \"variant8\""},
     });
 
@@ -1850,6 +1973,33 @@ TEST_P(TSkiffParserTest, Parse)
     }
 }
 
+std::vector<TParserCase> MakeUtf8VarParserCases()
+{
+    std::vector<TParserCase> result;
+    for (const auto& testCase : MakeInvalidUtf8Cases()) {
+        TStdStringStream output;
+        TUncheckedSkiffWriter writer(&output);
+        writer.WriteVariant16Tag(0);
+        writer.WriteUtf8Var(testCase.Value);
+        writer.Finish();
+
+        result.push_back({
+            .CaseName = testCase.CaseName,
+            .SkiffSchema = testCase.SkiffSchema,
+            .TableSchema = testCase.TableSchema,
+            .Data = output.Str(),
+            .Expected = TExpectedError{std::string(InvalidUtf8Error)},
+        });
+    }
+    return result;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Utf8Var,
+    TSkiffParserTest,
+    ::testing::ValuesIn(MakeUtf8VarParserCases()),
+    GetCaseName<TParserCase>);
+
 std::vector<TParserCase> MakeYsonParserCases()
 {
     std::vector<TParserCase> result;
@@ -2011,6 +2161,13 @@ std::vector<TParserCase> MakeColumnParserCases()
     std::vector<TParserCase> result;
 
     result.push_back({
+        .CaseName = "double_column_rejects_float_wire_type",
+        .SkiffSchema = CreateTupleSchema({CreateSimpleTypeSchema(EWireType::Float)->SetName("column")}),
+        .TableSchema = MakeTableSchema({{"column", Double()}}),
+        .Expected = TExpectedError{R"(Unexpected wire type: expected one of "double", "yson32", got "float")"},
+    });
+
+    result.push_back({
         .CaseName = "optional_nothing_schemaless",
         .SkiffSchema = CreateTupleSchema({CreateVariant8OptionalSchema(EWireType::Nothing)->SetName("opt_null")}),
         .Expected = TExpectedError{"Cannot create Skiff parser for column \"opt_null\""},
@@ -2024,7 +2181,7 @@ std::vector<TParserCase> MakeColumnParserCases()
         .Expected = TExpectedError{
             "Unexpected wire type: expected one of \"nothing\", \"boolean\", \"int8\", \"int16\", "
             "\"int32\", \"int64\", \"var_int32\", \"var_int64\", \"uint8\", \"uint16\", \"uint32\", "
-            "\"uint64\", \"float\", \"double\", \"string32\", \"string_var\", \"string_fixed\", "
+            "\"uint64\", \"float\", \"double\", \"string32\", \"string_var\", \"utf8_var\", \"string_fixed\", "
             "\"yson32\", got \"variant8\""},
     });
 
