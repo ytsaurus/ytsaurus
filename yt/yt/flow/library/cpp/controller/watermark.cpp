@@ -122,18 +122,14 @@ void ApplyLateDataRule(
 
     const auto& rule = *spec->LateDataPartitions;
     const auto count = std::ssize(*watermarks);
-    const i64 index = count * (PreciseWatermarkPercentile.Underlying() - rule.Value.Underlying()) /
-        PreciseWatermarkPercentile.Underlying();
+    const auto index = GetLateDataPartitionRank(rule, count);
     if (index == count) {
         return;
     }
 
     auto ordered = *watermarks;
     std::nth_element(ordered.begin(), ordered.begin() + index, ordered.end());
-    const auto delay = rule.Delay.Seconds();
-    const auto threshold = TSystemTimestamp(std::max(ordered[index].Underlying(), delay) - delay);
-    const auto reserve = spec->OutOfOrdernessBound.Seconds();
-    const auto lowerBound = TSystemTimestamp(std::max(threshold.Underlying(), reserve) - reserve);
+    const auto [threshold, lowerBound] = GetLateDataCutoff(ordered[index], *spec);
     for (auto& watermark : *watermarks) {
         if (watermark < threshold) {
             ++result->LateData.Detected;
@@ -145,7 +141,21 @@ void ApplyLateDataRule(
 
 } // namespace
 
-std::vector<TSystemTimestamp> ComputePartitionEventWatermarks(
+i64 GetLateDataPartitionRank(const TLateDataPartitionsSpec& rule, i64 count)
+{
+    return count * (PreciseWatermarkPercentile.Underlying() - rule.Value.Underlying()) /
+        PreciseWatermarkPercentile.Underlying();
+}
+
+TLateDataCutoff GetLateDataCutoff(TSystemTimestamp percentile, const TWatermarkGeneratorSpec& generator)
+{
+    const auto delay = generator.LateDataPartitions->Delay.Seconds();
+    const auto threshold = std::max(percentile.Underlying(), delay) - delay;
+    const auto reserve = generator.OutOfOrdernessBound.Seconds();
+    return {TSystemTimestamp(threshold), TSystemTimestamp(std::max(threshold, reserve) - reserve)};
+}
+
+std::vector<TSystemTimestamp> ComputePartitionHealthWatermarks(
     const TStreamId& sourceStreamId,
     const std::vector<TSourceWatermarkPartition>& partitions,
     const TWatermarkGeneratorSpecPtr& spec,
@@ -158,6 +168,16 @@ std::vector<TSystemTimestamp> ComputePartitionEventWatermarks(
     }
     ApplyUnavailableGroupsRule(sourceStreamId, partitions, &watermarks, spec, result);
     ApplyIdleRule(partitions, &watermarks, spec, result);
+    return watermarks;
+}
+
+std::vector<TSystemTimestamp> ComputePartitionEventWatermarks(
+    const TStreamId& sourceStreamId,
+    const std::vector<TSourceWatermarkPartition>& partitions,
+    const TWatermarkGeneratorSpecPtr& spec,
+    TSourceWatermarkPolicyResult* result)
+{
+    auto watermarks = ComputePartitionHealthWatermarks(sourceStreamId, partitions, spec, result);
     ApplyLateDataRule(&watermarks, spec, result);
     return watermarks;
 }
