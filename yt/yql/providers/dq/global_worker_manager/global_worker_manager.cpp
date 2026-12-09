@@ -198,9 +198,12 @@ public:
         return { };
     }
 
-    TMaybe<TString> AcquireFile(const TString& objectId) override {
-        Y_UNUSED(objectId);
+    TMaybe<TString> AcquireFile(const TString&) override {
         return { };
+    }
+
+    std::shared_ptr<const TString> AcquireFileLink(const TString&, const TString&, TFileHandle&&) override {
+        return {};
     }
 
     void ReleaseFile(const TString& objectId) override {

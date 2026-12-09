@@ -1,13 +1,31 @@
 #include "file_cache.h"
 
+#include <yt/yql/providers/dq/task_runner/proportional_runner_executable.h>
+
 #include <yql/essentials/utils/log/log.h>
 
 #include <util/system/fs.h>
 #include <util/system/file.h>
 #include <util/folder/path.h>
 #include <util/folder/iterator.h>
+#include <util/generic/scope.h>
+#include <util/generic/yexception.h>
+
+#include <iterator>
+#include <system_error>
 
 namespace NYql {
+namespace {
+
+bool RemoveIfExists(const TString& path)
+{
+    if (NFs::Remove(path)) {
+        return true;
+    }
+    return std::error_code(LastSystemError(), std::system_category()) == std::errc::no_such_file_or_directory;
+}
+
+} // namespace
 
 TFileCache::TFileCache(const TString& baseDir, i64 size)
     : BaseDir(baseDir)
@@ -17,6 +35,7 @@ TFileCache::TFileCache(const TString& baseDir, i64 size)
 
     BaseDir = TFsPath(BaseDir).RealPath().GetPath();
 
+    PendingLeaseCleanup = NTaskRunnerProxy::CleanAbandonedRunnerExecutableLeases(BaseDir);
     Scan();
 }
 
@@ -68,17 +87,24 @@ void TFileCache::Scan()
 }
 
 i64 TFileCache::FreeDiskSize() {
-    return TotalSize - UsedSize;
+    return TotalSize - UsedDiskSize();
 }
 
 ui64 TFileCache::UsedDiskSize() {
+    TGuard<TMutex> guard(Mutex);
     return UsedSize;
 }
 
 void TFileCache::Clean() {
-    while (UsedSize > TotalSize && LRU.size() > 2) {
-        auto objectId = LRU.front();
-        LRU.pop_front();
+    RetryPendingRemoval();
+    if (LRU.size() <= 2 || UsedSize <= TotalSize) {
+        return;
+    }
+
+    // Keep the two newest entries even when an older file cannot be removed.
+    const auto firstProtected = std::prev(LRU.end(), 2);
+    for (auto it = LRU.begin(); it != firstProtected && UsedSize > TotalSize;) {
+        const auto& objectId = *it;
 
         auto maybeFile = Files.find(objectId);
         if (maybeFile != Files.end()) {
@@ -86,14 +112,18 @@ void TFileCache::Clean() {
 
             YQL_CLOG(DEBUG, ProviderDq) << "Remove File " << path << " UsedSize " << ToString(UsedSize) << " FileSize " << ToString(maybeFile->second.Size);
 
+            if (!RemoveIfExists(path)) {
+                ++it;
+                continue;
+            }
             if (maybeFile->second.UseCount == 0) {
-                UsedSize -= maybeFile->second.Size;
+                DropCacheCharge(maybeFile->second);
                 Files.erase(maybeFile);
             } else {
                 maybeFile->second.Position = LRU.end();
             }
-            NFs::Remove(path);
         }
+        it = LRU.erase(it);
     }
 }
 
@@ -118,35 +148,36 @@ void TFileCache::AddFile(const TString& path, const TString& objectId)
     file.Name = newBaseName;
     file.ObjectId = objectId;
 
-    {
-        TGuard<TMutex> guard(Mutex);
-        auto existing = Files.find(objectId);
-        if (existing != Files.end() && existing->second.Position != LRU.end()) {
-            // Concurrent downloads from different sources share one cached object.
-            guard.Release();
-            if (path != newName) {
-                NFs::Remove(path);
-            }
-            return;
+    TList<TString> entry{objectId};
+    TGuard<TMutex> guard(Mutex);
+    auto [existing, inserted] = Files.try_emplace(objectId);
+    if (!inserted && existing->second.Position != LRU.end()) {
+        // Concurrent downloads from different sources share one cached object.
+        guard.Release();
+        if (path != newName) {
+            NFs::Remove(path);
         }
-
-        if (existing != Files.end()) {
-            file.UseCount = existing->second.UseCount;
-            UsedSize -= existing->second.Size;
-        }
-        UsedSize += file.Size;
-        LRU.push_back(objectId);
-        file.Position = --LRU.end();
-        Files[objectId] = file;
+        return;
     }
 
-    // don't lock on fs
-    NFs::Rename(path, newName);
+    // Publish the pathname and the LRU entry together with respect to pin and eviction.
+    if (!NFs::Rename(path, newName)) {
+        const int error = LastSystemError();
+        if (inserted) {
+            Files.erase(existing);
+        }
+        ythrow TSystemError(error) << "Cannot publish cached file " << path << " as " << newName;
+    }
 
-    TGuard<TMutex> guard(Mutex);
+    file.UseCount = existing->second.UseCount;
+    DropCacheCharge(existing->second);
+    UsedSize += file.Size;
+    LRU.splice(LRU.end(), entry);
+    file.Position = std::prev(LRU.end());
+    existing->second = std::move(file);
     Clean();
 
-    YQL_CLOG(DEBUG, ProviderDq) << "FreeDiskSize/UsedDiskSize " << FreeDiskSize() << "/" << UsedDiskSize();
+    YQL_CLOG(DEBUG, ProviderDq) << "FreeDiskSize/UsedDiskSize " << static_cast<i64>(TotalSize - UsedSize) << "/" << UsedSize;
 }
 
 THashMap<TString, TFileCache::TFileObject>::iterator TFileCache::FindFileObject(const TString& objectId)
@@ -192,10 +223,80 @@ void TFileCache::ReleaseFile(const TString& objectId) {
     if (maybeFile != Files.end()) {
         maybeFile->second.UseCount = std::max((i64)0, maybeFile->second.UseCount-1);
         if (maybeFile->second.UseCount == 0 && maybeFile->second.Position == LRU.end()) {
-            UsedSize -= maybeFile->second.Size;
+            DropCacheCharge(maybeFile->second);
             Files.erase(maybeFile);
         }
     }
+}
+
+struct TFileCache::TLease {
+    TIntrusivePtr<TFileCache> Cache;
+    // One node, preallocated so the destructor can defer removal without allocating.
+    TList<TFileLink> Link;
+
+    ~TLease()
+    {
+        if (Cache) {
+            TGuard<TMutex> guard(Cache->Mutex);
+            Cache->RemoveFileLink(&Link);
+        }
+    }
+};
+
+std::shared_ptr<const TString> TFileCache::AcquireFileLink(const TString& objectId, const TString& directory, TFileHandle&& directoryLock)
+{
+    TGuard<TMutex> guard(Mutex);
+    auto file = FindFileObject(objectId);
+    if (file == Files.end()) {
+        return {};
+    }
+
+    auto lease = std::make_shared<TLease>();
+    auto& link = lease->Link.emplace_back();
+    const TString source = GetDir(objectId) + "/" + file->second.Name;
+    link.Directory = directory;
+    link.Path = (TFsPath(directory) / TFsPath(source).GetName()).GetPath();
+    link.Generation = file->second.Generation ? file->second.Generation : MakeIntrusive<TLinkedGeneration>();
+    if (!NFs::HardLink(source, link.Path)) {
+        ythrow TSystemError() << "Cannot pin executable " << objectId << " from " << source;
+    }
+    file->second.Generation = link.Generation;
+    ++link.Generation->Links;
+    link.DirectoryLock = std::move(directoryLock);
+    lease->Cache = this;
+    return {lease, &link.Path};
+}
+
+void TFileCache::DropCacheCharge(const TFileObject& file)
+{
+    // A live private link keeps this publication charged even after the same ID is republished.
+    if (file.Generation && file.Generation->Links) {
+        file.Generation->DetachedSize = file.Size;
+    } else {
+        UsedSize -= file.Size;
+    }
+}
+
+void TFileCache::RetryPendingRemoval()
+{
+    // Bound the work on each publication or cache report; a persistent failure goes to the back.
+    if (!PendingRemovals.empty()) {
+        RemoveFileLink(&PendingRemovals);
+    }
+}
+
+void TFileCache::RemoveFileLink(TList<TFileLink>* links)
+{
+    const auto& link = links->front();
+    if (!RemoveIfExists(link.Path)) {
+        PendingRemovals.splice(PendingRemovals.end(), *links, links->begin());
+        return;
+    }
+    NFs::Remove(link.Directory);
+    if (--link.Generation->Links == 0) {
+        UsedSize -= link.Generation->DetachedSize;
+    }
+    links->pop_front();
 }
 
 bool TFileCache::Contains(const TString& objectId)
@@ -206,10 +307,26 @@ bool TFileCache::Contains(const TString& objectId)
 
 void TFileCache::Walk(const std::function<void(const TString& objectId)>& f)
 {
-    TGuard<TMutex> guard(Mutex);
-    for (const auto& objectId : LRU) {
-        f(objectId);
+    TList<TString> retry;
+    {
+        TGuard<TMutex> guard(Mutex);
+        // The worker reports this list on every heartbeat, even with no new downloads.
+        RetryPendingRemoval();
+        for (const auto& objectId : LRU) {
+            f(objectId);
+        }
+        if (PendingLeaseCleanup.empty()) {
+            return;
+        }
+        retry.splice(retry.end(), PendingLeaseCleanup, PendingLeaseCleanup.begin());
     }
+    Y_DEFER {
+        if (!retry.empty()) {
+            TGuard<TMutex> guard(Mutex);
+            PendingLeaseCleanup.splice(PendingLeaseCleanup.end(), retry);
+        }
+    };
+    NTaskRunnerProxy::RetryRunnerExecutableLeaseCleanup(BaseDir, &retry);
 }
 
 } // namespace NYql

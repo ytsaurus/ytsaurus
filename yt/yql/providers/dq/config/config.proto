@@ -142,6 +142,10 @@ message TDqConfig {
         optional uint32 DqLiteralReservePercent = 48 [default = 0];
         optional uint64 DqLiteralReserveMinSlots = 49 [default = 0];
         optional bool UseLocalJobProxyForTableWrites = 50 [default = false];
+        // Per pipe factory. Read at worker startup.
+        optional bool EnableProportionalRunnerPool = 52 [default = false];
+        // Number of recent requests to track. Valid range is [3, 4096] when the proportional pool is enabled.
+        optional uint32 ProportionalRunnerPoolWindowSize = 51 [default = 500];
     }
 
     repeated TYtBackend YtBackends = 5;

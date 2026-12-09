@@ -22,6 +22,8 @@
 
 #include <util/folder/tempdir.h>
 
+#include <util/generic/yexception.h>
+
 #include <util/system/env.h>
 #include <util/system/fs.h>
 
@@ -116,8 +118,14 @@ private:
         const TString localFileName = TempDir.Name() + "/" + file.GetRemoteFileName();
 
         if (result.IsOK()) {
-            SaveToCache();
+            try {
+                SaveToCache();
+            } catch (const TSystemError& ex) {
+                result = NYT::TError(ex);
+            }
+        }
 
+        if (result.IsOK()) {
             Retry = 0;
             CurrentFileId++;
             YQL_CLOG(DEBUG, ProviderDq) << "File downloaded " << CurrentFileId << "/" << Options.Files.size() << " " << Options.Files[CurrentFileId-1].GetRemoteFileName();
