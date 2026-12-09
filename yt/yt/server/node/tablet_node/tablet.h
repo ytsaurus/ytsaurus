@@ -810,6 +810,7 @@ public:
     THunkChunkPtr GetHunkChunkOrThrow(NChunkClient::TChunkId id);
 
     void AttachCompressionDictionary(NTableClient::EDictionaryCompressionPolicy policy, NChunkClient::TChunkId id);
+    void ResetCompressionDictionary(NTableClient::EDictionaryCompressionPolicy policy);
 
     void UpdatePreparedStoreRefCount(const THunkChunkPtr& hunkChunk, int delta);
     void UpdateHunkChunkRef(const THunkChunkRef& ref, int delta);
