@@ -1224,10 +1224,13 @@ class TestCypressAcls(CheckPermissionBase):
         set("//tmp/foo/@inherit_acl", False)
         assert get("//tmp", authenticated_user="u") == {"foo": yson.YsonEntity(), "baz": {"bar": 2}}
         set("//tmp/baz/bar/@inherit_acl", False)
-        tt = get("//tmp", attributes=["id"], authenticated_user="u")
-        assert "id" not in tt["foo"].attributes
-        assert "id" in tt["baz"].attributes
-        assert "id" not in tt["baz"]["bar"].attributes
+        set("//tmp/baz/@annotation", "readable")
+        tree = get("//tmp", attributes=["id", "annotation"], authenticated_user="u")
+        for denied_node in (tree["foo"], tree["baz"]["bar"]):
+            assert isinstance(denied_node, yson.YsonEntity)
+            assert not denied_node.attributes
+        assert "id" in tree["baz"].attributes
+        assert tree["baz"].attributes["annotation"] == "readable"
 
     @authors("danilalexeev")
     def test_get_with_inheritence_modes(self):
