@@ -103,6 +103,8 @@ Options are roughly grouped into three sections corresponding to the tabs in the
 
     || `enable_geodata` [`true`] | Automatic configuration of system dictionaries required for [certain ClickHouse Geo functions](https://clickhouse.com/docs/en/sql-reference/functions/ym-dict-functions/) ||
 
+    || `timezone` | ClickHouse server time zone (an IANA name, for example `UTC` or `Europe/Berlin`) ||
+
     || `query_settings` | A dictionary with default settings applied for all queries executed within the clique ||
 
     || `clickhouse_config` | A dictionary with the {{clickhouse}}-part configuration of CHYT instances. These settings affect the logic of the ClickHouse compute engine and are identical to the original {{clickhouse}} engine settings ||
@@ -116,6 +118,22 @@ Options are roughly grouped into three sections corresponding to the tabs in the
     || `odbc_config` | A dictionary with ODBC settings: drivers, data sources, and extra files. Enables queries to external databases. For more information, see [Connecting external databases over ODBC](../../../../../user-guide/data-processing/chyt/reference/odbc.md) ||
 
     |#
+
+### Default timezone { #timezone }
+
+An administrator can configure the default time zone for CHYT cliques in the controller configuration:
+
+```yson
+{
+    default_speclet = {
+        timezone = "UTC";
+    };
+}
+```
+
+Set `timezone` in a clique's speclet to override this default. For compatibility, an existing `clickhouse_config.timezone` value in the clique's speclet also takes precedence over the controller default, unless the clique explicitly sets `timezone`. If none of these options or the controller's legacy `default_speclet.clickhouse_config.timezone` is set, CHYT retains its server default.
+
+Restart the clique to apply a change to the server time zone.
 
 ## Useful links
 

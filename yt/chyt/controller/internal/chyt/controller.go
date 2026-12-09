@@ -130,6 +130,13 @@ func (c *Config) EnableDiscoveryHealthCheckOrDefault() bool {
 	return DefaultEnableDiscoveryHealthCheck
 }
 
+func (c *Config) getDefaultTimezone() *string {
+	if c.DefaultSpeclet == nil {
+		return nil
+	}
+	return c.DefaultSpeclet.Timezone
+}
+
 func (c *Config) getDefaultInstanceCPU() uint64 {
 	if c.ResourcesConfig != nil && c.ResourcesConfig.DefaultInstanceCPU != nil {
 		return *c.ResourcesConfig.DefaultInstanceCPU
@@ -685,6 +692,14 @@ func (c *Controller) DescribeOptions(parsedSpeclet any) []strawberry.OptionGroup
 					CurrentValue: speclet.ExportSystemLogTables,
 					DefaultValue: c.config.ExportSystemLogTablesOrDefault(),
 					Description:  "If true, system log tables (e.g. system.query_log) configured with SystemLogTableExporter engine are exported to cypress.",
+				},
+				{
+					Title:        "Timezone",
+					Name:         "timezone",
+					Type:         strawberry.TypeString,
+					CurrentValue: speclet.Timezone,
+					DefaultValue: c.config.getDefaultTimezone(),
+					Description:  "ClickHouse server time zone (IANA name, e.g. UTC or Europe/Berlin). If omitted, the controller or server default is used.",
 				},
 				{
 					Title:        "Query settings",
