@@ -211,16 +211,18 @@ private:
             THashMap<TThrottlerId, std::optional<double>> newTotalLimits;
             for (const auto& [name, descriptor] : userDirectory->GetNameOrAliasToUserDescriptor()) {
                 auto readKey = GetRequestQueueNameForKey({name, EUserWorkloadType::Read});
+                auto readThrottlerId = GetDistributedWeightThrottlerId(readKey);
                 std::optional<double> limit = descriptor->ReadRequestRateLimit
                     ? std::optional(static_cast<double>(*descriptor->ReadRequestRateLimit))
                     : std::nullopt;
-                EmplaceOrCrash(newTotalLimits, std::move(readKey), limit);
+                EmplaceOrCrash(newTotalLimits, std::move(readThrottlerId), limit);
 
                 auto writeKey = GetRequestQueueNameForKey({name, EUserWorkloadType::Write});
+                auto writeThrottlerId = GetDistributedWeightThrottlerId(writeKey);
                 limit = descriptor->WriteRequestRateLimit
                     ? std::optional(static_cast<double>(*descriptor->WriteRequestRateLimit))
                     : std::nullopt;
-                EmplaceOrCrash(newTotalLimits, std::move(writeKey), limit);
+                EmplaceOrCrash(newTotalLimits, std::move(writeThrottlerId), limit);
             }
 
             Owner_->ThrottlerFactory_->UpdateTotalLimits(newTotalLimits);
