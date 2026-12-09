@@ -1162,17 +1162,14 @@ private:
     void DoInit() {
         UserMetrics->IncCounter("action", NProto::ETaskAction_Name(Action));
         UserMetrics->IncCounter("syntax", NProto::ESyntax_Name(TaskData->GetSyntax()));
-        const auto projectLangVersion = ProjectSettingsFromProto(TaskData->GetProject().GetSettings()).LangVer;
-        TLangVersion langVersion = projectLangVersion.GetOrElse(MinLangVersion);
-        TStringBuf langVersionSource = projectLangVersion ? "project settings" : "default";
+        TLangVersion langVersion = MinLangVersion;
         if (TaskData->HasLangVer()) {
             if (!ParseLangVersion(TaskData->GetLangVer(), langVersion)) {
                 throw TTaskProcessingException() << "Can't parse LangVer";
             }
-            langVersionSource = "task";
         }
         YQL_LOG(INFO) << "Effective LangVer: " << FormatLangVersion(langVersion).GetOrElse("unknown")
-            << ", source: " << langVersionSource;
+            << ", source: " << (TaskData->HasLangVer() ? "task" : "default");
         ProgramFactory->SetLanguageVersion(langVersion);
 
         if (TaskData->HasMaxLangVer()) {
