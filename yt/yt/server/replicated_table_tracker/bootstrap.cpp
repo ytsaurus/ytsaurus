@@ -229,6 +229,17 @@ private:
                 "/core_dumper",
                 CreateVirtualNode(coreDumper->CreateOrchidService()));
         }
+
+        ReplicatedTableTrackerHost_ = New<TReplicatedTableTrackerHost>(this);
+        ReplicatedTableTracker_ = CreateReplicatedTableTracker(
+            ReplicatedTableTrackerHost_,
+            DynamicConfigManager_->GetConfig(),
+            ReplicatedTableTrackerProfiler());
+        SetNodeByYPath(
+            orchidRoot,
+            "/replicated_table_tracker",
+            CreateVirtualNode(ReplicatedTableTracker_->GetOrchidService()));
+
         SetBuildAttributes(
             orchidRoot,
             "replicated_table_tracker");
@@ -258,12 +269,6 @@ private:
             .With("Port", Config_->RpcPort);
         RpcServer_->Configure(Config_->RpcServer);
         RpcServer_->Start();
-
-        ReplicatedTableTrackerHost_ = New<TReplicatedTableTrackerHost>(this);
-        ReplicatedTableTracker_ = CreateReplicatedTableTracker(
-            ReplicatedTableTrackerHost_,
-            DynamicConfigManager_->GetConfig(),
-            ReplicatedTableTrackerProfiler());
 
         RegisterInstance();
 

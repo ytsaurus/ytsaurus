@@ -212,7 +212,9 @@ private:
 
                 auto enableTracking = ConvertTo<bool>(value);
                 replica->SetEnableReplicatedTableTracker(enableTracking);
-                Bootstrap_->GetTabletManager()->FireUponTableReplicaUpdate(replica);
+                Bootstrap_->GetTabletManager()->FireUponTableReplicaUpdate(
+                    replica,
+                    /*initiatedByTracker*/ false);
 
                 return true;
             }

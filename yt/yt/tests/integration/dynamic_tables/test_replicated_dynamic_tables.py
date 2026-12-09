@@ -3297,6 +3297,90 @@ class TestReplicatedDynamicTables(TestReplicatedDynamicTablesBase):
         wait(lambda: get("#{0}/@mode".format(replica_id1)) == "sync")
         wait(lambda: get("#{0}/@mode".format(replica_id2)) == "sync")
 
+    def _get_replicated_table_tracker_orchid_path(self):
+        leader = None
+
+        def find_leader():
+            nonlocal leader
+            for leader_lock in get("//sys/replicated_table_tracker/leader_lock/@locks"):
+                if leader_lock["state"] == "acquired":
+                    leader = get(f"#{leader_lock['transaction_id']}/@host")
+                    return True
+            return False
+
+        wait(find_leader)
+        return f"//sys/replicated_table_tracker/instances/{leader}/orchid/replicated_table_tracker"
+
+    @authors("akozhikhov")
+    def test_replicated_table_tracker_orchid(self):
+        self._create_cells()
+        table_id = self._create_replicated_table(
+            "//tmp/t", replicated_table_options={"enable_replicated_table_tracker": True})
+        orchid_path = self._get_replicated_table_tracker_orchid_path()
+        table_path = f"{orchid_path}/tables/{table_id}"
+
+        wait(lambda: exists(table_path))
+        wait(lambda: any(
+            YtError.from_dict(alert).contains_text("the table has no tracked replicas")
+            for alert in get(f"{table_path}/alerts")))
+
+        replica_id = create_table_replica("//tmp/t", self.REPLICA_CLUSTER_NAME, "//tmp/r")
+        self._create_replica_table("//tmp/r", replica_id)
+        sync_enable_table_replica(replica_id)
+
+        replica_path = f"{table_path}/tracked_replicas/{replica_id}"
+        wait(lambda: exists(replica_path))
+        wait(lambda: get(f"{replica_path}/state") == "good_sync")
+        wait(lambda: get(f"{table_path}/alerts") == [])
+
+        tracker = get(f"{orchid_path}/tracker")
+        assert tracker["leading"]
+        assert tracker["tracking_enabled"]
+        assert tracker["iteration_count"] > 0
+        assert tracker["alerts"] == []
+
+        replica = get(replica_path)
+        assert replica["table_id"] == table_id
+        assert replica["cluster_name"] == self.REPLICA_CLUSTER_NAME
+        assert replica["table_path"] == "//tmp/r"
+        assert replica["last_mode_change"]["initiator"] == "tracker"
+        assert replica["last_mode_change"]["target_mode"] == "sync"
+        assert replica["current_error"]["code"] == 0
+        assert replica["alerts"] == []
+
+    @authors("akozhikhov")
+    def test_replicated_table_tracker_replica_alerts(self):
+        self._create_cells()
+        table_id = self._create_replicated_table(
+            "//tmp/t", replicated_table_options={"enable_replicated_table_tracker": True})
+        replica_id = create_table_replica("//tmp/t", self.REPLICA_CLUSTER_NAME, "//tmp/r")
+        self._create_replica_table("//tmp/r", replica_id)
+        sync_enable_table_replica(replica_id)
+
+        table_path = f"{self._get_replicated_table_tracker_orchid_path()}/tables/{table_id}"
+        replica_path = f"{table_path}/tracked_replicas/{replica_id}"
+        wait(lambda: exists(replica_path))
+        wait(lambda: get(f"{replica_path}/state") == "good_sync")
+        wait(lambda: get(f"{table_path}/alerts") == [])
+
+        banned_clusters_path = (
+            "//sys/@config/tablet_manager/replicated_table_tracker/replicator_hint/banned_replica_clusters")
+        set(banned_clusters_path, [self.REPLICA_CLUSTER_NAME])
+
+        for path in (replica_path, table_path):
+            wait(lambda: any(
+                alert["attributes"].get("replica_id") == replica_id
+                and YtError.from_dict(alert).contains_text("Replica cluster is banned")
+                for alert in get(f"{path}/alerts")))
+        current_error = YtError.from_dict(get(f"{replica_path}/current_error"))
+        assert current_error.contains_text("Replica cluster is banned")
+
+        set(banned_clusters_path, [])
+        wait(lambda: get(f"{replica_path}/state") == "good_sync")
+        wait(lambda: get(f"{table_path}/alerts") == [])
+        assert get(f"{replica_path}/current_error/code") == 0
+        assert get(f"{replica_path}/alerts") == []
+
     @authors("akozhikhov")
     def test_replicated_table_tracker_enabled_attribute(self):
         self._create_cells()
