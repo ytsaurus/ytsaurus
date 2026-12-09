@@ -2740,11 +2740,10 @@ private:
 
     void SetCommitResponse(TCommit* commit, TSharedRefArray responseMessage, bool remember = true)
     {
-        if (commit->GetPersistent()) {
-            if (auto mutationId = commit->GetMutationId()) {
-                if (auto setResponseKeeperPromise = ResponseKeeper_->EndRequest(mutationId, responseMessage, remember)) {
-                    setResponseKeeperPromise();
-                }
+        if (auto mutationId = commit->GetMutationId()) {
+            bool canRemember = commit->GetPersistent() || !ResponseKeeper_->IsPersistent();
+            if (auto setResponseKeeperPromise = ResponseKeeper_->EndRequest(mutationId, responseMessage, remember && canRemember)) {
+                setResponseKeeperPromise();
             }
         }
 
