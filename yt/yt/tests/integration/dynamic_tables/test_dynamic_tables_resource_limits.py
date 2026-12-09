@@ -573,6 +573,7 @@ class TestDynamicTablesResourceLimits(DynamicTablesResourceLimitsBase):
 class TestDynamicTablesResourceLimitsMulticell(TestDynamicTablesResourceLimits):
     ENABLE_MULTIDAEMON = True
     NUM_SECONDARY_MASTER_CELLS = 2
+    NUM_TEST_PARTITIONS = 2
 
     MASTER_CELL_DESCRIPTORS = {
         "11": {"roles": ["chunk_host"]},
