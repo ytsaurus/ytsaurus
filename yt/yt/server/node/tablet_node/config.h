@@ -320,6 +320,11 @@ struct TGlobalStoresUpdateThrottlerConfig
     : public NYTree::TYsonStruct
 {
     bool Enable;
+
+    // COMPAT(alexelexa)
+    bool EnableFlush;
+    bool EnableSweep;
+
     TDuration RpcTimeout;
 
     // COMPAT(alexelexa)

@@ -1351,6 +1351,7 @@ class TestUpdateTabletStoresThrottling(TestSortedDynamicTablesBase):
             "tablet_node": {
                 "global_stores_update_throttler": {
                     "enable": True,
+                    "enable_sweep": True,
                 },
                 "hunk_chunk_sweeper": {
                     "enable": True,
@@ -1424,6 +1425,7 @@ class TestUpdateTabletStoresThrottling(TestSortedDynamicTablesBase):
             "tablet_node": {
                 "global_stores_update_throttler": {
                     "enable": True,
+                    "enable_flush": True,
                 },
                 "store_flusher": {
                     "enable": True,
