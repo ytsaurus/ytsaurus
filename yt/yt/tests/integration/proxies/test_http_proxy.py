@@ -2643,6 +2643,24 @@ class TestHttpsProxy(HttpProxyTestBase):
         rsp = requests.get(self._get_https_proxy_url() + "/ping", verify=self._get_https_ca_cert())
         rsp.raise_for_status()
 
+    @authors("yuryalekseev")
+    def test_connection_close_delivers_full_response(self):
+        payload = "abcd" * (1024 * 1024)
+        path = "//tmp/https_close"
+        create("map_node", path, attributes={"payload": payload}, verbose=False)
+
+        response = requests.get(
+            self._get_https_proxy_url() + "/api/v3/get",
+            params={"path": path + "/@payload"},
+            headers={"Connection": "close", "Accept-Encoding": "identity"},
+            verify=self._get_https_ca_cert(),
+            allow_redirects=False,
+            timeout=30,
+        )
+        assert response.status_code == 200
+        assert len(response.content) == int(response.headers["Content-Length"])
+        assert response.json() == payload
+
     @authors("khlebnikov")
     def test_certificate_update(self):
         proxy_cert, proxy_cert_key = self._get_proxy_cert_path()
