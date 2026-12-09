@@ -374,7 +374,7 @@ private:
             auto* authenticationManager = NAuth::TNativeAuthenticationManager::Get();
             if (Config_->EnableServiceTicketSubmission && authenticationManager->IsSubmissionEnabled()) {
                 auto tvmId = Bootstrap_->GetNativeConnection()->GetTvmId();
-                if (auto tvmService = authenticationManager->GetTvmService(); tvmService && tvmId) {
+                if (auto tvmService = authenticationManager->TryGetTvmService(); tvmService && tvmId) {
                     ProxiedRequestHeaders_->Set(
                         NHeaders::ServiceTicketHeaderName,
                         tvmService->GetServiceTicket(*tvmId));

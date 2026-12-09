@@ -21,6 +21,7 @@
 
 #include <yt/yt/ytlib/queue_client/registration_manager.h>
 
+#include <yt/yt/library/tvm/service/tvm_manager.h>
 #include <yt/yt/library/tvm/service/tvm_service.h>
 
 #include <yt/yt/client/api/rpc_proxy/connection.h>
@@ -93,10 +94,9 @@ public:
                     break;
                 }
                 case EConnectionType::Native: {
-                    NAuth::IDynamicTvmServicePtr tvmService;
-                    if (driverConfig->TvmService) {
-                        tvmService = NAuth::CreateDynamicTvmService(driverConfig->TvmService);
-                    }
+                    auto tvmService = driverConfig->TvmService
+                        ? NAuth::CreateDynamicTvmService(driverConfig->TvmService)
+                        : NAuth::TTvmManager::Get()->TryGetDynamicTvmService();
                     NNative::TConnectionOptions options;
                     options.TvmService = std::move(tvmService);
                     options.CreateQueueConsumerRegistrationManager = driverConfig->StartQueueConsumerRegistrationManager;

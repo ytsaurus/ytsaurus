@@ -17,6 +17,7 @@
 
 #include <yt/yt/core/rpc/authenticator.h>
 
+#include <yt/yt/library/tvm/service/tvm_manager.h>
 #include <yt/yt/library/tvm/service/tvm_service.h>
 
 namespace NYT::NAuth {
@@ -44,10 +45,10 @@ public:
         std::vector<ITokenAuthenticatorPtr> tokenAuthenticators;
         std::vector<ICookieAuthenticatorPtr> cookieAuthenticators;
 
-        if (!TvmService_ && config->TvmService) {
-            TvmService_ = CreateTvmService(
-                config->TvmService,
-                AuthProfiler().WithPrefix("/tvm/remote"));
+        if (!TvmService_) {
+            TvmService_ = config->TvmService
+                ? CreateTvmService(config->TvmService, AuthProfiler().WithPrefix("/tvm/remote"))
+                : TTvmManager::Get()->TryGetTvmService();
         }
 
         IBlackboxServicePtr blackboxService;

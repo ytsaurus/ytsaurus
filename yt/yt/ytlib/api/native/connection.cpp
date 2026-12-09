@@ -1464,7 +1464,7 @@ private:
         auto config = Config_.Acquire();
         auto tvmService = Options_.TvmService;
         if (!tvmService) {
-            tvmService = TNativeAuthenticationManager::Get()->GetTvmService();
+            tvmService = TNativeAuthenticationManager::Get()->TryGetTvmService();
         }
         if (!tvmService) {
             return;

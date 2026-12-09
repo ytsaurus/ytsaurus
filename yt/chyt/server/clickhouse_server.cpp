@@ -139,7 +139,7 @@ private:
             THROW_ERROR_EXCEPTION("TVM service ticket is missing");
         }
 
-        auto tvmService = NAuth::TNativeAuthenticationManager::Get()->GetTvmService();
+        auto tvmService = NAuth::TNativeAuthenticationManager::Get()->TryGetTvmService();
         if (!tvmService || !tvmService->GetConfig()->ClientEnableServiceTicketChecking) {
             THROW_ERROR_EXCEPTION("HTTP TVM authentication is unavailable");
         }
