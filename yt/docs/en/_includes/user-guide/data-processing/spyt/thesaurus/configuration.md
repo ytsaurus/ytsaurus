@@ -68,6 +68,7 @@ Most of the options are available starting with version 1.23.0, unless otherwis
 | `spark.ytsaurus.driver.maxFailures` | 5 | Maximum allowable number of driver failures before the operation is considered failed. | 1.76.0 |
 | `spark.ytsaurus.executor.maxFailures` | 10 | Maximum allowable number of executor failures before the operation is considered failed. | 1.76.0 |
 | `spark.ytsaurus.executor.operation.shutdown.delay` | 10000 | Maximum allowable time in milliseconds to wait for executors to finish when stopping the application before aborting the operation with executors. | 1.76.0 |
+| `spark.ytsaurus.executor.appIdCheck.enabled` | `true` | When set to `true`, the driver registers an executor only if the `appId` it sends matches the ID of the current Spark application[*](*executor-app-id). | 2.12.0 |
 | `spark.ytsaurus.pool` | - | The scheduler pool where driver and executor operations should be run. | 1.78.0 |
 | `spark.ytsaurus.python.binary.entry.point` | - | The function used as an entry point when using compiled Python tasks. | 2.4.0 |
 | `spark.ytsaurus.python.executable` | - | Path to the Python interpreter used in the driver and executors. | 1.78.0 |
@@ -139,3 +140,5 @@ For more details, see [how roles are used](../../../../../user-guide/data-proces
 
 To run tasks in an internal cluster, use the `spark-submit-yt` wrapper. Its parameters match those of the `spark-submit` command from the Spark distribution, with the following exception:
 - Instead of `--master`, you should use the parameters `--proxy` and `--discovery-path`. They determine which {{product-name}} cluster will be used to run computations and which internal Spark cluster on that {{product-name}} cluster the task will be sent to, respectively.
+
+[*executor-app-id]: After a failure, {{product-name}} may restart the driver on the same host and port. The new Spark application has a different `appId`. If an executor from the previous run contacts the same address with its old `appId`, the driver rejects its registration.
