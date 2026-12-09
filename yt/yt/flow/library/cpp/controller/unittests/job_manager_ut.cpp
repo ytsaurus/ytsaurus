@@ -2768,6 +2768,147 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
     EXPECT_EQ(historicalEvent(900, /*clockOffset*/ 905), TSystemTimestamp(895));
 }
 
+TEST_F(TInputSystemWatermarkTest, ArchivedLateDataWatermarkTracksChangingPartitionRanks)
+{
+    const TComputationId sourceId("source");
+    const TComputationId childId("subscriber");
+    const TStreamId queue("queue");
+    const TStreamId output("output");
+    auto spec = New<TPipelineSpec>();
+    auto& source = spec->Computations[sourceId] = New<TComputationSpec>();
+    source->SourceStreams[queue] = New<TSourceSpec>();
+    source->OutputStreamIds.insert(output);
+    source->StreamsDependency[output] = {queue};
+    auto generator = source->WatermarkStrategy->WatermarkGenerator = New<TWatermarkGeneratorSpec>();
+    generator->OutOfOrdernessBound = TDuration::Seconds(2);
+    generator->IdlePartitions = New<TIdlePartitionsSpec>();
+    generator->IdlePartitions->MaxRatio = 0.25;
+    generator->LateDataPartitions = New<TLateDataPartitionsSpec>();
+    generator->LateDataPartitions->Value = TWatermarkPercentile(50);
+    generator->LateDataPartitions->Delay = TDuration::Seconds(3);
+    auto& child = spec->Computations[childId] = New<TComputationSpec>();
+    child->InputStreamIds.insert(output);
+
+    const auto extended = BuildExtendedPipelineSpec(spec);
+    const auto& state = FlowView->State;
+    const auto& execution = state->ExecutionSpec;
+    execution->PipelineSpec->TrySetValue(spec, TestVersionProvider());
+    execution->ExtendedPipelineSpec->TrySetValue(extended, TestVersionProvider());
+    THashMap<TComputationId, TComputationProgressObservation> observations;
+    auto addJob = [&] (const TComputationId& computationId, std::optional<ui32> sourceKey) {
+        auto partition = New<TPartition>();
+        partition->PartitionId = TPartitionId(TGuid::Create());
+        partition->ComputationId = computationId;
+        partition->State = EPartitionState::Executing;
+        partition->StateTimestamp = TInstant::Now();
+        if (sourceKey) {
+            partition->SourceKey = MakeKey(*sourceKey);
+            observations[computationId].Groups.emplace(*partition->SourceKey, TAvailabilityGroupOrigin{queue, *sourceKey % 2 == 0 ? "even" : "odd"});
+        }
+        execution->Layout->CreatePartition(partition);
+        auto job = New<TJob>();
+        job->JobId = TJobId(TGuid::Create());
+        job->PartitionId = partition->PartitionId;
+        execution->Layout->CreateJob(job);
+        observations[computationId].JobReports[job->JobId] = New<TJobStatus>();
+        return job->JobId;
+    };
+
+    state->StartMutation();
+    std::vector<TJobId> jobs;
+    for (ui32 key = 0; key < 4; ++key) {
+        jobs.push_back(addJob(sourceId, key));
+    }
+    const auto childJob = addJob(childId, std::nullopt);
+    state->CommitMutation();
+    state->StartMutation();
+
+    TWindowProgressTracker tracker(*spec, *extended);
+    TJobInflightPoints batch;
+    auto addPoint = [&] (
+        const TComputationId& computationId,
+        TJobId job,
+        ui64 second,
+        TSystemTimestamp event,
+        std::optional<TSystemTimestamp> idleTimestamp = std::nullopt) {
+        auto point = New<TInflightPoint>();
+        point->Epoch = execution->GetEpoch();
+        point->IdleTimestamp = idleTimestamp;
+        point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(second);
+        for (const auto& stream : GetOrCrash(extended->Computations, computationId)->AllStreamIds) {
+            point->Bounds[stream].MinEventTimestamp = event;
+        }
+        const auto& report = GetOrCrash(observations[computationId].JobReports, job);
+        auto heartbeat = report->InflightHistory;
+        heartbeat.push_back(point);
+        AppendPendingInflightPoints(&batch[job], heartbeat);
+        report->Epoch = point->Epoch;
+        report->InflightHistory = {point};
+    };
+    auto process = [&] (ui64 second) {
+        auto result = tracker.Process(*state, batch, observations, NTransactionClient::TimestampFromUnixTime(second));
+        tracker.Commit();
+        batch.clear();
+        return result;
+    };
+    process(50);
+    const ui64 initialEvents[] = {10, 20, 20, 90};
+    for (int index = 0; index < 4; ++index) {
+        addPoint(sourceId, jobs[index], 100, TSystemTimestamp(initialEvents[index]));
+    }
+    addPoint(childId, childJob, 100, InfinitySystemTimestamp);
+    process(100);
+
+    addPoint(sourceId, jobs[0], 105, TSystemTimestamp(10), TSystemTimestamp(100));
+    addPoint(sourceId, jobs[0], 108, TSystemTimestamp(10));
+    addPoint(sourceId, jobs[0], 111, TSystemTimestamp(60));
+    addPoint(sourceId, jobs[3], 112, TSystemTimestamp(20));
+    addPoint(sourceId, jobs[2], 113, TSystemTimestamp(70));
+    observations[sourceId].FutureBounds[queue].MinEventTimestamp = TSystemTimestamp(33);
+    process(115);
+    observations[sourceId].FutureBounds.clear();
+    process(200);
+    ASSERT_GT(tracker.GetAggregatePointCount(), 0);
+
+    auto query = [&] (ui64 cut) {
+        addPoint(childId, childJob, cut, InfinitySystemTimestamp);
+        const auto result = process(200 + cut);
+        return GetOrCrash(GetOrCrash(result.Streams, childId), output)->Progress;
+    };
+    // While the first partition is idle, the percentile rises from 20 to 90.
+    for (const auto [cut, expected] : {std::pair{104, 15}, {105, 85}, {108, 15}, {110, 15}, {111, 55}, {112, 20}, {113, 55}, {115, 33}}) {
+        const auto progress = query(cut);
+        EXPECT_EQ(progress->Epoch, execution->GetEpoch()) << cut;
+        EXPECT_EQ(progress->EventWatermark, TSystemTimestamp(expected)) << cut;
+    }
+
+    // The unavailable group raises the percentile. The healthy owners still have witnesses at 115.
+    const auto setUnavailable = [&] (std::optional<TSystemTimestamp> timestamp) {
+        for (int index : {1, 3}) {
+            auto& report = GetOrCrash(observations[sourceId].JobReports, jobs[index])->StreamReports[queue];
+            if (!report) {
+                report = New<TStreamProgressReport>();
+            }
+            report->InflightMetrics->UnavailableTimestamp = timestamp;
+        }
+    };
+    setUnavailable(TSystemTimestamp(240));
+    process(340);
+    setUnavailable(std::nullopt);
+    process(380);
+    process(450);
+    EXPECT_EQ(query(339)->EventWatermark, TSystemTimestamp(55));
+    EXPECT_EQ(query(340)->EventWatermark, TSystemTimestamp(115));
+    EXPECT_EQ(query(380)->EventWatermark, TSystemTimestamp(55));
+
+    addPoint(sourceId, jobs[0], 640, TSystemTimestamp(5));
+    process(645);
+    process(700);
+    // The subscriber uses the last available sample until the next partition commit.
+    EXPECT_EQ(query(620)->EventWatermark, TSystemTimestamp(55));
+    EXPECT_EQ(query(640)->EventWatermark, TSystemTimestamp(15));
+}
+
 TEST_F(TInputSystemWatermarkTest, SourceCoverageAfterOwnerChangeAndKeyDiscovery)
 {
     const TComputationId source("source");
