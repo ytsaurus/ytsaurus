@@ -16,7 +16,7 @@ Watched streams. By default, a timer uses its stream dependencies, and a key vis
 || `streams_with_delays` | **Type**: `std::optional<THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, `[TDuration](./all_yson_structs#TDuration)`>>`
 Watched streams with individual delays. When set, replaces `streams` and `delay`. The condition uses the minimum delayed watermark; a missing watermark is zero. ||
 || `match_mode` | **Type**: [NYT::NFlow::EKeyVisitorMatchMode](./all_yson_structs#NYT_NFlow_EKeyVisitorMatchMode)
-**Default value**: `any`
-With `any` (default), a key qualifies if at least one existing row meets the cutoff. With `all`, every existing row for that key must meet it. Both modes ignore missing rows and joiners in `weak_external_names`. ||
+**Default value**: `all`
+With `any`, a key qualifies if at least one existing row meets the cutoff. With `all` (default), every existing row for that key must meet it. Both modes ignore missing rows and joiners in `weak_external_names`. ||
 |#
 

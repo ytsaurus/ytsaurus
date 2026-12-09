@@ -103,7 +103,7 @@ class Test(KeyVisitorTestBase):
         ):
             self.wait_pipeline_state("completed", timeout=240)
             expected = {"old_negative", "both_old", "missing", "only_in_second"}
-            if match_mode != "all":
+            if match_mode == "any":
                 expected.update(["old_in_first", "old_in_second", "old_then_fresh", "fresh_then_old"])
             assert sorted(row["key"] for row in self.get_output()) == sorted(expected)
 
