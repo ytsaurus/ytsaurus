@@ -30,7 +30,9 @@ The Throughput algorithm is disabled by default. Enable it with `dynamic_spec.jo
 
 ## Timer memory {#timers}
 
-The timer criterion increases the partition count when the average number of timers per partition exceeds `desired_average_partition_timer_count`. This limits timer accumulation and memory use. A similar criterion tracks average job memory usage through `desired_average_partition_memory_used`.
+With in-memory timer storage, the timer criterion increases the partition count when the average number of timers per partition exceeds `desired_average_partition_timer_count`. This limits timer accumulation and memory use. A similar criterion tracks average job memory usage through `desired_average_partition_memory_used`.
+
+With paged timer storage, `desired_average_partition_timer_count` is ignored. Other partitioning criteria, including actual job memory usage, still apply.
 
 ## Weighted boundaries {#weighted-boundaries}
 
