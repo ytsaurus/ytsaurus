@@ -3,6 +3,8 @@
 #include "common.h"
 #include "context.h"
 
+#include <yt/yt/flow/library/cpp/common/spec.h>
+
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
 
 #include <yt/yt/client/api/client.h>
@@ -21,8 +23,6 @@
 #include <yt/yt/core/profiling/timing.h>
 
 #include <yt/yt/core/ypath/helpers.h>
-
-#include <util/string/join.h>
 
 namespace NYT::NFlow::NTables {
 
@@ -44,6 +44,13 @@ constexpr int LoadDataIndex = 3;
 constexpr int LoadDataCodecIndex = 4;
 constexpr int LoadProcessedMaskIndex = 5;
 constexpr int LoadHashIndex = 6;
+
+constexpr TStringBuf SizeProjection = "partition_id, stream_id, chunk_id, data_size, hash";
+constexpr int SizePartitionIdIndex = 0;
+constexpr int SizeStreamIdIndex = 1;
+constexpr int SizeChunkIdIndex = 2;
+constexpr int SizeDataSizeIndex = 3;
+constexpr int SizeHashIndex = 4;
 
 class TCompactPartitionOutputMessages
     : public ICompactPartitionOutputMessages
@@ -76,39 +83,10 @@ public:
             TSelectRowsOptions selectRowsOptions;
             selectRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
 
-            std::vector<TChunk> chunks;
-            ui64 lastHash = 0;
-            TSelectLimiter limiter(DynamicSpec_);
-            while (true) {
-                auto pageConditions = conditions;
-                // The cursor holds literals only: the range inferrer cannot narrow a scan by a function call,
-                // so every page would reread the earlier ones.
-                if (!chunks.empty()) {
-                    const auto& lastKey = chunks.back().Key;
-                    if (filter.PartitionId) {
-                        pageConditions.push_back(Format("(stream_id, chunk_id) > (%Qv, %v)",
-                            lastKey.StreamId.Underlying(),
-                            lastKey.ChunkId));
-                    } else {
-                        pageConditions.push_back(Format("(hash, partition_id, stream_id, chunk_id) > (%vu, %Qv, %Qv, %v)",
-                            lastHash,
-                            ToString(lastKey.PartitionId),
-                            lastKey.StreamId.Underlying(),
-                            lastKey.ChunkId));
-                    }
-                }
-                const auto limit = limiter.Get();
-                auto query = Format("%v from [%v]%v limit %v",
-                    LoadProjection,
-                    TablePath_,
-                    pageConditions.empty() ? "" : std::string(" where ") + JoinSeq(" and ", pageConditions),
-                    limit);
-                if (LoadPage(query, selectRowsOptions, &chunks, &lastHash) < limit) {
-                    break;
-                }
-            }
-
-            return chunks;
+            HasDataSize_ = IsDataSizeColumnPresent(Context_->Client, TablePath_);
+            return HasDataSize_
+                ? LoadByDataSize(conditions, filter.PartitionId.has_value(), selectRowsOptions)
+                : LoadByRowCount(conditions, filter.PartitionId.has_value(), selectRowsOptions);
         })
             .AsyncVia(GetCurrentInvoker())
             .Run();
@@ -131,6 +109,7 @@ public:
         const i32 dataField = nameTable->GetIdOrRegisterName("data");
         const i32 dataCodecField = nameTable->GetIdOrRegisterName("data_codec");
         const i32 processedMaskField = nameTable->GetIdOrRegisterName("processed_mask");
+        const auto dataSizeField = HasDataSize_ ? std::optional(nameTable->GetIdOrRegisterName("data_size")) : std::nullopt;
 
         auto rowBuffer = New<TRowBuffer>();
         std::vector<TRowModification> rows;
@@ -151,6 +130,9 @@ public:
             builder.AddValue(MakeUnversionedStringValue(dataBuf, dataField));
             builder.AddValue(MakeUnversionedInt64Value(static_cast<i64>(codecId), dataCodecField));
             builder.AddValue(MakeUnversionedStringValue(chunk.ProcessedMask, processedMaskField));
+            if (dataSizeField) {
+                builder.AddValue(MakeUnversionedInt64Value(std::ssize(dataBuf), *dataSizeField));
+            }
             auto row = rowBuffer->CaptureRow(builder.GetRow(), /*captureValues*/ true);
             totalBytes += GetDataWeight(row);
             rows.push_back(NRowModifications::TWriteRow(row));
@@ -227,6 +209,12 @@ public:
     }
 
 private:
+    struct THashedKey
+    {
+        TTableKey Key;
+        ui64 Hash = 0;
+    };
+
     struct TMetrics
     {
         NProfiling::TProfiler Profiler;
@@ -247,6 +235,93 @@ private:
     const std::string Tag_;
     const TMetrics Metrics_;
 
+    // Set by LoadAll, which precedes writes of a computation.
+    std::atomic<bool> HasDataSize_ = false;
+
+    std::vector<TChunk> LoadByRowCount(const std::vector<std::string>& conditions, bool partitionFiltered, const TSelectRowsOptions& selectRowsOptions)
+    {
+        std::vector<TChunk> chunks;
+        ui64 lastHash = 0;
+        TSelectLimiter limiter(DynamicSpec_);
+        while (true) {
+            auto pageConditions = conditions;
+            if (!chunks.empty()) {
+                pageConditions.push_back(FormatCursor(">", chunks.back().Key, lastHash, partitionFiltered));
+            }
+            const auto limit = limiter.Get();
+            if (LoadPage(MakeSelectQuery(TablePath_, LoadProjection, pageConditions, limit), selectRowsOptions, &chunks, &lastHash) < limit) {
+                break;
+            }
+        }
+        return chunks;
+    }
+
+    // Reads inline sizes without touching data hunks; a page may contain one oversized chunk.
+    std::vector<TChunk> LoadByDataSize(const std::vector<std::string>& conditions, bool partitionFiltered, const TSelectRowsOptions& selectRowsOptions)
+    {
+        std::vector<TChunk> chunks;
+        // Only the ends of the unfinished payload range are kept, so memory does not grow with the backlog.
+        std::optional<THashedKey> rangeBegin;
+        std::optional<THashedKey> rangeEnd;
+        TDataSizeLimiter pageLimiter(DynamicSpec_->SelectMaxDataWeight);
+        TSelectLimiter limiter(DynamicSpec_);
+        while (true) {
+            auto pageConditions = conditions;
+            if (rangeEnd) {
+                pageConditions.push_back(FormatCursor(">", rangeEnd->Key, rangeEnd->Hash, partitionFiltered));
+            }
+            const auto limit = limiter.Get();
+            auto rowset = WaitFor(Context_->Client->SelectRows(MakeSelectQuery(TablePath_, SizeProjection, pageConditions, limit), selectRowsOptions))
+                .ValueOrThrow()
+                .Rowset;
+            for (const auto& row : rowset->GetRows()) {
+                auto size = FromUnversionedValue<std::optional<i64>>(row[SizeDataSizeIndex]).value_or(MaxStringValueLength);
+                if (!pageLimiter.TryAdd(size)) {
+                    LoadRange(conditions, *rangeBegin, *rangeEnd, partitionFiltered, selectRowsOptions, &chunks);
+                    rangeBegin.reset();
+                    pageLimiter.Reset();
+                    pageLimiter.TryAdd(size);
+                }
+                rangeEnd = THashedKey{
+                    .Key = TTableKey{
+                        .PartitionId = FromUnversionedValue<TPartitionId>(row[SizePartitionIdIndex]),
+                        .StreamId = TStreamId(FromUnversionedValue<std::string>(row[SizeStreamIdIndex])),
+                        .ChunkId = FromUnversionedValue<i64>(row[SizeChunkIdIndex]),
+                    },
+                    .Hash = FromUnversionedValue<ui64>(row[SizeHashIndex]),
+                };
+                if (!rangeBegin) {
+                    rangeBegin = rangeEnd;
+                }
+            }
+            // The server accepted this page, so a range within it fits the output row limit.
+            if (rangeBegin) {
+                LoadRange(conditions, *rangeBegin, *rangeEnd, partitionFiltered, selectRowsOptions, &chunks);
+                rangeBegin.reset();
+                pageLimiter.Reset();
+            }
+            if (std::ssize(rowset->GetRows()) < limit) {
+                break;
+            }
+        }
+        return chunks;
+    }
+
+    void LoadRange(
+        const std::vector<std::string>& conditions,
+        const THashedKey& begin,
+        const THashedKey& end,
+        bool partitionFiltered,
+        const TSelectRowsOptions& selectRowsOptions,
+        std::vector<TChunk>* chunks)
+    {
+        auto pageConditions = conditions;
+        pageConditions.push_back(FormatCursor(">=", begin.Key, begin.Hash, partitionFiltered));
+        pageConditions.push_back(FormatCursor("<=", end.Key, end.Hash, partitionFiltered));
+        ui64 lastHash = 0;
+        LoadPage(MakeSelectQuery(TablePath_, LoadProjection, pageConditions, std::nullopt), selectRowsOptions, chunks, &lastHash);
+    }
+
     i64 LoadPage(
         const std::string& query,
         const TSelectRowsOptions& selectRowsOptions,
@@ -254,7 +329,8 @@ private:
         ui64* lastHash)
     {
         NProfiling::TWallTimer loadTimer;
-        auto selectResult = WaitFor(Context_->Client->SelectRows(query, selectRowsOptions)).ValueOrThrow();
+        auto selectResult = WaitFor(Context_->Client->SelectRows(query, selectRowsOptions))
+            .ValueOrThrow();
         auto selectElapsed = loadTimer.GetElapsedTime();
         const auto& rowset = selectResult.Rowset;
 
@@ -298,6 +374,21 @@ private:
         Metrics_.SelectTime.Record(selectElapsed);
 
         return std::ssize(rowset->GetRows());
+    }
+
+    // The cursor holds literals only: the range inferrer cannot narrow a scan by a function call,
+    // so every page would reread the earlier ones.
+    static std::string FormatCursor(TStringBuf op, const TTableKey& key, ui64 hash, bool partitionFiltered)
+    {
+        if (partitionFiltered) {
+            return Format("(stream_id, chunk_id) %v (%Qv, %v)", op, key.StreamId.Underlying(), key.ChunkId);
+        }
+        return Format("(hash, partition_id, stream_id, chunk_id) %v (%vu, %Qv, %Qv, %v)",
+            op,
+            hash,
+            ToString(key.PartitionId),
+            key.StreamId.Underlying(),
+            key.ChunkId);
     }
 };
 

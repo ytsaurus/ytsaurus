@@ -4,6 +4,7 @@
 #include "context.h"
 
 #include <yt/yt/flow/library/cpp/common/key.h>
+#include <yt/yt/flow/library/cpp/common/spec.h>
 
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
 
@@ -23,8 +24,6 @@
 #include <yt/yt/core/profiling/timing.h>
 
 #include <yt/yt/core/ypath/helpers.h>
-
-#include <util/string/join.h>
 
 namespace NYT::NFlow::NTables {
 
@@ -46,6 +45,15 @@ constexpr int LoadChunkIdIndex = 3;
 constexpr int LoadDataIndex = 4;
 constexpr int LoadDataCodecIndex = 5;
 constexpr int LoadProcessedMaskIndex = 6;
+
+constexpr TStringBuf SizeProjection = "computation_id, key, stream_id, chunk_id, data_size";
+constexpr int SizeComputationIdIndex = 0;
+constexpr int SizeKeyIndex = 1;
+constexpr int SizeStreamIdIndex = 2;
+constexpr int SizeChunkIdIndex = 3;
+constexpr int SizeDataSizeIndex = 4;
+
+constexpr TStringBuf KeyColumns = "(computation_id, key, stream_id, chunk_id)";
 
 class TCompactOutputMessages
     : public ICompactOutputMessages
@@ -87,30 +95,10 @@ public:
             TSelectRowsOptions selectRowsOptions;
             selectRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
 
-            std::vector<TChunk> chunks;
-            TSelectLimiter limiter(DynamicSpec_);
-            while (true) {
-                auto pageConditions = conditions;
-                if (!chunks.empty()) {
-                    const auto& lastKey = chunks.back().Key;
-                    pageConditions.push_back(Format("(computation_id, key, stream_id, chunk_id) > (%Qv, yson_string_to_any(%Qv), %Qv, %v)",
-                        lastKey.ComputationId,
-                        ConvertToYsonString(lastKey.Key, EYsonFormat::Text),
-                        lastKey.StreamId.Underlying(),
-                        lastKey.ChunkId));
-                }
-                const auto limit = limiter.Get();
-                auto query = Format("%v from [%v]%v limit %v",
-                    LoadProjection,
-                    TablePath_,
-                    pageConditions.empty() ? "" : std::string(" where ") + JoinSeq(" and ", pageConditions),
-                    limit);
-                if (LoadPage(query, selectRowsOptions, &chunks) < limit) {
-                    break;
-                }
-            }
-
-            return chunks;
+            HasDataSize_ = IsDataSizeColumnPresent(Context_->Client, TablePath_);
+            return HasDataSize_
+                ? LoadByDataSize(conditions, selectRowsOptions)
+                : LoadByRowCount(conditions, selectRowsOptions);
         })
             .AsyncVia(GetCurrentInvoker())
             .Run();
@@ -134,6 +122,7 @@ public:
         const i32 dataField = nameTable->GetIdOrRegisterName("data");
         const i32 dataCodecField = nameTable->GetIdOrRegisterName("data_codec");
         const i32 processedMaskField = nameTable->GetIdOrRegisterName("processed_mask");
+        const auto dataSizeField = HasDataSize_ ? std::optional(nameTable->GetIdOrRegisterName("data_size")) : std::nullopt;
 
         auto rowBuffer = New<TRowBuffer>();
         std::vector<TRowModification> rows;
@@ -155,6 +144,9 @@ public:
             builder.AddValue(MakeUnversionedStringValue(dataBuf, dataField));
             builder.AddValue(MakeUnversionedInt64Value(static_cast<i64>(codecId), dataCodecField));
             builder.AddValue(MakeUnversionedStringValue(chunk.ProcessedMask, processedMaskField));
+            if (dataSizeField) {
+                builder.AddValue(MakeUnversionedInt64Value(std::ssize(dataBuf), *dataSizeField));
+            }
             auto row = rowBuffer->CaptureRow(builder.GetRow(), /*captureValues*/ true);
             totalBytes += GetDataWeight(row);
             rows.push_back(NRowModifications::TWriteRow(row));
@@ -255,13 +247,96 @@ private:
     const std::string Tag_;
     const TMetrics Metrics_;
 
+    // Set by LoadAll, which precedes writes of a computation.
+    std::atomic<bool> HasDataSize_ = false;
+
+    std::vector<TChunk> LoadByRowCount(const std::vector<std::string>& conditions, const TSelectRowsOptions& selectRowsOptions)
+    {
+        std::vector<TChunk> chunks;
+        TSelectLimiter limiter(DynamicSpec_);
+        while (true) {
+            auto pageConditions = conditions;
+            if (!chunks.empty()) {
+                pageConditions.push_back(Format("%v > %v", KeyColumns, FormatKey(chunks.back().Key)));
+            }
+            const auto limit = limiter.Get();
+            if (LoadPage(MakeSelectQuery(TablePath_, LoadProjection, pageConditions, limit), selectRowsOptions, &chunks) < limit) {
+                break;
+            }
+        }
+        return chunks;
+    }
+
+    // Reads inline sizes without touching data hunks; a page may contain one oversized chunk.
+    std::vector<TChunk> LoadByDataSize(const std::vector<std::string>& conditions, const TSelectRowsOptions& selectRowsOptions)
+    {
+        std::vector<TChunk> chunks;
+        // Only the ends of the unfinished payload range are kept, so memory does not grow with the backlog.
+        std::optional<TTableKey> rangeBegin;
+        std::optional<TTableKey> rangeEnd;
+        TDataSizeLimiter pageLimiter(DynamicSpec_->SelectMaxDataWeight);
+        TSelectLimiter limiter(DynamicSpec_);
+        while (true) {
+            auto pageConditions = conditions;
+            if (rangeEnd) {
+                pageConditions.push_back(Format("%v > %v", KeyColumns, FormatKey(*rangeEnd)));
+            }
+            const auto limit = limiter.Get();
+            auto rowset = WaitFor(Context_->Client->SelectRows(MakeSelectQuery(TablePath_, SizeProjection, pageConditions, limit), selectRowsOptions))
+                .ValueOrThrow()
+                .Rowset;
+            for (const auto& row : rowset->GetRows()) {
+                auto size = FromUnversionedValue<std::optional<i64>>(row[SizeDataSizeIndex]).value_or(MaxStringValueLength);
+                if (!pageLimiter.TryAdd(size)) {
+                    LoadRange(conditions, *rangeBegin, *rangeEnd, selectRowsOptions, &chunks);
+                    rangeBegin.reset();
+                    pageLimiter.Reset();
+                    pageLimiter.TryAdd(size);
+                }
+                rangeEnd = TTableKey{
+                    .ComputationId = FromUnversionedValue<TComputationId>(row[SizeComputationIdIndex]),
+                    .Key = ConvertTo<TKey>(FromUnversionedValue<TYsonString>(row[SizeKeyIndex])),
+                    .StreamId = TStreamId(FromUnversionedValue<std::string>(row[SizeStreamIdIndex])),
+                    .ChunkId = FromUnversionedValue<i64>(row[SizeChunkIdIndex]),
+                };
+                if (!rangeBegin) {
+                    rangeBegin = rangeEnd;
+                }
+            }
+            // The server accepted this page, so a range within it fits the output row limit.
+            if (rangeBegin) {
+                LoadRange(conditions, *rangeBegin, *rangeEnd, selectRowsOptions, &chunks);
+                rangeBegin.reset();
+                pageLimiter.Reset();
+            }
+            if (std::ssize(rowset->GetRows()) < limit) {
+                break;
+            }
+        }
+        return chunks;
+    }
+
+    void LoadRange(
+        const std::vector<std::string>& conditions,
+        const TTableKey& begin,
+        const TTableKey& end,
+        const TSelectRowsOptions& selectRowsOptions,
+        std::vector<TChunk>* chunks)
+    {
+        auto pageConditions = conditions;
+        pageConditions.push_back(Format("%v >= %v", KeyColumns, FormatKey(begin)));
+        pageConditions.push_back(Format("%v <= %v", KeyColumns, FormatKey(end)));
+        LoadPage(MakeSelectQuery(TablePath_, LoadProjection, pageConditions, std::nullopt), selectRowsOptions, chunks);
+    }
+
     i64 LoadPage(
         const std::string& query,
         const TSelectRowsOptions& selectRowsOptions,
         std::vector<TChunk>* chunks)
     {
         NProfiling::TWallTimer loadTimer;
-        auto selectResult = WaitFor(Context_->Client->SelectRows(query, selectRowsOptions)).ValueOrThrow();
+        auto selectResult = WaitFor(Context_->Client->SelectRows(query, selectRowsOptions))
+            .ValueOrThrow();
         auto selectElapsed = loadTimer.GetElapsedTime();
         const auto& rowset = selectResult.Rowset;
 
@@ -305,6 +380,15 @@ private:
         Metrics_.SelectTime.Record(selectElapsed);
 
         return std::ssize(rowset->GetRows());
+    }
+
+    static std::string FormatKey(const TTableKey& key)
+    {
+        return Format("(%Qv, yson_string_to_any(%Qv), %Qv, %v)",
+            key.ComputationId,
+            ConvertToYsonString(key.Key, EYsonFormat::Text),
+            key.StreamId.Underlying(),
+            key.ChunkId);
     }
 };
 

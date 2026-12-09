@@ -1022,6 +1022,9 @@ void TDynamicTableRequestSpec::Register(TRegistrar registrar)
     registrar.Parameter("select_max_limit", &TThis::SelectMaxLimit)
         .Default(NYTree::TSize::FromString("10K"))
         .GreaterThan(NYTree::TSize(0));
+    registrar.Parameter("select_max_data_weight", &TThis::SelectMaxDataWeight)
+        .Default(NYTree::TSize::FromString("128M"))
+        .GreaterThan(NYTree::TSize(0));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
