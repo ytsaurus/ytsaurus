@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 
-	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
@@ -19,32 +18,17 @@ const (
 
 type chytBinaryInfo struct {
 	NodeId          string      `yson:"id,attr"`
+	Path            ypath.Path  `yson:"path,attr"`
 	Version         string      `yson:"version,attr"`
 	ContentRevision yt.Revision `yson:"content_revision,attr"`
 }
 
 func (c *Controller) getChytBinaryInfo(ctx context.Context, path ypath.Path) (info chytBinaryInfo, err error) {
-	options := yt.GetNodeOptions{Attributes: []string{"id", "version", "content_revision"}}
+	options := yt.GetNodeOptions{Attributes: []string{"id", "path", "version", "content_revision"}}
 	err = c.ytc.GetNode(ctx, path, &info, &options)
 	if err != nil {
 		return
 	}
-	return
-}
-
-func (c *Controller) resolveSymlink(ctx context.Context, path ypath.Path) (target ypath.Path, err error) {
-	var nodeType yt.NodeType
-	err = c.ytc.GetNode(ctx, path.SuppressSymlink().Attr("type"), &nodeType, nil)
-	if err != nil {
-		return
-	}
-	if nodeType != yt.NodeLink {
-		target = path
-		return
-	}
-	c.l.Debug("artifact defined by symlink, resolving it", log.String("path", target.String()))
-	err = c.ytc.GetNode(ctx, path.Attr("path"), &target, nil)
-	c.l.Debug("symlink resolved", log.String("target_path", target.String()))
 	return
 }
 
@@ -59,6 +43,7 @@ func (c *Controller) resolveChytVersion(ctx context.Context, path ypath.Path, ch
 	}
 
 	chytVersion.CHYTRunningVersion = info.Version
+	chytVersion.CHYTRunningVersionPath = info.Path.String()
 	chytVersion.BinaryNodeId = &info.NodeId
 	chytVersion.BinaryRevision = &info.ContentRevision
 }
@@ -70,7 +55,7 @@ type artifact struct {
 
 func (c *Controller) resolveArtifact(ctx context.Context, artifact artifact) (path ypath.Rich, err error) {
 	path.FileName = artifact.name
-	path.Path, err = c.resolveSymlink(ctx, artifact.path)
+	path.Path, err = c.resolveArtifactPath(ctx, artifact.path)
 	return
 }
 
