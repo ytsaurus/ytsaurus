@@ -31,6 +31,7 @@ PEERDIR(
     library/cpp/yt/mlock
     contrib/clickhouse/src
     contrib/libs/cppkafka
+    contrib/libs/protobuf
     contrib/clickhouse/base/base
 )
 
