@@ -499,7 +499,9 @@ public:
            IMetricsRegistryPtr metricsRegistry,
            const NProto::TDqConfig::TScheduler& schedulerConfig,
            TDuration scheduleInterval,
-           TGlobalWorkerManagerActorIdOptions actorIdOptions)
+           TGlobalWorkerManagerActorIdOptions actorIdOptions,
+           size_t targetCapacity,
+           TLiteralRequestsHardReserveSettings literalHardReserve)
        : TWorkerManagerCommon<TGlobalWorkerManager>(&TGlobalWorkerManager::Initialization)
         , Coordinator(coordinator)
         , LeaderResolver(std::make_shared<TSingleNodeResolver>())
@@ -520,19 +522,14 @@ public:
             ->GetCounter("WorkersLost", /*derivative=*/ true))
         , AllocationTimeouts(Metrics->GetSubgroup("component", "scheduler")->GetCounter("AllocationTimeouts", /*derivative=*/true))
         , AllocationTimeoutWaitTime(Metrics->GetSubgroup("component", "scheduler")->GetHistogram("AllocationTimeoutWaitTime", ExponentialHistogram(18, 2, 1)))
-        , LiteralHardReserve(resourceUploaderOptions)
+        , LiteralHardReserve(std::move(literalHardReserve))
         , Workers(
             Coordinator->GetNodeId(),
             Metrics,
             metricsRegistry->GetSensors()->GetSubgroup("counters", "workers"),
             LiteralHardReserve.IsEnabled())
         , HardReserveCounters(Metrics->GetSubgroup("component", "scheduler"), LiteralHardReserve)
-        , Scheduler(NDq::IScheduler::Make(
-            schedulerConfig,
-            metricsRegistry,
-            schedulerConfig.GetLimitRunningTasksPerUserPercent() > 0
-                ? ComputeTargetCapacity(resourceUploaderOptions)
-                : 0))
+        , Scheduler(NDq::IScheduler::Make(schedulerConfig, metricsRegistry, targetCapacity))
         , Revision(GetProgramHash())
         , ResourceUploaderOptions(resourceUploaderOptions)
         , ActorIdOptions(actorIdOptions)
@@ -1995,14 +1992,21 @@ NActors::IActor* CreateGlobalWorkerManager(
         IMetricsRegistryPtr metricsRegistry,
         const NProto::TDqConfig::TScheduler& schedulerConfig,
         TDuration scheduleInterval,
-        TGlobalWorkerManagerActorIdOptions actorIdOptions) {
+        TGlobalWorkerManagerActorIdOptions actorIdOptions,
+        TGlobalWorkerManagerSchedulingOptions schedulingOptions) {
+    if (!schedulingOptions.TargetCapacity && schedulerConfig.GetLimitRunningTasksPerUserPercent() > 0) {
+        schedulingOptions.TargetCapacity = ComputeTargetCapacity(resourceUploaderOptions);
+    }
+    auto& literalHardReserve = schedulingOptions.LiteralHardReserve.GetOrEmplace(resourceUploaderOptions);
     return new TGlobalWorkerManager(
         coordinator,
         resourceUploaderOptions,
         std::move(metricsRegistry),
         schedulerConfig,
         scheduleInterval,
-        actorIdOptions);
+        actorIdOptions,
+        schedulingOptions.TargetCapacity.GetOrElse(0),
+        std::move(literalHardReserve));
 }
 
 } // namespace NYql
