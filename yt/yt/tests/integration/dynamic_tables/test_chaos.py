@@ -7553,6 +7553,24 @@ class TestChaosSingleCluster(ChaosTestBase):
     NUM_REMOTE_CLUSTERS = 0
     NUM_CHAOS_NODES = 1
 
+    @authors("dgolear")
+    def test_replication_card_cache_after_replica_addition(self):
+        cell_id = self._sync_create_chaos_bundle_and_cell()
+        card_id = create_replication_card(chaos_cell_id=cell_id)
+        card_path = f"#{card_id}/@"
+
+        # Reading the card with replication progress populates the Chaos node's cache.
+        initial_card = get(card_path)
+        assert not initial_card["replicas"]
+
+        # A disabled replica does not start a new era, which would invalidate the cache.
+        replica = {"cluster_name": "primary", "replica_path": "//tmp/replica", "enabled": False}
+        replica_id = self._create_chaos_table_replica(replica, replication_card_id=card_id)
+
+        card = get(card_path)
+        assert card["era"] == initial_card["era"]
+        assert replica_id in card["replicas"]
+
     @authors("dtorilov")
     @pytest.mark.parametrize("ordered", [False, True])
     @pytest.mark.parametrize("upper_timestamp", [0, 2])
