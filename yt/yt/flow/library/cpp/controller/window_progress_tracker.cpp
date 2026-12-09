@@ -372,15 +372,11 @@ void AppendPendingInflightPoints(
 {
     for (const auto& point : history) {
         if (!point || point->CommitTimestamp == NullTimestamp ||
-            (!pending->empty() && point->CommitTimestamp <= pending->back()->CommitTimestamp))
+            (!pending->empty() && point->CommitTimestamp <= pending->back().Point->CommitTimestamp))
         {
             continue;
         }
-        if (std::ssize(*pending) < MaxPendingInflightPointsPerJob) {
-            pending->push_back(point);
-        } else {
-            pending->back() = point;
-        }
+        AppendInflightSample(pending, point, /*thin*/ true);
     }
 }
 
@@ -987,7 +983,7 @@ TWindowProgressResult TWindowProgressTracker::Process(
                 continue;
             }
             auto& points = history->Jobs[*partition->CurrentJobId].Points;
-            for (const auto& point : *batch) {
+            for (const auto& [point, _] : *batch) {
                 if (!point || point->CommitTimestamp == NullTimestamp ||
                     (!points.empty() && point->CommitTimestamp <= points.back()->CommitTimestamp))
                 {

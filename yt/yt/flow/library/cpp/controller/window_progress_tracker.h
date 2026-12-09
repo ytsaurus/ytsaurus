@@ -3,15 +3,14 @@
 #include "watermark.h"
 
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
+#include <yt/yt/flow/library/cpp/common/stream_inflight.h>
 
 namespace NYT::NFlow::NController {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-using TPendingInflightPoints = std::vector<TInflightPointPtr>;
+using TPendingInflightPoints = std::vector<TInflightSample>;
 using TJobInflightPoints = THashMap<TJobId, TPendingInflightPoints>;
-
-constexpr int MaxPendingInflightPointsPerJob = 256;
 
 void AppendPendingInflightPoints(
     TPendingInflightPoints* pending,

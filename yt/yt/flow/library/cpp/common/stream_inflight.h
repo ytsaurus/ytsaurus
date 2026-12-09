@@ -45,6 +45,14 @@ struct TInflightPoint
 
 DEFINE_REFCOUNTED_TYPE(TInflightPoint);
 
+struct TInflightSample
+{
+    TInflightPointPtr Point;
+    i64 Index = 0;
+};
+
+void AppendInflightSample(std::vector<TInflightSample>* history, TInflightPointPtr point, bool thin);
+
 void MergeInflightBounds(TStreamInflightBounds* bounds, const TStreamInflightBounds& other);
 
 ////////////////////////////////////////////////////////////////////////////////

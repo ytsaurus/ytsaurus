@@ -20,7 +20,6 @@
 
 #include <yt/yt/flow/library/cpp/distributed_throttler/factory.h>
 
-#include <yt/yt/flow/library/cpp/misc/exponential_history.h>
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
@@ -1090,21 +1089,7 @@ void TUniversalComputationBase::RecordInflightPoint(
         LatestInflightPoint_ = point;
     }
     if (point) {
-        TInflightSample sample{std::move(point), InflightHistory_.empty() ? 0 : InflightHistory_.back().Index + 1};
-        if (windowMode) {
-            AppendToExponentialHistory(
-                &InflightHistory_,
-                std::move(sample),
-                [] (const TInflightSample& entry) {
-                    return entry.Index;
-                },
-                [] (const TInflightSample&, const TInflightSample& newer) {
-                    return newer;
-                },
-                /*thinningFactor*/ 2);
-        } else {
-            InflightHistory_.push_back(std::move(sample));
-        }
+        AppendInflightSample(&InflightHistory_, std::move(point), /*thin*/ windowMode);
     }
 }
 
