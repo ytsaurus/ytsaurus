@@ -207,6 +207,10 @@ private:
                 return false;
             }
 
+            if (std::ssize(cachedCard->Replicas) != std::ssize(replicationCard->Replicas())) {
+                return false;
+            }
+
             for (const auto& [replicaId, cachedInfo] : cachedCard->Replicas) {
                 auto it = replicationCard->Replicas().find(replicaId);
                 if (!it ||
