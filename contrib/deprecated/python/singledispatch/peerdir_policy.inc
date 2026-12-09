@@ -1,0 +1,12 @@
+PEERDIR_FROM_POLICY(
+    ALLOW
+    nirvana/valhalla/src
+    yweb/antimalware/libs/farmhash
+    yweb/antimalware/libs/py/basicapiclient
+    yweb/antimalware/libs/yqltools
+    yweb/antimalware/sba/apidb/lib/core
+    yweb/antimalware/visual_html_parser/yandex-search-antivirus-config
+    yweb/antimalware/visual_html_parser/yandex-search-antivirus-framing
+    yweb/antimalware/visual_html_parser/yandex-search-antivirus-sandbox-upload/src
+    yweb/antimalware/visual_html_parser/yandex-search-antivirus-ytlogcat
+)
