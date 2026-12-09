@@ -100,6 +100,7 @@ DECLARE_REFCOUNTED_STRUCT(TPocoOpenSslConfig)
 DECLARE_REFCOUNTED_STRUCT(TQueryCacheConfig)
 DECLARE_REFCOUNTED_STRUCT(TUserDefinedSqlObjectsStorageConfig)
 DECLARE_REFCOUNTED_STRUCT(TCypressObjectRepositoryConfig)
+DECLARE_REFCOUNTED_STRUCT(TBrokerReaderConfig)
 DECLARE_REFCOUNTED_STRUCT(TMaterializedViewsConfig)
 DECLARE_REFCOUNTED_CLASS(TMaterializedViewCoordinator)
 DECLARE_REFCOUNTED_STRUCT(TDictionaryAccessControlConfig)
@@ -337,6 +338,7 @@ extern const int NO_SUCH_COLUMN_IN_TABLE;
 ////////////////////////////////////////////////////////////////////////////////
 
 class AccessControl;
+class ASTCreateQuery;
 class Block;
 class ColumnsDescription;
 class Field;
@@ -354,6 +356,7 @@ struct QueryStatusInfo;
 struct SelectQueryInfo;
 struct Settings;
 struct RefreshSchedule;
+struct StorageID;
 
 class IQueryTreeNode;
 using QueryTreeNodePtr = std::shared_ptr<IQueryTreeNode>;
