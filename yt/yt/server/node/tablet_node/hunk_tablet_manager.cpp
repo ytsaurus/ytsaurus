@@ -412,6 +412,16 @@ private:
                     tabletId);
             }
 
+            // COMPAT(akozhikhov).
+            if (GetCurrentMutationEffectiveReign() >= ETabletReign::DoNotRemoveHunkChunkLockedByTablets &&
+                store->GetLockingTabletCount() > 0)
+            {
+                THROW_ERROR_EXCEPTION(
+                    "Cannot remove store %v of tablet %v since it is locked by tablets",
+                    storeId,
+                    tabletId);
+            }
+
             if (!store->CanLockExclusively(transactionId)) {
                 THROW_ERROR_EXCEPTION(
                     "Cannot exclusively lock store %v since it has already been locked by concurrent transaction %v",
