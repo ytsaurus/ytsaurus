@@ -3973,7 +3973,7 @@ class TestChaos(ChaosTestBase):
             for replica_id in replica_ids:
                 wait(lambda: get(f"{crt}/@replicas/{replica_id}/replication_lag_timestamp") > timestamp)
 
-        rtt_iteration_count_path = f"{self._get_chaos_cell_orchid_path(dst_cell_id)}/replicated_table_tracker/internal/iteration_count"
+        rtt_iteration_count_path = f"{self._get_chaos_cell_orchid_path(dst_cell_id)}/replicated_table_tracker/tracker/iteration_count"
 
         current_iteration_count = get(rtt_iteration_count_path)
         # Second iteration is to ensure that RTT commands are actually executed.

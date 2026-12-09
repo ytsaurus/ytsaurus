@@ -718,7 +718,9 @@ public:
 
         if (mode) {
             replica->SetMode(*mode);
-            FireUponTableReplicaUpdate(replica);
+            FireUponTableReplicaUpdate(
+                replica,
+                NRpc::GetCurrentAuthenticationIdentity().User == NSecurityClient::ReplicatedTableTrackerUserName);
         }
 
         if (atomicity) {
@@ -731,7 +733,9 @@ public:
 
         if (enableReplicatedTableTracker) {
             replica->SetEnableReplicatedTableTracker(*enableReplicatedTableTracker);
-            FireUponTableReplicaUpdate(replica);
+            FireUponTableReplicaUpdate(
+                replica,
+                /*initiatedByTracker*/ false);
         }
 
         if (enabled) {
@@ -2872,7 +2876,9 @@ public:
         }
     }
 
-    void FireUponTableReplicaUpdate(TTableReplica* replica) override
+    void FireUponTableReplicaUpdate(
+        TTableReplica* replica,
+        bool initiatedByTracker) override
     {
         ReplicaCreated_.Fire(TReplicaData{
             .TableId = replica->GetTable()->GetId(),
@@ -2883,6 +2889,7 @@ public:
             .TablePath = replica->GetReplicaPath(),
             .TrackingEnabled = replica->GetEnableReplicatedTableTracker(),
             .ContentType = ETableReplicaContentType::Data,
+            .ModeChangeInitiatedByTracker = initiatedByTracker,
         });
     }
 
@@ -5716,7 +5723,9 @@ private:
                 YT_ABORT();
         }
 
-        FireUponTableReplicaUpdate(replica);
+        FireUponTableReplicaUpdate(
+            replica,
+            /*initiatedByTracker*/ false);
     }
 
     void DiscardDynamicStores(TTablet* tablet)
