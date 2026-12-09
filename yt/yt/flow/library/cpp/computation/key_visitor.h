@@ -136,6 +136,7 @@ private:
     struct TScan
     {
         TKeyRange Range;
+        std::optional<TSystemTimestamp> TimestampUpperBound;
         std::vector<TScanSource> Sources;
         //! Keys read ahead of the common cursor and their combined match results.
         std::map<TKey, bool> Matches;

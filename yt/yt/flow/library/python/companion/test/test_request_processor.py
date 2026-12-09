@@ -10,7 +10,7 @@ from yt.yt.flow.library.python.companion.computation import (
 )
 from yt.yt.flow.library.python.companion.context import PipelineContext, ResponseContext
 from yt.yt.flow.library.python.companion.job import JobContext
-from yt.yt.flow.library.python.companion.proto_mapper import _guid_to_str
+from yt.yt.flow.library.python.companion.proto_mapper import _guid_to_str, visit_from_proto
 from yt.yt.flow.library.python.companion.row import (
     Message,
 )
@@ -99,6 +99,15 @@ def _get_proto_modules():
 
 
 class TestProcessBatch:
+    @pytest.mark.parametrize("bound", [None, 0, 2**64 - 1])
+    def test_visit_timestamp_upper_bound(self, bound):
+        cs_pb2, _ = _get_proto_modules()
+        visit = cs_pb2.TReqProcessBatch().visits.add()
+        visit.key = WireProtocolWriter().write_unversioned_row(UnversionedRow(values=[]))
+        if bound is not None:
+            visit.timestamp_upper_bound = bound
+        assert visit_from_proto(visit, None).timestamp_upper_bound == bound
+
     def test_maps_distinct_request_and_job_ids(self):
         cs_pb2, msg_pb2 = _get_proto_modules()
 

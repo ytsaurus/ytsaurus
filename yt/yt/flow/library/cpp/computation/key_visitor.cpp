@@ -360,7 +360,7 @@ TKeyVisitor::TScan TKeyVisitor::StartScan(TKeyRange range)
         timestampUpperBound = ComputeTriggerWatermark(*WatermarkState_, Context_->TimeFilterCondition);
     }
 
-    TScan scan{.Range = range};
+    TScan scan{.Range = range, .TimestampUpperBound = timestampUpperBound};
     if (scanInternal) {
         NTables::IKeyStates::TTableKeyFilter filter;
         filter.ComputationId = Context_->ComputationId;
@@ -659,6 +659,7 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
             visit.AlignmentTimestamp = now;
             visit.StreamId = Context_->StreamId;
             visit.Key = key;
+            visit.TimestampUpperBound = scan.TimestampUpperBound;
             entry.Visits.push_back(std::move(visit));
             ++index;
         }

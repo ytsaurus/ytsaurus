@@ -277,6 +277,7 @@ func TestProcessBatchFromProtoDecodesTimersAndVisits(t *testing.T) {
 
 	require.Len(t, batch.Visits, 1)
 	visit := batch.Visits[0]
+	require.Nil(t, visit.TimestampUpperBound)
 	require.Equal(t, "v-1", visit.ID)
 	require.Equal(t, uint64(1750), visit.SystemTimestamp)
 	require.Zero(t, visit.EventTimestamp)
@@ -285,6 +286,15 @@ func TestProcessBatchFromProtoDecodesTimersAndVisits(t *testing.T) {
 	userID, err := visit.Key.String("user_id")
 	require.NoError(t, err)
 	require.Equal(t, "user-1", userID)
+}
+
+func TestVisitTimestampUpperBound(t *testing.T) {
+	key := encodeRow(t, batchKey(t, 17, "user-1"))
+	for _, bound := range []uint64{0, ^uint64(0)} {
+		visit, err := visitFromProto(&common.TVisit{Key: key, TimestampUpperBound: proto.Uint64(bound)}, batchKeySchema())
+		require.NoError(t, err)
+		require.Equal(t, proto.Uint64(bound), visit.TimestampUpperBound)
+	}
 }
 
 func TestProcessBatchFromProtoComputesMinWatermark(t *testing.T) {
