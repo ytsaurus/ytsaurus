@@ -27,6 +27,20 @@ TEST(TVisitTest, ProtoRoundTrip)
     EXPECT_EQ(restored.EventTimestamp, visit.EventTimestamp);
     EXPECT_EQ(restored.StreamId, visit.StreamId);
     EXPECT_EQ(restored.Key, visit.Key);
+    EXPECT_FALSE(restored.TimestampUpperBound);
+
+    for (auto bound : {ZeroSystemTimestamp, TSystemTimestamp(123), InfinitySystemTimestamp}) {
+        visit.TimestampUpperBound = bound;
+        ToProto(&proto, visit);
+        FromProto(&restored, proto);
+        EXPECT_EQ(restored.TimestampUpperBound, bound);
+    }
+
+    visit.TimestampUpperBound.reset();
+    ToProto(&proto, visit);
+    EXPECT_FALSE(proto.has_timestamp_upper_bound());
+    FromProto(&restored, proto);
+    EXPECT_FALSE(restored.TimestampUpperBound);
 }
 
 TEST(TVisitTest, ValidateRejectsEmptyKey)

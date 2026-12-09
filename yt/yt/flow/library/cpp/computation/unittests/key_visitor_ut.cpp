@@ -1,6 +1,7 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/flow/library/cpp/common/external_state_manager.h>
+#include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
@@ -600,6 +601,52 @@ TEST_F(TKeyVisitorTest, InternalStateManagerRejectsTimestampFiltering)
     EXPECT_THROW_WITH_SUBSTRING(
         WaitFor(manager->ListKeyStates({}, 10, TSystemTimestamp(0))).ValueOrThrow(),
         "Timestamp filtering of internal states is not supported");
+}
+
+TEST_F(TKeyVisitorTest, VisitKeepsTimestampUpperBoundAcrossPages)
+{
+    auto key = MakeUintKey(5);
+    TScriptedVisitorDrivenJoiner::Script({key});
+    auto context = MakeContext(
+        MakeUintKeyRange(1, 10),
+        /*names*/ std::nullopt,
+        /*bucketCount*/ 1,
+        MakeStateManagerWithScriptedJoiner("/strong"),
+        /*externalNames*/ THashSet<std::string>{"/strong"});
+    context->Spec->TimeFilter = New<TKeyVisitorTimeFilterSpec>();
+    context->TimeFilterCondition.TimeType = ETimeType::CurrentTime;
+    auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
+        /*period*/ TDuration::Zero(),
+        /*bufferRowLimit*/ 1,
+        /*maxScanRowsPerIteration*/ 1));
+    auto setWatermark = [&] (TSystemTimestamp timestamp) {
+        auto state = New<TWatermarkState>();
+        state->CurrentTimestamp = timestamp;
+        WaitFor(BIND(&TKeyVisitor::UpdateWatermarkState, visitor, state)
+                .AsyncVia(Queue_->GetInvoker())
+                .Run())
+            .ThrowOnError();
+    };
+    auto nextBatch = [&] {
+        return WaitFor(BIND(&TKeyVisitor::GetNextBatch, visitor, 1)
+                .AsyncVia(Queue_->GetInvoker())
+                .Run())
+            .ValueOrThrow();
+    };
+
+    setWatermark(TSystemTimestamp(10));
+    WaitFor(visitor->Init(/*upstreamCompleted*/ true))
+        .ThrowOnError();
+    WaitForListedCoverage(1, 10);
+    setWatermark(TSystemTimestamp(20));
+    // The full first page leaves the last key pending until the next page.
+    EXPECT_TRUE(nextBatch().empty());
+    WaitForListedCoverage(5, 10);
+    auto visits = nextBatch();
+    StopOnQueue(visitor);
+    ASSERT_EQ(std::ssize(visits), 1);
+    EXPECT_EQ(visits.front().Key, key);
+    EXPECT_EQ(visits.front().TimestampUpperBound, TSystemTimestamp(10));
 }
 
 TEST_F(TKeyVisitorTest, EachPassEmitsEverySeededKeyWithoutDuplicates)
