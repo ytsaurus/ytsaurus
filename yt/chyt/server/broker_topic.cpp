@@ -25,16 +25,28 @@
 #include <Common/NamedCollections/NamedCollections.h>
 #include <Common/NamedCollections/NamedCollectionsFactory.h>
 
+#include <Formats/FormatFactory.h>
+#include <Formats/FormatSettings.h>
+#include <Formats/ProtobufReader.h>
+#include <Formats/ProtobufSerializer.h>
+
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/InterpreterCreateQuery.h>
+
+#include <IO/CompressionMethod.h>
+#include <IO/EmptyReadBuffer.h>
+#include <IO/ReadBufferFromMemory.h>
 
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
+#include <Parsers/ASTSetQuery.h>
 
 #include <Processors/ISource.h>
+
+#include <Processors/Executors/StreamingFormatExecutor.h>
 
 #include <QueryPipeline/Pipe.h>
 
@@ -49,6 +61,11 @@
 #include <cppkafka/queue.h>
 #include <cppkafka/topic.h>
 
+#include <google/protobuf/descriptor.pb.h>
+#include <google/protobuf/descriptor_database.h>
+
+#include <util/stream/file.h>
+
 #include <util/string/ascii.h>
 #include <util/string/strip.h>
 
@@ -56,9 +73,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <iterator>
 #include <limits>
 #include <string_view>
+#include <utility>
 
 namespace DB::Setting {
 
@@ -69,8 +88,10 @@ extern const SettingsUInt64 preferred_block_size_bytes;
 namespace DB::KafkaSetting {
 
 extern const KafkaSettingsString kafka_broker_list;
+extern const KafkaSettingsString kafka_format;
 extern const KafkaSettingsString kafka_group_name;
 extern const KafkaSettingsMilliseconds kafka_poll_timeout_ms;
+extern const KafkaSettingsString kafka_schema;
 extern const KafkaSettingsString kafka_topic_list;
 
 } // namespace DB::KafkaSetting
@@ -81,6 +102,20 @@ namespace NYT::NClickHouseServer {
 
 namespace {
 
+struct TBrokerDescriptorSet
+{
+    std::string FilePath;
+    std::string MessageType;
+};
+
+struct TBrokerPayloadFormat
+{
+    std::string Format;
+    std::string Schema;
+    std::optional<DB::CompressionMethod> FixedCompression;
+    std::optional<TBrokerDescriptorSet> DescriptorSet;
+};
+
 struct TBrokerTopicConfiguration
 {
     DB::NamedCollectionPtr Collection;
@@ -90,65 +125,12 @@ struct TBrokerTopicConfiguration
     std::string SecurityProtocol;
     std::string PasswordEnvironmentVariable;
     std::optional<TDuration> PollTimeout;
+    std::optional<TBrokerPayloadFormat> PayloadFormat;
 };
 
 bool UsesSasl(std::string_view securityProtocol)
 {
     return securityProtocol == "SASL_SSL" || securityProtocol == "SASL_PLAINTEXT";
-}
-
-TBrokerTopicConfiguration GetBrokerTopicConfigurationOrThrow(const DB::ContextPtr& context, const std::string& collectionName)
-{
-    auto& collections = DB::NamedCollectionFactory::instance();
-    collections.loadIfNot();
-    auto collection = collections.tryGet(collectionName);
-    THROW_ERROR_EXCEPTION_IF(!collection || collection->getSourceId() != DB::NamedCollection::SourceId::CONFIG,
-        "BrokerTopic requires a server-configured named collection %Qv",
-        collectionName);
-
-    DB::KafkaSettings settings;
-    settings.loadFromNamedCollection(collection->duplicate());
-    auto topic = StripString(settings[DB::KafkaSetting::kafka_topic_list].value);
-    THROW_ERROR_EXCEPTION_IF(topic.empty() || topic.find(',') != std::string::npos,
-        "Broker named collection %Qv must specify exactly one Kafka topic",
-        collectionName);
-    const auto& brokers = settings[DB::KafkaSetting::kafka_broker_list].value;
-    THROW_ERROR_EXCEPTION_IF(brokers.empty(),
-        "Broker named collection %Qv requires kafka_broker_list",
-        collectionName);
-
-    auto securityProtocol = collection->getOrDefault<std::string>("kafka.security_protocol", "PLAINTEXT");
-    std::ranges::transform(securityProtocol, securityProtocol.begin(), [] (char ch) {
-        return AsciiToUpper(ch);
-    });
-
-    std::string passwordEnvironmentVariable;
-    if (UsesSasl(securityProtocol)) {
-        // Read the from_env directive from server config since named collections only copy values.
-        passwordEnvironmentVariable = context->getConfigRef().getString(
-            Format("named_collections.%v.kafka.sasl_password[@from_env]", collectionName),
-            "");
-        THROW_ERROR_EXCEPTION_IF(
-            collection->getOrDefault<std::string>("kafka.sasl_username", "").empty() ||
-            (passwordEnvironmentVariable.empty() &&
-                collection->getOrDefault<std::string>("kafka.sasl_password", "").empty()),
-            "Broker named collection %Qv requires a SASL username and password",
-            collectionName);
-    }
-
-    const auto& groupName = settings[DB::KafkaSetting::kafka_group_name].value;
-    const auto& pollTimeout = settings[DB::KafkaSetting::kafka_poll_timeout_ms];
-    return {
-        .Collection = std::move(collection),
-        .Brokers = brokers,
-        .Topic = std::move(topic),
-        .GroupName = groupName.empty() ? "chyt-broker" : groupName,
-        .SecurityProtocol = std::move(securityProtocol),
-        .PasswordEnvironmentVariable = std::move(passwordEnvironmentVariable),
-        .PollTimeout = pollTimeout.changed
-            ? std::optional(TDuration::MilliSeconds(pollTimeout.totalMilliseconds()))
-            : std::nullopt,
-    };
 }
 
 std::shared_ptr<cppkafka::Consumer> CreateBrokerConsumer(const TBrokerTopicConfiguration& topic)
@@ -252,6 +234,150 @@ std::string GetBrokerPayloadCodec(const cppkafka::Message& message)
     return "RAW";
 }
 
+DB::CompressionMethod GetPayloadCompressionMethod(const std::string& codec)
+{
+    if (AsciiEqualsIgnoreCase(codec, "RAW")) {
+        return DB::CompressionMethod::None;
+    }
+    return DB::chooseCompressionMethod(/*path*/ "", codec);
+}
+
+class TBrokerMessageDecoder
+{
+public:
+    TBrokerMessageDecoder(
+        const TBrokerPayloadFormat& format,
+        DB::Block header,
+        std::vector<std::pair<ssize_t, ssize_t>> projection,
+        const DB::ContextPtr& context,
+        size_t maxBlockSize)
+        : FixedCompression_(format.FixedCompression)
+        , Header_(std::move(header))
+        , Projection_(std::move(projection))
+        , DescriptorPool_(&DescriptorDatabase_)
+    {
+        auto formatSettings = DB::getFormatSettings(context);
+        if (format.DescriptorSet) {
+            InitializeDescriptorReader(*format.DescriptorSet, formatSettings.protobuf.input_flatten_google_wrappers);
+        } else {
+            formatSettings.schema.format_schema = format.Schema;
+            auto input = DB::FormatFactory::instance().getInput(
+                format.Format,
+                EmptyBuffer_,
+                Header_,
+                context,
+                maxBlockSize,
+                formatSettings,
+                /*max_parsing_threads*/ 1);
+            Executor_ = std::make_unique<DB::StreamingFormatExecutor>(Header_, std::move(input));
+        }
+    }
+
+    i64 AddRecord(const cppkafka::Message& message)
+    {
+        auto compression = FixedCompression_
+            ? *FixedCompression_
+            : GetPayloadCompressionMethod(GetBrokerPayloadCodec(message));
+        const auto& payload = message.get_payload();
+        const auto* data = reinterpret_cast<const char*>(payload.get_data());
+        std::string_view value(data ? data : "", payload.get_size());
+        std::string decompressed;
+        if (!value.empty() && compression != DB::CompressionMethod::None) {
+            auto buffer = DB::wrapReadBufferWithCompressionMethod(
+                std::make_unique<DB::ReadBufferFromMemory>(value.data(), value.size()),
+                compression);
+            constexpr i64 MaxDecodedRecordSize = 64_MBs;
+            while (!buffer->eof()) {
+                auto available = static_cast<i64>(buffer->available());
+                THROW_ERROR_EXCEPTION_IF(std::ssize(decompressed) + available > MaxDecodedRecordSize,
+                    "Decoded broker record exceeds %v bytes",
+                    MaxDecodedRecordSize);
+                decompressed.append(buffer->position(), available);
+                buffer->position() += available;
+            }
+            value = decompressed;
+        }
+
+        DB::ReadBufferFromMemory buffer(value.data(), value.size());
+        if (Executor_) {
+            auto rowCount = value.empty() ? 0 : Executor_->execute(buffer);
+            THROW_ERROR_EXCEPTION_IF(rowCount > 1, "Broker message must decode to one row");
+            if (rowCount == 0) {
+                auto columns = Header_.cloneEmptyColumns();
+                for (auto& column : columns) {
+                    column->insertDefault();
+                }
+                Executor_->insertChunk(DB::Chunk(std::move(columns), /*num_rows*/ 1));
+            }
+        } else if (value.empty()) {
+            for (auto& column : DescriptorColumns_) {
+                column->insertDefault();
+            }
+        } else {
+            DescriptorReader_->setReadBuffer(buffer);
+            DescriptorSerializer_->readRow(DescriptorColumns_.front()->size());
+            DescriptorReader_->setReadBuffer(EmptyBuffer_);
+        }
+        return std::ssize(value);
+    }
+
+    void ProjectColumns(DB::MutableColumns& columns)
+    {
+        auto decoded = Executor_
+            ? Executor_->getResultColumns()
+            : std::exchange(DescriptorColumns_, Header_.cloneEmptyColumns());
+        if (DescriptorSerializer_) {
+            DescriptorSerializer_->setColumns(DescriptorColumns_.data(), DescriptorColumns_.size());
+        }
+        for (const auto& [outputIndex, decodedIndex] : Projection_) {
+            columns[outputIndex] = std::move(decoded[decodedIndex]);
+        }
+    }
+
+private:
+    const std::optional<DB::CompressionMethod> FixedCompression_;
+    const DB::Block Header_;
+    const std::vector<std::pair<ssize_t, ssize_t>> Projection_;
+
+    google::protobuf::SimpleDescriptorDatabase DescriptorDatabase_;
+    google::protobuf::DescriptorPool DescriptorPool_;
+    DB::EmptyReadBuffer EmptyBuffer_;
+    std::unique_ptr<DB::StreamingFormatExecutor> Executor_;
+    std::unique_ptr<DB::ProtobufReader> DescriptorReader_;
+    std::unique_ptr<DB::ProtobufSerializer> DescriptorSerializer_;
+    DB::MutableColumns DescriptorColumns_;
+
+    void InitializeDescriptorReader(const TBrokerDescriptorSet& settings, bool flattenGoogleWrappers)
+    {
+        google::protobuf::FileDescriptorSet descriptors;
+        THROW_ERROR_EXCEPTION_IF(!descriptors.ParseFromString(TFileInput(settings.FilePath).ReadAll()),
+            "Invalid broker Protobuf descriptor set %v",
+            settings.FilePath);
+        for (const auto& file : descriptors.file()) {
+            THROW_ERROR_EXCEPTION_IF(!DescriptorDatabase_.Add(file),
+                "Cannot load file %Qv from broker Protobuf descriptor set",
+                file.name());
+        }
+        const auto* descriptor = DescriptorPool_.FindMessageTypeByName(settings.MessageType);
+        THROW_ERROR_EXCEPTION_IF(!descriptor,
+            "Broker Protobuf descriptor set does not define message %Qv",
+            settings.MessageType);
+        DescriptorReader_ = std::make_unique<DB::ProtobufReader>(EmptyBuffer_);
+        std::vector<size_t> missingColumnIndices;
+        DescriptorSerializer_ = DB::ProtobufSerializer::create(
+            Header_.getNames(),
+            Header_.getDataTypes(),
+            missingColumnIndices,
+            DB::ProtobufSchemas::DescriptorHolder(/*importer*/ nullptr, descriptor),
+            /*with_length_delimiter*/ false,
+            /*with_envelope*/ false,
+            flattenGoogleWrappers,
+            *DescriptorReader_);
+        DescriptorColumns_ = Header_.cloneEmptyColumns();
+        DescriptorSerializer_->setColumns(DescriptorColumns_.data(), DescriptorColumns_.size());
+    }
+};
+
 class TBrokerSource
     : public DB::ISource
 {
@@ -264,7 +390,8 @@ public:
         std::vector<TBrokerReadRange> ranges,
         std::shared_ptr<cppkafka::Consumer> consumer,
         size_t maxBlockSize,
-        size_t preferredBlockSizeBytes)
+        size_t preferredBlockSizeBytes,
+        std::unique_ptr<TBrokerMessageDecoder> decoder)
         : DB::ISource(std::move(header))
         , Topic_(std::move(topic))
         , Config_(std::move(config))
@@ -273,6 +400,7 @@ public:
         , MaxBlockSize_(std::clamp<size_t>(maxBlockSize, /*lo*/ 1, std::numeric_limits<i64>::max()))
         , PreferredBlockSizeBytes_(std::min<size_t>(preferredBlockSizeBytes, std::numeric_limits<i64>::max()))
         , Consumer_(std::move(consumer))
+        , Decoder_(std::move(decoder))
     { }
 
     std::string getName() const override
@@ -288,6 +416,7 @@ private:
     const i64 MaxBlockSize_;
     const i64 PreferredBlockSizeBytes_;
     const std::shared_ptr<cppkafka::Consumer> Consumer_;
+    const std::unique_ptr<TBrokerMessageDecoder> Decoder_;
 
     std::optional<cppkafka::Queue> PartitionQueue_;
     std::vector<cppkafka::Message> BufferedMessages_;
@@ -379,6 +508,16 @@ private:
             }
             const auto& payload = message.get_payload();
             const auto& key = message.get_key();
+            if (Decoder_) {
+                try {
+                    byteCount += Decoder_->AddRecord(message);
+                } catch (const std::exception& ex) {
+                    THROW_ERROR_EXCEPTION("Cannot decode record from broker topic %Qv", Topic_)
+                        .With("partition", range.PartitionIndex)
+                        .With("offset", offset)
+                        .With(TError(ex));
+                }
+            }
             for (ssize_t index = 0; index < std::ssize(columns); ++index) {
                 const auto& name = header.getByPosition(index).name;
                 if (name == "payload") {
@@ -410,6 +549,9 @@ private:
         if (rowCount == 0) {
             return {};
         }
+        if (Decoder_) {
+            Decoder_->ProjectColumns(columns);
+        }
         return DB::Chunk(std::move(columns), rowCount);
     }
 };
@@ -426,16 +568,19 @@ const DB::ColumnsDescription& GetRawBrokerColumns()
     return RawColumns;
 }
 
-void ValidateRawBrokerColumns(const DB::ColumnsDescription& columns)
+void ValidateBrokerColumns(const DB::ColumnsDescription& columns, bool hasPayloadFormat)
 {
     const auto& rawColumns = GetRawBrokerColumns();
     const auto physicalColumns = columns.getAllPhysical();
     THROW_ERROR_EXCEPTION_IF(physicalColumns.empty(),
         "Broker table requires at least one physical column");
     for (const auto& column : physicalColumns) {
-        THROW_ERROR_EXCEPTION_IF(!rawColumns.has(column.name),
-            "Unknown raw broker column %Qv",
-            column.name);
+        if (!rawColumns.has(column.name)) {
+            THROW_ERROR_EXCEPTION_IF(!hasPayloadFormat,
+                "Unknown raw broker column %Qv",
+                column.name);
+            continue;
+        }
         const auto& expectedType = rawColumns.get(column.name).type;
         THROW_ERROR_EXCEPTION_IF(!column.type->equals(*expectedType),
             "Broker column %Qv must have type %Qv",
@@ -484,22 +629,64 @@ public:
     {
         const auto& topic = Topic_.ValueOrThrow();
         snapshot->check(columnNames);
+        auto header = snapshot->getSampleBlockForColumns(columnNames);
+        auto decoder = CreateDecoder(topic.PayloadFormat, header, snapshot, context, maxBlockSize);
         auto consumer = CreateBrokerConsumer(topic);
         const auto& config = GetQueryContext(context)->Host->GetConfig()->BrokerReader;
         auto ranges = GetBrokerSnapshot(*consumer, topic.Topic, config->MetadataRequestTimeout);
         return DB::Pipe(std::make_shared<TBrokerSource>(
-            snapshot->getSampleBlockForColumns(columnNames),
+            std::move(header),
             topic.Topic,
             config,
             topic.PollTimeout.value_or(config->PollTimeout),
             std::move(ranges),
             std::move(consumer),
             maxBlockSize,
-            context->getSettingsRef()[DB::Setting::preferred_block_size_bytes]));
+            context->getSettingsRef()[DB::Setting::preferred_block_size_bytes],
+            std::move(decoder)));
     }
 
 private:
     const TErrorOr<TBrokerTopicConfiguration> Topic_;
+
+    static std::unique_ptr<TBrokerMessageDecoder> CreateDecoder(
+        const std::optional<TBrokerPayloadFormat>& payloadFormat,
+        const DB::Block& header,
+        const DB::StorageSnapshotPtr& snapshot,
+        const DB::ContextPtr& context,
+        size_t maxBlockSize)
+    {
+        if (!payloadFormat) {
+            return nullptr;
+        }
+
+        const auto& rawColumns = GetRawBrokerColumns();
+        DB::Block payloadHeader;
+        for (const auto& column : snapshot->metadata->getSampleBlockNonMaterialized()) {
+            if (!rawColumns.has(column.name)) {
+                payloadHeader.insert(column);
+            }
+        }
+
+        std::vector<std::pair<ssize_t, ssize_t>> projection;
+        auto columnCount = static_cast<ssize_t>(header.columns());
+        for (ssize_t index = 0; index < columnCount; ++index) {
+            const auto& column = header.getByPosition(index);
+            if (!rawColumns.has(column.name)) {
+                projection.emplace_back(index, static_cast<ssize_t>(payloadHeader.getPositionByName(column.name)));
+            }
+        }
+        if (projection.empty()) {
+            return nullptr;
+        }
+
+        return std::make_unique<TBrokerMessageDecoder>(
+            *payloadFormat,
+            std::move(payloadHeader),
+            std::move(projection),
+            context,
+            maxBlockSize);
+    }
 };
 
 const std::string& GetBrokerTableCollectionName(const DB::ASTCreateQuery& createQuery)
@@ -520,6 +707,143 @@ const std::string& GetBrokerTableCollectionName(const DB::ASTCreateQuery& create
     return literal->value.safeGet<std::string>();
 }
 
+bool IsBrokerPayloadSetting(std::string_view name)
+{
+    return name == "kafka_format" || name == "kafka_schema" || name == "logbroker_payload_codec";
+}
+
+std::optional<TBrokerPayloadFormat> ParseBrokerPayloadFormat(
+    const DB::ASTStorage& storage,
+    const DB::ContextPtr& context)
+{
+    if (!storage.settings) {
+        return std::nullopt;
+    }
+    THROW_ERROR_EXCEPTION_IF(!storage.settings->default_settings.empty() || !storage.settings->query_parameters.empty(),
+        "BrokerTopic settings require explicit values");
+    if (storage.settings->changes.empty()) {
+        return std::nullopt;
+    }
+
+    auto kafkaStorageAst = storage.clone();
+    auto& kafkaStorage = kafkaStorageAst->as<DB::ASTStorage&>();
+    auto& changes = kafkaStorage.settings->changes;
+    std::string codec = "auto";
+    for (const auto& change : changes) {
+        THROW_ERROR_EXCEPTION_IF(!IsBrokerPayloadSetting(change.name),
+            "Unknown BrokerTopic setting %Qv",
+            change.name);
+        if (change.name == "logbroker_payload_codec") {
+            codec = change.value.safeGet<std::string>();
+        }
+    }
+    std::erase_if(changes, [] (const auto& change) {
+        return change.name == "logbroker_payload_codec";
+    });
+
+    DB::KafkaSettings kafkaSettings;
+    kafkaSettings.loadFromQuery(kafkaStorage);
+    auto format = kafkaSettings[DB::KafkaSetting::kafka_format].value;
+    auto schema = kafkaSettings[DB::KafkaSetting::kafka_schema].value;
+    THROW_ERROR_EXCEPTION_IF(format.empty(), "BrokerTopic requires kafka_format when table settings are specified");
+    THROW_ERROR_EXCEPTION_IF(!DB::FormatFactory::instance().isInputFormat(format),
+        "BrokerTopic requires an input format, got %Qv",
+        format);
+    THROW_ERROR_EXCEPTION_IF(codec.empty(), "BrokerTopic logbroker_payload_codec must be nonempty");
+
+    auto separator = schema.find(':');
+    bool protobufSingle = AsciiEqualsIgnoreCase(format, "ProtobufSingle");
+    if (protobufSingle || AsciiEqualsIgnoreCase(format, "Protobuf") || AsciiEqualsIgnoreCase(format, "ProtobufList")) {
+        THROW_ERROR_EXCEPTION_IF(separator == std::string::npos || separator == 0 || separator + 1 == schema.size(),
+            "BrokerTopic kafka_schema must have the form 'file:Message' for format %Qv",
+            format);
+    }
+
+    std::optional<TBrokerDescriptorSet> descriptorSet;
+    if (!schema.empty()) {
+        auto fileName = schema.substr(0, separator);
+        THROW_ERROR_EXCEPTION_IF(fileName.empty() || fileName == "." || fileName == ".." ||
+            fileName.find_first_of("/\\") != std::string::npos || fileName.find('\0') != std::string::npos,
+            "BrokerTopic kafka_schema must name a file in the configured schema directory");
+        const auto extension = std::filesystem::path(fileName).extension();
+        if (protobufSingle && !extension.empty() && extension != ".proto") {
+            descriptorSet = TBrokerDescriptorSet{
+                .FilePath = (std::filesystem::path(context->getFormatSchemaPath()) / fileName).string(),
+                .MessageType = schema.substr(separator + 1),
+            };
+        }
+    }
+
+    return TBrokerPayloadFormat{
+        .Format = std::move(format),
+        .Schema = std::move(schema),
+        .FixedCompression = codec == "auto" ? std::nullopt : std::make_optional(GetPayloadCompressionMethod(codec)),
+        .DescriptorSet = std::move(descriptorSet),
+    };
+}
+
+TBrokerTopicConfiguration GetBrokerTopicConfigurationOrThrow(
+    const DB::ASTCreateQuery& createQuery,
+    const DB::ColumnsDescription& columns,
+    const DB::ContextPtr& context)
+{
+    const auto& collectionName = GetBrokerTableCollectionName(createQuery);
+    auto payloadFormat = ParseBrokerPayloadFormat(*createQuery.storage, context);
+    ValidateBrokerColumns(columns, payloadFormat.has_value());
+
+    auto& collections = DB::NamedCollectionFactory::instance();
+    collections.loadIfNot();
+    auto collection = collections.tryGet(collectionName);
+    THROW_ERROR_EXCEPTION_IF(!collection || collection->getSourceId() != DB::NamedCollection::SourceId::CONFIG,
+        "BrokerTopic requires a server-configured named collection %Qv",
+        collectionName);
+
+    DB::KafkaSettings settings;
+    settings.loadFromNamedCollection(collection->duplicate());
+    auto topic = StripString(settings[DB::KafkaSetting::kafka_topic_list].value);
+    THROW_ERROR_EXCEPTION_IF(topic.empty() || topic.find(',') != std::string::npos,
+        "Broker named collection %Qv must specify exactly one Kafka topic",
+        collectionName);
+    const auto& brokers = settings[DB::KafkaSetting::kafka_broker_list].value;
+    THROW_ERROR_EXCEPTION_IF(brokers.empty(),
+        "Broker named collection %Qv requires kafka_broker_list",
+        collectionName);
+
+    auto securityProtocol = collection->getOrDefault<std::string>("kafka.security_protocol", "PLAINTEXT");
+    std::ranges::transform(securityProtocol, securityProtocol.begin(), [] (char ch) {
+        return AsciiToUpper(ch);
+    });
+
+    std::string passwordEnvironmentVariable;
+    if (UsesSasl(securityProtocol)) {
+        // Read the from_env directive from server config since named collections only copy values.
+        passwordEnvironmentVariable = context->getConfigRef().getString(
+            Format("named_collections.%v.kafka.sasl_password[@from_env]", collectionName),
+            "");
+        THROW_ERROR_EXCEPTION_IF(
+            collection->getOrDefault<std::string>("kafka.sasl_username", "").empty() ||
+            (passwordEnvironmentVariable.empty() &&
+                collection->getOrDefault<std::string>("kafka.sasl_password", "").empty()),
+            "Broker named collection %Qv requires a SASL username and password",
+            collectionName);
+    }
+
+    const auto& groupName = settings[DB::KafkaSetting::kafka_group_name].value;
+    const auto& pollTimeout = settings[DB::KafkaSetting::kafka_poll_timeout_ms];
+    return {
+        .Collection = std::move(collection),
+        .Brokers = brokers,
+        .Topic = std::move(topic),
+        .GroupName = groupName.empty() ? "chyt-broker" : groupName,
+        .SecurityProtocol = std::move(securityProtocol),
+        .PasswordEnvironmentVariable = std::move(passwordEnvironmentVariable),
+        .PollTimeout = pollTimeout.changed
+            ? std::optional(TDuration::MilliSeconds(pollTimeout.totalMilliseconds()))
+            : std::nullopt,
+        .PayloadFormat = std::move(payloadFormat),
+    };
+}
+
 } // namespace
 
 DB::StoragePtr CreateStorageBrokerTable(
@@ -537,12 +861,7 @@ DB::StoragePtr CreateStorageBrokerTable(
             *createQuery.columns_list->columns,
             context,
             DB::LoadingStrictnessLevel::ATTACH);
-        ValidateRawBrokerColumns(columns);
-        const auto& collectionName = GetBrokerTableCollectionName(createQuery);
-        THROW_ERROR_EXCEPTION_IF(createQuery.storage->settings,
-            "Persisted broker table %Qv does not support a SETTINGS clause",
-            storageId.getFullTableName());
-        topic = GetBrokerTopicConfigurationOrThrow(context, collectionName);
+        topic = GetBrokerTopicConfigurationOrThrow(createQuery, columns, context);
     } catch (const std::exception& ex) {
         // Keep incompatible definitions available for catalog lookup and drop.
         topic = TError(ex);
@@ -555,7 +874,7 @@ DB::StoragePtr CreateStorageBrokerTable(
 
 void RegisterStorageBrokerTopic(DB::StorageFactory& factory)
 {
-    factory.registerStorage(BrokerTopicEngineName, [] (const DB::StorageFactory::Arguments& args) -> DB::StoragePtr {
+    auto createStorage = [] (const DB::StorageFactory::Arguments& args) -> DB::StoragePtr {
         auto database = DB::DatabaseCatalog::instance().getDatabase(args.table_id.database_name);
         THROW_ERROR_EXCEPTION_IF(!dynamic_cast<TYtDatabaseBase*>(database.get()),
             "Tables with engine %Qv must be created in a CHYT database",
@@ -565,10 +884,12 @@ void RegisterStorageBrokerTopic(DB::StorageFactory& factory)
             args.query.select || !args.columns.getDefaults().empty(),
             "Engine %Qv requires explicit column declarations without defaults",
             args.engine_name);
-        const auto& collectionName = GetBrokerTableCollectionName(args.query);
-        auto topic = GetBrokerTopicConfigurationOrThrow(args.getLocalContext(), collectionName);
-        ValidateRawBrokerColumns(args.columns);
+        auto topic = GetBrokerTopicConfigurationOrThrow(args.query, args.columns, args.getLocalContext());
         return std::make_shared<TStorageBrokerTopic>(args.table_id, std::move(topic), args.columns);
+    };
+    factory.registerStorage(BrokerTopicEngineName, createStorage, {
+        .supports_settings = true,
+        .has_builtin_setting_fn = IsBrokerPayloadSetting,
     });
 }
 

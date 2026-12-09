@@ -300,6 +300,7 @@ private:
         ServerContext_->makeGlobalContext();
         ServerContext_->setApplicationType(DB::Context::ApplicationType::SERVER);
         ServerContext_->setConfig(LayeredConfig_);
+        ServerContext_->setFormatSchemaPath(LayeredConfig_->getString("format_schema_path", "./extra_files"));
 
         YT_TLOG_DEBUG("Setting up access manager");
 

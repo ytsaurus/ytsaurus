@@ -69,6 +69,7 @@ target_link_libraries(yt-chyt-server PUBLIC
   cpp-yt-mlock
   contrib-clickhouse-src
   contrib-libs-cppkafka
+  contrib-libs-protobuf
   clickhouse-base-base
 )
 
@@ -214,6 +215,7 @@ target_link_libraries(yt-chyt-server.global PUBLIC
   cpp-yt-mlock
   contrib-clickhouse-src
   contrib-libs-cppkafka
+  contrib-libs-protobuf
   clickhouse-base-base
 )
 
