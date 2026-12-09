@@ -29,7 +29,26 @@ target_link_libraries(library-tvm-service PUBLIC
 
 target_sources(library-tvm-service PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/library/tvm/service/config.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/library/tvm/service/tvm_manager.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/tvm/service/tvm_service_common.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/tvm/service/tvm_service_dummy.cpp
+)
+
+
+add_global_library_for(library-tvm-service.global
+  library-tvm-service)
+
+
+target_link_libraries(library-tvm-service.global PUBLIC
+  contrib-libs-cxxsupp
+  yutil
+  yt-library-tvm
+  yt-yt-core
+  cpp-yt-memory
+  cpp-yt-logging
+)
+
+target_sources(library-tvm-service.global PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/library/tvm/service/configure_tvm_manager.cpp
 )
 

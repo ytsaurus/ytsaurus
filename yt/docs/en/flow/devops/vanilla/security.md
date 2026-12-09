@@ -48,6 +48,49 @@ Set `YT_TOKEN` in the launcher environment, or use the documented `YT_TOKEN_PATH
 
 For separately deployed controllers and workers, outside this Vanilla procedure, create a dedicated service account, issue its token using the [authentication guide](../../../user-guide/storage/auth.md), and set `YT_USER` and `YT_TOKEN` in each process's environment. Grant that account access to the pipeline directory, input and output tables, and operation pool as needed. Rotate the token without storing it in the repository or image.
 
+{% if audience == "internal" %}
+
+### TVM {#authentication-tvm}
+
+1. Create a TVM application for your service if it does not have one yet.
+2. Configure the shared TVM service in every controller and worker's node configuration:
+
+   ```yson
+   "tvm_manager" = {
+       "client_self_id_env" = "TVM_ID";
+       "client_self_secret_env" = "TVM_SECRET";
+   };
+   ```
+
+3. Supply the application's TVM ID and secret through `TVM_ID` and `TVM_SECRET`. You can choose other environment variable names in the configuration. If the ID is known when generating the configuration, use a numeric `client_self_id` instead of `client_self_id_env`. Keep the secret out of the configuration.
+
+For a Vanilla operation, put this fragment under `vanilla.node_config` and pass `TVM_ID` and `TVM_SECRET` through `secret_env`. For separately deployed processes, use your deployment system's secret delivery mechanism.
+
+#### Flow defaults {#flow-tvm-defaults}
+
+When processing the node configuration, Flow applies the same defaults to local `tvm` and shared `tvm_manager` configurations:
+
+- `client_enable_service_ticket_fetching = %true`: fetch service tickets.
+- `client_enable_service_ticket_checking = %true`: check service tickets.
+- `enable_ticket_parse_cache = %true`: cache ticket parsing.
+- Standard `client_dst_map` destinations: `yt` for cluster access and `tracing` for Jaeger. Enabled extensions register their own destinations, such as Logbroker.
+
+The minimal configuration therefore only needs an ID source and a secret source, as shown above. Explicit flag values and existing entries in `client_dst_map` are preserved. To override a destination, specify the required service's TVM ID; permissions for that service must be granted separately.
+
+#### TVM service selection {#flow-tvm-precedence}
+
+For pipeline authentication, Flow selects TVM in this order:
+
+1. The local `tvm` section, when present. This option is **deprecated**; use `tvm_manager` for new configurations.
+2. The shared service from `tvm_manager`, when the local section is absent.
+3. The legacy `TVM_ID` and `TVM_SECRET` environment defaults, when both sections are absent.
+
+If no usable TVM configuration is available, use OAuth. When `YT_TOKEN` is available, Flow uses OAuth for {{product-name}} access even if TVM is also configured.
+
+Jaeger has a different priority: whenever shared TVM is configured, tracing uses that same shared service, including when pipeline authentication uses local `tvm`. Without shared TVM, Jaeger uses the selected local or environment configuration.
+
+{% endif %}
+
 ## Self-signed controller TLS certificate {#controller-self-signed-tls}
 
 When neither `cert_chain` nor `private_key` is configured in `bus_server` and encryption is not disabled, Flow automatically generates a self-signed controller certificate. The certificate and its SHA-256 fingerprint are published as `certificate_pem` and `certificate_sha256` in the leader record of the `<pipeline_path>/flow_control` table. After a controller restart, the new incarnation gets a new certificate and key pair. The private key stays in process memory and is not published in the table or the Orchid configuration.

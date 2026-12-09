@@ -79,6 +79,9 @@
 
 #include <yt/yt/library/tracing/jaeger/config.h>
 
+#include <yt/yt/library/tvm/service/tvm_manager.h>
+#include <yt/yt/library/tvm/service/tvm_service.h>
+
 #include <yt/yt/core/bus/server.h>
 
 #include <yt/yt/core/bus/tcp/config.h>
@@ -867,7 +870,13 @@ private:
 
     TJaegerTracerConfigPtr GetTracerConfig(TFlowNodeConfigPtr config, IPipelineAuthenticatorPtr authenticator, ICommonYTConnectorPtr ytConnector)
     {
-        if (!authenticator->GetTvmService()) {
+        auto globalTvmService = NAuth::TTvmManager::Get()->TryGetTvmService();
+        NAuth::ITvmServicePtr tvmService = globalTvmService;
+        if (!tvmService) {
+            tvmService = authenticator->GetTvmService();
+        }
+
+        if (!tvmService) {
             YT_TLOG_INFO("Tracing can not be automatically configured, because TVM is not configured");
             return nullptr; // If tvm is not configured, tracer can not be initialized.
         }
@@ -878,7 +887,10 @@ private:
 
         YT_VERIFY(!tracerConfig->TvmService, "Must be nullptr. It is checked in TFlowNodeConfig postprocessor");
 
-        tracerConfig->TvmService = CloneYsonStruct(config->Tvm);
+        if (!globalTvmService) {
+            tracerConfig->TvmService = CloneYsonStruct(tvmService->GetConfig());
+        }
+
         if (!tracerConfig->ServiceName.has_value() && !pipelineYTAttributes.MonitoringCluster.empty()) {
             tracerConfig->ServiceName = pipelineYTAttributes.MonitoringCluster;
         }
