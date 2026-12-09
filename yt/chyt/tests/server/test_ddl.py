@@ -1,7 +1,7 @@
 from helpers import get_object_attribute_cache_config
 
 from yt_commands import (authors, raises_yt_error, create, create_dynamic_table, exists, sync_mount_table, write_table,
-                         sync_create_cells, create_user, get, make_ace, set, remove)
+                         sync_create_cells, create_user, get, make_ace, set, remove, wait)
 
 from base import ClickHouseTestBaseWithSharedClique, Clique, QueryFailedError, enable_sequoia
 
@@ -66,6 +66,104 @@ class TestClickHouseDdl(ClickHouseTestBaseWithSharedClique):
 
                 clique.make_query(drop_query, user="manager")
                 assert not exists(statement_path)
+
+    @authors("buyval01")
+    def test_broker_table_ddl(self):
+        create_user("broker_ddl_manager")
+        config_patch = {
+            "clickhouse": {
+                "named_collections": {
+                    "events": {
+                        "kafka_broker_list": "127.0.0.1:1",
+                        "kafka_topic_list": " events ",
+                        "kafka": {
+                            "security_protocol": "SASL_PLAINTEXT",
+                            "sasl_mechanisms": "SCRAM-SHA-512",
+                            "sasl_username": "/Root/test",
+                            "sasl_password": yson.to_yson_type(
+                                "", attributes={"from_env": "CHYT_TEST_BROKER_TOKEN"}
+                            ),
+                        },
+                    },
+                },
+            },
+        }
+        definition = "broker_events (payload String) ENGINE = BrokerTopic(events)"
+        with Clique(1, alias="broker_ddl", config_patch=config_patch) as clique:
+            set("//sys/access_control_object_namespaces/chyt/broker_ddl/principal/@acl", [
+                make_ace("allow", "broker_ddl_manager", ["use", "manage"]),
+            ])
+            definition_path = clique.storage_artifacts_path + "/YT.broker_events"
+
+            with raises_yt_error(message_pattern="Unknown raw broker column"):
+                clique.make_query(
+                    "CREATE TABLE broker_events (a UInt8) ENGINE = BrokerTopic(events)"
+                )
+            assert not exists(definition_path)
+
+            clique.make_query("CREATE TABLE " + definition, user="broker_ddl_manager")
+            assert get(definition_path + "/@type") == "document"
+            assert get(definition_path + "/@chyt_object_type") == "table"
+            definition_id = get(definition_path + "/@id")
+            clique.make_query("CREATE TABLE IF NOT EXISTS " + definition)
+            assert get(definition_path + "/@id") == definition_id
+
+            show_create = clique.make_query("SHOW CREATE TABLE broker_events")[0]["statement"]
+            assert "BrokerTopic" in show_create
+            assert "payload String" in show_create.replace("`", "")
+            with raises_yt_error(message_pattern="CHYT_TEST_BROKER_TOKEN.* is empty"):
+                clique.make_query("SELECT payload, _partition, _offset, _key FROM broker_events")
+
+            clique.make_query("DROP TABLE broker_events")
+            assert not exists(definition_path)
+
+    @authors("buyval01")
+    def test_broker_table_with_unusable_definition(self):
+        clique = Clique(1)
+        definitions = [
+            ("missing_collection", "(payload String)", "BrokerTopic(missing)",
+             "requires a server-configured named collection"),
+            ("wrong_type", "(payload UInt8)", "BrokerTopic(missing)",
+             "Broker column .* must have type"),
+            ("wrong_engine", "(payload String)", "Memory",
+             "Persisted broker table requires engine"),
+            ("missing_columns", "", "BrokerTopic(missing)", "has no column declarations"),
+        ]
+        schema = [{"name": "payload", "type": "string"}]
+        cases = []
+        for name, columns, engine, error in definitions:
+            table_path = f"{self.tmp_path}/{name}"
+            create("table", table_path, attributes={"schema": schema})
+            write_table(table_path, [{"payload": "yt"}])
+
+            object_name = f"YT.`{table_path}`".replace("/", "\\/")
+            definition_path = f"{clique.storage_artifacts_path}/{object_name}"
+            create("document", definition_path, attributes={
+                "chyt_object_type": "table",
+                "value": f"CREATE TABLE YT.`{table_path}` {columns} ENGINE = {engine}",
+            })
+            cases.append((table_path, definition_path, error))
+
+        with clique:
+            clique_settings = {"chyt.storage_conflict_resolve_mode": "clique"}
+            first_table_path = cases[0][0]
+            wait(lambda: "BrokerTopic" in clique.make_query(
+                f"SHOW CREATE TABLE `{first_table_path}`", settings=clique_settings,
+            )[0]["statement"])
+
+            for table_path, definition_path, error in cases:
+                query = f"SELECT payload FROM `{table_path}`"
+                with raises_yt_error(message_pattern="both a YT table and a clique object exist"):
+                    clique.make_query(query)
+                assert clique.make_query(query, settings={
+                    "chyt.storage_conflict_resolve_mode": "yt",
+                }) == [{"payload": "yt"}]
+                with raises_yt_error(message_pattern=error):
+                    clique.make_query(query, settings=clique_settings)
+
+                clique.make_query(f"DROP TABLE `{table_path}`", settings=clique_settings)
+                assert not exists(definition_path)
+                assert clique.make_query(query) == [{"payload": "yt"}]
 
     @authors("ivanzhukov", "evgenstf")
     def test_drop_nonexistent_table(self):

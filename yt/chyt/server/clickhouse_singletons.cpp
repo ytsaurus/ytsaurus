@@ -1,5 +1,6 @@
 #include "clickhouse_singletons.h"
 
+#include "broker_topic.h"
 #include "storage_yt_materialized_view.h"
 
 #include <AggregateFunctions/registerAggregateFunctions.h>
@@ -33,6 +34,7 @@ void RegisterClickHouseSingletons()
     DB::registerStorageBuffer(DB::StorageFactory::instance());
     DB::registerStorageDictionary(DB::StorageFactory::instance());
     RegisterStorageYtMaterializedView(DB::StorageFactory::instance());
+    RegisterStorageBrokerTopic(DB::StorageFactory::instance());
     DB::registerDictionaries(/*use_legacy_mongodb_integration*/ false);
 }
 
