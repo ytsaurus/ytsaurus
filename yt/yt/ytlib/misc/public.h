@@ -57,6 +57,7 @@ DEFINE_ENUM(EMemoryCategory,
     ((ReadDynamicStore)           (40))
     ((NbdLayerCache)              (41))
     ((NbdFileCache)               (42))
+    ((NbdPageCache)               (43))
 );
 
 DEFINE_ENUM_UNKNOWN_VALUE(EMemoryCategory, Unrecognized);
