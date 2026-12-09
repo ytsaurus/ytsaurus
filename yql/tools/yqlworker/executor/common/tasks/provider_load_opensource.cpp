@@ -107,6 +107,11 @@ ISecretMasker::TPtr ExtCreateSecretMasker() {
     return CreateDummySecretMasker();
 }
 
+TString ExtGetIssueReportTarget(NProto::TTaskData::ETaskProducer taskProducer) {
+    Y_UNUSED(taskProducer);
+    return " to your administrator";
+}
+
 void ExtUserMounts(
     TUserDataTable& userData
 ) {

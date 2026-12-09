@@ -2415,14 +2415,14 @@ struct TYqlRunnableTaskFactory::TImpl {
         MetricsDecorator = std::move(decorator);
     }
 
-    TProgramFactoryPtr NewProgramFactory(const TString& runner) {
+    TProgramFactoryPtr NewProgramFactory(const TString& runner, NProto::TTaskData::ETaskProducer taskProducer) {
         // TODO (jamel): make TProgramFactory thread-safe
         auto progFactory = MakeIntrusive<TProgramFactory>(
                     !!GetEnv("YQL_DETERMINISTIC_MODE"),
                     FuncRegistry.Get(), LibrariesContext.NextUniqueId,
                     DataProvidersInit, runner);
 
-        progFactory->SetIssueReportTarget(" to YQL (st/YQLSUPPORT)");
+        progFactory->SetIssueReportTarget(ExtGetIssueReportTarget(taskProducer));
         progFactory->SetUdfIndex(UdfIndex, UdfIndexPackageSet);
         progFactory->SetGatewaysConfig(&GatewaysConfig);
         progFactory->AddUserDataTable(UserData);
@@ -2459,7 +2459,7 @@ struct TYqlRunnableTaskFactory::TImpl {
                 return CreateSqlLibraryMetaTask(std::move(data), std::move(watcher), std::move(userMetrics), ModuleResolver);
             default:
                 return MakeIntrusive<TYqlRunnableTask>(
-                    NewProgramFactory(runner),
+                    NewProgramFactory(runner, data->GetTaskProducer()),
                     Clusters,
                     ClusterPathPrefixes,
                     DefaultTranslationCluster,

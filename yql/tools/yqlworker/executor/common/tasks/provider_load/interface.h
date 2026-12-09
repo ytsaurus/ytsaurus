@@ -46,6 +46,8 @@ void ExtAddRemoteLayersProvider(
 
 NYql::ISecretMasker::TPtr ExtCreateSecretMasker();
 
+TString ExtGetIssueReportTarget(NYql::NProto::TTaskData::ETaskProducer taskProducer);
+
 void ExtUserMounts(
     NYql::TUserDataTable& userData
 );
