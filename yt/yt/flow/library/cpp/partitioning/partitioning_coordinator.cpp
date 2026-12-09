@@ -1316,7 +1316,10 @@ void TPartitioningCoordinator::InputAutoPartitioningCalculateOptimalCount(
         TAverage<double> averageBytesPerSecond(
             EnableThroughputAutoscaler_ ? 0 : desiredAveragePartitionBytesPerSecond,
             EPartitioningCriterion::Bytes);
-        TAverage<double> averageTimerCount(desiredAveragePartitionTimerCount, EPartitioningCriterion::Timers);
+        const auto& computationSpec = GetOrCrash(pipelineSpec->Computations, parameters.ComputationId);
+        TAverage<double> averageTimerCount(
+            computationSpec->TimerStoreBackend == ETimerStoreBackend::Paged ? 0 : desiredAveragePartitionTimerCount,
+            EPartitioningCriterion::Timers);
         for (const auto& [partitionId, keyRange] : context.PartitionRanges) {
             auto it = partitionStatuses.find(partitionId);
             if (it == partitionStatuses.end() || !it->second->CurrentJobStatus) {

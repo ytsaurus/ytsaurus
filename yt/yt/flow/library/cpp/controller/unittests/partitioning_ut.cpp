@@ -1500,6 +1500,59 @@ TEST_P(TPartitionFeedbackTest, AppliesSinkReportsAndSourceGroupsInTheSameIterati
     JobManager->Commit(FlowView);
 }
 
+TEST_P(TPartitionFeedbackTest, TimerCountCriterionIgnoresPagedStorage)
+{
+    for (auto backend : {ETimerStoreBackend::InMemory, ETimerStoreBackend::Paged}) {
+        for (bool explicitLimit : {false, true}) {
+            SCOPED_TRACE(Format("Backend: %v, explicit limit: %v", backend, explicitLimit));
+            Reset();
+            Prepare(/*numWorkers*/ 1);
+            Spec->ExperimentalProgressMode = GetParam();
+            Spec->Computations[ComputationId]->TimerStoreBackend = backend;
+            auto parameters = DynamicSpec->Computations[ComputationId]->Parameters;
+            parameters->AddChild("min_partition_count", ConvertToNode(2));
+            parameters->AddChild("desired_partition_count", ConvertToNode(3));
+
+            if (explicitLimit) {
+                parameters->AddChild("desired_average_partition_timer_count", ConvertToNode(4));
+            }
+
+            RecreateJobManager();
+            RunPartitioning();
+            ASSERT_EQ(GetExecutingPartitionCount(ComputationId), 3);
+            parameters->RemoveChild("desired_partition_count");
+            JobManager->Reconfigure(DynamicSpec);
+            AdvanceClock();
+
+            const double cpuLimit = NPartitioning::TPartitioningCoordinator::DefaultDesiredAveragePartitionCpuLoad;
+            SetFeedback(cpuLimit, /*memUsage*/ 0, /*messagesPerSecond*/ 0, /*bytesPerSecond*/ 0);
+
+            for (const auto& [_, partitionStatus] : FlowView->Feedback->PartitionJobStatuses) {
+                const auto& status = partitionStatus->CurrentJobStatus;
+                auto stream = New<TStreamTraverseData>();
+                stream->InflightMetrics->Count = explicitLimit ? 20 : 100'000;
+                auto report = New<TStreamProgressReport>();
+                report->InflightMetrics->Count = stream->InflightMetrics->Count;
+                status->StreamReports[TStreamId("timer_stream")] = std::move(report);
+                status->FromPartitionTraverseData = New<TFromPartitionTraverseData>();
+                status->FromPartitionTraverseData->Node->Streams[TStreamId("timer_stream")] = std::move(stream);
+            }
+
+            RunPartitioning();
+
+            if (backend == ETimerStoreBackend::Paged) {
+                EXPECT_EQ(GetExecutingPartitionCount(ComputationId), 3);
+                AdvanceClock();
+                SetFeedback(2 * cpuLimit, /*memUsage*/ 0, /*messagesPerSecond*/ 0, /*bytesPerSecond*/ 0);
+                RunPartitioning();
+                EXPECT_EQ(GetExecutingPartitionCount(ComputationId), 6);
+            } else {
+                EXPECT_GT(GetExecutingPartitionCount(ComputationId), 3);
+            }
+        }
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(BothModes, TPartitionFeedbackTest, ::testing::Values(EProgressMode::Traverse, EProgressMode::InflightWindows));
 
 TEST_F(TPartitioning, LiveSourceSuppressionPrecedesSingleSnapshotAndUpdatesActiveSpec)
