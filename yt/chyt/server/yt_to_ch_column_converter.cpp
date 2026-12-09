@@ -304,19 +304,79 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+template <class TColumn>
+class TScalarColumnDestination
+{
+public:
+    explicit TScalarColumnDestination(DB::DataTypePtr dataType)
+        : DataType_(std::move(dataType))
+    { }
+
+    void InitColumn()
+    {
+        Column_ = DataType_->createColumn();
+        UpdateValueColumn();
+    }
+
+    template <class TValue>
+    void AppendValue(TValue value)
+    {
+        ValueColumn_->insertValue(value);
+    }
+
+    void AppendString(TStringBuf value)
+    {
+        ValueColumn_->insertData(value.data(), value.size());
+    }
+
+    void AppendNulls(int count)
+    {
+        Column_->insertManyDefaults(count);
+    }
+
+    void ReplaceColumn(DB::MutableColumnPtr column)
+    {
+        ReplaceColumnTypeChecked(Column_, std::move(column));
+        UpdateValueColumn();
+    }
+
+    DB::ColumnPtr FlushColumn()
+    {
+        ValueColumn_ = nullptr;
+        return std::move(Column_);
+    }
+
+    DB::DataTypePtr GetDataType() const
+    {
+        return DataType_;
+    }
+
+private:
+    const DB::DataTypePtr DataType_;
+
+    DB::MutableColumnPtr Column_;
+    TColumn* ValueColumn_ = nullptr;
+
+    void UpdateValueColumn()
+    {
+        ValueColumn_ = static_cast<TColumn*>(Column_.get());
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 template <ESimpleLogicalValueType LogicalType, class TColumn>
 class TSimpleValueConverter
     : public IConverter
 {
 public:
     explicit TSimpleValueConverter(DB::DataTypePtr dataType)
-        : DataType_(std::move(dataType))
+        : Destination_(std::move(dataType))
     { }
 
     void InitColumn() override
     {
-        Column_ = DataType_->createColumn();
-        Data_ = static_cast<TColumn*>(Column_.get());
+        Destination_.InitColumn();
     }
 
     void ConsumeYson(TYsonPullParserCursor* cursor) override
@@ -324,24 +384,23 @@ public:
         auto ysonItem = cursor->GetCurrent();
 
         if constexpr (IsSignedIntegerType) {
-            Data_->insertValue(ysonItem.UncheckedAsInt64());
+            Destination_.AppendValue(ysonItem.UncheckedAsInt64());
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Timestamp) {
             ui64 ytValue = ysonItem.UncheckedAsUint64();
-            Data_->insertValue(static_cast<i64>(ytValue));
+            Destination_.AppendValue(static_cast<i64>(ytValue));
         } else if constexpr (IsUnsignedIntegerType) {
-            Data_->insertValue(ysonItem.UncheckedAsUint64());
+            Destination_.AppendValue(ysonItem.UncheckedAsUint64());
         } else if constexpr (IsFloatingPointType) {
-            Data_->insertValue(ysonItem.UncheckedAsDouble());
+            Destination_.AppendValue(ysonItem.UncheckedAsDouble());
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Boolean) {
-            Data_->insertValue(ysonItem.UncheckedAsBoolean());
+            Destination_.AppendValue(ysonItem.UncheckedAsBoolean());
         } else if constexpr (IsStringType) {
-            auto data = ysonItem.UncheckedAsString();
-            Data_->insertData(data.data(), data.size());
+            Destination_.AppendString(ysonItem.UncheckedAsString());
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
             YT_VERIFY(ysonItem.GetType() == EYsonItemType::EntityValue);
-            Data_->insertDefault();
+            Destination_.AppendNulls(1);
         } else if constexpr (IsTzType(LogicalType)) {
-            Data_->insertValue(GetTimestampFromTzString<LogicalType>(ysonItem.UncheckedAsString()));
+            Destination_.AppendValue(GetTimestampFromTzString<LogicalType>(ysonItem.UncheckedAsString()));
         } else {
             YT_ABORT();
         }
@@ -358,22 +417,22 @@ public:
                 YT_VERIFY(value.Type == physicalType);
 
                 if constexpr (IsSignedIntegerType) {
-                    Data_->insertValue(value.Data.Int64);
+                    Destination_.AppendValue(value.Data.Int64);
                 } else if constexpr (LogicalType == ESimpleLogicalValueType::Timestamp) {
                     ui64 ytValue = value.Data.Uint64;
-                    Data_->insertValue(static_cast<i64>(ytValue));
+                    Destination_.AppendValue(static_cast<i64>(ytValue));
                 } else if constexpr (IsUnsignedIntegerType) {
-                    Data_->insertValue(value.Data.Uint64);
+                    Destination_.AppendValue(value.Data.Uint64);
                 } else if constexpr (IsFloatingPointType) {
-                    Data_->insertValue(value.Data.Double);
+                    Destination_.AppendValue(value.Data.Double);
                 } else if constexpr (LogicalType == ESimpleLogicalValueType::Boolean) {
-                    Data_->insertValue(value.Data.Boolean);
+                    Destination_.AppendValue(value.Data.Boolean);
                 } else if constexpr (IsStringType) {
-                    Data_->insertData(value.Data.String, value.Length);
+                    Destination_.AppendString(TStringBuf(value.Data.String, value.Length));
                 } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
-                    Data_->insertDefault();
+                    Destination_.AppendNulls(1);
                 } else if constexpr (IsTzType(LogicalType)) {
-                    Data_->insertValue(GetTimestampFromTzString<LogicalType>(std::string_view(value.Data.String, value.Length)));
+                    Destination_.AppendValue(GetTimestampFromTzString<LogicalType>(std::string_view(value.Data.String, value.Length)));
                 } else {
                     YT_ABORT();
                 }
@@ -384,19 +443,19 @@ public:
     void ConsumeYtColumn(const IUnversionedColumnarRowBatch::TColumn& column, TRange<DB::UInt8> filterHint) override
     {
         if constexpr (IsSignedIntegerType || IsUnsignedIntegerType) {
-            ReplaceColumnTypeChecked(Column_, ConvertIntegerYTColumnToCHColumn(column, LogicalType));
+            Destination_.ReplaceColumn(ConvertIntegerYTColumnToCHColumn(column, LogicalType));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Float) {
-            ReplaceColumnTypeChecked(Column_, ConvertFloatYTColumnToCHColumn(column));
+            Destination_.ReplaceColumn(ConvertFloatYTColumnToCHColumn(column));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Double) {
-            ReplaceColumnTypeChecked(Column_, ConvertDoubleYTColumnToCHColumn(column));
+            Destination_.ReplaceColumn(ConvertDoubleYTColumnToCHColumn(column));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Boolean) {
-            ReplaceColumnTypeChecked(Column_, ConvertBooleanYTColumnToCHColumn(column));
+            Destination_.ReplaceColumn(ConvertBooleanYTColumnToCHColumn(column));
         } else if constexpr (IsStringType) {
-            ReplaceColumnTypeChecked<DB::MutableColumnPtr>(Column_, ConvertStringLikeYTColumnToCHColumn(column, filterHint));
+            Destination_.ReplaceColumn(ConvertStringLikeYTColumnToCHColumn(column, filterHint));
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
             // AssumeNothingColumn()->insertDefault(column);
         } else if constexpr (IsTzType(LogicalType)) {
-            ReplaceColumnTypeChecked(Column_, ConvertTzYTColumnToCHColumn(column, filterHint, LogicalType));
+            Destination_.ReplaceColumn(ConvertTzYTColumnToCHColumn(column, filterHint, LogicalType));
         } else {
             YT_ABORT();
         }
@@ -406,17 +465,17 @@ public:
     {
         // If somebody called ConsumeNulls() here, we are probably inside Nullable
         // column, so the exact value here does not matter.
-        Column_->insertManyDefaults(count);
+        Destination_.AppendNulls(count);
     }
 
     DB::ColumnPtr FlushColumn() override
     {
-        return std::move(Column_);
+        return Destination_.FlushColumn();
     }
 
     DB::DataTypePtr GetDataType() const override
     {
-        return DataType_;
+        return Destination_.GetDataType();
     }
 
 private:
@@ -449,9 +508,7 @@ private:
         LogicalType == ESimpleLogicalValueType::Utf8 ||
         LogicalType == ESimpleLogicalValueType::Json;
 
-    DB::DataTypePtr DataType_;
-    DB::IColumn::MutablePtr Column_;
-    TColumn* Data_;
+    TScalarColumnDestination<TColumn> Destination_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
