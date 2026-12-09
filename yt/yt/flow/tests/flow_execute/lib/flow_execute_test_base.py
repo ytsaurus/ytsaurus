@@ -998,8 +998,13 @@ class FlowExecuteTestBase(FlowTestBase):
             pipeline_binary_args={"--config": pipeline_config_path},
             workers_count=1,
             controllers_count=1,
-            problems=False,
+            additional_env={"YT_FLOW_WAIT": "0"},
         ) as federation:
+            # The fixture and the runner poll for Working independently. If we pause before the runner
+            # sees Working, the controller restart below can make it retry startup and resubmit the
+            # original dynamic spec over our edits. With YT_FLOW_WAIT=0 the runner exits after it sees
+            # Working, so waiting for its exit closes this race.
+            federation.wait(timeout=180)
             self.client.pause_pipeline(self.pipeline_path)
             self.wait_pipeline_state("paused")
 
