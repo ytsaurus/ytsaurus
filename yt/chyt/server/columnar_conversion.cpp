@@ -897,7 +897,144 @@ DB::MutableColumnPtr ConvertStringLikeYtColumnToLowCardinalityChColumnImpl(
         /*is_shared*/ false);
 }
 
+template <class TValue, class TFetcher>
+void VisitNullableYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<ui64> rleIndexes,
+    TRange<ui32> dictionaryIndexes,
+    TRange<DB::UInt8> filterHint,
+    TFetcher fetcher,
+    TFunctionRef<void(std::optional<TValue>)> visitor)
+{
+    if (dictionaryIndexes) {
+        const auto& encodedColumn = ytColumn.Rle ? *ytColumn.Rle->ValueColumn : ytColumn;
+        YT_VERIFY(encodedColumn.Dictionary->ZeroMeansNull);
+    }
+
+    auto nullBitmap = dictionaryIndexes ? TRef() : GetNullBitmap(ytColumn);
+    i64 rowIndex = 0;
+    DecodeRawVector<std::optional<TValue>>(
+        ytColumn.StartIndex,
+        ytColumn.StartIndex + ytColumn.ValueCount,
+        dictionaryIndexes,
+        rleIndexes,
+        [&] (i64 index) -> std::optional<TValue> {
+            if (nullBitmap && GetBit(nullBitmap, index)) {
+                return std::nullopt;
+            }
+            return fetcher(index);
+        },
+        [&] (std::optional<TValue> value) {
+            visitor(filterHint && !filterHint[rowIndex] ? std::nullopt : value);
+            ++rowIndex;
+        });
+}
+
+template <class TValue, class TStoredValue = TValue>
+void VisitNullableFloatingPointYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<TValue>)> visitor)
+{
+    YT_VERIFY(!ytColumn.Rle && !ytColumn.Dictionary);
+    auto values = ytColumn.GetTypedValues<TStoredValue>();
+    VisitNullableYTColumnValues<TValue>(
+        ytColumn,
+        /*rleIndexes*/ {},
+        /*dictionaryIndexes*/ {},
+        filterHint,
+        [&] (i64 index) {
+            return static_cast<TValue>(values[index]);
+        },
+        visitor);
+}
+
 } // namespace
+
+void VisitNullableIntegerYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<ui64>)> visitor)
+{
+    auto [ytValueColumn, rleIndexes, dictionaryIndexes] = AnalyzeColumnEncoding(ytColumn);
+    auto values = ytValueColumn->GetTypedValues<ui64>();
+    auto baseValue = ytValueColumn->Values->BaseValue;
+    auto zigZagEncoded = ytValueColumn->Values->ZigZagEncoded;
+
+    VisitNullableYTColumnValues<ui64>(
+        ytColumn,
+        rleIndexes,
+        dictionaryIndexes,
+        filterHint,
+        [&] (i64 index) {
+            return DecodeIntegerValue<ui64>(values[index], baseValue, zigZagEncoded);
+        },
+        visitor);
+}
+
+void VisitNullableStringLikeYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<TStringBuf>)> visitor)
+{
+    auto [ytValueColumn, rleIndexes, dictionaryIndexes] = AnalyzeColumnEncoding(ytColumn);
+    YT_VERIFY(ytValueColumn->Values);
+    YT_VERIFY(ytValueColumn->Values->BaseValue == 0);
+    YT_VERIFY(ytValueColumn->Values->ZigZagEncoded);
+    YT_VERIFY(ytValueColumn->Strings && ytValueColumn->Strings->AvgLength);
+
+    auto offsets = ytValueColumn->GetTypedValues<ui32>();
+    const auto* data = ytValueColumn->Strings->Data.Begin();
+    auto avgLength = *ytValueColumn->Strings->AvgLength;
+
+    VisitNullableYTColumnValues<TStringBuf>(
+        ytColumn,
+        rleIndexes,
+        dictionaryIndexes,
+        filterHint,
+        [&] (i64 index) {
+            auto [begin, end] = DecodeStringRange(offsets, avgLength, index);
+            return begin == end ? TStringBuf() : TStringBuf(data + begin, end - begin);
+        },
+        visitor);
+}
+
+void VisitNullableBooleanYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<bool>)> visitor)
+{
+    auto values = ytColumn.GetBitmapValues();
+    VisitNullableYTColumnValues<bool>(
+        ytColumn,
+        /*rleIndexes*/ {},
+        /*dictionaryIndexes*/ {},
+        filterHint,
+        [&] (i64 index) {
+            return GetBit(values, index);
+        },
+        visitor);
+}
+
+void VisitNullableFloatYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<float>)> visitor)
+{
+    VisitNullableFloatingPointYTColumnValues<float>(ytColumn, filterHint, visitor);
+}
+
+void VisitNullableDoubleYTColumnValues(
+    const IUnversionedColumnarRowBatch::TColumn& ytColumn,
+    TRange<DB::UInt8> filterHint,
+    TFunctionRef<void(std::optional<double>)> visitor)
+{
+    if (ytColumn.Values->BitWidth == sizeof(float) * 8) {
+        VisitNullableFloatingPointYTColumnValues<double, float>(ytColumn, filterHint, visitor);
+    } else {
+        VisitNullableFloatingPointYTColumnValues<double>(ytColumn, filterHint, visitor);
+    }
+}
 
 DB::MutableColumnPtr ConvertDoubleYTColumnToCHColumn(
     const IUnversionedColumnarRowBatch::TColumn& ytColumn)
