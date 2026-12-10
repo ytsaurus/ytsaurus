@@ -113,6 +113,14 @@ class TestGrafting(YTEnvSetup):
         assert select_rows_from_ground(f"* from [{DESCRIPTORS.node_id_to_path.get_default_path()}] where not is_substr('//sys', path)") == []
         assert not exists(f"#{rootstock_id}")
 
+    @authors("h0pless")
+    def test_scion_removal_lock_correctness(self):
+        create("rootstock", "//tmp/sequoia")
+        tx = start_transaction()
+        lock("//tmp", tx=tx, mode="shared", child_key="sequoia")
+        with raises_yt_error("Cannot take lock for child .* of node .* since this child is locked by concurrent transaction .*"):
+            remove("//tmp/sequoia")
+
     @authors("kvk1920")
     def test_sequoia_map_node_explicit_creation_is_forbidden(self):
         create("rootstock", "//tmp/sequoia")
