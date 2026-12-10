@@ -1,6 +1,8 @@
 from base import ClickHouseTestBaseWithSharedClique, enable_sequoia
 
-from yt_commands import (write_table, authors, create, merge)
+from yt_commands import (write_table, authors, create, merge, raises_yt_error)
+
+from yt_type_helpers import aggregate_state_type, make_column
 
 import yt.yson as yson
 
@@ -27,6 +29,44 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
 
         data = [row["x"] for row in clique.make_query(f"select * from `{self.tmp_path}/t`")]
         assert data == values
+
+    @authors("buyval01")
+    @pytest.mark.parametrize("enable_columnar_read", [False, True])
+    def test_min_max_aggregate_state_read(self, clique, enable_columnar_read):
+        path = f"{self.tmp_path}/states"
+        schema = [
+            make_column("min_state", aggregate_state_type("min", "string")),
+            make_column("max_state", aggregate_state_type("max", "double")),
+            make_column("bool_state", aggregate_state_type("min", "bool")),
+            make_column("float_state", aggregate_state_type("min", "float")),
+        ]
+        create("table", path, attributes={"schema": schema, "optimize_for": "scan"})
+        write_table(
+            path,
+            [
+                {"min_state": "pear", "max_state": -1.25, "bool_state": True, "float_state": 3.5},
+                {"min_state": "apple", "max_state": -3.5, "bool_state": True, "float_state": 1.25},
+                {"min_state": None, "max_state": None, "bool_state": None, "float_state": None},
+            ],
+            input_format=yson.loads(b"<complex_type_mode=positional>yson"),
+        )
+
+        assert clique.make_query(
+            "select minMerge(min_state) as minimum, maxMerge(max_state) as maximum, "
+            "toUInt8(minMerge(bool_state)) as bool_minimum, minMerge(float_state) as float_minimum "
+            f"from `{path}`",
+            settings={"chyt.enable_columnar_read": int(enable_columnar_read)},
+        ) == [{"minimum": "apple", "maximum": -1.25, "bool_minimum": 1, "float_minimum": 1.25}]
+
+    @authors("buyval01")
+    @pytest.mark.parametrize("function", ["sum", "avg"])
+    def test_unsupported_aggregate_state_function(self, clique, function):
+        path = f"{self.tmp_path}/state"
+        schema = [make_column("state", aggregate_state_type(function, "int64"))]
+        create("table", path, attributes={"schema": schema})
+
+        with raises_yt_error(f"Aggregate state function \"{function}\" is not supported"):
+            clique.make_query(f"describe `{path}`", format="TabSeparated")
 
     @authors("ivanzhukov", "babenko")
     @pytest.mark.timeout(240)
