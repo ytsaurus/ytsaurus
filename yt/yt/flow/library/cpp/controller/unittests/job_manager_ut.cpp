@@ -1064,11 +1064,6 @@ public:
         dynamicSpec->JobManager->DisableEvenLoadGate = true;
         dynamicSpec->JobManager->AsyncBalancing = asyncBalancer;
         dynamicSpec->JobManager->RebalanceActionMinTime = TDuration::MilliSeconds(1);
-        // The rollout switches, off by default: the balancer tests cover the new behaviour and turn
-        // the switches off where they test the previous one.
-        dynamicSpec->JobManager->BalancerMetricsSource = EBalancerMetricsSource::Partition;
-        dynamicSpec->JobManager->BalanceWarmupProtection = true;
-        dynamicSpec->JobManager->WorkerCoefMode = EWorkerCoefMode::Probing;
         for (int i = 0; i < std::ssize(computationDescriptions); i++) {
             totalPartitionCount += computationDescriptions[i].PartitionCount;
             TComputationId computationId = GetComputationId(i);

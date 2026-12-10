@@ -1357,6 +1357,15 @@ TEST(TSpecTest, WorkerCoefMaxRatioValidation)
     EXPECT_NO_THROW(parse("{worker_coef_max_ratio = 1000.0}"));
 }
 
+TEST(TSpecTest, MetricsHistoryBalancerDefaults)
+{
+    auto dynamicSpec = ConvertTo<TDynamicPipelineSpecPtr>(TYsonStringBuf(TStringBuf("{}")));
+    EXPECT_EQ(dynamicSpec->JobManager->BalancerMetricsSource, EBalancerMetricsSource::Partition);
+    EXPECT_TRUE(dynamicSpec->JobManager->BalanceWarmupProtection);
+    EXPECT_EQ(dynamicSpec->JobManager->WorkerCoefMode, EWorkerCoefMode::Probing);
+    EXPECT_TRUE(dynamicSpec->JobTracker->MarkPerformanceMetricsSteadyAfterFirstIteration);
+}
+
 TEST(TSpecTest, RebalanceTargetDeviationValidation)
 {
     // The ResourceQueue balancer seeds Step 2 below (1 - deviation) of the consumption, so anything

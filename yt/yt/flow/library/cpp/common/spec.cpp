@@ -1482,15 +1482,15 @@ void TDynamicJobBalancerSpec::Register(TRegistrar registrar)
     registrar.Parameter("balance_weights", &TThis::BalanceWeights)
         .Default({{EBalanceResource::Cpu, 1.0}, {EBalanceResource::Memory, 0.0}});
     registrar.Parameter("balancer_metrics_source", &TThis::BalancerMetricsSource)
-        .Default(EBalancerMetricsSource::Job);
+        .Default(EBalancerMetricsSource::Partition);
     registrar.Parameter("balance_warmup_protection", &TThis::BalanceWarmupProtection)
-        .Default(false);
+        .Default(true);
     registrar.Parameter("balance_warmup_idle_worker_share", &TThis::BalanceWarmupIdleWorkerShare)
         .Default(0.2)
         .GreaterThan(0.0)
         .LessThanOrEqual(1.0);
     registrar.Parameter("worker_coef_mode", &TThis::WorkerCoefMode)
-        .Default(EWorkerCoefMode::Legacy);
+        .Default(EWorkerCoefMode::Probing);
     registrar.Parameter("worker_coef_half_life", &TThis::WorkerCoefHalfLife)
         .Default(TDuration::Hours(24))
         .GreaterThan(TDuration::Zero());
@@ -1719,7 +1719,7 @@ void TDynamicJobTrackerSpec::Register(TRegistrar registrar)
         .DefaultNew();
 
     registrar.Parameter("mark_performance_metrics_steady_after_first_iteration", &TThis::MarkPerformanceMetricsSteadyAfterFirstIteration)
-        .Default(false);
+        .Default(true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
