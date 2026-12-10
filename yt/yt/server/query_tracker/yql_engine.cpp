@@ -467,6 +467,8 @@ private:
             protoSecret->set_ypath(secret->YPath);
         }
 
+        startQueryReq->set_build_rowsets(true);
+
         {
             auto guard = Guard(QueryStateSpinLock_);
             if (QueryState_ != EYqlQueryState::Pending && QueryState_ != EYqlQueryState::Throttled) {
@@ -578,22 +580,24 @@ private:
         }
 
         auto resultCount = rsp->rowset_errors_size();
-        auto expectedAttachmentCount = 2 * resultCount;
-        if (std::ssize(rsp->Attachments()) != expectedAttachmentCount) {
+        auto attachmentCount = std::ssize(rsp->Attachments());
+        auto hasRawResults = attachmentCount == 2 * resultCount;
+        if (attachmentCount != resultCount && !hasRawResults) {
             WriteProgress();
             OnQueryFailed(TError("Unexpected YQL result attachment count")
-                .With("expected_attachment_count", expectedAttachmentCount)
-                .With("actual_attachment_count", rsp->Attachments().size()));
+                .With("expected_attachment_counts", std::vector{resultCount, 2 * resultCount})
+                .With("actual_attachment_count", attachmentCount));
             return;
         }
 
         std::vector<TQueryResultData> results;
         for (int index = 0; index < resultCount; ++index) {
-            const auto& rawResult = rsp->Attachments()[resultCount + index];
-            TQueryResultData result{
-                .RawResult = rawResult && !rawResult.Empty() ? TYsonString(rawResult) : TYsonString(),
-                .IsRawTruncated = rsp->raw_result_incomplete(index),
-            };
+            TQueryResultData result;
+            if (hasRawResults) {
+                const auto& rawResult = rsp->Attachments()[resultCount + index];
+                result.RawResult = rawResult && !rawResult.Empty() ? TYsonString(rawResult) : TYsonString();
+                result.IsRawTruncated = index < rsp->raw_result_incomplete_size() && rsp->raw_result_incomplete(index);
+            }
             auto error = FromProto<TError>(rsp->rowset_errors()[index]);
             if (error.IsOK()) {
                 TYsonString fullResult;
