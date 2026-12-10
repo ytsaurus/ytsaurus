@@ -570,6 +570,9 @@ private:
     TIntrusiveLinkedList<TUringRequest, TUringRequest::TRequestToNode> UndersubmittedRequests_;
 
     int PendingSubmissionsCount_ = 0;
+    // Snapshot of the dynamic limit refreshed once per ThreadMainStep;
+    // keeps request notification read arming consistent with the limit.
+    int MaxConcurrentRequests_ = Config_->GetMaxConcurrentRequestsPerThread();
     bool RequestNotificationReadArmed_ = false;
 
     TNotificationHandle StopNotificationHandle_{true};
@@ -647,6 +650,8 @@ private:
             cqe = GetCqe(false);
         }
 
+        MaxConcurrentRequests_ = Config_->GetMaxConcurrentRequestsPerThread();
+
         while (UndersubmittedRequests_.GetSize() > 0 && CanHandleMoreSubmissions()) {
             YT_TLOG_DEBUG_IF(EnableIOUringLogging_, "Submitting extra request from undersubmitted list");
             auto* request = UndersubmittedRequests_.GetFront();
@@ -710,7 +715,7 @@ private:
 
     bool CanHandleMoreSubmissions()
     {
-        bool result = PendingSubmissionsCount_ < Config_->GetMaxConcurrentRequestsPerThread();
+        bool result = PendingSubmissionsCount_ < MaxConcurrentRequests_;
 
         YT_VERIFY(!result || Uring_.GetSQSpaceLeft() > 0);
 
@@ -780,7 +785,6 @@ private:
             return;
         }
 
-        YT_VERIFY(CanHandleMoreSubmissions());
         while (!request->PendingReadSubrequestIndexes.empty() && CanHandleMoreSubmissions())
         {
             auto subrequestIndex = request->PendingReadSubrequestIndexes.back();
