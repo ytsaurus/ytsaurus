@@ -158,7 +158,7 @@ TStateHolder<TStatePayload> ParseStateHolder(
     const std::vector<TSharedRef>* attachments)
 {
     TStateHolder<TStatePayload> holder;
-    holder.StateName = NYT::FromProto<std::string>(protoState.name());
+    holder.StateName = NYT::FromProto<TStateName>(protoState.name());
     holder.Format = CheckedEnumCast<EStateFormat>(protoState.format());
     holder.ProtoType = NYT::FromProto<std::string>(protoState.proto_type());
     if (direction == EStateDirection::Request &&

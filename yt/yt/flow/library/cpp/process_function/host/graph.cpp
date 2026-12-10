@@ -114,7 +114,7 @@ public:
             ProfilerPrefix_);
     }
 
-    const std::string& GetPrefix() const override
+    const TStateName& GetPrefix() const override
     {
         return Underlying_->GetPrefix();
     }
@@ -171,12 +171,12 @@ protected:
             .With("async_processor", descriptor->Name);
     }
 
-    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& /*name*/) const override
+    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& /*name*/) const override
     {
         THROW_ERROR_EXCEPTION("External state managers are not supported inside a process function graph");
     }
 
-    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const override
+    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& name) const override
     {
         return ForwardExternalStateJoiner(Underlying_, name);
     }

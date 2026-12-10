@@ -334,7 +334,7 @@ protected:
     ITimeProviderPtr TimeProvider_ = New<TFakeTimeProvider>();
     TActionQueuePtr Queue_ = New<TActionQueue>("KeyVisitorTest");
 
-    void SeedKeys(const std::vector<TKey>& keys, const std::string& name)
+    void SeedKeys(const std::vector<TKey>& keys, const TStateName& name)
     {
         for (const auto& key : keys) {
             KeyStates_->Set({ComputationId, key, name});
@@ -342,7 +342,7 @@ protected:
     }
 
     TJobStateManagerPtr MakeStateManagerWithScriptedJoiner(
-        const std::string& joinerName = {},
+        const TStateName& joinerName = {},
         NTables::IKeyStatesPtr keyStates = nullptr)
     {
         auto context = New<TJobStateManagerContext>();
@@ -365,7 +365,7 @@ protected:
             .EndMap()
             ->AsMap();
         // clang-format on
-        if (!joinerName.empty()) {
+        if (joinerName != "") {
             context->ExternalStateJoiners[joinerName] = std::move(joinerSpec);
         }
 
@@ -376,11 +376,11 @@ protected:
 
     TKeyVisitorContextPtr MakeContext(
         TKeyRange partitionRange,
-        std::optional<THashSet<std::string>> names,
+        std::optional<THashSet<TStateName>> names,
         int bucketCount,
         TJobStateManagerPtr stateManager = nullptr,
-        std::optional<THashSet<std::string>> externalNames = std::nullopt,
-        std::optional<THashSet<std::string>> weakExternalNames = std::nullopt)
+        std::optional<THashSet<TStateName>> externalNames = std::nullopt,
+        std::optional<THashSet<TStateName>> weakExternalNames = std::nullopt)
     {
         auto spec = New<TKeyVisitorStreamSpec>();
         spec->Names = std::move(names);
@@ -612,7 +612,7 @@ TEST_F(TKeyVisitorTest, VisitKeepsTimestampUpperBoundAcrossPages)
         /*names*/ std::nullopt,
         /*bucketCount*/ 1,
         MakeStateManagerWithScriptedJoiner("/strong"),
-        /*externalNames*/ THashSet<std::string>{"/strong"});
+        /*externalNames*/ THashSet<TStateName>{"/strong"});
     context->Spec->TimeFilter = New<TKeyVisitorTimeFilterSpec>();
     context->TimeFilterCondition.TimeType = ETimeType::CurrentTime;
     auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
@@ -732,7 +732,7 @@ TEST_F(TKeyVisitorTest, NamesFilterIsApplied)
 
     auto context = MakeContext(
         MakeUintKeyRange(1, 100),
-        /*names*/ THashSet<std::string>{"/included"},
+        /*names*/ THashSet<TStateName>{"/included"},
         /*bucketCount*/ 2);
     auto dynamicContext = MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
@@ -1540,7 +1540,7 @@ TEST_F(TKeyVisitorTest, WeakJoinerIsSweptWithoutContributingKeys)
         /*bucketCount*/ 4,
         MakeStateManagerWithScriptedJoiner("/weak"),
         /*externalNames*/ std::nullopt,
-        /*weakExternalNames*/ THashSet<std::string>{"/weak"});
+        /*weakExternalNames*/ THashSet<TStateName>{"/weak"});
     auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
         /*bufferRowLimit*/ 100));
@@ -1572,7 +1572,7 @@ TEST_F(TKeyVisitorTest, EmptyPagesRespectBufferLimitUntilConsumed)
         /*bucketCount*/ 1,
         MakeStateManagerWithScriptedJoiner("/weak"),
         /*externalNames*/ std::nullopt,
-        /*weakExternalNames*/ THashSet<std::string>{"/weak"});
+        /*weakExternalNames*/ THashSet<TStateName>{"/weak"});
     auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
         /*bufferRowLimit*/ 1,
@@ -1617,7 +1617,7 @@ TEST_F(TKeyVisitorTest, CapHitOnWeakJoinerKeepsEveryOwnKeyOncePerPass)
         /*bucketCount*/ 1,
         MakeStateManagerWithScriptedJoiner("/weak"),
         /*externalNames*/ std::nullopt,
-        /*weakExternalNames*/ THashSet<std::string>{"/weak"});
+        /*weakExternalNames*/ THashSet<TStateName>{"/weak"});
     auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
         /*period*/ TDuration::MilliSeconds(10),
         /*bufferRowLimit*/ 100,

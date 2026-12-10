@@ -79,6 +79,8 @@ public:
     // Prefetches the scattered underlying string data into cache.
     void Prefetch() const noexcept;
 
+    bool empty() const noexcept;
+
     size_t Capacity() const noexcept;
 
     size_t GetHash() const noexcept;

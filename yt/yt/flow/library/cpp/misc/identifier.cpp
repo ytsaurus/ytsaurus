@@ -105,9 +105,9 @@ void IdentifierToUnversionedValue(
     NTableClient::ToUnversionedValue(unversionedValue, data, rowBuffer, id, flags);
 }
 
-void IdentifierFromUnversionedValue(std::string& data, const NTableClient::TUnversionedValue& unversionedValue)
+std::string_view IdentifierFromUnversionedValue(const NTableClient::TUnversionedValue& unversionedValue)
 {
-    NTableClient::FromUnversionedValue(&data, unversionedValue);
+    return NTableClient::FromUnversionedValue<TStringBuf>(unversionedValue);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

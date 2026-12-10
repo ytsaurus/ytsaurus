@@ -10,20 +10,25 @@
 
 #include <yt/yt/flow/library/cpp/serializer/validate.h>
 
+#include <util/generic/strbuf.h>
+
 #include <util/stream/mem.h>
 
 namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void ValidateStateName(const std::string& name);
+void ValidateStateName(const TStateName& name);
+
+//! Returns the validated, slash-prefixed form of |name|.
+TStateName CanonicalizeStateName(const TStateName& name);
 
 //! Concatenates |prefix| with |segment| the way #WithPrefix() should work:
 //! if |segment| does not start with ``/`` then one ``/`` is prepended, then
 //! result is ``prefix + normalized_segment``. The result is validated via
 //! #ValidateStateName(). This lets callers pass either ``WithPrefix("state")``
 //! or ``WithPrefix("/state")`` uniformly.
-std::string ExtendStateNamePrefix(TStringBuf prefix, TStringBuf segment);
+TStateName ExtendStateNamePrefix(const TStateName& prefix, TStringBuf segment);
 
 //! Controller state name segments under which a computation controller nests the states of its sources and sinks:
 //! ``<segment>/<local stream or sink id>``.

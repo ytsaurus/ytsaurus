@@ -156,7 +156,7 @@ struct TBufferWarmupTransactionProbe
     {
         return {
             FromUnversionedValue<TPartitionId>(GetCell(nameTable, row, "partition_id")),
-            FromUnversionedValue<std::string>(GetCell(nameTable, row, "name")),
+            FromUnversionedValue<TStateName>(GetCell(nameTable, row, "name")),
         };
     }
 
@@ -207,7 +207,7 @@ struct TBufferWarmupTransactionProbe
         auto captured = CaptureStateUpdate(nameTable, update);
         TUnversionedOwningRowBuilder builder;
         builder.AddValue(MakeUnversionedStringValue(ToString(key.PartitionId), 0));
-        builder.AddValue(MakeUnversionedStringValue(key.Name, 1));
+        builder.AddValue(MakeUnversionedStringValue(key.Name.Underlying(), 1));
         for (const auto& cell : captured) {
             builder.AddValue(cell);
         }
@@ -1058,7 +1058,7 @@ std::shared_ptr<TBufferWarmupTransactionProbe> MakeSeededWarmupTransactions()
             "__buffer_warmup_extra",
             "/__buffer_warmup/child"})
     {
-        result->Seed({result->PartitionId, name}, ConvertToYsonString(std::string(name)));
+        result->Seed({result->PartitionId, TStateName(name)}, ConvertToYsonString(std::string(name)));
     }
     result->Seed(
         {result->OtherPartitionId, LegacyBufferWarmupStateName},

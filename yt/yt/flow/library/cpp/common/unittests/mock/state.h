@@ -15,26 +15,26 @@ class TStateManagerMock
 public:
     TStateManagerMock() = default;
 
-    bool Contains(const std::string& name) const;
-    NYson::TYsonString Get(const std::string& name) const;
+    bool Contains(const TStateName& name) const;
+    NYson::TYsonString Get(const TStateName& name) const;
 
-    std::optional<NYson::TYsonString> TryGet(const std::string& name) const;
+    std::optional<NYson::TYsonString> TryGet(const TStateName& name) const;
 
-    void Set(const std::string& name, const NYson::TYsonString& value);
-    void Erase(const std::string& name);
+    void Set(const TStateName& name, const NYson::TYsonString& value);
+    void Erase(const TStateName& name);
 
-    THashMap<std::string, NYson::TYsonString> GetStorage() const;
-    void SetStorage(THashMap<std::string, NYson::TYsonString>&& storage);
+    THashMap<TStateName, NYson::TYsonString> GetStorage() const;
+    void SetStorage(THashMap<TStateName, NYson::TYsonString>&& storage);
 
-    IInitContextPtr CreateContext(std::string prefix = "");
+    IInitContextPtr CreateContext(TStateName prefix = "");
 
     void Sync();
 
-    IStateHolderPtr CreateState(const std::string& name, std::function<IStateHolderPtr()> ctor);
+    IStateHolderPtr CreateState(const TStateName& name, std::function<IStateHolderPtr()> ctor);
 
 private:
-    THashMap<std::string, NYson::TYsonString> Storage_;
-    THashMap<std::string, TWeakPtr<IStateHolder>> States_;
+    THashMap<TStateName, NYson::TYsonString> Storage_;
+    THashMap<TStateName, TWeakPtr<IStateHolder>> States_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TStateManagerMock);
@@ -47,7 +47,7 @@ class TMutableStateProviderMock
 public:
     TMutableStateProviderMock(
         TStateManagerMockPtr storage,
-        std::string name,
+        TStateName name,
         std::function<IStateHolderPtr()> ctor);
     IStateHolderPtr GetState() override;
 
@@ -65,16 +65,16 @@ class TInitContextMock
 public:
     explicit TInitContextMock(
         TStateManagerMockPtr storage,
-        std::string prefix);
+        TStateName prefix);
 
     IInitContextPtr WithPrefix(TStringBuf prefix) const override;
-    const std::string& GetPrefix() const override;
+    const TStateName& GetPrefix() const override;
 
     TFuture<IMutableStateProviderPtr> CreateMutableStateProvider(std::function<IStateHolderPtr()> ctor) const override;
 
 private:
     const TStateManagerMockPtr Storage_;
-    const std::string Prefix_;
+    const TStateName Prefix_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TInitContextMock);

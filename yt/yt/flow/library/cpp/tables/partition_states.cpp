@@ -152,7 +152,7 @@ TFuture<THashMap<TPartitionStates::TTableKey, NYsonSerializer::TStatePtr>> TPart
             for (const auto& row : rowset->GetRows()) {
                 if (row) {
                     const auto partitionId = FromUnversionedValue<TPartitionId>(row[partitionIdField]);
-                    const auto name = FromUnversionedValue<std::string>(row[nameField]);
+                    const auto name = FromUnversionedValue<TStateName>(row[nameField]);
                     states[TTableKey{partitionId, name}]->Init(row, mapping);
                     auto weight = GetDataWeight(row);
                     sizes.push_back(weight);
@@ -197,7 +197,7 @@ void TPartitionStates::Write(
         TUnversionedRowBuilder builder;
         const auto partitionId = ToString(tableKey.PartitionId);
         builder.AddValue(MakeUnversionedStringValue(partitionId, partitionIdField));
-        builder.AddValue(MakeUnversionedStringValue(tableKey.Name, nameField));
+        builder.AddValue(MakeUnversionedStringValue(tableKey.Name.Underlying(), nameField));
         if (const auto* update = std::get_if<NYsonSerializer::TUpdateMutation>(&mutation)) {
             for (const auto& value : *update) {
                 builder.AddValue(value);
@@ -264,7 +264,7 @@ TFuture<TPartitionStates::TListResult> TPartitionStates::List(TTableKeyFilter fi
             for (const auto& row : rowset->GetRows()) {
                 if (row) {
                     const auto partitionId = FromUnversionedValue<TPartitionId>(row[partitionIdField]);
-                    const auto name = FromUnversionedValue<std::string>(row[nameField]);
+                    const auto name = FromUnversionedValue<TStateName>(row[nameField]);
                     auto tableKey = TTableKey{partitionId, name};
                     result.Keys.push_back(tableKey);
                     auto weight = GetDataWeight(row);

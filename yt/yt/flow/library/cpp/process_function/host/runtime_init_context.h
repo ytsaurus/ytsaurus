@@ -37,7 +37,7 @@ public:
     IInitContextPtr AsKey(TKey key) const override;
 
     IRuntimeInitContextPtr WithPrefix(TStringBuf prefix) const override;
-    const std::string& GetPrefix() const override;
+    const TStateName& GetPrefix() const override;
 
     NYTree::IMapNodePtr GetParametersNode() const override;
     NYTree::TYsonStructPtr GetParametersObject() const override;
@@ -59,8 +59,8 @@ protected:
     void RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const override;
     IRuntimeContextPtr GetResultHandlerContext() const override;
 
-    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& name) const override;
-    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const override;
+    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& name) const override;
+    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& name) const override;
 
 private:
     const IJobInitContextPtr Underlying_;

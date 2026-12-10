@@ -879,11 +879,11 @@ TEST(TAsyncQueueSinkTest, RestoresProducerAndFiltersReplayAfterExternalCommit)
         .Times(2)
         .WillRepeatedly(Return(MakeFuture(TTransactionCommitResult{})));
 
-    THashMap<std::string, TYsonString> checkpoint;
+    THashMap<TStateName, TYsonString> checkpoint;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (attempt == 1) {
             test.StateManager = New<TStateManagerMock>();
-            test.StateManager->SetStorage(THashMap<std::string, TYsonString>(checkpoint));
+            test.StateManager->SetStorage(THashMap<TStateName, TYsonString>(checkpoint));
         }
         auto sink = New<TAsyncQueueSink>(test.Context, dynamicContext);
         sink->Init(test.StateManager->CreateContext());

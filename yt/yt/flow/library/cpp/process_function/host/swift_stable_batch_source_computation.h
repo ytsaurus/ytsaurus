@@ -15,7 +15,7 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-inline constexpr TStringBuf StableBatchSourceStateName = "$stable_batch_source";
+inline const TStateName StableBatchSourceStateName("$stable_batch_source");
 
 //! `skip_if_expression` per read group, keyed as the publication times.
 using TSkipIfMemory = TOrderedMemory<TMessageId, std::optional<std::string>>;

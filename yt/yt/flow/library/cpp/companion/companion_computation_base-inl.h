@@ -286,10 +286,10 @@ void TCompanionComputationBaseAdapter<TBase>::InitCompanionJob()
 }
 
 template <class TBase>
-THashMap<std::string, ICompanionStateAdapterPtr> TCompanionComputationBaseAdapter<TBase>::CreateJoinedStateAdapters(
+THashMap<TStateName, ICompanionStateAdapterPtr> TCompanionComputationBaseAdapter<TBase>::CreateJoinedStateAdapters(
     const IJobInitContextPtr& initContext)
 {
-    THashMap<std::string, ICompanionStateAdapterPtr> adapters;
+    THashMap<TStateName, ICompanionStateAdapterPtr> adapters;
     for (const auto& [stateName, _] : this->GetSpec()->ExternalStateJoiners) {
         YT_TLOG_EVENT(this->Logger, NLogging::ELogLevel::Debug, "Initializing JoinedStateAdapter")
             .With("StateName", stateName);

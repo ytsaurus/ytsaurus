@@ -11,11 +11,11 @@
 У каждого внешнего менеджера или joiner, который поставляет ключи, должна быть настроена `timestamp.column`. Необязательный `timestamp.format` поддерживает `seconds` (по умолчанию) и `milli_seconds`. Колонка должна иметь целый тип. Flow проверяет условие после чтения страницы. Лимит учитывает все прочитанные строки.
 Фильтрация внутренних состояний пока не поддерживается: state manager возвращает ошибку при их обходе с этим параметром. Задайте `names = []` и перечислите внешние источники в `external_names`.
 Например, `time_filter = {delay = "7d";}` выбирает состояния, чей timestamp отстаёт от минимального event watermark входов хотя бы на семь дней. ||
-|| `names` | **Тип**: `std::optional<THashSet<std::string>>`
+|| `names` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
  ||
-|| `external_names` | **Тип**: `std::optional<THashSet<std::string>>`
+|| `external_names` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
  ||
-|| `weak_external_names` | **Тип**: `std::optional<THashSet<std::string>>`
+|| `weak_external_names` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
 Visitor-driven external-стейт-джойнеры, которые обходятся синхронно с visit-стримом, но ключей в него не поставляют: джойнер читается по тем же диапазонам, что и остальные источники, и его строка доступна в `ProcessVisit` для ключа визита, а ключ, который есть только в джойнере, визита не порождает (left join по ключам `names`/`external_names`).
 Не пересекается с `external_names`; ограничение «не более одного visit-стрима на джойнер» действует для обоих списков. ||
 || `upstream_streams` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`>>`

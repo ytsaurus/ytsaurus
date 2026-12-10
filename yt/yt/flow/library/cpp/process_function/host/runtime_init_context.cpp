@@ -71,7 +71,7 @@ IRuntimeInitContextPtr TRuntimeInitContext::WithPrefix(TStringBuf prefix) const
         Tracer_);
 }
 
-const std::string& TRuntimeInitContext::GetPrefix() const
+const TStateName& TRuntimeInitContext::GetPrefix() const
 {
     return Underlying_->GetPrefix();
 }
@@ -146,12 +146,12 @@ IRuntimeContextPtr TRuntimeInitContext::GetResultHandlerContext() const
     return ResultHandlerContextProvider_();
 }
 
-IExternalStateManagerPtr TRuntimeInitContext::GetExternalStateManagerOrThrow(const std::string& name) const
+IExternalStateManagerPtr TRuntimeInitContext::GetExternalStateManagerOrThrow(const TStateName& name) const
 {
     return StateManager_->GetExternalStateManagerOrThrow(name);
 }
 
-IExternalStateJoinerPtr TRuntimeInitContext::GetExternalStateJoinerOrThrow(const std::string& name) const
+IExternalStateJoinerPtr TRuntimeInitContext::GetExternalStateJoinerOrThrow(const TStateName& name) const
 {
     return StateManager_->GetExternalStateJoinerOrThrow(name);
 }

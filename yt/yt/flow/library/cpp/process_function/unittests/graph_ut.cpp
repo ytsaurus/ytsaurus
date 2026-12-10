@@ -754,7 +754,7 @@ public:
 
 private:
     TJoinedStateKeyClient<TSimpleExternalState> Status_;
-    std::string StateName_;
+    TStateName StateName_;
 
     static TKey GetOfferKey(const TInputMessageConstPtr& message)
     {
@@ -2969,7 +2969,7 @@ TComputationSpecPtr MakeManualJoinComputation(TStringBuf host)
         joiner->AutoPreload = false;
         joiner->JoinOn->KeySchemaOverride = MakeOfferKeySchema();
         joiner->Parameters = ConvertTo<IMapNodePtr>(NYson::TYsonStringBuf("{path=\"//statuses\";}"));
-        computation->ExternalStateJoiners[Format("/functions/%v/status", nodeId)] = joiner;
+        computation->ExternalStateJoiners[TStateName(Format("/functions/%v/status", nodeId))] = joiner;
     }
 
     return computation;

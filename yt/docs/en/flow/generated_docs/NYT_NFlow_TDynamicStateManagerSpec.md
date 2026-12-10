@@ -11,7 +11,7 @@ Source: [yt/yt/flow/library/cpp/common/spec.h]({{source-root}}/yt/yt/flow/librar
 || `table_request` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicTableRequestSpec](./all_yson_structs#NYT_NFlow_TDynamicTableRequestSpec)`>`
 **Default value**: `{}`
  ||
-|| `format_overrides` | **Type**: `THashMap<std::string, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateFormatSpec](./all_yson_structs#NYT_NFlow_TDynamicStateFormatSpec)`>>`
+|| `format_overrides` | **Type**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicStateFormatSpec](./all_yson_structs#NYT_NFlow_TDynamicStateFormatSpec)`>>`
 **Default value**: `{}`
  ||
 |#

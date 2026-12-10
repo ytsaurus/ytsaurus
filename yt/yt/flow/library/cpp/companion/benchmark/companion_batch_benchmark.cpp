@@ -192,7 +192,7 @@ void RunAddJoinedExternalStates(benchmark::State& state, bool withOverride)
         provider->States[key] = New<NFlow::TStateHolder<TSimpleExternalState>>();
     }
 
-    THashMap<std::string, ICompanionStateAdapterPtr> joiners;
+    THashMap<TStateName, ICompanionStateAdapterPtr> joiners;
     joiners.emplace("/joined", adapter);
 
     for (auto _ : state) {

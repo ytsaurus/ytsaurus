@@ -121,7 +121,7 @@ public:
     //! |stateName| is the name the state is declared under in the spec.
     //! Null (the default) means the manager cannot serve companion
     //! computations; using it on one is a spec-validation error.
-    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName);
+    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(TStateName stateName);
 
     struct TFilter
     {
@@ -247,7 +247,7 @@ public:
     //! |stateName| is the name the state is declared under in the spec.
     //! Null (the default) means the joiner cannot serve companion
     //! computations; using it on one is a spec-validation error.
-    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName);
+    virtual ICompanionStateAdapterPtr CreateCompanionAdapter(TStateName stateName);
 
     struct TFilter
     {

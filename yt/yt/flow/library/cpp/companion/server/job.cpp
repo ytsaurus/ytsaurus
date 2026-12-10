@@ -67,14 +67,14 @@ TStreamSpecsPtr TStreamSpecCache::Resolve(
 
 namespace {
 
-THashSet<std::string> ExtractInternalStateNames(const TComputationSpecPtr& spec)
+THashSet<TStateName> ExtractInternalStateNames(const TComputationSpecPtr& spec)
 {
-    THashSet<std::string> result;
+    THashSet<TStateName> result;
     if (!spec->Parameters) {
         return result;
     }
     if (auto child = spec->Parameters->FindChild("internal_states")) {
-        for (const auto& name : ConvertTo<std::vector<std::string>>(child)) {
+        for (const auto& name : ConvertTo<std::vector<TStateName>>(child)) {
             result.insert(name);
         }
     }
@@ -82,9 +82,9 @@ THashSet<std::string> ExtractInternalStateNames(const TComputationSpecPtr& spec)
 }
 
 template <typename TSpecMap>
-THashSet<std::string> ExtractKeys(const TSpecMap& specMap)
+THashSet<TStateName> ExtractKeys(const TSpecMap& specMap)
 {
-    THashSet<std::string> result;
+    THashSet<TStateName> result;
     for (const auto& [name, spec] : specMap) {
         result.insert(name);
     }
@@ -140,12 +140,12 @@ TJob::TJob(
 
     if (Counters_) {
         auto addSummaries = [&] (
-            const THashSet<std::string>& names,
+            const THashSet<TStateName>& names,
             TStringBuf direction,
             TStringBuf stateType,
             TStateMetricsMap* summaries) {
             for (const auto& name : names) {
-                summaries->emplace(name, Counters_->GetStateMetrics(direction, stateType, name));
+                summaries->emplace(name.Underlying(), Counters_->GetStateMetrics(direction, stateType, name));
             }
         };
         addSummaries(InternalStateNames_, "request", "internal", &RequestInternalStateMetrics_);
@@ -191,17 +191,17 @@ const TComputationCountersPtr& TJob::GetCounters() const
     return Counters_;
 }
 
-const THashSet<std::string>& TJob::GetInternalStateNames() const
+const THashSet<TStateName>& TJob::GetInternalStateNames() const
 {
     return InternalStateNames_;
 }
 
-const THashSet<std::string>& TJob::GetExternalStateNames() const
+const THashSet<TStateName>& TJob::GetExternalStateNames() const
 {
     return ExternalStateNames_;
 }
 
-const THashSet<std::string>& TJob::GetJoinedStateNames() const
+const THashSet<TStateName>& TJob::GetJoinedStateNames() const
 {
     return JoinedStateNames_;
 }
@@ -273,7 +273,7 @@ bool TJob::EnsureInitialized()
         "process function graphs are not supported in companions",
         ComputationId_);
 
-    THashMap<std::string, TCompanionExternalStateJoinerConfig> joinedStateConfigs;
+    THashMap<TStateName, TCompanionExternalStateJoinerConfig> joinedStateConfigs;
     for (const auto& [name, joinerSpec] : Spec_->ExternalStateJoiners) {
         const auto& joinOn = joinerSpec->JoinOn;
         joinedStateConfigs.emplace(name, TCompanionExternalStateJoinerConfig{
@@ -306,7 +306,7 @@ bool TJob::EnsureInitialized()
         RuntimeContext_->GetParametersNode(),
         RuntimeContext_->GetParametersObject(),
         std::move(*resources),
-        /*prefix*/ std::string(),
+        /*prefix*/ TStateName(),
         Profiler_,
         ServerContext_,
         ComputationId_,

@@ -176,7 +176,7 @@ public:
     void ValidateTimestampFilter() const final;
     TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive) final;
 
-    ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName) final;
+    ICompanionStateAdapterPtr CreateCompanionAdapter(TStateName stateName) final;
 
 private:
     class TCompanionAdapter;
@@ -258,7 +258,7 @@ public:
     void ValidateTimestampFilter() const final;
     TFuture<TListResult> List(TFilter filter, i64 limit, std::optional<TKey> offsetExclusive) final;
 
-    ICompanionStateAdapterPtr CreateCompanionAdapter(std::string stateName) final;
+    ICompanionStateAdapterPtr CreateCompanionAdapter(TStateName stateName) final;
 
 private:
     class TCompanionAdapter;

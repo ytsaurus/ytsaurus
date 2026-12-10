@@ -28,7 +28,7 @@ DEFINE_ENUM(EStateFormat,
 //! known once states are loaded, so consult #Describe at the point of use.
 struct TCompanionStateDescriptor
 {
-    std::string StateName;
+    TStateName StateName;
     EStateFormat Format = EStateFormat::SimpleRow;
     //! The state row schema; set for #EStateFormat::SimpleRow.
     NTableClient::TTableSchemaPtr Schema;

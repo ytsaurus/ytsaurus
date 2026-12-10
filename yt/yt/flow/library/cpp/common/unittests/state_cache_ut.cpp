@@ -235,23 +235,23 @@ TEST(TStateCacheKeyWeightTest, EmptyKeyHasOnlyJobIdAndName)
     auto cache = MakeTestableCache(1 << 20);
 
     const auto jobId = TJobId(TGuid::Create());
-    const std::string name = "stateName";
-    const TStateCacheKey key{jobId, std::nullopt, name};
+    constexpr char Name[] = "stateName";
+    const TStateCacheKey key{jobId, std::nullopt, Name};
 
-    EXPECT_EQ(cache->GetKeyWeight(key), static_cast<i64>(sizeof(TJobId) + name.size()));
+    EXPECT_EQ(cache->GetKeyWeight(key), static_cast<i64>(sizeof(TJobId) + sizeof(Name) - 1));
 }
 
 TEST(TStateCacheKeyTest, IndependentNamespacesHaveContentIdentity)
 {
     const TJobId jobId(TGuid::Create());
-    const std::string name(200, 'x');
+    const TStateName name(std::string(200, 'x'));
     const TStateCacheKey first(jobId, MakeKey(ui64{1}), name);
     const TStateCacheKey second(jobId, MakeKey(ui64{1}), name);
     EXPECT_NE(first.Namespace, second.Namespace);
     EXPECT_EQ(first, second);
     EXPECT_EQ(THash<TStateCacheKey>()(first), THash<TStateCacheKey>()(second));
     EXPECT_NE(first, (TStateCacheKey{jobId, std::nullopt, name}));
-    EXPECT_NE(first, (TStateCacheKey{jobId, first.Key, name + "y"}));
+    EXPECT_NE(first, (TStateCacheKey{jobId, first.Key, TStateName(Format("%vy", name))}));
     EXPECT_NE(first, (TStateCacheKey{TJobId(TGuid::Create()), first.Key, name}));
 }
 
@@ -288,7 +288,7 @@ TEST(TStateCacheKeyTest, PreservesTupleHashAndShardAssignment)
     for (int index = 0; index < 64; ++index) {
         const TJobId jobId(TGuid(/*part0*/ 0, /*part1*/ 0, /*part2*/ 0, index));
         const std::string name(index, 'x');
-        const auto cacheNamespace = New<TStateCacheNamespace>(jobId, name);
+        const auto cacheNamespace = New<TStateCacheNamespace>(jobId, TStateName(name));
         for (const auto& key : {std::optional<TKey>(), std::optional(MakeKey(static_cast<ui64>(index))), std::optional(MakeKey(name))}) {
             EXPECT_EQ(THash<TStateCacheKey>()(TStateCacheKey(cacheNamespace, key)), THash<TOldKey>()(TOldKey(jobId, key, name)));
         }
@@ -300,7 +300,7 @@ TEST(TStateCacheKeyTest, RecreatedJobWrappersAddressRetainedEntries)
     for (i64 hotCapacity : {0_MB, 1_MB}) {
         auto cache = MakeTestableCache(hotCapacity, 1_MB);
         const TJobId jobId(TGuid::Create());
-        const std::string name(200, 'x');
+        const TStateName name(std::string(200, 'x'));
         const auto key = MakeKey(ui64{1});
         auto value = New<TFixedWeightValue>(100);
         auto job = cache->WithJob(jobId, NProfiling::TProfiler{});
@@ -310,7 +310,8 @@ TEST(TStateCacheKeyTest, RecreatedJobWrappersAddressRetainedEntries)
         job.Reset();
 
         auto recreated = cache->WithJob(jobId, NProfiling::TProfiler{});
-        EXPECT_FALSE(recreated->WithName(name + "y")->Extract(key));
+        const TStateName otherName(Format("%vy", name));
+        EXPECT_FALSE(recreated->WithName(otherName)->Extract(key));
         EXPECT_FALSE(cache->WithJob(TJobId(TGuid::Create()), NProfiling::TProfiler{})->WithName(name)->Extract(key));
         EXPECT_EQ(recreated->WithName(name)->Extract(key), value);
         recreated->Insert({std::nullopt, name}, value);
@@ -323,7 +324,7 @@ TEST(TStateCacheKeyWeightTest, LargeKeyContributesToWeight)
     auto cache = MakeTestableCache(1 << 20);
 
     const auto jobId = TJobId(TGuid::Create());
-    const std::string name = "n";
+    const TStateName name = "n";
     const std::string smallStr = "x";
     const std::string largeStr(1024, 'z');
 
@@ -344,7 +345,7 @@ TEST(TStateCacheKeyWeightTest, LargeKeysCauseEarlierEviction)
     auto cache = MakeTestableCache(/*uncompressed*/ 4096);
 
     const auto jobId = TJobId(TGuid::Create());
-    const std::string name = "tbl";
+    const TStateName name = "tbl";
     const i64 valueWeight = 1;
 
     // Insert many entries with sizable string keys; each key alone consumes hundreds of bytes,

@@ -126,7 +126,7 @@ void AddPartitionIdToJobInfo(TJobInfoPtr jobInfo, const std::optional<TPartition
 template <typename TMutableStatesPtr, typename TStatePayload>
 void AddStatesToRequest(
     TMutableStatesPtr mutableStates,
-    const THashMap<std::string, TStateHolder<TStatePayload>>& states,
+    const THashMap<TStateName, TStateHolder<TStatePayload>>& states,
     std::vector<TSharedRef>* attachments)
 {
     for (const auto& [stateName, state] : states) {

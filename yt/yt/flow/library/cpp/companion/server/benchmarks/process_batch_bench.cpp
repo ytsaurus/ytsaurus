@@ -69,10 +69,10 @@ public:
         External_.resize(parameters->StateCount);
         Joined_.resize(parameters->StateCount);
         for (int index = 0; index < parameters->StateCount; ++index) {
-            auto name = Format("state_%v", index);
+            const TStateName name(Format("state_%v", index));
             context->InitClient(Internal_[index], name);
             context->InitExternalStateClient(External_[index], name);
-            context->InitExternalStateClient(Joined_[index], Format("joined_%v", index));
+            context->InitExternalStateClient(Joined_[index], TStateName(Format("joined_%v", index)));
         }
     }
 
@@ -180,12 +180,12 @@ void BM_ProcessBatch(benchmark::State& state)
     parameters->PayloadSize = payloadSize;
     parameters->EmitMessages = emitMessages;
     spec->ProcessingFunctionParameters = ConvertTo<IMapNodePtr>(parameters);
-    std::vector<std::string> internalNames;
+    std::vector<TStateName> internalNames;
     for (int index = 0; index < stateCount; ++index) {
-        auto name = Format("state_%v", index);
+        TStateName name(Format("state_%v", index));
         internalNames.push_back(name);
         spec->ExternalStateManagers[name] = New<TExternalStateManagerSpec>();
-        spec->ExternalStateJoiners[Format("joined_%v", index)] = New<TExternalStateJoinerSpec>();
+        spec->ExternalStateJoiners[TStateName(Format("joined_%v", index))] = New<TExternalStateJoinerSpec>();
     }
     spec->Parameters = BuildYsonNodeFluently()
         .BeginMap()

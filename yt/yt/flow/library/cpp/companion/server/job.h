@@ -87,11 +87,11 @@ public:
 
     //! Internal state names come from the transform shim parameters
     //! (|internal_states| inside the computation's parameters map).
-    const THashSet<std::string>& GetInternalStateNames() const;
+    const THashSet<TStateName>& GetInternalStateNames() const;
     //! Keys of |external_state_managers| from the static spec.
-    const THashSet<std::string>& GetExternalStateNames() const;
+    const THashSet<TStateName>& GetExternalStateNames() const;
     //! Keys of |external_state_joiners| from the static spec.
-    const THashSet<std::string>& GetJoinedStateNames() const;
+    const THashSet<TStateName>& GetJoinedStateNames() const;
 
     void ProfileRequestStates(const NProto::NCompanion::TReqProcessBatch& request) const;
     void ProfileResponseStates(const NProto::NCompanion::TResponseData& response) const;
@@ -124,11 +124,12 @@ private:
     std::vector<NCompanion::TCompanionResourceInstanceReference> CompanionResources_;
     std::optional<TPartitionId> PartitionId_;
 
-    THashSet<std::string> InternalStateNames_;
-    THashSet<std::string> ExternalStateNames_;
-    THashSet<std::string> JoinedStateNames_;
+    THashSet<TStateName> InternalStateNames_;
+    THashSet<TStateName> ExternalStateNames_;
+    THashSet<TStateName> JoinedStateNames_;
 
-    using TStateMetricsMap = THashMap<std::string, TStateMetrics>;
+    // The declaration sets above own the names used for wire lookups.
+    using TStateMetricsMap = THashMap<std::string_view, TStateMetrics>;
     TStateMetricsMap RequestInternalStateMetrics_;
     TStateMetricsMap RequestExternalStateMetrics_;
     TStateMetricsMap RequestJoinedStateMetrics_;

@@ -8,7 +8,7 @@
 || `computation_id` | **Тип**: [NYT::NFlow::TComputationId](./all_yson_structs#NYT_NFlow_TComputationId)
 **Обязательный параметр**
 `Computation`, чей внутренний стейт читается этим joiner'ом. ||
-|| `state_name` | **Тип**: `std::string`
+|| `state_name` | **Тип**: [NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)
 **Обязательный параметр**
 Имя стейт-клиента целевого `Computation`'а — тот префикс, который он передал в `InitClient` (начинается с `/`). ||
 || `join_on` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TStateJoinSpec](./all_yson_structs#NYT_NFlow_TStateJoinSpec)`>`

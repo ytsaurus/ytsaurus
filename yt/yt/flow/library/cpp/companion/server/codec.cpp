@@ -18,11 +18,11 @@ using NYT::ToProto;
 namespace {
 
 template <typename TStatePayload, typename TProtoStates>
-THashMap<std::string, NCompanion::TStateHolder<TStatePayload>> ParseStates(
+THashMap<TStateName, NCompanion::TStateHolder<TStatePayload>> ParseStates(
     const TProtoStates& protoStates,
     const std::vector<TSharedRef>& attachments)
 {
-    THashMap<std::string, NCompanion::TStateHolder<TStatePayload>> states;
+    THashMap<TStateName, NCompanion::TStateHolder<TStatePayload>> states;
     for (const auto& protoState : protoStates) {
         auto holder = NCompanion::ParseStateHolder<TStatePayload>(
             protoState,

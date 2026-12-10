@@ -2468,9 +2468,9 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-std::vector<std::string> GetSweptJoinerNames(const TKeyVisitorStreamSpec& streamSpec)
+std::vector<TStateName> GetSweptJoinerNames(const TKeyVisitorStreamSpec& streamSpec)
 {
-    std::vector<std::string> names;
+    std::vector<TStateName> names;
     for (const auto* list : {&streamSpec.ExternalNames, &streamSpec.WeakExternalNames}) {
         if (*list) {
             names.insert(names.end(), (*list)->begin(), (*list)->end());
@@ -2485,14 +2485,14 @@ std::vector<std::string> GetSweptJoinerNames(const TKeyVisitorStreamSpec& stream
 
 ////////////////////////////////////////////////////////////////////////////////
 
-THashMap<std::string, THashSet<TKey>> TUniversalComputationBase::CollectVisitorDrivenJoinerKeys(
+THashMap<TStateName, THashSet<TKey>> TUniversalComputationBase::CollectVisitorDrivenJoinerKeys(
     const IInputContextPtr& inputContext) const
 {
     if (inputContext->GetVisits().empty()) {
         return {};
     }
     const auto& joiners = StateManager_->GetExternalStateJoiners();
-    THashMap<TStreamId, std::vector<std::string>> boundJoinersByStream;
+    THashMap<TStreamId, std::vector<TStateName>> boundJoinersByStream;
     for (const auto& [streamId, streamSpec] : GetSpec()->KeyVisitorStreams) {
         for (const auto& name : GetSweptJoinerNames(*streamSpec)) {
             auto it = joiners.find(name);
@@ -2504,7 +2504,7 @@ THashMap<std::string, THashSet<TKey>> TUniversalComputationBase::CollectVisitorD
     if (boundJoinersByStream.empty()) {
         return {};
     }
-    THashMap<std::string, THashSet<TKey>> result;
+    THashMap<TStateName, THashSet<TKey>> result;
     for (const auto& visit : inputContext->GetVisits()) {
         auto it = boundJoinersByStream.find(visit->StreamId);
         if (it == boundJoinersByStream.end()) {
@@ -2533,7 +2533,7 @@ bool TUniversalComputationBase::ComputeHasVisitorDrivenJoiners() const
 
 void ValidateKeyVisitorJoinerBindings(const TComputationSpec& spec)
 {
-    THashMap<std::string, TStreamId> bindingStream;
+    THashMap<TStateName, TStreamId> bindingStream;
     for (const auto& [streamId, streamSpec] : spec.KeyVisitorStreams) {
         for (const auto& name : GetSweptJoinerNames(*streamSpec)) {
             auto it = spec.ExternalStateJoiners.find(name);

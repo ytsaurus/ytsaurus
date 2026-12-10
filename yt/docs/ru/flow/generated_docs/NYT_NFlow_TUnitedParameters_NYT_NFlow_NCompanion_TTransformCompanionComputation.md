@@ -11,7 +11,7 @@
 || `processing_mode` | **Тип**: [NYT::NFlow::EProcessingMode](./all_yson_structs#NYT_NFlow_EProcessingMode)
 **Значение по умолчанию**: `exactly_once`
  ||
-|| `internal_states` | **Тип**: `std::optional<THashSet<std::string>>`
+|| `internal_states` | **Тип**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
  ||
 |#
 

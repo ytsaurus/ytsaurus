@@ -382,6 +382,8 @@ This file contains descriptions of all specs and configs used for {{product-name
 
 {% include [_](./NYT_NFlow_TStateJoinerSpec.md) %}
 
+{% include [_](./NYT_NFlow_TStateName.md) %}
+
 {% include [_](./NYT_NFlow_TStaticTableKeyVisitorJoinerSpec.md) %}
 
 {% include [_](./NYT_NFlow_TStreamId.md) %}
