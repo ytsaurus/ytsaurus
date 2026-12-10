@@ -19,7 +19,7 @@ public:
     TQueryRegistry(IInvokerPtr invoker, DB::ContextPtr context, TQueryRegistryConfigPtr config);
     ~TQueryRegistry();
 
-    void Register(TQueryContextPtr queryContext);
+    bool TryRegister(TQueryContextPtr queryContext);
     void Unregister(TQueryContextPtr queryContext);
 
     void AccountPhaseCounter(TQueryContextPtr queryContext, EQueryPhase fromPhase, EQueryPhase toPhase);
