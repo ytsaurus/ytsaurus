@@ -100,14 +100,9 @@ TReplicationCardPtr GetSyncReplicationCard(
     const auto& replicationCardCache = connection->GetReplicationCardCache();
 
     TReplicationCardPtr replicationCard;
-    auto fetchOptions = TReplicationCardFetchOptions{
-        .IncludeCoordinators = true,
-        .IncludeProgress = true,
-        .IncludeHistory = true,
-    };
     auto key = TReplicationCardCacheKey{
         .CardId = replicationCardId,
-        .FetchOptions = fetchOptions,
+        .FetchOptions = FetchOptionsWithProgress,
     };
 
     auto coordinatorEra = InvalidReplicationEra;
