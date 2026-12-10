@@ -20,10 +20,12 @@
 #include <Planner/PlannerContext.h>
 
 #include <Processors/Transforms/ExpressionTransform.h>
-#include <Processors/ResizeProcessor.h>
-#include <Processors/ISink.h>
-#include <Processors/ConcatProcessor.h>
+
 #include <Processors/Sources/RemoteSource.h>
+
+#include <Processors/ConcatProcessor.h>
+#include <Processors/ISink.h>
+#include <Processors/ResizeProcessor.h>
 
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>

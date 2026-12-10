@@ -36,8 +36,8 @@
 #include <Storages/StorageDictionary.h>
 
 #include <Parsers/ASTCreateQuery.h>
-#include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
+#include <Parsers/ParserCreateQuery.h>
 
 #include <DBPoco/Util/XMLConfiguration.h>
 

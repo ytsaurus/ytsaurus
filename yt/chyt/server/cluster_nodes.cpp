@@ -1,6 +1,7 @@
 #include "cluster_nodes.h"
 
 #include <Common/Exception.h>
+
 #include <Core/Settings.h>
 
 namespace DB::Setting {
