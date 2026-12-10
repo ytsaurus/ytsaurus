@@ -1,6 +1,7 @@
 package bus
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -104,6 +105,64 @@ func generateSelfSignedRSA() ([]byte, []byte, error) {
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER})
 	return certPEM, keyPEM, nil
+}
+
+type packetWriteRecorder struct {
+	bytes.Buffer
+	sizes []int
+}
+
+func (w *packetWriteRecorder) Write(data []byte) (int, error) {
+	w.sizes = append(w.sizes, len(data))
+	return w.Buffer.Write(data)
+}
+
+func TestPacketWrites(t *testing.T) {
+	id := guid.New()
+	message := func(parts ...[]byte) busMsg {
+		return newMessagePacket(id, parts, packetFlagsRequestAcknowledgement, true)
+	}
+	twoPartHeader := fixHeaderSize + 2*12 + 8
+	small := []byte("rpc header")
+	atLimit := make([]byte, writeChunkSize-twoPartHeader-len(small))
+	aboveLimit := append(bytes.Clone(atLimit), 1)
+	attachment := bytes.Repeat([]byte{0xa5}, 2*writeChunkSize)
+
+	for _, tc := range []struct {
+		name   string
+		msg    busMsg
+		writes []int
+	}{
+		{"ack", newAckPacket(id), []int{fixHeaderSize}},
+		{"ssl ack", newSSLAckPacket(id), []int{fixHeaderSize}},
+		{"empty message", message(), []int{fixHeaderSize + 8}},
+		{"empty and null parts", message(nil, []byte{}, small), []int{fixHeaderSize + 3*12 + 8 + len(small)}},
+		{"at limit", message(small, atLimit), []int{writeChunkSize}},
+		{"above limit", message(small, aboveLimit), []int{twoPartHeader + len(small), len(aboveLimit)}},
+		{"large first part", message(attachment, small), []int{twoPartHeader, len(attachment), len(small)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixed := make([]byte, fixHeaderSize)
+			tc.msg.fixHeader.encode(fixed)
+			var want bytes.Buffer
+			want.Write(fixed)
+			if tc.msg.fixHeader.isVariablePacket() {
+				variable := make([]byte, tc.msg.varHeader.dataSize())
+				tc.msg.varHeader.encode(variable)
+				want.Write(variable)
+			}
+			for _, part := range tc.msg.parts {
+				want.Write(part)
+			}
+
+			var w packetWriteRecorder
+			n, err := tc.msg.writeTo(&w)
+			require.NoError(t, err)
+			require.Equal(t, want.Len(), n)
+			require.Equal(t, want.Bytes(), w.Bytes())
+			require.Equal(t, tc.writes, w.sizes)
+		})
+	}
 }
 
 func TestBusPingPong(t *testing.T) {

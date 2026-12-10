@@ -90,8 +90,7 @@ func (p *fixedHeader) isVariablePacket() bool {
 	return p.typ == packetMessage || p.partCount > 0
 }
 
-func (p *fixedHeader) data(computeCRC bool) []byte {
-	res := make([]byte, fixHeaderSize)
+func (p *fixedHeader) encode(res []byte) {
 	binary.LittleEndian.PutUint32(res[0:4], p.signature)
 	binary.LittleEndian.PutUint16(res[4:6], uint16(p.typ))
 	binary.LittleEndian.PutUint16(res[6:8], uint16(p.flags))
@@ -104,11 +103,7 @@ func (p *fixedHeader) data(computeCRC bool) []byte {
 
 	binary.LittleEndian.PutUint32(res[24:28], p.partCount)
 
-	if computeCRC {
-		binary.LittleEndian.PutUint64(res[28:36], crc64.Checksum(res[0:28]))
-	}
-
-	return res
+	binary.LittleEndian.PutUint64(res[28:36], crc64.Checksum(res[0:28]))
 }
 
 type variableHeader struct {
@@ -121,8 +116,7 @@ func (p *variableHeader) dataSize() int {
 	return (8+4)*len(p.sizes) + 8
 }
 
-func (p *variableHeader) data(computeCRC bool) []byte {
-	res := make([]byte, p.dataSize())
+func (p *variableHeader) encode(res []byte) {
 	c := 0
 	for _, p := range p.sizes {
 		binary.LittleEndian.PutUint32(res[c:c+4], p)
@@ -134,10 +128,7 @@ func (p *variableHeader) data(computeCRC bool) []byte {
 		c = c + 8
 	}
 
-	if computeCRC {
-		binary.LittleEndian.PutUint64(res[c:c+8], crc64.Checksum(res[:c]))
-	}
-	return res
+	binary.LittleEndian.PutUint64(res[c:c+8], crc64.Checksum(res[:c]))
 }
 
 type busMsg struct {
@@ -215,30 +206,42 @@ func newSSLAckPacket(id guid.GUID) busMsg {
 }
 
 func (p *busMsg) writeTo(w io.Writer) (int, error) {
-	n := 0
-
-	l, err := w.Write(p.fixHeader.data(true))
-	if err != nil {
-		return n + l, err
-	}
-	n += l
-
+	headerSize := fixHeaderSize
 	if p.fixHeader.isVariablePacket() {
-		l, err = w.Write(p.varHeader.data(true))
-		if err != nil {
-			return n + l, err
-		}
-		n += l
-
-		for _, p := range p.parts {
-			l, err := w.Write(p)
-			if err != nil {
-				return n + l, err
-			}
-			n += l
-		}
+		headerSize += p.varHeader.dataSize()
 	}
 
+	// Coalesce the headers and leading parts up to one write chunk. Stream
+	// the remaining parts directly so large attachments don't need a copy.
+	size := headerSize
+	buffered := 0
+	for _, part := range p.parts {
+		if len(part) > writeChunkSize-size {
+			break
+		}
+		size += len(part)
+		buffered++
+	}
+	buf := make([]byte, headerSize, size)
+	p.fixHeader.encode(buf[:fixHeaderSize])
+	if headerSize > fixHeaderSize {
+		p.varHeader.encode(buf[fixHeaderSize:])
+	}
+	for _, part := range p.parts[:buffered] {
+		buf = append(buf, part...)
+	}
+
+	n, err := w.Write(buf)
+	if err != nil {
+		return n, err
+	}
+	for _, part := range p.parts[buffered:] {
+		l, err := w.Write(part)
+		n += l
+		if err != nil {
+			return n, err
+		}
+	}
 	return n, nil
 }
 
@@ -323,7 +326,7 @@ func (c *Bus) Send(packetID guid.GUID, packetData [][]byte, opts *busSendOptions
 	}
 
 	c.logger.Trace("Packet sent",
-		log.String("id", packet.fixHeader.packetID.String()),
+		log.Stringer("id", packet.fixHeader.packetID),
 		log.Any("bytes", l))
 
 	return nil
@@ -338,7 +341,7 @@ func (c *Bus) sendAck(packetID guid.GUID) error {
 	}
 
 	c.logger.Trace("Ack sent",
-		log.String("id", packetID.String()),
+		log.Stringer("id", packetID),
 		log.Any("bytes", l))
 
 	return nil
@@ -418,7 +421,7 @@ func (c *Bus) Receive() (busMsg, error) {
 	}
 
 	c.logger.Trace("Packet received",
-		log.String("id", packet.fixHeader.packetID.String()),
+		log.Stringer("id", packet.fixHeader.packetID),
 		log.Any("type", packet.fixHeader.typ),
 		log.Int16("flags", int16(packet.fixHeader.flags)))
 
