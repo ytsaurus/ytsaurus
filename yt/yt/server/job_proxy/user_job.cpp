@@ -238,7 +238,11 @@ public:
         , AuxQueue_(New<TActionQueue>("JobAux"))
         , ReadStderrInvoker_(CreateSerializedInvoker(PipeIOPool_->GetInvoker(), "user_job"))
         , TmpfsManager_(New<TTmpfsManager>(Config_->TmpfsManager))
-        , MemoryTracker_(New<TMemoryTracker>(Config_->MemoryTracker, UserJobEnvironment_, TmpfsManager_))
+        , MemoryTracker_(New<TMemoryTracker>(
+            Config_->MemoryTracker,
+            UserJobEnvironment_,
+            TmpfsManager_,
+            UserJobSpec_.enable_tmpfs_reservation_overcommit()))
         , TraceEventProcessor_(New<TJobTraceEventProcessor>(
             Config_->JobTraceEventProcessor,
             Host_->GetClient()->GetNativeConnection(),
@@ -330,7 +334,7 @@ public:
         Prepare();
 
         bool expected = false;
-        if (Prepared_.compare_exchange_strong(expected, true)) {
+        if (!JobErrorPromise_.IsSet() && Prepared_.compare_exchange_strong(expected, true)) {
             ProcessFinished_ = SpawnUserProcess();
             YT_TLOG_INFO("Job process started");
 
@@ -373,6 +377,10 @@ public:
                 .ThrowOnError();
         } else {
             JobErrorPromise_.TrySet(TError("Job aborted"));
+            if (ShouldAccountTmpfsDuringPreparation()) {
+                WaitFor(MemoryWatchdogExecutor_->Stop())
+                    .ThrowOnError();
+            }
         }
 
         auto jobResultError = JobErrorPromise_.TryGet();
@@ -476,8 +484,17 @@ public:
     {
         YT_TLOG_INFO("Started preparing artifacts");
 
+        if (ShouldAccountTmpfsDuringPreparation()) {
+            // Artifact copies can grow tmpfs before the user process exists.
+            MemoryWatchdogExecutor_->Start();
+        }
+
         // Prepare user artifacts.
         for (const auto& file : UserJobSpec_.files()) {
+            if (JobErrorPromise_.IsSet()) {
+                break;
+            }
+
             if (!file.bypass_artifact_cache() && !file.copy_file()) {
                 continue;
             }
@@ -487,12 +504,21 @@ public:
                 file.executable() ? ExecutableArtifactPermissions : DefaultArtifactPermissions);
         }
 
+        if (ShouldAccountTmpfsDuringPreparation()) {
+            // Sample end-of-preparation tmpfs usage so fast copies cannot miss
+            // the peak or evade memory checks before user code runs.
+            auto executedEvent = MemoryWatchdogExecutor_->GetExecutedEvent();
+            MemoryWatchdogExecutor_->ScheduleOutOfBand();
+            WaitFor(executedEvent)
+                .ThrowOnError();
+        }
+
         // We need to give read access to sandbox directory to yt_node/yt_job_proxy effective user (usually yt:yt)
         // and to job user (e.g. yt_slot_N). Since they can have different groups, we fallback to giving read
         // access to everyone.
         // job proxy requires read access e.g. for getting tmpfs size.
         // Write access is for job user only, who becomes an owner.
-        if (UserId_) {
+        if (UserId_ && !JobErrorPromise_.IsSet()) {
             auto sandboxPath = CombinePaths(
                 Host_->GetPreparationPath(),
                 GetSandboxRelPath(ESandboxKind::User));
@@ -1870,7 +1896,10 @@ private:
         ExecutorInfo_ = WaitFor(ExecutorPreparedPromise_.ToFuture())
             .ValueOrThrow();
 
-        MemoryWatchdogExecutor_->Start();
+        if (!ShouldAccountTmpfsDuringPreparation()) {
+            MemoryWatchdogExecutor_->Start();
+        }
+
         ThrashingDetector_->Start();
 
         if (!JobErrorPromise_.IsSet()) {
@@ -1977,6 +2006,10 @@ private:
         }
 
         Host_->SetUserJobMemoryUsage(memoryUsage);
+
+        if (!Prepared_) {
+            return;
+        }
 
         if (UserJobSpec_.has_memory_reserve() && Config_->OomScoreAdjOnExceededMemoryReserve.has_value()) {
             int targetOomScore = memoryUsage > UserJobSpec_.memory_reserve() ? *Config_->OomScoreAdjOnExceededMemoryReserve : 0;
@@ -2116,6 +2149,11 @@ private:
             case NScheduler::EEnablePorto::Isolate: return NContainers::EEnablePorto::Isolate;
             default:                                YT_ABORT();
         }
+    }
+
+    bool ShouldAccountTmpfsDuringPreparation() const
+    {
+        return UserJobSpec_.enable_tmpfs_reservation_overcommit() && TmpfsManager_->HasTmpfsVolumes();
     }
 
     bool HasInput() const override

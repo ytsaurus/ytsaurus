@@ -1322,7 +1322,10 @@ void TJob::SetResourceUsage(const NClusterNode::TJobResources& newUsage)
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-    if (JobPhase_.load() == EJobPhase::Running) {
+    auto phase = JobPhase_.load();
+    bool accountTmpfsDuringPreparation = UserJobSpec_ && UserJobSpec_->enable_tmpfs_reservation_overcommit() &&
+        (phase == EJobPhase::PreparingArtifacts || phase == EJobPhase::PreparingJob);
+    if (phase == EJobPhase::Running || accountTmpfsDuringPreparation) {
         ResourceHolder_->SetBaseResourceUsage(newUsage);
     }
 }
@@ -1505,7 +1508,10 @@ void TJob::SetStatistics(
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-    if (JobPhase_.load() != EJobPhase::Running && JobPhase_.load() != EJobPhase::FinalizingJobProxy) {
+    auto phase = JobPhase_.load();
+    bool accountTmpfsDuringPreparation = UserJobSpec_ && UserJobSpec_->enable_tmpfs_reservation_overcommit() &&
+        (phase == EJobPhase::PreparingArtifacts || phase == EJobPhase::PreparingJob);
+    if (phase != EJobPhase::Running && phase != EJobPhase::FinalizingJobProxy && !accountTmpfsDuringPreparation) {
         // A final result can arrive while cleanup waits for job proxy.
         // Keep its data counters with the statistics enriched before cleanup.
         TotalInputDataStatistics_ = std::move(inputDataStatistics);

@@ -171,6 +171,7 @@ private:
     NConcurrency::TPeriodicExecutorPtr HeartbeatExecutor_;
     TFuture<void> LastHeartbeatFuture_ = OKFuture;
     NConcurrency::TPeriodicExecutorPtr MemoryWatchdogExecutor_;
+    TFuture<void> LastResourceUpdateFuture_ = OKFuture;
 
     TAtomicObject<TFuture<void>> AbortFuture_;
 
@@ -249,7 +250,7 @@ private:
 
     IJobPtr CreateBuiltinJob();
 
-    void UpdateResourceUsage();
+    TFuture<void> UpdateResourceUsage();
 
     void OnSpawned();
     void OnArtifactsPrepared();
