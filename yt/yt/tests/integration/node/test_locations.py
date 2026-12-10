@@ -47,6 +47,45 @@ class TestLocationMisconfigured(YTEnvSetup):
         wait(lambda: check_alerts())
 
 
+class TestDisabledStoreLocationOnStartup(YTEnvSetup):
+    ENABLE_MULTIDAEMON = False
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+    NUM_SCHEDULERS = 0
+
+    @authors("shindo")
+    def test_scan_disables_store_location(self):
+        node = ls("//sys/cluster_nodes")[0]
+        store = self.Env.configs["node"][0]["data_node"]["store_locations"][0]["path"]
+        lock_path = os.path.join(store, "disabled")
+        journal_dir = os.path.join(store, "multiplexed")
+
+        try:
+            with Restarter(self.Env, NODES_SERVICE):
+                journals = builtins.set(os.listdir(journal_dir))
+                assert any(name.endswith(".log") for name in journals)
+                with open(lock_path, "x"):
+                    pass
+
+            def has_scan_alert():
+                alerts = get(f"//sys/cluster_nodes/{node}/@alerts")
+                return any(
+                    alert.get("attributes", {}).get("location_path") == store
+                    and any(
+                        error["message"] == "Empty lock file found"
+                        for error in alert.get("inner_errors", [])
+                    )
+                    for alert in alerts
+                )
+
+            assert builtins.set(os.listdir(journal_dir)) == journals
+            wait(has_scan_alert)
+        finally:
+            with Restarter(self.Env, NODES_SERVICE):
+                if os.path.exists(lock_path):
+                    os.remove(lock_path)
+
+
 class TestDisableCacheLocation(YTEnvSetup):
     NUM_MASTERS = 1
     NUM_NODES = 1
