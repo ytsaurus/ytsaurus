@@ -5,6 +5,8 @@
 
 #include <yt/yt/library/re2/re2.h>
 
+#include <yt/yt/core/ytree/convert.h>
+
 namespace NYT::NTabletNode {
 
 using namespace NYTree;
@@ -241,6 +243,42 @@ TTableSettings TTableSettings::CreateNew()
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TRawTableSettings::DeserializePatches(
+    const NYson::TYsonString& globalPatch,
+    const NYson::TYsonString& experiments)
+{
+    DeserializationErrors.clear();
+    GlobalPatch = New<TTableConfigPatch>();
+    Experiments.clear();
+
+    if (globalPatch) {
+        try {
+            GlobalPatch = ConvertTo<TTableConfigPatchPtr>(ConvertTo<INodePtr>(globalPatch)->AsMap());
+        } catch (const std::exception& ex) {
+            DeserializationErrors.push_back(TError("Error deserializing global table config patch")
+                .With(ex));
+        }
+    }
+
+    if (experiments) {
+        try {
+            auto experimentNodes = ConvertTo<std::map<std::string, INodePtr>>(experiments);
+            for (const auto& [name, node] : experimentNodes) {
+                try {
+                    auto experiment = ConvertTo<TTableConfigExperimentPtr>(node->AsMap());
+                    Experiments.emplace(name, std::move(experiment));
+                } catch (const std::exception& ex) {
+                    DeserializationErrors.push_back(TError("Error deserializing table config experiment %Qv", name)
+                        .With(ex));
+                }
+            }
+        } catch (const std::exception& ex) {
+            DeserializationErrors.push_back(TError("Error deserializing table config experiments")
+                .With(ex));
+        }
+    }
+}
+
 void TRawTableSettings::CreateNewProvidedConfigs()
 {
     Provided.StoreReaderConfig = DefaultMapNodeCtor();
@@ -418,6 +456,10 @@ TTableSettings TRawTableSettings::BuildEffectiveSettings(
     std::vector<TError>* errors,
     std::vector<std::string>* unappliedExperimentNames) const
 {
+    if (errors) {
+        errors->insert(errors->end(), DeserializationErrors.begin(), DeserializationErrors.end());
+    }
+
     TTableSettings initialSettings{
         .StoreReaderConfig = DeserializeIOConfig<TTabletStoreReaderConfig>(
             "store reader",
