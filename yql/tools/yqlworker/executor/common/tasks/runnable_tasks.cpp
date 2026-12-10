@@ -1639,6 +1639,11 @@ private:
 
     TTaskResultChanges::TMask FillErrorsWithFinal(NProto::TTaskResult* taskResultDelta) {
         if (!Program) {
+            // Initialization can record issues directly on the task before a program exists.
+            if (TaskResult->ErrorsSize() || TaskResult->IssuesSize()) {
+                TTaskResultChanges::Copy(taskResultDelta, *TaskResult, TTaskResultChanges::ERRORS);
+                return TTaskResultChanges::ERRORS;
+            }
             return 0;
         }
         Program->GetPrimary()->FinalizeIssues();
