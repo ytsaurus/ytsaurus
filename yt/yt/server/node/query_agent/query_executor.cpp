@@ -828,9 +828,8 @@ private:
                 auto queryEngineConfig = singletonsConfig
                     ? singletonsConfig->GetSingletonConfig<TQueryEngineDynamicConfig>()
                     : nullptr;
-                bool allowHeavyRangeInferenceInJoins = queryEngineConfig
-                    ? queryEngineConfig->AllowHeavyRangeInferenceInJoins.value_or(false)
-                    : false;
+                bool allowHeavyRangeInferenceInJoins = queryEngineConfig &&
+                    queryEngineConfig->AllowHeavyRangeInferenceInJoins.value_or(false);
                 bool multipleJoinSubqueriesAllowed = queryEngineConfig
                     && queryEngineConfig->AllowMultipleJoinSubqueriesForNonLookupJoins.value_or(false);
 
@@ -878,9 +877,6 @@ private:
                         auto rowBuffer = New<TRowBuffer>(TQuerySubexecutorBufferTag(), MemoryChunkProvider_);
 
                         while (auto batch = reader->Read()) {
-                            if (!batch) {
-                                break;
-                            }
                             auto range = batch->MaterializeRows();
                             for (auto row : range) {
                                 rows.push_back(rowBuffer->CaptureRow(row));
