@@ -14,5 +14,8 @@
 || `max_writes_per_transaction` | **Тип**: `long`
 **Значение по умолчанию**: `10000`
  ||
+|| `additional_system_watermark_tables` | **Тип**: `THashMap<TString, std::string>`
+**Значение по умолчанию**: `{}`
+Пути к дополнительным сортированным динамическим таблицам на кластере пайплайна и имена их колонок типа `uint64`. Контроллер публикует в них сохранённый входной системный watermark. Настройка `row_merger_type` описана в разделе [Удаление строк по watermark](../../user-guide/dynamic-tables/sorted-dynamic-tables.md#udalenie-strok-po-watermark). ||
 |#
 
