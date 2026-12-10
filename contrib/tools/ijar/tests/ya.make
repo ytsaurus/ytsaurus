@@ -14,7 +14,6 @@ PY_SRCS(
 )
 
 DATA(
-    arcadia/build/conf/copy_kotlin_inline_sam_classes.py
     arcadia/build/scripts/fs_tools.py
     arcadia/build/scripts/process_command_files.py
     arcadia/devtools/dummy_arcadia/kotlin/abi_jar/producer/Api.kt
