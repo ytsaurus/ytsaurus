@@ -33,14 +33,14 @@ namespace {
 constexpr TStringBuf VisitorDrivenClass = "NYT::NFlow::TStaticTableKeyVisitorJoiner";
 constexpr TStringBuf LookupJoinerClass = "NYT::NFlow::TSimpleExternalStateJoiner";
 
-TKeyVisitorStreamSpecPtr MakeStream(std::optional<THashSet<std::string>> externalNames)
+TKeyVisitorStreamSpecPtr MakeStream(std::optional<THashSet<TStateName>> externalNames)
 {
     auto spec = New<TKeyVisitorStreamSpec>();
     spec->ExternalNames = std::move(externalNames);
     return spec;
 }
 
-TKeyVisitorStreamSpecPtr MakeWeakStream(THashSet<std::string> weakExternalNames)
+TKeyVisitorStreamSpecPtr MakeWeakStream(THashSet<TStateName> weakExternalNames)
 {
     auto spec = New<TKeyVisitorStreamSpec>();
     spec->WeakExternalNames = std::move(weakExternalNames);
@@ -56,7 +56,7 @@ TExternalStateJoinerSpecPtr MakeJoiner(TStringBuf className)
 
 TComputationSpecPtr MakeSpec(
     THashMap<TStreamId, TKeyVisitorStreamSpecPtr> streams,
-    THashMap<std::string, TExternalStateJoinerSpecPtr> joiners)
+    THashMap<TStateName, TExternalStateJoinerSpecPtr> joiners)
 {
     auto spec = New<TComputationSpec>();
     spec->KeyVisitorStreams = std::move(streams);
@@ -70,8 +70,8 @@ TEST(TKeyVisitorJoinerBindingsTest, RejectsSameJoinerInTwoStreams)
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"joiner"})},
-            {TStreamId("s2"), MakeStream(THashSet<std::string>{"joiner"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"joiner"})},
+            {TStreamId("s2"), MakeStream(THashSet<TStateName>{"joiner"})},
         },
         {{"joiner", MakeJoiner(VisitorDrivenClass)}});
     EXPECT_THROW(ValidateKeyVisitorJoinerBindings(*spec), std::exception);
@@ -80,7 +80,7 @@ TEST(TKeyVisitorJoinerBindingsTest, RejectsSameJoinerInTwoStreams)
 TEST(TKeyVisitorJoinerBindingsTest, AcceptsSingleStream)
 {
     auto spec = MakeSpec(
-        {{TStreamId("s1"), MakeStream(THashSet<std::string>{"joiner"})}},
+        {{TStreamId("s1"), MakeStream(THashSet<TStateName>{"joiner"})}},
         {{"joiner", MakeJoiner(VisitorDrivenClass)}});
     EXPECT_NO_THROW(ValidateKeyVisitorJoinerBindings(*spec));
 }
@@ -89,8 +89,8 @@ TEST(TKeyVisitorJoinerBindingsTest, AcceptsDifferentJoinersInDifferentStreams)
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"j1"})},
-            {TStreamId("s2"), MakeStream(THashSet<std::string>{"j2"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"j1"})},
+            {TStreamId("s2"), MakeStream(THashSet<TStateName>{"j2"})},
         },
         {
             {"j1", MakeJoiner(VisitorDrivenClass)},
@@ -103,8 +103,8 @@ TEST(TKeyVisitorJoinerBindingsTest, IgnoresNonVisitorDrivenJoiner)
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"lookup"})},
-            {TStreamId("s2"), MakeStream(THashSet<std::string>{"lookup"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"lookup"})},
+            {TStreamId("s2"), MakeStream(THashSet<TStateName>{"lookup"})},
         },
         {{"lookup", MakeJoiner(LookupJoinerClass)}});
     EXPECT_NO_THROW(ValidateKeyVisitorJoinerBindings(*spec));
@@ -114,8 +114,8 @@ TEST(TKeyVisitorJoinerBindingsTest, IgnoresNamesWithoutJoiner)
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"manager"})},
-            {TStreamId("s2"), MakeStream(THashSet<std::string>{"manager"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"manager"})},
+            {TStreamId("s2"), MakeStream(THashSet<TStateName>{"manager"})},
         },
         {});
     EXPECT_NO_THROW(ValidateKeyVisitorJoinerBindings(*spec));
@@ -125,8 +125,8 @@ TEST(TKeyVisitorJoinerBindingsTest, IgnoresUnregisteredJoinerClass)
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"joiner"})},
-            {TStreamId("s2"), MakeStream(THashSet<std::string>{"joiner"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"joiner"})},
+            {TStreamId("s2"), MakeStream(THashSet<TStateName>{"joiner"})},
         },
         {{"joiner", MakeJoiner("NYT::NFlow::TUnknownJoiner")}});
     EXPECT_NO_THROW(ValidateKeyVisitorJoinerBindings(*spec));
@@ -156,7 +156,7 @@ TEST(TKeyVisitorJoinerBindingsTest, RejectsWeakAndStrongBindingsOfOneJoinerInTwo
 {
     auto spec = MakeSpec(
         {
-            {TStreamId("s1"), MakeStream(THashSet<std::string>{"joiner"})},
+            {TStreamId("s1"), MakeStream(THashSet<TStateName>{"joiner"})},
             {TStreamId("s2"), MakeWeakStream({"joiner"})},
         },
         {{"joiner", MakeJoiner(VisitorDrivenClass)}});

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "public.h"
+
 #include <yt/yt/client/ypath/rich.h>
 
 #include <yt/yt/core/yson/string.h>
@@ -40,7 +42,7 @@ struct TDataChannel
 
 //! The entity's already-persisted controller states: state name (relative to the entity's own prefix) -> YSON.
 //! Empty when there are none (e.g. before the first controller commit).
-using TEntityControllerStateMap = THashMap<std::string, NYson::TYsonString>;
+using TEntityControllerStateMap = THashMap<TStateName, NYson::TYsonString>;
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -408,7 +408,7 @@ IInitContextPtr TFailingInitContext::WithPrefix(TStringBuf /*prefix*/) const
     return New<TFailingInitContext>();
 }
 
-const std::string& TFailingInitContext::GetPrefix() const
+const TStateName& TFailingInitContext::GetPrefix() const
 {
     return Prefix_;
 }

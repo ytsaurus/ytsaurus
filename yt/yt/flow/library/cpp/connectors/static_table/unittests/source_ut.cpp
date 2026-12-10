@@ -223,7 +223,7 @@ protected:
 
         auto source = New<TSource>(std::move(context), MakeDynamicContext(readTimeout, 0, plannedTimestamp));
         RunInInvoker([&] {
-            source->Init(StateManager_->CreateContext(Format("source_%v", Sources_.size())));
+            source->Init(StateManager_->CreateContext(TStateName(Format("source_%v", Sources_.size()))));
         });
         Sources_.push_back(source);
         return source;

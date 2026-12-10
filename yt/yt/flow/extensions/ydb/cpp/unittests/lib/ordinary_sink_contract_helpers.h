@@ -205,11 +205,11 @@ class TFailingInitContext
 {
 public:
     IInitContextPtr WithPrefix(TStringBuf prefix) const override;
-    const std::string& GetPrefix() const override;
+    const TStateName& GetPrefix() const override;
     TFuture<IMutableStateProviderPtr> CreateMutableStateProvider(std::function<IStateHolderPtr()> ctor) const override;
 
 private:
-    const std::string Prefix_;
+    const TStateName Prefix_;
 };
 
 void AddSinkParameter(const TSinkSpecPtr& spec, const std::string& name, const NYTree::INodePtr& value);

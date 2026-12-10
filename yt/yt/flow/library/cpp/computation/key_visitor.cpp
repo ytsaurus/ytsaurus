@@ -71,7 +71,7 @@ TKeyRange TruncateRangeHashLength(const TKeyRange& range, ui64 length)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-bool NamesContain(const std::optional<THashSet<std::string>>& names, const std::string& name)
+bool NamesContain(const std::optional<THashSet<TStateName>>& names, const TStateName& name)
 {
     return names && names->contains(name);
 }
@@ -365,7 +365,7 @@ TKeyVisitor::TScan TKeyVisitor::StartScan(TKeyRange range)
         NTables::IKeyStates::TTableKeyFilter filter;
         filter.ComputationId = Context_->ComputationId;
         if (names && !names->empty()) {
-            filter.Names = std::vector<std::string>(names->begin(), names->end());
+            filter.Names = std::vector<TStateName>(names->begin(), names->end());
         }
         filter.LowerKey = range.Lower;
         filter.UpperKey = range.Upper;
@@ -378,7 +378,7 @@ TKeyVisitor::TScan TKeyVisitor::StartScan(TKeyRange range)
                     tableOffset = NTables::IKeyStates::TTableKey{
                         .ComputationId = *filter.ComputationId,
                         .Key = TKey(TKey::TUnderlying(row.FirstNElements(nameIndex))),
-                        .Name = NTableClient::FromUnversionedValue<std::string>(row[nameIndex]),
+                        .Name = NTableClient::FromUnversionedValue<TStateName>(row[nameIndex]),
                     };
                 }
                 return manager->ListKeyStates(filter, limit, timestampUpperBound, std::move(tableOffset))

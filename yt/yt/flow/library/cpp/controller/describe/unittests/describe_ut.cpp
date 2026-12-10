@@ -1058,7 +1058,7 @@ TEST_W(TDescribeTest, DescribePipelineExposesKeyVisitorStreams)
     // Visits joiners: one reads the state table of Computation_1, one reads what a sink writes, one is unknown.
     // A lookup joiner of the same table is not visitor-driven, so the key-visitor stream does not sweep it.
     auto& visitor = Spec->Computations["Computation_2"];
-    auto addJoiner = [&] (const std::string& name, const std::string& className, TStringBuf path) {
+    auto addJoiner = [&] (const TStateName& name, const std::string& className, TStringBuf path) {
         auto& joiner = visitor->ExternalStateJoiners[name] = New<TExternalStateJoinerSpec>();
         joiner->ExternalStateJoinerClassName = className;
         joiner->Parameters = parameters(Format("{path=%Qv}", path));

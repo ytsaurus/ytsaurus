@@ -22,7 +22,7 @@
 
 * **YSON-словарь** `{column = value; ...}` &mdash; для каждой целевой таблицы (`key_states` Computation'а и каждой таблицы external_state_manager'а/joiner'а с собственной `key_schema_override`) словарь раскладывается по её ключевой схеме; колонки, отсутствующие в схеме, игнорируются.
 * **YSON-список** позиционных значений &mdash; передаётся в таблицы как есть, без адаптации под их схему. ||
-|| `name` | **Тип**: `std::optional<std::string>`
+|| `name` | **Тип**: `std::optional<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>`
 Фильтр по точному имени стейта; применяется ко всем секциям (key/partition/external). Если задан, в каждой секции возвращаются только строки с этим именем стейта. ||
 || `target` | **Тип**: [NYT::NFlow::EFlowStateTarget](./all_yson_structs#NYT_NFlow_EFlowStateTarget)
 **Значение по умолчанию**: `all`

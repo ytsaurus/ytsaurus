@@ -2028,7 +2028,7 @@ std::vector<TYTPathClaim> CollectAllYTPathClaims(const TPipelineSpecPtr& spec, c
 
         auto collect = [&] (
             TStringBuf kind,
-            TStringBuf name,
+            const auto& name,
             const TYsonStructPtr& parameters) {
             std::vector<TYTPathClaim> claims;
             try {
@@ -2036,7 +2036,7 @@ std::vector<TYTPathClaim> CollectAllYTPathClaims(const TPipelineSpecPtr& spec, c
             } catch (const std::exception& ex) {
                 THROW_ERROR_EXCEPTION(ex)
                     .With("computation_id", computationId)
-                    .With(TString(kind), TString(name));
+                    .With(TString(kind), name);
             }
             for (auto& claim : claims) {
                 claim.Origin = Format("computation %Qv / %v %Qv / parameter %Qv",
@@ -2048,20 +2048,20 @@ std::vector<TYTPathClaim> CollectAllYTPathClaims(const TPipelineSpecPtr& spec, c
             }
         };
 
-        collect("computation", computationId.Underlying(), TRegistry::Get()->ParseComputationParameters(computationSpec));
+        collect("computation", computationId, TRegistry::Get()->ParseComputationParameters(computationSpec));
 
         auto sortedSources = GetKeys(computationSpec->SourceStreams);
         Sort(sortedSources);
         for (const auto& name : sortedSources) {
             const auto& sourceSpec = GetOrCrash(computationSpec->SourceStreams, name);
-            collect("source_stream", name.Underlying(), TRegistry::Get()->ParseSourceParameters(sourceSpec));
+            collect("source_stream", name, TRegistry::Get()->ParseSourceParameters(sourceSpec));
         }
 
         auto sortedSinks = GetKeys(computationSpec->Sinks);
         Sort(sortedSinks);
         for (const auto& name : sortedSinks) {
             const auto& sinkSpec = GetOrCrash(computationSpec->Sinks, name);
-            collect("sink", name.Underlying(), TRegistry::Get()->ParseSinkParameters(sinkSpec));
+            collect("sink", name, TRegistry::Get()->ParseSinkParameters(sinkSpec));
         }
 
         auto sortedManagers = GetKeys(computationSpec->ExternalStateManagers);
@@ -2377,7 +2377,7 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std:
                     "and require the full key otherwise");
             }
 
-            auto validateExternalStateKey = [] (TStringBuf kind, const std::string& name) {
+            auto validateExternalStateKey = [] (TStringBuf kind, const TStateName& name) {
                 try {
                     ValidateStateName(name);
                 } catch (const std::exception& ex) {
@@ -2568,7 +2568,7 @@ void ValidatePipelineSpec(const TPipelineSpecPtr& spec, const std::optional<std:
         THashSet<TStreamId> inputStreamSet(
             computationSpec->InputStreamIds.begin(),
             computationSpec->InputStreamIds.end());
-        auto validateJoinerStreams = [&] (TStringBuf kind, const std::string& joinerName, const TStateJoinSpecPtr& joinOn) {
+        auto validateJoinerStreams = [&] (TStringBuf kind, const TStateName& joinerName, const TStateJoinSpecPtr& joinOn) {
             if (joinOn->KeySchemaOverride) {
                 for (const auto& streamId : GetKeys(computationSpec->KeyVisitorStreams)) {
                     if (joinOn->KeyProviderStreams && !joinOn->KeyProviderStreams->contains(streamId)) {
@@ -2849,7 +2849,7 @@ void ValidateDynamicPipelineSpec(const TDynamicPipelineSpecPtr& dynamicSpec)
                 .With("computation_id", computationId);
         }
 
-        auto validateStateKey = [&] (TStringBuf field, const std::string& name) {
+        auto validateStateKey = [&] (TStringBuf field, const TStateName& name) {
             try {
                 ValidateStateName(name);
             } catch (const std::exception& ex) {

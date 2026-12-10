@@ -382,6 +382,8 @@
 
 {% include [_](./NYT_NFlow_TStateJoinerSpec.md) %}
 
+{% include [_](./NYT_NFlow_TStateName.md) %}
+
 {% include [_](./NYT_NFlow_TStaticTableKeyVisitorJoinerSpec.md) %}
 
 {% include [_](./NYT_NFlow_TStreamId.md) %}

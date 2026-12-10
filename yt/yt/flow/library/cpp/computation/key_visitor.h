@@ -160,7 +160,7 @@ private:
     //! Partial scans indexed by the next pending lower bound in the coverage store.
     std::map<TKey, TScan> Scans_;
 
-    THashSet<std::string> NonVisitorJoinerWarned_;
+    THashSet<TStateName> NonVisitorJoinerWarned_;
 
     //! Catch-up mode toggle. Flips to true when the schedule lag exceeds
     //! `CatchupLagThreshold` and scales the throttler by `CatchupSpeedupMultiplier`.

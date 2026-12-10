@@ -58,7 +58,7 @@ class TStatelessRuntimeInitContext
     : public IRuntimeInitContext
 {
 public:
-    TStatelessRuntimeInitContext(const TSinkContextPtr& context, IMapNodePtr parametersNode, TYsonStructPtr parametersObject, std::string prefix = {})
+    TStatelessRuntimeInitContext(const TSinkContextPtr& context, IMapNodePtr parametersNode, TYsonStructPtr parametersObject, TStateName prefix = {})
         : Context_(context)
         , ParametersNode_(std::move(parametersNode))
         , ParametersObject_(std::move(parametersObject))
@@ -134,21 +134,21 @@ public:
 
     IRuntimeInitContextPtr WithPrefix(TStringBuf prefix) const override
     {
-        return New<TStatelessRuntimeInitContext>(Context_, ParametersNode_, ParametersObject_, Prefix_ + std::string(prefix));
+        return New<TStatelessRuntimeInitContext>(Context_, ParametersNode_, ParametersObject_, TStateName(Format("%v%v", Prefix_, prefix)));
     }
 
-    const std::string& GetPrefix() const override
+    const TStateName& GetPrefix() const override
     {
         return Prefix_;
     }
 
 protected:
-    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& /*name*/) const override
+    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& /*name*/) const override
     {
         ThrowNoState();
     }
 
-    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& /*name*/) const override
+    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& /*name*/) const override
     {
         ThrowNoState();
     }
@@ -157,7 +157,7 @@ private:
     const TSinkContextPtr Context_;
     const IMapNodePtr ParametersNode_;
     const TYsonStructPtr ParametersObject_;
-    const std::string Prefix_;
+    const TStateName Prefix_;
 
     [[noreturn]] static void ThrowNoState()
     {

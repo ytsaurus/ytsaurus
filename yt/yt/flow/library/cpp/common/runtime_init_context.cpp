@@ -17,7 +17,7 @@ IRuntimeContextPtr IRuntimeInitContext::GetResultHandlerContext() const
 
 IExternalStateJoinerPtr IRuntimeInitContext::ForwardExternalStateJoiner(
     const IRuntimeInitContextPtr& context,
-    const std::string& name)
+    const TStateName& name)
 {
     return context->GetExternalStateJoinerOrThrow(name);
 }

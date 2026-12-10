@@ -1590,7 +1590,7 @@ TEST_F(TOrderedSourceTest, ArrivalRateExcludesInitialBacklogAndIgnoresLowerMaxim
                 auto state = New<TOrderedSourcePartitionState>();
                 state->MaxOffsetExclusive = IntToOffset(testCase.RestoredMaximum);
                 state->MaxOffsetIsConfirmed = true;
-                StateManager->Set("/" + prefix + "/v0", ConvertToYsonString(state));
+                StateManager->Set(TStateName("/" + prefix + "/v0"), ConvertToYsonString(state));
             }
             testCase.Source = MakeTestSource(spec, 100, testCase.CommittedOffset);
             testCase.Source->Init(StateManager->CreateContext()->WithPrefix(prefix));

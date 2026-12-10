@@ -596,7 +596,7 @@ protected:
 
     //! Maps each visitor-driven joiner (bound to a key-visitor stream via ``external_names``)
     //! to the keys of the visits that stream delivered in |inputContext|.
-    THashMap<std::string, THashSet<TKey>> CollectVisitorDrivenJoinerKeys(
+    THashMap<TStateName, THashSet<TKey>> CollectVisitorDrivenJoinerKeys(
         const IInputContextPtr& inputContext) const;
 
     TYsonMessagePtr ConvertToYsonMessage(const TInputMessageConstPtr& message) const

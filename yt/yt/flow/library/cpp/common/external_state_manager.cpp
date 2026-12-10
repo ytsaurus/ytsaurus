@@ -122,7 +122,7 @@ TFuture<IExternalStateManager::TListResult> IExternalStateManager::List(TFilter 
             .With("type", TypeName(*this)));
 }
 
-ICompanionStateAdapterPtr IExternalStateManager::CreateCompanionAdapter(std::string /*stateName*/)
+ICompanionStateAdapterPtr IExternalStateManager::CreateCompanionAdapter(TStateName /*stateName*/)
 {
     return nullptr;
 }
@@ -153,7 +153,7 @@ TFuture<IExternalStateJoiner::TListResult> IExternalStateJoiner::List(TFilter /*
 void IExternalStateJoiner::RetainListed(const TKeyRange& /*range*/, const std::set<TKey>& /*visitKeys*/)
 { }
 
-ICompanionStateAdapterPtr IExternalStateJoiner::CreateCompanionAdapter(std::string /*stateName*/)
+ICompanionStateAdapterPtr IExternalStateJoiner::CreateCompanionAdapter(TStateName /*stateName*/)
 {
     return nullptr;
 }

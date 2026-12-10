@@ -11,11 +11,11 @@ The final pass uses the same cutoff rule and completes without waiting for the w
 Each external manager or joiner that contributes keys must configure `timestamp.column`. The optional `timestamp.format` supports `seconds` (default) and `milli_seconds`. The column must have an integer type. Flow applies the filter after reading each page. The row limit counts all rows read.
 Filtering internal states is not supported yet: listing them with this option returns an error from the state manager. Set `names = []` and select external sources with `external_names`.
 For example, `time_filter = {delay = "7d";}` selects states at least seven days older than the minimum input event watermark. ||
-|| `names` | **Type**: `std::optional<THashSet<std::string>>`
+|| `names` | **Type**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
  ||
-|| `external_names` | **Type**: `std::optional<THashSet<std::string>>`
+|| `external_names` | **Type**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
  ||
-|| `weak_external_names` | **Type**: `std::optional<THashSet<std::string>>`
+|| `weak_external_names` | **Type**: `std::optional<THashSet<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`>>`
 Visitor-driven external-state joiners scanned in step with the visit stream without contributing keys: the joiner is read over the same key ranges as the other sources, so its row is available in `ProcessVisit` for the visit key, but a key present only in the joiner produces no visit (a left join against the keys of `names`/`external_names`).
 Must not overlap with `external_names`; the "at most one visit stream per joiner" rule covers both lists. ||
 || `upstream_streams` | **Type**: `std::optional<THashSet<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`>>`

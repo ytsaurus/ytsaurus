@@ -1584,9 +1584,9 @@ TEST_F(TResourceStoreTest, ConcurrentInitLoadsOnce)
 TEST(TCompanionRuntimeInitContextResourcesTest, WithPrefixPreservesResourceLookup)
 {
     auto store = New<TCompanionStateStore>(
-        THashSet<std::string>{},
-        THashSet<std::string>{},
-        THashSet<std::string>{},
+        THashSet<TStateName>{},
+        THashSet<TStateName>{},
+        THashSet<TStateName>{},
         NTesting::DefaultTestKeySchema());
 
     class TBareResource

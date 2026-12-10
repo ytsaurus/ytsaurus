@@ -821,7 +821,7 @@ DEFINE_REFCOUNTED_TYPE(TBalancerState);
 struct TJobManagerState
     : public NYTree::TYsonStruct
 {
-    THashMap<TComputationId, THashMap<std::string, NYson::TYsonString>> Computations;
+    THashMap<TComputationId, THashMap<TStateName, NYson::TYsonString>> Computations;
     //! Computations whose legacy partitioning blob was written for rollback.
     THashSet<TComputationId> ProjectedLegacySinkStates;
 

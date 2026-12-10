@@ -311,12 +311,12 @@ struct TKeyVisitorStreamSpec
     // Internal state names to visit.
     // Null means all internal states when ExternalNames is null too (the scan-all mode) and nothing
     // otherwise; empty means nothing.
-    std::optional<THashSet<std::string>> Names;
+    std::optional<THashSet<TStateName>> Names;
     // External-state-manager and joiner names to visit. A joiner is swept only when explicitly
     // listed here. A visitor-driven joiner may be listed in at most one key-visitor stream.
     // Null means all external state managers, but no joiners, when Names is null too (the scan-all
     // mode) and nothing otherwise; empty means nothing.
-    std::optional<THashSet<std::string>> ExternalNames;
+    std::optional<THashSet<TStateName>> ExternalNames;
 
     // Visitor-driven joiners swept alongside the stream without contributing keys: each is listed
     // over the same key ranges as the stream's own sources, so its rows are available to the
@@ -324,7 +324,7 @@ struct TKeyVisitorStreamSpec
     // against the keys of Names/ExternalNames. Disjoint with ExternalNames; the one-stream rule
     // above counts both lists.
     // Null means nothing, the same as empty.
-    std::optional<THashSet<std::string>> WeakExternalNames;
+    std::optional<THashSet<TStateName>> WeakExternalNames;
 
     // Input and source streams whose completion the visitor waits for before it may finalize.
     // Narrowing lets a visitor retire once the streams it actually feeds on are done, ignoring
@@ -575,7 +575,7 @@ struct TStateJoinerSpec
     TComputationId ComputationId;
     //! State-client name within the target computation — the prefix it passed to ``InitClient``
     //! (must start with ``/``).
-    std::string StateName;
+    TStateName StateName;
     TStateJoinSpecPtr JoinOn;
     //! When ``true`` (default), framework auto-preloads keys before each ``DoProcess``.
     //! When ``false``, the computation must call ``PreloadKeyStates`` itself.
@@ -726,11 +726,11 @@ struct TComputationSpec
 
     //! External state managers/joiners bound to user-facing client names. Look up the
     //! ``ClassName`` of each entry in ``TRegistry`` to obtain the implementation.
-    THashMap<std::string, TExternalStateManagerSpecPtr> ExternalStateManagers;
-    THashMap<std::string, TExternalStateJoinerSpecPtr> ExternalStateJoiners;
+    THashMap<TStateName, TExternalStateManagerSpecPtr> ExternalStateManagers;
+    THashMap<TStateName, TExternalStateJoinerSpecPtr> ExternalStateJoiners;
 
     //! Read-only joiners over other computations' internal state, bound to client names.
-    THashMap<std::string, TStateJoinerSpecPtr> StateJoiners;
+    THashMap<TStateName, TStateJoinerSpecPtr> StateJoiners;
 
 
     THeavyHittersSpec HeavyHitters;
@@ -940,7 +940,7 @@ DEFINE_REFCOUNTED_TYPE(TDynamicStateSpec);
 struct TDynamicStateManagerSpec
     : public TDynamicStateSpec
 {
-    THashMap<std::string, TDynamicStateFormatSpecPtr> FormatOverrides;
+    THashMap<TStateName, TDynamicStateFormatSpecPtr> FormatOverrides;
 
     REGISTER_YSON_STRUCT(TDynamicStateManagerSpec);
 
@@ -1087,9 +1087,9 @@ struct TDynamicComputationSpec
 
     //! Dynamic counterpart of ``TComputationSpec::ExternalStateManagers``/``ExternalStateJoiners``.
     //! Keys must match the static side; missing entries default to empty dynamic parameters.
-    THashMap<std::string, TDynamicExternalStateManagerSpecPtr> ExternalStateManagers;
-    THashMap<std::string, TDynamicExternalStateJoinerSpecPtr> ExternalStateJoiners;
-    THashMap<std::string, TDynamicStateJoinerSpecPtr> StateJoiners;
+    THashMap<TStateName, TDynamicExternalStateManagerSpecPtr> ExternalStateManagers;
+    THashMap<TStateName, TDynamicExternalStateJoinerSpecPtr> ExternalStateJoiners;
+    THashMap<TStateName, TDynamicStateJoinerSpecPtr> StateJoiners;
 
     //! Limits of the async processors by name; a processor without an entry has the default limits.
     //! An entry for an unregistered processor fails the job.

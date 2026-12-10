@@ -8,17 +8,17 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TStateCacheNamespace::TStateCacheNamespace(TJobId jobId, std::string name)
+TStateCacheNamespace::TStateCacheNamespace(TJobId jobId, TStateName name)
     : JobId(jobId)
     , Name(std::move(name))
-    , Hash(CombineHashes(THash<TJobId>()(JobId), THash<std::string>()(Name)))
+    , Hash(CombineHashes(THash<TJobId>()(JobId), Name.GetHash()))
 { }
 
 TStateCacheKey::TStateCacheKey()
-    : TStateCacheKey(TJobId(), std::nullopt, std::string())
+    : TStateCacheKey(TJobId(), std::nullopt, TStateName())
 { }
 
-TStateCacheKey::TStateCacheKey(TJobId jobId, std::optional<TKey> key, std::string name)
+TStateCacheKey::TStateCacheKey(TJobId jobId, std::optional<TKey> key, TStateName name)
     : TStateCacheKey(New<TStateCacheNamespace>(jobId, std::move(name)), std::move(key))
 { }
 
@@ -64,7 +64,7 @@ TJobStateCachePtr TStateCache::WithJob(TJobId jobId, NProfiling::TProfiler jobPr
 i64 TStateCache::GetKeyWeight(const TStateCacheKey& key) const
 {
     // Keep the logical admission charge independent of the physical key layout.
-    return sizeof(TJobId) + (key.Key ? key.Key->Underlying().GetSpaceUsed() : 0) + key.Namespace->Name.size();
+    return sizeof(TJobId) + (key.Key ? key.Key->Underlying().GetSpaceUsed() : 0) + key.Namespace->Name.Underlying().size();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -158,17 +158,17 @@ IStateCacheValuePtr TJobStateCache::Extract(const std::optional<TKey>& key, cons
     return nullptr;
 }
 
-TJobNamedStateCachePtr TJobStateCache::WithName(const std::string& name)
+TJobNamedStateCachePtr TJobStateCache::WithName(const TStateName& name)
 {
     return New<TJobNamedStateCache>(MakeStrong(this), name);
 }
 
-const TJobStateCache::TNamedContext& TJobStateCache::GetContext(const std::string& name)
+const TJobStateCache::TNamedContext& TJobStateCache::GetContext(const TStateName& name)
 {
     return GetOrInsert(Contexts_, name, [&] {
         return TNamedContext{
             New<TStateCacheNamespace>(JobId_, name),
-            New<TMetrics>(Profiler_.WithTag("name", name)),
+            New<TMetrics>(Profiler_.WithTag("name", name.Underlying())),
         };
     });
 }
@@ -180,7 +180,7 @@ NProfiling::TProfiler TJobStateCache::GetProfiler() const
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TJobNamedStateCache::TJobNamedStateCache(TJobStateCachePtr jobStateCache, std::string name)
+TJobNamedStateCache::TJobNamedStateCache(TJobStateCachePtr jobStateCache, TStateName name)
     : StateCache_(std::move(jobStateCache))
     , Context_(StateCache_->GetContext(name))
 { }
@@ -197,7 +197,7 @@ IStateCacheValuePtr TJobNamedStateCache::Extract(const std::optional<TKey>& key)
 
 NProfiling::TProfiler TJobNamedStateCache::GetProfiler() const
 {
-    return StateCache_->GetProfiler().WithTag("name", Context_.Namespace->Name);
+    return StateCache_->GetProfiler().WithTag("name", Context_.Namespace->Name.Underlying());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

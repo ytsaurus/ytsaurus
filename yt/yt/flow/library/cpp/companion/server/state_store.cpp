@@ -14,7 +14,7 @@ namespace {
 
 IYsonSerializable* AsYsonSerializableOrThrow(
     const IStateHolderPtr& holder,
-    const std::string& name)
+    const TStateName& name)
 {
     auto* serializable = dynamic_cast<IYsonSerializable*>(holder.Get());
     THROW_ERROR_EXCEPTION_UNLESS(serializable,
@@ -27,16 +27,11 @@ IYsonSerializable* AsYsonSerializableOrThrow(
 //! Names arrive in two forms: canonical slash-prefixed prefixes from
 //! ExtendStateNamePrefix ("/counter") and verbatim spec names ("counter" or
 //! "/state"). Matching is canonical; the wire uses the verbatim declared name.
-std::string CanonicalStateName(const std::string& name)
+THashMap<TStateName, TStateName> BuildCanonicalNameMap(const THashSet<TStateName>& names)
 {
-    return ExtendStateNamePrefix({}, name);
-}
-
-THashMap<std::string, std::string> BuildCanonicalNameMap(const THashSet<std::string>& names)
-{
-    THashMap<std::string, std::string> result;
+    THashMap<TStateName, TStateName> result;
     for (const auto& name : names) {
-        auto [it, inserted] = result.emplace(CanonicalStateName(name), name);
+        auto [it, inserted] = result.emplace(CanonicalizeStateName(name), name);
         // Bad spec input must fail the job, not abort the process.
         THROW_ERROR_EXCEPTION_UNLESS(inserted,
             "State names %Qv and %Qv canonicalize to the same name",
@@ -46,7 +41,7 @@ THashMap<std::string, std::string> BuildCanonicalNameMap(const THashSet<std::str
     return result;
 }
 
-TError CheckBatchKey(const THashSet<TKey>& batchKeys, const TKey& key, const std::string& stateName)
+TError CheckBatchKey(const THashSet<TKey>& batchKeys, const TKey& key, const TStateName& stateName)
 {
     if (!batchKeys.contains(key)) {
         return TError("Key %v is outside the current batch for state %Qv", key, stateName);
@@ -55,7 +50,7 @@ TError CheckBatchKey(const THashSet<TKey>& batchKeys, const TKey& key, const std
     return {};
 }
 
-TFuture<void> CheckPreloadKeys(const THashSet<TKey>& batchKeys, const THashSet<TKey>& keys, const std::string& stateName)
+TFuture<void> CheckPreloadKeys(const THashSet<TKey>& batchKeys, const THashSet<TKey>& keys, const TStateName& stateName)
 {
     for (const auto& key : keys) {
         if (auto error = CheckBatchKey(batchKeys, key, stateName); !error.IsOK()) {
@@ -71,7 +66,7 @@ TFuture<void> CheckPreloadKeys(const THashSet<TKey>& batchKeys, const THashSet<T
 ////////////////////////////////////////////////////////////////////////////////
 
 TCompanionInternalStateProvider::TCompanionInternalStateProvider(
-    std::string name,
+    TStateName name,
     std::function<IStateHolderPtr()> ctor,
     NTableClient::TTableSchemaPtr keySchema,
     std::shared_ptr<const THashSet<TKey>> batchKeys)
@@ -161,7 +156,7 @@ void TCompanionInternalStateProvider::CollectModified(
 ////////////////////////////////////////////////////////////////////////////////
 
 TCompanionExternalStateManager::TCompanionExternalStateManager(
-    std::string name,
+    TStateName name,
     NTableClient::TTableSchemaPtr keySchema,
     std::shared_ptr<const THashSet<TKey>> batchKeys)
     : Name_(std::move(name))
@@ -281,7 +276,7 @@ void TCompanionExternalStateManager::CollectModified(
 // Expression columns are dropped because evaluating them would pull the query engine into every
 // companion binary; these keys only index Holders_, where the plain columns already separate them.
 TCompanionExternalStateJoiner::TCompanionExternalStateJoiner(
-    std::string name,
+    TStateName name,
     TCompanionExternalStateJoinerConfig config)
     : Name_(std::move(name))
     , WireKeySchema_(std::move(config.KeySchema))
@@ -383,11 +378,11 @@ void TCompanionExternalStateJoiner::LoadBatch(
 ////////////////////////////////////////////////////////////////////////////////
 
 TCompanionStateStore::TCompanionStateStore(
-    THashSet<std::string> internalStateNames,
-    THashSet<std::string> externalStateNames,
-    THashSet<std::string> joinedStateNames,
+    THashSet<TStateName> internalStateNames,
+    THashSet<TStateName> externalStateNames,
+    THashSet<TStateName> joinedStateNames,
     NTableClient::TTableSchemaPtr keySchema,
-    THashMap<std::string, TCompanionExternalStateJoinerConfig> joinedStateConfigs)
+    THashMap<TStateName, TCompanionExternalStateJoinerConfig> joinedStateConfigs)
     : InternalStateNames_(BuildCanonicalNameMap(internalStateNames))
     , ExternalStateNames_(BuildCanonicalNameMap(externalStateNames))
     , JoinedStateNames_(BuildCanonicalNameMap(joinedStateNames))
@@ -396,10 +391,10 @@ TCompanionStateStore::TCompanionStateStore(
 { }
 
 IMutableStateKeyProviderPtr TCompanionStateStore::RegisterInternalState(
-    const std::string& name,
+    const TStateName& name,
     std::function<IStateHolderPtr()> ctor)
 {
-    auto declaredIt = InternalStateNames_.find(CanonicalStateName(name));
+    auto declaredIt = InternalStateNames_.find(CanonicalizeStateName(name));
     THROW_ERROR_EXCEPTION_IF(declaredIt == InternalStateNames_.end(),
         "Internal state %Qv is not declared in the computation's \"internal_states\" parameter",
         name);
@@ -414,9 +409,9 @@ IMutableStateKeyProviderPtr TCompanionStateStore::RegisterInternalState(
     return it->second;
 }
 
-IExternalStateManagerPtr TCompanionStateStore::GetExternalStateManager(const std::string& name)
+IExternalStateManagerPtr TCompanionStateStore::GetExternalStateManager(const TStateName& name)
 {
-    auto declaredIt = ExternalStateNames_.find(CanonicalStateName(name));
+    auto declaredIt = ExternalStateNames_.find(CanonicalizeStateName(name));
     THROW_ERROR_EXCEPTION_IF(declaredIt == ExternalStateNames_.end(),
         "External state %Qv is not declared in the computation's \"external_state_managers\"",
         name);
@@ -431,9 +426,9 @@ IExternalStateManagerPtr TCompanionStateStore::GetExternalStateManager(const std
     return it->second;
 }
 
-IExternalStateJoinerPtr TCompanionStateStore::GetExternalStateJoiner(const std::string& name)
+IExternalStateJoinerPtr TCompanionStateStore::GetExternalStateJoiner(const TStateName& name)
 {
-    auto declaredIt = JoinedStateNames_.find(CanonicalStateName(name));
+    auto declaredIt = JoinedStateNames_.find(CanonicalizeStateName(name));
     THROW_ERROR_EXCEPTION_IF(declaredIt == JoinedStateNames_.end(),
         "External state joiner %Qv is not declared in the computation's \"external_state_joiners\"",
         name);

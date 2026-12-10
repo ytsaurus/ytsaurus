@@ -27,9 +27,9 @@ struct TBatchInput
     std::vector<TInputMessageConstPtr> Messages;
     std::vector<TInputTimerConstPtr> Timers;
     std::vector<TInputVisitConstPtr> Visits;
-    THashMap<std::string, NCompanion::TStateHolder<std::string>> InternalStates;
-    THashMap<std::string, NCompanion::TStateHolder<TPayload>> ExternalStates;
-    THashMap<std::string, NCompanion::TStateHolder<TPayload>> JoinedExternalStates;
+    THashMap<TStateName, NCompanion::TStateHolder<std::string>> InternalStates;
+    THashMap<TStateName, NCompanion::TStateHolder<TPayload>> ExternalStates;
+    THashMap<TStateName, NCompanion::TStateHolder<TPayload>> JoinedExternalStates;
     THashMap<TStreamId, TStreamWatermarks> Watermarks;
     //! Epoch state; null when the worker sent none.
     std::optional<TSystemTimestamp> CurrentTimestamp;

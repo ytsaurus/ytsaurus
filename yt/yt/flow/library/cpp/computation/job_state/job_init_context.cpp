@@ -8,9 +8,9 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-ICompanionStateAdapterPtr IJobInitContext::CreateCompanionStateAdapter(TStringBuf name) const
+ICompanionStateAdapterPtr IJobInitContext::CreateCompanionStateAdapter(const TStateName& name) const
 {
-    auto context = WithPrefix(name);
+    auto context = WithPrefix(name.Underlying());
     auto manager = context->GetExternalStateManagerOrThrow(context->GetPrefix());
     auto adapter = manager->CreateCompanionAdapter(context->GetPrefix());
     THROW_ERROR_EXCEPTION_UNLESS(adapter,
@@ -20,9 +20,9 @@ ICompanionStateAdapterPtr IJobInitContext::CreateCompanionStateAdapter(TStringBu
     return adapter;
 }
 
-ICompanionStateAdapterPtr IJobInitContext::CreateJoinedCompanionStateAdapter(TStringBuf name) const
+ICompanionStateAdapterPtr IJobInitContext::CreateJoinedCompanionStateAdapter(const TStateName& name) const
 {
-    auto context = WithPrefix(name);
+    auto context = WithPrefix(name.Underlying());
     auto joiner = context->GetExternalStateJoinerOrThrow(context->GetPrefix());
     auto adapter = joiner->CreateCompanionAdapter(context->GetPrefix());
     THROW_ERROR_EXCEPTION_UNLESS(adapter,

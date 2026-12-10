@@ -1718,7 +1718,7 @@ TYsonString TLiveFlowExecutorRuntime::ReadStates(const TYsonString& serializedAr
         THashSet<NTables::IPartitionStates::TTableKey>(partitionStateKeys.begin(), partitionStateKeys.end())))
         .ValueOrThrow();
 
-    std::map<std::pair<TComputationId, TKey>, THashMap<std::string, TYsonString>> keyGrouped;
+    std::map<std::pair<TComputationId, TKey>, THashMap<TStateName, TYsonString>> keyGrouped;
     for (const auto& tableKey : keyStateKeys) {
         if (auto value = FlattenState(GetOrDefault(keyValues, tableKey, {}))) {
             keyGrouped[{tableKey.ComputationId, tableKey.Key}].emplace(tableKey.Name, std::move(value));
@@ -1726,7 +1726,7 @@ TYsonString TLiveFlowExecutorRuntime::ReadStates(const TYsonString& serializedAr
     }
     // partition_states has no computation_id column; recover it from the layout so the
     // output is uniformly typed with key_states / external_key_states.
-    std::map<TPartitionId, std::pair<std::optional<TComputationId>, THashMap<std::string, TYsonString>>> partitionGrouped;
+    std::map<TPartitionId, std::pair<std::optional<TComputationId>, THashMap<TStateName, TYsonString>>> partitionGrouped;
     const auto& layout = flowView->State->ExecutionSpec->Layout;
     for (const auto& tableKey : partitionStateKeys) {
         if (auto value = FlattenState(GetOrDefault(partitionValues, tableKey, {}))) {

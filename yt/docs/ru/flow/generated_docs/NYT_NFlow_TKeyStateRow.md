@@ -13,7 +13,7 @@
 || `key` | **Тип**: [NYT::NFlow::TKey](./all_yson_structs#NYT_NFlow_TKey)
 **Обязательный параметр**
 Значение ключа (YSON-словарь `{column = value; ...}` по `key_schema`). ||
-|| `states` | **Тип**: `THashMap<std::string, NYT::NYson::TYsonString>`
+|| `states` | **Тип**: `THashMap<`[NYT::NFlow::TStateName](./all_yson_structs#NYT_NFlow_TStateName)`, NYT::NYson::TYsonString>`
 **Обязательный параметр**
 Содержимое стейтов под этим ключом: словарь `имя_стейта → YSON-значение`. YSON-значение здесь — это сериализованный пользовательский payload стейта (тип определяется конкретным `State`/`ExternalState` в коде Computation'а; для встроенных типов вроде счётчиков это просто число, для произвольных пользовательских структур &mdash; YSON-словарь со всеми их полями).
 

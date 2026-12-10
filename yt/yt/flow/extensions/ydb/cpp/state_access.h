@@ -116,12 +116,12 @@ class TYdbStateBridge
     : public TRefCounted
 {
 public:
-    explicit TYdbStateBridge(std::string name);
+    explicit TYdbStateBridge(TStateName name);
 
     TYdbStateAccess<TSnapshot> MakeAccess();
 
 private:
-    const std::string Name_;
+    const TStateName Name_;
     TMutableStateClient<TState> State_;
 
     void Init(const IInitContextPtr& initContext);
@@ -130,7 +130,7 @@ private:
 };
 
 template <class TState, class TSnapshot>
-TYdbStateAccess<TSnapshot> CreateYdbStateAccess(std::string name);
+TYdbStateAccess<TSnapshot> CreateYdbStateAccess(TStateName name);
 
 ////////////////////////////////////////////////////////////////////////////////
 

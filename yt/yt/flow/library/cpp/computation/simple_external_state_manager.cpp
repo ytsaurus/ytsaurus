@@ -780,7 +780,7 @@ class TSimpleExternalStateManager::TCompanionAdapter
     : public ICompanionStateAdapter
 {
 public:
-    TCompanionAdapter(TIntrusivePtr<TSimpleExternalStateManager> manager, std::string stateName)
+    TCompanionAdapter(TIntrusivePtr<TSimpleExternalStateManager> manager, TStateName stateName)
         : Manager_(std::move(manager))
         , StateName_(std::move(stateName))
     { }
@@ -818,7 +818,7 @@ public:
 
 private:
     const TIntrusivePtr<TSimpleExternalStateManager> Manager_;
-    const std::string StateName_;
+    const TStateName StateName_;
 
     TIntrusivePtr<TStateHolder> GetTypedState(const TKey& key) const
     {
@@ -828,7 +828,7 @@ private:
     }
 };
 
-ICompanionStateAdapterPtr TSimpleExternalStateManager::CreateCompanionAdapter(std::string stateName)
+ICompanionStateAdapterPtr TSimpleExternalStateManager::CreateCompanionAdapter(TStateName stateName)
 {
     return New<TCompanionAdapter>(MakeStrong(this), std::move(stateName));
 }
@@ -839,7 +839,7 @@ class TSimpleExternalStateJoiner::TCompanionAdapter
     : public ICompanionStateAdapter
 {
 public:
-    TCompanionAdapter(TIntrusivePtr<TSimpleExternalStateJoiner> joiner, std::string stateName)
+    TCompanionAdapter(TIntrusivePtr<TSimpleExternalStateJoiner> joiner, TStateName stateName)
         : Joiner_(std::move(joiner))
         , StateName_(std::move(stateName))
     { }
@@ -878,7 +878,7 @@ public:
 
 private:
     const TIntrusivePtr<TSimpleExternalStateJoiner> Joiner_;
-    const std::string StateName_;
+    const TStateName StateName_;
 
     [[noreturn]] void ThrowReadOnly(const TKey& key) const
     {
@@ -887,7 +887,7 @@ private:
     }
 };
 
-ICompanionStateAdapterPtr TSimpleExternalStateJoiner::CreateCompanionAdapter(std::string stateName)
+ICompanionStateAdapterPtr TSimpleExternalStateJoiner::CreateCompanionAdapter(TStateName stateName)
 {
     return New<TCompanionAdapter>(MakeStrong(this), std::move(stateName));
 }

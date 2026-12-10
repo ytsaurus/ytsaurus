@@ -127,7 +127,7 @@ void TJobStateCacheValue::Compress()
 TPartitionMutableStateProvider::TPartitionMutableStateProvider(
     TJobStateClientContextPtr context,
     TPartitionId partitionId,
-    std::string name,
+    TStateName name,
     std::function<IStateHolderPtr()> ctor)
     : Context_(std::move(context))
     , Logger(Context_->Logger)
@@ -199,7 +199,7 @@ void TPartitionMutableStateProvider::Sync(IRetryableTransactionPtr transaction)
 TKeyMutableStateProvider::TKeyMutableStateProvider(
     TJobStateClientContextPtr context,
     TKey key,
-    std::string name,
+    TStateName name,
     std::function<IStateHolderPtr()> ctor)
     : Context_(std::move(context))
     , Logger(Context_->Logger)
@@ -270,7 +270,7 @@ void TKeyMutableStateProvider::Sync(IRetryableTransactionPtr transaction)
 
 TJobMutableStateKeyProvider::TJobMutableStateKeyProvider(
     TJobStateClientContextPtr context,
-    std::string name,
+    TStateName name,
     std::function<IStateHolderPtr()> ctor)
     : Context_(std::move(context))
     , Logger(Context_->Logger)
@@ -396,7 +396,7 @@ void TJobMutableStateKeyProvider::Sync(IRetryableTransactionPtr transaction)
 
 TJobJoinedStateKeyProvider::TJobJoinedStateKeyProvider(
     TJobStateClientContextPtr context,
-    std::string name,
+    TStateName name,
     std::function<IStateHolderPtr()> ctor,
     IPayloadConverterCachePtr converterCache,
     std::optional<THashSet<TStreamId>> keyProviderStreams,

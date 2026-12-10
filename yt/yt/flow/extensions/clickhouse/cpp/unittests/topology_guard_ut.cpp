@@ -111,9 +111,9 @@ public:
     void ForgetTopologyState() const
     {
         auto storage = StateManager_->GetStorage();
-        THashMap<std::string, NYson::TYsonString> kept;
+        THashMap<TStateName, NYson::TYsonString> kept;
         for (auto& [name, value] : storage) {
-            if (name.find("shard_topology") == std::string::npos) {
+            if (name.Underlying().find("shard_topology") == std::string_view::npos) {
                 kept.emplace(name, value);
             }
         }

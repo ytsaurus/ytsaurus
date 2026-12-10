@@ -6,42 +6,56 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void ValidateStateName(const std::string& name)
+void ValidateStateName(const TStateName& name)
 {
-    if (name.empty()) {
+    const auto value = name.Underlying();
+    if (value.empty()) {
         THROW_ERROR_EXCEPTION("State name is empty")
             .With("name", name);
     }
-    if (name == "/") {
+    if (value == "/") {
         THROW_ERROR_EXCEPTION("State name is root")
             .With("name", name);
     }
-    if (name.back() == '/') {
+    if (value.back() == '/') {
         THROW_ERROR_EXCEPTION("State name ends with '/'")
             .With("name", name);
     }
-    if (name.front() != '/') {
+    if (value.front() != '/') {
         THROW_ERROR_EXCEPTION("State name does not start with '/'")
             .With("name", name);
     }
-    if (auto position = name.find("//"); position != std::string::npos) {
+    if (auto position = value.find("//"); position != std::string_view::npos) {
         THROW_ERROR_EXCEPTION("State name contains two adjacent '/'")
             .With("name", name)
             .With("position", position);
     }
 }
 
-std::string ExtendStateNamePrefix(TStringBuf prefix, TStringBuf segment)
+TStateName CanonicalizeStateName(const TStateName& name)
 {
+    const auto value = name.Underlying();
+    if (value.starts_with('/')) {
+        ValidateStateName(name);
+        return name;
+    }
+
+    return ExtendStateNamePrefix({}, value);
+}
+
+TStateName ExtendStateNamePrefix(const TStateName& prefix, TStringBuf segment)
+{
+    auto prefixValue = prefix.Underlying();
     std::string result;
-    result.reserve(prefix.size() + segment.size() + 1);
-    result.append(prefix.data(), prefix.size());
+    result.reserve(prefixValue.size() + segment.size() + 1);
+    result.append(prefixValue);
     if (!segment.StartsWith('/')) {
         result.push_back('/');
     }
     result.append(segment.data(), segment.size());
-    ValidateStateName(result);
-    return result;
+    TStateName name(result);
+    ValidateStateName(name);
+    return name;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

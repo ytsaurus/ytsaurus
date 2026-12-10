@@ -90,10 +90,10 @@ void TTransformCompanionComputation::DoProcess(
     THashMap<TMessageId, TInputVisitConstPtr> visitMap;
 
     // Map of Map to internal state accessors for the current epoch. Updated by companion response.
-    THashMap<std::string, THashMap<TKey, TStateAccessor<TCompanionState>>> internalStateMap;
+    THashMap<TStateName, THashMap<TKey, TStateAccessor<TCompanionState>>> internalStateMap;
     // Keys already encoded per external state; response items are validated against this set
     // and applied back through the adapters.
-    THashMap<std::string, THashSet<TKey>> externalStateKeys;
+    THashMap<TStateName, THashSet<TKey>> externalStateKeys;
 
     auto addInternalStatesForKey = [&] (const TKey& key) {
         for (const auto& [stateName, stateClient] : InternalStateClients_) {

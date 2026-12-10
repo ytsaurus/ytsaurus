@@ -67,9 +67,9 @@ class TFakeInitContext
 {
 public:
     TFakeInitContext(
-        THashMap<std::string, IExternalStateManagerPtr> managers,
-        THashMap<std::string, IExternalStateJoinerPtr> joiners,
-        std::string prefix = {})
+        THashMap<TStateName, IExternalStateManagerPtr> managers,
+        THashMap<TStateName, IExternalStateJoinerPtr> joiners,
+        TStateName prefix = {})
         : Managers_(std::move(managers))
         , Joiners_(std::move(joiners))
         , Prefix_(std::move(prefix))
@@ -97,16 +97,16 @@ public:
 
     IJobInitContextPtr WithPrefix(TStringBuf prefix) const final
     {
-        return New<TFakeInitContext>(Managers_, Joiners_, std::string(prefix));
+        return New<TFakeInitContext>(Managers_, Joiners_, TStateName(prefix));
     }
 
-    const std::string& GetPrefix() const final
+    const TStateName& GetPrefix() const final
     {
         return Prefix_;
     }
 
 protected:
-    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& name) const final
+    IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& name) const final
     {
         if (auto* manager = Managers_.FindPtr(name)) {
             return *manager;
@@ -114,7 +114,7 @@ protected:
         THROW_ERROR_EXCEPTION("Unknown external state manager %Qv", name);
     }
 
-    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const final
+    IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& name) const final
     {
         if (auto* joiner = Joiners_.FindPtr(name)) {
             return *joiner;
@@ -123,9 +123,9 @@ protected:
     }
 
 private:
-    const THashMap<std::string, IExternalStateManagerPtr> Managers_;
-    const THashMap<std::string, IExternalStateJoinerPtr> Joiners_;
-    const std::string Prefix_;
+    const THashMap<TStateName, IExternalStateManagerPtr> Managers_;
+    const THashMap<TStateName, IExternalStateJoinerPtr> Joiners_;
+    const TStateName Prefix_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -416,8 +416,8 @@ TEST_F(TSimpleStateAdapterTest, InitContextResolvesAdapter)
 {
     auto manager = MakeManager();
     auto initContext = New<TFakeInitContext>(
-        THashMap<std::string, IExternalStateManagerPtr>{{"profile", manager}},
-        THashMap<std::string, IExternalStateJoinerPtr>{});
+        THashMap<TStateName, IExternalStateManagerPtr>{{"profile", manager}},
+        THashMap<TStateName, IExternalStateJoinerPtr>{});
 
     auto adapter = initContext->CreateCompanionStateAdapter("profile");
     ASSERT_TRUE(adapter);
@@ -436,8 +436,8 @@ TEST_F(TSimpleStateAdapterTest, MissingAdapterIsSpecValidationError)
         MakeJoinerContext("NYT::NFlow::TStaticTableKeyVisitorJoiner"),
         MakeDynamicJoinerContext());
     auto initContext = New<TFakeInitContext>(
-        THashMap<std::string, IExternalStateManagerPtr>{},
-        THashMap<std::string, IExternalStateJoinerPtr>{{"joined", joiner}});
+        THashMap<TStateName, IExternalStateManagerPtr>{},
+        THashMap<TStateName, IExternalStateJoinerPtr>{{"joined", joiner}});
 
     EXPECT_THROW_WITH_SUBSTRING(
         initContext->CreateJoinedCompanionStateAdapter("joined"),

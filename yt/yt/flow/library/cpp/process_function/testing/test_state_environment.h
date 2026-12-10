@@ -119,17 +119,17 @@ public:
     //! passes to InitExternalStateClient). Lets a test plug in any IExternalStateManager — the
     //! in-memory simple one, or a real manager (e.g. a serializable-profile TProfileManager)
     //! constructed over a mock YT client.
-    void RegisterExternalState(TStringBuf name, IExternalStateManagerPtr manager);
+    void RegisterExternalState(const TStateName& name, IExternalStateManagerPtr manager);
 
     //! Convenience over RegisterExternalState: builds an in-memory simple manager, synced at
     //! every CommitEpoch, and returns it so the test can read the resulting state back via
     //! GetState(key) after the function ran.
     TInMemorySimpleExternalStateManagerPtr RegisterExternalState(
-        TStringBuf name,
+        const TStateName& name,
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema = nullptr);
     TInMemorySimpleExternalStateManagerPtr RegisterExternalState(
-        TStringBuf name,
+        const TStateName& name,
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema,
         TExternalStateTimestampSpecPtr timestampSpec);
@@ -137,16 +137,16 @@ public:
     //! Registers an arbitrary external state joiner under |name| (the name the function passes
     //! to InitExternalStateClient for a read-only TJoinedStateKeyClient). Preload is manual;
     //! Sync and CommitEpoch reset the joiner.
-    void RegisterExternalStateJoiner(TStringBuf name, IExternalStateJoinerPtr joiner);
+    void RegisterExternalStateJoiner(const TStateName& name, IExternalStateJoinerPtr joiner);
 
     //! Convenience over RegisterExternalStateJoiner: builds an in-memory simple joiner and
     //! returns it so the test can seed per-key state via GetMutableState before the function runs.
     TInMemorySimpleExternalStateJoinerPtr RegisterExternalStateJoiner(
-        TStringBuf name,
+        const TStateName& name,
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema = nullptr);
     TInMemorySimpleExternalStateJoinerPtr RegisterExternalStateJoiner(
-        TStringBuf name,
+        const TStateName& name,
         NTableClient::TTableSchemaPtr stateSchema,
         NTableClient::TTableSchemaPtr keySchema,
         TExternalStateTimestampSpecPtr timestampSpec);
@@ -159,8 +159,8 @@ public:
     //! itself. Returns the spec so the test can also place it in the runtime context's spec
     //! (`SetSpec`) for functions that read `GetSpec()->StateJoiners`.
     TStateJoinerSpecPtr RegisterStateJoiner(
-        TStringBuf name,
-        TStringBuf stateName,
+        const TStateName& name,
+        const TStateName& stateName,
         NTableClient::TTableSchemaPtr keySchemaOverride = nullptr);
 
     //! Reads back the key state named |name| for |key| after the function ran. Persists
@@ -168,7 +168,7 @@ public:
     //! tables, so it both verifies persistence and avoids the one-provider-per-name limit
     //! of the live manager.
     template <class TState>
-    TState ReadKeyState(TStringBuf name, const TKey& key)
+    TState ReadKeyState(const TStateName& name, const TKey& key)
     {
         auto initContext = MakeReloadedInitContext();
         auto client = NConcurrency::WaitFor(initContext->CreateMutableStateKeyClient<TState>(name)).ValueOrThrow();
@@ -178,7 +178,7 @@ public:
 
     template <class TState>
         requires std::derived_from<TState, TRefCounted>
-    TIntrusivePtr<TState> ReadRefCountedKeyState(TStringBuf name, const TKey& key)
+    TIntrusivePtr<TState> ReadRefCountedKeyState(const TStateName& name, const TKey& key)
     {
         auto initContext = MakeReloadedInitContext();
         auto client = NConcurrency::WaitFor(initContext->CreateMutableStateKeyClient<TState>(name)).ValueOrThrow();
@@ -190,9 +190,9 @@ public:
     //! Reads back external state of type |TState| for |key| from the manager registered under
     //! |name|, after the function ran. Symmetric to ReadKeyState (which reads internal state).
     template <class TState>
-    TState ReadExternalKeyState(TStringBuf name, const TKey& key)
+    TState ReadExternalKeyState(const TStateName& name, const TKey& key)
     {
-        auto it = ExternalManagers_->find(ExtendStateNamePrefix(/*prefix*/ {}, name));
+        auto it = ExternalManagers_->find(CanonicalizeStateName(name));
         YT_VERIFY(it != ExternalManagers_->end());
         auto holder = DynamicPointerCast<TStateHolder<TState>>(it->second->GetState(key));
         YT_VERIFY(holder);
@@ -200,8 +200,8 @@ public:
     }
 
 private:
-    using TExternalManagerMap = THashMap<std::string, IExternalStateManagerPtr>;
-    using TExternalJoinerMap = THashMap<std::string, IExternalStateJoinerPtr>;
+    using TExternalManagerMap = THashMap<TStateName, IExternalStateManagerPtr>;
+    using TExternalJoinerMap = THashMap<TStateName, IExternalStateJoinerPtr>;
     using TStaticResourceMap = THashMap<TResourceId, IResourcePtr>;
 
     TJobStateManagerContextPtr ManagerContext_;

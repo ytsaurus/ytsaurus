@@ -45,7 +45,7 @@ struct TStateAccessArgs
     std::optional<TComputationId> ComputationId;
     std::optional<TPartitionId> PartitionId;
     std::optional<NYson::TYsonString> KeyAsYson;
-    std::optional<std::string> Name;
+    std::optional<TStateName> Name;
     EFlowStateTarget Target{};
 
     REGISTER_YSON_STRUCT_LITE(TStateAccessArgs);
@@ -83,7 +83,7 @@ struct TKeyStateRow
 {
     TComputationId ComputationId;
     TKey Key;
-    THashMap<std::string, NYson::TYsonString> States;
+    THashMap<TStateName, NYson::TYsonString> States;
 
     REGISTER_YSON_STRUCT_LITE(TKeyStateRow);
 
@@ -98,7 +98,7 @@ struct TPartitionStateRow
 {
     std::optional<TComputationId> ComputationId;
     TPartitionId PartitionId;
-    THashMap<std::string, NYson::TYsonString> States;
+    THashMap<TStateName, NYson::TYsonString> States;
 
     REGISTER_YSON_STRUCT_LITE(TPartitionStateRow);
 
@@ -130,7 +130,7 @@ struct TMatchedStatesBucket
     : public NYTree::TYsonStructLite
 {
     i64 Total{};
-    THashMap<TComputationId, THashMap<std::string, i64>> Details;
+    THashMap<TComputationId, THashMap<TStateName, i64>> Details;
 
     REGISTER_YSON_STRUCT_LITE(TMatchedStatesBucket);
 
@@ -180,8 +180,8 @@ struct TControllerExternalStateJoinerEntry
 struct TControllerExternalStateBundle
 {
     NTableClient::TTableSchemaPtr ComputationKeySchema;
-    THashMap<std::string, TControllerExternalStateManagerEntry> Managers;
-    THashMap<std::string, TControllerExternalStateJoinerEntry> Joiners;
+    THashMap<TStateName, TControllerExternalStateManagerEntry> Managers;
+    THashMap<TStateName, TControllerExternalStateJoinerEntry> Joiners;
 
     // Anchors: keep the underlying caches and resources alive while entries are in use.
     TStateCachePtr StateCache;
@@ -211,7 +211,7 @@ TControllerExternalStateBundle BuildControllerExternalStateBundle(
 //! conversion). Callers propagate it to ``response.errors`` rather than throwing.
 struct TExternalStateFilter
 {
-    std::string Name;
+    TStateName Name;
     std::optional<TKey> ExactKey;
     std::optional<std::string> Error;
 };

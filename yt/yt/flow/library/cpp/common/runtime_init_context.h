@@ -26,7 +26,7 @@ struct IRuntimeInitContext
 {
 public:
     template <class TStateHolder>
-    TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient(TStringBuf name) const;
+    TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient(const TStateName& name) const;
 
     template <class TStateHolder>
     TFuture<TMutableStateKeyClient<TStateHolder>> CreateMutableStateKeyClient() const;
@@ -35,7 +35,7 @@ public:
     void InitClient(TMutableStateKeyClient<TStateHolder>& client) const;
 
     template <class TStateHolder>
-    void InitClient(TMutableStateKeyClient<TStateHolder>& client, TStringBuf name) const;
+    void InitClient(TMutableStateKeyClient<TStateHolder>& client, const TStateName& name) const;
 
     //! Read-only join over another computation's internal state, declared in
     //! ``TComputationSpec::StateJoiners[GetPrefix()]``. ``TStateHolder`` must match the target
@@ -47,7 +47,7 @@ public:
     void InitClient(TJoinedStateKeyClient<TStateHolder>& client) const;
 
     template <class TStateHolder>
-    void InitClient(TJoinedStateKeyClient<TStateHolder>& client, TStringBuf name) const;
+    void InitClient(TJoinedStateKeyClient<TStateHolder>& client, const TStateName& name) const;
 
     //! Looks up an external state manager declared in
     //! ``TComputationSpec::ExternalStateManagers[GetPrefix()]`` and wraps it in a typed key
@@ -60,10 +60,10 @@ public:
     void InitExternalStateClient(TJoinedStateKeyClient<TStateHolder>& client) const;
 
     template <class TStateHolder>
-    void InitExternalStateClient(TMutableStateKeyClient<TStateHolder>& client, TStringBuf name) const;
+    void InitExternalStateClient(TMutableStateKeyClient<TStateHolder>& client, const TStateName& name) const;
 
     template <class TStateHolder>
-    void InitExternalStateClient(TJoinedStateKeyClient<TStateHolder>& client, TStringBuf name) const;
+    void InitExternalStateClient(TJoinedStateKeyClient<TStateHolder>& client, const TStateName& name) const;
 
     //! Initializes |handle| as the async processor |name|: |start| runs its tasks, |resultHandler| processes
     //! their results. The callbacks live until the job stops, so bind methods with #Unretained().
@@ -120,11 +120,11 @@ public:
     virtual IInitContextPtr AsKey(TKey key) const = 0;
 
     virtual IRuntimeInitContextPtr WithPrefix(TStringBuf prefix) const = 0;
-    virtual const std::string& GetPrefix() const = 0;
+    virtual const TStateName& GetPrefix() const = 0;
 
 protected:
-    virtual IExternalStateManagerPtr GetExternalStateManagerOrThrow(const std::string& name) const = 0;
-    virtual IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const std::string& name) const = 0;
+    virtual IExternalStateManagerPtr GetExternalStateManagerOrThrow(const TStateName& name) const = 0;
+    virtual IExternalStateJoinerPtr GetExternalStateJoinerOrThrow(const TStateName& name) const = 0;
 
     //! Throws by default: only a host that processes the results of async processors has them.
     virtual void RegisterAsyncProcessor(TAsyncProcessorDescriptorPtr descriptor) const;
@@ -136,7 +136,7 @@ protected:
     //! Resolves |name| in |context| for init-context wrappers.
     static IExternalStateJoinerPtr ForwardExternalStateJoiner(
         const IRuntimeInitContextPtr& context,
-        const std::string& name);
+        const TStateName& name);
 };
 
 DEFINE_REFCOUNTED_TYPE(IRuntimeInitContext)

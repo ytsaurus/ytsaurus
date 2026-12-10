@@ -18,7 +18,7 @@ namespace NYT::NFlow::NCompanion {
 struct TTransformOrderedSourceCompanionParameters
     : public TCompanionComputationBaseAdapter<TTransformOrderedSourceComputation>::TParameters
 {
-    std::optional<THashSet<std::string>> InternalStates;
+    std::optional<THashSet<TStateName>> InternalStates;
 
     REGISTER_YSON_STRUCT(TTransformOrderedSourceCompanionParameters);
 
@@ -55,8 +55,8 @@ public:
     void DoProcess(IInputContextPtr input, IOutputCollectorPtr output) final;
 
 private:
-    THashMap<std::string, TMutableStateKeyClient<TCompanionState>> InternalStateClients_;
-    THashMap<std::string, ICompanionStateAdapterPtr> JoinedStateAdapters_;
+    THashMap<TStateName, TMutableStateKeyClient<TCompanionState>> InternalStateClients_;
+    THashMap<TStateName, ICompanionStateAdapterPtr> JoinedStateAdapters_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TTransformOrderedSourceCompanionComputation);

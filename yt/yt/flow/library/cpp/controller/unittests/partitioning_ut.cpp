@@ -50,7 +50,7 @@ public:
 
     void Init(IInitContextPtr context) override
     {
-        Calls.push_back(context->GetPrefix());
+        Calls.emplace_back(context->GetPrefix().Underlying());
         TBase::Init(std::move(context));
         if (OnInit) {
             OnInit(this);

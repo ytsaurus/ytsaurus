@@ -31,8 +31,8 @@ TEntityControllerStateMap GetEntityControllerStates(
     }
 
     for (const auto& [name, state] : *computationStates) {
-        if (name.starts_with(prefix)) {
-            result.emplace(name.substr(prefix.size()), state);
+        if (auto path = name.Underlying(); path.starts_with(prefix)) {
+            result.emplace(TStateName(path.substr(prefix.size())), state);
         }
     }
 
@@ -57,7 +57,7 @@ void FillDataChannelEdges(
     auto getChannels = [&] (
         TStringBuf kind,
         const TComputationId& computationId,
-        TStringBuf name,
+        const auto& name,
         const std::function<std::vector<TDataChannel>()>& compute) -> std::vector<TDataChannel> {
         // Describe must never fail because of one entity; parse errors are reported by ValidateSpecs.
         try {
@@ -109,7 +109,7 @@ void FillDataChannelEdges(
 
     for (const auto& [computationId, computationSpec] : pipelineSpec->Computations) {
         for (const auto& [localStreamId, sourceSpec] : computationSpec->SourceStreams) {
-            auto channels = getChannels("source_stream", computationId, localStreamId.Underlying(), [&] {
+            auto channels = getChannels("source_stream", computationId, localStreamId, [&] {
                 auto traits = registry->CreateSourceDescribeTraits(sourceSpec->SourceClassName, describeTraitsContext);
                 const auto* parameters = parsedParameters.Sources.FindPtr(std::pair(computationId, localStreamId));
                 if (!traits || !parameters) {
@@ -131,7 +131,7 @@ void FillDataChannelEdges(
                 continue;
             }
 
-            auto channels = getChannels("sink", computationId, localSinkId.Underlying(), [&] {
+            auto channels = getChannels("sink", computationId, localSinkId, [&] {
                 auto traits = registry->CreateSinkDescribeTraits(sinkSpec->SinkClassName, describeTraitsContext);
                 const auto* parameters = parsedParameters.Sinks.FindPtr(std::pair(computationId, localSinkId));
                 if (!traits || !parameters) {
@@ -167,7 +167,7 @@ void FillDataChannelEdges(
             // Null names and external names mean the scan-all mode: all internal states and external state managers.
             bool visitsOwnState = (!streamSpec->Names && !streamSpec->ExternalNames) ||
                 (streamSpec->Names && !streamSpec->Names->empty());
-            auto addVisitedNames = [&] (const std::optional<THashSet<std::string>>& names) {
+            auto addVisitedNames = [&] (const std::optional<THashSet<TStateName>>& names) {
                 if (!names) {
                     return;
                 }
