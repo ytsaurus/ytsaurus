@@ -4,11 +4,13 @@ from yt_commands import (
     authors, print_debug, wait, retry, wait_breakpoint, release_breakpoint, with_breakpoint, events_on_fs,
     create, get,
     set, remove, exists, create_tmpdir, create_user, make_ace, insert_rows, select_rows, lookup_rows,
-    read_table, write_table, map, reduce, map_reduce,
+    create_table, read_table, write_table, map, reduce, map_reduce,
     sort, list_jobs, get_job, get_job_input,
     get_job_stderr, get_job_stderr_paged, get_job_spec, get_job_input_paths,
     clean_operations, sync_create_cells, update_op_parameters, raises_yt_error,
     gc_collect, run_test_vanilla, wait_no_assert, update_controller_agent_config)
+
+from yt_type_helpers import make_schema
 
 import yt.environment.init_operations_archive as init_operations_archive
 from yt.wrapper.common import uuid_hash_pair
@@ -577,6 +579,48 @@ class TestGetJobInput(YTEnvSetup):
         else:
             # TODO(babenko): maybe stricter condition?
             wait(lambda: len(get_job_spec_rows_for_jobs(job_ids)) > 0)
+
+    @authors("dagorokhov")
+    def test_get_job_input_paths_input_query_use_system_columns(self):
+        schema = make_schema(
+            [{"name": "host", "type": "string", "sort_order": "ascending"}],
+            strict=True,
+        )
+        create_table("//tmp/in1", schema=schema)
+        create_table("//tmp/in2", schema=schema)
+        create_table("//tmp/out")
+
+        write_table("//tmp/in1", [{"host": "bb.ru"}])
+        write_table("//tmp/in2", [{"host": "cc.ru"}])
+
+        op = map_reduce(
+            in_=["//tmp/in1", "//tmp/in2"],
+            out="//tmp/out",
+            mapper_command="cat > /dev/null",
+            reducer_command="cat",
+            sort_by="host",
+            spec={
+                "input_query": "host WHERE `$table_index` = 0",
+                "input_query_options": {
+                    "use_system_columns": True,
+                },
+                "max_failed_job_count": 1,
+            },
+        )
+
+        def get_completed_mapper_ids():
+            job_ids = op.list_jobs(type="partition_map", state="completed")
+            assert len(job_ids) == 1
+            return job_ids
+
+        job_ids = retry(get_completed_mapper_ids, retry_timeout=datetime.timedelta(seconds=30))
+        wait_for_data_in_job_archive(op.id, job_ids)
+
+        paths = yson.loads(get_job_input_paths(job_ids[0]))
+        assert paths == yson.loads(b"""[
+            <ranges=[{lower_limit={row_index=0};upper_limit={row_index=1}}]>"//tmp/in1";
+            <ranges=[{lower_limit={row_index=0};upper_limit={row_index=1}}]>"//tmp/in2";
+        ]""")
 
 
 class TestGetJobStderr(YTEnvSetup):
