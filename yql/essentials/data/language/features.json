@@ -1,4 +1,8 @@
 {
+    "MergeStatement": {
+        "min_langver": "max",
+        "description": "MERGE statement"
+    },
     "Experiments": {
         "min_langver": "max",
         "is_backport_allowed": true

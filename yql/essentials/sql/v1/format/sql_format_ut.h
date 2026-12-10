@@ -2888,4 +2888,76 @@ Y_UNIT_TEST(WithCTE) {
     setup.Run(cases);
 }
 
+Y_UNIT_TEST(MergeStatement) {
+    TCases cases = {
+        {
+            TrimIndent(R"sql(
+                merge into target as t
+                using source as s
+                on t.id = s.id
+                when matched then update set t.value = s.value
+                when not matched by target then insert (id, value) values (s.id, s.value)
+                when not matched by source and s.status = 'DELETED' then delete;
+            )sql"),
+            TrimIndent(R"sql(
+                MERGE INTO target AS t
+                USING source AS s
+                ON t.id == s.id
+                WHEN MATCHED THEN
+                    UPDATE SET t.value = s.value
+                WHEN NOT MATCHED BY TARGET THEN
+                    INSERT (
+                        id,
+                        value
+                    )
+                    VALUES
+                        (s.id, s.value)
+                WHEN NOT MATCHED BY SOURCE AND s.status == 'DELETED' THEN
+                    DELETE;
+
+            )sql")
+        },
+        {
+            TrimIndent(R"sql(
+                merge into target as t
+                using source as s
+                on t.id = s.id
+                when not matched by source and (s.status = 'DELETED' or s.value = 'NULL') then delete;
+            )sql"),
+            TrimIndent(R"sql(
+                MERGE INTO target AS t
+                USING source AS s
+                ON t.id == s.id
+                WHEN NOT MATCHED BY SOURCE AND (s.status == 'DELETED' OR s.value == 'NULL') THEN
+                    DELETE;
+
+            )sql")
+        },
+        {
+            TrimIndent(R"sql(
+                merge into target
+                using source
+                on target.id = source.id
+                when matched then insert (id) values (source.id);
+            )sql"),
+            TrimIndent(R"sql(
+                MERGE INTO target
+                USING source
+                ON target.id == source.id
+                WHEN MATCHED THEN
+                    INSERT (
+                        id
+                    )
+                    VALUES
+                        (source.id)
+                ;
+
+            )sql")
+        }
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
 // NOLINTEND(misc-definitions-in-headers)

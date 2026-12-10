@@ -1148,15 +1148,16 @@ merge_stmt: MERGE INTO simple_table_ref_core (AS an_id)?
     merge_when_clause+;
 
 merge_when_clause:
-    WHEN merge_match_type merge_branch_condition* THEN merge_action
+    WHEN merge_match_type merge_branch_condition? THEN merge_action
 ;
 
 merge_match_type:
     MATCHED
-    | NOT MATCHED BY (TARGET | SOURCE)
+    | NOT MATCHED BY TARGET
+    | NOT MATCHED BY SOURCE
 ;
 
-merge_branch_condition: AND expr;
+merge_branch_condition: AND or_subexpr*;
 
 merge_action:
     DELETE
@@ -1454,7 +1455,6 @@ keyword_expr_uncompat:
   | JSON_EXISTS
   | JSON_VALUE
   | JSON_QUERY
-  | MATCHED
   | NOT
   | NULL
   | PROCESS
@@ -1631,12 +1631,13 @@ keyword_as_compat:
   | LOGIN
   | ENCODING
   | MANAGE
-  | MERGE
   | MATCH
+  | MATCHED
   | MATCHES
   | MATCH_RECOGNIZE
   | MATERIALIZE
   | MEASURES
+  | MERGE
   | MICROSECONDS
   | MILLISECONDS
   | MODIFY
@@ -1883,12 +1884,13 @@ keyword_compat: (
   | LOGIN
   | ENCODING
   | MANAGE
-  | MERGE
   | MATCH
   | MATCHES
+  | MATCHED
   | MATCH_RECOGNIZE
   | MATERIALIZE
   | MEASURES
+  | MERGE
   | MICROSECONDS
   | MILLISECONDS
   | MODIFY

@@ -1276,11 +1276,14 @@ private:
             VisitKeyword(clause.GetToken1());
             Visit(clause.GetRule_merge_match_type2());
 
-            for (const auto& cond_block : clause.GetBlock3()) {
-                const auto& cond = cond_block.GetRule_merge_branch_condition1();
+            if (clause.HasBlock3()) {
+                const auto& merge_condition = clause.GetBlock3().GetRule_merge_branch_condition1();
 
-                VisitKeyword(cond.GetToken1());
-                Visit(cond.GetRule_expr2());
+                VisitKeyword(merge_condition.GetToken1());
+
+                for (const auto& cond : merge_condition.GetBlock2()) {
+                    Visit(cond.GetRule_or_subexpr1());
+                }
             }
 
             VisitKeyword(clause.GetToken4());

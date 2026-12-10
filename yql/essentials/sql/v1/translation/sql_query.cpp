@@ -1826,6 +1826,14 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             break;
         }
         case TRule_sql_stmt_core::kAltSqlStmtCore75: {
+            if (!Ctx_.EnsureAvailable(Ctx_.Pos(), NYql::NFeature::MergeStatement)) {
+                return false;
+            }
+
+            Ctx_.Error() << "MERGE statement not supported";
+
+            return false;
+
             break;
         }
         case TRule_sql_stmt_core::ALT_NOT_SET:
