@@ -398,6 +398,43 @@ func TestACLUpdate(t *testing.T) {
 	waitOpACL(t, env, "test8", customACL)
 }
 
+func TestRootACLUpdateForInactiveOplet(t *testing.T) {
+	env, agent := helpers.PrepareAgent(t)
+	const alias = "inactive-acl"
+	createStrawberryOp(t, env, alias)
+	setSpecletOption(t, env, alias, "active", false)
+
+	customACL := []yt.ACE{
+		{
+			Action:          yt.ActionAllow,
+			Subjects:        []string{"everyone"},
+			Permissions:     []yt.Permission{yt.PermissionRead},
+			InheritanceMode: yt.InheritanceModeObjectAndDescendants,
+		},
+	}
+	setACL(t, env, alias, customACL)
+
+	agent.Start()
+	defer agent.Stop()
+
+	aclPath := env.StrawberryRoot.Child(alias).Attr("acl")
+	waitRootACL := func(expected []yt.ACE) {
+		helpers.Wait(t, func() bool {
+			var actual []yt.ACE
+			require.NoError(t, env.YT.GetNode(env.Ctx, aclPath, &actual, nil))
+			return reflect.DeepEqual(actual, expected)
+		})
+	}
+	waitRootACL(customACL)
+
+	setAttr(t, env, alias, "acl", []yt.ACE{})
+	waitRootACL(customACL)
+
+	setACL(t, env, alias, []yt.ACE{})
+	waitRootACL(nil)
+	require.Nil(t, getOp(t, env, alias))
+}
+
 func TestForceRestart(t *testing.T) {
 	env, agent := helpers.PrepareAgent(t)
 	agent.Start()
