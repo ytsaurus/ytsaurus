@@ -98,7 +98,7 @@ TFuture<void> TUserSlotBase::CleanProcesses()
         return CleanProcessesFuture_;
     }
 
-    PreparationCanceled_ = true;
+    CancelPreparation();
 
     CleanProcessesFuture_ = JobProxyPreparationFuture_.Apply(BIND(
         &IJobEnvironment::CleanProcesses,
@@ -140,6 +140,8 @@ void TUserSlotBase::CancelPreparation()
     VerifyEnabled();
 
     PreparationCanceled_ = true;
+    JobProxyPreparationFuture_.Cancel(TError("Job preparation canceled")
+        .With("slot_index", SlotIndex_));
 }
 
 void TUserSlotBase::Prepare()
@@ -181,11 +183,10 @@ TFuture<void> TUserSlotBase::RunJobProxy(
 
     return RunPreparationAction(
         /*actionName*/ "RunJobProxy",
-        // Job proxy preparation is uncancelable, otherwise we might try to kill
-        // a never-started job proxy process.
         /*uncancelable*/ true,
         [&] {
             auto preparationPromise = NewPromise<void>();
+            preparationPromise.OnCanceled(GetCurrentFiberCanceler());
             JobProxyPreparationFuture_ = preparationPromise.ToFuture();
             auto finally = Finally([&] {
                 preparationPromise.Set();
@@ -209,11 +210,6 @@ TFuture<void> TUserSlotBase::RunJobProxy(
 
             YT_TLOG_DEBUG("Finish making job proxy config")
                 .With("JobId", jobId);
-
-            if (PreparationCanceled_) {
-                return MakeFuture<void>(TError("Job preparation canceled")
-                    .With("slot_index", SlotIndex_));
-            }
 
             auto result = JobEnvironment_->RunJobProxy(
                 config,

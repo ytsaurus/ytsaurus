@@ -4577,6 +4577,23 @@ class TestJobCleanup(YTEnvSetup):
     }
 
     @authors("dann239")
+    @pytest.mark.parametrize("delay_stage", ["before", "after"])
+    def test_abort_cancels_job_proxy_preparation(self, delay_stage):
+        op = run_test_vanilla(
+            with_breakpoint("BREAKPOINT"),
+            spec={"job_testing_options": {f"delay_{delay_stage}_run_job_proxy": 120000}},
+        )
+        wait(lambda: op.list_jobs())
+        job_id, = op.list_jobs()
+        job_phase = "spawning_job_proxy" if delay_stage == "before" else "running"
+        wait(lambda: op.get_job_phase(job_id) == job_phase, ignore_exceptions=True)
+        node_orchid_path = op.get_job_node_orchid_path(job_id)
+
+        op.abort()
+        wait(lambda: get(f"{node_orchid_path}/exec_node/slot_manager/free_slot_count") == 2)
+        assert not any(container.endswith("/jp") for container in self.Env.list_node_subcontainers(0))
+
+    @authors("dann239")
     @pytest.mark.parametrize("job_phase", ["running", "preparing_artifacts"])
     def test_job_cleanup_with_disabled_environment(self, job_phase):
         from porto import Connection
