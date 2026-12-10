@@ -21,6 +21,7 @@ struct TJobEnvironmentCapabilities
 {
     bool SupportsVolumeReuse = false;
     bool SupportsGpuLayers = false;
+    bool SupportsSidecars = false;
     bool SupportsSidecarDockerImages = true;
     bool SupportsSidecarVolumeMounts = true;
     bool UsePrivilegedFilesystemAccess = true;

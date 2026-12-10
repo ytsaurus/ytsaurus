@@ -15,11 +15,12 @@ THostUserSlot::THostUserSlot(TUserSlotContext context)
     : TUserSlotBase(std::move(context))
 { }
 
-TFuture<std::vector<TVolumeResultPtr>> THostUserSlot::PrepareNonRootVolumes(
+TFuture<TVolumesPreparationResult> THostUserSlot::PrepareNonRootVolumes(
     TJobId jobId,
     const IVolumePtr& rootVolume,
     const std::vector<TBaseVolumeParamsPtr>& volumeParams,
-    const std::vector<TVolumeMountPtr>& volumeMounts)
+    const std::vector<TVolumeMountPtr>& volumeMounts,
+    const TJobFSSecretaryPtr& fsSecretary)
 {
     for (const auto& volume : volumeParams) {
         YT_VERIFY(volume->LayerArtifactKeys.GetAll().empty());
@@ -34,7 +35,8 @@ TFuture<std::vector<TVolumeResultPtr>> THostUserSlot::PrepareNonRootVolumes(
                 sandboxPath,
                 jobId,
                 volumeParams,
-                volumeMounts);
+                volumeMounts,
+                fsSecretary);
         }));
 }
 

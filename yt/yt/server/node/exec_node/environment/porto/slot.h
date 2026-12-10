@@ -26,25 +26,28 @@ public:
         const std::vector<TOverlayLayerPreparationOptions>& layerOptions,
         const TArtifactDownloadContext& artifactDownloadContext);
 
-    TFuture<IVolumePtr> PrepareRootVolume(
-        std::vector<TOverlayData> overlayDataArray,
-        const TBaseVolumeParamsPtr& volumeParams,
+    TFuture<TVolumesPreparationResult> PrepareRootVolumes(
+        const std::vector<TBaseVolumeParamsPtr>& volumeParams,
+        std::vector<std::vector<TOverlayData>> perVolumeOverlayData,
+        const TPortoJobFSSecretaryPtr& fsSecretary,
         const TVolumePreparationOptions& options);
 
     TFuture<IVolumePtr> RbindRootVolume(
         const IVolumePtr& volume);
 
-    TFuture<IVolumePtr> PrepareGpuCheckVolume(
+    TFuture<void> PrepareGpuCheckVolume(
         std::vector<TOverlayData> overlayDataArray,
         const TBaseVolumeParamsPtr& volumeParams,
+        const TPortoJobFSSecretaryPtr& fsSecretary,
         const TVolumePreparationOptions& options);
 
-    TFuture<std::vector<TVolumeResultPtr>> PrepareNonRootVolumes(
+    TFuture<TVolumesPreparationResult> PrepareNonRootVolumes(
         TJobId jobId,
         const IVolumePtr& rootVolume,
-        const std::vector<TBaseVolumeParamsPtr>& volumeParams,
+        const std::vector<TBaseVolumeParamsPtr>& volumesToPrepare,
         std::vector<std::vector<TOverlayData>> perVolumeOverlayData,
-        const std::vector<TVolumeMountPtr>& volumeMounts);
+        const std::vector<TVolumeMountPtr>& volumeMounts,
+        const TPortoJobFSSecretaryPtr& fsSecretary);
 
     TFuture<void> LinkVolumes(
         const IVolumePtr& rootVolume,
@@ -52,7 +55,7 @@ public:
         const std::vector<TVolumeMountPtr>& volumeMounts);
 
     TFuture<void> CreateRootVolumeDirectories(const IVolumePtr& rootVolume, int userId) const;
-    TFuture<void> ValidateRootFS(const IVolumePtr& rootVolume) const override;
+    TFuture<void> ValidateJobRootFS(const IVolumePtr& rootVolume) const override;
 
 private:
     TNonNullPtr<IPortoVolumeManager> GetVolumeManager() const;

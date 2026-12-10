@@ -17,6 +17,8 @@
 #include <yt/yt/server/lib/nbd/public.h>
 #include <yt/yt/server/lib/nbd/image/public.h>
 
+#include <yt/yt/ytlib/api/native/public.h>
+
 #include <yt/yt/ytlib/chunk_client/public.h>
 #include <yt/yt/ytlib/chunk_client/session_id.h>
 
@@ -40,7 +42,7 @@ namespace NYT::NExecNode {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TLayerLocationPtr PickLocation(
+TErrorOr<TLayerLocationPtr> PickLocation(
     const std::vector<TLayerLocationPtr>& locations,
     std::function<bool(const TLayerLocationPtr&, const TLayerLocationPtr&)> isBetter);
 
@@ -137,6 +139,7 @@ class TNbdVolumeFactory
 public:
     using TVolume = TCachedVolume<std::string>;
     using TVolumePtr = TIntrusivePtr<TVolume>;
+    using TVolumeCreatedCallback = TCallback<TFuture<void>(const IVolumePtr&)>;
     using TVolumeFactory = TExtendedCallback<IVolumePtr(
         NProfiling::TTagSet tagSet,
         TVolumeMeta volumeMeta,
@@ -158,7 +161,8 @@ public:
     TFuture<IVolumePtr> CreateVolume(
         TGuid tag,
         const TVolumePreparationContext& context,
-        TPrepareRWNbdVolumeOptions options);
+        TPrepareRWNbdVolumeOptions options,
+        TVolumeCreatedCallback onVolumeCreated);
 
 private:
     const NClusterNode::TClusterNodeDynamicConfigManagerPtr DynamicConfigManager_;
@@ -166,6 +170,9 @@ private:
 
     static void ValidatePrepareRONbdVolumeOptions(const TPrepareRONbdVolumeOptions& options);
     static void ValidatePrepareRWNbdVolumeOptions(const TPrepareRWNbdVolumeOptions& options);
+
+    static TErrorOr<NObjectClient::TCellTag> PickChunkHostMasterCellTag(
+        const NApi::NNative::IConnectionPtr& connection);
 
     TInsertCookie GetInsertCookie(const std::string& deviceId, const NNbd::INbdServerPtr& nbdServer);
 
@@ -185,7 +192,8 @@ private:
         NProfiling::TTagSet tagSet,
         TFuture<NNbd::IBlockDevicePtr> deviceFuture,
         TCreateNbdVolumeOptions options,
-        TVolumeFactory volumeFactory);
+        TVolumeFactory volumeFactory,
+        TVolumeCreatedCallback onVolumeCreated = {});
 
     // RO volumes start here.
 
@@ -214,7 +222,8 @@ private:
     //! Opens a data node session for the device, then prepares the volume on it.
     TFuture<IVolumePtr> OpenSessionAndPrepareRWChunkNbdVolume(
         TGuid tag,
-        TPrepareRWNbdVolumeOptions options);
+        TPrepareRWNbdVolumeOptions options,
+        TVolumeCreatedCallback onVolumeCreated);
 
     //! Create RW NBD volume. The order of creation is as follows:
     //! 1. Create RW NBD device.
@@ -222,7 +231,8 @@ private:
     //! 3. Create RW NBD porto volume connected to RW NBD device.
     TFuture<IVolumePtr> PrepareRWChunkNbdVolume(
         TGuid tag,
-        TPrepareRWNbdVolumeOptions options);
+        TPrepareRWNbdVolumeOptions options,
+        TVolumeCreatedCallback onVolumeCreated);
 
     TFuture<std::vector<std::string>> FindDataNodesWithMedium(
         const NYT::NChunkClient::TSessionId& sessionId,
@@ -246,7 +256,10 @@ private:
     TFuture<IVolumePtr> PrepareRWJournalNbdVolume(
         TGuid tag,
         const TVolumePreparationContext& context,
-        TPrepareRWNbdVolumeOptions options);
+        TPrepareRWNbdVolumeOptions options,
+        TVolumeCreatedCallback onVolumeCreated);
+
+    friend class TNbdVolumeFactoryTestPeer;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -278,7 +291,7 @@ public:
     bool IsEnabled() const;
 
     //! Pick best location for new volume operations.
-    TLayerLocationPtr PickVolumeLocation() const;
+    TErrorOr<TLayerLocationPtr> PickVolumeLocation() const;
 
     //! Pick best location for new layer operations.
     TLayerLocationPtr PickLayerLocation() const;

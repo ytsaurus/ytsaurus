@@ -23,21 +23,31 @@ struct IPortoVolumeManager
 
     virtual void MarkLayersAsNotRemovable() const = 0;
 
-    //! Create root overlayfs volume from pre-prepared overlay layer data.
-    virtual TFuture<IVolumePtr> PrepareVolume(
+    //! Registers the first physical volume on the caller's invoker before continuing preparation.
+    virtual TFuture<TVolumeResultPtr> PrepareVolume(
         std::vector<TOverlayData> overlayDataArray,
         TBaseVolumeParamsPtr volumeParams,
+        const TCallback<void(const TVolumeResultPtr&)>& onVolumeCreated,
+        const TVolumePreparationContext& context,
+        const TVolumePreparationOptions& options = {}) = 0;
+
+    //! Prepare root volumes from pre-prepared overlay layer data.
+    //! perVolumeOverlayData[i] is the overlay data for volumes[i].
+    //! Waits for all preparations and returns prepared volumes together with any errors.
+    virtual TFuture<TVolumesPreparationResult> PrepareRootVolumes(
+        const std::vector<TBaseVolumeParamsPtr>& volumes,
+        std::vector<std::vector<TOverlayData>> perVolumeOverlayData,
+        const TPortoJobFSSecretaryPtr& fsSecretary,
         const TVolumePreparationContext& context,
         const TVolumePreparationOptions& options = {}) = 0;
 
     //! Prepare non-root volumes from pre-prepared overlay layer data.
     //! perVolumeOverlayData[i] is the overlay data for volumes[i].
-    virtual TFuture<std::vector<TVolumeResultPtr>> PrepareNonRootVolumes(
-        const std::optional<std::string>& sandboxPath,
+    virtual TFuture<TVolumesPreparationResult> PrepareNonRootVolumes(
         TJobId jobId,
         const std::vector<TBaseVolumeParamsPtr>& volumes,
         std::vector<std::vector<TOverlayData>> perVolumeOverlayData,
-        const std::vector<TVolumeMountPtr>& volumeMounts,
+        const TPortoJobFSSecretaryPtr& fsSecretary,
         const TVolumePreparationContext& context) = 0;
 
     //! Prepare overlay layers (download/import) for a set of artifact keys.
