@@ -99,7 +99,6 @@ const DB::ASTSelectQuery& GetSingleSelectQuery(const DB::ASTCreateQuery& create)
 
 struct TMaterializedViewSource
 {
-    EMaterializedViewSourceType Type;
     std::optional<DB::StorageID> TableId;
     TYPath TableRangePath;
 };
@@ -131,7 +130,6 @@ TMaterializedViewSource GetMaterializedViewSource(
         }
 
         return {
-            .Type = EMaterializedViewSourceType::TableRange,
             .TableRangePath = TRichYPath::Parse(literal->value.safeGet<std::string>()).GetPath(),
         };
     }
@@ -149,7 +147,6 @@ TMaterializedViewSource GetMaterializedViewSource(
         tableId.database_name = context->getCurrentDatabase();
     }
     return {
-        .Type = EMaterializedViewSourceType::StaticTable,
         .TableId = std::move(tableId),
     };
 }
@@ -466,31 +463,23 @@ TMaterializedViewConfiguration BuildMaterializedViewConfiguration(
     }
 
     auto source = GetMaterializedViewSource(clonedCreate, context);
-    TTablePtr sourceTable;
-    TYPath sourcePath;
-    if (source.Type == EMaterializedViewSourceType::StaticTable) {
-        auto sourceStorage = DB::DatabaseCatalog::instance().getTable(*source.TableId, context);
-        sourceTable = getSingleTable(
-            std::dynamic_pointer_cast<IStorageDistributor>(sourceStorage),
-            "source");
-        sourcePath = sourceTable->GetPath();
-    } else {
-        sourcePath = source.TableRangePath;
-    }
-
-    if (source.Type == EMaterializedViewSourceType::TableRange) {
-        auto sourceObjectId = GetTableRangeObjectId(queryContext, sourcePath);
+    if (!source.TableId) {
         return {
             .CreateStatement = DB::getObjectDefinitionFromCreateQuery(cloned),
             .Creator = user,
-            .SourceType = source.Type,
-            .SourcePath = sourcePath,
+            .SourceType = EMaterializedViewSourceType::TableRange,
+            .SourcePath = source.TableRangePath,
             .TargetPath = targetPath,
-            .SourceObjectId = sourceObjectId,
+            .SourceObjectId = GetTableRangeObjectId(queryContext, source.TableRangePath),
             .Populate = populate,
         };
     }
 
+    auto sourceStorage = DB::DatabaseCatalog::instance().getTable(*source.TableId, context);
+    auto sourceTable = getSingleTable(
+        std::dynamic_pointer_cast<IStorageDistributor>(sourceStorage),
+        "source");
+    auto sourcePath = sourceTable->GetPath();
     if (sourceTable->Dynamic) {
         if (sourceTable->Schema->IsSorted()) {
             THROW_ERROR_EXCEPTION("Materialized view dynamic source must be an ordered table")
