@@ -265,6 +265,9 @@ message TUserJobSpec
     // Memory size reserved at job launch, in bytes.
     required int64 memory_reserve = 9;
 
+    // Tmpfs capacity is independent of the reservation; account growth during preparation too.
+    optional bool enable_tmpfs_reservation_overcommit = 93 [default = false];
+
     // Transaction for creating chunks for stderr and core tables.
     required NYT.NProto.TGuid debug_transaction_id = 8;
 

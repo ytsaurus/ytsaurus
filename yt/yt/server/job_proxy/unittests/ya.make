@@ -6,6 +6,7 @@ INCLUDE(${ARCADIA_ROOT}/yt/ya_allocator.inc)
 
 SRCS(
     asan_warning_filter_ut.cpp
+    memory_tracker_ut.cpp
     stderr_writer_ut.cpp
 )
 

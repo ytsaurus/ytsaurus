@@ -1215,15 +1215,43 @@ TJobResult TJobProxy::RunJob()
         Abort(EJobProxyExitCode::JobProxyPrepareFailed);
     }
 
+    bool accountTmpfsDuringPreparation =
+        GetJobSpecHelper()->GetJobSpecExt().has_user_job_spec() &&
+        GetJobSpecHelper()->GetJobSpecExt().user_job_spec().enable_tmpfs_reservation_overcommit() &&
+        !Config_->TmpfsManager->TmpfsPaths.empty();
+    if (accountTmpfsDuringPreparation) {
+        HeartbeatExecutor_->Start();
+        MemoryWatchdogExecutor_->Start();
+    }
+
     job->PrepareArtifacts();
+
+    if (accountTmpfsDuringPreparation) {
+        // Report end-of-preparation memory usage before transitioning out of artifact preparation.
+        auto executedEvent = MemoryWatchdogExecutor_->GetExecutedEvent();
+        MemoryWatchdogExecutor_->ScheduleOutOfBand();
+        auto error = WaitFor(executedEvent);
+        if (error.IsOK()) {
+            error = WaitFor(LastResourceUpdateFuture_);
+        }
+        if (!error.IsOK()) {
+            YT_TLOG_ERROR("Failed to report memory usage after artifact preparation")
+                .With(error);
+            Abort(EJobProxyExitCode::ResourcesUpdateFailed);
+        }
+    }
+
     OnArtifactsPrepared();
 
     if (GetJobSpecHelper()->GetJobTestingOptions()->FailBeforeJobStart) {
         THROW_ERROR_EXCEPTION("Fail before job started");
     }
 
-    MemoryWatchdogExecutor_->Start();
-    HeartbeatExecutor_->Start();
+    if (!accountTmpfsDuringPreparation) {
+        MemoryWatchdogExecutor_->Start();
+        HeartbeatExecutor_->Start();
+    }
+
     CpuMonitor_->Start();
 
     if (GetJobSpecHelper()->HasSidecars()) {
@@ -1853,17 +1881,18 @@ const IJobSpecHelperPtr& TJobProxy::GetJobSpecHelper() const
     return JobSpecHelper_;
 }
 
-void TJobProxy::UpdateResourceUsage()
+TFuture<void> TJobProxy::UpdateResourceUsage()
 {
-    // Fire-and-forget.
     auto req = SupervisorProxy_->UpdateResourceUsage();
     ToProto(req->mutable_job_id(), JobId_);
+    auto memoryReserve = RequestedMemoryReserve_.load();
     auto* resourceUsage = req->mutable_resource_usage();
     resourceUsage->set_cpu(CpuGuarantee_);
     resourceUsage->set_network(NetworkUsage_);
-    resourceUsage->set_memory(RequestedMemoryReserve_);
+    resourceUsage->set_memory(memoryReserve);
     // TODO(pogorelov): Looks like reordering could happen here. Fix it.
-    req->Invoke().Subscribe(BIND(&TJobProxy::OnResourcesUpdated, MakeWeak(this), RequestedMemoryReserve_.load()));
+    return req->Invoke().AsVoid().Apply(
+        BIND(&TJobProxy::OnResourcesUpdated, MakeWeak(this), memoryReserve));
 }
 
 void TJobProxy::OnSpawned()
@@ -1919,7 +1948,7 @@ void TJobProxy::ReleaseNetwork()
 {
     YT_TLOG_INFO("Releasing network");
     NetworkUsage_ = 0;
-    UpdateResourceUsage();
+    YT_UNUSED_FUTURE(UpdateResourceUsage());
 }
 
 void TJobProxy::OnPrepared()
@@ -2109,7 +2138,7 @@ void TJobProxy::CheckMemoryUsage()
         YT_TLOG_ERROR_UNLESS(error.IsOK(), "Failed to send heartbeat before memory reserve increase")
             .With(error);
         RequestedMemoryReserve_ = memoryReserve;
-        UpdateResourceUsage();
+        LastResourceUpdateFuture_ = UpdateResourceUsage();
     }
 }
 
@@ -2258,7 +2287,7 @@ bool TJobProxy::TrySetCpuGuarantee(double cpuGuarantee)
             .With("OldCpuShare", CpuGuarantee_.load())
             .With("NewCpuShare", cpuGuarantee);
         SetCpuGuarantee(cpuGuarantee);
-        UpdateResourceUsage();
+        YT_UNUSED_FUTURE(UpdateResourceUsage());
         return true;
     } else {
         YT_TLOG_INFO("Unable to change CPU share: environment is not set");
