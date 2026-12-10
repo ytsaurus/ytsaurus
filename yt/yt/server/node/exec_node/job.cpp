@@ -2923,6 +2923,8 @@ std::vector<TGpuSlotPtr> TJob::GetGpuSlots() const
 
 void TJob::OnJobProxyFinished(const TError& error)
 {
+    // NB(dann239): If preparation was canceled, this might be called before the job proxy actually exits.
+
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
     YT_TLOG_INFO("Job proxy finished")
