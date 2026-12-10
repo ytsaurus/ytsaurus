@@ -926,7 +926,6 @@ private:
                 }
 
                 for (const auto& rowset : rowsets) {
-                    response.add_raw_result_incomplete(rowset.RawResultIncomplete);
                     response.add_incomplete(rowset.Incomplete);
                     if (rowset.Error.IsOK()) {
                         attachments.push_back(rowset.WireRowset);
@@ -950,8 +949,11 @@ private:
                         response.add_full_result();
                     }
                 }
-                for (const auto& rowset : rowsets) {
-                    attachments.push_back(rowset.RawResult ? rowset.RawResult.ToSharedRef() : TSharedRef());
+                if (request.build_raw_result()) {
+                    for (const auto& rowset : rowsets) {
+                        response.add_raw_result_incomplete(rowset.RawResultIncomplete);
+                        attachments.push_back(rowset.RawResult ? rowset.RawResult.ToSharedRef() : TSharedRef());
+                    }
                 }
             }
 
