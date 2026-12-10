@@ -131,6 +131,12 @@ class TestGrafting(YTEnvSetup):
         with raises_yt_error("Scion cannot be cloned"):
             copy("//tmp/sequoia1", "//tmp/sequoia2")
 
+    @authors("h0pless")
+    def test_rootstock_removal(self):
+        create("rootstock", "//tmp/sequoia")
+        with raises_yt_error("Rootstock cannot be removed directly; remove the scion instead"):
+            remove("//tmp/sequoia&")
+
     @authors("kvk1920")
     def test_rootstock_removal_under_tx(self):
         create("rootstock", "//tmp/sequoia")
