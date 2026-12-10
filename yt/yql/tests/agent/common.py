@@ -118,8 +118,6 @@ class TestQueriesYqlBase(YTEnvSetup):
             },
         }
 
-    COPY_YTSERVER = False
-
     if get_sanitizer_type():
         # llvm-symbolizer is required in *san builds to symbolize stack,
         # so we bring it into user jobs via porto layers
