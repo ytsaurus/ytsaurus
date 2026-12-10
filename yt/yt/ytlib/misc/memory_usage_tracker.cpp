@@ -1065,6 +1065,7 @@ void TNodeMemoryTracker::RemoveStateOrDecreaseUsageCounter(TRef rawReference, EM
 {
     auto key = GetReferenceKey(rawReference);
     auto& shard = GetReferenceAddressMapShard(key);
+
     auto guard = Guard(shard.SpinLock);
 
     auto it = GetIteratorOrCrash(shard.Map, key);
@@ -1089,17 +1090,15 @@ TError TNodeMemoryTracker::TryChangeCategoryPoolUsage(
     auto oldCategoryPoolPair = GetCategoryPoolByUsage(state->CategoryPoolPairToUsage);
     TCategoryPoolPair categoryPoolPair = {category, std::move(poolTag)};
 
-    if (state->CategoryPoolPairToUsage.contains(categoryPoolPair) &&
-        state->CategoryPoolPairToUsage[categoryPoolPair] + delta != 0)
-    {
-        state->CategoryPoolPairToUsage[categoryPoolPair] += delta;
+    auto [it, inserted] = state->CategoryPoolPairToUsage.try_emplace(std::move(categoryPoolPair), 0);
+    it->second += delta;
+
+    if (!inserted && it->second != 0) {
         return TError();
     }
 
-    state->CategoryPoolPairToUsage[categoryPoolPair] += delta;
-
-    if (state->CategoryPoolPairToUsage[categoryPoolPair] == 0) {
-        state->CategoryPoolPairToUsage.erase(categoryPoolPair);
+    if (it->second == 0) {
+        state->CategoryPoolPairToUsage.erase(it);
     }
 
     auto newCategoryPoolPair = GetCategoryPoolByUsage(state->CategoryPoolPairToUsage);
