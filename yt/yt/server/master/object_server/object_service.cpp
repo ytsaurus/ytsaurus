@@ -2501,14 +2501,12 @@ private:
                 groundUpdateQueueSequenceNumber)
             .AsyncVia(AutomatonInvoker_)
             .Run()
-            .Subscribe(BIND([error, this, this_ = MakeStrong(this)] (const TError& syncError) {
-                if (!ReplyScheduled_.exchange(true)) {
-                    if (!syncError.IsOK()) {
-                        // Hope cypress proxies retry that.
-                        RpcContext_->Reply(error);
-                    } else {
-                        RpcContext_->Reply();
-                    }
+            .Subscribe(BIND([this, this_ = MakeStrong(this)] (const TError& syncError) {
+                if (!syncError.IsOK()) {
+                    // Hope cypress proxies retry that.
+                    RpcContext_->Reply(syncError);
+                } else {
+                    RpcContext_->Reply();
                 }
             }).Via(TObjectService::GetRpcInvoker()));
         } else {
