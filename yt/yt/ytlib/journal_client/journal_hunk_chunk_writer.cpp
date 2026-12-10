@@ -10,6 +10,8 @@
 
 #include <yt/yt/core/rpc/dispatcher.h>
 
+#include <yt/yt/core/misc/serialize.h>
+
 namespace NYT::NJournalClient {
 
 using namespace NApi;
@@ -288,9 +290,9 @@ private:
         auto* ptr = record.Begin();
         for (const auto& payload : CurrentRecordPayloads_) {
             // Write header.
-            auto* header = reinterpret_cast<THunkPayloadHeader*>(ptr);
-            header->Checksum = GetChecksum(payload);
-            ptr += sizeof(THunkPayloadHeader);
+            WritePod(ptr, THunkPayloadHeader{
+                .Checksum = GetChecksum(payload),
+            });
 
             // Write payload.
             WriteRef(ptr, TRef(payload.Begin(), payload.Size()));
@@ -325,9 +327,9 @@ private:
         ptr += sizeof(TErasureRowHeader);
         for (const auto& payload : CurrentRecordPayloads_) {
             // Write header.
-            auto* payloadHeader = reinterpret_cast<THunkPayloadHeader*>(ptr);
-            payloadHeader->Checksum = GetChecksum(payload);
-            ptr += sizeof(THunkPayloadHeader);
+            WritePod(ptr, THunkPayloadHeader{
+                .Checksum = GetChecksum(payload),
+            });
 
             // Write payload.
             WriteRef(ptr, TRef(payload.Begin(), payload.Size()));
