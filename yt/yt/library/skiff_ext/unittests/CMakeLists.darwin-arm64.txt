@@ -50,6 +50,7 @@ target_link_options(unittester-skiff-ext PRIVATE
 )
 
 target_sources(unittester-skiff-ext PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/library/skiff_ext/unittests/parse_avro_schema_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/skiff_ext/unittests/schema_match_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/skiff_ext/unittests/ut_helpers.cpp
 )

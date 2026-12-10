@@ -635,6 +635,23 @@ while True:
         read_data = read_table("//tmp/table", is_raw=True, output_format=format)
         assert skiff_data == read_data
 
+    @authors("dagorokhov")
+    def test_read_write_with_avro_schema_registry(self):
+        create_table("//tmp/table", schema=[{"name": "active", "type_v3": "bool"}])
+        format = make_skiff_format("$row")
+        format.attributes["avro_schema_registry"] = {
+            "row": {
+                "type": "record",
+                "name": "Row",
+                "fields": [{"name": "active", "type": "boolean"}],
+            },
+        }
+
+        skiff_data = b"\x00\x00\x01"
+        write_table("//tmp/table", skiff_data, is_raw=True, input_format=format)
+        assert read_table("//tmp/table") == [{"active": True}]
+        assert read_table("//tmp/table", is_raw=True, output_format=format) == skiff_data
+
     @authors("ermolovd")
     def test_read_missing_complex_optional(self):
         create("table", "//tmp/table")
