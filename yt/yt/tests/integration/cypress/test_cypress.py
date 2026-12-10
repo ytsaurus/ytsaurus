@@ -5045,6 +5045,25 @@ class TestCypress(YTEnvSetup):
             "revision": get("//tmp/m/@revision"),
         }])
 
+    @authors("h0pless")
+    @pytest.mark.parametrize("detach_child", [True, False])
+    def test_remove_snapshot_by_id(self, detach_child):
+        table_id = create("table", "//tmp/table")
+        tx = start_transaction()
+        lock("//tmp/table", mode="snapshot", tx=tx)
+        if detach_child:
+            remove("//tmp/table")
+
+        if self.ENABLE_TMP_ROOTSTOCK:
+            expected_error = "Cannot remove snapshot-locked node .*"
+        elif detach_child:
+            expected_error = "Node is not a child"
+        else:
+            expected_error = "Cannot take .* lock for node .* since .* lock is already taken by same transaction .*"
+        assert exists(f"#{table_id}", tx=tx)
+        with raises_yt_error(expected_error):
+            remove(f"#{table_id}", tx=tx)
+
 
 ##################################################################
 

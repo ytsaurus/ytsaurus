@@ -335,6 +335,7 @@ TResolveIterationResult ResolveByObjectId(
         }
 
         if (resolvedNode->IsSnapshot) {
+            // Collecting ancestry for proper access validation.
             auto resolvedPath = ResolveByPath(
                 session,
                 method,
