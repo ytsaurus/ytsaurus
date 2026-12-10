@@ -110,11 +110,16 @@ class RemotePatchableValueBase(object):
             cluster_data = cls._REMOTE_CACHE[cache_key]
         elif path and client:
             try:
-                cluster_data = client.get(client.config["config_remote_patch_path"], read_from="cache", attributes=["value"])
+                cluster_data = client.get(
+                    client.config["config_remote_patch_path"],
+                    read_from="cache",
+                    attributes=["value", "type"],
+                )
+                _warn_remote_config_node_type(path, cluster_data)
                 if not isinstance(cluster_data, yson.yson_types.YsonMap):
                     # cache bad config
                     cluster_data = {}
-                    logger.error("Can not get config patch from cluster. Wrong format - %s %s", client.config["config_remote_patch_path"], type(cluster_data))
+                    logger.error("Can not get config patch from cluster. Wrong data format - %s (%s) instead of Map", type(cluster_data),  client.config["config_remote_patch_path"])
             except YtResolveError:
                 # cache bad path
                 cluster_data = {}
@@ -253,3 +258,29 @@ def _validate_query_link_pattern(local_value, remote_value):
     except KeyError:
         raise RuntimeError("Wrong placeholder")
     return ret
+
+
+def _warn_remote_config_node_type(path: str, cluster_data: yson.YsonType) -> None:
+    def _node_type(node):
+        attributes = getattr(node, "attributes", None)
+        return attributes.get("type") if attributes else None
+
+    node_type = _node_type(cluster_data)
+    if node_type != "map_node":
+        logger.log_once(
+            logger.logging.WARNING,
+            "Remote config load error: node \"%s\" exists, but has type \"%s\" instead of \"map_node\"",
+            path, node_type,
+        )
+    elif "default" not in cluster_data:
+        logger.log_once(
+            logger.logging.WARNING,
+            "Remote config load error: node \"%s\" exists, but required document \"%s/default\" is absent",
+            path, path,
+        )
+    elif _node_type(cluster_data["default"]) != "document":
+        logger.log_once(
+            logger.logging.WARNING,
+            "Remote config load error: node \"%s/default\" exists, but has type \"%s\" instead of \"document\"",
+            path, _node_type(cluster_data["default"]),
+        )
