@@ -675,7 +675,9 @@ public:
                 .With("BackingStoreId", backingStore->GetId());
 
             if (auto* tablet = FindTablet(store->GetTabletId())) {
-                tablet->GetStructuredLogger()->OnBackingStoreReleased(store, backingStore);
+                if (const auto& logger = tablet->GetStructuredLogger()) {
+                    logger->OnBackingStoreReleased(store, backingStore);
+                }
             }
         }
     }
