@@ -950,7 +950,6 @@ TJobResult TJobProxy::RunJob()
         environment = CreateJobProxyEnvironment(
             Config_,
             JobThread_->GetInvoker(),
-            GetPreparationPath(),
             GetSlotPath(),
             /*failedSidecarCallback*/ [this, weakThis = MakeWeak(this)] (TError sidecarError) {
                 auto this_ = weakThis.Lock();

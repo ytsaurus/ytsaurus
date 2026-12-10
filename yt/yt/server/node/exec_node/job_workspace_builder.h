@@ -38,12 +38,12 @@ namespace NYT::NExecNode {
 DEFINE_ENUM(EJobWorkspaceBuildingStep,
     (PrepareLayers)
     (BuildSlotRootDirectory)
-    (PrepareRootVolume)
+    (PrepareRootVolumes)
     (PrepareNonRootVolumes)
     (PrepareGpuCheckVolume)
-    (BindRootVolume)
+    (BindJobRootVolume)
     (LinkVolumes)
-    (ValidateRootFS)
+    (ValidateJobRootFS)
     (PrepareSandboxDirectories)
     (RunSetupCommand)
     (RunCustomPreparations)
@@ -68,8 +68,6 @@ struct TJobWorkspaceBuildingContext
     std::vector<NContainers::TBind> Binds;
     std::vector<TShellCommandConfigPtr> SetupCommands;
     NContainers::NCri::TCriAuthConfigPtr DockerAuth;
-    std::vector<TVolumeResultPtr> PreparedNonRootVolumes;
-    std::vector<TVolumeResultPtr> ReusedNonRootVolumes;
 
     bool NeedGpu = false;
     std::optional<TGpuCheckOptions> GpuCheckOptions;
@@ -79,11 +77,8 @@ struct TJobWorkspaceBuildingContext
 
 struct TJobWorkspaceBuildingResult
 {
-    IVolumePtr RootVolume;
-    IVolumePtr GpuCheckVolume;
     std::optional<std::string> DockerImage;
     std::optional<std::string> DockerImageId;
-    std::vector<TVolumeResultPtr> PreparedNonRootVolumes;
     std::vector<NContainers::TBind> RootBinds;
     int SetupCommandCount = 0;
 
@@ -151,11 +146,13 @@ protected:
 
     const NLogging::TLogger& Logger;
 
+    IVolumePtr GetJobRootVolume() const;
+
     TFuture<void> DoBuildSlotRootDirectory();
 
     virtual TFuture<void> DoPrepareLayers() = 0;
 
-    virtual TFuture<void> DoPrepareRootVolume() = 0;
+    virtual TFuture<void> DoPrepareRootVolumes() = 0;
 
     virtual TFuture<void> DoPrepareNonRootVolumes() = 0;
 
@@ -163,11 +160,11 @@ protected:
     // the check volume. Other builders never run this step.
     virtual TFuture<void> DoPrepareGpuCheckVolume();
 
-    virtual TFuture<void> DoBindRootVolume() = 0;
+    virtual TFuture<void> DoBindJobRootVolume() = 0;
 
     virtual TFuture<void> DoLinkVolumes() = 0;
 
-    virtual TFuture<void> DoValidateRootFS();
+    virtual TFuture<void> DoValidateJobRootFS();
 
     virtual TFuture<void> DoPrepareSandboxDirectories() = 0;
 

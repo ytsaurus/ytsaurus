@@ -2630,16 +2630,6 @@ void TJob::PrepareWorkspace()
         BuildVirtualSandbox();
     }
 
-    // Collect already prepared reusable volumes for linking.
-    std::vector<TVolumeResultPtr> reusedNonRootVolumes;
-    {
-        const auto& nonRootVolumes = FSSecretary_->GetNonRootVolumes();
-        reusedNonRootVolumes.reserve(size(nonRootVolumes));
-        for (const auto& [_, volumeResult] : nonRootVolumes) {
-            reusedNonRootVolumes.push_back(volumeResult);
-        }
-    }
-
     TJobWorkspaceBuildingContext context{
         .Logger = Logger,
         .UserSandboxOptions = BuildUserSandboxOptions(),
@@ -2653,7 +2643,6 @@ void TJob::PrepareWorkspace()
         .Binds = binds,
         .SetupCommands = GetSetupCommands(),
         .DockerAuth = BuildDockerAuthConfig(),
-        .ReusedNonRootVolumes = std::move(reusedNonRootVolumes),
 
         .NeedGpu = NeedGpu(),
         .GpuCheckOptions = NeedsGpuCheck()
@@ -2720,9 +2709,6 @@ void TJob::OnWorkspacePreparationFinished(TJobWorkspaceBuilderPtr workspaceBuild
         .With(error);
 
     auto result = workspaceBuilder->ExtractResult();
-    FSSecretary_->SetRootVolume(std::move(result.RootVolume));
-    FSSecretary_->SetNonRootVolumes(std::move(result.PreparedNonRootVolumes));
-    FSSecretary_->SetGpuCheckVolume(std::move(result.GpuCheckVolume));
     // Workspace builder may add or replace docker image.
     FSSecretary_->SetDockerImage(std::move(result.DockerImage));
     FSSecretary_->SetDockerImageId(std::move(result.DockerImageId));
@@ -3091,10 +3077,11 @@ void TJob::Cleanup()
     // Removing a volume unregisters its NBD device, so the job can only look it up before removal.
     UnsubscribeJobFromNbdDevices();
 
-    auto removeVolume = [this] (IVolumePtr volume) {
+    auto removeVolume = [this] (IVolumePtr volume, std::optional<std::string> volumeId = std::nullopt) {
         if (volume) {
             auto removeResult = WaitFor(volume->Remove());
             YT_TLOG_ERROR_IF(!removeResult.IsOK(), "Volume remove failed")
+                .With("VolumeId", volumeId)
                 .With("VolumePath", volume->GetPath())
                 .With(removeResult);
         }
@@ -3107,29 +3094,34 @@ void TJob::Cleanup()
         // TODO(pogorelov): If a volume is mounted at multiple mount paths,
         // deduplication by volume id may violate topological unlink order.
         THashSet<std::string> unlinkedVolumeIds;
-        const auto& jobVolumeMounts = FSSecretary_->GetJobVolumeMounts();
-        for (auto it = jobVolumeMounts.rbegin(); it != jobVolumeMounts.rend(); ++it) {
-            const auto& volumeMount = *it;
-            if (volumeMount->MountPath == TAbsoluteNormalizedPath("/")) {
-                continue;
-            }
+        auto unlinkVolumes = [&] (const std::vector<TVolumeMountPtr>& volumeMounts) {
+            for (auto it = volumeMounts.rbegin(); it != volumeMounts.rend(); ++it) {
+                const auto& volumeMount = *it;
+                if (volumeMount->MountPath == TAbsoluteNormalizedPath("/")) {
+                    continue;
+                }
 
-            if (!unlinkedVolumeIds.insert(volumeMount->VolumeId).second) {
-                continue;
-            }
+                if (!unlinkedVolumeIds.insert(volumeMount->VolumeId).second) {
+                    continue;
+                }
 
-            auto volumeIt = nonRootVolumes.find(volumeMount->VolumeId);
-            if (volumeIt == nonRootVolumes.end()) {
-                continue;
-            }
+                auto volumeIt = nonRootVolumes.find(volumeMount->VolumeId);
+                if (volumeIt == nonRootVolumes.end()) {
+                    continue;
+                }
 
-            const auto& volumeResult = volumeIt->second;
-            auto unlinkResult = WaitFor(volumeResult->Volume->Unlink());
-            YT_TLOG_ERROR_IF(!unlinkResult.IsOK(), "Volume unlink failed")
-                .With("VolumeId", volumeMount->VolumeId)
-                .With("MountPath", volumeMount->MountPath)
-                .With("VolumePath", volumeResult->Volume->GetPath())
-                .With(unlinkResult);
+                const auto& volumeResult = volumeIt->second;
+                auto unlinkResult = WaitFor(volumeResult->Volume->Unlink());
+                YT_TLOG_ERROR_IF(!unlinkResult.IsOK(), "Volume unlink failed")
+                    .With("VolumeId", volumeMount->VolumeId)
+                    .With("MountPath", volumeMount->MountPath)
+                    .With("VolumePath", volumeResult->Volume->GetPath())
+                    .With(unlinkResult);
+            }
+        };
+        unlinkVolumes(FSSecretary_->GetJobVolumeMounts());
+        for (const auto& [_, volumeMounts] : FSSecretary_->GetSidecarsVolumeMounts()) {
+            unlinkVolumes(volumeMounts);
         }
     }
 
@@ -3146,13 +3138,15 @@ void TJob::Cleanup()
         }
     }
 
-    // Remove non-reusable non-root volumes prior to root volume.
-    // Reusable volumes are preserved for the next job in the allocation.
+    // Remove unfinished and non-reusable volumes, starting with non-root volumes.
     for (auto& [_, volumeResult] : FSSecretary_->ReleaseNonReusableNonRootVolumes()) {
-        removeVolume(std::move(volumeResult->Volume));
+        removeVolume(std::move(volumeResult->Volume), volumeResult->VolumeId);
     }
 
-    removeVolume(FSSecretary_->ReleaseRootVolumeIfNeeded());
+    for (auto& [_, volumeResult] : FSSecretary_->ReleaseNonReusableRootVolumes()) {
+        removeVolume(std::move(volumeResult->Volume), volumeResult->VolumeId);
+    }
+
     removeVolume(FSSecretary_->ReleaseGpuCheckVolume());
 
     if (const auto& slot = GetUserSlot()) {
@@ -3350,7 +3344,7 @@ std::unique_ptr<NNodeTrackerClient::NProto::TNodeDirectory> TJob::PrepareNodeDir
             validateNodeIds(artifact.Key.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
         }
 
-        if (auto rootVolumeParams = FSSecretary_->GetRootVolumeParams(); rootVolumeParams) {
+        for (const auto& rootVolumeParams : FSSecretary_->GetAllRootVolumeParams()) {
             for (const auto& artifactKey : rootVolumeParams->LayerArtifactKeys.GetAll()) {
                 validateNodeIds(artifactKey.chunk_specs(), nodeDirectory, /*isInputTableChunk*/ false);
             }
@@ -3519,8 +3513,8 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
     proxyInternalConfig->SlotIndex = GetUserSlot()->GetSlotIndex();
     proxyInternalConfig->SlotPath = GetUserSlot()->GetSlotPath();
 
-    if (FSSecretary_->GetRootVolume()) {
-        proxyInternalConfig->RootPath = FSSecretary_->GetRootVolume()->GetPath();
+    if (FSSecretary_->GetJobRootVolume()) {
+        proxyInternalConfig->RootPath = FSSecretary_->GetJobRootVolume()->GetPath();
     } else {
         // Pass docker image if root volume is not materialized yet.
         if (const auto& dockerImage = FSSecretary_->GetDockerImage()) {
@@ -3531,7 +3525,9 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
         }
     }
 
-    if (FSSecretary_->GetRootVolume() || FSSecretary_->GetDockerImage()) {
+    proxyInternalConfig->SidecarRootPaths = FSSecretary_->GetSidecarRootPaths();
+
+    if (FSSecretary_->GetJobRootVolume() || FSSecretary_->GetDockerImage()) {
         proxyInternalConfig->Binds = GetRootFSBindConfigs();
 
         for (const auto& artifact : FSSecretary_->GetArtifactDescriptors()) {
@@ -3638,7 +3634,7 @@ TJobProxyInternalConfigPtr TJob::CreateConfig()
         ExecAttributes_.SlotIndex = userSlot->GetSlotIndex();
         ExecAttributes_.SandboxPath = userSlot->GetSandboxPath(
             ESandboxKind::User,
-            FSSecretary_->GetRootVolume());
+            FSSecretary_->GetJobRootVolume());
         ExecAttributes_.MediumName = userSlot->GetMediumName();
 
         ExecAttributes_.JobProxySocketPath = userSlot->GetJobProxyUnixDomainSocketPath();
@@ -3800,8 +3796,14 @@ TUserSandboxOptions TJob::BuildUserSandboxOptions()
     options.DiskSpaceLimit = FSSecretary_->GetSandboxDiskSpace();
     options.InodeLimit = FSSecretary_->GetSandboxInodeLimit();
 
-    options.RootVolumeParams = FSSecretary_->GetRootVolumeParams();
+    options.RootVolumeParams = FSSecretary_->GetJobRootVolumeParams();
     options.NonRootVolumeParams = FSSecretary_->GetNonRootVolumeParams();
+
+    for (const auto& volumeParams : FSSecretary_->GetAllRootVolumeParams()) {
+        if (volumeParams->VolumeType == EVolumeType::LocalDisk && volumeParams->Size) {
+            options.TotalRootVolumeDiskSpaceLimit = options.TotalRootVolumeDiskSpaceLimit.value_or(0) + *volumeParams->Size;
+        }
+    }
 
     options.VirtualSandboxOptions = FSSecretary_->GetVirtualSandboxOptions();
 
@@ -4008,7 +4010,8 @@ bool TJob::IsFatalError(const TError& error)
         error.FindMatching(NTableClient::EErrorCode::FormatCannotRepresentRow) ||
         error.FindMatching(NExecNode::EErrorCode::SetupCommandFailed) ||
         error.FindMatching(NExecNode::EErrorCode::GpuJobWithoutLayers) ||
-        error.FindMatching(EErrorCode::UserJobWithoutLayers) ||
+        error.FindMatching(NExecNode::EErrorCode::UserJobWithoutLayers) ||
+        error.FindMatching(NExecNode::EErrorCode::InvalidRootVolumeConfiguration) ||
         error.FindMatching(NExecNode::EErrorCode::GpuCheckCommandPreparationFailed) ||
         error.FindMatching(NExecNode::EErrorCode::VolumeSizeLimitExceeded) ||
         error.FindMatching(NExecNode::EErrorCode::FatalJobPreparationTimeout) ||
@@ -4355,11 +4358,11 @@ NContainers::TRootFS TJob::MakeWritableGpuCheckRootFS()
 NContainers::TRootFS TJob::MakeWritableRootFS()
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
-    YT_VERIFY(FSSecretary_->GetRootVolume());
+    YT_VERIFY(FSSecretary_->GetJobRootVolume());
 
     NContainers::TRootFS rootFS;
 
-    rootFS.RootPath = FSSecretary_->GetRootVolume()->GetPath();
+    rootFS.RootPath = FSSecretary_->GetJobRootVolume()->GetPath();
     rootFS.IsRootReadOnly = false;
     rootFS.Binds = GetRootFSBinds();
 
@@ -4668,27 +4671,6 @@ bool TJob::HasUserJobSpec() const noexcept
     YT_ASSERT_THREAD_AFFINITY_ANY();
 
     return HasUserJobSpec_;
-}
-
-bool TJob::HasRootVolumeLayers() const
-{
-    YT_ASSERT_THREAD_AFFINITY(JobThread);
-
-    if (!UserJobSpec_) {
-        return false;
-    }
-
-    const auto& volumes = UserJobSpec_->volumes();
-    for (const auto& volumeMount : FSSecretary_->GetJobVolumeMounts()) {
-        if (volumeMount->MountPath != TAbsoluteNormalizedPath("/")) {
-            continue;
-        }
-
-        auto volumeIt = volumes.find(volumeMount->VolumeId);
-        return volumeIt != volumes.end() && !volumeIt->second.layers().empty();
-    }
-
-    return false;
 }
 
 std::vector<TTmpfsVolumeSpec> TJob::ParseTmpfsVolumeSpecs(

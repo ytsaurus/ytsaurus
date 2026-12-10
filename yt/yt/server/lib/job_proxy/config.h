@@ -314,6 +314,9 @@ struct TPortoJobEnvironmentConfig
 
     THashMap<std::string, std::string> ExternalBinds;
 
+    //! Bind mounts for sidecars, used only by integration tests.
+    std::vector<TBindConfigPtr> TestSidecarBinds;
+
     double JobsIOWeight;
     std::optional<double> JobProxyCpuWeight;
     double NodeDedicatedCpu;
@@ -430,6 +433,9 @@ struct TJobProxyInternalConfig
 
     //! Path for container root, if root volume is already prepared.
     std::optional<std::string> RootPath;
+
+    //! Prepared root volume paths indexed by sidecar name.
+    THashMap<std::string, std::string> SidecarRootPaths;
 
     //! Docker image to build root volume as part of a container.
     std::optional<std::string> DockerImage;

@@ -7,6 +7,7 @@ ALLOCATOR(TCMALLOC)
 INCLUDE(${ARCADIA_ROOT}/yt/opensource.inc)
 
 PEERDIR(
+    yt/yt/server/lib/nbd/memory
     yt/yt/server/node
     yt/yt/server/tools
 

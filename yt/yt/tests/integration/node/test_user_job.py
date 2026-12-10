@@ -224,6 +224,29 @@ class TestSandboxTmpfs(YTEnvSetup):
         assert len(tmpfs_volumes) == 1
         assert tmpfs_volumes[0]["disk_request"]["tmpfs_index"] == 0
 
+    @authors("krasovav")
+    def test_legacy_tmpfs_index_order(self):
+        op = run_test_vanilla(
+            with_breakpoint("test -d z_tmpfs && test -d a_tmpfs && BREAKPOINT"),
+            task_patch={
+                "tmpfs_volumes": [
+                    {"path": "z_tmpfs", "size": 1024 * 1024},
+                    {"path": "a_tmpfs", "size": 1024 * 1024},
+                ],
+            },
+        )
+        wait_breakpoint(op)
+        task_spec = get_operation(op.id, attributes=["full_spec"])["full_spec"]["tasks"]["task"]
+        volumes = task_spec["volumes"]
+        indices = {
+            mount["mount_path"]: volumes[mount["volume_id"]]["disk_request"]["tmpfs_index"]
+            for mount in task_spec["job_volume_mounts"]
+            if mount["mount_path"] != "/"
+        }
+        assert indices == {"z_tmpfs": 0, "a_tmpfs": 1}
+        release_breakpoint()
+        op.track()
+
     @authors("ignat")
     def test_tmpfs_profiling(self):
         create("table", "//tmp/t_input")

@@ -238,7 +238,7 @@ void TSlotLocation::OnDynamicConfigChanged(const TSlotManagerDynamicConfigPtr& c
     JobDirectoryManager_->OnDynamicConfigChanged(config->JobDirectoryManager);
 }
 
-TFuture<void> TSlotLocation::ValidateRootFS(const IVolumePtr& rootVolume) const
+TFuture<void> TSlotLocation::ValidateJobRootFS(const IVolumePtr& rootVolume) const
 {
     // We assume that dynamic linker resides in one of the following paths.
     static constexpr std::string_view ldLinuxPaths[] = {
@@ -503,16 +503,14 @@ TFuture<void> TSlotLocation::PrepareSandboxDirectories(
 void TSlotLocation::TakeIntoAccountNonRootVolumes(
     int slotIndex,
     const IVolumePtr& rootVolume,
-    const std::vector<TVolumeResultPtr>& volumeResults,
+    const std::vector<TBaseVolumeParamsPtr>& volumeParams,
     const std::vector<TVolumeMountPtr>& volumeMounts)
 {
     YT_TLOG_DEBUG("Taking into account non-root volumes")
         .With("SlotIndex", slotIndex)
-        .With("VolumeCount", volumeResults.size());
+        .With("VolumeCount", volumeParams.size());
 
-    auto guard = WriterGuard(SlotsLock_);
-
-    auto& nonRootVolumeRegistry = NonRootVolumeRegistryPerSlot_[slotIndex];
+    TNonRootVolumeRegistry nonRootVolumeRegistry;
 
     if (rootVolume) {
         nonRootVolumeRegistry.AddSandboxPath(TAbsoluteNormalizedPath(NFS::CombinePaths(
@@ -523,16 +521,16 @@ void TSlotLocation::TakeIntoAccountNonRootVolumes(
     // TODO(yuryalekseev): it should be in the else clause of the above if.
     nonRootVolumeRegistry.AddSandboxPath(TAbsoluteNormalizedPath(std::string(GetSandboxPath(slotIndex, ESandboxKind::User))));
 
-    for (const auto& volumeMount: volumeMounts) {
+    for (const auto& volumeMount : volumeMounts) {
         if (volumeMount->MountPath.Path() == "/") {
             continue;
         }
 
-        auto volumeIt = std::find_if(volumeResults.begin(), volumeResults.end(), [&volumeMount] (const auto& volume) {
+        auto volumeIt = std::find_if(volumeParams.begin(), volumeParams.end(), [&volumeMount] (const auto& volume) {
             return volumeMount->VolumeId == volume->VolumeId;
         });
 
-        if (volumeIt == volumeResults.end()) {
+        if (volumeIt == volumeParams.end()) {
             continue;
         }
         nonRootVolumeRegistry.AddVolumeInfo(TAbsoluteNormalizedPath(NFS::JoinPaths(GetSlotPath(slotIndex), volumeMount->MountPath.Path().string())), (*volumeIt)->VolumeType);
@@ -540,6 +538,9 @@ void TSlotLocation::TakeIntoAccountNonRootVolumes(
             nonRootVolumeRegistry.AddVolumeInfo(TAbsoluteNormalizedPath(NFS::JoinPaths(rootVolume->GetPath(), volumeMount->MountPath.Path().string())), (*volumeIt)->VolumeType);
         }
     }
+
+    auto guard = WriterGuard(SlotsLock_);
+    NonRootVolumeRegistryPerSlot_[slotIndex] = std::move(nonRootVolumeRegistry);
 }
 
 TFuture<void> TSlotLocation::DoMakeSandboxFile(

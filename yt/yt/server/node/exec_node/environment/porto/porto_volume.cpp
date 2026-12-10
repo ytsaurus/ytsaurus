@@ -105,6 +105,7 @@ TFuture<void> TPortoVolumeBase::Remove()
                 removalCallback = RemoveCallback_,
                 removePromise = RemovePromise_,
                 targets = Targets_,
+                volumeId = VolumeMeta_.Id,
                 volumePath = VolumeMeta_.MountPath
             ] (TErrorOr<TIntrusivePtr<TAsyncReaderWriterLockGuard<TAsyncLockWriterTraits>>>&& guardOrError) mutable {
                 auto Logger = ExecNodeLogger()
@@ -115,12 +116,17 @@ TFuture<void> TPortoVolumeBase::Remove()
 
                 auto guard = std::move(guardOrError.Value());
                 auto removeFuture = removalCallback(targets).Apply(BIND(
-                    [guard = std::move(guard), Logger] (const TError& error) {
-                        if (!error.IsOK()) {
-                            YT_TLOG_ERROR("Failed to remove volume")
-                                .With(error);
+                    [guard = std::move(guard), Logger, volumeId, volumePath] (const TError& error) {
+                        if (error.IsOK()) {
+                            return error;
                         }
-                        return error;
+                        auto contextualError = TError("Failed to remove Porto volume")
+                            .With("porto_volume_id", volumeId)
+                            .With("volume_path", volumePath)
+                            .With(error);
+                        YT_TLOG_ERROR("Failed to remove volume")
+                            .With(contextualError);
+                        return contextualError;
                     }));
                 removePromise.SetFrom(removeFuture);
             }));
@@ -170,10 +176,10 @@ TFuture<void> TPortoVolumeBase::DoRemoveVolumeCommon(
                 }
 
                 // Perform post-removal cleanup if provided (e.g., device finalization, overlay cleanup)
-                if (cleanup) {
-                    return cleanup(Logger);
-                }
-                return OKFuture;
+                auto cleanupFuture = cleanup ? cleanup(Logger) : OKFuture;
+                return cleanupFuture.Apply(BIND([error] (const TError& cleanupError) {
+                    return error.IsOK() ? cleanupError : error.With(cleanupError);
+                }));
             }))
         .ToUncancelable();
 }
@@ -199,7 +205,9 @@ void TPortoVolumeBase::SetRemoveCallback(TCallback<TFuture<void>()> callback)
                         YT_TLOG_DEBUG("Unlinked targets");
                     }
                     // Now remove the actual volume.
-                    return callback();
+                    return callback().Apply(BIND([unlinkError = std::move(error)] (const TError& removalError) {
+                        return unlinkError.IsOK() ? removalError : unlinkError.With(removalError);
+                    }));
                 }));
         });
 }
@@ -222,7 +230,16 @@ TFuture<void> TPortoVolumeBase::UnlinkTargets(TLayerLocationPtr location, const 
         futures.push_back(location->UnlinkVolume(source, target));
     }
 
-    return AllSucceeded(std::move(futures))
+    return AllSet(std::move(futures))
+        .Apply(BIND([] (const std::vector<TError>& errors) {
+            for (const auto& error : errors) {
+                if (!error.IsOK()) {
+                    return MakeFuture<void>(TError("Failed to unlink volume targets")
+                        .With(errors));
+                }
+            }
+            return OKFuture;
+        }))
         .ToUncancelable();
 }
 
@@ -458,7 +475,16 @@ TFuture<void> TOverlayVolume::DoRemove(
                 futures.push_back(volumeForUpperLayer->Remove());
             }
 
-            return AllSucceeded(std::move(futures))
+            return AllSet(std::move(futures))
+                .Apply(BIND([] (const std::vector<TError>& errors) {
+                    for (const auto& error : errors) {
+                        if (!error.IsOK()) {
+                            return MakeFuture<void>(TError("Failed to remove overlay dependencies")
+                                .With(errors));
+                        }
+                    }
+                    return OKFuture;
+                }))
                 .ToUncancelable();
         }
     );

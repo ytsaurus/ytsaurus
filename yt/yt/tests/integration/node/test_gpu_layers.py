@@ -10,7 +10,7 @@ from yt_commands import (
     run_test_vanilla, list_jobs, create_network_project,
     get_allocation_id_from_job_id,
     with_breakpoint, wait_breakpoint, release_breakpoint,
-    print_debug, raises_yt_error)
+    print_debug, raises_yt_error, events_on_fs)
 
 from yt_helpers import profiler_factory
 
@@ -384,6 +384,39 @@ class TestGpuLayer(YTEnvSetup):
 
         res = op.read_stderr(job_id)
         assert res == b"SETUP-OUTPUT\n"
+
+    @pytest.mark.parametrize("shared_root", [False, True])
+    def test_sidecar_roots_with_gpu_layer(self, shared_root):
+        self.setup_files()
+
+        task = {
+            "job_count": 1,
+            "job_time_limit": 30000,
+            "enable_gpu_layers": True,
+            "command": " && ".join([
+                "/static-bin/static-cat /setup_output_file >&2",
+                events_on_fs().wait_event_cmd("first_ready"),
+                events_on_fs().wait_event_cmd("second_ready"),
+            ]),
+            "volumes": {"main": {"layers": [{"path": ROOTFS_LAYER_PATH}]}},
+            "job_volume_mounts": [{"volume_id": "main", "mount_path": "/"}],
+            "sidecars": {},
+        }
+        for name in ("first", "second"):
+            root_id = "main" if shared_root else name
+            if not shared_root:
+                task["volumes"][root_id] = {"layers": [{"path": ROOTFS_LAYER_PATH}]}
+            task["sidecars"][name] = {
+                "command": " && ".join([
+                    "/static-bin/static-cat /dev/null",
+                    events_on_fs().notify_event_cmd(name + "_ready"),
+                    "exec sleep 1000",
+                ]),
+                "restart_policy": "fail_on_error",
+                "sidecar_volume_mounts": [{"volume_id": root_id, "mount_path": "/"}],
+            }
+
+        vanilla(spec={"max_failed_job_count": 1, "tasks": {"main": task}})
 
 
 @authors("pogorelov")

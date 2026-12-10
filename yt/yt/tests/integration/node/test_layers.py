@@ -8,7 +8,7 @@ from yt_commands import (
     sort, wait_for_nodes, update_nodes_dynamic_config, update_controller_agent_config,
     wait_breakpoint, with_breakpoint, release_breakpoint, print_debug, events_on_fs,
     make_random_string, sync_create_cells, get_allocation_id_from_job_id,
-    remove_default_layer_path,
+    remove_default_layer_path, create_tmpdir,
     create_domestic_medium, create_account, set_account_disk_space_limit,
 )
 
@@ -17,6 +17,7 @@ import yt.yson as yson
 import yt.environment.init_operations_archive as init_operations_archive
 
 from yt_helpers import profiler_factory, read_structured_log, write_log_barrier
+import yt_error_codes
 
 import pytest
 
@@ -26,7 +27,9 @@ import errno
 import shutil
 import gzip
 import re
+import shlex
 import sys
+import tarfile
 import textwrap
 import time
 import zstandard as zstd
@@ -39,6 +42,21 @@ from pathlib import Path
 def rootfs_layers(*paths):
     # Porto lists layers from top to bottom, so the base rootfs goes last.
     return [{"path": path} for path in (*paths, ROOTFS_LAYER_PATH)]
+
+
+def assert_missing_root_layer_failure(op, message):
+    with raises_yt_error(message) as errors:
+        op.track()
+    fatal_error = errors[0].find_matching_error(predicate=lambda error: error.attributes.get("fatal", False))
+    assert fatal_error is not None
+    assert fatal_error.contains_code(yt_error_codes.UserJobWithoutLayers)
+    assert op.get_state() == "failed"
+
+    jobs = get(op.get_path() + "/controller_orchid/progress/jobs", verbose=False)
+    assert jobs["failed"] == 1
+    # The controller can schedule another attempt before it finishes failing the operation.
+    aborted = jobs["aborted"]
+    assert aborted["total"] == aborted["scheduled"]["operation_failed"], aborted
 
 
 def get_job_root_volume_layer_paths(job_id):
@@ -121,6 +139,8 @@ class TestPortoLayersBase(TestLayersBase):
 
 
 class TestPortoUserJobRootLayers(TestPortoLayersBase):
+    USE_SLOT_USER_ID = False
+
     DELTA_NODE_CONFIG = update(
         TestPortoLayersBase.DELTA_NODE_CONFIG,
         {
@@ -140,7 +160,7 @@ class TestPortoUserJobRootLayers(TestPortoLayersBase):
     @authors("pogorelov")
     @pytest.mark.timeout(180)
     @pytest.mark.parametrize("non_root_layer", [False, True])
-    def test_user_job_without_root_layers_fails(self, non_root_layer):
+    def test_user_job_without_root_layers(self, non_root_layer):
         task = {
             "job_count": 1,
             "command": "echo USER_CODE_RAN >&2",
@@ -186,11 +206,29 @@ class TestPortoUserJobRootLayers(TestPortoLayersBase):
             },
             track=False,
         )
-        with raises_yt_error("User job in Porto environment requires at least one root filesystem layer"):
+        if not non_root_layer:
+            op.track()
+            job_id, = op.list_jobs()
+            assert b"USER_CODE_RAN" in op.read_stderr(job_id)
+            return
+
+        assert_missing_root_layer_failure(
+            op,
+            "User job in Porto environment requires at least one root filesystem layer",
+        )
+
+    @authors("krasovav")
+    def test_sandbox_disk_quota_requires_job_root_layers(self):
+        op = run_test_vanilla(
+            events_on_fs().notify_event_cmd("quota_job_started"),
+            task_patch={"disk_space_limit": 32 * 1024 * 1024, "inode_limit": 1024},
+            spec={"max_failed_job_count": 3},
+        )
+        with raises_yt_error("sandbox disk quota", code=yt_error_codes.UserJobWithoutLayers):
             op.track()
         assert op.get_state() == "failed"
         assert op.get_job_count("failed") == 1
-        assert op.get_job_count("aborted") == 0
+        assert not events_on_fs().check_event("quota_job_started")
 
     @authors("pogorelov")
     @pytest.mark.parametrize("layer_source", ["explicit", "image"])
@@ -271,14 +309,18 @@ class TestPortoUserJobRootLayers(TestPortoLayersBase):
     @authors("pogorelov")
     @pytest.mark.timeout(180)
     @pytest.mark.parametrize("main_root_has_layers", [False, True])
-    def test_main_job_root_layers_with_sidecar(self, main_root_has_layers):
+    @pytest.mark.parametrize("sidecar_root_has_layers", [False, True])
+    def test_main_job_root_layers_with_sidecar(self, main_root_has_layers, sidecar_root_has_layers):
         op = vanilla(
             spec={
                 "max_failed_job_count": 1,
                 "tasks": {
                     "task": {
                         "job_count": 1,
-                        "command": "echo MAIN_CODE_RAN >&2",
+                        "command": " && ".join([
+                            events_on_fs().wait_event_cmd("sidecar_started"),
+                            "echo MAIN_CODE_RAN >&2",
+                        ]),
                         "volumes": {
                             "main_root": {
                                 "layers": [
@@ -288,15 +330,11 @@ class TestPortoUserJobRootLayers(TestPortoLayersBase):
                                 ] if main_root_has_layers else [],
                             },
                             "sidecar_root": {
-                                "layers": [] if main_root_has_layers else [
+                                "layers": [
                                     {
                                         "path": ROOTFS_LAYER_PATH,
                                     },
-                                ],
-                                "disk_request": {
-                                    "type": "local_disk",
-                                    "disk_space": 64 * 1024 * 1024,
-                                },
+                                ] if sidecar_root_has_layers else [],
                             },
                         },
                         "job_volume_mounts": [
@@ -307,7 +345,10 @@ class TestPortoUserJobRootLayers(TestPortoLayersBase):
                         ],
                         "sidecars": {
                             "sidecar": {
-                                "command": "sleep 1000",
+                                "command": " && ".join([
+                                    events_on_fs().notify_event_cmd("sidecar_started"),
+                                    "sleep 1000",
+                                ]),
                                 "sidecar_volume_mounts": [
                                     {
                                         "volume_id": "sidecar_root",
@@ -321,20 +362,26 @@ class TestPortoUserJobRootLayers(TestPortoLayersBase):
             },
             track=False,
         )
-        if main_root_has_layers:
+        if sidecar_root_has_layers:
             op.track()
             assert op.get_job_count("completed") == 1
             job_id, = op.list_jobs()
             assert b"MAIN_CODE_RAN" in op.read_stderr(job_id)
-        else:
-            with raises_yt_error("User job in Porto environment requires at least one root filesystem layer"):
-                op.track()
-            assert op.get_state() == "failed"
-            assert op.get_job_count("failed") == 1
-            assert op.get_job_count("aborted") == 0
+            return
+
+        assert_missing_root_layer_failure(
+            op,
+            'Root volume "sidecar_root" for sidecar "sidecar" must have at least one layer',
+        )
 
     @authors("pogorelov")
     def test_builtin_job_without_layers(self):
+        update_nodes_dynamic_config({
+            "exec_node": {
+                "slot_manager": {"volume_manager": {"throw_on_prepare_volume": True}},
+                "job_controller": {"job_common": {"job_setup_command": {"path": "/bin/false"}}},
+            },
+        })
         create("table", "//tmp/input")
         create("table", "//tmp/output")
         write_table(
@@ -348,7 +395,7 @@ class TestPortoUserJobRootLayers(TestPortoLayersBase):
                 },
             ],
         )
-        op = sort(in_="//tmp/input", out="//tmp/output", sort_by="key")
+        op = sort(in_="//tmp/input", out="//tmp/output", sort_by="key", spec={"fail_on_job_restart": True})
         assert op.get_job_count("completed") > 0
         assert read_table("//tmp/output") == [
             {
@@ -697,6 +744,50 @@ class TestLayers(TestPortoLayersBase):
             assert b"outer" in stderr
             assert b"test" in stderr
 
+    @authors("krasovav")
+    def test_nested_volume_mount_over_hidden_symlink(self, tmp_path):
+        root = tmp_path / "root"
+        (root / "outer").mkdir(parents=True)
+        (root / "old_target").mkdir()
+        (root / "outer" / "inner").symlink_to("../old_target")
+
+        inner = tmp_path / "inner"
+        inner.mkdir()
+        (inner / "marker").touch()
+
+        for directory in (root, inner):
+            layer = io.BytesIO()
+            with tarfile.open(fileobj=layer, mode="w") as archive:
+                for entry in directory.iterdir():
+                    archive.add(entry, arcname=entry.name)
+            layer_path = f"//tmp/{directory.name}_layer"
+            create("file", layer_path)
+            write_file(layer_path, layer.getvalue())
+
+        op = run_test_vanilla(
+            "for path in /outer/inner/marker /old_target/marker; do "
+            'if test -f "$path"; then echo "$path" >&2; fi; done',
+            track=True,
+            spec={"max_failed_job_count": 1},
+            task_patch={
+                "volumes": {
+                    "root": {"layers": rootfs_layers("//tmp/root_layer")},
+                    "outer": {"disk_request": {"type": "tmpfs", "disk_space": 1024 * 1024}},
+                    "inner": {
+                        "layers": [{"path": "//tmp/inner_layer"}],
+                        "disk_request": {"type": "tmpfs", "disk_space": 1024 * 1024},
+                    },
+                },
+                "job_volume_mounts": [
+                    {"volume_id": "root", "mount_path": "/"},
+                    {"volume_id": "outer", "mount_path": "/outer"},
+                    {"volume_id": "inner", "mount_path": "/outer/inner"},
+                ],
+            },
+        )
+        job_id, = op.list_jobs()
+        assert op.read_stderr(job_id).splitlines() == [b"/outer/inner/marker"]
+
     @authors("psushin")
     @pytest.mark.parametrize("volume_type", ["root", "local_disk", "tmpfs"])
     def test_bad_layer(self, volume_type):
@@ -1025,6 +1116,15 @@ class TestRootFS(TestLayersBase):
 class TestPrivateDirectory(TestLayersBase):
     USE_PORTO = True
 
+    DELTA_DYNAMIC_NODE_CONFIG = {
+        "%true": {
+            "exec_node": {
+                # The cache must not reserve a fraction of the shared host filesystem.
+                "chunk_cache": {"disk_space_gap_ratio": 0.0},
+            },
+        },
+    }
+
     DELTA_CONTROLLER_AGENT_CONFIG = {
         "controller_agent": {
             "max_job_aborts_until_operation_failure": {"other": 1},
@@ -1045,10 +1145,11 @@ class TestPrivateDirectory(TestLayersBase):
     _SCRIPT = textwrap.dedent(
         """\
         import errno
+        import sys
         from pathlib import Path
 
         for name in ("private", "empty"):
-            path = Path("..") / name
+            path = Path(sys.argv[1]) / name
             assert path.is_dir()
             assert list(path.iterdir()) == []
             assert not (path / "host_file").exists()
@@ -1082,7 +1183,7 @@ class TestPrivateDirectory(TestLayersBase):
         write_file("//tmp/script.py", self._SCRIPT.encode())
 
         op = run_test_vanilla(
-            with_breakpoint("BREAKPOINT ; python3 script.py"),
+            with_breakpoint("BREAKPOINT ; python3 script.py .."),
             task_patch={
                 "layer_paths": layer_paths,
                 "file_paths": ["//tmp/script.py"],
@@ -1107,7 +1208,7 @@ class TestPrivateDirectory(TestLayersBase):
             job_id,
             command=" && ".join([
                 "cd ../sandbox",
-                "python3 script.py",
+                "python3 script.py ..",
                 events_on_fs().notify_event_cmd("shell_checked"),
             ]),
         )
@@ -1118,31 +1219,40 @@ class TestPrivateDirectory(TestLayersBase):
         wait(lambda: not os.path.exists(private_file))
 
     @authors("dann239")
-    def test_private_directory_in_sidecar(self):
+    @pytest.mark.parametrize("shared_root", [False, True])
+    @pytest.mark.parametrize("disable_rbind_root_volume", [False, True])
+    def test_private_directory_in_sidecar(self, shared_root, disable_rbind_root_volume):
+        sidecar_root_id = "job_root" if shared_root else "sidecar_root"
+        volumes = {"job_root": {"layers": rootfs_layers()}}
+        if not shared_root:
+            volumes[sidecar_root_id] = {"layers": rootfs_layers()}
+
         op = run_test_vanilla(
             with_breakpoint(" && ".join([
                 "BREAKPOINT",
                 events_on_fs().wait_event_cmd("sidecar_checked"),
             ])),
             task_patch={
+                "volumes": volumes,
+                "job_volume_mounts": [{"volume_id": "job_root", "mount_path": "/"}],
                 "sidecars": {
                     "check": {
                         "command": " && ".join([
                             events_on_fs().wait_event_cmd("check_sidecar"),
-                            "python3 script.py",
+                            "python3 -c " + shlex.quote(self._SCRIPT) + " /slot",
                             events_on_fs().notify_event_cmd("sidecar_checked"),
                         ]),
                         "restart_policy": "fail_on_error",
-                        "sidecar_volume_mounts": [{"volume_id": "sidecar_root", "mount_path": "/"}],
-                    },
-                },
-                "volumes": {
-                    "sidecar_root": {
-                        "disk_request": {"type": "local_disk", "disk_space": 10 * 1024 * 1024},
+                        "sidecar_volume_mounts": [
+                            {"volume_id": sidecar_root_id, "mount_path": "/"},
+                        ],
                     },
                 },
             },
-            spec={"max_failed_job_count": 1},
+            spec={
+                "enable_root_volume_disk_quota": disable_rbind_root_volume,
+                "max_failed_job_count": 1,
+            },
         )
 
         job_id = wait_breakpoint(op)[0]
@@ -1153,12 +1263,10 @@ class TestPrivateDirectory(TestLayersBase):
         with open(private_file, "w") as f:
             f.write("private contents")
 
-        with open(os.path.join(private_path, "../sandbox/script.py"), "w") as f:
-            f.write(self._SCRIPT)
-
         events_on_fs().notify_event("check_sidecar")
         release_breakpoint(job_id=job_id)
         op.track()
+        wait(lambda: not os.path.exists(private_file))
 
 
 class TestProbingLayer(TestPortoLayersBase):
@@ -2342,6 +2450,20 @@ class TestJobSetup(YTEnvSetup):
         res = op.read_stderr(job_id)
         assert res == b"SETUP-OUTPUT\n"
 
+    def test_setup_command_requires_job_root_volume(self):
+        remove_default_layer_path()
+        op = run_test_vanilla(
+            events_on_fs().notify_event_cmd("user_job_started"),
+            spec={"max_failed_job_count": 3},
+        )
+        with raises_yt_error("Running setup commands for a Porto user job requires a job root volume") as errors:
+            op.track()
+        fatal_error = errors[0].find_matching_error(predicate=lambda error: error.attributes.get("fatal", False))
+        assert fatal_error is not None
+        assert fatal_error.contains_code(yt_error_codes.UserJobWithoutLayers)
+        assert op.get_job_count("failed") == 1
+        assert not events_on_fs().check_event("user_job_started")
+
 
 @authors("eshcherbin")
 class TestJobAbortDuringVolumePreparation(YTEnvSetup):
@@ -2877,6 +2999,9 @@ class TestPortoMainJobRootLayersWithNbdSidecar(TestNbdDiskBase):
                             "main_root": {
                                 "layers": [],
                             },
+                            "scratch": {
+                                "disk_request": {"type": "tmpfs", "disk_space": 1024 * 1024},
+                            },
                             "sidecar_root": {
                                 "layers": [
                                     {
@@ -2896,6 +3021,7 @@ class TestPortoMainJobRootLayersWithNbdSidecar(TestNbdDiskBase):
                                 "volume_id": "main_root",
                                 "mount_path": "/",
                             },
+                            {"volume_id": "scratch", "mount_path": "/scratch"},
                         ],
                         "sidecars": {
                             "sidecar": {
@@ -2913,11 +3039,10 @@ class TestPortoMainJobRootLayersWithNbdSidecar(TestNbdDiskBase):
             },
             track=False,
         )
-        with raises_yt_error("User job in Porto environment requires at least one root filesystem layer"):
-            op.track()
-        assert op.get_state() == "failed"
-        assert op.get_job_count("failed") == 1
-        assert op.get_job_count("aborted") == 0
+        assert_missing_root_layer_failure(
+            op,
+            "User job in Porto environment requires at least one root filesystem layer",
+        )
 
 
 @authors("yuryalekseev")
@@ -2952,6 +3077,97 @@ class TestNbdSquashFSLayers(TestNbdDiskBase):
             },
         }
     }
+
+    @authors("krasovav")
+    @pytest.mark.parametrize("disable_rbind_root_volume", [False, True])
+    def test_shared_nbd_root_volume_with_sidecar(self, disable_rbind_root_volume):
+        vanilla(spec={
+            "enable_root_volume_disk_quota": disable_rbind_root_volume,
+            "tasks": {
+                "master": {
+                    "job_count": 1,
+                    "command": " && ".join([
+                        "echo job > /from_job",
+                        events_on_fs().notify_event_cmd("job_wrote"),
+                        events_on_fs().wait_event_cmd("sidecar_wrote"),
+                        'test "$(cat /from_sidecar)" = sidecar',
+                        events_on_fs().notify_event_cmd("finish"),
+                    ]),
+                    "volumes": {
+                        "shared_root": {
+                            "layers": [{"path": ROOTFS_LAYER_PATH}],
+                            "disk_request": {
+                                "type": "nbd",
+                                "medium_name": "ssd_nbd",
+                                "disk_space": 16 * 1024 * 1024,
+                                "nbd_disk": {},
+                            },
+                        },
+                    },
+                    "job_volume_mounts": [{"volume_id": "shared_root", "mount_path": "/"}],
+                    "sidecars": {
+                        "sidecar": {
+                            "command": " && ".join([
+                                events_on_fs().wait_event_cmd("job_wrote"),
+                                'test "$(cat /from_job)" = job',
+                                "echo sidecar > /from_sidecar",
+                                events_on_fs().notify_event_cmd("sidecar_wrote"),
+                                events_on_fs().wait_event_cmd("finish"),
+                            ]),
+                            "sidecar_volume_mounts": [
+                                {"volume_id": "shared_root", "mount_path": "/"},
+                            ],
+                        },
+                    },
+                },
+            },
+        })
+
+    @authors("krasovav")
+    @pytest.mark.parametrize("shared_layer", [False, True])
+    def test_sidecar_root_nbd_layer(self, shared_layer: bool) -> None:
+        """Check NBD layers in separate sidecar roots, including shared layers."""
+        create("file", "//tmp/sidecar_layer", attributes={
+            "filesystem": "squashfs",
+            "access_method": "nbd",
+        })
+        with open("layers/squashfs.img", "rb") as layer:
+            write_file("//tmp/sidecar_layer", layer.read())
+
+        nbd_layer = {"path": "//tmp/sidecar_layer"}
+        volumes = {
+            "main_root": {"layers": [{"path": ROOTFS_LAYER_PATH}]},
+            "sidecar_root": {"layers": [nbd_layer, {"path": ROOTFS_LAYER_PATH}]},
+        }
+        if shared_layer:
+            volumes["main_root"]["layers"].insert(0, nbd_layer)
+
+        vanilla(spec={
+            "tasks": {
+                "master": {
+                    "job_count": 1,
+                    "command": " && ".join([
+                        events_on_fs().wait_event_cmd("sidecar_ready"),
+                        "test -d /dir" if shared_layer else "test ! -e /dir",
+                        events_on_fs().notify_event_cmd("finish"),
+                    ]),
+                    "volumes": volumes,
+                    "job_volume_mounts": [{"volume_id": "main_root", "mount_path": "/"}],
+                    "sidecars": {
+                        "sidecar": {
+                            "command": " && ".join([
+                                "test -d /dir",
+                                events_on_fs().notify_event_cmd("sidecar_ready"),
+                                events_on_fs().wait_event_cmd("finish"),
+                            ]),
+                            "sidecar_volume_mounts": [
+                                {"volume_id": "sidecar_root", "mount_path": "/"},
+                            ],
+                        },
+                    },
+                },
+            },
+        })
 
     def _get_node_debug_logs(self, filter_string):
         writers = self.Env.configs["node"][0]["logging"]["writers"]
@@ -2992,10 +3208,16 @@ class TestNbdSquashFSLayers(TestNbdDiskBase):
         set("//tmp/squashfs.img/@filesystem", "squashfs")
 
     @authors("yuryalekseev")
+    @pytest.mark.timeout(180)
     @pytest.mark.parametrize("use_disk_request", [True, False])
     @pytest.mark.parametrize("access_method", ["from_user_spec", "from_cypress"])
     @pytest.mark.parametrize("data_node_address", ["from_user_spec", "from_master"])
     def test_squashfs_layer(self, use_disk_request, access_method, data_node_address):
+        update_nodes_dynamic_config(
+            value=120_000,
+            path="exec_node/job_controller/job_common/job_prepare_time_limit",
+        )
+
         # Set up image file.
         create("file", "//tmp/squashfs.img")
         write_file("//tmp/squashfs.img", open("layers/squashfs.img", "rb").read())
@@ -4001,6 +4223,53 @@ class _TestVolumeReuseInAllocationBase(TestPortoLayersBase):
 
 class TestVolumeReuseInAllocation(_TestVolumeReuseInAllocationBase):
 
+    @authors("krasovav")
+    @pytest.mark.timeout(300)
+    @pytest.mark.parametrize("with_fresh_volume", [False, True])
+    def test_copy_to_full_reused_volume(self, with_fresh_volume):
+        create("file", "//tmp/payload")
+        write_file("//tmp/payload", b"x" * (3 * 1024 * 1024))
+        volumes = {
+            "root": {"layers": rootfs_layers()},
+            "data": {
+                "disk_request": {"type": "tmpfs", "disk_space": 4 * 1024 * 1024},
+                "allow_reusing": True,
+            },
+        }
+        mounts = [
+            {"volume_id": "root", "mount_path": "/"},
+            {"volume_id": "data", "mount_path": "/slot/sandbox/data"},
+        ]
+        if with_fresh_volume:
+            volumes["scratch"] = {"disk_request": {"type": "tmpfs", "disk_space": 1024 * 1024}}
+            mounts.append({"volume_id": "scratch", "mount_path": "/scratch"})
+
+        op = vanilla(track=False, spec={
+            "enable_multiple_jobs_in_allocation": True,
+            "max_failed_job_count": 1,
+            "tasks": {
+                "task": {
+                    "job_count": 2,
+                    # Keep the first copy on the volume while the next job copies the same artifact.
+                    "command": "mv data/payload data/first-payload",
+                    "volumes": volumes,
+                    "job_volume_mounts": mounts,
+                    "copy_files": True,
+                    "file_paths": [yson.to_yson_type("//tmp/payload", attributes={"file_name": "data/payload"})],
+                },
+            },
+        })
+        with raises_yt_error(code=yt_error_codes.VolumeSizeLimitExceeded):
+            op.track()
+
+        wait(lambda: len(op.list_jobs()) == 2)
+        completed_job, = op.list_jobs(state="completed")
+        failed_job, = op.list_jobs(state="failed")
+        assert get_allocation_id_from_job_id(completed_job) == get_allocation_id_from_job_id(failed_job)
+        node, = ls("//sys/cluster_nodes")
+        locations = get(f"//sys/cluster_nodes/{node}/orchid/exec_node/slot_manager/locations")
+        assert all(location["enabled"] for location in locations.values())
+
     @authors("pogorelov")
     @pytest.mark.parametrize("volume_type", ["tmpfs", "local_disk"])
     @pytest.mark.parametrize("with_layers", [False, True])
@@ -4309,6 +4578,254 @@ class TestRootVolumeReuseInAllocation(_TestVolumeReuseInAllocationBase):
         stderrs = [op.read_stderr(job_id).decode("utf-8").strip() for job_id in job_ids]
         assert stderrs.count("FRESH") == 1, f"Exactly one job should create the root marker, got: {stderrs}"
         assert stderrs.count("REUSED") == 1, f"Exactly one job should observe the root marker, got: {stderrs}"
+
+
+class TestSidecarVolumeReuseInAllocation(TestPortoLayersBase):
+    ENABLE_MULTIDAEMON = False
+    NUM_TEST_PARTITIONS = 3
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+
+    DELTA_NODE_CONFIG = {
+        "job_resource_manager": {
+            "resource_limits": {
+                "cpu": 1,
+                "user_slots": 1,
+            },
+        },
+    }
+
+    DELTA_DYNAMIC_NODE_CONFIG = {
+        "%true": {
+            "exec_node": {
+                "job_controller": {
+                    "allocation": {
+                        "enable_multiple_jobs": True,
+                    },
+                },
+            },
+        },
+    }
+
+    def _run_volume_reuse_test(
+        self,
+        volumes,
+        job_volume_mounts,
+        sidecar_volume_mounts,
+        sidecar_data_path,
+        job_data_path,
+        allow_reusing,
+        check_job_root_reuse=False,
+    ):
+        create("table", "//tmp/t_in", attributes={"replication_factor": 1})
+        create("table", "//tmp/t_out", attributes={"replication_factor": 1})
+        write_table("//tmp/t_in", [{"k": 0}, {"k": 1}])
+
+        state_dir = create_tmpdir("sidecar_volume_reuse")
+        state_path = shlex.quote(state_dir + "/state")
+        temporary_state_path = shlex.quote(state_dir + "/state.tmp")
+        results_file = state_dir + "/results"
+        results_path = shlex.quote(results_file)
+        sidecar_marker = shlex.quote(sidecar_data_path.rstrip("/") + "/sidecar_marker")
+        reuse_checks = [f'test "$(cat {sidecar_marker})" = sidecar']
+        job_commands = ["cat", f"while [ ! -f {state_path} ]; do sleep 0.1; done"]
+        main_results_file = state_dir + "/main_results"
+        if check_job_root_reuse:
+            job_commands.append(
+                "if [ -f /main_root_marker ]; then echo REUSED; "
+                "else echo main > /main_root_marker && echo FRESH; fi >> "
+                + shlex.quote(main_results_file)
+            )
+        if job_data_path is not None:
+            job_marker = shlex.quote(sidecar_data_path.rstrip("/") + "/job_marker")
+            reuse_checks.append(f'test "$(cat {job_marker})" = job')
+            job_sidecar_marker = shlex.quote(job_data_path.rstrip("/") + "/sidecar_marker")
+            job_marker = shlex.quote(job_data_path.rstrip("/") + "/job_marker")
+            job_commands.extend([
+                f'test "$(cat {job_sidecar_marker})" = sidecar',
+                f"echo job > {job_marker}",
+            ])
+        job_commands.extend([
+            f"cat {state_path} >&2",
+            f'echo "$YT_JOB_ID $(cat {state_path})" >> {results_path}',
+            f"rm {state_path}",
+        ])
+
+        sidecar_command = " && ".join([
+            f"if [ -f {sidecar_marker} ]; then "
+            + " && ".join(reuse_checks + ["reuse_state=REUSED"])
+            + f"; else echo sidecar > {sidecar_marker} && reuse_state=FRESH; fi",
+            f'echo "$reuse_state" > {temporary_state_path}',
+            f"mv {temporary_state_path} {state_path}",
+            "exec sleep 1000",
+        ])
+        op = map(
+            in_="//tmp/t_in",
+            out="//tmp/t_out",
+            command=" && ".join(job_commands),
+            spec={
+                "data_size_per_job": 1,
+                "enable_multiple_jobs_in_allocation": True,
+                "disable_rbind_root_volume": True,
+                "mapper": {
+                    "job_time_limit": 30000,
+                    "volumes": volumes,
+                    "job_volume_mounts": job_volume_mounts,
+                    "sidecars": {
+                        "sidecar": {
+                            "command": sidecar_command,
+                            "sidecar_volume_mounts": sidecar_volume_mounts,
+                        },
+                    },
+                },
+            },
+        )
+
+        assert op.get_job_count("completed") == 2
+        with open(results_file) as results:
+            job_ids, states = zip(*(line.split() for line in results))
+        assert len(job_ids) == 2
+        allocation_ids = {get_allocation_id_from_job_id(job_id) for job_id in job_ids}
+        assert len(allocation_ids) == 1
+        assert sorted(states) == (["FRESH", "REUSED"] if allow_reusing else ["FRESH", "FRESH"])
+        if check_job_root_reuse:
+            with open(main_results_file) as results:
+                assert results.read().splitlines() == ["FRESH", "REUSED"]
+
+    @authors("krasovav")
+    @pytest.mark.timeout(180)
+    def test_reused_job_root_with_fresh_sidecar_root(self):
+        volumes = {
+            "main_root": {"layers": [{"path": ROOTFS_LAYER_PATH}], "allow_reusing": True},
+            "sidecar_root": {"layers": [{"path": ROOTFS_LAYER_PATH}], "allow_reusing": False},
+        }
+
+        self._run_volume_reuse_test(
+            volumes=volumes,
+            job_volume_mounts=[{"volume_id": "main_root", "mount_path": "/"}],
+            sidecar_volume_mounts=[{"volume_id": "sidecar_root", "mount_path": "/"}],
+            sidecar_data_path="/",
+            job_data_path=None,
+            allow_reusing=False,
+            check_job_root_reuse=True,
+        )
+
+    @authors("krasovav")
+    def test_root_directories_failure_cleans_created_roots(self):
+        update_controller_agent_config("system_layer_path", None)
+        update_controller_agent_config(
+            "max_job_aborts_until_operation_failure/root_volume_preparation_failed", 1,
+        )
+
+        layer = io.BytesIO()
+        with tarfile.open(fileobj=layer, mode="w") as archive:
+            slot = tarfile.TarInfo("slot")
+            slot.size = 1
+            slot.mode = 0o644
+            archive.addfile(slot, io.BytesIO(b"x"))
+        create("file", "//tmp/invalid_root_layer")
+        write_file("//tmp/invalid_root_layer", layer.getvalue())
+
+        node, = ls("//sys/cluster_nodes")
+        node_orchid = f"//sys/cluster_nodes/{node}/orchid/exec_node"
+        overlay_count = (
+            profiler_factory()
+            .at_node(node)
+            .with_tags({"type": "overlay"})
+            .gauge("volumes/count")
+        )
+        wait(lambda: not overlay_count.get())
+
+        op = vanilla(track=False, spec={
+            "enable_root_volume_disk_quota": True,
+            "tasks": {
+                "master": {
+                    "job_count": 1,
+                    "command": "true",
+                    "volumes": {
+                        "main": {"layers": rootfs_layers("//tmp/invalid_root_layer")},
+                        "sidecar": {"layers": rootfs_layers()},
+                    },
+                    "job_volume_mounts": [{"volume_id": "main", "mount_path": "/"}],
+                    "sidecars": {
+                        "sidecar": {
+                            "command": "true",
+                            "sidecar_volume_mounts": [{"volume_id": "sidecar", "mount_path": "/"}],
+                        },
+                    },
+                },
+            },
+        })
+        with raises_yt_error("Operation failed due to excessive successive job aborts"):
+            op.track()
+        error = YtError.from_dict(get(op.get_path() + "/@result/error"))
+        context = error.find_matching_error(
+            predicate=lambda inner: inner.attributes.get("volume_id") == "main",
+        )
+        assert context is not None, str(error)
+        assert context.message == "Failed to prepare job root volume directories"
+
+        wait(lambda: not get(node_orchid + "/job_controller/active_jobs"))
+        wait(lambda: overlay_count.get() == 0)
+        locations = get(node_orchid + "/slot_manager/locations")
+        assert all(location["enabled"] for location in locations.values())
+
+    @authors("krasovav")
+    @pytest.mark.timeout(180)
+    @pytest.mark.parametrize("shared_root", [False, True])
+    @pytest.mark.parametrize("allow_reusing", [False, True])
+    def test_sidecar_root_volume_reuse(self, shared_root, allow_reusing):
+        volumes = {"main_root": {"layers": [{"path": ROOTFS_LAYER_PATH}]}}
+        sidecar_root_id = "main_root" if shared_root else "sidecar_root"
+        volumes[sidecar_root_id] = {
+            "layers": [{"path": ROOTFS_LAYER_PATH}],
+            "allow_reusing": allow_reusing,
+        }
+
+        self._run_volume_reuse_test(
+            volumes=volumes,
+            job_volume_mounts=[{"volume_id": "main_root", "mount_path": "/"}],
+            sidecar_volume_mounts=[{"volume_id": sidecar_root_id, "mount_path": "/"}],
+            sidecar_data_path="/",
+            job_data_path="/" if shared_root else None,
+            allow_reusing=allow_reusing,
+        )
+
+    @authors("krasovav")
+    @pytest.mark.timeout(180)
+    @pytest.mark.parametrize("volume_type", ["local_disk", "tmpfs"])
+    @pytest.mark.parametrize("shared_with_job", [False, True])
+    @pytest.mark.parametrize("allow_reusing", [False, True])
+    def test_sidecar_non_root_volume_reuse(self, volume_type, shared_with_job, allow_reusing):
+        volumes = {
+            "main_root": {
+                "layers": [{"path": ROOTFS_LAYER_PATH}],
+                "allow_reusing": True,
+            },
+            "sidecar_root": {
+                "layers": [{"path": ROOTFS_LAYER_PATH}],
+                "allow_reusing": True,
+            },
+            "data": {
+                "disk_request": {"type": volume_type, "disk_space": 10 * 1024 * 1024},
+                "allow_reusing": allow_reusing,
+            },
+        }
+        job_volume_mounts = [{"volume_id": "main_root", "mount_path": "/"}]
+        if shared_with_job:
+            job_volume_mounts.append({"volume_id": "data", "mount_path": "/job_data"})
+
+        self._run_volume_reuse_test(
+            volumes=volumes,
+            job_volume_mounts=job_volume_mounts,
+            sidecar_volume_mounts=[
+                {"volume_id": "sidecar_root", "mount_path": "/"},
+                {"volume_id": "data", "mount_path": "/sidecar_data"},
+            ],
+            sidecar_data_path="/sidecar_data",
+            job_data_path="/job_data" if shared_with_job else None,
+            allow_reusing=allow_reusing,
+        )
 
 
 class TestNestedVolumeReuseInAllocation(_TestVolumeReuseInAllocationBase):
@@ -4941,9 +5458,19 @@ class TestLayerReuseInAllocationOfGangOperation(TestLayerReuseInAllocationBase):
 
 
 class TestRWNbdDisk(TestNbdDiskBase):
+    NUM_TEST_PARTITIONS = 2
+    USE_SLOT_USER_ID = False
+
+    # Porto cannot apply project quotas to the test runner's tmpfs-backed slots.
+    DELTA_NODE_CONFIG = {
+        "data_node": {"volume_manager": {"enable_disk_quota": False}},
+    }
+
     DELTA_DYNAMIC_NODE_CONFIG = {
         "%true": {
             "exec_node": {
+                # The cache must not reserve a fraction of the shared host filesystem.
+                "chunk_cache": {"disk_space_gap_ratio": 0.0},
                 "nbd": {
                     "enabled": True,
                     "read_write_enabled": True,
@@ -4976,6 +5503,127 @@ class TestRWNbdDisk(TestNbdDiskBase):
 
     def _set_journal_nbd_enabled(self, enabled):
         update_controller_agent_config("vanilla_operation_options/user_job/journal_nbd/enable", enabled)
+
+    @authors("krasovav")
+    @pytest.mark.timeout(300)
+    def test_nbd_root_cleanup_after_overlay_creation_failure(self, request):
+        import porto
+
+        self._set_journal_nbd_enabled(False)
+        set_account_disk_space_limit("tmp", 10 * 1024**3, "ssd_nbd")
+        update_controller_agent_config("max_job_aborts_until_operation_failure/root_volume_preparation_failed", 1)
+
+        node, = ls("//sys/cluster_nodes")
+        profiler = profiler_factory().at_node(node)
+        nbd_volumes = profiler.gauge("volumes/count", {"type": "nbd"})
+        wait(lambda: not nbd_volumes.get())
+        nbd_created = profiler.counter("volumes/created", {"type": "nbd"})
+        overlay_errors = profiler.counter("volumes/create_errors", {"type": "overlay"})
+        registered = profiler.counter("nbd/device/registered", {"file_path": "rw"})
+        unregistered = profiler.counter("nbd/device/unregistered", {"file_path": "rw"})
+        aborted_jobs = profiler.counter("job_controller/job_final_state", {"origin": "scheduler", "state": "aborted"})
+
+        location, = self.Env.configs["node"][0]["data_node"]["volume_manager"]["layer_locations"]
+        meta_path = os.path.join(location["path"], "volumes_meta")
+        wait(lambda: os.path.isdir(meta_path) and not os.listdir(meta_path))
+        # The tmpfs root and the NBD metadata take one inode each. The overlay needs a third.
+        meta_volume = porto.Connection().CreateVolume(
+            path=meta_path, backend="tmpfs", space_limit=str(1024**2), inode_limit="2", permissions="0777",
+        )
+        request.addfinalizer(meta_volume.Unlink)
+        assert os.statvfs(meta_path).f_favail == 1
+
+        op = run_test_vanilla(
+            "true",
+            task_patch={
+                "volumes": {
+                    "root": {
+                        "layers": rootfs_layers(),
+                        "disk_request": {
+                            "type": "nbd",
+                            "medium_name": "ssd_nbd",
+                            "disk_space": 64 * 1024**2,
+                            "account": "tmp",
+                        },
+                    },
+                },
+                "job_volume_mounts": [{"volume_id": "root", "mount_path": "/"}],
+            },
+        )
+        try:
+            with raises_yt_error(code=yt_error_codes.NotEnoughDiskSpace):
+                op.track()
+        finally:
+            wait(lambda: not os.listdir(meta_path))
+
+        wait(lambda: nbd_volumes.get() == 0 and unregistered.get_delta() == 1)
+        wait(lambda: aborted_jobs.get_delta() == 1)
+        assert nbd_created.get_delta() == 1
+        assert overlay_errors.get_delta() == 1
+        assert registered.get_delta() == 1
+
+        # Follow the same device from registration through the start of this job's cleanup.
+        write_log_barrier(node)
+        log_path = self.Env.configs["node"][0]["logging"]["writers"]["info-node-0"]["file_name"]
+        open_log = zstd.open if log_path.endswith(".zst") else open
+        with open_log(log_path, "rt") as log:
+            assert any("\tStarting job (" in line and op.id in line for line in log)
+            registration = next((line for line in log if "\tNbd\tRegistered device (" in line), None)
+            assert registration is not None, "Missing RW NBD device registration"
+            device_name = re.search(r"\bName: ([\w-]+)", registration).group(1)
+            assert any("\tClean up after scheduler job (" in line and op.id in line for line in log)
+            assert any(
+                "\tNbd\tUnregistered device (" in line and f"Name: {device_name}" in line for line in log
+            ), f"NBD device {device_name} was removed before job cleanup"
+
+    @authors("krasovav")
+    @pytest.mark.timeout(300)
+    @pytest.mark.parametrize("sandbox_quota", [False, True])
+    def test_sidecar_nbd_root_volumes_without_job_root(self, sandbox_quota):
+        remove_default_layer_path()
+        self._set_journal_nbd_enabled(False)
+        set_account_disk_space_limit("tmp", 10 * 1024 * 1024 * 1024, "ssd_nbd")
+
+        names = ("first", "second")
+        volumes = {}
+        job_volume_mounts = []
+        if sandbox_quota:
+            volumes["sandbox"] = {
+                "disk_request": {"type": "local_disk", "disk_space": 32 * 1024 * 1024, "medium_name": "ssd_nbd"},
+            }
+            job_volume_mounts.append({"volume_id": "sandbox", "mount_path": "/"})
+        sidecars = {}
+        for name in names:
+            volumes[name] = {
+                "layers": [{"path": ROOTFS_LAYER_PATH}],
+                "disk_request": {
+                    "type": "nbd", "disk_space": 64 * 1024 * 1024, "medium_name": "ssd_nbd", "account": "tmp",
+                },
+            }
+            sidecars[name] = {
+                "command": " && ".join([
+                    "echo ok > /sidecar_file",
+                    events_on_fs().notify_event_cmd(name),
+                    "sleep 1000",
+                ]),
+                "sidecar_volume_mounts": [{"volume_id": name, "mount_path": "/"}],
+            }
+
+        op = run_test_vanilla(
+            " && ".join(events_on_fs().wait_event_cmd(name) for name in names),
+            task_patch={
+                "volumes": volumes,
+                "job_volume_mounts": job_volume_mounts,
+                "sidecars": sidecars,
+            },
+            spec={"max_failed_job_count": 3},
+        )
+        if sandbox_quota:
+            with raises_yt_error(code=yt_error_codes.UserJobWithoutLayers):
+                op.track()
+            assert op.get_job_count("failed") == 1
+        else:
+            op.track()
 
     @authors("babenko")
     @pytest.mark.timeout(300)
@@ -5062,6 +5710,94 @@ class TestRWNbdDisk(TestNbdDiskBase):
         stderr = op.read_stderr(job_ids[0])
         assert b"nbd-rw-ok" in stderr
         assert b"tmpfs-ok" in stderr
+
+    @authors("krasovav")
+    @pytest.mark.timeout(300)
+    @pytest.mark.parametrize("backend", ["chunk", "journal"])
+    @pytest.mark.parametrize("main_root_type", ["local_disk", "nbd"])
+    def test_sidecar_nbd_root_volumes(self, backend, main_root_type):
+        update_nodes_dynamic_config({
+            "resource_limits": {"overrides": {"cpu": 1}},
+            "exec_node": {"job_controller": {"allocation": {"enable_multiple_jobs": True}}},
+        })
+        set_account_disk_space_limit("tmp", 10 * 1024 * 1024 * 1024, "ssd_nbd")
+        self._set_journal_nbd_enabled(backend == "journal")
+        self._create_squashfs_layer()
+        job_ids_file = create_tmpdir("sidecar_nbd_roots") + "/job_ids"
+
+        def wait_event(name):
+            return f"while [ ! -f /sync/{name} ]; do sleep 0.1; done"
+
+        def notify_event(name):
+            return f"touch /sync/{name}"
+
+        task = {
+            "job_count": 2,
+            "job_time_limit": 60000,
+            "command": " && ".join([
+                "test ! -e /job_marker",
+                "echo job > /job_marker",
+                wait_event("first_ready"),
+                wait_event("second_ready"),
+                "test ! -e /sidecar_marker",
+                'test "$(cat /job_marker)" = job',
+                f'echo "$YT_JOB_ID" >> {shlex.quote(job_ids_file)}',
+                notify_event("finish"),
+            ]),
+            "volumes": {
+                "sync": {"disk_request": {"type": "tmpfs", "disk_space": 1024 * 1024}},
+            },
+            "job_volume_mounts": [
+                {"volume_id": "main", "mount_path": "/"},
+                {"volume_id": "sync", "mount_path": "/sync"},
+            ],
+            "sidecars": {},
+        }
+        for name in ("main", "first", "second"):
+            volume_type = main_root_type if name == "main" else "nbd"
+            disk_request = {
+                "type": volume_type,
+                "medium_name": "ssd_nbd",
+                "account": "tmp",
+                "disk_space": 64 * 1024 * 1024,
+            }
+            if volume_type == "nbd":
+                disk_request["nbd_disk"] = {}
+            task["volumes"][name] = {
+                "layers": rootfs_layers("//tmp/squashfs.img"),
+                "disk_request": disk_request,
+            }
+            if name == "main":
+                continue
+
+            other = "second" if name == "first" else "first"
+            task["sidecars"][name] = {
+                "command": " && ".join([
+                    "test ! -e /job_marker",
+                    "test ! -e /sidecar_marker",
+                    f"echo {name} > /sidecar_marker",
+                    notify_event(name + "_wrote"),
+                    wait_event(other + "_wrote"),
+                    f'test "$(cat /sidecar_marker)" = {name}',
+                    notify_event(name + "_ready"),
+                    wait_event("finish"),
+                ]),
+                "sidecar_volume_mounts": [
+                    {"volume_id": name, "mount_path": "/"},
+                    {"volume_id": "sync", "mount_path": "/sync"},
+                ],
+            }
+
+        op = vanilla(spec={
+            "max_failed_job_count": 1,
+            "enable_multiple_jobs_in_allocation": True,
+            "tasks": {"master": task},
+        })
+        assert op.get_job_count("completed") == 2
+        with open(job_ids_file) as jobs:
+            job_ids = jobs.read().splitlines()
+        assert len(job_ids) == 2
+        assert len({get_allocation_id_from_job_id(job_id) for job_id in job_ids}) == 1
 
     def _create_squashfs_layer(self):
         create("file", "//tmp/squashfs.img", attributes={"replication_factor": 1})
