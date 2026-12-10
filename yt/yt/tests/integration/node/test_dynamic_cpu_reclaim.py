@@ -1,6 +1,6 @@
 from yt_env_setup import YTEnvSetup, wait
 
-from yt_helpers import profiler_factory
+from yt_helpers import profiler_factory, read_structured_log_single_entry, write_log_barrier
 
 from yt_commands import (
     authors, wait_breakpoint, release_breakpoint, with_breakpoint,
@@ -172,19 +172,33 @@ class TestDynamicCpuReclaim(YTEnvSetup):
 
     @authors("renadeen")
     def test_node_aborts_job_on_lack_of_cpu(self):
-        op1 = run_test_vanilla(
-            with_breakpoint("BREAKPOINT; while true; do : ; done", "Op1"),
-            spec=SPEC_WITH_CPU_MONITOR,
+        node, = ls("//sys/cluster_nodes")
+        node_path = f"//sys/cluster_nodes/{node}"
+        cpu_override_path = f"{node_path}/@resource_limits_overrides/cpu"
+        cpu_limit_path = f"{node_path}/orchid/exec_node/job_resource_manager/resource_limits/cpu"
+
+        set(cpu_override_path, 2.0)
+        wait(lambda: get(cpu_limit_path) == 2.0)
+
+        op1 = run_test_vanilla(with_breakpoint("BREAKPOINT", "Op1"), task_patch={"cpu_limit": 1})
+        job_id1, = wait_breakpoint(op1, "Op1")
+
+        op2 = run_test_vanilla(with_breakpoint("BREAKPOINT", "Op2"), task_patch={"cpu_limit": 1})
+        job_id2, = wait_breakpoint(op2, "Op2")
+        wait(lambda: job_id1 in op1.get_running_jobs())
+        wait(lambda: job_id2 in op2.get_running_jobs())
+
+        set(cpu_override_path, 1.5)
+        wait(lambda: get(cpu_limit_path) == 1.5)
+        wait(lambda: job_id2 not in op2.get_running_jobs())
+
+        controller_agent, = ls("//sys/controller_agents/instances")
+        event = read_structured_log_single_entry(
+            self.path_to_run + "/logs/controller-agent-0.json.log",
+            row_filter=lambda event: event.get("event_type") == "job_aborted" and event.get("job_id") == job_id2,
+            to_barrier=write_log_barrier(controller_agent),
         )
-        wait_breakpoint(op1, "Op1")
-
-        op2 = run_test_vanilla("while true; do : ; done")
-        wait(lambda: len(op2.get_running_jobs()) == 1)
-
-        release_breakpoint("Op1")
-        wait(lambda: len(op2.get_running_jobs()) == 0)
-        wait(lambda: get(op2.get_path() + "/@progress/jobs/aborted/scheduled/resource_overdraft") == 1)
-        wait(lambda: len(op1.get_running_jobs()) == 1)
+        assert event["reason"] == "resource_overdraft"
 
     def wait_and_get_stats_path(self, job_id):
         node = ls("//sys/cluster_nodes")[0]
