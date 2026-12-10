@@ -30,6 +30,8 @@ This file contains descriptions of all specs and configs used for {{product-name
 
 {% include [_](./NYT_NChaosClient_TWatchedReplicationCardCacheConfig.md) %}
 
+{% include [_](./NYT_NChunkClient_EChunkAvailabilityPolicy.md) %}
+
 {% include [_](./NYT_NClient_NCache_TClientsCacheConfig.md) %}
 
 {% include [_](./NYT_NCodegen_EOptimizationLevel.md) %}
@@ -593,6 +595,14 @@ This file contains descriptions of all specs and configs used for {{product-name
 {% include [_](./NYT_NTCMalloc_TTCMallocConfig.md) %}
 
 {% include [_](./NYT_NTableClient_EOptimizeFor.md) %}
+
+{% include [_](./NYT_NTableClient_ESamplingMode.md) %}
+
+{% include [_](./NYT_NTableClient_EUnavailableChunkStrategy.md) %}
+
+{% include [_](./NYT_NTableClient_TTableReaderConfig.md) %}
+
+{% include [_](./NYT_NTabletClient_TRetryingRemoteDynamicStoreReaderConfig.md) %}
 
 {% include [_](./NYT_NTracing_TJaegerTracerConfig.md) %}
 

@@ -11,6 +11,7 @@
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/table_reader.h>
 
+#include <yt/yt/client/table_client/config.h>
 #include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/key_bound.h>
 #include <yt/yt/client/table_client/logical_type.h>
@@ -53,6 +54,8 @@ void TDynamicStaticTableKeyVisitorJoinerSpec::Register(TRegistrar registrar)
         .Default(3);
     registrar.Parameter("unavailable_source_backoff", &TThis::UnavailableSourceBackoff)
         .Default(TDuration::Minutes(5));
+    registrar.Parameter("table_reader_config", &TThis::TableReaderConfig)
+        .Optional();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -89,6 +92,15 @@ namespace {
 TKey ComputeKeySuccessor(const TKey& key)
 {
     return TKey(TKey::TUnderlying(GetKeySuccessor(key.Underlying())));
+}
+
+bool AreTableReaderConfigsEqual(const TTableReaderConfigPtr& lhs, const TTableReaderConfigPtr& rhs)
+{
+    if (!lhs || !rhs) {
+        return lhs == rhs;
+    }
+
+    return *lhs == *rhs;
 }
 
 //! Validates that |tableSchema|'s key prefix matches |keySchema| by names and types only.
@@ -177,7 +189,8 @@ TStaticTableKeyVisitorJoiner::TSchemaBundle TStaticTableKeyVisitorJoiner::FetchS
 NApi::ITableReaderPtr TStaticTableKeyVisitorJoiner::OpenForwardReader(
     const TKey& lower,
     std::optional<i64> rowIndex,
-    const TSchemaBundle& bundle)
+    const TSchemaBundle& bundle,
+    const TTableReaderConfigPtr& config)
 {
     auto path = Path_;
     NChunkClient::TReadRange readerRange;
@@ -189,8 +202,11 @@ NApi::ITableReaderPtr TStaticTableKeyVisitorJoiner::OpenForwardReader(
     path.SetRanges({readerRange});
     path.SetColumns(bundle.ColumnNames);
 
+    NApi::TTableReaderOptions options{.EnableRowIndex = true};
+    options.Config = config;
+
     ReaderOpensCounter_.Increment();
-    return WaitFor(Client_->CreateTableReader(path, NApi::TTableReaderOptions{.EnableRowIndex = true}))
+    return WaitFor(Client_->CreateTableReader(path, options))
         .ValueOrThrow();
 }
 
@@ -265,6 +281,12 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
             reopen = !Reader_ || ServableFrom_ != lower || rowIndex != NextRowIndex_;
         }
 
+        // A reconfigure re-parses the dynamic spec into fresh objects, so compare by content.
+        auto readerConfig = GetDynamicParameters()->TableReaderConfig;
+        if (!AreTableReaderConfigsEqual(readerConfig, ReaderConfig_)) {
+            reopen = true;
+        }
+
         auto bundle = std::move(SchemaBundle_);
         auto reader = std::move(Reader_);
         auto overshoot = std::move(Overshoot_);
@@ -295,7 +317,7 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
         }
 
         if (reopen) {
-            reader = OpenForwardReader(lower, rowIndex, *bundle);
+            reader = OpenForwardReader(lower, rowIndex, *bundle, readerConfig);
         }
 
         TListedStates listed;
@@ -358,6 +380,7 @@ TFuture<TStaticTableKeyVisitorJoiner::TListedStates> TStaticTableKeyVisitorJoine
         YT_ASSERT(reopen || !previousServableFrom || !newServableFrom || !(*newServableFrom < *previousServableFrom));
         SchemaBundle_ = std::move(bundle);
         Reader_ = std::move(reader);
+        ReaderConfig_ = std::move(readerConfig);
         Overshoot_ = std::move(overshoot);
         NextRowIndex_ = std::ssize(listed.Keys) == limit ? std::optional(listed.NextRowIndex) : std::nullopt;
         ReaderExhausted_ = readerExhausted;
