@@ -79,6 +79,7 @@ DB::ContextPtr GetPlanningContext(
     auto settings = planningContext->getSettingsCopy();
     settings[DB::Setting::optimize_move_to_prewhere] = false;
     planningContext->setSettings(settings);
+
     return planningContext;
 }
 
@@ -129,6 +130,7 @@ DB::Pipe CreateEmptyReadPipe(DB::Block header, const DB::PrewhereInfoPtr& prewhe
             prewhereInfo->prewhere_column_name,
             prewhereInfo->remove_prewhere_column);
     });
+
     return pipe;
 }
 
@@ -159,9 +161,9 @@ std::vector<TColumnSchema> GetColumnSchemas(
 
     for (const auto& columnName : columnNames) {
         if (const auto* column = subquerySpec.ReadSchema->FindColumn(columnName)) {
-            schemas.emplace_back(*column);
+            schemas.push_back(*column);
         } else if (const auto* column = virtualValueSchema ? virtualValueSchema->FindColumn(columnName) : nullptr) {
-            schemas.emplace_back(*column);
+            schemas.push_back(*column);
         } else {
             THROW_ERROR_EXCEPTION("No such column %Qv", columnName);
         }
@@ -246,7 +248,7 @@ void TReadFromSubqueryStep::initializePipeline(
             getStorageSnapshot()->getSampleBlockForColumns(required_source_columns),
             prewhere_info);
     } else if (getSortDescription().empty()) {
-        ParallelizePipeIfNeeded(pipe);
+        ParallelizePipeIfNeeded(&pipe);
     }
 
     const auto& pipeHeader = pipe.getHeader();
@@ -389,7 +391,8 @@ DB::Pipe TReadFromSubqueryStep::CreatePipe()
         };
         addValues(subquerySpec.TableStatistics->ColumnMinValues);
         addValues(subquerySpec.TableStatistics->ColumnMaxValues);
-        auto sourcePtr = CreateSingleBatchSource(storageContext,
+        auto sourcePtr = CreateSingleBatchSource(
+            storageContext,
             traceContext,
             readPlan,
             statisticsCallback,
@@ -471,9 +474,9 @@ DB::Pipe TReadFromSubqueryStep::CreatePipe()
 }
 
 // Core vanilla CH logic from IStorage::read(queryPlan, ...).
-void TReadFromSubqueryStep::ParallelizePipeIfNeeded(DB::Pipe& pipe) const
+void TReadFromSubqueryStep::ParallelizePipeIfNeeded(DB::Pipe* pipe) const
 {
-    const size_t outputPorts = pipe.numOutputPorts();
+    const size_t outputPorts = pipe->numOutputPorts();
     const bool parallelizeOutput = ReadContext_->getSettingsRef()[DB::Setting::parallelize_output_from_storages];
 
     // For distributed_aggregation_memory_efficient with Two-Level-Hash aggregation, the `GroupingAggregatedTransform`
@@ -483,7 +486,7 @@ void TReadFromSubqueryStep::ParallelizePipeIfNeeded(DB::Pipe& pipe) const
         ProcessedStage_ == DB::QueryProcessingStage::Enum::WithMergeableState;
 
     if (!shouldNotResize && parallelizeOutput && outputPorts > 0 && outputPorts < MaxStreamCount_) {
-        pipe.resize(MaxStreamCount_);
+        pipe->resize(MaxStreamCount_);
     }
 }
 

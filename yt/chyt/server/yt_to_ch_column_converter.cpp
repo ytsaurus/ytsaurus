@@ -354,12 +354,12 @@ public:
         ValueColumn_->insertData(value.data(), value.size());
     }
 
-    void AppendNull()
+    void AppendDefault()
     {
         ValueColumn_->insertDefault();
     }
 
-    void AppendNulls(int count)
+    void AppendDefaults(int count)
     {
         Column_->insertManyDefaults(count);
     }
@@ -433,12 +433,12 @@ public:
         ValueColumn_->popBack(1);
     }
 
-    void AppendNull()
+    void AppendDefault()
     {
         Column_->insertDefault();
     }
 
-    void AppendNulls(int count)
+    void AppendDefaults(int count)
     {
         Column_->insertManyDefaults(count);
     }
@@ -497,7 +497,7 @@ public:
 
         if constexpr (TDestination::IsAggregateState) {
             if (ysonItem.GetType() == EYsonItemType::EntityValue) {
-                Destination_.AppendNull();
+                Destination_.AppendDefault();
                 cursor->Next();
                 return;
             }
@@ -507,7 +507,7 @@ public:
                 YT_VERIFY(cursor->GetCurrent().GetType() == EYsonItemType::EntityValue);
                 cursor->Next();
                 YT_VERIFY(cursor->GetCurrent().GetType() == EYsonItemType::EndList);
-                Destination_.AppendNull();
+                Destination_.AppendDefault();
                 cursor->Next();
                 return;
             }
@@ -528,7 +528,7 @@ public:
             Destination_.AppendString(ysonItem.UncheckedAsString());
         } else if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
             YT_VERIFY(ysonItem.GetType() == EYsonItemType::EntityValue);
-            Destination_.AppendNull();
+            Destination_.AppendDefault();
         } else if constexpr (IsTzType(LogicalType)) {
             Destination_.AppendValue(GetTimestampFromTzString<LogicalType>(ysonItem.UncheckedAsString()));
         } else {
@@ -544,13 +544,13 @@ public:
         }
 
         if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
-            Destination_.AppendNulls(std::ssize(values));
+            Destination_.AppendDefaults(std::ssize(values));
             return;
         }
 
         for (const auto& value : values) {
             if (value.Type == EValueType::Null) {
-                Destination_.AppendNull();
+                Destination_.AppendDefault();
             } else {
                 YT_VERIFY(value.Type == GetPhysicalType(LogicalType));
 
@@ -601,7 +601,7 @@ public:
 
     void ConsumeNulls(int count) override
     {
-        Destination_.AppendNulls(count);
+        Destination_.AppendDefaults(count);
     }
 
     DB::ColumnPtr FlushColumn() override
@@ -654,16 +654,16 @@ private:
         Destination_.Reserve(column.ValueCount);
 
         if (!column.Values) {
-            Destination_.AppendNulls(column.ValueCount);
+            Destination_.AppendDefaults(column.ValueCount);
             return;
         }
 
         if constexpr (LogicalType == ESimpleLogicalValueType::Void) {
-            Destination_.AppendNulls(column.ValueCount);
+            Destination_.AppendDefaults(column.ValueCount);
         } else {
             auto consumeValue = [this] (auto value) {
                 if (!value) {
-                    Destination_.AppendNull();
+                    Destination_.AppendDefault();
                 } else if constexpr (IsTzType(LogicalType)) {
                     Destination_.AppendValue(GetTimestampFromTzString<LogicalType>(*value));
                 } else if constexpr (IsStringType) {

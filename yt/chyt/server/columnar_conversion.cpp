@@ -378,6 +378,7 @@ void VisitRleDictionaryRuns(
     TConsumer consume)
 {
     YT_VERIFY(startIndex <= endIndex);
+
     auto runIndex = TranslateRleStartIndex(rleIndexes, startIndex);
     for (auto index = startIndex; index < endIndex; ++runIndex) {
         auto runEnd = runIndex + 1 < std::ssize(rleIndexes)

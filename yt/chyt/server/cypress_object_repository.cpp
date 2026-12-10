@@ -112,7 +112,7 @@ DB::ASTPtr ParseCreateStatement(const std::string& statement)
         /*skip_insignificant*/ true);
 
     if (!ast) {
-        THROW_ERROR_EXCEPTION("Error while parsing clique object statement: %v", errorMessage);
+        THROW_ERROR_EXCEPTION("Error while parsing clique object statement: %Qv", errorMessage);
     }
 
     return ast;
@@ -288,6 +288,7 @@ TCypressObjectRepository::TObjectSnapshotPtr TCypressObjectRepository::BuildSnap
                     entry.TableCreateQuery = it->second.TableCreateQuery;
                 }
             }
+
             if (!entry.TableCreateQuery) {
                 try {
                     entry.TableCreateQuery = ParseCreateStatement(entry.Value);
@@ -397,6 +398,7 @@ std::optional<TCypressObjectRepository::TPersistedTable> TCypressObjectRepositor
             return TObjectSnapshot::BuildPersistedTable(it->second);
         }
     }
+
     return std::nullopt;
 }
 
@@ -416,6 +418,7 @@ std::vector<TCypressObjectRepository::TPersistedTable> TCypressObjectRepository:
             }
         }
     }
+
     return tables;
 }
 
@@ -522,7 +525,6 @@ void TCypressObjectRepository::WritePersistedTable(
     create.setTable(storageId.table_name);
     TCreateNodeOptions options;
     options.IgnoreExisting = create.if_not_exists;
-    options.IgnoreTypeMismatch = create.if_not_exists;
     DB::cleanupObjectDefinitionFromTemporaryFlags(create);
 
     options.Attributes = CreateEphemeralAttributes();
@@ -533,7 +535,9 @@ void TCypressObjectRepository::WritePersistedTable(
         EObjectType::Document,
         options));
     if (!resultOrError.IsOK()) {
-        THROW_ERROR_EXCEPTION("Error while writing table %Qv", storageId.getFullTableName())
+        THROW_ERROR_EXCEPTION(
+            "Error while writing table %Qv",
+            storageId.getFullTableName())
             .With(resultOrError);
     }
 

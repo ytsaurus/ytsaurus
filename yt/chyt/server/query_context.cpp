@@ -628,6 +628,7 @@ void TQueryContext::InitializeQueryWriteTransaction()
 ITransactionPtr TQueryContext::GetOrStartDynamicTableWriteTransaction()
 {
     YT_VERIFY(QueryKind == EQueryKind::InitialQuery);
+
     if (!DynamicTableWriteTransaction_) {
         DynamicTableWriteTransaction_ = WaitFor(Client()->StartTransaction(ETransactionType::Tablet))
             .ValueOrThrow();
@@ -635,6 +636,7 @@ ITransactionPtr TQueryContext::GetOrStartDynamicTableWriteTransaction()
         YT_TLOG_INFO("Dynamic table write transaction started")
             .With("WriteTransactionId", DynamicTableWriteTransaction_->GetId());
     }
+
     return DynamicTableWriteTransaction_;
 }
 

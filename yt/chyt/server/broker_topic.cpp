@@ -160,9 +160,11 @@ std::shared_ptr<cppkafka::Consumer> CreateBrokerConsumer(const TBrokerTopicConfi
         THROW_ERROR_EXCEPTION_IF(password.empty(),
             "Broker credential environment variable %Qv is empty",
             topic.PasswordEnvironmentVariable);
-        settings.set("sasl.mechanisms", topic.Collection->getAnyOrDefault<std::string>(
-            {"kafka.sasl_mechanisms", "kafka.sasl_mechanism"},
-            "PLAIN"));
+        settings.set(
+            "sasl.mechanisms",
+            topic.Collection->getAnyOrDefault<std::string>(
+                {"kafka.sasl_mechanisms", "kafka.sasl_mechanism"},
+                "PLAIN"));
         settings.set("sasl.username", topic.Collection->get<std::string>("kafka.sasl_username"));
         settings.set("sasl.password", password);
     }
@@ -196,24 +198,28 @@ struct TBrokerReadRange
 };
 
 std::vector<TBrokerReadRange> GetBrokerSnapshot(
-    cppkafka::Consumer& consumer,
+    cppkafka::Consumer* consumer,
     const std::string& topicName,
     TDuration metadataRequestTimeout)
 {
-    auto timeout = ToKafkaTimeout(metadataRequestTimeout);
-    auto topic = consumer.get_topic(topicName);
-    auto metadata = consumer.get_metadata(topic, timeout);
+    NProfiling::TWallTimer timer;
+    auto getRemainingTimeout = [&] {
+        auto remainingTimeout = metadataRequestTimeout - timer.GetElapsedTime();
+        THROW_ERROR_EXCEPTION_IF(remainingTimeout == TDuration::Zero(),
+            "Timed out fetching metadata and offsets for broker topic %Qv",
+            topicName);
+        return ToKafkaTimeout(remainingTimeout);
+    };
+
+    auto topic = consumer->get_topic(topicName);
+    auto metadata = consumer->get_metadata(topic, getRemainingTimeout());
     ValidateBrokerError(metadata.get_error(), topicName);
 
-    NProfiling::TWallTimer timer;
     std::vector<TBrokerReadRange> result;
     for (const auto& partition : metadata.get_partitions()) {
-        THROW_ERROR_EXCEPTION_IF(timer.GetElapsedTime() >= metadataRequestTimeout,
-            "Timed out fetching offsets for broker topic %Qv",
-            topicName);
         ValidateBrokerError(partition.get_error(), topicName);
         auto partitionIndex = static_cast<int>(partition.get_id());
-        auto [first, end] = consumer.query_offsets({topicName, partitionIndex}, timeout);
+        auto [first, end] = consumer->query_offsets({topicName, partitionIndex}, getRemainingTimeout());
         result.push_back({
             .PartitionIndex = partitionIndex,
             .StartOffset = first,
@@ -310,9 +316,7 @@ public:
                 Executor_->insertChunk(DB::Chunk(std::move(columns), /*num_rows*/ 1));
             }
         } else if (value.empty()) {
-            for (auto& column : DescriptorColumns_) {
-                column->insertDefault();
-            }
+            DescriptorSerializer_->insertDefaults(DescriptorColumns_.front()->size());
         } else {
             DescriptorReader_->setReadBuffer(buffer);
             DescriptorSerializer_->readRow(DescriptorColumns_.front()->size());
@@ -633,7 +637,7 @@ public:
         auto decoder = CreateDecoder(topic.PayloadFormat, header, snapshot, context, maxBlockSize);
         auto consumer = CreateBrokerConsumer(topic);
         const auto& config = GetQueryContext(context)->Host->GetConfig()->BrokerReader;
-        auto ranges = GetBrokerSnapshot(*consumer, topic.Topic, config->MetadataRequestTimeout);
+        auto ranges = GetBrokerSnapshot(consumer.get(), topic.Topic, config->MetadataRequestTimeout);
         return DB::Pipe(std::make_shared<TBrokerSource>(
             std::move(header),
             topic.Topic,

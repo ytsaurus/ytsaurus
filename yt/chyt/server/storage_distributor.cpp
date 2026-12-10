@@ -1163,7 +1163,8 @@ public:
         ITransactionPtr dynamicTableWriteTransaction;
         if (queryContext->QueryKind == EQueryKind::InitialQuery) {
             if (table->Dynamic && dynamicTableSettings->UseSingleTransaction) {
-                THROW_ERROR_EXCEPTION_IF(dynamicTableSettings->TransactionAtomicity != EAtomicity::Full,
+                THROW_ERROR_EXCEPTION_IF(
+                    dynamicTableSettings->TransactionAtomicity != EAtomicity::Full,
                     "A single write transaction requires full atomicity");
                 dynamicTableWriteTransaction = queryContext->GetOrStartDynamicTableWriteTransaction();
             } else {
