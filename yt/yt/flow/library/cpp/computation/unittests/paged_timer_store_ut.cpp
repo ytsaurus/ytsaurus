@@ -460,6 +460,169 @@ TEST_F(TPagedTimerStoreTest, LargeResidentLimitStillLoadsHeads)
     EXPECT_EQ(FireAll(store), 2 * PageSize);
 }
 
+TEST_F(TPagedTimerStoreTest, RepartitionedFamiliesDoNotLoadEveryFirstPage)
+{
+    constexpr int FamilyCount = 8;
+    constexpr i64 TimerPageSize = TComputationSpec::DefaultTimerPageSize;
+    auto dynamicContext = MakeDynamicContext();
+    dynamicContext->DynamicTimerStoreSpec->TimerWriteMultiplier = 1;
+    i64 firstPageBytes = 0;
+
+    for (int familyIndex = 0; familyIndex < FamilyCount; ++familyIndex) {
+        auto context = MakeContext(/*lowerKey*/ 0, /*upperKey*/ 100 - familyIndex);
+        context->TimerPageSize = TimerPageSize;
+        auto parent = CreateTimerStore(context, dynamicContext);
+        WaitFor(parent->Init())
+            .ThrowOnError();
+        std::vector<TTimer> timers;
+        for (int index = 0; index < TimerPageSize; ++index) {
+            timers.push_back(MakeTimer(
+                Format("timer-%v-%v", familyIndex, index),
+                /*key*/ 0,
+                TimerPageSize * (familyIndex + 1) + index));
+        }
+
+        Iterate(parent, /*watermark*/ 0, std::move(timers));
+
+        if (familyIndex == 0) {
+            firstPageBytes = parent->GetInMemoryByteSize();
+        }
+    }
+
+    i64 reads = Tables_->GetPageReadCount();
+    auto context = MakeContext(/*lowerKey*/ 0, /*upperKey*/ 1);
+    context->TimerPageSize = TimerPageSize;
+    auto child = CreateStore(context);
+    EXPECT_EQ(Tables_->GetPageReadCount() - reads, 1);
+    EXPECT_EQ(child->GetInMemoryCount(), TimerPageSize);
+    EXPECT_EQ(child->GetInMemoryByteSize(), firstPageBytes);
+    EXPECT_EQ(FireAll(child), FamilyCount * TimerPageSize);
+}
+
+TEST_F(TPagedTimerStoreTest, FirstPageBeginTracksMinimumAcrossRestarts)
+{
+    auto store = CreateStore();
+    Iterate(store, /*watermark*/ 0, {MakeTimer("a", /*key*/ 1, /*trigger*/ 100), MakeTimer("b", /*key*/ 1, /*trigger*/ 200)});
+    auto pages = LoadPages();
+    ASSERT_EQ(std::ssize(pages), 1);
+    auto familyId = pages.front().FamilyId;
+    EXPECT_EQ(pages.front().Begin, TSystemTimestamp(100));
+
+    store = CreateStore();
+    Iterate(store, /*watermark*/ 0, {MakeTimer("early", /*key*/ 1, /*trigger*/ 50)});
+    pages = LoadPages();
+    ASSERT_EQ(std::ssize(pages), 1);
+    EXPECT_EQ(pages.front().FamilyId, familyId);
+    EXPECT_EQ(pages.front().Begin, TSystemTimestamp(50));
+    EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 100)), (std::vector<std::string>{"early", "a"}));
+    pages = LoadPages();
+    ASSERT_EQ(std::ssize(pages), 1);
+    EXPECT_EQ(pages.front().Begin, TSystemTimestamp(200));
+
+    store = CreateStore();
+    EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 200)), (std::vector<std::string>{"b"}));
+    EXPECT_TRUE(LoadPages().empty());
+}
+
+TEST_F(TPagedTimerStoreTest, OwnFirstPagesStayResidentAcrossFamiliesAndStreams)
+{
+    const TStreamId otherId("other-timer");
+    auto context = MakeContext();
+    context->TimerSpecs[otherId] = context->TimerSpecs[TimerStreamId];
+    context->StreamsDependency[otherId].insert(InputStreamId);
+    std::vector<TTimer> outputs;
+    for (int streamIndex = 0; streamIndex < 2; ++streamIndex) {
+        auto streamId = streamIndex == 0 ? TimerStreamId : otherId;
+        for (int familyIndex = 0; familyIndex < 2; ++familyIndex) {
+            auto page = MakePage(2 * streamIndex + familyIndex + 1, /*lowerKey*/ 0, /*upperKey*/ 100);
+            page.StreamId = streamId;
+            page.Begin = TSystemTimestamp(200 * familyIndex);
+            page.End = TSystemTimestamp(200 * familyIndex + 100);
+            std::vector<TTimer> timers;
+            for (int index = 0; index < 3; ++index) {
+                auto timer = MakeTimer(Format("timer-%v-%v-%v", streamIndex, familyIndex, index), /*key*/ 1, 200 * familyIndex + index + 10);
+                timer.StreamId = streamId;
+                timers.push_back(std::move(timer));
+            }
+
+            WritePage(page, timers);
+        }
+
+        auto timer = MakeTimer(Format("gap-%v", streamIndex), /*key*/ 1, /*trigger*/ 175);
+        timer.StreamId = streamId;
+        outputs.push_back(std::move(timer));
+    }
+
+    auto store = CreateStore(context, /*maxRowsPerBatch*/ 1);
+    EXPECT_EQ(Tables_->GetPageReadCount(), 4);
+    EXPECT_EQ(store->GetInMemoryCount(), 12);
+    auto dynamicContext = MakeDynamicContext(/*maxRowsPerBatch*/ 1);
+    dynamicContext->DynamicTimerStoreSpec->TimerWriteMultiplier = 1;
+    store->Reconfigure(dynamicContext);
+
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        WaitFor(store->Preload())
+            .ThrowOnError();
+        EXPECT_EQ(store->GetInMemoryCount(), 12);
+        EXPECT_EQ(Tables_->GetPageReadCount(), 4);
+    }
+
+    store->Register(std::move(outputs));
+    store->Sync(/*tx*/ nullptr);
+    store->Commit();
+    EXPECT_EQ(Tables_->GetPageReadCount(), 4);
+    EXPECT_EQ(store->GetInMemoryCount(), 14);
+    auto pages = LoadPages();
+    ASSERT_EQ(std::ssize(pages), 4);
+    EXPECT_EQ(pages[1].Begin, TSystemTimestamp(175));
+    EXPECT_EQ(pages[3].Begin, TSystemTimestamp(175));
+}
+
+TEST_F(TPagedTimerStoreTest, EmptyFirstPageLoadsItsSuccessor)
+{
+    auto head = MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 100);
+    head.End = TSystemTimestamp(100);
+    WritePage(
+        head,
+        {
+            MakeTimer("a", /*key*/ 1, /*trigger*/ 10),
+            MakeTimer("b", /*key*/ 2, /*trigger*/ 20),
+            MakeTimer("c", /*key*/ 3, /*trigger*/ 30),
+        });
+    auto tail = MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 100);
+    tail.Begin = TSystemTimestamp(100);
+    WritePage(tail, {MakeTimer("z", /*key*/ 4, /*trigger*/ 200)});
+    auto store = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 1);
+    EXPECT_EQ(Tables_->GetPageReadCount(), 1);
+
+    EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 30)), (std::vector<std::string>{"a", "b", "c"}));
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
+    EXPECT_EQ(store->GetInMemoryCount(), 1);
+    auto pages = LoadPages();
+    ASSERT_EQ(std::ssize(pages), 1);
+    EXPECT_EQ(pages.front().Begin, TSystemTimestamp(200));
+    EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 200)), (std::vector<std::string>{"z"}));
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
+}
+
+TEST_F(TPagedTimerStoreTest, FirstPageBoundsPreserveRowFormConversionAcrossFamilies)
+{
+    WritePage(MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 50), {MakeTimer("a", /*key*/ 1, /*trigger*/ 100)});
+    WritePage(MakePage(/*familyId*/ 2, /*lowerKey*/ 50, /*upperKey*/ 100), {MakeTimer("b", /*key*/ 60, /*trigger*/ 200)});
+    auto store = CreateStore(MakeContext(/*lowerKey*/ 0, /*upperKey*/ 100, /*deduplicateEqualTimestamps*/ true));
+    auto pages = LoadPages();
+    ASSERT_EQ(std::ssize(pages), 2);
+
+    for (const auto& page : pages) {
+        EXPECT_TRUE(page.Flags.DedupSlots);
+        auto rows = ReadPage(page);
+        ASSERT_EQ(std::ssize(rows), 1);
+        EXPECT_TRUE(rows.front().RowKey.RowId.Underlying().empty());
+    }
+
+    EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 200)), (std::vector<std::string>{"a", "b"}));
+}
+
 TEST_F(TPagedTimerStoreTest, SharedPageReadsGrowGeometricallyAndStopAtTheCap)
 {
     SeedFamily(1, 0, 100, /*pages*/ 240, /*perPage*/ 1, /*firstTrigger*/ 1, /*key*/ 60);
@@ -606,16 +769,22 @@ TEST_F(TPagedTimerStoreTest, PageBoundsShrinkAfterLoadingEarlierFamily)
     EXPECT_EQ(Ids(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 2, /*maxByteSize*/ 1_MB)), (std::vector<std::string>{"b-1", "b-2"}));
 }
 
-TEST_F(TPagedTimerStoreTest, OpenPageMaximumLeavesLaterFamilyCold)
+TEST_F(TPagedTimerStoreTest, OpenPageMaximumLeavesLaterSharedFamilyCold)
 {
     WritePage(MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 50), {MakeTimer("early-1", /*key*/ 5, /*trigger*/ 1), MakeTimer("early-2", /*key*/ 5, /*trigger*/ 2)});
-    auto late = MakePage(/*familyId*/ 2, /*lowerKey*/ 50, /*upperKey*/ 100);
-    late.Begin = TSystemTimestamp(100);
+    auto late = MakePage(/*familyId*/ 2, /*lowerKey*/ 0, /*upperKey*/ 200);
+    late.Begin = TSystemTimestamp(105);
     WritePage(late, {MakeTimer("late", /*key*/ 60, /*trigger*/ 105)});
 
     auto store = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 1);
+    auto dynamicContext = MakeDynamicContext(/*maxRowsPerBatch*/ 1);
+    dynamicContext->DynamicTimerStoreSpec->TimerWriteMultiplier = 1;
+    store->Reconfigure(dynamicContext);
     EXPECT_EQ(store->GetInMemoryCount(), 2);
     EXPECT_EQ(store->GetCount(), 3);
+    Iterate(store, /*watermark*/ 0);
+    EXPECT_EQ(Tables_->GetPageReadCount(), 1);
+    EXPECT_EQ(store->GetInMemoryCount(), 2);
     EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 1000)), (std::vector<std::string>{"early-1", "early-2"}));
     EXPECT_EQ(Tables_->GetPageReadCount(), 1);
     EXPECT_EQ(Ids(Iterate(store, /*watermark*/ 1000)), (std::vector<std::string>{"late"}));
@@ -623,11 +792,11 @@ TEST_F(TPagedTimerStoreTest, OpenPageMaximumLeavesLaterFamilyCold)
     EXPECT_TRUE(store->IsEmpty());
 }
 
-TEST_F(TPagedTimerStoreTest, ExactCutoffKeepsLaterFamilyColdUntilNeeded)
+TEST_F(TPagedTimerStoreTest, ExactCutoffKeepsLaterSharedFamilyColdUntilNeeded)
 {
     auto head = MakePage(/*familyId*/ 1, /*lowerKey*/ 0, /*upperKey*/ 50);
     WritePage(head, {MakeTimer("early-1", /*key*/ 5, /*trigger*/ 1), MakeTimer("early-2", /*key*/ 5, /*trigger*/ 2), MakeTimer("tail", /*key*/ 5, /*trigger*/ 1000)});
-    auto later = MakePage(/*familyId*/ 2, /*lowerKey*/ 50, /*upperKey*/ 100);
+    auto later = MakePage(/*familyId*/ 2, /*lowerKey*/ 50, /*upperKey*/ 200);
     later.Begin = TSystemTimestamp(100);
     WritePage(later, {MakeTimer("later-150", /*key*/ 60, /*trigger*/ 150), MakeTimer("later-151", /*key*/ 60, /*trigger*/ 151)});
 
@@ -659,7 +828,7 @@ TEST_F(TPagedTimerStoreTest, ExactCutoffShrinksAfterLoadingEarlierFamily)
     auto earlier = MakePage(/*familyId*/ 2, /*lowerKey*/ 50, /*upperKey*/ 100);
     earlier.Begin = TSystemTimestamp(50);
     WritePage(earlier, {MakeTimer("b-60", /*key*/ 60, /*trigger*/ 60), MakeTimer("b-70", /*key*/ 60, /*trigger*/ 70), MakeTimer("b-2000", /*key*/ 60, /*trigger*/ 2000)});
-    auto later = MakePage(/*familyId*/ 3, /*lowerKey*/ 0, /*upperKey*/ 100);
+    auto later = MakePage(/*familyId*/ 3, /*lowerKey*/ 0, /*upperKey*/ 200);
     later.Begin = TSystemTimestamp(80);
     WritePage(later, {MakeTimer("c-90", /*key*/ 5, /*trigger*/ 90)});
 
@@ -787,7 +956,7 @@ TEST_F(TPagedTimerStoreTest, RegisterFireRoundTrip)
     EXPECT_EQ(pages[0].KeyRange, MakeUintKeyRange(0, 100));
     EXPECT_EQ(pages[0].StreamId, TimerStreamId);
     EXPECT_EQ(pages[0].Count, 3);
-    EXPECT_EQ(pages[0].Begin, ZeroSystemTimestamp);
+    EXPECT_EQ(pages[0].Begin, TSystemTimestamp(100));
     EXPECT_FALSE(pages[0].End);
     EXPECT_FALSE(pages[0].Flags.DedupSlots);
     EXPECT_EQ(pages[0].MinEvent, TSystemTimestamp(21));
@@ -1262,12 +1431,11 @@ TEST_F(TPagedTimerStoreTest, SplitsAndRemovesEmptyPages)
 
     EXPECT_EQ(pages[2].Count, 8);
 
-    // The empty head merges with its successor without changing the family coverage.
     auto batch = Iterate(store, 100 + PageSize - 1);
     EXPECT_EQ(std::ssize(batch), PageSize);
     pages = LoadPages();
     ASSERT_EQ(std::ssize(pages), 2);
-    EXPECT_EQ(pages[0].Begin, ZeroSystemTimestamp);
+    EXPECT_EQ(pages[0].Begin, TSystemTimestamp(100 + PageSize));
     EXPECT_EQ(pages[0].Count, PageSize);
     WaitFor(Catalogue_->Synchronize()).ThrowOnError();
     EXPECT_EQ(Catalogue_->GetSnapshot().GetPageCount(), 2);
@@ -1279,11 +1447,10 @@ TEST_F(TPagedTimerStoreTest, SplitsAndRemovesEmptyPages)
     EXPECT_TRUE(pages.empty());
     EXPECT_EQ(Tables_->GetRowCount(), 0);
 
-    // A registration into the gap grows the surviving page back to the beginning.
     Iterate(store, 0, {MakeTimer("late", 1, 5)});
     pages = LoadPages();
     ASSERT_EQ(std::ssize(pages), 1);
-    EXPECT_EQ(pages[0].Begin, ZeroSystemTimestamp);
+    EXPECT_EQ(pages[0].Begin, TSystemTimestamp(5));
     EXPECT_FALSE(pages[0].End);
     EXPECT_EQ(Ids(Iterate(store, 5)), (std::vector<std::string>{"late"}));
 }
@@ -1296,24 +1463,26 @@ TEST_F(TPagedTimerStoreTest, ClosesGapsByGrowingTheNearestNeighbour)
     auto tail = MakePage(2, 0, 100);
     tail.Begin = TSystemTimestamp(200);
     WritePage(tail, {MakeTimer("z", 4, 300)});
-    auto store = CreateStore();
-    auto dynamicContext = MakeDynamicContext();
+    auto store = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 1);
+    auto dynamicContext = MakeDynamicContext(/*maxRowsPerBatch*/ 1);
     dynamicContext->DynamicTimerStoreSpec->TimerWriteMultiplier = 1;
     store->Reconfigure(dynamicContext);
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
 
     // The nearer page grows backward by deleting its old metadata key and creating a new one.
     Iterate(store, 0, {MakeTimer("gap", 5, 175)});
     auto pages = LoadPages();
     ASSERT_EQ(std::ssize(pages), 2);
     EXPECT_EQ(pages[0].End, TSystemTimestamp(100));
-    EXPECT_EQ(pages[1].Begin, TSystemTimestamp(100));
+    EXPECT_EQ(pages[1].Begin, TSystemTimestamp(175));
     EXPECT_EQ(pages[1].Count, 2);
+    EXPECT_EQ(Tables_->GetPageReadCount(), 2);
     EXPECT_EQ(Ids(Iterate(store, 175)), (std::vector<std::string>{"a", "b", "c", "gap"}));
 
     Iterate(store, 175, {MakeTimer("early", 6, 50)});
     pages = LoadPages();
     ASSERT_EQ(std::ssize(pages), 1);
-    EXPECT_EQ(pages[0].Begin, ZeroSystemTimestamp);
+    EXPECT_EQ(pages[0].Begin, TSystemTimestamp(50));
     EXPECT_FALSE(pages[0].End);
     EXPECT_EQ(Ids(Iterate(store, 1000)), (std::vector<std::string>{"early", "z"}));
 }
@@ -1596,17 +1765,18 @@ TEST_F(TPagedTimerStoreTest, LegacyPageGetsBoundOnLoad)
     EXPECT_FALSE(pages[2].MaxTimestamp);
 }
 
-TEST_F(TPagedTimerStoreTest, LegacyPageIsNotMergedWithBoundedPage)
+TEST_F(TPagedTimerStoreTest, LegacyPageReplacesEmptyBoundedHead)
 {
     SeedFamily(1, 0, 100, /*pages*/ 2, /*perPage*/ PageSize);
     auto store = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 8);
-    // The first page fires out and is bounded; the second one is nonresident and has no bound.
+    // The successor must get its own bound instead of inheriting the smaller head's bound.
     EXPECT_EQ(std::ssize(Iterate(store, 1000, {}, /*maxRows*/ PageSize)), PageSize);
     auto pages = LoadPages();
-    ASSERT_EQ(std::ssize(pages), 2);
-    EXPECT_EQ(pages[0].Count, 0);
-    EXPECT_TRUE(pages[0].MaxTimestamp);
-    EXPECT_FALSE(pages[1].MaxTimestamp);
+    ASSERT_EQ(std::ssize(pages), 1);
+    EXPECT_EQ(pages[0].Count, PageSize);
+    EXPECT_EQ(pages[0].Begin, TSystemTimestamp(PageSize + 1));
+    EXPECT_EQ(pages[0].MaxTimestamp, TSystemTimestamp(2 * PageSize));
+    EXPECT_EQ(store->GetInMemoryCount(), PageSize);
 }
 
 TEST_F(TPagedTimerStoreTest, OnceSharedOpenPageIsNotClosed)
@@ -2837,10 +3007,12 @@ TEST_F(TPagedTimerStoreTest, ConvertsRowFormAcrossEmptyHead)
     auto store = CreateStore(MakeContext(0, 100, true));
     auto pages = LoadPages();
     ASSERT_EQ(std::ssize(pages), 1);
-    EXPECT_EQ(pages[0].Begin, ZeroSystemTimestamp);
+    EXPECT_EQ(pages[0].Begin, TSystemTimestamp(100));
     EXPECT_TRUE(pages[0].Flags.DedupSlots);
     ASSERT_EQ(ReadPage(pages[0]).size(), 1u);
     EXPECT_TRUE(ReadPage(pages[0])[0].RowKey.RowId.Underlying().empty());
+    Iterate(store, /*watermark*/ 0);
+    EXPECT_EQ(LoadPages()[0].Begin, TSystemTimestamp(200));
     EXPECT_EQ(Ids(Iterate(store, 200)), (std::vector<std::string>{"converted"}));
 }
 
@@ -2997,8 +3169,6 @@ TEST_F(TPagedTimerStoreTest, WaitingChildSkipsEmptyPages)
 
 TEST_F(TPagedTimerStoreTest, KeepsPageWhoseCountUnderstatesRows)
 {
-    // The nonresident sole page of the second family looks empty by its stored count, but a row
-    // is there: pruning must not delete the page and orphan the row.
     SeedFamily(1, 0, 100, /*pages*/ 1, /*perPage*/ PageSize);
     auto hidden = MakePage(2, 0, 100);
     hidden.Begin = TSystemTimestamp(3000);
@@ -3008,7 +3178,7 @@ TEST_F(TPagedTimerStoreTest, KeepsPageWhoseCountUnderstatesRows)
 
     i64 aggregates = Tables_->GetAggregateCount();
     auto store = CreateStore(MakeContext(), /*maxRowsPerBatch*/ 8);
-    EXPECT_EQ(store->GetInMemoryCount(), PageSize);
+    EXPECT_EQ(store->GetInMemoryCount(), PageSize + 1);
     store->Sync(nullptr);
     store->Commit();
     EXPECT_GT(Tables_->GetAggregateCount(), aggregates);
