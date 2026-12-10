@@ -628,7 +628,6 @@ private:
             auto targets = InitialTargets_;
             int uploadReplicationFactor = UploadReplicationFactor_;
 
-            bool isOffshoreSession = false;
             if (targets.empty()) {
                 const auto& connection = Client_->GetNativeConnection();
                 auto mediumDescriptor = connection->GetMediumDirectory()->FindByIndex(SessionId_.MediumIndex);
@@ -645,15 +644,13 @@ private:
                         GenericChunkReplicaIndex,
                         SessionId_.MediumIndex)};
                     uploadReplicationFactor = 1;
-                    isOffshoreSession = true;
                 }
             }
 
-            bool useSendBlocks = !isOffshoreSession && ShouldUseSendBlocks();
-            StartSessions(targets, !useSendBlocks);
+            StartSessions(targets, /*disableSendBlocks*/ !ShouldUseSendBlocks());
 
             while (std::ssize(Nodes_) < uploadReplicationFactor) {
-                StartSessions(AllocateTargets(), !useSendBlocks);
+                StartSessions(AllocateTargets(), /*disableSendBlocks*/ !ShouldUseSendBlocks());
             }
 
             std::sort(
@@ -1085,7 +1082,7 @@ private:
         ToProto(req->mutable_session_id(), SessionId_);
         req->set_sync_on_close(Config_->SyncOnClose);
         req->set_use_direct_io(isOffshore ? false : Config_->UseDirectIO);
-        req->set_disable_send_blocks(disableSendBlocks);
+        req->set_disable_send_blocks(isOffshore ? true : disableSendBlocks);
         req->set_use_probe_put_blocks(isOffshore ? false : Config_->UseProbePutBlocks);
         req->set_preallocate_disk_space(isOffshore ? false : Config_->PreallocateDiskSpace);
         ToProto(req->mutable_placement_id(), Options_->PlacementId);
