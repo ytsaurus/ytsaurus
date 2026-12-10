@@ -16,8 +16,6 @@
 #include <Core/Block.h>
 #include <Core/Settings.h>
 
-#include <DBPoco/Util/AbstractConfiguration.h>
-
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/DataTypeString.h>
@@ -44,16 +42,18 @@
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSetQuery.h>
 
-#include <Processors/ISource.h>
-
 #include <Processors/Executors/StreamingFormatExecutor.h>
 
+#include <Processors/ISource.h>
+
 #include <QueryPipeline/Pipe.h>
+
+#include <Storages/Kafka/KafkaSettings.h>
 
 #include <Storages/IStorage.h>
 #include <Storages/StorageFactory.h>
 
-#include <Storages/Kafka/KafkaSettings.h>
+#include <DBPoco/Util/AbstractConfiguration.h>
 
 #include <cppkafka/consumer.h>
 #include <cppkafka/message.h>

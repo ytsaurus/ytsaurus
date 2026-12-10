@@ -21,14 +21,18 @@
 #include <library/cpp/yt/memory/intrusive_ptr.h>
 
 #include <Core/Types.h>
+
 #include <Common/CurrentThread.h>
-#include <Common/ThreadPool.h>
 #include <Common/SettingsChanges.h>
+#include <Common/ThreadPool.h>
+
 #include <Interpreters/Context.h>
 #include <Interpreters/executeQuery.h>
 #include <Interpreters/Session.h>
-#include <Parsers/parseQuery.h>
+
 #include <Parsers/ASTSetQuery.h>
+#include <Parsers/parseQuery.h>
+
 #include <Processors/Executors/CompletedPipelineExecutor.h>
 #include <Processors/Executors/PullingAsyncPipelineExecutor.h>
 

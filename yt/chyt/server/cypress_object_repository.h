@@ -17,7 +17,6 @@
 #include <library/cpp/yt/system/rw_spin_lock.h>
 
 #include <Interpreters/IExternalLoaderConfigRepository.h>
-
 #include <Interpreters/StorageID.h>
 
 #include <Parsers/IAST_fwd.h>

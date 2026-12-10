@@ -19,18 +19,18 @@
 
 #include <library/cpp/yt/string/enum.h>
 
-#include <util/generic/hash.h>
-
-#include <DBPoco/Util/LayeredConfiguration.h>
-#include <DBPoco/Util/XMLConfiguration.h>
-
 #include <Databases/DatabasesCommon.h>
 
 #include <Interpreters/ExternalDictionariesLoader.h>
 
 #include <Parsers/ASTCreateQuery.h>
-#include <Parsers/ParserCreateQuery.h>
 #include <Parsers/parseQuery.h>
+#include <Parsers/ParserCreateQuery.h>
+
+#include <DBPoco/Util/LayeredConfiguration.h>
+#include <DBPoco/Util/XMLConfiguration.h>
+
+#include <util/generic/hash.h>
 
 namespace NYT::NClickHouseServer {
 

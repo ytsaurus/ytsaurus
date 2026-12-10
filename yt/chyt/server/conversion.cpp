@@ -13,8 +13,8 @@
 
 #include <Columns/IColumn.h>
 
-#include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypesNumber.h>
 
 #include <Storages/ColumnsDescription.h>
 

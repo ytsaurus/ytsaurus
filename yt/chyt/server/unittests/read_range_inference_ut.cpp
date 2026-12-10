@@ -26,9 +26,10 @@
 #include <Common/DateLUT.h>
 #include <Common/DateLUTImpl.h>
 
+#include <Analyzer/Passes/QueryAnalysisPass.h>
+
 #include <Analyzer/QueryTreeBuilder.h>
 #include <Analyzer/TableNode.h>
-#include <Analyzer/Passes/QueryAnalysisPass.h>
 
 #include <Interpreters/Context.h>
 

@@ -69,8 +69,8 @@
 #include <Common/StringUtils.h>
 #include <Common/ThreadStatus.h>
 
-#include <Interpreters/ProcessList.h>
 #include <Interpreters/ExternalDictionariesLoader.h>
+#include <Interpreters/ProcessList.h>
 
 #include <IO/HTTPCommon.h>
 

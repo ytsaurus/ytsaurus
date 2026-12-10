@@ -35,24 +35,31 @@
 
 #include <yt/yt/client/ypath/rich.h>
 
-#include <Analyzer/Utils.h>
-#include <Analyzer/QueryNode.h>
-#include <Analyzer/JoinNode.h>
 #include <Analyzer/Passes/QueryAnalysisPass.h>
+
+#include <Analyzer/JoinNode.h>
+#include <Analyzer/QueryNode.h>
+#include <Analyzer/Utils.h>
+
 #include <Functions/FunctionFactory.h>
+
+#include <Planner/Planner.h>
 #include <Planner/Utils.h>
+
 #include <Processors/Transforms/ExpressionTransform.h>
 
 #include <Core/QueryProcessingStage.h>
+
 #include <DataTypes/DataTypeFactory.h>
 #include <DataTypes/DataTypeNullable.h>
+
+#include <Interpreters/ExpressionActions.h>
 #include <Interpreters/getHeaderForProcessingStage.h>
 #include <Interpreters/IdentifierSemantic.h>
 #include <Interpreters/InterpreterSelectQuery.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/JoinedTables.h>
 #include <Interpreters/ProcessList.h>
-#include <Interpreters/ExpressionActions.h>
 
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTIdentifier.h>
@@ -60,15 +67,21 @@
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSampleRatio.h>
 #include <Parsers/ASTSelectQuery.h>
-#include <Processors/ConcatProcessor.h>
+#include <Parsers/ASTSelectWithUnionQuery.h>
+
 #include <Processors/Sinks/NullSink.h>
+
 #include <Processors/Sources/RemoteSource.h>
+
 #include <Processors/QueryPlan/IQueryPlanStep.h>
-#include <Planner/Planner.h>
+
+#include <Processors/ConcatProcessor.h>
+
+#include <Storages/MergeTree/MergeTreeData.h>
+
 #include <Storages/StorageFactory.h>
 #include <Storages/StorageMerge.h>
-#include <Storages/MergeTree/MergeTreeData.h>
-#include <Parsers/ASTSelectWithUnionQuery.h>
+
 #include <QueryPipeline/QueryPipelineBuilder.h>
 
 #include <library/cpp/iterator/functools.h>

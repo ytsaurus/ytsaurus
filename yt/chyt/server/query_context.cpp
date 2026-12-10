@@ -6,8 +6,6 @@
 #include "query_registry.h"
 #include "secondary_query_header.h"
 
-#include <thread>
-
 #include <yt/yt/ytlib/api/native/client.h>
 #include <yt/yt/ytlib/api/native/connection.h>
 #include <yt/yt/ytlib/api/native/rpc_helpers.h>
@@ -33,6 +31,8 @@
 #include <Interpreters/ProcessList.h>
 
 #include <util/generic/algorithm.h>
+
+#include <thread>
 
 namespace DB::Setting {
 

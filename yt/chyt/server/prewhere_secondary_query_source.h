@@ -7,6 +7,7 @@
 #include <yt/yt/ytlib/chunk_client/data_slice_descriptor.h>
 
 #include <Processors/ISource.h>
+
 #include <Storages/SelectQueryInfo.h>
 
 namespace NYT::NClickHouseServer {

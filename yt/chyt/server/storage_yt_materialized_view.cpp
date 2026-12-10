@@ -23,9 +23,9 @@
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
-#include <Interpreters/InterpreterCreateQuery.h>
 #include <Interpreters/evaluateConstantExpression.h>
 #include <Interpreters/getHeaderForProcessingStage.h>
+#include <Interpreters/InterpreterCreateQuery.h>
 
 #include <Parsers/ASTExpressionList.h>
 #include <Parsers/ASTFunction.h>
@@ -40,6 +40,7 @@
 #include <Processors/QueryPlan/QueryPlan.h>
 
 #include <Storages/MaterializedView/RefreshSchedule.h>
+
 #include <Storages/SelectQueryDescription.h>
 #include <Storages/SelectQueryInfo.h>
 #include <Storages/StorageFactory.h>

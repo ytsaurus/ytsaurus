@@ -21,51 +21,52 @@
 #include <yt/yt_proto/yt/client/chunk_client/proto/chunk_meta.pb.h>
 
 #include <Analyzer/Passes/QueryAnalysisPass.h>
-#include <Analyzer/IQueryTreeNode.h>
-#include <Analyzer/InDepthQueryTreeVisitor.h>
-#include <Analyzer/QueryTreeBuilder.h>
+
+#include <Analyzer/AggregationUtils.h>
 #include <Analyzer/ArrayJoinNode.h>
 #include <Analyzer/ColumnNode.h>
-#include <Analyzer/MatcherNode.h>
-#include <Analyzer/JoinNode.h>
-#include <Analyzer/SortNode.h>
-#include <Analyzer/QueryNode.h>
-#include <Analyzer/TableNode.h>
-#include <Analyzer/TableFunctionNode.h>
 #include <Analyzer/ConstantNode.h>
 #include <Analyzer/FunctionNode.h>
+#include <Analyzer/InDepthQueryTreeVisitor.h>
+#include <Analyzer/IQueryTreeNode.h>
+#include <Analyzer/JoinNode.h>
+#include <Analyzer/MatcherNode.h>
+#include <Analyzer/QueryNode.h>
+#include <Analyzer/QueryTreeBuilder.h>
+#include <Analyzer/SortNode.h>
+#include <Analyzer/TableFunctionNode.h>
+#include <Analyzer/TableNode.h>
 #include <Analyzer/Utils.h>
 #include <Analyzer/WindowFunctionsUtils.h>
-#include <Analyzer/AggregationUtils.h>
 
-#include <Core/Joins.h>
 #include <Core/InterpolateDescription.h>
+#include <Core/Joins.h>
 
 #include <Planner/Planner.h>
 #include <Planner/PlannerJoins.h>
 #include <Planner/Utils.h>
 
 #include <Interpreters/CollectJoinOnKeysVisitor.h>
-#include <Interpreters/JoinedTables.h>
-#include <Interpreters/QueryAliasesVisitor.h>
-#include <Interpreters/InterpreterSelectQueryAnalyzer.h>
-
-
-#include <DataTypes/DataTypeString.h>
 #include <Interpreters/DatabaseAndTableWithAlias.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/IdentifierSemantic.h>
 #include <Interpreters/InDepthNodeVisitor.h>
+#include <Interpreters/InterpreterSelectQueryAnalyzer.h>
+#include <Interpreters/JoinedTables.h>
 #include <Interpreters/misc.h>
+#include <Interpreters/QueryAliasesVisitor.h>
 #include <Interpreters/TableJoin.h>
 #include <Interpreters/TranslateQualifiedNamesVisitor.h>
 #include <Interpreters/TreeRewriter.h>
+
+#include <DataTypes/DataTypeString.h>
+
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
-#include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTOrderByElement.h>
+#include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTSubquery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
 #include <Parsers/IAST.h>

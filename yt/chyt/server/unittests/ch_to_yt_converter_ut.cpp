@@ -17,6 +17,7 @@
 
 #include <Core/Field.h>
 #include <Core/Types.h>
+
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeDate.h>
 #include <DataTypes/DataTypeDate32.h>

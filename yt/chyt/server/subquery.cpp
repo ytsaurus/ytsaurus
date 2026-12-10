@@ -13,8 +13,6 @@
 #include "table.h"
 #include "virtual_column.h"
 
-#include <cmath>
-
 #include <yt/yt/server/lib/chunk_pools/helpers.h>
 #include <yt/yt/server/lib/chunk_pools/unordered_chunk_pool.h>
 #include <yt/yt/server/lib/chunk_pools/sorted_chunk_pool.h>
@@ -84,7 +82,10 @@
 #include <DataTypes/DataTypeNullable.h>
 
 #include <Storages/MergeTree/KeyCondition.h>
+
 #include <Storages/VirtualColumnsDescription.h>
+
+#include <cmath>
 
 namespace NYT::NClickHouseServer {
 

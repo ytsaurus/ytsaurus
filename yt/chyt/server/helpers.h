@@ -19,10 +19,11 @@
 
 #include <yt/yt/core/logging/public.h>
 
-#include <Core/Field.h>
 #include <Core/Block.h>
-#include <Core/Settings.h>
+#include <Core/Field.h>
 #include <Core/QueryProcessingStage.h>
+#include <Core/Settings.h>
+
 #include <Storages/ColumnsDescription.h>
 
 namespace NYT {

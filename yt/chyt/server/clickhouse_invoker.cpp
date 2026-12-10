@@ -6,8 +6,8 @@
 
 #include <yt/yt/core/actions/invoker_detail.h>
 
-#include <Common/ThreadStatus.h>
 #include <Common/CurrentThread.h>
+#include <Common/ThreadStatus.h>
 
 #include <iostream>
 #include <thread>

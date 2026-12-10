@@ -18,10 +18,10 @@
 
 #include <library/cpp/yt/containers/enum_indexed_array.h>
 
-#include <util/generic/bitops.h>
-
-#include <Interpreters/ProcessList.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ProcessList.h>
+
+#include <util/generic/bitops.h>
 
 namespace NYT::NClickHouseServer {
 

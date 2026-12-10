@@ -1,8 +1,10 @@
 #include "virtual_column.h"
 
 #include <Core/NamesAndTypes.h>
-#include <DataTypes/DataTypeString.h>
+
 #include <DataTypes/DataTypesNumber.h>
+#include <DataTypes/DataTypeString.h>
+
 #include <Storages/VirtualColumnsDescription.h>
 
 namespace NYT::NClickHouseServer {
