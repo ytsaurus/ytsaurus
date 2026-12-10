@@ -24,7 +24,7 @@ DEFAULT(YT_CLUSTER_CONFIG_PATCHES {})
 DEFAULT(YT_WITH_QUERY_TRACKER no)
 DEFAULT(YT_WITH_JOB_LOG_VIEWER no)
 # yqla resource, built by yt/yql/package/build_local_yt_yqla.sh (adcd0a538e7a4c601d802df738d28dfc53bb38ca)
-DEFAULT(YQLA_RESOURCE sbr://14129260865)
+DEFAULT(YQLA_RESOURCE sbr://14491213612)
 DEFAULT(YT_REMOVE_RUNTIME_DATA no)
 
 SET(YT_RECIPE_STOP_ARGS)
@@ -34,6 +34,7 @@ ENDIF()
 
 IF (YT_WITH_QUERY_TRACKER == yes)
     DATA(${YQLA_RESOURCE})
+    ENV(YQL_AGENT_ENVIRONMENT=tests)
     SET(QT_CONFIG_PATCH {components=[{name=query-tracker};{name=yql-agent}]})
 ENDIF()
 
