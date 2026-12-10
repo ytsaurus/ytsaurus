@@ -1394,11 +1394,23 @@ private:
         auto duration = CpuDurationToDuration(now - LastUpdateTime_);
 
         auto guard = Guard(CountersLock_);
-        Statistics_.FilesystemReadRate = CalculateRate(LastCounters_.FilesystemRead, currentCounters.FilesystemRead, duration);
-        Statistics_.FilesystemWriteRate = CalculateRate(LastCounters_.FilesystemWritten, currentCounters.FilesystemWritten, duration);
+        Statistics_.FilesystemReadRate = CalculateRate(
+            /*oldValue*/ LastCounters_.FilesystemRead,
+            /*newValue*/ currentCounters.FilesystemRead,
+            duration);
+        Statistics_.FilesystemWriteRate = CalculateRate(
+            /*oldValue*/ LastCounters_.FilesystemWritten,
+            /*newValue*/ currentCounters.FilesystemWritten,
+            duration);
         if (LastCounters_.DiskRead && currentCounters.DiskRead) {
-            Statistics_.DiskReadRate = CalculateRate(*LastCounters_.DiskRead, *currentCounters.DiskRead, duration);
-            Statistics_.DiskWriteRate = CalculateRate(*LastCounters_.DiskWritten, *currentCounters.DiskWritten, duration);
+            Statistics_.DiskReadRate = CalculateRate(
+                /*oldValue*/ *LastCounters_.DiskRead,
+                /*newValue*/ *currentCounters.DiskRead,
+                duration);
+            Statistics_.DiskWriteRate = CalculateRate(
+                /*oldValue*/ *LastCounters_.DiskWritten,
+                /*newValue*/ *currentCounters.DiskWritten,
+                duration);
         }
 
         // A failed disk sample invalidates the baseline, but preserves the last rate.
