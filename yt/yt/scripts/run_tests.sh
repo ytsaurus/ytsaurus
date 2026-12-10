@@ -1,6 +1,6 @@
 #!/bin/bash -e
 # Usage:
-#   run_tests.sh unittests [--build-path P] [unittester-name ...]
+#   run_tests.sh unittests [--build-path P] [--jobs N] [unittester-name ...]
 #   run_tests.sh prepare
 #   run_tests.sh integration
 #   run_tests.sh python [pytest-args ...]
@@ -30,7 +30,17 @@ run_gtest() {
     shift
     # A crashed retry must not leave the preceding attempt's failures in the report.
     rm -f "${report}"
-    "$@" --gtest_output="xml:${report}"
+    local filter=()
+    if [[ ${YT_CMAKE_BLACKHOLE_NETNS:-} == 1 && ${1##*/} == unittester-core-bus-tcp ]]; then
+        local blackhole_tests=TBusTest.BlackHole:TSslTest.BlackHole
+        local blackhole_report="${report%.xml}-blackhole.xml"
+        rm -f "${blackhole_report}"
+        # A TCP socket filter requires CAP_NET_ADMIN in the user namespace that owns the socket's network namespace.
+        unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec "$@"' sh \
+            "$@" --gtest_filter="${blackhole_tests}" --gtest_output="xml:${blackhole_report}" || return $?
+        filter=(--gtest_filter="-${blackhole_tests}")
+    fi
+    "$@" "${filter[@]}" --gtest_output="xml:${report}"
 }
 
 setup_pytest_env() {
@@ -42,57 +52,99 @@ setup_pytest_env() {
     source "${VIRTUALENV_PATH}/bin/activate"
 }
 
-cmd_unittests() {
+run_unittest() {
+    local binary="$1" report="$2"
+    local name="${binary##*/}"
+    echo "Running ${binary}"
+    if [[ ${name} == unittester-* ]]; then
+        retry run_gtest "${report}" "${binary}"
+    else
+        retry "${binary}"
+    fi
+}
+
+cmd_unittests() (
     set -x
-    local build_path=""
-    local names=()
+    local build_path="" jobs=1
+    local binaries=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --build-path) build_path="$2"; shift 2;;
-            *) names+=("$1"); shift;;
+            --jobs)
+                jobs="${2:-}"
+                [[ ${jobs} =~ ^[1-9][0-9]*$ ]] || { echo "--jobs requires a positive integer" >&2; return 2; }
+                shift 2;;
+            *) binaries+=("./$1"); shift;;
         esac
     done
 
     [ -n "${build_path}" ] && cd "${build_path}"
+    local reports
+    reports=$(realpath "${YT_CMAKE_TEST_REPORTS_DIR:-.}")
+    local binary
+    if (( ${#binaries[@]} == 0 )); then
+        local skip_unittests=(
+            '^[.]/contrib/ydb/'
+            unittester-containers
+            unittester-library-s3
+            unittester-library-ytprof
+            library-cpp-logger-global
+            yt-cpp-mapreduce
+        )
+        local skip_unittests_re pattern
+        skip_unittests_re=$(IFS='|'; echo "${skip_unittests[*]}")
+        for pattern in 'unittester-*' '*-ut'; do
+            while IFS= read -r -d '' binary; do
+                [[ ${binary} =~ (${skip_unittests_re}) ]] || binaries+=("${binary}")
+            done < <(find . -name "${pattern}" -type f -print0)
+        done
+    fi
 
-    if [ ${#names[@]} -gt 0 ]; then
-        for unittester_name in "${names[@]}"; do
-            local unittester_binary="./${unittester_name}"
-            echo "Running ${unittester_binary}"
-            if [[ ${unittester_name} =~ ^unittester- ]]; then
-                retry run_gtest "${YT_CMAKE_TEST_REPORTS_DIR:-.}/junit-${unittester_name}.xml" "${unittester_binary}"
-            else
-                retry "${unittester_binary}"
-            fi
+    if (( jobs == 1 || ${#binaries[@]} < 2 )); then
+        for binary in "${binaries[@]}"; do
+            run_unittest "${binary}" "${reports}/junit-${binary##*/}.xml" || return $?
         done
         return 0
     fi
 
-    local skip_unittests=(
-        '^[.]/contrib/ydb/'
-        unittester-containers
-        unittester-library-s3
-        unittester-library-ytprof
-        library-cpp-logger-global
-        yt-cpp-mapreduce
-    )
-    local skip_unittests_re
-    skip_unittests_re=$(IFS='|'; echo "${skip_unittests[*]}")
-
-    for unittester_binary in $(find . -name "unittester-*" -type f); do
-        [[ ${unittester_binary} =~ (${skip_unittests_re}) ]] && continue
-        echo "Running ${unittester_binary}"
-        local unittester_name
-        unittester_name="$(basename "${unittester_binary}")"
-        retry run_gtest "${YT_CMAKE_TEST_REPORTS_DIR:-.}/junit-${unittester_name}.xml" "${unittester_binary}"
+    local work_dir build_root="${PWD}"
+    work_dir=$(mktemp -d)
+    trap 'rm -rf -- "${work_dir}"' EXIT
+    local index pid name report status=0 pids=()
+    local -A seen_names=()
+    for index in "${!binaries[@]}"; do
+        while (( $(jobs -pr | wc -l) >= jobs )); do
+            # Collect exit codes by PID below, including children that finish before wait -n.
+            wait -n || :
+        done
+        [[ -s ${work_dir}/failed ]] && break
+        binary="${binaries[index]}"
+        name="${binary##*/}"
+        report="${reports}/junit-${name}.xml"
+        if [[ -n ${seen_names[${name}]:-} ]]; then
+            report="${reports}/junit-repeat-${index}-${name}.xml"
+        fi
+        seen_names[${name}]=1
+        (
+            mkdir "${work_dir}/${index}"
+            trap 'rm -rf -- "${work_dir}/${index}"' EXIT
+            cd "${work_dir}/${index}"
+            run_unittest "${build_root}/${binary#./}" "${report}" || {
+                status=$?
+                printf '%s failed (exit %d)\n' "${binary}" "${status}" >> "${work_dir}/failed"
+                exit "${status}"
+            }
+        ) &
+        pids+=("$!")
     done
-
-    for unittester_binary in $(find . -name "*-ut" -type f); do
-        [[ ${unittester_binary} =~ (${skip_unittests_re}) ]] && continue
-        echo "Running ${unittester_binary}"
-        retry "${unittester_binary}"
+    for pid in "${pids[@]}"; do
+        wait "${pid}" || status=$?
     done
-}
+    if [[ -s ${work_dir}/failed ]]; then
+        cat "${work_dir}/failed" >&2
+    fi
+    return "${status}"
+)
 
 cmd_prepare() {
     setup_pytest_env
