@@ -1612,8 +1612,8 @@ class YTEnvSetup(object):
                     })
 
             # COMPAT(kvk1920)
-            if (controller_agent_version == "trunk" or controller_agent_version >= "26_3") and \
-                    (master_version == "trunk" or master_version >= "26_3"):
+            if (controller_agent_version == "trunk" or controller_agent_version >= "26_1") and \
+                    (master_version == "trunk" or master_version >= "26_1"):
                 yt_commands.print_debug("Using lazy trasaction externalization in CA")
                 update_inplace(config, {"controller_agent": {
                     "use_lazy_transaction_externalization": True,
@@ -2681,7 +2681,7 @@ class YTEnvSetup(object):
             if "master" in components:
                 master_version = version
                 break
-        if master_version == "trunk" or master_version >= "26_3":
+        if master_version == "trunk" or master_version >= "26_1":
             config.setdefault("transaction_manager", {})["enable_lazy_transaction_externalization"] = True
             config.setdefault("chunk_service", {})["use_lazy_transaction_externalization"] = True
 
