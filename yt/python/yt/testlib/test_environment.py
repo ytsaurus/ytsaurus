@@ -105,7 +105,6 @@ class YtTestEnvironment(object):
         self.binaries_path = arcadia_interop.prepare_yt_environment(
             prepare_dir,
             binary_root=get_build_root(),
-            copy_ytserver_all=not ytrecipe,
             need_suid=need_suid and not ytrecipe)
 
         environment_paths = os.environ.get("PATH", "").split(os.pathsep)
