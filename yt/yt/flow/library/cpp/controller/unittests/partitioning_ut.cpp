@@ -16,8 +16,8 @@
 #include <yt/yt/flow/library/cpp/connectors/common/sink_controller_base.h>
 #include <yt/yt/flow/library/cpp/connectors/random/source.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 #include <yt/yt/flow/library/cpp/partitioning/partitioning_coordinator.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <util/system/type_name.h>
 

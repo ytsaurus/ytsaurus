@@ -9,6 +9,7 @@
 #include <yt/yt/flow/library/cpp/common/inflight_tracker.h>
 #include <yt/yt/flow/library/cpp/common/sink.h>
 #include <yt/yt/flow/library/cpp/common/state_client.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <ydb-cpp-sdk/client/topic/deferred_publications.h>
 

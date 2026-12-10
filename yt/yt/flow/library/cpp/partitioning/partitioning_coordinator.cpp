@@ -6,7 +6,7 @@
 #include <yt/yt/flow/library/cpp/common/sink_controller.h>
 #include <yt/yt/flow/library/cpp/common/source_controller.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/table_client/logical_type.h>
 

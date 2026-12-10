@@ -10,7 +10,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/flow_queue_meta.h>
 #include <yt/yt/flow/library/cpp/connectors/queue/tablet_router.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/transaction.h>

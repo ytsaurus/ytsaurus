@@ -18,7 +18,7 @@
 #include <yt/yt/flow/library/cpp/controller/resource_instances.h>
 #include <yt/yt/flow/library/cpp/controller/window_status.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 

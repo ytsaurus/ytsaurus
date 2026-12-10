@@ -6,7 +6,7 @@
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
 #include <yt/yt/flow/library/cpp/common/traverse.h>
 #include <yt/yt/flow/library/cpp/misc/lexicographically_serialize.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/table_writer.h>
 #include <yt/yt/client/cache/cache.h>

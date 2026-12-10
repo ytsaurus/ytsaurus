@@ -20,6 +20,7 @@ PEERDIR(
     yt/yt/library/profiling/sensors_owner
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/status_profiler
     library/cpp/digest/md5
     library/cpp/yt/misc
 )

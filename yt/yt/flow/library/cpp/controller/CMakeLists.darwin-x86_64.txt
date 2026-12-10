@@ -43,6 +43,7 @@ target_link_libraries(library-cpp-controller PUBLIC
   library-cpp-distributed_throttler
   library-cpp-misc
   library-cpp-partitioning
+  library-cpp-status_profiler
   library-cpp-tables
   library-cpp-client
   yt-library-cypress_election

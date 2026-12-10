@@ -12,6 +12,7 @@
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 
 #include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/concurrency/scheduler_api.h>
 

@@ -19,6 +19,7 @@
 #include <yt/yt/core/http/public.h>
 
 #include <yt/yt/flow/library/cpp/file_storage/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 namespace NYT::NFlow::NWorker {
 

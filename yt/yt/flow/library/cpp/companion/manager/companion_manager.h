@@ -4,6 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/resources/resource_base.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/concurrency/public.h>
 #include <yt/yt/core/misc/config.h>

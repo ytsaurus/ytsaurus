@@ -34,6 +34,7 @@ target_link_libraries(library-cpp-runner INTERFACE
   contrib-libs-cxxsupp
   yutil
   cpp-runner-no_engine
+  library-cpp-status_profiler
   library-cpp-worker
 )
 

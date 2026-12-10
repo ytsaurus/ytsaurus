@@ -39,7 +39,7 @@ target_link_libraries(cpp-companion-client PUBLIC
   yt-core-https
   core-rpc-grpc
   library-cpp-common
-  library-cpp-misc
+  library-cpp-status_profiler
 )
 
 target_sources(cpp-companion-client PRIVATE

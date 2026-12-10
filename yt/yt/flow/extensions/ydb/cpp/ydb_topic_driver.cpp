@@ -3,6 +3,8 @@
 #include "driver_core.h"
 #include "private.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
 #include <library/cpp/yt/logging/backends/arcadia/backend.h>
 
 #include <util/system/env.h>

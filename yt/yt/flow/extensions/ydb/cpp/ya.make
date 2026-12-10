@@ -31,6 +31,7 @@ PEERDIR(
     yt/yt/flow/extensions/ydb/sdk
     yt/yt/flow/library/cpp/computation
     yt/yt/flow/library/cpp/connectors/common
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/arcadia_future_interop
 )
 

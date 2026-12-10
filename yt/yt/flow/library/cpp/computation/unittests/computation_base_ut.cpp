@@ -12,7 +12,7 @@
 #include <yt/yt/flow/library/cpp/computation/stores/input_store.h>
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/hedging/unittests/mock/cache.h>
 

@@ -4,7 +4,7 @@
 
 #include <yt/yt/flow/library/cpp/distributed_throttler/weighted_fair_queue_scheduler.h>
 
-#include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/concurrency/public.h>
 

@@ -2,6 +2,8 @@
 
 #include "public.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
 #include <yt/yt/client/api/public.h>
 #include <yt/yt/core/http/public.h>
 #include <yt/yt/core/ytree/public.h>

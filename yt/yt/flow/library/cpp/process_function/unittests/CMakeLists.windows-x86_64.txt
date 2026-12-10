@@ -33,6 +33,7 @@ target_link_libraries(yt-flow-library-cpp-process_function-unittests PUBLIC
   library-cpp-process_function
   cpp-process_function-host
   cpp-process_function-testing
+  library-cpp-status_profiler
   tables-unittests-mock
   library-cpp-common
   library-cpp-misc

@@ -23,7 +23,7 @@
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_client.h>
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/compact_output_messages.h>
 #include <yt/yt/flow/library/cpp/tables/compact_partition_output_messages.h>

@@ -21,7 +21,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_source_base.h>
 
 #include <yt/yt/flow/library/cpp/misc/prefetch.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <contrib/libs/pdqsort/pdqsort.h>
 

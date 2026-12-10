@@ -21,7 +21,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/source_base.h>
 #include <yt/yt/flow/library/cpp/connectors/common/source_controller_base.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/library/arcadia_future_interop/interop.h>
 

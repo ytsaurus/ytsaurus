@@ -7,6 +7,8 @@
 #include "source.h"
 #include "stream_inflight.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
 #include <yt/yt/client/api/public.h>
 
 #include <yt/yt/core/ypath/public.h>

@@ -52,6 +52,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/connectors/random
     yt/yt/flow/library/cpp/distributed_throttler
     yt/yt/flow/library/cpp/process_function/host
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/tables/unittests/mock
     yt/yt/library/profiling/solomon
     yt/yt/library/query/engine

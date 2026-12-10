@@ -25,6 +25,7 @@ target_link_libraries(library-cpp-tables PUBLIC
   library-cpp-serializer
   library-cpp-common
   library-cpp-misc
+  library-cpp-status_profiler
   library-query-base
   library-profiling-sensors_owner
 )

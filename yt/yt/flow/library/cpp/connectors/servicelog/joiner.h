@@ -5,6 +5,7 @@
 #include "public.h"
 
 #include <yt/yt/flow/library/cpp/common/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 namespace NYT::NFlow {
 

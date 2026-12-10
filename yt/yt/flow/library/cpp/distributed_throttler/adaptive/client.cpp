@@ -1,6 +1,7 @@
 #include "worker.h"
 
 #include <yt/yt/flow/library/cpp/distributed_throttler/local_throttler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 namespace NYT::NFlow::NDistributedThrottler {
 

@@ -1,6 +1,6 @@
 #include "connector_controllers.h"
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 namespace NYT::NFlow::NPartitioning {
 

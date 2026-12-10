@@ -9,7 +9,7 @@
 #include <yt/yt/flow/library/cpp/computation/passthrough_computation.h>
 #include <yt/yt/flow/library/cpp/computation/universal_controller.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/process_function/host/computation_runtime_context.h>
 

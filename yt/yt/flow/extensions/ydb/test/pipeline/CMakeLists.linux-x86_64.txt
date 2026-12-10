@@ -46,6 +46,7 @@ target_link_libraries(yt-flow-extensions-ydb-test-pipeline PUBLIC
   library-cpp-parsers
   cpp-process_function-host
   library-cpp-runner
+  library-cpp-status_profiler
 )
 
 target_allocator(yt-flow-extensions-ydb-test-pipeline

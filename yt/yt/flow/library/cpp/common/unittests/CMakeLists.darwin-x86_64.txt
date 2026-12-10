@@ -43,6 +43,7 @@ target_link_libraries(yt-flow-library-cpp-common-unittests PUBLIC
   library-cpp-common
   client-unittests-mock
   common-unittests-mock
+  library-cpp-status_profiler
   library-profiling-solomon
   library-query-base
   library-query-engine

@@ -8,7 +8,7 @@
 #include <yt/yt/flow/library/cpp/common/unittests/mock/source_context.h>
 #include <yt/yt/flow/library/cpp/common/unittests/mock/state.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/delayed_executor.h>

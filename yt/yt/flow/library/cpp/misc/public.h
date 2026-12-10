@@ -2,8 +2,6 @@
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 
-#include <yt/yt/flow/library/cpp/status_profiler/public.h>
-
 #include <library/cpp/yt/error/error.h>
 #include <library/cpp/yt/memory/ref_counted.h>
 

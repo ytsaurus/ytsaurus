@@ -3,6 +3,7 @@
 #include <yt/yt/flow/library/cpp/common/resource.h>
 
 #include <yt/yt/flow/library/cpp/resources/resource_base.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/actions/callback.h>
 #include <yt/yt/core/actions/cancelable_context.h>

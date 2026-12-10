@@ -29,7 +29,7 @@
 #include <yt/yt/flow/library/cpp/resources/resource_base.h>
 #include <yt/yt/flow/library/cpp/resources/resource_controller_base.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/cache/cache.h>
 #include <yt/yt/client/table_client/name_table.h>

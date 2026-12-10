@@ -2,7 +2,7 @@
 
 #include <yt/yt/flow/library/cpp/controller/source_traverse.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 namespace NYT::NFlow::NController {
 namespace {

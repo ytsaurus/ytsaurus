@@ -30,6 +30,7 @@ target_link_libraries(yt-flow-library-cpp-companion-manager-unittests PUBLIC
   yt-core-test_framework
   cpp-companion-manager
   cpp-misc-testing
+  library-cpp-status_profiler
   library-profiling-solomon
   library-query-engine
 )

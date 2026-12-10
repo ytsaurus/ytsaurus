@@ -39,6 +39,7 @@ target_link_libraries(extensions-clickhouse-cpp PUBLIC
   library-cpp-common
   library-cpp-computation
   cpp-connectors-common
+  library-cpp-status_profiler
 )
 
 target_sources(extensions-clickhouse-cpp PRIVATE
@@ -73,6 +74,7 @@ target_link_libraries(extensions-clickhouse-cpp.global PUBLIC
   library-cpp-common
   library-cpp-computation
   cpp-connectors-common
+  library-cpp-status_profiler
 )
 
 target_sources(extensions-clickhouse-cpp.global PRIVATE

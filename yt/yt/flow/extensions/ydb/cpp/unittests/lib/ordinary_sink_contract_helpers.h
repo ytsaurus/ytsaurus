@@ -10,6 +10,7 @@
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 
 #include <yt/yt/flow/library/cpp/resources/resource_base.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <contrib/ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <contrib/ydb/public/api/grpc/ydb_topic_v1.grpc.pb.h>

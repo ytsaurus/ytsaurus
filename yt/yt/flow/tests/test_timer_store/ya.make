@@ -20,6 +20,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/computation
     yt/yt/flow/library/cpp/native_client
     yt/yt/flow/library/cpp/pipeline_tables
+    yt/yt/flow/library/cpp/status_profiler
 )
 
 TAG(ya:huge_logs)

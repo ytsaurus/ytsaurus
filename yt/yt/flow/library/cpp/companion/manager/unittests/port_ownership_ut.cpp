@@ -5,8 +5,8 @@
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 #include <yt/yt/flow/library/cpp/companion/manager/companion_manager.h>
 #include <yt/yt/flow/library/cpp/companion/manager/process_manager_base.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 #include <yt/yt/flow/library/cpp/misc/testing/env_guard.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/actions/bind.h>
 
