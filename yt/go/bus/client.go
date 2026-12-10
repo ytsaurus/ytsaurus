@@ -410,7 +410,7 @@ func (c *ClientConn) handleMsg(msg [][]byte) error {
 	c.l.Unlock()
 
 	if !ok {
-		c.log.Warn("request not found; ignoring", log.String("request_id", reqID.String()))
+		c.log.Debug("request not found; ignoring", log.String("request_id", reqID.String()))
 		return nil
 	}
 
@@ -568,8 +568,8 @@ loop:
 
 		c.finishReq(req)
 
-		err := yterrors.Err(yterrors.CodeTimeout, "Request acknowledgement timed out")
-		c.log.Error("Request acknowledgement timeout", log.Error(err))
+		err := c.newRequestError(req, yterrors.CodeTimeout, "Request acknowledgement timed out")
+		c.log.Debug("Request acknowledgement timeout", log.String("request_id", req.id.String()), log.Error(err))
 		return err
 
 	case <-reqCtx.Done():
@@ -580,12 +580,12 @@ loop:
 			if ctx.Err() == nil {
 				msg = "Request timed out"
 			}
-			err := yterrors.Err(yterrors.CodeTimeout, msg)
-			c.log.Error("Request timeout", log.Error(err))
+			err := c.newRequestError(req, yterrors.CodeTimeout, msg)
+			c.log.Debug("Request timeout", log.String("request_id", req.id.String()), log.Error(err))
 			return err
 		} else if errors.Is(reqCtx.Err(), context.Canceled) {
-			err := yterrors.Err(yterrors.CodeCanceled, "Request canceled")
-			c.log.Error("Context canceled", log.Error(err))
+			err := c.newRequestError(req, yterrors.CodeCanceled, "Request canceled")
+			c.log.Debug("Context canceled", log.String("request_id", req.id.String()), log.Error(err))
 			return err
 		}
 
@@ -609,6 +609,14 @@ func (c *ClientConn) finishReq(req *clientReq) {
 
 		c.deleteUnackedReq(req.id)
 	}
+}
+
+func (c *ClientConn) newRequestError(req *clientReq, code yterrors.ErrorCode, msg string) error {
+	args := []any{code, msg, yterrors.Attr("address", c.address)}
+	if req.reqHeader.Timeout != nil {
+		args = append(args, yterrors.Attr("timeout", microsecondsToDuration(*req.reqHeader.Timeout).Milliseconds()))
+	}
+	return yterrors.Err(args...)
 }
 
 func (c *ClientConn) enrichClientRequestErrorWithFeatureName(err error) {
