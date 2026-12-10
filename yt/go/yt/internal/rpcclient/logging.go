@@ -9,6 +9,7 @@ import (
 	"go.ytsaurus.tech/library/go/core/log/ctxlog"
 	"go.ytsaurus.tech/yt/go/bus"
 	"go.ytsaurus.tech/yt/go/proto/client/api/rpc_proxy"
+	"go.ytsaurus.tech/yt/go/yterrors"
 )
 
 type LoggingInterceptor struct {
@@ -32,6 +33,12 @@ func (l *LoggingInterceptor) logStart(ctx context.Context, call *Call) context.C
 func (l *LoggingInterceptor) logFinish(ctx context.Context, err error, fields ...log.Field) {
 	if err != nil {
 		fields = append(fields, log.Error(err))
+		if ctx.Err() != nil ||
+			yterrors.ContainsErrorCode(err, yterrors.CodeCanceled) ||
+			yterrors.ContainsErrorCode(err, yterrors.CodeTimeout) {
+			ctxlog.Debug(ctx, l.Logger(), "request failed", fields...)
+			return
+		}
 		ctxlog.Error(ctx, l.Logger(), "request failed", fields...)
 	} else {
 		ctxlog.Debug(ctx, l.Logger(), "request finished", fields...)
