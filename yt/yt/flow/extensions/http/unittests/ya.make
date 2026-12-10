@@ -11,6 +11,7 @@ SRCS(
 PEERDIR(
     yt/yt/core/http/mock
     yt/yt/flow/library/cpp/common/unittests/mock
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/extensions/http
     yt/yt/library/profiling/solomon
 )

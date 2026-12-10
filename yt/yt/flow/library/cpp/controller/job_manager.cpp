@@ -24,8 +24,8 @@
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 #include <yt/yt/flow/library/cpp/common/trigger_condition.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
 #include <yt/yt/flow/library/cpp/partitioning/partitioning_coordinator.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/client/public.h>
 

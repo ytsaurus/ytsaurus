@@ -1,3 +1,4 @@
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 #include <yt/yt/flow/library/cpp/tables/transaction_manager.h>
 
 #include <yt/yt/flow/library/cpp/common/spec.h>

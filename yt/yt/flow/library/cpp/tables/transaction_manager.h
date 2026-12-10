@@ -7,7 +7,7 @@
 #include <yt/yt/flow/library/cpp/common/dyntable_lease.h>
 #include <yt/yt/flow/library/cpp/common/public.h>
 #include <yt/yt/flow/library/cpp/misc/public.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/public.h>
 #include <yt/yt/client/api/transaction.h>

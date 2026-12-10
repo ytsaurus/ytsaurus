@@ -10,6 +10,7 @@
 #include <yt/yt/flow/library/cpp/common/init_context.h>
 #include <yt/yt/flow/library/cpp/common/state_client.h>
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 #include <yt/yt/flow/library/cpp/throughput_autoscaler/processing_meter.h>
 #include <yt/yt/flow/library/cpp/throughput_autoscaler/throughput_autoscaler.h>
 

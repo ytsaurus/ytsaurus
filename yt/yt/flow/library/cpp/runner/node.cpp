@@ -55,7 +55,7 @@
 #include <yt/yt/flow/library/cpp/misc/backtrace_ypath_service.h>
 #include <yt/yt/flow/library/cpp/misc/crash_recorder.h>
 #include <yt/yt/flow/library/cpp/misc/node_info.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/native_client/public.h>
 

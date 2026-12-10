@@ -1,6 +1,7 @@
 #include <yt/yt/flow/library/cpp/common/public.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 #include <yt/yt/flow/library/cpp/tables/context.h>
 #include <yt/yt/flow/library/cpp/tables/transaction_manager.h>
 

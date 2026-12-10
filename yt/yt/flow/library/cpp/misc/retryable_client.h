@@ -5,6 +5,7 @@
 #include <yt/yt/client/api/delegating_client.h>
 
 #include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 namespace NYT::NFlow {
 

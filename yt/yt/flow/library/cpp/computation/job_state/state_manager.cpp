@@ -12,7 +12,7 @@
 #include <yt/yt/flow/library/cpp/common/state_cache.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/key_states.h>
 #include <yt/yt/flow/library/cpp/tables/partition_states.h>

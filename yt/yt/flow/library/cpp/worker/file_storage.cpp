@@ -1,5 +1,7 @@
 #include "file_storage.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
+
 #include <yt/yt/core/actions/future.h>
 
 namespace NYT::NFlow::NWorker {

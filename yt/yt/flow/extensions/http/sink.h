@@ -6,7 +6,7 @@
 #include <yt/yt/flow/library/cpp/connectors/common/ordered_async_sink_base.h>
 #include <yt/yt/flow/library/cpp/connectors/common/sink_controller_base.h>
 
-#include <yt/yt/flow/library/cpp/misc/public.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 #include <yt/yt/core/actions/callback.h>
 #include <yt/yt/core/actions/future.h>

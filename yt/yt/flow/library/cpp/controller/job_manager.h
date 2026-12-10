@@ -3,6 +3,8 @@
 #include "public.h"
 #include "window_progress_tracker.h"
 
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
 #include <yt/yt/client/ypath/rich.h>
 
 #include <yt/yt/client/api/public.h>

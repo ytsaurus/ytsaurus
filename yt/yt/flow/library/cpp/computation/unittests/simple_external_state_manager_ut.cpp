@@ -10,7 +10,7 @@
 #include <yt/yt/flow/library/cpp/computation/simple_external_state_manager.h>
 
 #include <yt/yt/flow/library/cpp/misc/retryable_transaction.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/rowset.h>
 #include <yt/yt/client/cache/cache.h>

@@ -18,6 +18,7 @@ PEERDIR(
     yt/yt/core/test_framework
     yt/yt/flow/library/cpp/common/unittests/mock
     yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/flow/library/cpp/worker
 )
 

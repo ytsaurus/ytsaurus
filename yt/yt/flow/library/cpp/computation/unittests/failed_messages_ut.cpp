@@ -9,7 +9,7 @@
 #include <yt/yt/flow/library/cpp/distributed_throttler/server.h>
 
 #include <yt/yt/flow/library/cpp/misc/load_throughput_throttler.h>
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/rowset.h>
 

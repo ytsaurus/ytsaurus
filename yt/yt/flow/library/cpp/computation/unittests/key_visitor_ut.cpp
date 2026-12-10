@@ -13,7 +13,7 @@
 
 #include <yt/yt/flow/library/cpp/computation/job_state/state_manager.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/unittests/mock/key_states.h>
 #include <yt/yt/flow/library/cpp/tables/unittests/mock/key_visitor_states.h>

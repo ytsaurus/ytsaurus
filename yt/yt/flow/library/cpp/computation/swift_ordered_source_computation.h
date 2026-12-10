@@ -11,6 +11,7 @@
 #include <yt/yt/flow/library/cpp/source_read_delay/estimator.h>
 
 #include <yt/yt/flow/library/cpp/misc/ordered_memory.h>
+#include <yt/yt/flow/library/cpp/status_profiler/public.h>
 
 namespace NYT::NFlow {
 

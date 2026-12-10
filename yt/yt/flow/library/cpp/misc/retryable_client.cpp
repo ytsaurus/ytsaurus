@@ -3,7 +3,7 @@
 
 #include "retryable_client_spec.h"
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/client/api/client.h>
 #include <yt/yt/client/api/rpc_proxy/helpers.h>

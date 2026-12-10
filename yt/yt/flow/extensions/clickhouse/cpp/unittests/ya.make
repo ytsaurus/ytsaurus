@@ -19,6 +19,7 @@ SRCS(
 PEERDIR(
     yt/yt/flow/extensions/clickhouse/cpp
     yt/yt/flow/library/cpp/common/unittests/mock
+    yt/yt/flow/library/cpp/status_profiler
     contrib/libs/openssl
     library/cpp/testing/common
 )

@@ -8,7 +8,7 @@
 #include <yt/yt/core/misc/finally.h>
 #include <yt/yt/core/ytree/convert.h>
 
-#include <yt/yt/flow/library/cpp/misc/status_profiler.h>
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/library/process/process.h>
 

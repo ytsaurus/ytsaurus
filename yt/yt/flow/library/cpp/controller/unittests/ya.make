@@ -40,6 +40,7 @@ PEERDIR(
     yt/yt/flow/library/cpp/common
     yt/yt/flow/library/cpp/partitioning
     yt/yt/flow/library/cpp/process_function/host
+    yt/yt/flow/library/cpp/status_profiler
     yt/yt/library/query/engine
     yt/yt/client/unittests/mock
     yt/yt/core/test_framework
