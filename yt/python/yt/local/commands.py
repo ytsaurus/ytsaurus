@@ -119,9 +119,6 @@ def run_components(environment, components):
             snakecase_name = name.replace("-", "_")
             camelcase_name = _to_camelcase(snakecase_name)
 
-            if "module_name" not in component:
-                component["module_name"] = f"yt.environment.components.{snakecase_name}"
-
             if "class_name" not in component:
                 component["class_name"] = camelcase_name
 
@@ -131,13 +128,18 @@ def run_components(environment, components):
             if "count" not in component["config"]:
                 component["config"]["count"] = 1
 
-            module_name = component["module_name"]
+            module_name = component.get("module_name", f"yt.environment.components.{snakecase_name}")
             class_name = component["class_name"]
             config = component["config"]
 
-            module = None
             try:
-                module = importlib.import_module(module_name)
+                try:
+                    module = importlib.import_module(module_name)
+                except ModuleNotFoundError as error:
+                    if "module_name" in component or error.name != module_name:
+                        raise
+                    # Arcadia derives the module name from the source path when PY_SRCS has no namespace.
+                    module = importlib.import_module(f"yt.python.{module_name}")
             except ImportError:
                 logger.warning(f"Failed to import {module_name}, install it if you want to start {name}")
                 continue

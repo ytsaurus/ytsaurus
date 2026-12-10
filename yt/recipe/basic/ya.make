@@ -5,6 +5,7 @@ PY_SRCS(
 )
 
 PEERDIR(
+    yt/python/yt/environment/components/pando
     yt/recipe/basic/cluster_factory
     yt/recipe/basic/lib
     library/python/testing/recipe

@@ -4,6 +4,7 @@ import yt.local as yt_local
 
 import errno
 import os
+import yatest.common
 
 
 class _YtLocalCluster(object):
@@ -16,7 +17,8 @@ class _YtLocalCluster(object):
 
         self._destination = work_dir
         self._yt_cell_tag = (index + 1) * 10
-        self._yt_config = config
+        self._yt_config = dict(config)
+        self._group_components = self._yt_config.pop("group_components", [])
         self._yt_instance = None
         self._yt_client = None
         self._yt_cluster_config = dict()
@@ -45,7 +47,8 @@ class _YtLocalCluster(object):
         if "components" in self._yt_config:
             components = yt_local.run_components(self._yt_instance, self._yt_config["components"])
             self.job_log_viewer_url = next(
-                (component.address for component in components if isinstance(component, JobLogViewer)), None)
+                (component.address for component in components if isinstance(component, JobLogViewer)), None
+            )
 
         self.yt_proxy_port = int(self._yt_instance.get_http_proxy_address().split(":")[1])
         self.yt_local_exec = [arcadia_interop.search_binary_path("yt_local")]
@@ -53,6 +56,16 @@ class _YtLocalCluster(object):
 
     def stop_local_yt(self):
         self._yt_instance.stop()
+
+    def start_group_components(self, clusters):
+        component_env = {}
+        environments = [cluster.get_yt_instance() for cluster in clusters]
+        for spec in self._group_components:
+            config = dict(spec.get("config", {}), clusters=environments, build_root=yatest.common.build_path())
+            (component,) = yt_local.run_components(self._yt_instance, [dict(spec, config=config)])
+            if "address_env" in spec:
+                component_env[spec["address_env"]] = component.address
+        return component_env
 
     def get_yt_client(self):
         return self._yt_client
