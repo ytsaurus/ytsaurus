@@ -488,6 +488,7 @@ std::vector<TPartitionInfo> FetchPartitionInfos(
 struct TRefreshTask
 {
     TObjectId ObjectId;
+    int ProgressIndex = -1;
     int PartitionIndex = -1;
     i64 LowerRowIndex = 0;
     i64 UpperRowIndex = 0;
@@ -495,6 +496,7 @@ struct TRefreshTask
 
 struct TRefreshResult
 {
+    int ProgressIndex = -1;
     int PartitionIndex = -1;
     i64 OldOffset = 0;
     TErrorOr<i64> Result;
@@ -580,6 +582,7 @@ std::vector<TRefreshTask> BuildTasks(
 
         tasks.push_back({
             .ObjectId = progress->ObjectId,
+            .ProgressIndex = index,
             .PartitionIndex = progress->PartitionIndex.value_or(index),
             .LowerRowIndex = lowerRowIndex,
             .UpperRowIndex = upperRowIndex,
@@ -597,7 +600,7 @@ TMaterializedViewProgressPtr ApplyRefreshResults(
 {
     const auto& partitions = progress->GetPartitions();
     for (const auto& result : results) {
-        const auto& partition = partitions[result.PartitionIndex];
+        const auto& partition = partitions[result.ProgressIndex];
         if (!result.Result.IsOK()) {
             partition->LastError = result.Result.GetMessage();
             continue;
@@ -609,7 +612,7 @@ TMaterializedViewProgressPtr ApplyRefreshResults(
     }
 
     if (!results.empty()) {
-        progress->NextPartitionIndex = (results.back().PartitionIndex + 1) % std::ssize(partitions);
+        progress->NextPartitionIndex = (results.back().ProgressIndex + 1) % std::ssize(partitions);
     }
 
     bool allPartitionsFailed = !partitions.empty();
@@ -1126,7 +1129,10 @@ private:
             auto offsets = WaitFor(subConsumerClient->CollectPartitions(std::ssize(partitions)))
                 .ValueOrThrow();
             return std::ranges::none_of(offsets, [&] (const auto& offset) {
-                return offset.NextRowIndex < partitions[offset.PartitionIndex]->NextRowIndex;
+                auto partition = CurrentProgress_->FindPartitionProgress(
+                    partitionInfos.front().ObjectId,
+                    offset.PartitionIndex);
+                return !partition || offset.NextRowIndex < partition->NextRowIndex;
             });
         } catch (const std::exception&) {
             // The locked path reports errors and repairs queue consumers.
@@ -1197,7 +1203,7 @@ private:
                 Client_,
                 std::move(*consumerPath),
                 View_.SourcePath);
-            RecoverConsumerOffsetsIfNeeded(nextProgress ? nextProgress : CurrentProgress_);
+            RecoverConsumerOffsetsIfNeeded(sourceObjectId, nextProgress ? nextProgress : CurrentProgress_);
         }
         return nextProgress;
     }
@@ -1292,6 +1298,7 @@ private:
                     .ValueOrThrow();
 
                 TRefreshResult result{
+                    .ProgressIndex = task.ProgressIndex,
                     .PartitionIndex = task.PartitionIndex,
                     .OldOffset = task.LowerRowIndex,
                     .Result = task.UpperRowIndex,
@@ -1356,7 +1363,7 @@ private:
         return {};
     }
 
-    void RecoverConsumerOffsetsIfNeeded(const TMaterializedViewProgressPtr& progress)
+    void RecoverConsumerOffsetsIfNeeded(TObjectId sourceObjectId, const TMaterializedViewProgressPtr& progress)
     {
         const auto& partitions = progress->GetPartitions();
         auto partitionCount = std::ssize(partitions);
@@ -1364,7 +1371,12 @@ private:
             .ValueOrThrow();
         NApi::ITransactionPtr transaction;
         for (const auto& info : partitionInfos) {
-            auto nextRowIndex = partitions[info.PartitionIndex]->NextRowIndex;
+            auto partition = progress->FindPartitionProgress(sourceObjectId, info.PartitionIndex);
+            THROW_ERROR_EXCEPTION_IF(!partition,
+                "Materialized view has no progress for queue partition %v",
+                info.PartitionIndex)
+                .With("source_object_id", sourceObjectId);
+            auto nextRowIndex = partition->NextRowIndex;
             if (info.NextRowIndex >= nextRowIndex) {
                 continue;
             }
