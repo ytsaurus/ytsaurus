@@ -867,6 +867,11 @@ class YTInstance(object):
                           "rpc_proxy", "timestamp_provider", "master_caches", "cell_balancer", "offshore_data_gateway",
                           "tablet_balancer", "cypress_proxy", "replicated_table_tracker", "queue_agent", "kafka_proxy", "multi"]
 
+        # External services may depend on YT and on services prepared before them.
+        for name in reversed(self._external_component_names):
+            self.kill_service(name)
+            killed_services.add(name)
+
         self._send_component_kills(components)
 
         for name in components:
@@ -1550,10 +1555,10 @@ class YTInstance(object):
         for line in gdb_output.splitlines():
             logger.info(line)
 
-    def run_external_component(self, name, args):
+    def run_external_component(self, name, args, index=None):
         logger.info("Starting external component %s", name)
         with push_front_env_path(self.bin_path):
-            run_result = self._run(args, name, update_args=False)
+            run_result = self._run(args, name, number=index, update_args=False)
             if run_result is None:
                 raise YtError("Could not start external component '{}'".format(name))
 

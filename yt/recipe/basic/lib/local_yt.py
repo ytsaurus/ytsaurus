@@ -29,14 +29,16 @@ def _merge_cluster_config(base, patch):
     """Deep-merge cluster configs, matching component patches by component name."""
     base = copy.deepcopy(base)
     patch = copy.deepcopy(patch)
-    if isinstance(base.get("components"), list) and isinstance(patch.get("components"), list):
-        component_patches = patch.pop("components")
+    for key in ("components", "group_components"):
+        if not isinstance(base.get(key), list) or not isinstance(patch.get(key), list):
+            continue
+        component_patches = patch.pop(key)
         if not component_patches:
             # An explicit empty list disables all components for this cluster.
-            base["components"] = []
+            base[key] = []
         else:
             # Patch existing components by name, preserving the other services.
-            components = base["components"]
+            components = base[key]
             for component_patch in component_patches:
                 name = component_patch.get("name")
                 component = next((item for item in components if name is not None and item.get("name") == name), None)
