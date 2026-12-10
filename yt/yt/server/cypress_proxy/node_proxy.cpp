@@ -764,6 +764,12 @@ protected:
             .With("Recursive", recursive)
             .With("Force", force);
 
+        if (IsSnapshot()) {
+            THROW_ERROR_EXCEPTION("Cannot remove snapshot-locked node %v", Id_)
+                .With("NodeId", Id_)
+                .With("TransactionId", SequoiaSession_->GetCurrentCypressTransactionId());
+        }
+
         ValidatePermissionForParent(
             ResolveResult_.NodeAncestry,
             EPermission::Write | EPermission::ModifyChildren);
