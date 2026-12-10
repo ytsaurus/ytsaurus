@@ -22,6 +22,7 @@ DEPENDS(
 )
 
 DATA(
+    arcadia/${MODDIR}/alignment_watermarks.yson
     arcadia/${MODDIR}/pipeline.yson
     arcadia/${MODDIR}/state_migration/pipeline.yson
 )

@@ -11,10 +11,12 @@ void TCompanionRuntimeContext::RefreshBatchState(
     NYTree::IMapNodePtr dynamicParametersNode)
 {
     HasCurrentTimestamp_ = input.CurrentTimestamp.has_value();
+    auto watermarkState = BuildWatermarkState(input.Watermarks, input.CurrentTimestamp);
+    watermarkState->AlignmentGroups = input.AlignmentGroupWatermarks;
     // An absent sequence number keeps GetEpochUniqueSeqNo() throwing, as for in-process
     // hosts that publish none.
     RefreshEpochState(
-        BuildWatermarkState(input.Watermarks, input.CurrentTimestamp),
+        std::move(watermarkState),
         std::move(dynamicParametersNode),
         input.EpochUniqueSeqNo);
 }

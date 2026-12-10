@@ -9,6 +9,7 @@
 
 #include <library/cpp/iterator/concatenate.h>
 #include <yt/yt/flow/library/cpp/common/external_metrics_reporter.h>
+#include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
 #include <yt/yt/flow/library/cpp/common/stream_spec_storage.h>
@@ -345,6 +346,17 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
         addWatermarkPtr->set_stream_id(ToProto<TProtobufString>(watermark.StreamId));
         addWatermarkPtr->set_watermark(watermark.EventWatermark.Underlying());
         addWatermarkPtr->set_system_watermark(watermark.SystemWatermark.Underlying());
+    }
+
+    if (companionRequest->WatermarkState) {
+        const auto& groups = companionRequest->WatermarkState->AlignmentGroups;
+        request->mutable_alignment_group_watermarks()->Reserve(groups.size());
+        for (const auto& [group, watermarks] : groups) {
+            auto* protoWatermark = request->add_alignment_group_watermarks();
+            protoWatermark->set_group_name(ToProto<TProtobufString>(group));
+            protoWatermark->set_event_watermark(watermarks->EventWatermark.Underlying());
+            protoWatermark->set_system_watermark(watermarks->SystemWatermark.Underlying());
+        }
     }
     YT_TLOG_DEBUG("Watermarks added to process batch request")
         .With("Size", request->watermarks_size());

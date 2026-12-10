@@ -122,6 +122,13 @@ message TWatermark
     optional uint64 system_watermark = 3;
 }
 
+message TAlignmentGroupWatermark
+{
+    required string group_name = 1;
+    required uint64 event_watermark = 2;
+    required uint64 system_watermark = 3;
+}
+
 message TNewTimer
 {
     required uint64 trigger_timestamp = 1;
@@ -173,6 +180,8 @@ message TReqProcessBatch
     // Globally unique, strictly increasing number of the current epoch. Absent for
     // computations that publish none (Swift).
     optional uint64 epoch_unique_seq_no = 14;
+    // Alignment groups of the current epoch, computed by the controller.
+    repeated TAlignmentGroupWatermark alignment_group_watermarks = 15;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -1,5 +1,6 @@
 #include <yt/yt/flow/tests/companion/all_states_cpp/state_migration_counter.h>
 
+#include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/message.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
@@ -126,6 +127,29 @@ private:
     TMutableStateKeyClient<TSimpleExternalState> External_;
     TJoinedStateKeyClient<TSimpleExternalState> TagMetadata_;
     NProfiling::TCounter ProcessedMessages_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TAlignmentWatermarkProbeFunction
+    : public IProcessFunction
+{
+public:
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        const TWatermarkAlignmentGroup group("test-group");
+        auto state = context->GetEpochWatermarkState();
+        auto builder = context->MakeOutputMessageBuilder();
+        builder.Payload().Set(GetColumnValue<std::string>(*message, "word"), "word");
+        builder.Payload().Set(state->GetEventWatermark(message->StreamId).Underlying(), "stream_event_watermark");
+        builder.Payload().Set(state->GetSystemWatermark(message->StreamId).Underlying(), "stream_system_watermark");
+        builder.Payload().Set(state->GetAlignmentEventWatermark(group).Underlying(), "group_event_watermark");
+        builder.Payload().Set(state->GetAlignmentSystemWatermark(group).Underlying(), "group_system_watermark");
+        output->AddMessage(builder.Finish());
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -276,6 +300,7 @@ int main(int argc, const char** argv)
     NYT::NFlow::NCompanionServer::TPipeline pipeline;
     pipeline.AddSource<TStatefulSourceFunction>("reader");
     pipeline.AddTransform<TWordCountAllStatesFunction>("counter");
+    pipeline.AddTransform<TAlignmentWatermarkProbeFunction>("probe");
     pipeline.AddTransform<TStateMigrationCounter>("state-migration-counter");
     pipeline.AddTransform<TStateMigrationMapCounter>("state-migration-map-counter");
     pipeline.AddSource<TSwiftJoinSourceFunction>("join-reader");

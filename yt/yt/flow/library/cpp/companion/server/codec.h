@@ -31,6 +31,7 @@ struct TBatchInput
     THashMap<TStateName, NCompanion::TStateHolder<TPayload>> ExternalStates;
     THashMap<TStateName, NCompanion::TStateHolder<TPayload>> JoinedExternalStates;
     THashMap<TStreamId, TStreamWatermarks> Watermarks;
+    THashMap<TWatermarkAlignmentGroup, TWatermarksPtr> AlignmentGroupWatermarks;
     //! Epoch state; null when the worker sent none.
     std::optional<TSystemTimestamp> CurrentTimestamp;
     std::optional<TUniqueSeqNo> EpochUniqueSeqNo;

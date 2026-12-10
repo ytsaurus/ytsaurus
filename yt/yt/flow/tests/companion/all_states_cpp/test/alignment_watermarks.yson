@@ -1,0 +1,65 @@
+{
+    "spec" = {
+        "computations" = {
+            "reader" = {
+                "computation_class_name" = "NYT::NFlow::TSwiftPassthroughOrderedSourceComputation";
+                "output_stream_ids" = ["words"];
+                "watermark_strategy" = {
+                    "watermark_generator" = {};
+                    "watermark_alignment" = {"group_name" = "test-group";};
+                };
+                "source_streams" = {
+                    "queue" = {
+                        "source_class_name" = "NYT::NFlow::TQueueSource";
+                        "parameters" = {
+                            "queue_path" = "//<to_be_overridden>";
+                            "consumer_path" = "//<to_be_overridden>";
+                            "finite" = %false;
+                        };
+                    };
+                };
+            };
+            "probe" = {
+                "computation_class_name" = "NYT::NFlow::NCompanion::TTransformCompanionComputation";
+                "processing_function" = "NYT::NFlow::NCompanionTest::TAlignmentWatermarkProbeFunction";
+                "input_stream_ids" = ["words"];
+                "output_stream_ids" = ["observed"];
+                "group_by_schema" = [
+                    {"name" = "hash"; "expression" = "farm_hash(word)"; "type" = "uint64"; "required" = %true;};
+                    {"name" = "word"; "type" = "string";};
+                ];
+                "required_resource_ids" = {"CompanionManager" = {"worker" = %true; "controller" = %false;};};
+                "sinks" = {
+                    "queue" = {
+                        "sink_class_name" = "NYT::NFlow::TSyncQueueSink";
+                        "input_stream_ids" = ["observed"];
+                        "parameters" = {"queue_path" = "//<to_be_overridden>";};
+                    };
+                };
+            };
+        };
+        "streams" = {
+            "words" = {"schema" = [{"name" = "word"; "type" = "string";}];};
+            "observed" = {
+                "schema" = [
+                    {"name" = "word"; "type" = "string";};
+                    {"name" = "stream_event_watermark"; "type" = "uint64";};
+                    {"name" = "stream_system_watermark"; "type" = "uint64";};
+                    {"name" = "group_event_watermark"; "type" = "uint64";};
+                    {"name" = "group_system_watermark"; "type" = "uint64";};
+                ];
+            };
+        };
+        "resources" = {
+            "CompanionManager" = {
+                "resource_class_name" = "NYT::NFlow::NCompanion::TCompanionManager";
+                "parameters" = {"transport" = "yt_rpc";};
+            };
+        };
+    };
+    "dynamic_spec" = {
+        "computations" = {
+            "probe" = {"parameters" = {"desired_partition_count" = 1;};};
+        };
+    };
+}

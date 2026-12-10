@@ -2,6 +2,8 @@
 
 #include <yt/yt/flow/library/cpp/companion/server/server.h>
 
+#include <yt/yt/flow/library/cpp/common/external_metrics_reporter.h>
+#include <yt/yt/flow/library/cpp/common/flow_view.h>
 #include <yt/yt/flow/library/cpp/common/key.h>
 #include <yt/yt/flow/library/cpp/common/process_function.h>
 #include <yt/yt/flow/library/cpp/common/process_function_graph.h>
@@ -17,6 +19,8 @@
 #include <yt/yt/flow/library/cpp/companion/client/companion_proxy.h>
 
 #include <yt/yt/flow/library/cpp/process_function/testing/entity_builders.h>
+
+#include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/core/actions/current_invoker.h>
 #include <yt/yt/core/actions/invoker.h>
@@ -278,16 +282,19 @@ public:
     {
         CurrentTimestamp = context->GetCurrentTimestamp();
         EpochUniqueSeqNo = context->GetEpochUniqueSeqNo();
+        WatermarkState = context->GetEpochWatermarkState();
     }
 
     static std::optional<TPartitionId> PartitionId;
     static std::optional<TSystemTimestamp> CurrentTimestamp;
     static std::optional<TUniqueSeqNo> EpochUniqueSeqNo;
+    static TWatermarkStatePtr WatermarkState;
 };
 
 std::optional<TPartitionId> TUnittestEpochProbeFunction::PartitionId;
 std::optional<TSystemTimestamp> TUnittestEpochProbeFunction::CurrentTimestamp;
 std::optional<TUniqueSeqNo> TUnittestEpochProbeFunction::EpochUniqueSeqNo;
+TWatermarkStatePtr TUnittestEpochProbeFunction::WatermarkState;
 
 class TUnittestClientConstructorFunction
     : public IProcessFunction
@@ -858,35 +865,96 @@ TEST_F(TProcessBatchTest, ContextConstructorRunsBeforeInit)
 
 TEST_F(TProcessBatchTest, PartitionAndEpochStateReachProcessFunction)
 {
+    class TMetricsReporter
+        : public IExternalPerformanceMetricsReporter
+    {
+    public:
+        void SetMemoryUsage(size_t /*memoryUsage*/) override
+        { }
+
+        void AddCpuTime(TDuration /*cpuTime*/) override
+        { }
+    };
+
     TUnittestEpochProbeFunction::PartitionId.reset();
     TUnittestEpochProbeFunction::CurrentTimestamp.reset();
     TUnittestEpochProbeFunction::EpochUniqueSeqNo.reset();
+    TUnittestEpochProbeFunction::WatermarkState.Reset();
 
-    auto partitionId = TPartitionId(TGuid::Create());
-    {
-        auto req = BuildRequest("NYT::NFlow::NCompanionServer::TUnittestEpochProbeFunction");
-        ToProto(req->mutable_job_info()->mutable_partition_id(), partitionId);
-        req->set_current_timestamp(1'000);
-        req->set_epoch_unique_seq_no(2'000);
-        AddMessage(req, 1, "m1");
-        auto rsp = req->Invoke().BlockingGet().ValueOrThrow();
-        ASSERT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
-    }
-    EXPECT_EQ(TUnittestEpochProbeFunction::PartitionId, partitionId);
+    auto config = New<NCompanion::TCompanionExecutionConfig>();
+    config->Transport = NCompanion::ECompanionTransport::YTRpc;
+    config->UnixDomainSocketPath = SocketPath_;
+    auto client = New<NCompanion::TCompanionClient>(
+        *config,
+        /*address*/ "",
+        /*timeout*/ TDuration::Seconds(5),
+        TExponentialBackoffOptions{},
+        CreateSyncStatusProfiler(),
+        NProfiling::TProfiler{});
+    auto reporter = New<TMetricsReporter>();
+
+    auto request = New<NCompanion::TCompanionProcessRequest>();
+    request->ComputationId = TComputationId("my_computation");
+    request->JobId = JobId_;
+    request->SendJobInfo = true;
+    request->ComputationSpec = NYTree::ConvertTo<TComputationSpecPtr>(NYson::TYsonString(BuildSpecYson(
+        "NYT::NFlow::NCompanionServer::TUnittestEpochProbeFunction",
+        "{}")));
+    request->DynamicComputationSpec = New<TDynamicComputationSpec>();
+    request->JobStreamSpecs = StreamSpecs_;
+    request->PartitionId = TPartitionId(TGuid::Create());
+    request->CurrentTimestamp = TSystemTimestamp(1'000);
+    request->EpochUniqueSeqNo = TUniqueSeqNo(2'000);
+
+    const TStreamId streamId("input");
+    // Groups and streams with the same name carry independent watermarks.
+    const TWatermarkAlignmentGroup group("input");
+    const TWatermarkAlignmentGroup unknownGroup("unknown");
+    request->Watermarks.push_back({
+        .StreamId = streamId,
+        .EventWatermark = TSystemTimestamp(100),
+        .SystemWatermark = TSystemTimestamp(200),
+    });
+    auto groupWatermarks = New<TWatermarks>();
+    groupWatermarks->EventWatermark = TSystemTimestamp(300);
+    groupWatermarks->SystemWatermark = TSystemTimestamp(400);
+    request->WatermarkState = New<TWatermarkState>();
+    request->WatermarkState->AlignmentGroups.emplace(group, std::move(groupWatermarks));
+
+    auto makeMessage = [&] (ui64 value, const std::string& messageId) {
+        return NTesting::MakeTestMessage(streamId, MakeKey(value), Schema_, [&] (TMessageBuilder& builder) {
+            builder.SetMessageId(TMessageId(messageId));
+            builder.Payload().Set(value, "key");
+        });
+    };
+    request->Messages = {makeMessage(1, "m1")};
+
+    ASSERT_EQ(client->DoProcessWithCompanionSync(request, reporter)->Status, ECompanionResponseStatus::Ok);
+    EXPECT_EQ(TUnittestEpochProbeFunction::PartitionId, request->PartitionId);
     EXPECT_EQ(TUnittestEpochProbeFunction::CurrentTimestamp, TSystemTimestamp(1'000));
     EXPECT_EQ(TUnittestEpochProbeFunction::EpochUniqueSeqNo, TUniqueSeqNo(2'000));
+    const auto& watermarkState = TUnittestEpochProbeFunction::WatermarkState;
+    ASSERT_TRUE(watermarkState);
+    EXPECT_EQ(watermarkState->GetEventWatermark(streamId), TSystemTimestamp(100));
+    EXPECT_EQ(watermarkState->GetSystemWatermark(streamId), TSystemTimestamp(200));
+    EXPECT_EQ(watermarkState->GetAlignmentEventWatermark(group), TSystemTimestamp(300));
+    EXPECT_EQ(watermarkState->GetAlignmentSystemWatermark(group), TSystemTimestamp(400));
+    EXPECT_EQ(watermarkState->GetAlignmentEventWatermark(unknownGroup), ZeroSystemTimestamp);
+    EXPECT_EQ(watermarkState->GetAlignmentSystemWatermark(unknownGroup), ZeroSystemTimestamp);
 
-    {
-        // The cached job takes the epoch state of every batch.
-        auto req = BuildRequest(std::nullopt);
-        req->set_current_timestamp(3'000);
-        req->set_epoch_unique_seq_no(4'000);
-        AddMessage(req, 2, "m2");
-        auto rsp = req->Invoke().BlockingGet().ValueOrThrow();
-        ASSERT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
-    }
+    // The cached job uses the new batch's snapshot even when it carries no groups.
+    request->SendJobInfo = false;
+    request->CurrentTimestamp = TSystemTimestamp(3'000);
+    request->EpochUniqueSeqNo = TUniqueSeqNo(4'000);
+    request->WatermarkState = New<TWatermarkState>();
+    request->Messages = {makeMessage(2, "m2")};
+
+    ASSERT_EQ(client->DoProcessWithCompanionSync(request, reporter)->Status, ECompanionResponseStatus::Ok);
     EXPECT_EQ(TUnittestEpochProbeFunction::CurrentTimestamp, TSystemTimestamp(3'000));
     EXPECT_EQ(TUnittestEpochProbeFunction::EpochUniqueSeqNo, TUniqueSeqNo(4'000));
+    ASSERT_TRUE(watermarkState);
+    EXPECT_EQ(watermarkState->GetAlignmentEventWatermark(group), ZeroSystemTimestamp);
+    EXPECT_EQ(watermarkState->GetAlignmentSystemWatermark(group), ZeroSystemTimestamp);
 }
 
 TEST_F(TProcessBatchTest, ClientDependencyIsRejected)

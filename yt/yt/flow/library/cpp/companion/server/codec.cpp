@@ -1,5 +1,7 @@
 #include "codec.h"
 
+#include <yt/yt/flow/library/cpp/common/flow_view.h>
+
 #include <yt/yt/flow/library/cpp/companion/client/state_codec.h>
 
 #include <yt/yt/core/yson/protobuf_helpers.h>
@@ -117,6 +119,13 @@ TBatchInput ParseProcessBatchRequest(
             .EventWatermark = TSystemTimestamp(protoWatermark.watermark()),
             .SystemWatermark = TSystemTimestamp(protoWatermark.system_watermark()),
         };
+    }
+
+    for (const auto& protoWatermark : request.alignment_group_watermarks()) {
+        auto watermarks = New<TWatermarks>();
+        watermarks->EventWatermark = TSystemTimestamp(protoWatermark.event_watermark());
+        watermarks->SystemWatermark = TSystemTimestamp(protoWatermark.system_watermark());
+        input.AlignmentGroupWatermarks[TWatermarkAlignmentGroup(protoWatermark.group_name())] = std::move(watermarks);
     }
 
     if (request.has_current_timestamp()) {
