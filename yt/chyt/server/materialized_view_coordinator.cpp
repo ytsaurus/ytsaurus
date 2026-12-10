@@ -91,6 +91,7 @@ void MountConsumerAndWait(
     TDuration timeout)
 {
     auto deadline = TInstant::Now() + timeout;
+
     if (GetConsumerTabletState(client, consumerPath) == NTabletClient::ETabletState::Mounted) {
         return;
     }
@@ -158,6 +159,7 @@ public:
     std::string LastError;
     bool QueueConsumerInitialized = false;
     int NextPartitionIndex = 0;
+
     std::optional<TInstant> NextRefreshTime;
     std::optional<TInstant> LastCompletedTimeslot;
 
@@ -228,7 +230,7 @@ DEFINE_REFCOUNTED_TYPE(TMaterializedViewProgress)
 
 NSecurityClient::TSerializableAccessControlList BuildCreatorAcl(
     const std::string& creator,
-    const EPermissionSet permissions)
+    EPermissionSet permissions)
 {
     NSecurityClient::TSerializableAccessControlList acl;
     acl.Entries.emplace_back(
@@ -516,6 +518,7 @@ TMaterializedViewProgressPtr TryPrepareNextProgress(
 {
     bool sourceChanged = initializeQueueConsumer ||
         HaveSourcePartitionsChanged(currentProgress, partitionInfos);
+
     if (!sourceChanged && currentProgress->LastError.empty() && !currentProgress->HasPendingRows()) {
         return nullptr;
     }
@@ -785,7 +788,8 @@ protected:
         if (skipOnConflict && targetLock.FindMatching(NCypressClient::EErrorCode::ConcurrentTransactionLockConflict)) {
             return {};
         }
-        auto targetObjectId = targetLock.ValueOrThrow().NodeId;
+        auto targetObjectId = targetLock
+            .ValueOrThrow().NodeId;
         ValidateTarget(targetObjectId);
 
         const auto& create = View_.CreateQuery->as<const DB::ASTCreateQuery&>();
@@ -809,7 +813,8 @@ protected:
                 return CreateRefreshQueryRequest(query, transactionId, settings)->Invoke();
             }))
             .Apply(BIND([failResponse] (const TQueryServiceProxy::TRspExecuteQueryPtr& response) {
-                FromProto<TError>(response->error()).ThrowOnError();
+                FromProto<TError>(response->error())
+                    .ThrowOnError();
                 THROW_ERROR_EXCEPTION_IF(failResponse, "Testing lost materialized view refresh query response");
             }));
     }
@@ -919,6 +924,7 @@ private:
             }
             return error;
         }
+
         return OnCommitted();
     }
 
@@ -1041,11 +1047,23 @@ private:
     TError OnCommitted() override
     {
         // The refresh query skips invalidation while its parent transaction is open.
-        Handler_->Host_->InvalidateCachedObjectAttributesGlobally(
-            {{View_.TargetPath, NHydra::NullRevision}},
-            EInvalidateCacheMode::Sync,
-            Handler_->Host_->GetConfig()->QuerySettings->Caching->InvalidateRequestTimeout);
+        InvalidateTargetAttributes();
         return PublishCommittedProgress();
+    }
+
+    void InvalidateTargetAttributes() const
+    {
+        try {
+            Handler_->Host_->InvalidateCachedObjectAttributesGlobally(
+                {{View_.TargetPath, NHydra::NullRevision}},
+                EInvalidateCacheMode::Sync,
+                Handler_->Host_->GetConfig()->QuerySettings->Caching->InvalidateRequestTimeout);
+        } catch (const std::exception& ex) {
+            YT_TLOG_WARNING("Failed to invalidate materialized view target attributes after refresh commit")
+                .With("View", View_.ObjectName)
+                .With("TargetPath", View_.TargetPath)
+                .With(TError(ex));
+        }
     }
 };
 
@@ -1300,7 +1318,8 @@ private:
             .ValueOrThrow();
         RefreshResults_.reserve(taskResults.size());
         for (auto& resultOrError : taskResults) {
-            auto& result = resultOrError.ValueOrThrow();
+            auto& result = resultOrError
+                .ValueOrThrow();
             if (!result.Result.IsOK()) {
                 YT_TLOG_WARNING("Materialized view partition refresh failed")
                     .With("View", View_.ObjectName)

@@ -107,6 +107,12 @@ class TestClickHouseDdl(ClickHouseTestBaseWithSharedClique):
                 )
             assert not exists(definition_path)
 
+            create("map_node", definition_path)
+            with raises_yt_error(message_pattern="already exists and has type"):
+                clique.make_query("CREATE TABLE IF NOT EXISTS " + definition, user="broker_ddl_manager")
+            assert get(definition_path + "/@type") == "map_node"
+            remove(definition_path)
+
             clique.make_query("CREATE TABLE " + definition, user="broker_ddl_manager")
             assert get(definition_path + "/@type") == "document"
             assert get(definition_path + "/@chyt_object_type") == "table"
@@ -394,13 +400,15 @@ class TestClickHouseBrokerRead(ClickHouseTestBase):
         (tmp_path / "events.proto").write_text(
             'syntax = "proto3"; message Event { uint64 score = 1; }',
         )
+        descriptor_default_score = 17
         descriptor_set = descriptor_pb2.FileDescriptorSet()
-        schema = descriptor_set.file.add(name="events.proto", syntax="proto3")
+        schema = descriptor_set.file.add(name="events.proto", syntax="proto2")
         schema.message_type.add(name="Event").field.add(
             name="score",
             number=1,
             label=descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL,
             type=descriptor_pb2.FieldDescriptorProto.TYPE_UINT64,
+            default_value=str(descriptor_default_score),
         )
         (tmp_path / "events.desc").write_bytes(descriptor_set.SerializeToString())
         event_class = message_factory.GetMessages(descriptor_set.file)["Event"]
@@ -412,7 +420,7 @@ class TestClickHouseBrokerRead(ClickHouseTestBase):
         ])
 
         with Clique(1, config_patch=config_patch) as clique:
-            for extension in ("proto", "desc"):
+            for extension, default_score in (("proto", 0), ("desc", descriptor_default_score)):
                 table = f"events_{extension}"
                 clique.make_query(
                     f"CREATE TABLE {table} (score UInt64) ENGINE = BrokerTopic(events) "
@@ -421,6 +429,6 @@ class TestClickHouseBrokerRead(ClickHouseTestBase):
                 )
                 assert clique.make_query(f"SELECT score, _offset FROM {table} ORDER BY _offset") == [
                     {"score": 42, "_offset": 0},
-                    {"score": 0, "_offset": 1},
-                    {"score": 0, "_offset": 2},
+                    {"score": default_score, "_offset": 1},
+                    {"score": default_score, "_offset": 2},
                 ]

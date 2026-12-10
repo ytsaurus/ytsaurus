@@ -153,6 +153,7 @@ IGranuleFilterPtr CreateGranuleMinMaxFilter(
     if (queryInfo.filter_actions_dag && !queryInfo.filter_actions_dag->getOutputs().empty()) {
         filterNodes.push_back(queryInfo.filter_actions_dag->getOutputs().front());
     }
+
     if (const auto& prewhereInfo = queryInfo.prewhere_info) {
         filterNodes.push_back(&prewhereInfo->prewhere_actions.findInOutputs(prewhereInfo->prewhere_column_name));
     }

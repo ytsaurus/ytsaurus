@@ -49,7 +49,7 @@ private:
 
     TReadPlanWithFilterPtr BuildReadPlan() const;
     DB::Pipe CreatePipe();
-    void ParallelizePipeIfNeeded(DB::Pipe& pipe) const;
+    void ParallelizePipeIfNeeded(DB::Pipe* pipe) const;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

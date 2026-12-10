@@ -61,6 +61,7 @@ public:
         if (!CanUseAutomaticPrewhere()) {
             return {};
         }
+
         return EstimateColumnSizes(*SubquerySpec_->ReadSchema);
     }
 
