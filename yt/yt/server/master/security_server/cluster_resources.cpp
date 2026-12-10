@@ -28,7 +28,6 @@ using namespace NYTree;
 using namespace NTabletServer;
 using namespace NChunkServer;
 
-using NChunkClient::MaxMediumCount;
 using NYT::FromProto;
 
 ////////////////////////////////////////////////////////////////////////////////
