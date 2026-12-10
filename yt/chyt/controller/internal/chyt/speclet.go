@@ -25,6 +25,9 @@ type Speclet struct {
 	RuntimeDataPath              *ypath.Path `yson:"runtime_data_path"`
 	RuntimeDataExpirationTimeout *uint64     `yson:"runtime_data_expiration_timeout"`
 
+	// Timezone defines the default ClickHouse server time zone.
+	Timezone *string `yson:"timezone"`
+
 	// QuerySettings defines default settings for queries.
 	QuerySettings map[string]any `yson:"query_settings"`
 
