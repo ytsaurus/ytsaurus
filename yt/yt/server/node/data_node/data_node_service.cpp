@@ -453,14 +453,14 @@ private:
 
         auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
         auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
 
         context->AnnotateRequest()
             .With("ChunkId", chunkId)
             .With("BlockCount", blockCount)
             .With("IgnoreMissingSession", ignoreMissingSession)
-            .With("IOConsumed", ioConsumed)
-            .With("IOFairShareWeight", ioFairShareWeight);
+            .With("IoConsumed", ioConsumed)
+            .With("IoFairShareWeight", ioFairShareWeight);
 
         ValidateOnline();
 
@@ -600,13 +600,13 @@ private:
     {
         auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
         auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
 
         context->AnnotateRequest()
             .With("SessionId", request->session_id())
             .With("CumulativeBlockSize", request->cumulative_block_size())
-            .With("IOConsumed", ioConsumed)
-            .With("IOFairShareWeight", ioFairShareWeight);
+            .With("IoConsumed", ioConsumed)
+            .With("IoFairShareWeight", ioFairShareWeight);
 
         const auto chunkId = FromProto<TSessionId>(request->session_id()).ChunkId;
         const auto cumulativeBlockSize = request->cumulative_block_size();
@@ -639,7 +639,7 @@ private:
         i64 cumulativeBlockSize = request->cumulative_block_size();
         auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
         auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
 
         ValidateOnline();
 
@@ -744,7 +744,7 @@ private:
         auto targetDescriptor = FromProto<TNodeDescriptor>(request->target_descriptor());
         auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
         auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
 
         context->AnnotateRequest()
             .With("ChunkId", chunkId)
@@ -1191,12 +1191,18 @@ private:
     }
 
     template <class TRequest>
+    static TGuid GetRequestIOConsumerId(const TRequest& request)
+    {
+        return YT_OPTIONAL_FROM_PROTO(request, io_consumer_id, TGuid).value_or(TGuid());
+    }
+
+    template <class TRequest>
     static std::optional<TIOFairShareState> GetRequestIOFairShareState(const TRequest& request)
     {
         return MakeIOFairShareState(
             YT_OPTIONAL_FROM_PROTO(request, io_consumed),
             YT_OPTIONAL_FROM_PROTO(request, io_fair_share_weight),
-            YT_OPTIONAL_FROM_PROTO(request, io_consumer_id, TGuid).value_or(TGuid()));
+            GetRequestIOConsumerId(request));
     }
 
     template <class TContext, class TRequest>
@@ -1413,7 +1419,9 @@ private:
 
     DECLARE_RPC_SERVICE_METHOD(NChunkClient::NProto, GetBlockSet)
     {
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
+        auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
         auto chunkId = FromProto<TChunkId>(request->chunk_id());
         auto blockIndexes = FromProto<std::vector<int>>(request->block_indexes());
         auto workloadDescriptor = GetRequestWorkloadDescriptor(context);
@@ -1430,8 +1438,8 @@ private:
             .With("FetchFromCache", fetchFromCache)
             .With("FetchFromDisk", fetchFromDisk)
             .With("Workload", workloadDescriptor)
-            .With("IoConsumed", YT_OPTIONAL_FROM_PROTO(*request, io_consumed))
-            .With("IoFairShareWeight", YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight));
+            .With("IoConsumed", ioConsumed)
+            .With("IoFairShareWeight", ioFairShareWeight);
 
         ValidateOnline();
 
@@ -1568,7 +1576,9 @@ private:
 
     DECLARE_RPC_SERVICE_METHOD(NChunkClient::NProto, GetBlockRange)
     {
-        auto fairShareState = GetRequestIOFairShareState(*request);
+        auto ioConsumed = YT_OPTIONAL_FROM_PROTO(*request, io_consumed);
+        auto ioFairShareWeight = YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight);
+        auto fairShareState = MakeIOFairShareState(ioConsumed, ioFairShareWeight, GetRequestIOConsumerId(*request));
         auto chunkId = FromProto<TChunkId>(request->chunk_id());
         auto workloadDescriptor = GetRequestWorkloadDescriptor(context);
         int firstBlockIndex = request->first_block_index();
@@ -1580,8 +1590,8 @@ private:
             .With("Blocks", FormatBlockIndexRange(firstBlockIndex, firstBlockIndex + blockCount - 1))
             .With("PopulateCache", populateCache)
             .With("Workload", workloadDescriptor)
-            .With("IoConsumed", YT_OPTIONAL_FROM_PROTO(*request, io_consumed))
-            .With("IoFairShareWeight", YT_OPTIONAL_FROM_PROTO(*request, io_fair_share_weight));
+            .With("IoConsumed", ioConsumed)
+            .With("IoFairShareWeight", ioFairShareWeight);
 
         ValidateOnline();
 

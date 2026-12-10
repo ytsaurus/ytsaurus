@@ -3671,8 +3671,9 @@ INSTANTIATE_TEST_SUITE_P(
 TEST_P(TWriteTest, DuplicateWrite)
 {
     auto testCase = GetParam();
-    TRandomGenerator generator(42);
-    std::mt19937 shuffleGenerator(42);
+    constexpr int RandomSeed = 42;
+    TRandomGenerator generator(RandomSeed);
+    std::mt19937 shuffleGenerator(RandomSeed);
 
     TSessionId sessionId(MakeRandomId(EObjectType::Chunk, TCellTag(0xf003)), GenericMediumIndex);
     int blockCount = testCase.BlockCount;
