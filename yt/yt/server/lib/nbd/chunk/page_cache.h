@@ -10,6 +10,8 @@
 #include <yt/yt/core/actions/future.h>
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
+#include <yt/yt/core/misc/public.h>
+
 #include <library/cpp/yt/memory/ref.h>
 #include <library/cpp/yt/logging/logger.h>
 
@@ -40,6 +42,7 @@ public:
         TPageCacheConfigPtr config,
         IChunkHandlerPtr chunkHandler,
         IInvokerPtr invoker,
+        IMemoryUsageTrackerPtr memoryUsageTracker,
         NLogging::TLogger logger);
 
     ~TPageCache();
@@ -102,6 +105,7 @@ private:
     //! Serialized invoker for dirty-data writeback and FUA write tasks. Preserves
     //! order so these writes do not overlap and dirty-page snapshots are consistent.
     const IInvokerPtr SerializedInvoker_;
+    const IMemoryUsageTrackerPtr MemoryUsageTracker_;
     const i64 PageSize_;
     //! Maximum number of pages in the cache.
     const i64 MaxPages_;
@@ -139,6 +143,8 @@ private:
     //! Protected by Lock_. Concurrent triggers join this future instead of queuing
     //! duplicate work on SerializedInvoker_. Explicit Flush() is intentionally separate.
     std::optional<TFuture<void>> InflightWriteback_;
+
+    TSharedMutableRef AllocateBuffer(i64 size) const;
 
     //! Start periodic background writeback of dirty pages.
     void Start();

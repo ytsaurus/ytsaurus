@@ -37,6 +37,7 @@ public:
         IInvokerPtr invoker,
         IChannelPtr channel,
         TSessionId sessionId,
+        IMemoryUsageTrackerPtr pageCacheMemoryTracker,
         TLogger logger)
         : ExportId_(std::move(exportId))
         , Config_(std::move(config))
@@ -50,6 +51,7 @@ public:
             Invoker_,
             std::move(channel),
             sessionId,
+            std::move(pageCacheMemoryTracker),
             Logger))
     {
         TNbdProfilerCounters::Get()->GetCounter(
@@ -528,6 +530,7 @@ private:
         IInvokerPtr invoker,
         IChannelPtr channel,
         TSessionId sessionId,
+        IMemoryUsageTrackerPtr pageCacheMemoryTracker,
         const TLogger& logger)
     {
         auto chunkHandler = CreateChunkHandler(
@@ -542,6 +545,7 @@ private:
                 config->PageCache,
                 std::move(chunkHandler),
                 invoker,
+                std::move(pageCacheMemoryTracker),
                 logger);
         }
         return chunkHandler;
@@ -597,6 +601,7 @@ IBlockDevicePtr CreateChunkBlockDevice(
     IInvokerPtr invoker,
     IChannelPtr channel,
     TSessionId sessionId,
+    IMemoryUsageTrackerPtr pageCacheMemoryTracker,
     TLogger logger)
 {
     return New<TChunkBlockDevice>(
@@ -607,6 +612,7 @@ IBlockDevicePtr CreateChunkBlockDevice(
         std::move(invoker),
         std::move(channel),
         sessionId,
+        std::move(pageCacheMemoryTracker),
         std::move(logger));
 }
 
