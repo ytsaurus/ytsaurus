@@ -273,6 +273,7 @@ DEFINE_ENUM(EMasterReign,
     ((ValidateDesiredTabletCountBeforeSet_27_1)                     (3412))  // alexelexa
     ((XorAndEvenOddErasureCodecs)                                   (3413))  // babenko
     ((DistributeOriginatorChunkSizes)                               (3414))  // dave11ar
+    ((IncreaseMaxMediumCount)                                       (3415))  // aleksandra-zh
 );
 
 static_assert(TEnumTraits<EMasterReign>::IsMonotonic, "Master reign enum is not monotonic");

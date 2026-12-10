@@ -120,8 +120,8 @@ public:
     {
         // Entries are stored sorted by medium index, changing the index would
         // break internal invariants.
-        DEFINE_BYVAL_RO_PROPERTY(ui8, MediumIndex);
-        static_assert(MaxMediumCount <= std::numeric_limits<decltype(MediumIndex_)>::max());
+        DEFINE_BYVAL_RO_PROPERTY(ui16, MediumIndex);
+        static_assert(MediumIndexFitsInto<decltype(MediumIndex_)>());
 
         DEFINE_BYREF_RW_PROPERTY(TReplicationPolicy, Policy);
 
@@ -250,7 +250,7 @@ private:
     PHOENIX_DECLARE_TYPE(TChunkReplication, 0xc3f4ea9f);
 };
 
-static_assert(sizeof(TChunkReplication) == 16, "TChunkReplication's size is wrong");
+static_assert(sizeof(TChunkReplication) == 24, "TChunkReplication's size is wrong");
 
 bool operator==(const TChunkReplication& lhs, const TChunkReplication& rhs);
 

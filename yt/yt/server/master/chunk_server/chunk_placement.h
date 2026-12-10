@@ -15,7 +15,6 @@
 
 #include <yt/yt/core/misc/fenwick_tree.h>
 
-#include <array>
 #include <optional>
 
 namespace NYT::NChunkServer {
@@ -225,7 +224,7 @@ private:
     THashSet<const NNodeTrackerServer::TDataCenter*> BannedStorageDataCenters_;
     THashSet<const NNodeTrackerServer::TDataCenter*> TemporarilyUnavailableStorageDataCenters_;
     THashSet<const NNodeTrackerServer::TDataCenter*> FaultyStorageDataCenters_;
-    std::array<THashSet<const NNodeTrackerServer::TDataCenter*>, NChunkClient::MaxMediumCount> PerMediumAliveStorageDataCenters_;
+    TMediumMap<THashSet<const NNodeTrackerServer::TDataCenter*>> PerMediumAliveStorageDataCenters_;
     std::vector<TError> DataCenterSetErrors_;
     std::vector<TError> DataCenterFaultErrors_;
 
@@ -281,6 +280,7 @@ private:
         bool enableHostAwareness);
     bool IsValidWriteTargetCore(TNode* node, const TDomesticMedium* medium);
 
+    int GetAliveStorageDataCenterCount(int mediumIndex) const;
     const THashSet<std::string>& GetStorageDataCenterNames(int mediumIndex) const;
     const THashSet<std::string>& GetBannedStorageDataCenterNames(int mediumIndex) const;
     THashSet<std::string> GetAllStorageDataCenterNames() const;
