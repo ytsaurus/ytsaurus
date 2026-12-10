@@ -125,6 +125,8 @@ struct TCompanionProcessRequest
     //! never written back.
     THashMap<TStateName, TStateHolder<TSharedRef>> JoinedExternalStates;
     std::vector<TStreamWatermark> Watermarks;
+    //! The epoch snapshot used to serialize alignment group watermarks.
+    TWatermarkStatePtr WatermarkState;
     // Flag indicating that companion client should send JobInfo along with request.
     bool SendJobInfo{};
     TComputationSpecPtr ComputationSpec;

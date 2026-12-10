@@ -339,7 +339,8 @@ TIntrusivePtr<TRequestType> TCompanionComputationBaseAdapter<TBase>::CreateCompa
     request->JobStreamSpecs = this->GetContext()->StreamSpecStorage->GetStreamSpecs();
     request->PartitionId = this->GetPartitionId();
     // The same epoch state the in-process host exposes through its runtime context.
-    request->CurrentTimestamp = this->GetWatermarkState()->GetCurrentTimestamp();
+    request->WatermarkState = this->GetWatermarkState();
+    request->CurrentTimestamp = request->WatermarkState->GetCurrentTimestamp();
     request->EpochUniqueSeqNo = this->GetEpochUniqueSeqNo();
     if (companionResources != PublishedCompanionResourceReferences_)
     {
