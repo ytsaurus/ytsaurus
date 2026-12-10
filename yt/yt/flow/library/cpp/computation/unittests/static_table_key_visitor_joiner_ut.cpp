@@ -20,6 +20,7 @@
 #include <yt/yt/client/chunk_client/read_limit.h>
 
 #include <yt/yt/client/table_client/comparator.h>
+#include <yt/yt/client/table_client/config.h>
 #include <yt/yt/client/table_client/key_bound.h>
 #include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/row_batch.h>
@@ -610,6 +611,8 @@ protected:
     TExternalStateTimestampSpecPtr Timestamp_;
     int LeadingEmptyBatches_ = 0;
     std::vector<TKey> ReaderOpens_;
+    TTableReaderConfigPtr DynamicTableReaderConfig_;
+    std::vector<TTableReaderConfigPtr> ReaderConfigs_;
 
     void AddSourceRow(ui64 hash, TStringBuf key, i64 a, TStringBuf b)
     {
@@ -644,6 +647,7 @@ protected:
         EXPECT_CALL(*Mock_, CreateTableReader(_, _))
             .WillRepeatedly([this] (const NYPath::TRichYPath& path, const NApi::TTableReaderOptions& options) {
                 EXPECT_TRUE(options.EnableRowIndex);
+                ReaderConfigs_.push_back(options.Config);
                 auto lower = MinKey();
                 auto ranges = path.GetNewRanges(
                     TComparator(std::vector<ESortOrder>{ESortOrder::Ascending, ESortOrder::Ascending}));
@@ -693,9 +697,28 @@ protected:
         spec->Timestamp = Timestamp_;
         context->ExternalStateJoinerSpec = std::move(spec);
 
+        return New<TStaticTableKeyVisitorJoiner>(std::move(context), MakeDynamicContext());
+    }
+
+    TDynamicExternalStateJoinerContextPtr MakeDynamicContext() const
+    {
         auto dynamicContext = New<TDynamicExternalStateJoinerContext>();
         dynamicContext->DynamicExternalStateJoinerSpec = New<TDynamicExternalStateJoinerSpec>();
-        return New<TStaticTableKeyVisitorJoiner>(std::move(context), std::move(dynamicContext));
+        if (DynamicTableReaderConfig_) {
+            auto parameters = New<TDynamicStaticTableKeyVisitorJoinerSpec>();
+            parameters->TableReaderConfig = DynamicTableReaderConfig_;
+            dynamicContext->DynamicExternalStateJoinerSpec->Parameters = ConvertToNode(parameters)->AsMap();
+        }
+        return dynamicContext;
+    }
+
+    static TTableReaderConfigPtr MakeTableReaderConfig(i64 maxBufferSize, i64 windowSize)
+    {
+        auto config = New<TTableReaderConfig>();
+        config->MaxBufferSize = maxBufferSize;
+        config->WindowSize = windowSize;
+        config->GroupSize = windowSize;
+        return config;
     }
 
     static IExternalStateJoiner::TFilter MakeFilter(std::optional<TKey> lower, std::optional<TKey> upper)
@@ -890,6 +913,95 @@ TEST_F(TStaticTableJoinerCursorTest, ExhaustionCoversRangeAndServesBeyondWithout
     EXPECT_TRUE(joiner->GetState(MakeKey(ui64(7), "k7"))->IsEmpty());
     EXPECT_NE(joiner->GetState(MakeKey(ui64(11), "k11")), nullptr);
     EXPECT_TRUE(joiner->GetState(MakeKey(ui64(11), "k11"))->IsEmpty());
+}
+
+TEST_F(TStaticTableJoinerCursorTest, ReaderGetsNoConfigByDefault)
+{
+    AddSourceRow(1, "one", 1, "p");
+    auto joiner = MakeCursorJoiner();
+    WaitFor(joiner->List(MakeFilter({}, {}), 10, std::nullopt))
+        .ThrowOnError();
+    ASSERT_EQ(std::ssize(ReaderConfigs_), 1);
+    EXPECT_EQ(ReaderConfigs_[0], nullptr);
+}
+
+TEST_F(TStaticTableJoinerCursorTest, ReaderGetsDynamicTableReaderConfig)
+{
+    AddSourceRow(1, "one", 1, "p");
+    DynamicTableReaderConfig_ = MakeTableReaderConfig(8_MB, 2_MB);
+    auto joiner = MakeCursorJoiner();
+    WaitFor(joiner->List(MakeFilter({}, {}), 10, std::nullopt))
+        .ThrowOnError();
+    ASSERT_EQ(std::ssize(ReaderConfigs_), 1);
+    ASSERT_NE(ReaderConfigs_[0], nullptr);
+    EXPECT_EQ(ReaderConfigs_[0]->MaxBufferSize, 8_MB);
+    EXPECT_EQ(ReaderConfigs_[0]->WindowSize, 2_MB);
+}
+
+TEST_F(TStaticTableJoinerCursorTest, ChangedTableReaderConfigReopensAtCursor)
+{
+    for (int index = 1; index <= 10; ++index) {
+        AddSourceRow(static_cast<ui64>(index), Format("k%v", index), index, "p");
+    }
+    auto joiner = MakeCursorJoiner();
+    auto first = WaitFor(joiner->List(MakeFilter({}, MakeKey(3u, "")), 100, std::nullopt))
+        .ValueOrThrow();
+    EXPECT_EQ(std::ssize(first.Keys), 2);
+
+    DynamicTableReaderConfig_ = MakeTableReaderConfig(8_MB, 2_MB);
+    joiner->Reconfigure(MakeDynamicContext());
+
+    auto second = WaitFor(joiner->List(MakeFilter(MakeKey(3u, ""), MakeKey(6u, "")), 100, std::nullopt))
+        .ValueOrThrow();
+    EXPECT_EQ(std::ssize(second.Keys), 3);
+    ASSERT_EQ(std::ssize(ReaderOpens_), 2);
+    EXPECT_EQ(ReaderOpens_[1], MakeKey(3u, ""));
+    ASSERT_EQ(std::ssize(ReaderConfigs_), 2);
+    EXPECT_EQ(ReaderConfigs_[0], nullptr);
+    ASSERT_NE(ReaderConfigs_[1], nullptr);
+    EXPECT_EQ(ReaderConfigs_[1]->MaxBufferSize, 8_MB);
+
+    WaitFor(joiner->PreloadKeyStates({MakeKey(ui64(5), "k5")}))
+        .ThrowOnError();
+    EXPECT_FALSE(joiner->GetState(MakeKey(ui64(5), "k5"))->IsEmpty());
+
+    // Replacing one config with another reopens at the cursor with the new one.
+    DynamicTableReaderConfig_ = MakeTableReaderConfig(4_MB, 1_MB);
+    joiner->Reconfigure(MakeDynamicContext());
+    auto third = WaitFor(joiner->List(MakeFilter(MakeKey(6u, ""), MakeKey(8u, "")), 100, std::nullopt))
+        .ValueOrThrow();
+    EXPECT_EQ(std::ssize(third.Keys), 2);
+    ASSERT_EQ(std::ssize(ReaderOpens_), 3);
+    EXPECT_EQ(ReaderOpens_[2], MakeKey(6u, ""));
+    ASSERT_EQ(std::ssize(ReaderConfigs_), 3);
+    ASSERT_NE(ReaderConfigs_[2], nullptr);
+    EXPECT_EQ(ReaderConfigs_[2]->MaxBufferSize, 4_MB);
+
+    // Dropping the config reopens with the default reader config.
+    DynamicTableReaderConfig_.Reset();
+    joiner->Reconfigure(MakeDynamicContext());
+    WaitFor(joiner->List(MakeFilter(MakeKey(8u, ""), {}), 100, std::nullopt))
+        .ThrowOnError();
+    ASSERT_EQ(std::ssize(ReaderConfigs_), 4);
+    EXPECT_EQ(ReaderConfigs_[3], nullptr);
+}
+
+TEST_F(TStaticTableJoinerCursorTest, EqualTableReaderConfigKeepsReader)
+{
+    for (int index = 1; index <= 10; ++index) {
+        AddSourceRow(static_cast<ui64>(index), Format("k%v", index), index, "p");
+    }
+    DynamicTableReaderConfig_ = MakeTableReaderConfig(8_MB, 2_MB);
+    auto joiner = MakeCursorJoiner();
+    WaitFor(joiner->List(MakeFilter({}, MakeKey(3u, "")), 100, std::nullopt))
+        .ThrowOnError();
+
+    // A reconfigure re-parses the spec into a new but equal config object.
+    joiner->Reconfigure(MakeDynamicContext());
+    auto second = WaitFor(joiner->List(MakeFilter(MakeKey(3u, ""), MakeKey(6u, "")), 100, std::nullopt))
+        .ValueOrThrow();
+    EXPECT_EQ(std::ssize(second.Keys), 3);
+    EXPECT_EQ(std::ssize(ReaderOpens_), 1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

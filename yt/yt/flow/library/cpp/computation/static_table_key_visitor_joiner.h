@@ -62,6 +62,10 @@ struct TDynamicStaticTableKeyVisitorJoinerSpec
     //! not attempted: every #List resolves immediately per ``unavailable_source_policy``; the
     //! first #List past the mark probes the source again.
     TDuration UnavailableSourceBackoff;
+    //! Table reader config sent with every source read. Unset fields, or an unset config, take
+    //! the library defaults. A changed value (compared by content) reopens the forward reader at
+    //! the cursor on the next #List.
+    NTableClient::TTableReaderConfigPtr TableReaderConfig;
 
     REGISTER_YSON_STRUCT(TDynamicStaticTableKeyVisitorJoinerSpec);
 
@@ -177,6 +181,8 @@ private:
 
     std::optional<TSchemaBundle> SchemaBundle_;
     NApi::ITableReaderPtr Reader_;
+    //! The ``table_reader_config`` #Reader_ was opened with.
+    NTableClient::TTableReaderConfigPtr ReaderConfig_;
     bool ReaderExhausted_ = false;
     std::optional<i64> NextRowIndex_;
     std::deque<TBufferedRow> Overshoot_;
@@ -194,7 +200,11 @@ private:
     //! key, and derives the cached layout.
     TSchemaBundle FetchSchemaBundle();
     //! Opens a forward reader at the requested lower bound.
-    NApi::ITableReaderPtr OpenForwardReader(const TKey& lower, std::optional<i64> rowIndex, const TSchemaBundle& bundle);
+    NApi::ITableReaderPtr OpenForwardReader(
+        const TKey& lower,
+        std::optional<i64> rowIndex,
+        const TSchemaBundle& bundle,
+        const NTableClient::TTableReaderConfigPtr& config);
     //! Decodes a row, placing each value by its name-table column name.
     static TBufferedRow DecodeRow(
         NTableClient::TUnversionedRow row,
