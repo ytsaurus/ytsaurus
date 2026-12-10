@@ -1214,7 +1214,8 @@ extend google.protobuf.FieldOptions
     // Single-field form of |raw_protobuf|: the storage column is not visible in the client proto.
     optional bool protobuf_storage = 31066;
 
-    // Expose a bytes (or repeated bytes) alias of a protobuf_storage field.
+    // Expose a bytes (or repeated bytes) alias of a protobuf_storage field; each alias element
+    // is one serialized message. The alias may have any name: it always uses the owner's column.
     // The alias shares its owner's storage and uses the owner's write mode.
     optional TProtobufStorageRawAliasOptions protobuf_storage_raw_alias = 31067;
 
