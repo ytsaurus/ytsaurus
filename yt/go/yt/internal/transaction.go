@@ -223,10 +223,8 @@ func (t *TxInterceptor) ReadTable(
 	path ypath.YPath,
 	options *yt.ReadTableOptions,
 ) (r yt.TableReader, err error) {
-	if options != nil && options.Smart != nil && *options.Smart && !options.Unordered {
-		opts := *options
-		opts.Smart = nil
-		return smartreader.NewReader(ctx, t, false, t.log, path, &opts)
+	if smartreader.Enabled(options) {
+		return smartreader.NewReader(ctx, t, false, t.log, path, options)
 	} else {
 		return t.Encoder.ReadTable(ctx, path, options)
 	}

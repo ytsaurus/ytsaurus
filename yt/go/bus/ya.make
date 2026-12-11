@@ -7,6 +7,7 @@ DEPENDS(yt/yt/core/rpc/unittests/bin)
 SRCS(
     bus.go
     client.go
+    response_stream.go
     send_options.go
     server.go
 )

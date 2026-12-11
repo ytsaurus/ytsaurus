@@ -15,10 +15,12 @@ import (
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/library/go/ptr"
 	"go.ytsaurus.tech/yt/go/schema"
+	"go.ytsaurus.tech/yt/go/skiff"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/internal/httpclient"
+	"go.ytsaurus.tech/yt/go/yterrors"
 	"go.ytsaurus.tech/yt/go/yttest"
 )
 
@@ -714,6 +716,139 @@ func TestReadTableRawResume(t *testing.T) {
 				require.Equal(t, tc.firstRow+1, lowerRowIndex(t, rt.readParams[1]))
 			})
 		}
+	}
+}
+
+func TestReadTable(t *testing.T) {
+	suite := NewSuite(t)
+
+	suite.RunClientTests(t, []ClientTest{
+		{Name: "ReadTable", Test: suite.TestReadTable},
+		{Name: "ReadTableUnsupportedOptions", Test: suite.TestReadTableUnsupportedOptions, SkipHTTP: true},
+	})
+}
+
+func (s *Suite) TestReadTable(ctx context.Context, t *testing.T, yc yt.Client) {
+	// The table is larger than the window of a response stream in the rpc client.
+	rows := make([]testRow, 12000)
+	for i := range rows {
+		rows[i] = testRow{Key: fmt.Sprintf("%09d", i), Value: strings.Repeat("v", 2048)}
+	}
+	path := s.TmpPath()
+	require.NoError(t, s.UploadSlice(path, rows))
+
+	rowRange := &ypath.Rich{Path: path, Ranges: []ypath.Range{ypath.Interval(ypath.RowIndex(100), ypath.RowIndex(110))}}
+	smart := &yt.ReadTableOptions{Smart: ptr.Bool(true)}
+	smartSkiff := &yt.ReadTableOptions{Smart: ptr.Bool(true), Format: skiff.MustInferFormat(&testRow{})}
+
+	tx, err := yc.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Abort() }()
+
+	txTable := s.TmpPath()
+	_, err = tx.CreateNode(ctx, txTable, yt.NodeTable, nil)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name     string
+		client   yt.TableClient
+		path     ypath.YPath
+		options  *yt.ReadTableOptions
+		expected []testRow
+	}{
+		{name: "Table", client: yc, path: path, expected: rows},
+		{name: "Range", client: yc, path: rowRange, expected: rows[100:110]},
+		{name: "Smart", client: yc, path: rowRange, options: smart, expected: rows[100:110]},
+		{name: "SmartSkiff", client: yc, path: rowRange, options: smartSkiff, expected: rows[100:110]},
+		{name: "Tx", client: tx, path: txTable},
+		{name: "SmartTx", client: tx, path: rowRange, options: smart, expected: rows[100:110]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := tc.client.ReadTable(ctx, tc.path, tc.options)
+			require.NoError(t, err)
+			defer func() { _ = r.Close() }()
+
+			var rowCount int
+			for r.Next() {
+				var row testRow
+				require.NoError(t, r.Scan(&row))
+				require.Less(t, rowCount, len(tc.expected))
+				require.Equal(t, tc.expected[rowCount], row)
+				rowCount++
+			}
+			require.NoError(t, r.Err())
+			require.Len(t, tc.expected, rowCount)
+		})
+	}
+
+	t.Run("StartRowIndexOnly", func(t *testing.T) {
+		r, err := yc.ReadTable(ctx, rowRange, &yt.ReadTableOptions{StartRowIndexOnly: ptr.Bool(true)})
+		require.NoError(t, err)
+		defer func() { _ = r.Close() }()
+
+		startRowIndex, ok := yt.StartRowIndex(r)
+		require.True(t, ok)
+		require.Equal(t, int64(100), startRowIndex)
+
+		require.False(t, r.Next())
+		require.NoError(t, r.Err())
+	})
+
+	t.Run("ControlAttributes", func(t *testing.T) {
+		controlAttributes := map[string]any{
+			"enable_row_index":     true,
+			"enable_key_switch":    false,
+			"enable_any_unpacking": true,
+		}
+		r, err := yc.ReadTable(ctx, rowRange, &yt.ReadTableOptions{ControlAttributes: controlAttributes})
+		require.NoError(t, err)
+		defer func() { _ = r.Close() }()
+
+		require.True(t, r.Next())
+		var control yson.ValueWithAttrs
+		require.NoError(t, r.Scan(&control))
+		require.Equal(t, map[string]any{"row_index": int64(100)}, control.Attrs)
+
+		var readRows []testRow
+		for r.Next() {
+			var row testRow
+			require.NoError(t, r.Scan(&row))
+			readRows = append(readRows, row)
+		}
+		require.NoError(t, r.Err())
+		require.Equal(t, rows[100:110], readRows)
+	})
+
+	t.Run("Close", func(t *testing.T) {
+		r, err := yc.ReadTable(ctx, path, nil)
+		require.NoError(t, err)
+
+		rowCount, ok := yt.ApproximateRowCount(r)
+		require.True(t, ok)
+		require.Equal(t, int64(len(rows)), rowCount)
+
+		require.True(t, r.Next())
+		require.NoError(t, r.Close())
+	})
+
+	t.Run("TableOutsideTx", func(t *testing.T) {
+		_, err := yc.ReadTable(ctx, txTable, nil)
+		require.True(t, yterrors.ContainsResolveError(err), err)
+	})
+}
+
+func (s *Suite) TestReadTableUnsupportedOptions(ctx context.Context, t *testing.T, yc yt.Client) {
+	path := s.TmpPath()
+	_, err := yc.CreateNode(ctx, path, yt.NodeTable, nil)
+	require.NoError(t, err)
+
+	for _, smart := range []*bool{nil, ptr.Bool(true)} {
+		_, err = yc.ReadTable(ctx, path, &yt.ReadTableOptions{Smart: smart, Format: "dsv"})
+		require.Error(t, err)
+
+		controlAttributes := map[string]any{"enable_key_switch": true}
+		_, err = yc.ReadTable(ctx, path, &yt.ReadTableOptions{Smart: smart, ControlAttributes: controlAttributes})
+		require.Error(t, err)
 	}
 }
 

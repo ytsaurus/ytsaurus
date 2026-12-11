@@ -46,6 +46,7 @@ type Encoder struct {
 
 	Invoke            CallInvoker
 	InvokeInTx        CallInvoker
+	InvokeStream      CallInvoker
 	InvokeReadRow     ReadRowInvoker
 	InvokeMultiLookup MultiLookupInvoker
 }
@@ -538,14 +539,6 @@ func (e *Encoder) WriteTable(
 	path ypath.YPath,
 	opts *yt.WriteTableOptions,
 ) (w yt.TableWriter, err error) {
-	return nil, xerrors.New("implement me")
-}
-
-func (e *Encoder) ReadTable(
-	ctx context.Context,
-	path ypath.YPath,
-	opts *yt.ReadTableOptions,
-) (r yt.TableReader, err error) {
 	return nil, xerrors.New("implement me")
 }
 

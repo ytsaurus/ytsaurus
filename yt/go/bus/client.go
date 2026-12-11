@@ -30,6 +30,15 @@ const (
 	// effectiveTimeout is a request timeout used when user has
 	// neither set context deadline nor specified request timeout.
 	effectiveTimeout = time.Hour * 24
+
+	// streamingWindowSize is how many bytes of a response stream the server may send ahead of the client feedback.
+	streamingWindowSize = 16 * 1024 * 1024
+
+	// defaultTotalStreamingTimeout limits a streaming request whose context has no deadline.
+	defaultTotalStreamingTimeout = time.Minute * 15
+
+	// heavyReadStallTimeout is how long either side of a response stream waits for the other one.
+	heavyReadStallTimeout = defaultTotalStreamingTimeout
 )
 
 // featureIDFormatter is a function that converts feature id to string.
@@ -50,6 +59,7 @@ type clientReq struct {
 
 	reqAttachments [][]byte
 	rspAttachments [][]byte
+	stream         *ResponseStream
 
 	acknowledgementTimeout *time.Duration
 	acked                  atomic.Bool
@@ -61,6 +71,9 @@ type msgType uint32
 
 const (
 	maxInFlightRequests = 1000
+
+	// streamingQueueSize is how many acknowledgements and how many stream feedbacks may wait for the sender.
+	streamingQueueSize = 128
 
 	msgRequest        msgType = 0x69637072
 	msgCancel         msgType = 0x63637072
@@ -121,6 +134,8 @@ type ClientConn struct {
 	reqs map[guid.GUID]*clientReq
 
 	sendQueue, cancelQueue chan *clientReq
+	ackQueue               chan guid.GUID
+	feedbackQueue          chan *rpc.TStreamingFeedbackHeader
 
 	// mu guards the following maps.
 	mu sync.Mutex
@@ -152,6 +167,9 @@ func NewClient(ctx context.Context, address string, opts ...ClientOption) *Clien
 		sendQueue:   make(chan *clientReq, maxInFlightRequests),
 		cancelQueue: make(chan *clientReq, maxInFlightRequests),
 		stop:        make(chan struct{}),
+
+		ackQueue:      make(chan guid.GUID, streamingQueueSize),
+		feedbackQueue: make(chan *rpc.TStreamingFeedbackHeader, streamingQueueSize),
 
 		featureIDFormatter: defaultFeatureIDFormatter,
 
@@ -290,10 +308,51 @@ func (c *ClientConn) runSender() {
 				return
 			}
 
+			if req.stream != nil {
+				// The server starts the response stream only after the request stream ends.
+				err := c.sendStreamMsg(msgStreamPayload, &rpc.TStreamingPayloadHeader{
+					RequestId:      req.reqHeader.RequestId,
+					Service:        req.reqHeader.Service,
+					Method:         req.reqHeader.Method,
+					RealmId:        req.reqHeader.RealmId,
+					SequenceNumber: ptr.Int32(0),
+				}, nil)
+				if err != nil {
+					c.fail(err)
+					return
+				}
+			}
+
+		case packetID := <-c.ackQueue:
+			if err := c.bus.sendAck(packetID); err != nil {
+				c.fail(err)
+				return
+			}
+
+		case feedback := <-c.feedbackQueue:
+			if err := c.sendStreamMsg(msgStreamFeedback, feedback); err != nil {
+				c.fail(err)
+				return
+			}
+
 		case <-c.stop:
 			return
 		}
 	}
+}
+
+func (c *ClientConn) sendStreamMsg(typ msgType, header proto.Message, attachments ...[]byte) error {
+	protoHeader, err := proto.Marshal(header)
+	if err != nil {
+		return err
+	}
+
+	msg := make([][]byte, 1, 1+len(attachments))
+	msg[0] = make([]byte, 4, 4+len(protoHeader))
+	binary.LittleEndian.PutUint32(msg[0], uint32(typ))
+	msg[0] = append(msg[0], protoHeader...)
+
+	return c.bus.Send(guid.New(), append(msg, attachments...), &busSendOptions{})
 }
 
 func (c *ClientConn) dial(ctx context.Context) {
@@ -388,7 +447,13 @@ func (c *ClientConn) handleMsg(msg [][]byte) error {
 		return fmt.Errorf("bus: message type is missing")
 	}
 
-	if typ := msgType(binary.LittleEndian.Uint32(msg[0][:4])); typ != msgResponse {
+	switch typ := msgType(binary.LittleEndian.Uint32(msg[0][:4])); typ {
+	case msgResponse:
+	case msgStreamPayload:
+		return c.handleStreamPayload(msg)
+	case msgStreamFeedback:
+		return nil
+	default:
 		c.log.Warnf("ignoring message of unexpected type: got %x, want %x", typ, msgResponse)
 		return nil
 	}
@@ -455,6 +520,31 @@ func (c *ClientConn) handleMsg(msg [][]byte) error {
 	return nil
 }
 
+func (c *ClientConn) handleStreamPayload(msg [][]byte) error {
+	var header rpc.TStreamingPayloadHeader
+	if err := proto.Unmarshal(msg[0][4:], &header); err != nil {
+		return err
+	}
+
+	if header.GetCodec() != codecNone {
+		return fmt.Errorf("bus: stream payload codec %d is not supported", header.GetCodec())
+	}
+
+	reqID := misc.NewGUIDFromProto(header.RequestId)
+
+	c.l.Lock()
+	req, ok := c.reqs[reqID]
+	c.l.Unlock()
+
+	if !ok || req.stream == nil {
+		c.log.Debug("stream not found; ignoring payload", log.String("request_id", reqID.String()))
+		return nil
+	}
+
+	req.stream.push(header.GetSequenceNumber(), msg[1:])
+	return nil
+}
+
 func (c *ClientConn) runReceiver() {
 	select {
 	case <-c.dialed:
@@ -474,6 +564,14 @@ func (c *ClientConn) runReceiver() {
 			c.handleAck(msg.fixHeader.packetID)
 
 		default:
+			if msg.fixHeader.flags&packetFlagsRequestAcknowledgement != 0 {
+				select {
+				case c.ackQueue <- msg.fixHeader.packetID:
+				case <-c.stop:
+					return
+				}
+			}
+
 			if err := c.handleMsg(msg.parts); err != nil {
 				c.fail(err)
 				return
@@ -512,6 +610,10 @@ func (c *ClientConn) Send(
 
 	for _, opt := range opts {
 		opt.before(req)
+	}
+
+	if req.stream != nil {
+		req.stream.conn, req.stream.reqHeader = c, req.reqHeader
 	}
 
 	userDeadline, hasUserDeadline := ctx.Deadline()

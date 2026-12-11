@@ -1,13 +1,12 @@
 package rpcclient
 
 import (
-	"reflect"
-
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/yt/go/proto/client/api/rpc_proxy"
 	"go.ytsaurus.tech/yt/go/schema"
 	"go.ytsaurus.tech/yt/go/wire"
 	"go.ytsaurus.tech/yt/go/yt"
+	"go.ytsaurus.tech/yt/go/yt/internal"
 )
 
 var _ yt.TableReader = (*tableReader)(nil)
@@ -56,7 +55,7 @@ func (r *tableReader) Scan(value any) error {
 		return xerrors.New("call to Scan() after EOF")
 	}
 
-	zeroInitialize(value)
+	internal.ZeroInitialize(value)
 
 	if err := r.d.UnmarshalRow(r.value, value); err != nil {
 		return xerrors.Errorf("unable to deserialize row: %w", err) // todo set r.err?
@@ -97,14 +96,4 @@ func (r *tableReader) Err() error {
 
 func (r *tableReader) Close() error {
 	return r.err
-}
-
-func zeroInitialize(v any) {
-	value := reflect.ValueOf(v)
-	if value.Kind() != reflect.Ptr {
-		return
-	}
-
-	value = value.Elem()
-	value.Set(reflect.Zero(value.Type()))
 }

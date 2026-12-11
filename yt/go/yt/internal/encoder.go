@@ -885,17 +885,9 @@ func (e *Encoder) ReadTable(
 	var tableSchema *schema.Schema
 	if options != nil && options.Format != nil {
 		format = options.Format
-		skiffFormat, ok := options.Format.(skiff.Format)
-		if !ok {
-			return nil, xerrors.Errorf("unexpected output format: %+v", format)
-		}
-		tableSchema, err = e.tableSchema(ctx, path)
+		path, tableSchema, err = PrepareSkiffRead(ctx, e, path, format)
 		if err != nil {
 			return nil, err
-		}
-		path, err = ypathWithSkiffColumns(path, skiffFormat)
-		if err != nil {
-			return
 		}
 	}
 	call := e.newCall(NewReadTableParams(path, options))
@@ -977,19 +969,35 @@ func (e *Encoder) GetTableColumnarStatistics(
 	return statistics, err
 }
 
-func (e *Encoder) tableSchema(ctx context.Context, path ypath.YPath) (*schema.Schema, error) {
+func PrepareSkiffRead(
+	ctx context.Context,
+	yc yt.CypressClient,
+	path ypath.YPath,
+	format any,
+) (ypath.YPath, *schema.Schema, error) {
+	skiffFormat, ok := format.(skiff.Format)
+	if !ok {
+		return nil, nil, xerrors.Errorf("unexpected output format: %+v", format)
+	}
+
 	var attrs struct {
 		Schema     schema.Schema `yson:"schema"`
 		SchemaMode string        `yson:"schema_mode"`
 	}
-	err := e.GetNode(ctx, path.YPath().Attrs(), &attrs, &yt.GetNodeOptions{Attributes: []string{"schema", "schema_mode"}})
+	err := yc.GetNode(ctx, path.YPath().Attrs(), &attrs, &yt.GetNodeOptions{Attributes: []string{"schema", "schema_mode"}})
 	if err != nil {
-		return nil, xerrors.Errorf("failed to get table schema: %w", err)
+		return nil, nil, xerrors.Errorf("failed to get table schema: %w", err)
 	}
-	if attrs.SchemaMode == "weak" {
-		return nil, nil
+	var tableSchema *schema.Schema
+	if attrs.SchemaMode != "weak" {
+		tableSchema = &attrs.Schema
 	}
-	return &attrs.Schema, nil
+
+	path, err = ypathWithSkiffColumns(path, skiffFormat)
+	if err != nil {
+		return nil, nil, err
+	}
+	return path, tableSchema, nil
 }
 
 func ypathWithSkiffColumns(path ypath.YPath, skiffFormat skiff.Format) (ypath.YPath, error) {

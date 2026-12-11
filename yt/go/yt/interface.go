@@ -536,6 +536,7 @@ type ReadTableOptions struct {
 	StartRowIndexOnly *bool `http:"start_row_index_only,omitnil"`
 
 	// Smart flag enables client side retries.
+	// ReadTable ignores Smart when Unordered or ControlAttributes is set.
 	//
 	// When used outside of transaction, ReadTable automatically creates new transaction and
 	// acquires table snapshot lock.
