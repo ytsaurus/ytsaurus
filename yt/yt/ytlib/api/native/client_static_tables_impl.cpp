@@ -163,32 +163,30 @@ std::vector<TColumnarStatistics> TClient::DoGetColumnarStatistics(
         });
 
     for (const auto& path : paths) {
-        YT_TLOG_INFO("Collecting table input chunks")
-            .With("Path", path);
-
         if (!path.GetColumns().has_value()) {
             THROW_ERROR_EXCEPTION("Received YPath without column selectors")
                 .With("ypath", path);
         }
+    }
 
-        auto transactionId = path.GetTransactionId();
+    std::vector<i32> extensionTags;
+    if (options.FetcherMode != EColumnarStatisticsFetcherMode::FromNodes) {
+        extensionTags.push_back(TProtoExtensionTag<NTableClient::NProto::THeavyColumnStatisticsExt>::Value);
+    }
 
-        std::vector<i32> extensionTags;
-        if (options.FetcherMode != EColumnarStatisticsFetcherMode::FromNodes) {
-            extensionTags.push_back(TProtoExtensionTag<NTableClient::NProto::THeavyColumnStatisticsExt>::Value);
-        }
+    auto inputTables = CollectInputTablesInfo(
+        paths,
+        this,
+        nodeDirectory,
+        options.FetchChunkSpecConfig,
+        options.TransactionId,
+        extensionTags,
+        TGetUserObjectBasicAttributesOptions{},
+        Logger);
 
-        auto inputTableInfo = CollectInputTableInfo(
-            path,
-            this,
-            nodeDirectory,
-            options.FetchChunkSpecConfig,
-            transactionId
-                ? *transactionId
-                : options.TransactionId,
-            extensionTags,
-            TGetUserObjectBasicAttributesOptions{},
-            Logger);
+    for (int pathIndex = 0; pathIndex < std::ssize(paths); ++pathIndex) {
+        const auto& path = paths[pathIndex];
+        auto& inputTableInfo = inputTables[pathIndex];
 
         YT_VERIFY(!inputTableInfo.RlsReadSpec);
 

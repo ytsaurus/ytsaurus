@@ -14,6 +14,9 @@ void TFetchChunkSpecConfig::Register(TRegistrar registrar)
     registrar.Parameter("max_chunks_per_locate_request", &TThis::MaxChunksPerLocateRequest)
         .GreaterThan(0)
         .Default(10000);
+    registrar.Parameter("max_concurrent_table_fetches", &TThis::MaxConcurrentTableFetches)
+        .GreaterThan(0)
+        .Default(7);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
