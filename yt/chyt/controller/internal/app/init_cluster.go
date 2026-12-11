@@ -6,6 +6,7 @@ import (
 
 	"go.ytsaurus.tech/library/go/core/log"
 	logzap "go.ytsaurus.tech/library/go/core/log/zap"
+	"go.ytsaurus.tech/yt/chyt/controller/internal/agent"
 	"go.ytsaurus.tech/yt/chyt/controller/internal/strawberry"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
@@ -24,9 +25,6 @@ type ClusterInitializerConfig struct {
 
 	// Controllers contains per-family configuration used during cluster initialization.
 	Controllers map[string]yson.RawValue `yson:"controllers"`
-
-	// DefaultNetworkProject is the default network project used for oplets.
-	DefaultNetworkProject string `yson:"default_network_project"`
 }
 
 type ClusterInitializer struct {
@@ -60,22 +58,40 @@ func NewClusterInitializer(config *ClusterInitializerConfig, familyToInitializer
 	return
 }
 
-func (initializer *ClusterInitializer) checkNetworkProject(ctx context.Context) error {
-	if initializer.config.DefaultNetworkProject == "" {
-		return nil
+func (initializer *ClusterInitializer) resolveNetworkProjects(ctx context.Context) ([]ypath.Path, error) {
+	var paths []ypath.Path
+	checked := make(map[ypath.Path]bool)
+	for _, family := range initializer.config.Families {
+		raw := initializer.config.Controllers[family]
+		if len(raw) == 0 {
+			continue
+		}
+		var config agent.Config
+		if err := yson.Unmarshal(raw, &config); err != nil {
+			return nil, fmt.Errorf("invalid init config for family %q: %w", family, err)
+		}
+		project := config.DefaultNetworkProject
+		if project == nil || *project == "" {
+			continue
+		}
+		path := ypath.Path("//sys/network_projects").Child(ypath.EscapeLiteral(*project))
+		if checked[path] {
+			continue
+		}
+		exists, err := initializer.ytc.NodeExists(ctx, path, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, fmt.Errorf("network project %q for family %q does not exist", *project, family)
+		}
+		checked[path] = true
+		paths = append(paths, path)
 	}
-	path := ypath.Path("//sys/network_projects").Child(initializer.config.DefaultNetworkProject)
-	exists, err := initializer.ytc.NodeExists(ctx, path, nil)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return yterrors.Err(fmt.Sprintf("network project %q does not exist", initializer.config.DefaultNetworkProject))
-	}
-	return nil
+	return paths, nil
 }
 
-func (initializer *ClusterInitializer) setUpRobotPermissions(ctx context.Context) error {
+func (initializer *ClusterInitializer) setUpRobotPermissions(ctx context.Context, networkProjects []ypath.Path) error {
 	if initializer.config.RobotUsername == "" {
 		return nil
 	}
@@ -93,8 +109,8 @@ func (initializer *ClusterInitializer) setUpRobotPermissions(ctx context.Context
 		initializer.config.StrawberryRoot:                 commonPermissions,
 		ypath.Path("//sys/schemas/access_control_object"): {yt.PermissionCreate},
 	}
-	if project := initializer.config.DefaultNetworkProject; project != "" {
-		pathToPermissions[ypath.Path("//sys/network_projects").Child(project)] = []yt.Permission{yt.PermissionUse}
+	for _, path := range networkProjects {
+		pathToPermissions[path] = []yt.Permission{yt.PermissionUse}
 	}
 	for _, family := range initializer.config.Families {
 		pathToPermissions[initializer.config.StrawberryRoot.Child(family)] = []yt.Permission{
@@ -161,7 +177,8 @@ func (initializer *ClusterInitializer) InitCluster() error {
 	defer initializer.l.L.Sync()
 
 	ctx := context.Background()
-	if err := initializer.checkNetworkProject(ctx); err != nil {
+	networkProjects, err := initializer.resolveNetworkProjects(ctx)
+	if err != nil {
 		return err
 	}
 	if err := initializer.createRootsIfNotExists(ctx); err != nil {
@@ -175,7 +192,7 @@ func (initializer *ClusterInitializer) InitCluster() error {
 			return err
 		}
 	}
-	if err := initializer.setUpRobotPermissions(ctx); err != nil {
+	if err := initializer.setUpRobotPermissions(ctx, networkProjects); err != nil {
 		return err
 	}
 	return nil
