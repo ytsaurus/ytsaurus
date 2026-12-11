@@ -3162,6 +3162,200 @@ TEST_P(TVersionedRowMergerTest, WatermarkEvaluatedOnAggrColumn)
     EXPECT_FALSE(static_cast<bool>(merger->BuildMergedRow()));
 }
 
+TEST_P(TVersionedRowMergerTest, WatermarkAggregateCounter)
+{
+    auto retentionConfig = GetRetentionConfig();
+    retentionConfig->MinDataVersions = 1;
+    retentionConfig->MaxDataVersions = 1;
+    retentionConfig->MinDataTtl = TDuration::Minutes(30);
+    retentionConfig->MaxDataTtl = TDuration::Minutes(30);
+
+    auto currentTimestamp = TimestampFromUnixTime(10000);
+    auto majorTimestamp = TimestampFromUnixTime(8202);
+
+    auto buildRow = [&] (const std::vector<std::pair<ui64, i64>>& deltas) {
+        TStringBuilder builder;
+        for (auto [unixTime, delta] : deltas) {
+            builder.AppendFormat(
+                "<id=3;ts=%v;aggregate=true> %v; ",
+                TimestampFromUnixTime(unixTime),
+                delta);
+        }
+        return BuildVersionedRow("<id=0> 0", builder.Flush());
+    };
+
+    auto merge = [&] (TVersionedRow row) {
+        auto merger = GetTypicalMerger(
+            GetParam() == ERowMergerType::Legacy ? ERowMergerType::Watermark : ERowMergerType::New,
+            retentionConfig,
+            currentTimestamp,
+            majorTimestamp,
+            GetAggregateSumSchema(),
+            TColumnFilter(),
+            /*mergeRowsOnFlush*/ false,
+            /*mergeDeletionsOnFlush*/ false,
+            CreateBackgroundDeletePredicateRuntimeData("n = 0"));
+        merger->AddPartialRow(row);
+        return merger->BuildMergedRow();
+    };
+
+    // Counter dropped to zero below major timestamp and was incremented again above it. Prefix is dropped.
+    EXPECT_EQ(
+        TIdentityComparableVersionedRow{buildRow({{9000, 3}})},
+        TIdentityComparableVersionedRow{merge(buildRow({{1000, 5}, {2000, -5}, {9000, 3}}))});
+
+    retentionConfig->MinDataVersions = 0;
+    // Counter dropped to zero below major timestamp but the decrement is still protected by MinDataTtl.
+    EXPECT_EQ(
+        TIdentityComparableVersionedRow{buildRow({{1000, 5}, {8200, -5}})},
+        TIdentityComparableVersionedRow{merge(buildRow({{1000, 5}, {8200, -5}}))});
+    retentionConfig->MinDataVersions = 1;
+
+    // Counter never dropped to zero. Old deltas are aggregated.
+    EXPECT_EQ(
+        TIdentityComparableVersionedRow{buildRow({{3000, 6}, {9000, 4}})},
+        TIdentityComparableVersionedRow{merge(buildRow({{1000, 1}, {2000, 2}, {3000, 3}, {9000, 4}}))});
+
+    // Counter dropped to zero and was incremented again below major timestamp.
+    // Old deltas above the watermark must be aggregated.
+    EXPECT_EQ(
+        TIdentityComparableVersionedRow{buildRow({{4000, 3}, {9000, 3}})},
+        TIdentityComparableVersionedRow{merge(buildRow({{1000, 5}, {2000, -5}, {3000, 1}, {4000, 2}, {9000, 3}}))});
+    EXPECT_EQ(
+        TIdentityComparableVersionedRow{buildRow({{4000, 3}})},
+        TIdentityComparableVersionedRow{merge(buildRow({{1000, 5}, {2000, -5}, {3000, 1}, {4000, 2}}))});
+}
+
+TEST_P(TVersionedRowMergerTest, WatermarkRegularColumnVersions)
+{
+    auto retentionConfig = GetRetentionConfig();
+    retentionConfig->MinDataVersions = 1;
+    retentionConfig->MaxDataVersions = 1;
+    retentionConfig->MinDataTtl = TDuration::Minutes(30);
+    retentionConfig->MaxDataTtl = TDuration::Minutes(30);
+
+    auto buildRow = [&] (const std::vector<std::tuple<int, ui64, i64>>& values) {
+        TStringBuilder builder;
+        for (auto [id, unixTime, value] : values) {
+            builder.AppendFormat("<id=%v;ts=%v> %v; ", id, TimestampFromUnixTime(unixTime), value);
+        }
+        return BuildVersionedRow("<id=0> 0", builder.Flush());
+    };
+
+    auto merge = [&] (TVersionedRow row) {
+        auto merger = GetTypicalMerger(
+            GetParam() == ERowMergerType::Legacy ? ERowMergerType::Watermark : ERowMergerType::New,
+            retentionConfig,
+            /*currentTimestamp*/ TimestampFromUnixTime(10000),
+            /*majorTimestamp*/ TimestampFromUnixTime(8202),
+            GetTypicalSchema(),
+            TColumnFilter(),
+            /*mergeRowsOnFlush*/ false,
+            /*mergeDeletionsOnFlush*/ false,
+            CreateBackgroundDeletePredicateRuntimeData("l = 0"));
+        merger->AddPartialRow(row);
+        return merger->BuildMergedRow();
+    };
+
+    // Row is not affected by the watermark: old versions are dropped.
+    EXPECT_EQ(
+        TIdentityComparableVersionedRow{buildRow({{1, 9000, 4}, {1, 3000, 3}})},
+        TIdentityComparableVersionedRow{merge(buildRow({{1, 9000, 4}, {1, 3000, 3}, {1, 2000, 2}, {1, 1000, 1}}))});
+
+    // Row is affected by the watermark: old versions above watermark are dropped.
+    EXPECT_EQ(
+        TIdentityComparableVersionedRow{buildRow({{1, 4000, 4}})},
+        TIdentityComparableVersionedRow{merge(buildRow({{1, 4000, 4}, {1, 3000, 3}, {1, 2000, 0}, {1, 1000, 1}, {2, 1500, 7}}))});
+
+    // The last version never expires.
+    retentionConfig->MinDataVersions = 0;
+    EXPECT_EQ(
+        TIdentityComparableVersionedRow{buildRow({{1, 2000, 2}})},
+        TIdentityComparableVersionedRow{merge(buildRow({{1, 2000, 2}, {1, 1000, 1}}))});
+}
+
+TEST_P(TVersionedRowMergerTest, WatermarkDeletedRow)
+{
+    auto retentionConfig = GetRetentionConfig();
+    retentionConfig->MinDataVersions = 1;
+    retentionConfig->MaxDataVersions = 1;
+    retentionConfig->MinDataTtl = TDuration::Minutes(30);
+    retentionConfig->MaxDataTtl = TDuration::Minutes(30);
+
+    auto merge = [&] (TVersionedRow row) {
+        auto merger = GetTypicalMerger(
+            GetParam() == ERowMergerType::Legacy ? ERowMergerType::Watermark : ERowMergerType::New,
+            retentionConfig,
+            /*currentTimestamp*/ TimestampFromUnixTime(10000),
+            /*majorTimestamp*/ TimestampFromUnixTime(9000),
+            GetAggregateSumSchema(),
+            TColumnFilter(),
+            /*mergeRowsOnFlush*/ false,
+            /*mergeDeletionsOnFlush*/ false,
+            CreateBackgroundDeletePredicateRuntimeData("n = 0"));
+        merger->AddPartialRow(row);
+        return merger->BuildMergedRow();
+    };
+
+    auto values = Format(
+        "<id=1;ts=%v> 1; <id=3;ts=%v;aggregate=true> 5",
+        TimestampFromUnixTime(1000),
+        TimestampFromUnixTime(1000));
+
+    // Lost MinDataTtl protection.
+    EXPECT_FALSE(merge(BuildVersionedRow("<id=0> 0", values, {TimestampFromUnixTime(2000)})));
+
+    // Write before watermark does not survive even if covered by protected delete tombstone.
+    auto deleteTimestamp = TimestampFromUnixTime(8500);
+    {
+        auto underwaterValue = Format("<id=1;ts=%v> 1", TimestampFromUnixTime(1000));
+        auto mergedRow = merge(BuildVersionedRow(
+            "<id=0> 0",
+            Format("%v; <id=3;ts=%v;aggregate=true> 0", underwaterValue, TimestampFromUnixTime(2000)),
+            {deleteTimestamp}));
+        // No difference visible for the readers.
+        if (GetParam() == ERowMergerType::Legacy) {
+            EXPECT_FALSE(mergedRow);
+        } else {
+            EXPECT_EQ(
+                TIdentityComparableVersionedRow{BuildVersionedRow("<id=0> 0", "", {deleteTimestamp})},
+                TIdentityComparableVersionedRow{mergedRow});
+        }
+    }
+
+    {
+        auto row = BuildVersionedRow("<id=0> 0", values, {deleteTimestamp});
+        EXPECT_EQ(
+            TIdentityComparableVersionedRow{row},
+            TIdentityComparableVersionedRow{merge(row)});
+    }
+
+    // Write afer watermark does survive if covered by protected delete tombstone.
+    {
+        auto abovewaterValue = Format("<id=1;ts=%v> 1", TimestampFromUnixTime(3000));
+        EXPECT_EQ(
+            TIdentityComparableVersionedRow{BuildVersionedRow("<id=0> 0", abovewaterValue, {deleteTimestamp})},
+            TIdentityComparableVersionedRow{merge(BuildVersionedRow(
+                "<id=0> 0",
+                Format("%v; <id=3;ts=%v;aggregate=true> 0", abovewaterValue, TimestampFromUnixTime(2000)),
+                {deleteTimestamp}))});
+    }
+
+    // Deleted long ago and written again: only the versions following the tombstone survive.
+    {
+        auto newValues = Format(
+            "<id=1;ts=%v> 2; <id=3;ts=%v;aggregate=true> 7",
+            TimestampFromUnixTime(3000),
+            TimestampFromUnixTime(3000));
+        EXPECT_EQ(
+            TIdentityComparableVersionedRow{BuildVersionedRow("<id=0> 0", newValues)},
+            TIdentityComparableVersionedRow{merge(BuildVersionedRow(
+                "<id=0> 0",
+                values + "; " + newValues,
+                {TimestampFromUnixTime(2000)}))});
+    }
+}
+
 TEST_P(TVersionedRowMergerTest, WatermarkDeleteTimestampAboveMajor)
 {
     auto watermarkDataConfig = TWatermarkRuntimeDataConfig();
@@ -3193,16 +3387,11 @@ TEST_P(TVersionedRowMergerTest, WatermarkDeleteTimestampAboveMajor)
         {50_ts, 200_ts});
     merger->AddPartialRow(row);
 
-    auto expectedRow = GetParam() == ERowMergerType::Legacy
-        ? BuildVersionedRow(
-            "<id=0> 0",
-            "<id=1;ts=250> 30u; <id=1;ts=150> 20u;"
-            "<id=2;ts=300> 2; <id=2;ts=70> 1",
-            {200_ts})
-        : BuildVersionedRow(
-            "<id=0> 0",
-            "<id=1;ts=250> 30u; <id=2;ts=300> 2",
-            {200_ts});
+    // Versions shadowed by the tombstone above major timestamp are not protected by the watermark.
+    auto expectedRow = BuildVersionedRow(
+        "<id=0> 0",
+        "<id=1;ts=250> 30u; <id=2;ts=300> 2",
+        {200_ts});
 
     EXPECT_EQ(
         TIdentityComparableVersionedRow{expectedRow},
