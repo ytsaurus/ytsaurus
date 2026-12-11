@@ -95,10 +95,7 @@ public:
             TSelectRowsOptions selectRowsOptions;
             selectRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
 
-            HasDataSize_ = IsDataSizeColumnPresent(Context_->Client, TablePath_);
-            return HasDataSize_
-                ? LoadByDataSize(conditions, selectRowsOptions)
-                : LoadByRowCount(conditions, selectRowsOptions);
+            return LoadByDataSize(conditions, selectRowsOptions);
         })
             .AsyncVia(GetCurrentInvoker())
             .Run();
@@ -122,7 +119,7 @@ public:
         const i32 dataField = nameTable->GetIdOrRegisterName("data");
         const i32 dataCodecField = nameTable->GetIdOrRegisterName("data_codec");
         const i32 processedMaskField = nameTable->GetIdOrRegisterName("processed_mask");
-        const auto dataSizeField = HasDataSize_ ? std::optional(nameTable->GetIdOrRegisterName("data_size")) : std::nullopt;
+        const i32 dataSizeField = nameTable->GetIdOrRegisterName("data_size");
 
         auto rowBuffer = New<TRowBuffer>();
         std::vector<TRowModification> rows;
@@ -144,9 +141,7 @@ public:
             builder.AddValue(MakeUnversionedStringValue(dataBuf, dataField));
             builder.AddValue(MakeUnversionedInt64Value(static_cast<i64>(codecId), dataCodecField));
             builder.AddValue(MakeUnversionedStringValue(chunk.ProcessedMask, processedMaskField));
-            if (dataSizeField) {
-                builder.AddValue(MakeUnversionedInt64Value(std::ssize(dataBuf), *dataSizeField));
-            }
+            builder.AddValue(MakeUnversionedInt64Value(std::ssize(dataBuf), dataSizeField));
             auto row = rowBuffer->CaptureRow(builder.GetRow(), /*captureValues*/ true);
             totalBytes += GetDataWeight(row);
             rows.push_back(NRowModifications::TWriteRow(row));
@@ -247,26 +242,6 @@ private:
     const std::string Tag_;
     const TMetrics Metrics_;
 
-    // Set by LoadAll, which precedes writes of a computation.
-    std::atomic<bool> HasDataSize_ = false;
-
-    std::vector<TChunk> LoadByRowCount(const std::vector<std::string>& conditions, const TSelectRowsOptions& selectRowsOptions)
-    {
-        std::vector<TChunk> chunks;
-        TSelectLimiter limiter(DynamicSpec_);
-        while (true) {
-            auto pageConditions = conditions;
-            if (!chunks.empty()) {
-                pageConditions.push_back(Format("%v > %v", KeyColumns, FormatKey(chunks.back().Key)));
-            }
-            const auto limit = limiter.Get();
-            if (LoadPage(MakeSelectQuery(TablePath_, LoadProjection, pageConditions, limit), selectRowsOptions, &chunks) < limit) {
-                break;
-            }
-        }
-        return chunks;
-    }
-
     // Reads inline sizes without touching data hunks; a page may contain one oversized chunk.
     std::vector<TChunk> LoadByDataSize(const std::vector<std::string>& conditions, const TSelectRowsOptions& selectRowsOptions)
     {
@@ -329,7 +304,7 @@ private:
         LoadPage(MakeSelectQuery(TablePath_, LoadProjection, pageConditions, std::nullopt), selectRowsOptions, chunks);
     }
 
-    i64 LoadPage(
+    void LoadPage(
         const std::string& query,
         const TSelectRowsOptions& selectRowsOptions,
         std::vector<TChunk>* chunks)
@@ -378,8 +353,6 @@ private:
         Metrics_.SelectRows.Increment(std::ssize(sizes));
         Metrics_.SelectBytes.Increment(totalBytes);
         Metrics_.SelectTime.Record(selectElapsed);
-
-        return std::ssize(rowset->GetRows());
     }
 
     static std::string FormatKey(const TTableKey& key)
