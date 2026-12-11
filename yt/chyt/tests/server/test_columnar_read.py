@@ -1,6 +1,6 @@
-from base import ClickHouseTestBaseWithSharedClique, enable_sequoia
+from base import ClickHouseTestBaseWithSharedClique, Clique, enable_sequoia
 
-from yt_commands import (write_table, authors, create, merge, raises_yt_error)
+from yt_commands import (write_table, authors, create, merge, sync_create_cells)
 
 from yt_type_helpers import aggregate_state_type, make_column
 
@@ -17,6 +17,12 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
             },
         }
     }
+
+    @pytest.fixture(scope="class")
+    def clique_with_query_log(self, _shared_clique_environment):
+        sync_create_cells(1)
+        with Clique(1, export_query_log=True) as clique:
+            yield clique
 
     def _check_single_column(self, clique, type, required, values):
         create(
@@ -59,14 +65,44 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
         ) == [{"minimum": "apple", "maximum": -1.25, "bool_minimum": 1, "float_minimum": 1.25}]
 
     @authors("buyval01")
-    @pytest.mark.parametrize("function", ["sum", "avg"])
-    def test_unsupported_aggregate_state_function(self, clique, function):
-        path = f"{self.tmp_path}/state"
-        schema = [make_column("state", aggregate_state_type(function, "int64"))]
-        create("table", path, attributes={"schema": schema})
+    @pytest.mark.parametrize("enable_columnar_read", [False, True])
+    def test_sum_avg_aggregate_state_read(self, clique_with_query_log, enable_columnar_read):
+        path = f"{self.tmp_path}/states"
+        schema = [
+            make_column("sum_state", aggregate_state_type("sum", "int8")),
+            make_column("avg_state", aggregate_state_type("avg", "int8")),
+        ]
+        create("table", path, attributes={"schema": schema, "optimize_for": "scan"})
+        write_table(
+            path,
+            [
+                {"sum_state": 300, "avg_state": [300, 3]},
+                {"sum_state": -20, "avg_state": [130, 1]},
+                {"sum_state": 0, "avg_state": [0, 0]},
+            ],
+            input_format=yson.loads(b"<complex_type_mode=positional>yson"),
+        )
 
-        with raises_yt_error(f"Aggregate state function \"{function}\" is not supported"):
-            clique.make_query(f"describe `{path}`", format="TabSeparated")
+        response = clique_with_query_log.make_query(
+            f"select sumMerge(sum_state) as total, avgMerge(avg_state) as mean from `{path}`",
+            settings={"chyt.enable_columnar_read": int(enable_columnar_read)},
+            full_response=True,
+        )
+        assert response.json()["data"] == [{"total": 280, "mean": 107.5}]
+
+        query_log_rows = clique_with_query_log.wait_and_get_query_log_rows(response.headers["X-ClickHouse-Query-Id"])
+        for columnar, metric in [
+            (True, "columnar_conversion_cpu_time_us"),
+            (False, "non_columnar_conversion_cpu_time_us"),
+        ]:
+            count = sum(
+                row.get("chyt_query_statistics", {})
+                .get("secondary_query_source", {})
+                .get(metric, {})
+                .get("count", 0)
+                for row in query_log_rows
+            )
+            assert (count > 0) == (columnar == enable_columnar_read), f"{metric}: {count} batches"
 
     @authors("ivanzhukov", "babenko")
     @pytest.mark.timeout(240)

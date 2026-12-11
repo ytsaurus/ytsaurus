@@ -1531,15 +1531,119 @@ TEST_F(TYTToCHConversionTest, MinMaxAggregateStates)
     }
 }
 
-TEST_F(TYTToCHConversionTest, UnsupportedAggregateStateFunctions)
+TEST_F(TYTToCHConversionTest, SumAndAvgAggregateStates)
 {
-    for (auto function : {EAggregateFunction::Sum, EAggregateFunction::Avg}) {
-        auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(ESimpleLogicalValueType::Int64));
+    auto check = [&] (
+        EAggregateFunction function,
+        ESimpleLogicalValueType argumentType,
+        TStringBuf chArgumentType,
+        std::vector<TString> ysons,
+        const std::vector<DB::Field>& expectedValues,
+        const DB::Field& expectedMergedValue)
+    {
+        SCOPED_TRACE(Format("%v(%v)", function, argumentType));
+        auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(argumentType));
         TComplexTypeFieldDescriptor descriptor(logicalType);
-        EXPECT_THROW_WITH_SUBSTRING(
-            TYTToCHColumnConverter(descriptor, Settings_),
-            Format("Aggregate state function %Qlv is not supported", function));
-    }
+        auto ysonBufs = ToYsonStringBufs(ysons);
+        auto [values, valuesOwner] = YsonStringBufsToVariadicUnversionedValues(ysonBufs);
+        auto [ytColumn, ytColumnOwner] = UnversionedValuesToYtColumn(values, TColumnSchema(/*name*/ "state", logicalType));
+
+        auto checkInput = [&] (const auto& input) {
+            TYTToCHColumnConverter converter(descriptor, Settings_);
+            EXPECT_EQ(converter.GetDataType()->getName(), Format("AggregateFunction(%lv, %v)", function, chArgumentType));
+            converter.InitColumn();
+            DoConsume(converter, input);
+            auto column = converter.FlushColumn();
+            auto mergedColumn = column->cloneEmpty();
+            auto& mergedState = dynamic_cast<DB::ColumnAggregateFunction&>(*mergedColumn);
+            mergedState.insertDefault();
+            for (i64 index = 0; index < std::ssize(*column); ++index) {
+                mergedState.insertMergeFrom(*column, index);
+            }
+            auto merged = DB::ColumnAggregateFunction::convertToValues(std::move(mergedColumn));
+            ExpectFields(*merged, {expectedMergedValue});
+
+            auto finalized = DB::ColumnAggregateFunction::convertToValues(DB::IColumn::mutate(std::move(column)));
+            ExpectFields(*finalized, expectedValues);
+        };
+
+        checkInput(ysonBufs);
+        checkInput(values);
+        checkInput(ytColumn);
+
+        TYTToCHColumnConverter converter(descriptor, Settings_);
+        converter.InitColumn();
+        std::vector<DB::UInt8> filterHint(ysons.size(), /*value*/ 1);
+        filterHint[0] = 0;
+        converter.ConsumeYtColumn(*ytColumn, filterHint);
+        auto filteredColumn = converter.FlushColumn();
+        ASSERT_EQ(filteredColumn->size(), ysons.size());
+        auto emptyState = filteredColumn->cloneEmpty();
+        emptyState->insertDefault();
+        EXPECT_EQ((*filteredColumn)[0], (*emptyState)[0]);
+
+        auto finalized = DB::ColumnAggregateFunction::convertToValues(DB::IColumn::mutate(std::move(filteredColumn)));
+        EXPECT_EQ((*finalized)[1], expectedValues[1]);
+    };
+
+    check(EAggregateFunction::Sum, ESimpleLogicalValueType::Int8, "Int8",
+        {"300", "-500"}, {DB::Field(300), DB::Field(-500)}, DB::Field(-200));
+    check(EAggregateFunction::Sum, ESimpleLogicalValueType::Uint8, "UInt8",
+        {"5u", "600u"}, {DB::Field(5u), DB::Field(600u)}, DB::Field(605u));
+    check(EAggregateFunction::Sum, ESimpleLogicalValueType::Float, "Float32",
+        {"16777217.0", "0.5"}, {DB::Field(16'777'217.0), DB::Field(0.5)}, DB::Field(16'777'217.5));
+    check(EAggregateFunction::Avg, ESimpleLogicalValueType::Int8, "Int8",
+        {"[300;3]", "[130;1]"}, {DB::Field(100.0), DB::Field(130.0)}, DB::Field(107.5));
+    check(EAggregateFunction::Avg, ESimpleLogicalValueType::Uint8, "UInt8",
+        {"[600u;150]", "[155u;1]"}, {DB::Field(4.0), DB::Field(155.0)}, DB::Field(5.0));
+    check(EAggregateFunction::Avg, ESimpleLogicalValueType::Float, "Float32",
+        {"[16777217.0;1]", "[0.5;1]"}, {DB::Field(16'777'217.0), DB::Field(0.5)}, DB::Field(8'388'608.75));
+
+    auto avgType = AggregateStateLogicalType(EAggregateFunction::Avg, SimpleLogicalType(ESimpleLogicalValueType::Int64));
+    TYTToCHColumnConverter converter(TComplexTypeFieldDescriptor(avgType), Settings_);
+    converter.InitColumn();
+    EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("0")), "Cannot parse \"average aggregate state\"");
+    EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0;1;2]")), "Cannot parse \"average aggregate state\"");
+    EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0u;1]")), "average aggregate state sum");
+    EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0;1u]")), "average aggregate state count");
+    EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0;-1]")), "Average aggregate state count -1 is negative");
+}
+
+TEST_F(TYTToCHConversionTest, AggregateStateAvgColumnarNullBitmap)
+{
+    using TColumnarBatch = IUnversionedColumnarRowBatch;
+    auto logicalType = AggregateStateLogicalType(EAggregateFunction::Avg, SimpleLogicalType(ESimpleLogicalValueType::Int64));
+
+    const ui32 offsets[] = {0, 0};
+    const ui8 nullBitmap = 1;
+    TColumnarBatch::TColumn ytColumn{
+        .StartIndex = 0,
+        .ValueCount = 2,
+        .Type = logicalType,
+        .NullBitmap = TColumnarBatch::TBitmap{TRef::FromPod(nullBitmap)},
+        .Values = TColumnarBatch::TValueBuffer{
+            .BitWidth = 32,
+            .ZigZagEncoded = true,
+            .Data = TRef(offsets, sizeof(offsets)),
+        },
+        .Strings = TColumnarBatch::TStringBuffer{
+            .AvgLength = 7,
+            .Data = TRef::FromStringBuf("[300;3][130;1]"),
+        },
+    };
+
+    TYTToCHColumnConverter converter(TComplexTypeFieldDescriptor(logicalType), Settings_);
+    converter.InitColumn();
+    converter.ConsumeYtColumn(ytColumn);
+    auto column = converter.FlushColumn();
+    ASSERT_EQ(std::ssize(*column), ytColumn.ValueCount);
+
+    auto emptyState = column->cloneEmpty();
+    emptyState->insertDefault();
+    EXPECT_EQ((*column)[0], (*emptyState)[0]);
+
+    auto finalized = DB::ColumnAggregateFunction::convertToValues(DB::IColumn::mutate(std::move(column)));
+    EXPECT_EQ((*finalized)[1], DB::Field(130.0));
 }
 
 TEST_F(TYTToCHConversionTest, AggregateStateMinRleColumn)
