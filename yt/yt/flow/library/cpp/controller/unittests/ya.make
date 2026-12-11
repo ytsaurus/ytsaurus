@@ -6,6 +6,7 @@ SRCS(
     async_balancer_ut.cpp
     chunked_modification_ut.cpp
     compact_rebalance_actions_ut.cpp
+    computation_duration_metrics_ut.cpp
     config_ut.cpp
     controller_service_ut.cpp
     controller_ut.cpp
