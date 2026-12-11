@@ -331,14 +331,11 @@ private:
             stripeListStatistics,
             totalFilteredRowCount);
 
-        if (totalFilteredRowCount > 0) {
-            IndexStats_.push_back(CreateKeyConditionIndexStat(
-                stripeListStatistics.RowCount,
-                stripeListStatistics.DataWeight,
-                totalFilteredRowCount,
-                totalFilteredDataWeight
-            ));
-        }
+        IndexStats_.push_back(CreateKeyConditionIndexStat(
+            stripeListStatistics.RowCount,
+            stripeListStatistics.DataWeight,
+            totalFilteredRowCount,
+            totalFilteredDataWeight));
     }
 
     //! Create set index for present virtual columns.
