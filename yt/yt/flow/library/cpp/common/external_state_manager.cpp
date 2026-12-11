@@ -31,14 +31,14 @@ TFuture<TListStateKeysResult> SelectStateKeys(
     const std::optional<TTimestampFilter>& timeFilter,
     const TTableSchemaPtr& tableSchema)
 {
-    auto columns = keySchema->GetColumnNames();
-    for (auto& name : columns) {
-        name = NQueryClient::NAst::FormatId(name);
-    }
-    auto keyColumns = JoinSeq(",", columns);
+    auto keyColumns = FormatSelectColumnNames(keySchema->Columns());
+    auto selectedColumns = keyColumns;
     if (timeFilter) {
         ValidateTimestampFilterColumn(*timeFilter, *tableSchema);
-        columns.push_back(NQueryClient::NAst::FormatId(timeFilter->Column));
+        if (!selectedColumns.empty()) {
+            selectedColumns += ',';
+        }
+        selectedColumns += NQueryClient::NAst::FormatId(timeFilter->Column);
     }
 
     TSelectPlaceholders placeholders;
@@ -60,7 +60,7 @@ TFuture<TListStateKeysResult> SelectStateKeys(
         where = Format(" WHERE %v", JoinSeq(" AND ", conditions));
     }
     auto query = Format("%v FROM [%v]%v ORDER BY %v LIMIT %v",
-        JoinSeq(",", columns),
+        selectedColumns,
         path,
         where,
         keyColumns,

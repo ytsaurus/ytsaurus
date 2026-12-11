@@ -305,10 +305,6 @@ void TOperator::Write(
     YT_VERIFY(stateSchema || oldPayloads.empty());
     YT_VERIFY(oldPayloads.size() == newPayloads.size());
 
-    auto lookupKeySchema = KeySchema_->ToSorted(KeySchema_->GetColumnNames())->ToLookup();
-    auto fullSchema = New<TTableSchema>(ConcatVectors(
-        lookupKeySchema->Columns(),
-        stateSchema ? stateSchema->Columns() : std::vector<TColumnSchema>{}));
     auto rowBuffer = New<TRowBuffer>();
     std::vector<TRowModification> rows;
 
@@ -362,6 +358,14 @@ void TOperator::Write(
         }
     }
 
+    if (rows.empty()) {
+        return;
+    }
+
+    auto lookupKeySchema = KeySchema_->ToSorted(KeySchema_->GetColumnNames())->ToLookup();
+    auto fullSchema = New<TTableSchema>(ConcatVectors(
+        lookupKeySchema->Columns(),
+        stateSchema ? stateSchema->Columns() : std::vector<TColumnSchema>{}));
     auto nameTable = TNameTable::FromSchema(*fullSchema);
     tx->ModifyRows(
         Path_,
