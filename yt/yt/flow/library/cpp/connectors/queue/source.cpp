@@ -385,7 +385,10 @@ bool TQueueSourceImpl::ConsumePullResult()
     ReadErrorState_->ClearError();
 
     auto& result = resultOrError.Value();
-    ReadAhead_.LastPullFull = result.Full;
+    // The server may return fewer rows than requested while more are available, e.g. it reads one tablet store per
+    // pull, so a short pull counts as full when the known backlog extends past it.
+    ReadAhead_.LastPullFull = result.Full ||
+        (result.NextOffset > ReadAhead_.PullOffset && result.NextOffset < MaxOffsetExclusive_.load());
     ReadAhead_.PullOffset = result.NextOffset;
     for (auto& row : result.Rows) {
         ReadAhead_.DataWeight += row.DataWeight;
