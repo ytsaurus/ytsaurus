@@ -56,6 +56,7 @@ target_link_libraries(library-cpp-controller PUBLIC
 )
 
 target_sources(library-cpp-controller PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/computation_duration_metrics.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/config.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/controller.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/controller/controller_service.cpp

@@ -3,6 +3,7 @@
 
 #include "private.h"
 
+#include "computation_duration_metrics.h"
 #include "config.h"
 #include "job_manager.h"
 #include "lease_manager.h"
@@ -637,6 +638,7 @@ public:
         auto performanceMetrics = AggregatePerformanceMetrics(flowView, minJobStatusUpdateTime);
         auto inputMetrics = AggregateInputMetricsByComputation(flowView, minJobStatusUpdateTime);
         auto streamInflightMetrics = AggregateStreamInflightMetrics(flowView, minJobStatusUpdateTime);
+        UpdateComputationDurationMetrics(&ComputationDurationMetrics_, flowView, minJobStatusUpdateTime, Profiler_);
         for (const auto& [computationId, node] : traverseData->Computations) {
             auto& metrics = ComputationMetrics_.try_emplace(computationId, Profiler_, computationId).first->second;
             if (auto* computationPerformanceMetrics = performanceMetrics.FindPtr(computationId)) {
@@ -709,6 +711,7 @@ private:
     TMutationMetrics MutationMetrics_;
     THashMap<TStreamId, TStreamMetrics> StreamMetrics_;
     THashMap<TComputationId, TComputationMetrics> ComputationMetrics_; // Updated from UpdateMetrics.
+    THashMap<TComputationId, TComputationDurationMetrics> ComputationDurationMetrics_;
     TGauge CurrentEpochGauge_;
     TGauge ComputationCountGauge_;
     THashMap<EWorkerState, TGauge> WorkerCountGauges_;

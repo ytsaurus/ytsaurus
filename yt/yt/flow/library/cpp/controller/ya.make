@@ -3,6 +3,7 @@ LIBRARY()
 INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/flow.make.inc)
 
 SRCS(
+    computation_duration_metrics.cpp
     config.cpp
     controller.cpp
     controller_service.cpp
