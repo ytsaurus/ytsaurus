@@ -25,7 +25,7 @@ To enable encryption, configure the appropriate parameters in the cluster compon
 Encryption is enabled via the `bus_client` and `bus_server` parameters in each component's configuration:
 
 #|
-||::{align="center"} **Parameter**|::{align="center"} **Description**||
+||::{halign="center" valign="center"} **Parameter**|::{halign="center" valign="center"} **Description**||
 || `encryption_mode` {#encryption_mod}| Encryption mode:
 - `disabled` — encryption is turned off. If the other side requires encryption (`required`), the connection won't be established.
 - `optional` — encryption is used only if requested. The connection will be encrypted if the peer's mode is `required`.
@@ -46,7 +46,7 @@ Encryption is enabled via the `bus_client` and `bus_server` parameters in each c
 When establishing a connection, the [client and server negotiate encryption](index.md#encryption-decision). The result depends on the combination of [`encryption_mode`](#configuration-parameters) settings for `bus_client` and `bus_server`:
 
 #|
-||::{align="center"} **Client**|::{align="center"} **Server**|::{align="center"} **Result**||
+||::{halign="center" valign="center"} **Client**|::{halign="center" valign="center"} **Server**|::{halign="center" valign="center"} **Result**||
 || `disabled` | `disabled` | Unencrypted connection ||
 || `disabled` | `optional` | Unencrypted connection ||
 || `disabled` | `required` | Connection error ||
@@ -106,7 +106,7 @@ The `secure_vault` allows you to pass certificates and keys to operations secure
 ### TLS parameters in the operator specification {#k8s-tls-parameters}
 
 #|
-||::{align="center"} **Parameter**|::{align="center"} **Description**||
+||::{halign="center" valign="center"} **Parameter**|::{halign="center" valign="center"} **Description**||
 || `caBundle` | Reference to the secret containing the CA certificate for verification. ||
 || `tlsSecret` | Secret with the server certificate (type kubernetes.io/tls). ||
 || `tlsClientSecret` | Secret with the client certificate for mTLS. ||

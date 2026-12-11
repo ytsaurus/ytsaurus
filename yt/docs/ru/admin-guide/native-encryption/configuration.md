@@ -25,7 +25,7 @@ metadata:
 Шифрование настраивается через параметры `bus_client` и `bus_server` в конфигурации каждого компонента:
 
 #|
-||::{align="center"} **Параметр**|::{align="center"} **Описание**||
+||::{halign="center" valign="center"} **Параметр**|::{halign="center" valign="center"} **Описание**||
 || `encryption_mode` {#encryption_mod}| Режим шифрования:
 - `disabled` — шифрование отключено. Если другая сторона требует шифрование (`required`), соединение не будет установлено;
 - `optional` — шифрование по запросу. Соединение будет с шифрованием, если у другой стороны режим `required`;
@@ -46,7 +46,7 @@ metadata:
 При установке соединения [клиент и сервер согласуют шифрование](index.md#encryption-decision). Результат зависит от сочетания значений [`encryption_mode`](#configuration-parameters) для `bus_client` и `bus_server`:
 
 #|
-||::{align="center"} **Клиент**|::{align="center"} **Сервер**|::{align="center"} **Результат**||
+||::{halign="center" valign="center"} **Клиент**|::{halign="center" valign="center"} **Сервер**|::{halign="center" valign="center"} **Результат**||
 || `disabled` | `disabled` | Соединение без шифрования ||
 || `disabled` | `optional` | Соединение без шифрования ||
 || `disabled` | `required` | Ошибка соединения ||
@@ -106,7 +106,7 @@ metadata:
 ### Параметры TLS в спецификации оператора {#k8s-tls-parameters}
 
 #|
-||::{align="center"} **Параметр**|::{align="center"} **Описание**||
+||::{halign="center" valign="center"} **Параметр**|::{halign="center" valign="center"} **Описание**||
 || `caBundle` | Ссылка на секрет с CA сертификатом для проверки ||
 || `tlsSecret` | Секрет с серверным сертификатом (тип kubernetes.io/tls) ||
 || `tlsClientSecret` | Секрет с клиентским сертификатом для mTLS ||
