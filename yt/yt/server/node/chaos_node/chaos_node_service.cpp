@@ -88,6 +88,7 @@ public:
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetChaosLease));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(WatchChaosLease));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(PingChaosLease));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(PingMultipleChaosLeases));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(RemoveChaosLease));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(FindChaosObject));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(IsChaosObjectExistent));
@@ -625,6 +626,41 @@ private:
 
         const auto& chaosLeaseManager = Slot_->GetChaosLeaseManager();
         context->ReplyFrom(chaosLeaseManager->PingChaosLease(chaosLeaseId, pingAncestors));
+    }
+
+    DECLARE_RPC_SERVICE_METHOD(NChaosClient::NProto, PingMultipleChaosLeases)
+    {
+        context->AnnotateRequest()
+            .With("ChaosLeaseCount", request->subrequests_size());
+
+        const auto& chaosLeaseManager = Slot_->GetChaosLeaseManager();
+        chaosLeaseManager->ValidateEnabledState();
+
+        std::vector<TFuture<void>> pingFutures;
+        pingFutures.reserve(request->subrequests_size());
+        for (const auto& subrequest : request->subrequests()) {
+            auto chaosLeaseId = FromProto<TChaosLeaseId>(subrequest.chaos_lease_id());
+            pingFutures.push_back(chaosLeaseManager->PingChaosLease(
+                chaosLeaseId,
+                subrequest.ping_ancestors()));
+        }
+
+        context->ReplyFrom(AllSet(std::move(pingFutures))
+            .AsUnique()
+            .Apply(BIND([
+                request,
+                response
+            ] (std::vector<TErrorOr<void>>&& results) {
+                response->mutable_subresponses()->Reserve(results.size());
+                for (int index = 0; index < std::ssize(results); ++index) {
+                    auto* subresponse = response->add_subresponses();
+                    subresponse->mutable_chaos_lease_id()->CopyFrom(
+                        request->subrequests(index).chaos_lease_id());
+                    if (!results[index].IsOK()) {
+                        ToProto(subresponse->mutable_error(), std::move(results[index]));
+                    }
+                }
+            })));
     }
 };
 

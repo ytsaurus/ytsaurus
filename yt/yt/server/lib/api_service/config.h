@@ -207,6 +207,8 @@ struct TApiServiceDynamicConfig
 
     bool EnableAllocationTags;
 
+    bool EnableChaosLeasePingViaChaosCache;
+
     std::optional<int> TruncatedQueryLengthForRequestInfo;
 
     REGISTER_YSON_STRUCT(TApiServiceDynamicConfig);
