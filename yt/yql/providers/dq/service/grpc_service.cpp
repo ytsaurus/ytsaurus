@@ -536,15 +536,16 @@ namespace NYql::NDqs {
             auto actor = MakeHolder<TExecuteGraphProxyActor>(ctx, Counters, request->GetSession(), session->GetUsername(), graphExecutionEventsActorId, WorkerManagerActorId);
             auto future = actor->GetFuture();
             auto actorId = ActorSystem.Register(actor.Release());
-            future.Apply([session, actorId, this] (const TFuture<void>&) mutable {
+            // Register before Apply, which may run inline if the future is already ready.
+            session->AddRequest(actorId, querySeqNo);
+            future.Apply([session = std::move(session), actorId, this] (const TFuture<void>&) mutable {
                     RunningRequests--;
                     if (Stopping && !RunningRequests) {
-                        Promise.SetValue();
+                        Promise.TrySetValue();
                     }
 
                     session->DeleteRequest(actorId);
                 });
-            session->AddRequest(actorId, querySeqNo);
         });
 
         ADD_REQUEST(SvnRevision, SvnRevisionRequest, SvnRevisionResponse, {
@@ -919,7 +920,7 @@ namespace NYql::NDqs {
         Stopping = true;
         auto future = Promise.GetFuture();
         if (RunningRequests == 0) {
-            Promise.SetValue();
+            Promise.TrySetValue();
         }
         return future;
     }
