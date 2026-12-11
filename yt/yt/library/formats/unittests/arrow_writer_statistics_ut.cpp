@@ -159,6 +159,7 @@ TEST(TArrowWriterStatisticsTest, ReusedDictionaryCountsEveryColumnBatch)
         .ValueColumn = &leaf,
     };
     auto batch = New<TTestColumnarBatch>(std::vector<const TColumn*>{&dense, &dictionary});
+    EXPECT_EQ(batch->FindDataWeights(), nullptr);
     auto statistics = New<TArrowWriterStatistics>();
     TBlobOutput output;
     auto writer = MakeWriter(schema, &output, statistics);

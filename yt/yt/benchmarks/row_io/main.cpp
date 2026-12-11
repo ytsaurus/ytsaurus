@@ -240,6 +240,9 @@ void RegisterArrowCases(const std::string& formatName, const std::string& format
     RegisterCases("Yson", "<format=binary>yson");
     RegisterCases("YsonText", "<format=text>yson");
     RegisterArrowCases("Arrow", "arrow");
+    RegisterArrowCases(
+        "ArrowColumnar",
+        "<use_columnar_batch=%true;enable_integral_type_conversion=%false>arrow");
     RegisterCases("Json", "<annotate_with_types=%true>json");
     return true;
 }();
