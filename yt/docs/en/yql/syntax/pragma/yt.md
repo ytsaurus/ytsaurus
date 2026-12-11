@@ -1028,6 +1028,8 @@ Set the maximum number of {{product-name}} operations that can run simultaneousl
 
 Use this to override the compute pool, which by default is the current user's login or was set by the `yt.StaticPool` pragma.
 
+A compute pool name is unique within a tree. Pools with the same name in different trees have separate settings and limits. To select a tree, use [`yt.PoolTrees`](#pool-trees).
+
 | Value type | Default value | Type |
 | --- | --- | --- |
 | String | The value of the `yt.StaticPool` pragma — if it was set earlier; the current user's login — if `yt.StaticPool` wasn't set | Dynamic |
@@ -1049,7 +1051,16 @@ After you specify the `yt.StaticPool` pragma, the request will run in pool `<poo
 | --- | --- | --- |
 | A string with a list of tree names separated by any of the following characters: comma, semicolon, space, or ` | ` | Dynamic |
 
-Enables selecting non-default pool trees.
+Specifies pool trees for {{product-name}} operations. If the operation specification omits `pool_trees`, the scheduler uses the default tree from the [`//sys/pool_trees/@default_tree`]({{yt-docs-root}}/user-guide/data-processing/scheduler/pool-settings#pool_trees) attribute on the target cluster.
+
+To specify a pool in the selected tree, use [`yt.Pool`](#pool) or [`yt.StaticPool`](#static-pool).
+
+```yql
+PRAGMA yt.PoolTrees = '<tree_name>';
+PRAGMA yt.Pool = '<pool_name>';
+```
+
+Replace `<tree_name>` with the tree name and `<pool_name>` with the name of a pool in that tree.
 
 ## yt.PrimaryMedium {#primary-medium}
 
@@ -1317,6 +1328,8 @@ Set a map that describes the client through which the operation was started. See
 
 Use this to override the compute pool, which by default is the current user's login.
 
+The scheduler looks up the pool by name within the selected tree. To select a tree, use [`yt.PoolTrees`](#pool-trees).
+
 You can set only one new value for `yt.StaticPool`. If you need to override the value for the next query, set it using the dynamic pragma `yt.Pool`.
 
 | Value type | Default value | Type |
@@ -1335,7 +1348,7 @@ After you set the pragma, the query will run in the `<pool_1>` pool.
 
 #### Notes and limitations {#static-pool-limitations}
 
-- Specifying a non-existent pool will cause a query execution error.
+- To check that an explicitly specified pool exists when the operation starts, set `PRAGMA yt.ValidatePool = 'true';`. This pragma sets `require_specified_pools_existence` in the operation specification. If this option is omitted, the scheduler uses the setting for the target cluster. When validation is enabled, the scheduler returns a `Pool … not found` error if it cannot find the specified pool in the selected tree. When validation is disabled, the scheduler can use or create an ephemeral pool with the same name in that tree.
 
 - If you specify `yt.StaticPool` multiple times, the last pragma value is used for all queries. For example, both queries written after the pragma with the `pool_1` value and queries after the pragma with `pool_2` will run in `pool_2`:
 
