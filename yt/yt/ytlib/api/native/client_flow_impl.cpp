@@ -170,6 +170,7 @@ TClient::TPipelineLeaderDescriptor TClient::DiscoverPipelineControllerLeader(con
     }
 
     auto pipelineObjectId = attributes.Get<TObjectId>(IdAttribute);
+    std::optional<std::string> certificatePem;
 
     std::string address;
     auto lookupResultOrError = WaitFor(lookupFuture);
@@ -177,6 +178,9 @@ TClient::TPipelineLeaderDescriptor TClient::DiscoverPipelineControllerLeader(con
         auto [leaderInfo] = FromUnversionedRow<TYsonString>(lookupResultOrError.Value().Rowset->GetRows()[0]);
         if (leaderInfo) {
             address = TryGetString(leaderInfo.AsStringBuf(), Format("/%v", LeaderControllerRpcAddressField)).value_or("");
+            if (!address.empty()) {
+                certificatePem = TryGetString(leaderInfo.AsStringBuf(), Format("/%v", LeaderControllerCertificatePemField));
+            }
         }
     }
 
@@ -209,14 +213,20 @@ TClient::TPipelineLeaderDescriptor TClient::DiscoverPipelineControllerLeader(con
     return TPipelineLeaderDescriptor{
         .Address = std::move(address),
         .PipelineObjectId = pipelineObjectId,
+        .CertificatePem = std::move(certificatePem),
     };
 }
 
 TControllerServiceProxy TClient::CreatePipelineControllerLeaderProxy(const TPipelineLeaderDescriptor& descriptor)
 {
+    const auto& config = Connection_->GetConfig();
+
     // Cannot use ChannelFactory_ here because it injects internal TVM ticket.
-    auto rawChannel = Connection_->GetChannelFactory()->CreateChannel(descriptor.Address);
-    auto channel = Connection_->GetConfig()->FlowProxySignatureEnabled
+    auto rawChannel = Connection_->GetFlowControllerChannel(
+        descriptor.Address,
+        descriptor.CertificatePem);
+
+    auto channel = config->FlowProxySignatureEnabled
         ? New<TFlowSignatureInjectingChannel>(
             std::move(rawChannel),
             Connection_->GetSignatureGenerator(),

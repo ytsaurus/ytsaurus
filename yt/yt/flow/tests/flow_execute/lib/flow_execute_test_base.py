@@ -83,6 +83,7 @@ class FlowExecuteTestBase(FlowTestBase):
     CHECK_KNOWN_COMMANDS = _env_flag("FLOW_EXECUTE_CHECK_KNOWN_COMMANDS")
     CHECK_SPEC_VERSIONS = _env_flag("FLOW_EXECUTE_CHECK_SPEC_VERSIONS")
     TEST_FLOW_CORE_TARGET = _env_flag("FLOW_EXECUTE_TEST_FLOW_CORE_TARGET")
+    CHECK_CONTROLLER_CERTIFICATE_PINNING = _env_flag("FLOW_EXECUTE_CHECK_CONTROLLER_CERTIFICATE_PINNING")
 
     def setup_method(self, method):
         super(FlowExecuteTestBase, self).setup_method(method)
@@ -1232,6 +1233,53 @@ class FlowExecuteTestBase(FlowTestBase):
         assert len(rows) == 1
         return rows[0]["value"]
 
+    def _check_proxy_certificate_pinning(self, leader, foreign_certificate):
+        bus_config = self.client.get("//sys/@cluster_connection/bus_client")
+        assert bus_config["encryption_mode"] == "required"
+        assert bus_config["verification_mode"] == "full"
+        assert foreign_certificate != leader["certificate_pem"]
+
+        proxy_url = self.client.config["proxy"]["url"]
+        clients = {
+            backend: yt_wrapper.YtClient(
+                proxy=proxy_url,
+                token="",
+                config={
+                    "backend": backend,
+                    "proxy": {"request_timeout": 5000, "retries": {"count": 1}},
+                    "driver_config": {
+                        "connection_type": "rpc",
+                        "cluster_url": proxy_url,
+                        "proxy_role": self.RPC_PROXY_ROLE,
+                        "rpc_timeout": 5000,
+                    },
+                },
+            )
+            for backend in ("http", "rpc")
+        }
+        argument = {"path": "/node_info/certificate_sha256"}
+        for backend, client in clients.items():
+            result = client.flow_execute(self.pipeline_path, "get-controller-orchid", argument)
+            assert result["value"] == leader["certificate_sha256"], backend
+
+        foreign_leader = deepcopy(leader)
+        foreign_leader["certificate_pem"] = foreign_certificate
+        try:
+            self.client.insert_rows(
+                f"{self.pipeline_path}/flow_control", [{"key": "leader_controller", "value": foreign_leader}]
+            )
+            for backend, client in clients.items():
+                with pytest.raises(YtResponseError) as error:
+                    client.flow_execute(self.pipeline_path, "get-controller-orchid", argument)
+                assert error.value.contains_text("Failed to establish TLS/SSL session"), (backend, str(error.value))
+        finally:
+            self.client.insert_rows(
+                f"{self.pipeline_path}/flow_control", [{"key": "leader_controller", "value": leader}]
+            )
+        for backend, client in clients.items():
+            result = client.flow_execute(self.pipeline_path, "get-controller-orchid", argument)
+            assert result["value"] == leader["certificate_sha256"], backend
+
     @pytest.mark.authors(["timoninmaxim"])
     def test_controller_certificate_published(self):
         self.prepare_environment()
@@ -1294,6 +1342,9 @@ class FlowExecuteTestBase(FlowTestBase):
                 new_leader["certificate_sha256"]
                 == hashlib.sha256(ssl.PEM_cert_to_DER_cert(new_leader["certificate_pem"])).hexdigest().upper()
             )
+
+            if self.CHECK_CONTROLLER_CERTIFICATE_PINNING and self.external_yt_config is None:
+                self._check_proxy_certificate_pinning(new_leader, pem)
 
     @pytest.mark.authors(["timoninmaxim"])
     def test_mutating_commands_rejected_when_completed(self):

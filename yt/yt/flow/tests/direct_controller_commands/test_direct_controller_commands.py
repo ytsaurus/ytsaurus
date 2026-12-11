@@ -13,8 +13,8 @@ from yt.common import wait
 
 ##################################################################
 
-# The local YT of this suite runs with native-protocol TLS (see ya.make): its proxies cannot dial
-# the plain-TCP Flow controller, exactly like a Managed YTsaurus cluster.
+# The local YT of this suite requires native-protocol TLS (see ya.make).
+# Source-built proxies trust the published controller certificate; older packages require direct mode.
 PIPELINE_CONFIG_PATH = yatest.common.source_path("yt/yt/flow/tests/direct_controller_commands/pipeline/pipeline.yson")
 FLOW_BINARY_PATH = yatest.common.binary_path("yt/yt/flow/tests/direct_controller_commands/pipeline/pipeline")
 
@@ -51,11 +51,12 @@ def _make_ace(action, subject, permissions):
 
 class TestDirectControllerCommands(FlowTestBase):
     FLOW_BINARY_PATH = FLOW_BINARY_PATH
+    PROXY_TLS_SUPPORTED = os.environ.get("DIRECT_CONTROLLER_COMMANDS_PROXY_TLS_SUPPORTED") == "1"
 
     def setup_method(self, method):
         super(TestDirectControllerCommands, self).setup_method(method)
 
-        # The proxies dial other services with TLS required; the plain-TCP controller cannot answer.
+        # The proxies dial other services with TLS required.
         assert self.client.get("//sys/@cluster_connection/bus_client/encryption_mode") == "required"
 
         self._runner_logs = []
@@ -143,23 +144,27 @@ class TestDirectControllerCommands(FlowTestBase):
     # Tests.
 
     @pytest.mark.authors(["timoninmaxim"])
-    def test_spec_submit_needs_direct_mode_on_tls_cluster(self):
-        """The user's view of the problem and its fix: with a leading controller the proxy path fails,
-        and the same spec submit goes through once the runner talks to the controller itself."""
+    def test_spec_submit_on_tls_cluster(self):
+        """Direct mode works with both source-built proxies and older prebuilt YT packages."""
         with self._start_federation():
-            self._wait_for_direct_leader()
-
-            # The Python client through the HTTP proxy fails with the TLS cause. The proxy reports it
-            # either bare or wrapped into the proxy path error, so only the cause is checked here.
-            with pytest.raises(YtResponseError) as excinfo:
-                self.client.get_pipeline_state(self.pipeline_path)
-            assert excinfo.value.contains_text(TLS_ERROR), str(excinfo.value)
-            with pytest.raises(YtResponseError) as excinfo:
+            if self.PROXY_TLS_SUPPORTED:
+                self.wait_pipeline_state("stopped")
+                exit_code, _, stderr = self._submit_spec_with_runner(direct=False)
+                assert exit_code == 0, stderr
                 self.client.pause_pipeline(self.pipeline_path)
-            assert excinfo.value.contains_text(TLS_ERROR), str(excinfo.value)
+                self.wait_pipeline_state("paused")
+            else:
+                self._wait_for_direct_leader()
 
-            # The runner through the proxy: the same cause before it touches the pipeline specs.
-            self._submit_spec_with_runner_until(TLS_ERROR, direct=False)
+                # Older proxies do not trust the published controller certificate.
+                with pytest.raises(YtResponseError) as excinfo:
+                    self.client.get_pipeline_state(self.pipeline_path)
+                assert excinfo.value.contains_text(TLS_ERROR), str(excinfo.value)
+                with pytest.raises(YtResponseError) as excinfo:
+                    self.client.pause_pipeline(self.pipeline_path)
+                assert excinfo.value.contains_text(TLS_ERROR), str(excinfo.value)
+
+                self._submit_spec_with_runner_until(TLS_ERROR, direct=False)
 
             # The runner with the direct mode enabled runs the whole submit: set-flow-core-target,
             # set-pipeline-specs, set-target-pipeline-state and the get-pipeline-state polling.

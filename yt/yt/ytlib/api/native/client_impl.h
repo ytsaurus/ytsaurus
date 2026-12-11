@@ -1692,6 +1692,7 @@ private:
     {
         std::string Address;
         NObjectClient::TObjectId PipelineObjectId;
+        std::optional<std::string> CertificatePem;
     };
 
     TPipelineLeaderDescriptor DiscoverPipelineControllerLeader(const NYPath::TYPath& pipelinePath);

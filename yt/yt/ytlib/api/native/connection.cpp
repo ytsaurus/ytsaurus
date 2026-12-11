@@ -91,6 +91,8 @@
 
 #include <yt/yt/ytlib/sequoia_client/connection.h>
 
+#include <yt/yt/flow/library/cpp/client/controller_channel.h>
+
 #include <yt/yt/client/tablet_client/table_mount_cache.h>
 
 #include <yt/yt/client/api/sticky_transaction_pool.h>
@@ -239,6 +241,12 @@ public:
         , TabletSyncReplicaCache_(New<TTabletSyncReplicaCache>())
         , BannedReplicaTrackerCache_(CreateBannedReplicaTrackerCache(StaticConfig_->BannedReplicaTrackerCache, Logger))
         , TableReplicaStatusCache_(CreateTableReplicaSynchronicityCache())
+        , FlowControllerChannelCache_(BIND([this] {
+            return New<NFlow::TControllerChannelCache>(
+                Config_.Acquire()->IdleChannelTtl,
+                GetInvoker(),
+                GetMemoryUsageTracker(EMemoryCategory::Rpc));
+        }))
         , QueryEvaluator_(BIND([this] {
             auto config = Config_.Acquire();
             return CreateEvaluator(config->QueryEvaluator);
@@ -282,9 +290,7 @@ public:
             CreateCachingChannelFactory(
                 NRpc::NBus::CreateTcpBusChannelFactory(
                     config->BusClient,
-                    MemoryTracker_
-                        ? MemoryTracker_->WithCategory(EMemoryCategory::Rpc)
-                        : GetNullMemoryUsageTracker()),
+                    GetMemoryUsageTracker(EMemoryCategory::Rpc)),
                 config->IdleChannelTtl),
             config->TvmId,
             Options_.TvmService);
@@ -470,9 +476,7 @@ public:
         ChunkReplicaCache_ = CreateChunkReplicaCache(
             this,
             Profiler_.WithPrefix("/chunk_replica_cache"),
-            MemoryTracker_
-                ? MemoryTracker_->WithCategory(EMemoryCategory::ChunkReplicaCache)
-                : GetNullMemoryUsageTracker());
+            GetMemoryUsageTracker(EMemoryCategory::ChunkReplicaCache));
 
         SetupTvmIdSynchronization();
         SetupSequoiaConnectionSynchronization();
@@ -826,6 +830,18 @@ public:
         return ChannelFactory_;
     }
 
+    IChannelPtr GetFlowControllerChannel(
+        const std::string& address,
+        const std::optional<std::string>& certificatePem) override
+    {
+        auto config = Config_.Acquire();
+        return FlowControllerChannelCache_->GetChannel(
+            address,
+            certificatePem,
+            config->BusClient,
+            config->IdleChannelTtl);
+    }
+
     const IBlockCachePtr& GetBlockCache() override
     {
         return BlockCache_;
@@ -1128,6 +1144,7 @@ private:
     const IBannedReplicaTrackerCachePtr BannedReplicaTrackerCache_;
     const ITableReplicaSynchronicityCachePtr TableReplicaStatusCache_;
 
+    const TLazyIntrusivePtr<NFlow::TControllerChannelCache> FlowControllerChannelCache_;
     const TLazyIntrusivePtr<IEvaluator> QueryEvaluator_;
     const TLazyIntrusivePtr<IColumnEvaluatorCache> ColumnEvaluatorCache_;
     const TLazyIntrusivePtr<IExpressionEvaluatorCache> ExpressionEvaluatorCache_;
@@ -1198,6 +1215,13 @@ private:
     NSequoiaClient::ISequoiaConnectionPtr SequoiaConnection_;
 
     std::atomic<bool> Terminated_ = false;
+
+    IMemoryUsageTrackerPtr GetMemoryUsageTracker(EMemoryCategory category) const
+    {
+        return MemoryTracker_
+            ? MemoryTracker_->WithCategory(category)
+            : GetNullMemoryUsageTracker();
+    }
 
     IChannelPtr CreateCypressChannelOrThrow(
         const IChannelPtr& cypressProxyChannel,

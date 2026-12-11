@@ -73,7 +73,11 @@ When neither `cert_chain` nor `private_key` is configured in `bus_server` and en
 
 The default `bus_server.encryption_mode = "optional"` allows both TLS and unencrypted connections. Setting only `encryption_mode = "required"` makes the controller require TLS while still using an automatically generated certificate. This setting requires encryption but does not configure the client's trust in the certificate.
 
-The direct Flow client verifies the controller against its published certificate. Verifying the controller against its published certificate through an RPC or HTTP proxy requires a proxy version that supports `certificate_pem`. When encryption is enabled, such a proxy uses the published certificate as a trust anchor while preserving the configured encryption and verification modes. To require certificate verification, set `encryption_mode = "required"` on at least the controller or the proxy and set `verification_mode = "ca"` or `"full"` on the proxy. If the proxy does not support this field and verifies certificates in `ca` or `full` mode, use a [custom certificate](#controller-tls) signed by a CA trusted by the proxy.
+The direct Flow client verifies the controller against its published certificate. When encryption is enabled, RPC and HTTP proxies that support published controller certificates read `certificate_pem` from the leader record and use it instead of the configured CA for the TLS connection to the controller. In this case, a custom CA-signed certificate is not required.
+
+To require certificate verification through a proxy, set `encryption_mode = "required"` on at least the controller or the proxy and set `verification_mode = "ca"` or `"full"` on the proxy. Using the published certificate preserves these administrator-configured modes; publication alone does not enable encryption or verification.
+
+Older proxies without this support, or proxies connecting to a controller without a published `certificate_pem`, use their configured CA. For verified TLS connections in these cases, use a [custom certificate](#controller-tls) signed by a CA trusted by the proxy.
 
 ## Custom controller TLS certificate {#controller-tls}
 

@@ -12,6 +12,8 @@
 # Please refer to the build instructions in the repository for more information about manual
 # changes in this file.
 
+add_subdirectory(unittests)
+
 add_library(library-cpp-client)
 
 
@@ -28,11 +30,13 @@ target_compile_options(library-cpp-client PRIVATE
 target_link_libraries(library-cpp-client PUBLIC
   contrib-libs-cxxsupp
   yutil
+  yt-yt-client
   yt-yt-core
   flow-controller-proto
 )
 
 target_sources(library-cpp-client PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/client/authentication.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/client/controller_channel.cpp
 )
 
