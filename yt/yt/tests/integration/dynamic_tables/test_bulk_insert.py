@@ -79,6 +79,16 @@ class TestBulkInsert(DynamicTablesBase):
     def _get_random_string(self, length):
         return ''.join(random.choice(string.ascii_uppercase + string.digits) for _ in range(length))
 
+    def _wait_for_table_unlock(self, path):
+        tablet_id = get(path + "/@tablets/0/tablet_id")
+        address = get_tablet_leader_address(tablet_id)
+
+        def is_unlocked():
+            orchid = self._find_tablet_orchid(address, tablet_id)
+            return len(orchid["dynamic_table_locks"]) == 0
+
+        wait(is_unlocked)
+
     @parametrize_external
     @pytest.mark.parametrize("freeze", [True, False])
     def test_basic_bulk_insert(self, external, freeze):
@@ -306,14 +316,7 @@ class TestBulkInsert(DynamicTablesBase):
 
         map(in_="//tmp/t_input", out="<append=%true>//tmp/t_output", command="cat")
 
-        tablet_id = get("//tmp/t_output/@tablets/0/tablet_id")
-        address = get_tablet_leader_address(tablet_id)
-
-        def wait_func():
-            orchid = self._find_tablet_orchid(address, tablet_id)
-            return len(orchid["dynamic_table_locks"]) == 0
-
-        wait(wait_func)
+        self._wait_for_table_unlock("//tmp/t_output")
 
         insert_rows("//tmp/t_output", [rows[2]])
 
@@ -765,6 +768,7 @@ class TestBulkInsert(DynamicTablesBase):
             command="cat",
         )
 
+        self._wait_for_table_unlock("//tmp/t_output")
         with raises_yt_error("Lock conflict due to concurrent bulk insert"):
             commit_transaction(tablet_tx)
 

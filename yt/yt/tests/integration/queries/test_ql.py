@@ -221,6 +221,7 @@ class TestQueriesQLRpcProxy(TestQueriesQL):
 
 
 class TestQueriesQLAuthentication(TestQueriesQL):
+    NUM_TEST_PARTITIONS = 2
     DELTA_RPC_PROXY_CONFIG = {
         "enable_authentication": True,
         "cypress_token_authenticator": {"secure": True},

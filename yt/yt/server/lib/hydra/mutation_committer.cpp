@@ -175,13 +175,12 @@ TErrorOr<IChangelogPtr> TCommitterBase::ExtractNextChangelog(TVersion version)
     }
 
     if (auto changelog = openResult.Value()) {
+        // Follower recovery may leave acknowledged records in later changelogs.
         if (Changelog_) {
-            YT_TLOG_INFO("Changelog opened, but it should not exist")
+            YT_TLOG_INFO("Existing changelog opened")
                 .With("OldChangelogId", Changelog_->GetId())
-                .With("ChangelogId", changelogId);
-            // There is a verify above that checks that mutation has version N:0 if it is not the first changelog,
-            // so this should be valid as well.
-            YT_VERIFY(changelog->GetRecordCount() == 0);
+                .With("ChangelogId", changelogId)
+                .With("RecordCount", changelog->GetRecordCount());
         }
         return changelog;
     }
@@ -590,7 +589,6 @@ void TLeaderCommitter::FlushMutations()
                 YT_UNUSED_FUTURE(req->Invoke());
 
                 followerState.NextExpectedSequenceNumber = -1;
-                followerState.LastLoggedSequenceNumber = -1;
                 followerState.Mode = EAcceptMutationsMode::Slow;
 
                 continue;
@@ -625,6 +623,7 @@ void TLeaderCommitter::FlushMutations()
         const auto& stateToSend = std::max(automatonState, InitialState_);
         request->set_committed_sequence_number(stateToSend.SequenceNumber);
         request->set_committed_segment_id(stateToSend.SegmentId);
+        request->set_acknowledged_sequence_number(followerState.LastLoggedSequenceNumber);
 
         request->set_term(EpochContext_->Term);
 
@@ -1348,18 +1347,20 @@ i64 TFollowerCommitter::GetLoggedSequenceNumber() const
     return LastLoggedSequenceNumber_;
 }
 
-void TFollowerCommitter::SetSequenceNumber(i64 number)
+void TFollowerCommitter::SetSequenceNumber(i64 appliedSequenceNumber, i64 loggedSequenceNumber)
 {
     YT_ASSERT_THREAD_AFFINITY(ControlThread);
 
+    YT_VERIFY(loggedSequenceNumber >= appliedSequenceNumber);
+
     YT_VERIFY(LoggedMutations_.empty());
-    LastLoggedSequenceNumber_ = number;
+    LastLoggedSequenceNumber_ = loggedSequenceNumber;
 
     YT_VERIFY(AcceptedMutations_.empty());
-    LastAcceptedSequenceNumber_ = number;
+    LastAcceptedSequenceNumber_ = appliedSequenceNumber;
 
     YT_VERIFY(CommittedSequenceNumber_ == -1);
-    CommittedSequenceNumber_ = number;
+    CommittedSequenceNumber_ = appliedSequenceNumber;
 }
 
 void TFollowerCommitter::BuildMonitoring(TFluentMap fluent)
@@ -1534,23 +1535,29 @@ void TFollowerCommitter::LogMutations()
         if (firstSequenceNumber < 0) {
             firstSequenceNumber = mutation->SequenceNumber;
         } else {
-            YT_VERIFY(mutation->SequenceNumber == firstSequenceNumber + std::ssize(recordsData));
+            YT_VERIFY(mutation->SequenceNumber == lastSequenceNumber + 1);
         }
         lastSequenceNumber = mutation->SequenceNumber;
 
-        recordsData.push_back(mutation->RecordData);
+        // Rebuild LoggedMutations_ from retransmitted records without appending
+        // the retained prefix again.
+        if (!Changelog_ || version.RecordId >= Changelog_->GetRecordCount()) {
+            YT_VERIFY(!Changelog_ || version.RecordId == Changelog_->GetRecordCount() + std::ssize(recordsData));
+            recordsData.push_back(mutation->RecordData);
+        } else {
+            YT_VERIFY(mutation->SequenceNumber <= LastLoggedSequenceNumber_);
+        }
         LoggedMutations_.push(std::move(mutation));
     }
 
-    if (recordsData.empty()) {
+    if (firstSequenceNumber < 0) {
         LoggingMutations_ = false;
         return;
     }
 
-    if (!Changelog_) {
-        YT_VERIFY(!isPersistenceEnabled);
-        LastLoggedSequenceNumber_ = lastSequenceNumber;
-        LoggingMutations_ = false;
+    if (!Changelog_ || recordsData.empty()) {
+        YT_VERIFY(Changelog_ || !isPersistenceEnabled);
+        OnMutationsLogged(firstSequenceNumber, lastSequenceNumber, TError());
         return;
     }
 

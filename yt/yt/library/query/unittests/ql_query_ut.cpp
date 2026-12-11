@@ -2440,6 +2440,50 @@ TEST_F(TQueryEvaluateTest, GroupByKeyTypes)
     SUCCEED();
 }
 
+TEST_F(TQueryEvaluateTest, GroupByOrderByWithoutMergeVersionedRows)
+{
+    auto split = MakeSplit({
+        TColumnSchema("k", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("suffix", EValueType::Int64, ESortOrder::Ascending),
+        TColumnSchema("v", EValueType::Int64),
+    });
+
+    auto query = Prepare(
+        "k, sum(v) as s from [//t] group by k order by k limit 1",
+        TSplitMap{{"//t", split}},
+        /*placeholderValues*/ {},
+        {
+            .BuilderVersion = DefaultExpressionBuilderVersion,
+            .AllowUnorderedGroupByWithLimit = false,
+            .MergeVersionedRows = false,
+        });
+
+    TQueryOptions options;
+    options.MergeVersionedRows = false;
+
+    auto [dataSource, coordinatedQuery] = InferRanges(
+        ColumnEvaluatorCache_,
+        query,
+        /*dataSource*/ {},
+        options,
+        New<TRowBuffer>(),
+        GetDefaultMemoryChunkProvider(),
+        Logger());
+
+    auto result = RunOnCoordinator(
+        New<TQuery>(*coordinatedQuery),
+        // Without merging, sorted stores can be read in any order, so a store with k=2
+        // may precede a store with k=1.
+        {{
+            {"k=2;suffix=0;v=20"},
+            {"k=1;suffix=0;v=10", "k=1;suffix=1;v=11"},
+        }},
+        EExecutionBackend::Native,
+        options);
+
+    ResultMatcher({MakeUnversionedOwningRow(1, 21)})(result.Rows, *query->GetTableSchema());
+}
+
 TEST_F(TQueryEvaluateTest, GroupByOrderBy)
 {
     auto split = MakeSplit({

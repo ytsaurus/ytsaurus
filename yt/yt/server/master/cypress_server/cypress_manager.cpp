@@ -5202,7 +5202,8 @@ private:
             if (node->GetType() != EObjectType::Link ||
                 !IsObjectAlive(node->GetTrunkNode()) ||
                 !node->GetReachable() ||
-                node->GetLockMode() == ELockMode::Snapshot)
+                node->GetLockMode() == ELockMode::Snapshot ||
+                !ShouldMirrorCypressLink(Bootstrap_, node->As<TLinkNode>()))
             {
                 continue;
             }

@@ -1,13 +1,14 @@
 #include "link_node_type_handler.h"
 
+#include "config.h"
+#include "cypress_manager.h"
 #include "link_node.h"
 #include "link_node_proxy.h"
-#include "shard.h"
+#include "node_detail.h"
 #include "private.h"
-#include "config.h"
+#include "shard.h"
 
-#include <yt/yt/server/master/cypress_server/cypress_manager.h>
-#include <yt/yt/server/master/cypress_server/node_detail.h>
+#include <yt/yt/server/master/cell_master/bootstrap.h>
 
 #include <yt/yt/server/master/object_server/path_resolver.h>
 
@@ -36,6 +37,13 @@ using namespace NTableClient;
 constinit const auto Logger = CypressServerLogger;
 
 ////////////////////////////////////////////////////////////////////////////////
+
+bool ShouldMirrorCypressLink(TBootstrap* bootstrap, const TLinkNode* node)
+{
+    auto shard = node->GetTrunkNode()->GetShard();
+    return shard &&
+        (bootstrap->IsPrimaryMaster() || shard != bootstrap->GetCypressManager()->GetRootCypressShard());
+}
 
 void EnqueueCypressLinkResolveRows(TBootstrap* bootstrap, TLinkNode* node)
 {
@@ -300,6 +308,10 @@ private:
     {
         TBase::DoSetReachable(node);
 
+        if (!ShouldMirrorCypressLink(GetBootstrap(), node)) {
+            return;
+        }
+
         const auto& cypressManager = GetBootstrap()->GetCypressManager();
         auto pathRootType = EPathRootType::Other;
         // TODO(danilalexeev): YT-20675. Forbid the usage of '\0' in YPath.
@@ -333,7 +345,7 @@ private:
     {
         TBase::DoSetUnreachable(node);
 
-        if (!node->ImmutableSequoiaProperties()) {
+        if (!node->ImmutableSequoiaProperties() || !ShouldMirrorCypressLink(GetBootstrap(), node)) {
             return;
         }
 

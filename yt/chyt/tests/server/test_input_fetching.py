@@ -2491,15 +2491,15 @@ class TestInferReadRange(ClickHouseTestBase):
         write_table("<append=%true>//tmp/t_str", [{"a": "aa"}, {"a": "ab"}])
         write_table("<append=%true>//tmp/t_str", [{"a": "ba"}, {"a": "bb"}])
 
-        with Clique(1, config_patch=self._get_config_patch(), export_query_log=True) as clique:
-            query_checks = {}
-
+        with (
+            Clique(1, config_patch=self._get_config_patch(), export_query_log=True) as clique,
+            clique.batch_prewhered_row_count_checks() as query_with_row_count_check,
+        ):
             def base_check(table, predicate, exact, expected=None):
                 query = f"select * from '{table}' where {predicate}"
-                response = clique.make_query(query, full_response=True)
-                query_checks[response.headers["X-ClickHouse-Query-Id"]] = (query, exact)
+                rows = query_with_row_count_check(query, exact=exact)
                 if expected is not None:
-                    assert_items_equal(response.json()["data"], expected)
+                    assert_items_equal(rows, expected)
 
             # Validation of the case of working with a timestamp type whose conversion differs between YT <-> CH.
             base_check(
@@ -2554,19 +2554,6 @@ class TestInferReadRange(ClickHouseTestBase):
 
                 base_check("//tmp/t_str", f"a IN {set_template.format(data="\'ab\', \'bb\'")}", 2, [{"a": "ab"}, {"a": "bb"}])
 
-            rows = clique.wait_and_get_query_log_rows_batch(list(query_checks))
-            for query_id, (query, expected_rows) in query_checks.items():
-                block_rows = sum(
-                    row.get("chyt_query_statistics", {})
-                    .get("secondary_query_source", {})
-                    .get("block_rows", {})
-                    .get("sum", 0)
-                    for row in rows if row["initial_query_id"] == query_id
-                )
-                assert block_rows == expected_rows, (
-                    f"{query}: expected {expected_rows} rows, got {block_rows}"
-                )
-
     @authors("buyval01")
     def test_clickhouse_bool(self):
         create(
@@ -2582,10 +2569,13 @@ class TestInferReadRange(ClickHouseTestBase):
             {"key": 1},
         ])
 
-        with Clique(1, config_patch=self._get_config_patch(), export_query_log=True) as clique:
+        with (
+            Clique(1, config_patch=self._get_config_patch(), export_query_log=True) as clique,
+            clique.batch_prewhered_row_count_checks() as query_with_row_count_check,
+        ):
             def check(pred, exact, expected):
                 query = f'select * from "//tmp/t" where {pred}'
-                res = clique.make_query_and_validate_prewhered_row_count(query, exact=exact)
+                res = query_with_row_count_check(query, exact=exact)
                 assert_items_equal(res, expected)
 
             check('1', 3, [{"key": None}, {"key": 0}, {"key": 1},])
@@ -2699,18 +2689,21 @@ class TestInferReadRange(ClickHouseTestBase):
             "yt": {"query_settings": {"composite": {"low_cardinality_mode": "all"}}}
         }
         update_inplace(config, self._get_config_patch())
-        with Clique(1, config_patch=config, export_query_log=True) as clique:
-            res = clique.make_query_and_validate_prewhered_row_count(
+        with (
+            Clique(1, config_patch=config, export_query_log=True) as clique,
+            clique.batch_prewhered_row_count_checks() as query_with_row_count_check,
+        ):
+            res = query_with_row_count_check(
                 'select value from "//tmp/t" where key = \'aa\'', exact=1
             )
             assert res == [{"value": 1}]
 
-            res = clique.make_query_and_validate_prewhered_row_count(
+            res = query_with_row_count_check(
                 'select value from "//tmp/t" where key >= \'ba\'', exact=2
             )
             assert_items_equal(res, [{"value": 3}, {"value": 4}])
 
-            res = clique.make_query_and_validate_prewhered_row_count(
+            res = query_with_row_count_check(
                 'select value from "//tmp/t" where key IN (\'aa\', \'bb\')', exact=2
             )
             assert_items_equal(res, [{"value": 1}, {"value": 4}])

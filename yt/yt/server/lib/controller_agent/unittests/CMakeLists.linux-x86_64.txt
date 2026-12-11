@@ -58,6 +58,7 @@ target_link_options(unittester-server-lib-controller-agent PRIVATE
 
 target_sources(unittester-server-lib-controller-agent PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/controller_agent/unittests/job_statistics_wire_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/server/lib/controller_agent/unittests/statistics_ut.cpp
 )
 
 

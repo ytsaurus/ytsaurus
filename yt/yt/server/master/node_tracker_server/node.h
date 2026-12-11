@@ -456,6 +456,8 @@ public:
     i64 ComputeTotalChunkRemovalQueuesSize() const;
     i64 ComputeTotalDestroyedReplicaCount() const;
 
+    bool CheckDataNodeIsAliveAndUnchanged(NHydra::TRevision revision) const;
+
 private:
     NNodeTrackerClient::TNodeAddressMap NodeAddresses_;
     std::string DefaultAddress_;

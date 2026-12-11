@@ -703,7 +703,7 @@ class TestLookup(TestSortedDynamicTablesBase):
     @authors("akozhikhov")
     @pytest.mark.parametrize("query_type", ["lookup", "select"])
     def test_lookup_row_count_sensors(self, query_type):
-        table_path = "//tmp/very_unique_t"
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
         self._create_simple_table(table_path)
         sync_mount_table(table_path)
@@ -2640,15 +2640,16 @@ class TestLookupRpcProxy(TestLookup):
 
     @authors("akozhikhov", "alexelexa")
     def test_detailed_lookup_profiling(self):
+        table_path = f"//tmp/{generate_uuid()}"
         sync_create_cells(1)
-        self._create_simple_table("//tmp/t")
-        set("//tmp/t/@enable_detailed_profiling", True)
-        sync_mount_table("//tmp/t")
+        self._create_simple_table(table_path)
+        set(f"{table_path}/@enable_detailed_profiling", True)
+        sync_mount_table(table_path)
 
         rows = [{"key": 1, "value": "one"}]
-        insert_rows("//tmp/t", rows)
+        insert_rows(table_path, rows)
 
-        node_lookup_duration_histogram = profiler_factory().at_tablet_node("//tmp/t").histogram(
+        node_lookup_duration_histogram = profiler_factory().at_tablet_node(table_path).histogram(
             name="lookup/duration")
 
         rpc_proxy = ls("//sys/rpc_proxies")[0]
@@ -2660,7 +2661,7 @@ class TestLookupRpcProxy(TestLookup):
 
         proxy_lookup_duration_histogram = profiler_factory().at_rpc_proxy(rpc_proxy).histogram(
             name="rpc_proxy/detailed_table_statistics/lookup_duration",
-            fixed_tags={"table_path": "//tmp/t", "user": "root"})
+            fixed_tags={"table_path": table_path, "user": "root"})
 
         def _check():
             def _check(lookup_duration_histogram):
@@ -2677,7 +2678,7 @@ class TestLookupRpcProxy(TestLookup):
                     if "No sensors have been collected so far" not in str(e):
                         raise e
 
-            assert lookup_rows("//tmp/t", [{"key": 1}], driver=rpc_driver) == rows
+            assert lookup_rows(table_path, [{"key": 1}], driver=rpc_driver) == rows
 
             try:
                 wait(lambda: _check(node_lookup_duration_histogram), iter=5, sleep_backoff=0.5)
@@ -2689,7 +2690,7 @@ class TestLookupRpcProxy(TestLookup):
         wait(lambda: _check())
         assert profiler_factory().at_rpc_proxy(rpc_proxy).get(
             name="rpc_proxy/detailed_table_statistics/lookup_mount_cache_wait_time",
-            tags={"table_path": "//tmp/t"},
+            tags={"table_path": table_path},
             postprocessor=lambda data: data.get('all_time_max'),
             summary_as_max_for_all_time=True,
             export_summary_as_max=True,

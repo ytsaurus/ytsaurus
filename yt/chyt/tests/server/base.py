@@ -25,6 +25,8 @@ if is_tsan_build():
 
 from gdb_helpers import attach_gdb
 
+from collections import defaultdict
+from contextlib import contextmanager
 from threading import Thread
 import os
 import errno
@@ -352,14 +354,18 @@ class Clique(object):
         assert len(self.discovery_servers) > 0
         discovery_server = self.discovery_servers[0]
         group_id = self.get_group_id()
+        clique_id = self.get_clique_id()
         try:
             instances = ls(
                 "//sys/discovery_servers/{}/orchid/discovery_server/chyt/{}/@members"
                 .format(discovery_server, group_id),
-                attributes=["host", "http_port", "monitoring_port", "job_cookie", "pid"],
+                attributes=["host", "http_port", "monitoring_port", "job_cookie", "pid", "clique_id"],
                 verbose=False,
             )
-            return [instance for instance in instances if instance.attributes]
+            return [
+                instance for instance in instances
+                if instance.attributes.get("clique_id") == clique_id
+            ]
         except YtResponseError:
             return []
 
@@ -415,6 +421,34 @@ class Clique(object):
             assert min <= block_rows <= max
 
         return result.json()["data"]
+
+    @contextmanager
+    def batch_prewhered_row_count_checks(self):
+        """Return query results immediately and validate exact row counts on exit."""
+        assert self.query_log_table_path is not None
+        query_checks = {}
+
+        def query_with_row_count_check(query, exact, **kwargs):
+            result = self.make_query(query, full_response=True, **kwargs)
+            query_checks[result.headers["X-ClickHouse-Query-Id"]] = (query, exact)
+            return result.json()["data"]
+
+        yield query_with_row_count_check
+
+        block_rows_by_query = defaultdict(int)
+        for row in self.wait_and_get_query_log_rows_batch(list(query_checks)):
+            block_rows_by_query[row["initial_query_id"]] += (
+                row.get("chyt_query_statistics", {})
+                .get("secondary_query_source", {})
+                .get("block_rows", {})
+                .get("sum", 0)
+            )
+
+        for query_id, (query, expected_rows) in query_checks.items():
+            block_rows = block_rows_by_query[query_id]
+            assert block_rows == expected_rows, (
+                f"{query}: expected {expected_rows} rows, got {block_rows}"
+            )
 
     def _print_progress(self):
         print_debug(self.op.build_progress(), "(active instance count: {})".format(self.get_active_instance_count()))
@@ -1008,6 +1042,15 @@ class ClickHouseTestBase(YTEnvSetup):
 
         # We need to inject cluster_connection into yson config.
         Clique.base_config = get_clickhouse_server_config()
+        trace_writer = Clique.base_config["logging"]["writers"].get("trace")
+        if trace_writer is not None:
+            trace_writer.update(
+                file_name=trace_writer["file_name"] + ".zst",
+                enable_compression=True,
+                compression_method="zstd",
+                compression_level=1,
+            )
+
         # COMPAT(max42): see get_clickhouse_server_config() compats.
         Clique.base_config["clickhouse"] = Clique.base_config["engine"]
         del Clique.base_config["engine"]

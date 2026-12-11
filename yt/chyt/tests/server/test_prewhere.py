@@ -144,7 +144,10 @@ class TestClickHousePrewhere(ClickHouseTestBase):
     @authors("evgenstf")
     @pytest.mark.parametrize("optimize_for", ["lookup", "scan"])
     def test_prewhere_several_chunks(self, optimize_for):
-        with Clique(1, export_query_log=True, config_patch=self.get_config_patch(False)) as clique:
+        with (
+            Clique(1, export_query_log=True, config_patch=self.get_config_patch(False)) as clique,
+            clique.batch_prewhered_row_count_checks() as query_with_row_count_check,
+        ):
             create(
                 "table",
                 "//tmp/test_table",
@@ -174,10 +177,10 @@ class TestClickHousePrewhere(ClickHouseTestBase):
             assert clique.make_query("select index from \"//tmp/test_table\" prewhere key = 'b_key'") == [
                 {"index": 1234}
             ]
-            clique.make_query_and_validate_prewhered_row_count(
+            query_with_row_count_check(
                 "select index from \"//tmp/test_table\" where key = 'b_key'", exact=102400
             )
-            clique.make_query_and_validate_prewhered_row_count(
+            query_with_row_count_check(
                 "select index from \"//tmp/test_table\" prewhere key = 'b_key'", exact=1
             )
 

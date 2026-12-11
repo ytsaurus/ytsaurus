@@ -39,6 +39,7 @@
 #include <yt/yt/core/concurrency/thread_affinity.h>
 
 #include <yt/yt/core/misc/checksum.h>
+#include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/yson/consumer.h>
 
@@ -1577,16 +1578,20 @@ IVersionedChunkWriterPtr CreateHunkEncodingVersionedWriter(
 TSharedRef GetAndValidateHunkPayload(TSharedRef fragment, const IChunkFragmentReader::TChunkFragmentRequest& request)
 {
     YT_VERIFY(fragment.Size() >= sizeof(THunkPayloadHeader));
-    auto* header = reinterpret_cast<const THunkPayloadHeader*>(fragment.Begin());
+
+    THunkPayloadHeader header;
+    const char* ptr = fragment.Begin();
+    ReadPod(ptr, header);
+
     auto payload = fragment.Slice(sizeof(THunkPayloadHeader), fragment.Size());
     auto actualChecksum = GetChecksum(payload);
-    if (actualChecksum != header->Checksum) {
+    if (actualChecksum != header.Checksum) {
         THROW_ERROR_EXCEPTION("Hunk fragment checksum mismatch")
             .With("chunk_id", request.ChunkId)
             .With("block_index", request.BlockIndex)
             .With("block_offset", request.BlockOffset)
             .With("length", request.Length)
-            .With("expected_checksum", header->Checksum)
+            .With("expected_checksum", header.Checksum)
             .With("actual_checksum", actualChecksum)
             .With("recalculated_checksum", GetChecksum(payload));
     }
@@ -2557,9 +2562,9 @@ private:
         auto* ptr = BeginWriteToBuffer(dataSize);
 
         // Write header.
-        auto* header = reinterpret_cast<THunkPayloadHeader*>(ptr);
-        header->Checksum = GetChecksum(payload);
-        ptr += sizeof(THunkPayloadHeader);
+        WritePod(ptr, THunkPayloadHeader{
+            .Checksum = GetChecksum(payload),
+        });
 
         // Write payload.
         ::memcpy(ptr, payload.Begin(), payload.Size());

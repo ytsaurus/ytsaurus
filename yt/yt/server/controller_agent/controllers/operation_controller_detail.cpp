@@ -4130,7 +4130,10 @@ void TOperationControllerBase::OnJobRunning(
         // We actually got fresh running job statistics.
 
         UpdateJobMetrics(joblet, *jobSummary, /*isJobFinished*/ false);
+    }
 
+    // NB(coteeq): Brief statistics have no sense unless they came from JP.
+    if (jobSummary->Statistics && jobSummary->HasJobProxyStatistics) {
         TErrorOr<TBriefJobStatisticsPtr> briefStatisticsOrError;
 
         try {

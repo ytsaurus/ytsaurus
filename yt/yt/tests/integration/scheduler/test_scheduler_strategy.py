@@ -3168,12 +3168,11 @@ class TestSchedulerSuspiciousJobs(YTEnvSetup):
         if not running_jobs1 or not running_jobs2:
             assert False, "Failed to have running jobs in both operations"
 
-        time.sleep(5)
-
         job1_id = next(iter(running_jobs1.keys()))
         job2_id = next(iter(running_jobs2.keys()))
 
-        time.sleep(1)
+        wait(lambda: op1.get_job_phase(job1_id) == "running" and op2.get_job_phase(job2_id) == "running")
+        time.sleep(5)
 
         suspicious1 = get(op1.get_path() + "/controller_orchid/running_jobs/{}/suspicious".format(job1_id))
         suspicious2 = get(op2.get_path() + "/controller_orchid/running_jobs/{}/suspicious".format(job2_id))

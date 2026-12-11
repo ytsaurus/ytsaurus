@@ -88,8 +88,9 @@ class TestRpcProxy(YTEnvSetup):
 
         wait(config_updated, ignore_exceptions=True)
 
-        wait(lambda: get("//sys/rpc_proxies/" + proxy_name + "/orchid/bus_server/encryption_mode") == "disabled")
-        wait(lambda: get("//sys/rpc_proxies/" + proxy_name + "/orchid/bus_server/verification_mode") == "none")
+        bus_server_path = "//sys/rpc_proxies/" + proxy_name + "/orchid/bus_server"
+        wait(lambda: get(bus_server_path + "/encryption_mode", default=None) == "disabled")
+        wait(lambda: get(bus_server_path + "/verification_mode", default=None) == "none")
 
 
 class TestRpcProxyAuthentication(YTEnvSetup):

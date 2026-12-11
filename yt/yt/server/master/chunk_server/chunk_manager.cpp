@@ -2028,6 +2028,9 @@ public:
 
         const auto& address = node->GetDefaultAddress();
 
+        auto nodeHolder = TEphemeralObjectPtr<TNode>(node);
+        auto nodeRegistrationRevision = node->GetRegistrationRevision();
+
         // Node resource usage and limits should be changed inside a mutation,
         // so we store them at the beginning of the job heartbeat processing, then work
         // with local copies and update real values via mutation at the end.
@@ -2227,6 +2230,10 @@ public:
                 }
 
                 JobController_->ScheduleJobs(jobType, &schedulingContext);
+                // Scheduling may switch context, allowing the node to be unregistered or removed.
+                if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+                    return;
+                }
             }
         }
 
@@ -2234,7 +2241,14 @@ public:
             NProto::TJobSpec jobSpec;
             jobSpec.set_type(ToProto(scheduledJob->GetType()));
 
-            if (!scheduledJob->FillJobSpec(Bootstrap_, &jobSpec)) {
+            auto fillJobSpecResult = scheduledJob->FillJobSpec(Bootstrap_, &jobSpec);
+
+            // FillJobSpec may switch context, allowing the node to be unregistered or removed.
+            if (!node->CheckDataNodeIsAliveAndUnchanged(nodeRegistrationRevision)) {
+                return;
+            }
+
+            if (!fillJobSpecResult) {
                 continue;
             }
 
