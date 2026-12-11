@@ -1,8 +1,10 @@
+from yt_dynamic_tables_base import DynamicTablesBase
 from yt_env_setup import YTEnvSetup
 
 from yt_commands import (
     alter_table, authors, create, create_user, get, insert_rows, partition_tables, raises_yt_error, read_table, read_table_partition,
-    sorted_dicts, sync_create_cells, sync_flush_table, sync_mount_table, sync_reshard_table, write_table, make_rl_ace, set as yt_set)
+    sorted_dicts, sync_create_cells, sync_flush_table, sync_mount_table, sync_reshard_table, write_table, make_rl_ace,
+    ls, wait, set as yt_set)
 
 from yt.yson import dumps, to_yson_type
 
@@ -780,6 +782,157 @@ class TestPartitionTablesCommand(TestPartitionTablesBase):
 
         assert len(actual_rows) == len(expected_rows)
         assert actual_rows == expected_rows
+
+
+class PartitionTablesDistributionBase(YTEnvSetup):
+    ENABLE_MULTIDAEMON = True
+    NUM_MASTERS = 1
+    NUM_NODES = 1
+
+    PRECOMPUTED_INPUT_SIZE_FLAG = "use_precomputed_input_size_in_partition_tables"
+
+    @pytest.fixture
+    def enable_precomputed_input_size(self):
+        if self.DRIVER_BACKEND == "rpc":
+            flag = self.PRECOMPUTED_INPUT_SIZE_FLAG
+            with DynamicTablesBase.RpcProxyDynamicConfig(f"/cluster_connection/{flag}", True):
+                proxy, = ls("//sys/rpc_proxies")
+                orchid = f"//sys/rpc_proxies/{proxy}/orchid/cluster_connection/dynamic_config/{flag}"
+                wait(lambda: get(orchid))
+                yield
+        else:
+            yield  # Enabled in the native driver's config.
+
+    @staticmethod
+    def _create_distribution_table(table):
+        chunk_count = 4
+        rows_per_chunk = 2
+        create("table", table, attributes={
+            "schema": [{"name": "value", "type": "int64"}],
+            "replication_factor": 1,
+        })
+        for chunk_index in range(chunk_count):
+            write_table(f"<append=%true>{table}", [
+                {"value": chunk_index * rows_per_chunk + row_index}
+                for row_index in range(rows_per_chunk)
+            ])
+
+        assert get(f"{table}/@chunk_count") == chunk_count
+        return chunk_count * rows_per_chunk
+
+    @authors("godgiven")
+    @pytest.mark.usefixtures("enable_precomputed_input_size")
+    @pytest.mark.parametrize("partition_mode", ["ordered", "unordered"])
+    @pytest.mark.parametrize("include_empty_ranges", [False, True])
+    def test_adjusted_partition_distribution(self, partition_mode, include_empty_ranges):
+        table = "//tmp/partition-distribution"
+        row_count = self._create_distribution_table(table)
+        max_partition_count = 4
+        input_path = table
+        if include_empty_ranges:
+            # Empty ranges inside a chunk can still yield weighted chunk specs.
+            input_path = f"{table}[#0:#{row_count},#1:#1,#3:#3,#5:#5]"
+        options = {
+            "partition_mode": partition_mode,
+            "data_weight_per_partition": 1,
+            "max_partition_count": max_partition_count,
+        }
+        partitions = partition_tables(
+            [input_path],
+            adjust_data_weight_per_partition=True,
+            **options,
+        )
+
+        if include_empty_ranges:
+            assert 0 < len(partitions) <= max_partition_count
+        else:
+            assert len(partitions) == max_partition_count
+        weights = [partition["aggregate_statistics"]["data_weight"] for partition in partitions]
+        assert min(weights) > 0
+        assert 2 * max(weights) < sum(weights), weights
+
+        TestPartitionTablesBase.check_partitions(
+            [table],
+            partitions,
+            check_row_order=partition_mode == "ordered",
+        )
+
+        if not include_empty_ranges:
+            with raises_yt_error("Maximum partition count exceeded"):
+                partition_tables([table], adjust_data_weight_per_partition=False, **options)
+
+    @authors("godgiven")
+    @pytest.mark.usefixtures("enable_precomputed_input_size")
+    @pytest.mark.parametrize("partition_mode", ["ordered", "unordered"])
+    def test_adjusted_partition_empty_input(self, partition_mode):
+        options = {
+            "partition_mode": partition_mode,
+            "data_weight_per_partition": 1,
+            "max_partition_count": 4,
+            "adjust_data_weight_per_partition": True,
+        }
+        assert partition_tables([], **options) == []
+
+        table = "//tmp/partition-empty"
+        create("table", table, attributes={"replication_factor": 1})
+        assert partition_tables([table], **options) == []
+
+        write_table(table, [{"value": 0}, {"value": 1}])
+        assert partition_tables([f"{table}[#1:#1]"], **options) == []
+
+
+class TestPartitionTablesDistributionNative(PartitionTablesDistributionBase):
+    DRIVER_BACKEND = "native"
+    DELTA_DRIVER_CONFIG = {PartitionTablesDistributionBase.PRECOMPUTED_INPUT_SIZE_FLAG: True}
+
+
+class TestPartitionTablesDistributionRpc(PartitionTablesDistributionBase):
+    DRIVER_BACKEND = "rpc"
+    ENABLE_RPC_PROXY = True
+    NUM_RPC_PROXIES = 1
+
+    @authors("godgiven")
+    def test_partition_distribution_dynamic_config(self):
+        table = "//tmp/partition-distribution-toggle"
+        self._create_distribution_table(table)
+        options = {
+            "data_weight_per_partition": 1,
+            "max_partition_count": 4,
+            "adjust_data_weight_per_partition": True,
+        }
+
+        def check_unordered_distribution(expect_skew):
+            partitions = partition_tables([table], partition_mode="unordered", **options)
+            assert len(partitions) == options["max_partition_count"]
+            statistics = [partition["aggregate_statistics"] for partition in partitions]
+            weights = [stats["data_weight"] for stats in statistics]
+            assert min(weights) > 0
+            if expect_skew:
+                assert 2 * max(weights) > sum(weights), weights
+                assert sorted(stats["row_count"] for stats in statistics) == [1, 1, 1, 5]
+            else:
+                assert 2 * max(weights) < sum(weights), weights
+                assert sorted(stats["row_count"] for stats in statistics) == [2, 2, 2, 2]
+            TestPartitionTablesBase.check_partitions([table], partitions)
+
+        check_unordered_distribution(expect_skew=True)
+
+        flag = self.PRECOMPUTED_INPUT_SIZE_FLAG
+        proxy, = ls("//sys/rpc_proxies")
+        orchid = f"//sys/rpc_proxies/{proxy}/orchid/cluster_connection/dynamic_config/{flag}"
+        with DynamicTablesBase.RpcProxyDynamicConfig(f"/cluster_connection/{flag}", True):
+            wait(lambda: get(orchid))
+            check_unordered_distribution(expect_skew=False)
+
+        wait(lambda: not get(orchid))
+        check_unordered_distribution(expect_skew=True)
+
+        partitions = partition_tables([table], partition_mode="ordered", **options)
+        assert len(partitions) <= options["max_partition_count"]
+        TestPartitionTablesBase.check_partitions([table], partitions, check_row_order=True)
+
+        for mode in ("ordered", "unordered"):
+            assert partition_tables([f"{table}[#1:#1]"], partition_mode=mode, **options) == []
 
 
 class OrderedPartitionSmallChunksBase(TestPartitionTablesBase):

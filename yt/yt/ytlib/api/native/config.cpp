@@ -630,6 +630,10 @@ void TConnectionDynamicConfig::Register(TRegistrar registrar)
     registrar.Parameter("enable_chaos_lease_transaction_participants", &TThis::EnableChaosLeaseTransactionParticipants)
         .Default(false);
 
+    // COMPAT(godgiven): Remove this flag after one release. (Now is 27.1)
+    registrar.Parameter("use_precomputed_input_size_in_partition_tables", &TThis::UsePrecomputedInputSizeInPartitionTables)
+        .Default(false);
+
     registrar.Postprocessor([] (TConnectionDynamicConfig* config) {
         if (!config->UploadTransactionPingPeriod.has_value()) {
             config->UploadTransactionPingPeriod = config->UploadTransactionTimeout / 4;

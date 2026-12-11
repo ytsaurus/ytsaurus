@@ -15,6 +15,8 @@ IChunkPoolPtr CreateChunkPool(
     std::optional<i64> dataWeightPerPartition,
     std::optional<i64> compressedDataSizePerPartition,
     std::optional<int> maxPartitionCount,
+    i64 inputDataWeight,
+    i64 inputCompressedDataSize,
     NLogging::TLogger logger);
 
 ////////////////////////////////////////////////////////////////////////////////

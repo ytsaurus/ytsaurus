@@ -99,16 +99,27 @@ TMultiTablePartitioner::TMultiTablePartitioner(
     IClientPtr client,
     std::vector<TRichYPath> paths,
     TPartitionTablesOptions options,
+    bool usePrecomputedInputSizeInPartitionTables,
     std::string user,
     NLogging::TLogger logger)
     : Client_(std::move(client))
     , Paths_(std::move(paths))
     , Options_(std::move(options))
+    , UsePrecomputedInputSizeInPartitionTables_(usePrecomputedInputSizeInPartitionTables)
     , User_(std::move(user))
     , Logger(std::move(logger))
 {
+    if (Options_.MaxPartitionCount && *Options_.MaxPartitionCount <= 0) {
+        THROW_ERROR_EXCEPTION("Maximum partition count must be positive, got %v",
+            *Options_.MaxPartitionCount);
+    }
+
     if (!Options_.DataWeightPerPartition && !Options_.CompressedDataSizePerPartition) {
         THROW_ERROR_EXCEPTION("Must specify either DataWeightPerPartition or CompressedDataSizePerPartition");
+    }
+
+    if (Options_.PartitionMode == ETablePartitionMode::Sorted) {
+        THROW_ERROR_EXCEPTION("Sorted partitioning is not supported yet");
     }
 }
 
@@ -120,8 +131,26 @@ TMultiTablePartitions TMultiTablePartitioner::PartitionTables()
         .With("MaxPartitionCount", Options_.MaxPartitionCount)
         .With("AdjustDataWeightPerPartition", Options_.AdjustDataWeightPerPartition);
 
-    InitializeChunkPool();
+    // COMPAT(godgiven): When removing the rollout flag, drop the legacy path
+    // and keep collecting input before initializing the pool.
+    if (!UsePrecomputedInputSizeInPartitionTables_) {
+        InitializeChunkPool();
+    }
+
     CollectInput();
+
+    if (UsePrecomputedInputSizeInPartitionTables_) {
+        // The unordered pool caches its target in the constructor.
+        InitializeChunkPool();
+        for (auto& dataSlice : InputDataSlices_) {
+            ChunkPool_->Add(New<TChunkStripe>(std::move(dataSlice)));
+        }
+        InputDataSlices_.clear();
+    }
+
+    YT_TLOG_INFO("Finishing chunk pool");
+    ChunkPool_->Finish();
+
     BuildPartitions();
 
     return Partitions_;
@@ -134,6 +163,8 @@ void TMultiTablePartitioner::InitializeChunkPool()
         Options_.DataWeightPerPartition,
         Options_.CompressedDataSizePerPartition,
         Options_.AdjustDataWeightPerPartition ? Options_.MaxPartitionCount : std::nullopt,
+        InputDataWeight_,
+        InputCompressedDataSize_,
         Logger);
 }
 
@@ -141,8 +172,6 @@ void TMultiTablePartitioner::CollectInput()
 {
     YT_TLOG_INFO("Collecting input")
         .With("TableCount", Paths_.size());
-
-    YT_VERIFY(ChunkPool_);
 
     int totalChunkCount = 0;
 
@@ -204,9 +233,8 @@ void TMultiTablePartitioner::CollectInput()
             FixLimitsInOrderedDynamicStore(tableIndex, inputTableInfo.Chunks);
         }
 
-        inputTables.emplace_back(TInputTable{std::move(inputTableInfo.Chunks), static_cast<int>(tableIndex)});
-
         totalChunkCount += inputTableInfo.Chunks.size();
+        inputTables.emplace_back(TInputTable{std::move(inputTableInfo.Chunks), static_cast<int>(tableIndex)});
     }
 
     if (columnarStatisticsFetcher->GetChunkCount() > 0) {
@@ -235,12 +263,8 @@ void TMultiTablePartitioner::CollectInput()
 
     FetchVersionedDataSlices();
 
-    YT_TLOG_INFO("Finishing chunk pool")
+    YT_TLOG_INFO("Input collected")
         .With("TotalChunkCount", totalChunkCount);
-
-    ChunkPool_->Finish();
-
-    YT_TLOG_INFO("Input collected");
 }
 
 void TMultiTablePartitioner::BuildPartitions()
@@ -356,12 +380,15 @@ std::vector<std::vector<TDataSliceDescriptor>> TMultiTablePartitioner::ConvertCh
 
 void TMultiTablePartitioner::AddDataSlice(int tableIndex, TDataSlicePtr dataSlice)
 {
-    YT_VERIFY(ChunkPool_);
-
     dataSlice->SetInputStreamIndex(tableIndex);
-    auto chunkStripe = New<TChunkStripe>(std::move(dataSlice));
+    if (!UsePrecomputedInputSizeInPartitionTables_) {
+        ChunkPool_->Add(New<TChunkStripe>(std::move(dataSlice)));
+        return;
+    }
 
-    ChunkPool_->Add(std::move(chunkStripe));
+    InputDataWeight_ += dataSlice->GetDataWeight();
+    InputCompressedDataSize_ += dataSlice->GetCompressedDataSize();
+    InputDataSlices_.push_back(std::move(dataSlice));
 }
 
 struct TMultiTablePartitionerTag
