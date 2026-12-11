@@ -17,7 +17,9 @@ PEERDIR(
     yt/yt/flow/library/cpp/common/unittests/mock
     yt/yt/flow/library/cpp/computation
     yt/yt/flow/library/cpp/misc
+    yt/yt/flow/library/cpp/pipeline_tables
     yt/yt/flow/library/cpp/tables
+    yt/yt/flow/library/cpp/tables/tests/lib
 )
 
 TAG(ya:huge_logs)
