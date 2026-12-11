@@ -20,6 +20,8 @@
 #include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
 
+#include <yt/yt/library/query/base/query_preparer.h>
+
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/ytree/convert.h>
 #include <yt/yt/core/ytree/fluent.h>
@@ -338,16 +340,16 @@ TEST(TExternalStateTimestampTest, ParseToSystemTimestamp)
 TEST_F(TSimpleExternalStateManagerTest, ListFiltersTimestampsAndCachesSchema)
 {
     Timestamp_ = New<TExternalStateTimestampSpec>();
-    Timestamp_->Column = "timestamp";
+    Timestamp_->Column = "event-time";
     auto manager = MakeManager();
     auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
         TColumnSchema("hash", EValueType::Uint64, ESortOrder::Ascending),
         TColumnSchema("key", EValueType::String, ESortOrder::Ascending),
-        TColumnSchema("timestamp", EValueType::Int64),
+        TColumnSchema("event-time", EValueType::Int64),
     });
     EXPECT_CALL(*Client_, GetNode(NYPath::TYPath("//table/@schema"), _))
         .WillOnce(testing::Return(MakeFuture(NYson::ConvertToYsonString(schema))));
-    EXPECT_CALL(*Client_, SelectRows(testing::HasSubstr(",timestamp FROM [//table] ORDER BY "), _))
+    EXPECT_CALL(*Client_, SelectRows("hash,key,`event-time` FROM [//table] ORDER BY hash,key LIMIT {limit}", _))
         .Times(2)
         .WillRepeatedly([schema] (const auto&, const auto&) {
             return MakeFuture(NApi::TSelectRowsResult{
@@ -421,6 +423,30 @@ TEST_F(TSimpleExternalStateManagerTest, FailedTimestampBindingLeavesKeyUnloaded)
     ExpectLookups(2);
     EXPECT_THROW_WITH_SUBSTRING(Preload(manager, {key}), "integer");
     EXPECT_THROW_WITH_SUBSTRING(Preload(manager, {key}), "integer");
+}
+
+TEST_F(TSimpleExternalStateManagerTest, ListsKeysWithQuotedColumnNames)
+{
+    auto schema = New<TTableSchema>(std::vector<TColumnSchema>{
+        TColumnSchema("offer-first", EValueType::Uint64, ESortOrder::Ascending),
+        TColumnSchema("part", EValueType::String, ESortOrder::Ascending),
+    });
+    NSimpleExternalState::TOperator table(schema, Client_, "//tmp/index");
+    EXPECT_CALL(*Client_, SelectRows(_, _))
+        .WillOnce([&] (const std::string& query, const NApi::TSelectRowsOptions& options) {
+            EXPECT_NO_THROW(NQueryClient::ParseSource(query, NQueryClient::EParseMode::Query, options.PlaceholderValues));
+            EXPECT_EQ(
+                query,
+                "`offer-first`,part FROM [//tmp/index] "
+                "ORDER BY `offer-first`,part LIMIT {limit}");
+            return MakeFuture(NApi::TSelectRowsResult{
+                .Rowset = NApi::CreateRowset(schema, MakeSharedRange(std::vector<TUnversionedRow>{})),
+            });
+        });
+
+    auto result = WaitFor(table.ListKeys(/*lowerKey*/ {}, /*upperKey*/ {}, /*offsetExclusive*/ {}, 10))
+        .ValueOrThrow();
+    EXPECT_TRUE(result.Keys.empty());
 }
 
 TEST_F(TSimpleExternalStateManagerTest, GetStateThrowsWithoutPreload)
@@ -532,6 +558,17 @@ TEST_F(TSimpleExternalStateManagerTest, EraseEvictsCachedState)
     Preload(manager, {key});
     ASSERT_EQ(std::ssize(LookedUp_), 2);
     EXPECT_EQ(LookedUp_[1], std::vector<std::string>{"k1"});
+}
+
+TEST_F(TSimpleExternalStateManagerTest, SyncWithUnchangedStateDoesNotStageRows)
+{
+    auto manager = MakeManager();
+    ExpectLookups(1);
+    Preload(manager, {MakeKey(1ul, "k1")});
+
+    auto transaction = New<TFakeRetryableTransaction>();
+    manager->Sync(transaction);
+    EXPECT_TRUE(transaction->Staged.empty());
 }
 
 TEST_F(TSimpleExternalStateManagerTest, SyncWithoutPreloadIsNoOp)
