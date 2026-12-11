@@ -36,14 +36,13 @@ using namespace NYson;
 namespace {
 
 // Select results keep the column order of this projection.
-constexpr TStringBuf LoadProjection = "partition_id, stream_id, chunk_id, data, data_codec, processed_mask, hash";
+constexpr TStringBuf LoadProjection = "partition_id, stream_id, chunk_id, data, data_codec, processed_mask";
 constexpr int LoadPartitionIdIndex = 0;
 constexpr int LoadStreamIdIndex = 1;
 constexpr int LoadChunkIdIndex = 2;
 constexpr int LoadDataIndex = 3;
 constexpr int LoadDataCodecIndex = 4;
 constexpr int LoadProcessedMaskIndex = 5;
-constexpr int LoadHashIndex = 6;
 
 constexpr TStringBuf SizeProjection = "partition_id, stream_id, chunk_id, data_size, hash";
 constexpr int SizePartitionIdIndex = 0;
@@ -83,10 +82,7 @@ public:
             TSelectRowsOptions selectRowsOptions;
             selectRowsOptions.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
 
-            HasDataSize_ = IsDataSizeColumnPresent(Context_->Client, TablePath_);
-            return HasDataSize_
-                ? LoadByDataSize(conditions, filter.PartitionId.has_value(), selectRowsOptions)
-                : LoadByRowCount(conditions, filter.PartitionId.has_value(), selectRowsOptions);
+            return LoadByDataSize(conditions, filter.PartitionId.has_value(), selectRowsOptions);
         })
             .AsyncVia(GetCurrentInvoker())
             .Run();
@@ -109,7 +105,7 @@ public:
         const i32 dataField = nameTable->GetIdOrRegisterName("data");
         const i32 dataCodecField = nameTable->GetIdOrRegisterName("data_codec");
         const i32 processedMaskField = nameTable->GetIdOrRegisterName("processed_mask");
-        const auto dataSizeField = HasDataSize_ ? std::optional(nameTable->GetIdOrRegisterName("data_size")) : std::nullopt;
+        const i32 dataSizeField = nameTable->GetIdOrRegisterName("data_size");
 
         auto rowBuffer = New<TRowBuffer>();
         std::vector<TRowModification> rows;
@@ -130,9 +126,7 @@ public:
             builder.AddValue(MakeUnversionedStringValue(dataBuf, dataField));
             builder.AddValue(MakeUnversionedInt64Value(static_cast<i64>(codecId), dataCodecField));
             builder.AddValue(MakeUnversionedStringValue(chunk.ProcessedMask, processedMaskField));
-            if (dataSizeField) {
-                builder.AddValue(MakeUnversionedInt64Value(std::ssize(dataBuf), *dataSizeField));
-            }
+            builder.AddValue(MakeUnversionedInt64Value(std::ssize(dataBuf), dataSizeField));
             auto row = rowBuffer->CaptureRow(builder.GetRow(), /*captureValues*/ true);
             totalBytes += GetDataWeight(row);
             rows.push_back(NRowModifications::TWriteRow(row));
@@ -235,27 +229,6 @@ private:
     const std::string Tag_;
     const TMetrics Metrics_;
 
-    // Set by LoadAll, which precedes writes of a computation.
-    std::atomic<bool> HasDataSize_ = false;
-
-    std::vector<TChunk> LoadByRowCount(const std::vector<std::string>& conditions, bool partitionFiltered, const TSelectRowsOptions& selectRowsOptions)
-    {
-        std::vector<TChunk> chunks;
-        ui64 lastHash = 0;
-        TSelectLimiter limiter(DynamicSpec_);
-        while (true) {
-            auto pageConditions = conditions;
-            if (!chunks.empty()) {
-                pageConditions.push_back(FormatCursor(">", chunks.back().Key, lastHash, partitionFiltered));
-            }
-            const auto limit = limiter.Get();
-            if (LoadPage(MakeSelectQuery(TablePath_, LoadProjection, pageConditions, limit), selectRowsOptions, &chunks, &lastHash) < limit) {
-                break;
-            }
-        }
-        return chunks;
-    }
-
     // Reads inline sizes without touching data hunks; a page may contain one oversized chunk.
     std::vector<TChunk> LoadByDataSize(const std::vector<std::string>& conditions, bool partitionFiltered, const TSelectRowsOptions& selectRowsOptions)
     {
@@ -318,15 +291,13 @@ private:
         auto pageConditions = conditions;
         pageConditions.push_back(FormatCursor(">=", begin.Key, begin.Hash, partitionFiltered));
         pageConditions.push_back(FormatCursor("<=", end.Key, end.Hash, partitionFiltered));
-        ui64 lastHash = 0;
-        LoadPage(MakeSelectQuery(TablePath_, LoadProjection, pageConditions, std::nullopt), selectRowsOptions, chunks, &lastHash);
+        LoadPage(MakeSelectQuery(TablePath_, LoadProjection, pageConditions, std::nullopt), selectRowsOptions, chunks);
     }
 
-    i64 LoadPage(
+    void LoadPage(
         const std::string& query,
         const TSelectRowsOptions& selectRowsOptions,
-        std::vector<TChunk>* chunks,
-        ui64* lastHash)
+        std::vector<TChunk>* chunks)
     {
         NProfiling::TWallTimer loadTimer;
         auto selectResult = WaitFor(Context_->Client->SelectRows(query, selectRowsOptions))
@@ -364,7 +335,6 @@ private:
                     .Data = std::move(rawData),
                     .ProcessedMask = std::move(processedMask),
                 });
-                *lastHash = FromUnversionedValue<ui64>(row[LoadHashIndex]);
             }
         }
         Context_->LoadThroughputThrottler->RegisterRows(Tag_, sizes);
@@ -372,8 +342,6 @@ private:
         Metrics_.SelectRows.Increment(std::ssize(sizes));
         Metrics_.SelectBytes.Increment(totalBytes);
         Metrics_.SelectTime.Record(selectElapsed);
-
-        return std::ssize(rowset->GetRows());
     }
 
     // The cursor holds literals only: the range inferrer cannot narrow a scan by a function call,

@@ -2,12 +2,6 @@
 
 #include <yt/yt/flow/library/cpp/common/spec.h>
 
-#include <yt/yt/client/api/client.h>
-
-#include <yt/yt/client/table_client/schema.h>
-
-#include <yt/yt/core/ytree/convert.h>
-
 #include <util/string/join.h>
 
 namespace NYT::NFlow::NTables {
@@ -65,21 +59,6 @@ std::string MakeSelectQuery(
         path,
         conditions.empty() ? "" : std::string(" where ") + JoinSeq(" and ", conditions),
         limit ? std::string(Format(" limit %v", *limit)) : std::string());
-}
-
-bool IsDataSizeColumnPresent(const NApi::IClientPtr& client, const NYPath::TYPath& path)
-{
-    // Mock clients in unit tests have no mount cache.
-    if (!client->GetTableMountCache()) {
-        return false;
-    }
-    // Use the client request wrapper so job recovery retries schema reads with normal diagnostics.
-    NApi::TGetNodeOptions options;
-    options.ReadFrom = NApi::EMasterChannelKind::Cache;
-    auto schemaYson = NConcurrency::WaitFor(client->GetNode(path + "/@schema", options))
-        .ValueOrThrow();
-    auto schema = NYTree::ConvertTo<NTableClient::TTableSchemaPtr>(schemaYson);
-    return schema->FindColumn("data_size") != nullptr;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

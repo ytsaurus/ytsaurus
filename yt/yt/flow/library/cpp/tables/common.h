@@ -2,8 +2,6 @@
 
 #include "public.h"
 
-#include <yt/yt/client/api/public.h>
-
 #include <yt/yt/core/ypath/public.h>
 
 namespace NYT::NFlow::NTables {
@@ -53,9 +51,6 @@ std::string MakeSelectQuery(
     TStringBuf projection,
     const std::vector<std::string>& conditions,
     std::optional<i64> limit);
-
-//! Checks whether the table at |path| has the optional data_size column.
-bool IsDataSizeColumnPresent(const NApi::IClientPtr& client, const NYPath::TYPath& path);
 
 ////////////////////////////////////////////////////////////////////////////////
 
