@@ -454,20 +454,21 @@ public:
 
             auto retentionBeginIt = Config_ || WatermarkRuntimeData_.has_value() ? ColumnValues_.end() : ColumnValues_.begin();
 
+            auto minDataTtlBeginIt = retentionBeginIt;
+
             // Apply retention config if present.
             if (Config_) {
                 YT_VERIFY(rowMaxDataTtl);
 
                 // Compute safety limit by MinDataTtl.
                 while (retentionBeginIt != ColumnValues_.begin()) {
-                    auto timestamp = (retentionBeginIt - 1)->Timestamp;
-                    if (timestamp < CurrentTimestamp_ &&
-                        TimestampDiffToDuration(timestamp, CurrentTimestamp_).first >= Config_->MinDataTtl)
-                    {
+                    if (!IsProtectedByMinDataTtl((retentionBeginIt - 1)->Timestamp)) {
                         break;
                     }
                     --retentionBeginIt;
                 }
+
+                minDataTtlBeginIt = retentionBeginIt;
 
                 // Adjust safety limit by MinDataVersions.
                 // NB: Watermark is functionally a delete timestamp for the versions it
@@ -500,20 +501,41 @@ public:
                 }
             }
 
+            // Watermark blocks expiration of live values only, i.e. those following
+            // both the watermark and the last tombstone outside MinDataTtl. Values shadowed by such a tombstone
+            // are subject to the regular safety limits computed above.
             if (watermarkTimestamp) {
-                while (retentionBeginIt != ColumnValues_.begin()) {
-                    if ((retentionBeginIt - 1)->Timestamp <= *watermarkTimestamp) {
+                auto liveBeginIt = ColumnValues_.end();
+                while (liveBeginIt != ColumnValues_.begin()) {
+                    const auto& value = *(liveBeginIt - 1);
+                    if ((value.Type == EValueType::TheBottom && (!Config_ || !IsProtectedByMinDataTtl(value.Timestamp))) ||
+                        value.Timestamp <= *watermarkTimestamp)
+                    {
                         break;
                     }
 
-                    --retentionBeginIt;
+                    --liveBeginIt;
                 }
+
+                retentionBeginIt = std::min(retentionBeginIt, liveBeginIt);
+            }
+
+            auto isTrimmedByWatermark = [&] (const TVersionedValue& value) {
+                return watermarkTimestamp.has_value() && value.Timestamp <= *watermarkTimestamp;
+            };
+
+            if (Config_ && watermarkTimestamp.has_value() && retentionBeginIt != ColumnValues_.end()) {
+                auto unprotectedCount = std::distance(retentionBeginIt, minDataTtlBeginIt);
+                retentionBeginIt = minDataTtlBeginIt - std::min<i64>(unprotectedCount, std::max(1, Config_->MinDataVersions));
             }
 
             // For aggregate columns merge values before MajorTimestamp_ and leave other values.
             int id = partialValueIt->Id;
             if (ColumnEvaluator_->IsAggregate(id) && retentionBeginIt < ColumnValues_.end()) {
-                while (retentionBeginIt != ColumnValues_.begin() && retentionBeginIt->Timestamp >= MajorTimestamp_ && !MergeRowsOnFlush_)
+                while (retentionBeginIt != ColumnValues_.begin() &&
+                    retentionBeginIt->Timestamp >= MajorTimestamp_ &&
+                    !MergeRowsOnFlush_ &&
+                    !isTrimmedByWatermark(*(retentionBeginIt - 1)))
                 {
                     --retentionBeginIt;
                 }
@@ -521,8 +543,7 @@ public:
                 if (retentionBeginIt > ColumnValues_.begin()) {
                     auto valueIt = retentionBeginIt;
                     while (true) {
-                        if (valueIt->Type == EValueType::TheBottom || (watermarkTimestamp.has_value() && valueIt->Timestamp <= *watermarkTimestamp)) {
-                            // Watermark timestamp is functionally a virtual delete tombstone.
+                        if (valueIt->Type == EValueType::TheBottom || isTrimmedByWatermark(*valueIt)) {
                             ++valueIt;
                             break;
                         }
@@ -753,13 +774,26 @@ private:
             return std::tie(lhsIndex, lhs.Id, lhs.Timestamp) < std::tie(rhsIndex, rhs.Id, rhs.Timestamp);
         };
 
-        auto deleteTimestampIt = std::lower_bound(
-            DeleteTimestamps_.begin(),
-            DeleteTimestamps_.end(),
-            MajorTimestamp_);
-        auto effectiveDeleteTimestamp = deleteTimestampIt > DeleteTimestamps_.begin()
-            ? deleteTimestampIt[-1]
-            : MinTimestamp;
+        auto effectiveDeleteTimestamp = MinTimestamp;
+        if (Config_) {
+            auto deleteTimestampIt = std::partition_point(
+                DeleteTimestamps_.begin(),
+                DeleteTimestamps_.end(),
+                [&] (TTimestamp timestamp) {
+                    return !IsProtectedByMinDataTtl(timestamp) && timestamp < MajorTimestamp_;
+                });
+            if (deleteTimestampIt != DeleteTimestamps_.begin()) {
+                effectiveDeleteTimestamp = deleteTimestampIt[-1];
+            }
+        } else {
+            auto deleteTimestampIt = std::lower_bound(
+                DeleteTimestamps_.begin(),
+                DeleteTimestamps_.end(),
+                MajorTimestamp_);
+            if (deleteTimestampIt != DeleteTimestamps_.begin()) {
+                effectiveDeleteTimestamp = deleteTimestampIt[-1];
+            }
+        }
 
         auto beginIt = std::lower_bound(
             PartialValues_.begin(),
@@ -772,7 +806,19 @@ private:
             TVersionedValue({.Id = id}, MajorTimestamp_),
             cmp);
 
+        if (Config_) {
+            while (endIt != beginIt && IsProtectedByMinDataTtl((endIt - 1)->Timestamp)) {
+                --endIt;
+            }
+        }
+
         return TRange(beginIt, endIt);
+    }
+
+    bool IsProtectedByMinDataTtl(TTimestamp timestamp) const
+    {
+        return timestamp >= CurrentTimestamp_ ||
+            TimestampDiffToDuration(timestamp, CurrentTimestamp_).first < Config_->MinDataTtl;
     }
 };
 
