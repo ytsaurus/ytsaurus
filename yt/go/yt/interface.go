@@ -543,8 +543,6 @@ type ReadTableOptions struct {
 	//
 	// When used inside of transaction, ReadTable does not create any additional transactions.
 	//
-	// Internal retries continue indefinitely. User must set appropriate timeout on request context.
-	//
 	// This is experimental option, that is currently off by default.
 	Smart *bool
 

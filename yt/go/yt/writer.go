@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
-	"net/http"
 	"time"
 
 	"golang.org/x/xerrors"
@@ -16,15 +14,11 @@ import (
 	"go.ytsaurus.tech/yt/go/skiff"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
-	"go.ytsaurus.tech/yt/go/yterrors"
 )
 
 var errYtWriterClosed = errors.New("yt: writer is closed")
 
 const (
-	defaultRetryBackoff        = 3 * time.Second
-	chunkErrorRetryBackoff     = 60 * time.Second
-	rateLimitRetryBackoff      = 60 * time.Second
 	defaultBatchSize           = 512 * 1024 * 1024
 	writeTableAttemptTxTimeout = 60 * time.Second
 )
@@ -288,7 +282,7 @@ func writeBatchWithRetries(ctx context.Context, yc cypressWithBeginTx, retryCoun
 
 		lastErr = err
 
-		backoff := tryGetBackoffDuration(err)
+		backoff := retry.TryGetBackoffDuration(err)
 		if backoff == nil {
 			return err
 		}
@@ -398,56 +392,6 @@ func (e *skiffEncoder) encode(value any) error {
 
 func (e *skiffEncoder) finish() error {
 	return e.encoder.Flush()
-}
-
-func tryGetBackoffDuration(err error) *time.Duration {
-	var httpErr *yterrors.HTTPError
-	if errors.As(err, &httpErr) {
-		switch httpErr.StatusCode {
-		case http.StatusTooManyRequests:
-			return ptr.T(rateLimitRetryBackoff)
-		case http.StatusInternalServerError, http.StatusServiceUnavailable:
-			return ptr.T(defaultRetryBackoff)
-		}
-	}
-
-	errorCodes := yterrors.GetErrorCodes(err)
-
-	if _, ok := errorCodes[yterrors.CodeRequestQueueSizeLimitExceeded]; ok {
-		return ptr.T(rateLimitRetryBackoff)
-	}
-	if _, ok := errorCodes[yterrors.CodeRPCRequestQueueSizeLimitExceeded]; ok {
-		return ptr.T(rateLimitRetryBackoff)
-	}
-
-	if retry.IsRetriableChunkError(err) {
-		return ptr.T(chunkErrorRetryBackoff)
-	}
-
-	if retry.IsRetriableHTTPResponseError(err) {
-		return ptr.T(defaultRetryBackoff)
-	}
-
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
-		var lookupErr *net.DNSError
-		if errors.As(err, &lookupErr) && lookupErr.IsNotFound {
-			return nil
-		}
-
-		if tcp, ok := opErr.Addr.(*net.TCPAddr); ok && tcp.IP.IsLoopback() {
-			return nil
-		}
-
-		return ptr.T(defaultRetryBackoff)
-	}
-
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return ptr.T(defaultRetryBackoff)
-	}
-
-	return nil
 }
 
 type (

@@ -3,7 +3,6 @@ package yt
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"slices"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"golang.org/x/xerrors"
 
 	"go.ytsaurus.tech/library/go/ptr"
+	"go.ytsaurus.tech/yt/go/internal/retry"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 )
@@ -102,10 +102,7 @@ func (r *fileReader) Read(p []byte) (int, error) {
 }
 
 func (r *fileReader) backoff(err error, retries *uint64) bool {
-	d := tryGetBackoffDuration(err)
-	if d == nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-		d = ptr.T(defaultRetryBackoff)
-	}
+	d := retry.TryGetReadBackoffDuration(err)
 	if d == nil || *retries >= r.retryCount {
 		return false
 	}
@@ -260,10 +257,7 @@ func (r *retryingTableReader) backoff(err error, retries *uint64) bool {
 	if r.returned && !r.resumable {
 		return false
 	}
-	d := tryGetBackoffDuration(err)
-	if d == nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-		d = ptr.T(defaultRetryBackoff)
-	}
+	d := retry.TryGetReadBackoffDuration(err)
 	if d == nil || *retries >= r.retryCount {
 		return false
 	}
