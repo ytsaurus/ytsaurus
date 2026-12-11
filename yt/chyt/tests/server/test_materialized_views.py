@@ -1454,6 +1454,10 @@ class TestMaterializedViewsQueue(MaterializedViewsTestBase, ClickHouseTestBase, 
             ])
 
             wait(lambda: read_table(f"{self.tmp_path}/int_target") == [{"key": 2, "value": 42}], timeout=10)
+            wait(lambda: any(
+                partition["partition_index"] == 0 and partition["last_error"]
+                for partition in get(progress_path)["partitions"]
+            ), timeout=10)
             progress = get(progress_path)
             partitions = {
                 partition["partition_index"]: partition

@@ -149,7 +149,7 @@ struct TMaterializedViewPartitionProgress
     }
 };
 
-DECLARE_REFCOUNTED_STRUCT(TMaterializedViewPartitionProgress);
+DECLARE_REFCOUNTED_STRUCT(TMaterializedViewPartitionProgress)
 DEFINE_REFCOUNTED_TYPE(TMaterializedViewPartitionProgress)
 
 class TMaterializedViewProgress
@@ -384,7 +384,6 @@ struct TPartitionInfo
     i64 RowCount = 0;
 };
 
-
 std::vector<TPartitionInfo> FetchPartitionInfos(
     const NNative::IClientPtr& client,
     TTransactionId transactionId,
@@ -615,13 +614,10 @@ TMaterializedViewProgressPtr ApplyRefreshResults(
         progress->NextPartitionIndex = (results.back().ProgressIndex + 1) % std::ssize(partitions);
     }
 
-    bool allPartitionsFailed = !partitions.empty();
-    for (const auto& partition : partitions) {
-        if (partition->LastError.empty()) {
-            allPartitionsFailed = false;
-            break;
-        }
-    }
+    bool allPartitionsFailed = !partitions.empty() &&
+        std::ranges::all_of(partitions, [] (const auto& partition) {
+            return !partition->LastError.empty();
+        });
 
     progress->LastError = allPartitionsFailed ? "All materialized view partitions are in a failed state" : "";
 
@@ -1291,9 +1287,10 @@ private:
                 query = std::move(queries[index]),
                 settings
             ] () mutable {
-                TTransactionStartOptions options;
-                options.ParentId = Transaction_->GetId();
-                options.Timeout = Handler_->Config_->TransactionTimeout;
+                TTransactionStartOptions options{
+                    .Timeout = Handler_->Config_->TransactionTimeout,
+                    .ParentId = Transaction_->GetId(),
+                };
                 auto transaction = WaitFor(Client_->StartTransaction(ETransactionType::Master, options))
                     .ValueOrThrow();
 
