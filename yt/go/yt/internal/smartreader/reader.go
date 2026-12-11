@@ -7,7 +7,6 @@ import (
 
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/yt/go/internal/retry"
-	"go.ytsaurus.tech/yt/go/skiff"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yt"
 )
@@ -17,8 +16,7 @@ func Enabled(options *yt.ReadTableOptions) bool {
 		return false
 	}
 	// A smart reader counts control attributes as rows, so it would skip rows after a retry.
-	_, isSkiff := options.Format.(skiff.Format)
-	return options.ControlAttributes == nil && (options.Format == nil || isSkiff)
+	return options.ControlAttributes == nil
 }
 
 func NewReaderInNewTx(

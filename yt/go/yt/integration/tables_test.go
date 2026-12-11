@@ -842,10 +842,16 @@ func (s *Suite) TestReadTableUnsupportedOptions(ctx context.Context, t *testing.
 	_, err := yc.CreateNode(ctx, path, yt.NodeTable, nil)
 	require.NoError(t, err)
 
-	for _, smart := range []*bool{nil, ptr.Bool(true)} {
-		_, err = yc.ReadTable(ctx, path, &yt.ReadTableOptions{Smart: smart, Format: "dsv"})
-		require.Error(t, err)
+	_, err = yc.ReadTable(ctx, path, &yt.ReadTableOptions{Format: "dsv"})
+	require.ErrorContains(t, err, "unexpected output format")
 
+	r, err := yc.ReadTable(ctx, path, &yt.ReadTableOptions{Smart: ptr.Bool(true), Format: "dsv"})
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+	require.False(t, r.Next())
+	require.ErrorContains(t, r.Err(), "unexpected output format")
+
+	for _, smart := range []*bool{nil, ptr.Bool(true)} {
 		controlAttributes := map[string]any{"enable_key_switch": true}
 		_, err = yc.ReadTable(ctx, path, &yt.ReadTableOptions{Smart: smart, ControlAttributes: controlAttributes})
 		require.Error(t, err)
