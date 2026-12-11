@@ -11,11 +11,12 @@ namespace NYT::NExecNode {
 struct IHostVolumeManager
     : public IVolumeManager
 {
-    virtual TFuture<std::vector<TVolumeResultPtr>> PrepareNonRootVolumes(
+    virtual TFuture<TVolumesPreparationResult> PrepareNonRootVolumes(
         const std::optional<std::string>& sandboxPath,
         const TJobId& jobId,
         const std::vector<TBaseVolumeParamsPtr>& volumes,
-        const std::vector<TVolumeMountPtr>& volumeMounts) = 0;
+        const std::vector<TVolumeMountPtr>& volumeMounts,
+        const TJobFSSecretaryPtr& fsSecretary) = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IHostVolumeManager)

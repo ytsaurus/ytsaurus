@@ -12,6 +12,8 @@
 
 #include <yt/yt/library/nbd/config.h>
 
+#include <yt/yt/core/misc/error.h>
+
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/yson/string.h>
@@ -86,6 +88,7 @@ struct TSandboxNbdRootVolumeSpec
     TRWNbdVolumeBackendSpec BackendSpec;
 
     bool operator==(const TSandboxNbdRootVolumeSpec&) const = default;
+    bool IsStaticDescriptionEqualTo(const TSandboxNbdRootVolumeSpec& other) const;
 };
 
 void FormatValue(TStringBuilderBase* builder, const TSandboxNbdRootVolumeSpec& volumeSpec, TStringBuf spec);
@@ -140,6 +143,7 @@ public:
     TBaseVolumeParams(std::string volumeId, EVolumeType volumeType, int userId);
 
     bool operator==(const TBaseVolumeParams& other) const;
+    bool IsStaticDescriptionEqualTo(const TBaseVolumeParams& other) const;
 
     virtual void Format(TStringBuilderBase* builder) const;
 
@@ -235,6 +239,15 @@ public:
 
 DECLARE_REFCOUNTED_CLASS(TVolumeResult)
 DEFINE_REFCOUNTED_TYPE(TVolumeResult)
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Successfully prepared volumes and errors from the same batch.
+struct TVolumesPreparationResult
+{
+    std::vector<TVolumeResultPtr> Volumes;
+    TError Error;
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 

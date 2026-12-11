@@ -1652,11 +1652,17 @@ class YTEnvSetup(object):
             shared_dir = os.path.join(cluster_path, "tmp")
             if not os.path.exists(shared_dir):
                 os.mkdir(shared_dir)
-            config["exec_node"].setdefault("root_fs_binds", []).append({
+            test_bind = {
                 "internal_path": shared_dir,
                 "external_path": shared_dir,
                 "read_only": False,
-            })
+            }
+            config["exec_node"].setdefault("root_fs_binds", []).append(test_bind)
+            if cls._get_effective_job_environment_type() == "porto":
+                config["exec_node"]["slot_manager"]["job_environment"].setdefault(
+                    "test_sidecar_binds",
+                    [],
+                ).append(test_bind)
 
             if node_flavors_length != 0:
                 config["flavors"] = cls.DELTA_NODE_FLAVORS[index]

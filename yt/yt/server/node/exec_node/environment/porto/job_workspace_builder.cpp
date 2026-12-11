@@ -2,6 +2,7 @@
 
 #include "job_fs_secretary.h"
 #include "slot.h"
+#include "slot_location.h"
 
 #include <yt/yt/server/node/exec_node/allocation.h>
 #include <yt/yt/server/node/exec_node/job_fs_secretary.h>
@@ -17,6 +18,7 @@
 #include <yt/yt/core/concurrency/delayed_executor.h>
 #include <yt/yt/core/concurrency/thread_affinity.h>
 
+#include <yt/yt/core/misc/collection_helpers.h>
 #include <yt/yt/core/misc/fs.h>
 
 #include <library/cpp/yt/memory/non_null_ptr.h>
@@ -55,9 +57,9 @@ public:
 private:
     const TGpuManagerPtr GpuManager_;
 
-    TPortoJobFSSecretary& GetFSSecretary() const
+    TPortoJobFSSecretaryPtr GetFSSecretary() const
     {
-        return static_cast<TPortoJobFSSecretary&>(*Context_.FSSecretary);
+        return StaticPointerCast<TPortoJobFSSecretary>(Context_.FSSecretary);
     }
 
     TPortoUserSlotPtr GetSlot() const
@@ -73,8 +75,8 @@ private:
         SetJobPhase(EJobPhase::PreparingLayers);
 
         auto slot = GetSlot();
-        const auto& fsSecretary = Context_.FSSecretary;
-        auto rootVolumeParams = fsSecretary->GetRootVolumeParams();
+        auto fsSecretary = GetFSSecretary();
+        auto rootVolumeParams = fsSecretary->GetJobRootVolumeParams();
 
         if (fsSecretary->GetDockerImage() && !rootVolumeParams) {
             return MakeFuture(TError(
@@ -82,28 +84,23 @@ private:
                 "External docker image is not supported in Porto job environment"));
         }
 
-        if (Context_.Job->HasUserJobSpec() &&
-            (!rootVolumeParams ||
-             rootVolumeParams->LayerArtifactKeys.GetAll().empty() ||
-             !Context_.Job->HasRootVolumeLayers()))
-        {
+        if (!rootVolumeParams && fsSecretary->HasJobVolumeRequests()) {
             return MakeFuture(TError(
                 NExecNode::EErrorCode::UserJobWithoutLayers,
-                "User job in Porto environment requires at least one root filesystem layer"));
+                "User job in Porto environment requires at least one root filesystem layer "
+                "when job volumes or a sandbox disk quota are requested"));
         }
 
         THashSet<TArtifactKey> uniqueLayers;
         auto tryInsertLayerKey = [&] (const TArtifactKey& key) {
-            if (!GetFSSecretary().HasPreparedLayer(key)) {
+            if (!fsSecretary->HasPreparedLayer(key)) {
                 uniqueLayers.insert(key);
             }
         };
 
-        if (!fsSecretary->GetRootVolume()) {
-            if (rootVolumeParams) {
-                for (const auto& key : rootVolumeParams->LayerArtifactKeys.GetAll()) {
-                    tryInsertLayerKey(key);
-                }
+        for (const auto& params : fsSecretary->GetRootVolumesToPrepare()) {
+            for (const auto& key : params->LayerArtifactKeys.GetAll()) {
+                tryInsertLayerKey(key);
             }
         }
 
@@ -120,9 +117,9 @@ private:
         }
 
         const TVirtualSandboxOptions* virtualSandboxOptions = nullptr;
-        if (!fsSecretary->GetRootVolume()) {
+        if (!fsSecretary->GetJobRootVolume()) {
             if (const auto& data = fsSecretary->GetVirtualSandboxOptions();
-                data && !GetFSSecretary().HasPreparedLayer(data->ArtifactKey))
+                data && !fsSecretary->HasPreparedLayer(data->ArtifactKey))
             {
                 virtualSandboxOptions = &*data;
             }
@@ -184,14 +181,14 @@ private:
                         std::move(layerOptions[i].ArtifactKey),
                         std::move(overlayDataArray[i]));
                 }
-                GetFSSecretary().AddPreparedLayers(std::move(preparedLayers));
+                GetFSSecretary()->AddPreparedLayers(std::move(preparedLayers));
 
                 YT_TLOG_INFO("All layers prepared");
                 SetNowTime(TimePoints_.PrepareLayersFinishTime);
             }).AsyncVia(Invoker_));
     }
 
-    TFuture<void> DoPrepareRootVolume() override
+    TFuture<void> DoPrepareRootVolumes() override
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
@@ -199,65 +196,46 @@ private:
         SetJobPhase(EJobPhase::PreparingVolumes);
 
         auto slot = GetSlot();
-        auto rootVolumeParams = Context_.FSSecretary->GetRootVolumeParams();
 
-        // Check if root volume can be reused from previous job in the allocation.
-        if (const auto& existingRootVolume = Context_.FSSecretary->GetRootVolume()) {
-            YT_VERIFY(Context_.FSSecretary->IsRootVolumeReusable());
+        SetNowTime(TimePoints_.PrepareRootVolumeStartTime);
 
-            YT_TLOG_INFO("Reusing root volume from previous job")
-                .With("VolumePath", existingRootVolume->GetPath());
-
-            SetNowTime(TimePoints_.PrepareRootVolumeStartTime);
-            ResultHolder_.RootVolume = existingRootVolume;
-            SetNowTime(TimePoints_.PrepareRootVolumeFinishTime);
-            return OKFuture;
+        auto fsSecretary = GetFSSecretary();
+        auto volumes = fsSecretary->GetRootVolumesToPrepare();
+        std::vector<std::vector<TOverlayData>> perVolumeOverlayData;
+        perVolumeOverlayData.reserve(volumes.size());
+        for (const auto& params : volumes) {
+            perVolumeOverlayData.push_back(fsSecretary->GetPreparedOverlayData(*params));
         }
 
-        if (rootVolumeParams) {
-            SetNowTime(TimePoints_.PrepareRootVolumeStartTime);
+        TVolumePreparationOptions options;
+        options.JobId = Context_.Job->GetId();
+        options.ArtifactDownloadContext = Context_.ArtifactDownloadContext;
+        options.UserSandboxOptions = Context_.UserSandboxOptions;
 
-            YT_TLOG_INFO("Preparing root volume")
-                .With("LayerCount", rootVolumeParams->LayerArtifactKeys.GetAll().size())
-                .With("HasVirtualSandbox", Context_.UserSandboxOptions.VirtualSandboxOptions.has_value());
-
-            TVolumePreparationOptions options;
-            options.JobId = Context_.Job->GetId();
-            options.ArtifactDownloadContext = Context_.ArtifactDownloadContext;
-            options.UserSandboxOptions = Context_.UserSandboxOptions;
-
-            return slot->PrepareRootVolume(
-                GetFSSecretary().GetPreparedRootVolumeOverlayData(),
-                rootVolumeParams,
-                options)
-                    .Apply(
-                        BIND([slot, this, this_ = MakeStrong(this)] (const TErrorOr<IVolumePtr>& volumeOrError) {
-                            if (!volumeOrError.IsOK()) {
-                                YT_TLOG_WARNING("Failed to prepare root volume")
-                                    .With(volumeOrError);
-
-                                THROW_ERROR_EXCEPTION(NExecNode::EErrorCode::RootVolumePreparationFailed, "Failed to prepare root volume")
-                                    .With(volumeOrError);
-                            }
-
-                            ResultHolder_.RootVolume = volumeOrError.Value();
-
-                            return slot->CreateRootVolumeDirectories(
-                                std::move(volumeOrError.Value()),
-                                Context_.UserSandboxOptions.UserId)
-                                    .Apply(
-                                        BIND([this, this_ = MakeStrong(this)] {
-                                            YT_TLOG_DEBUG("Root volume prepared");
-                                            SetNowTime(TimePoints_.PrepareRootVolumeFinishTime);
-                                        })
-                                        .AsyncVia(Invoker_));
-
-                        })
-                        .AsyncVia(Invoker_));
-        } else {
-            YT_TLOG_DEBUG("Root volume preparation is not needed");
-            return OKFuture;
+        for (const auto& [volumeId, volume] : fsSecretary->GetRootVolumes()) {
+            YT_TLOG_INFO("Reusing root volume")
+                .With("VolumeId", volumeId)
+                .With("VolumePath", volume->Volume->GetPath());
         }
+
+        return slot->PrepareRootVolumes(volumes, std::move(perVolumeOverlayData), fsSecretary, options)
+            .AsUnique()
+            .Apply(BIND([slot, fsSecretary, this, this_ = MakeStrong(this)] (TErrorOr<TVolumesPreparationResult>&& resultOrError) {
+                auto& result = resultOrError.ValueOrThrow(
+                    NExecNode::EErrorCode::RootVolumePreparationFailed,
+                    "Failed to prepare root volumes");
+                return PreparePortoRootVolumeDirectories(
+                    result,
+                    fsSecretary,
+                    Invoker_,
+                    BIND([slot, userId = Context_.UserSandboxOptions.UserId] (const IVolumePtr& rootVolume) {
+                        return slot->CreateRootVolumeDirectories(rootVolume, userId);
+                    }));
+            }).AsyncVia(Invoker_))
+            .Apply(BIND([this, this_ = MakeStrong(this)] {
+                YT_ASSERT_THREAD_AFFINITY(JobThread);
+                SetNowTime(TimePoints_.PrepareRootVolumeFinishTime);
+            }).AsyncVia(Invoker_));
     }
 
     TFuture<void> DoPrepareNonRootVolumes() override
@@ -266,48 +244,41 @@ private:
 
         SetNowTime(TimePoints_.PrepareNonRootVolumesStartTime);
 
-        const auto& volumes = Context_.FSSecretary->GetNonRootVolumesToPrepare();
-        if (volumes.empty()) {
+        auto fsSecretary = GetFSSecretary();
+        if (fsSecretary->GetNonRootVolumeParams().empty()) {
             SetNowTime(TimePoints_.PrepareNonRootVolumesFinishTime);
             return OKFuture;
         }
 
-        auto slot = GetSlot();
-
+        auto volumes = fsSecretary->GetNonRootVolumesToPrepare();
         std::vector<std::vector<TOverlayData>> perVolumeOverlayData;
         perVolumeOverlayData.reserve(volumes.size());
         for (const auto& volume : volumes) {
-            perVolumeOverlayData.push_back(GetFSSecretary().GetPreparedNonRootVolumeOverlayData(*volume));
+            perVolumeOverlayData.push_back(fsSecretary->GetPreparedOverlayData(*volume));
         }
 
-        return slot->PrepareNonRootVolumes(
+        return GetSlot()->PrepareNonRootVolumes(
             Context_.Job->GetId(),
-            ResultHolder_.RootVolume,
+            GetJobRootVolume(),
             volumes,
             std::move(perVolumeOverlayData),
-            Context_.UserSandboxOptions.JobVolumeMounts)
+            Context_.UserSandboxOptions.JobVolumeMounts,
+            fsSecretary)
             .AsUnique()
-            .Apply(
-                BIND([slot, this, this_ = MakeStrong(this)] (TErrorOr<std::vector<TVolumeResultPtr>>&& volumeResultsOrError) {
-                    if (!volumeResultsOrError.IsOK()) {
-                        THROW_ERROR_EXCEPTION(NExecNode::EErrorCode::NonRootVolumePreparationFailed, "Failed to prepare non-root volumes")
-                            .With(volumeResultsOrError);
-                    }
+            .Apply(BIND([this, this_ = MakeStrong(this)] (TErrorOr<TVolumesPreparationResult>&& resultOrError) {
+                if (!resultOrError.IsOK()) {
+                    THROW_ERROR_EXCEPTION(NExecNode::EErrorCode::NonRootVolumePreparationFailed, "Failed to prepare non-root volumes")
+                        .With(resultOrError);
+                }
 
-                    Context_.PreparedNonRootVolumes = std::move(volumeResultsOrError.Value());
-
-                    YT_TLOG_DEBUG("Prepared non-root volumes")
-                        .With("Volumes", MakeFormattableView(
-                            Context_.PreparedNonRootVolumes,
-                            [] (TNonNullPtr<TStringBuilderBase> builder, const TVolumeResultPtr& result) {
-                                builder->AppendFormat("{VolumeId: %v, VolumePath: %v}",
-                                    result->VolumeId,
-                                    result->Volume->GetPath());
-                            }));
-                    SetNowTime(TimePoints_.PrepareNonRootVolumesFinishTime);
-                })
-                .AsyncVia(Invoker_))
-            // TODO(krasovav): Remove it (YT-27698)
+                auto& result = resultOrError.Value();
+                if (!result.Error.IsOK()) {
+                    THROW_ERROR_EXCEPTION(NExecNode::EErrorCode::NonRootVolumePreparationFailed, "Failed to prepare non-root volumes")
+                        .With(result.Error);
+                }
+                SetNowTime(TimePoints_.PrepareNonRootVolumesFinishTime);
+            }).AsyncVia(Invoker_))
+            // TODO(krasovav): Remove it (YT-27698).
             .ToUncancelable();
     }
 
@@ -316,46 +287,35 @@ private:
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
         auto slot = GetSlot();
-        const auto gpuVolumeParams = Context_.FSSecretary->GetGpuCheckVolumeParams();
+        auto fsSecretary = GetFSSecretary();
+        const auto gpuVolumeParams = fsSecretary->GetGpuCheckVolumeParams();
 
-        if (gpuVolumeParams) {
-            SetNowTime(TimePoints_.PrepareGpuCheckVolumeStartTime);
-
-            YT_TLOG_INFO("Preparing GPU check volume")
-                .With("Volume", gpuVolumeParams);
-
-            TVolumePreparationOptions options;
-            options.JobId = Context_.Job->GetId();
-            options.ArtifactDownloadContext = Context_.ArtifactDownloadContext;
-
-            return slot->PrepareGpuCheckVolume(
-                GetFSSecretary().GetPreparedGpuCheckVolumeOverlayData(),
-                gpuVolumeParams,
-                options)
-                .Apply(BIND([this, this_ = MakeStrong(this)] (const TErrorOr<IVolumePtr>& volumeOrError) {
-                    if (!volumeOrError.IsOK()) {
-                        YT_TLOG_WARNING("Failed to prepare GPU check volume")
-                            .With(volumeOrError);
-
-                        THROW_ERROR_EXCEPTION(NExecNode::EErrorCode::RootVolumePreparationFailed, "Failed to prepare GPU check volume")
-                            .With(volumeOrError);
-                    }
-
-                    YT_TLOG_DEBUG("GPU check volume prepared");
-
-                    ResultHolder_.GpuCheckVolume = volumeOrError.Value();
-
-                    SetNowTime(TimePoints_.PrepareGpuCheckVolumeFinishTime);
-                }).AsyncVia(Invoker_));
-        } else {
+        if (!gpuVolumeParams) {
             YT_TLOG_DEBUG("GPU check volume preparation is not needed");
             return OKFuture;
         }
 
-        return OKFuture;
+        SetNowTime(TimePoints_.PrepareGpuCheckVolumeStartTime);
+        YT_TLOG_INFO("Preparing GPU check volume")
+            .With("Volume", gpuVolumeParams);
+
+        TVolumePreparationOptions options;
+        options.JobId = Context_.Job->GetId();
+        options.ArtifactDownloadContext = Context_.ArtifactDownloadContext;
+
+        return slot->PrepareGpuCheckVolume(
+            fsSecretary->GetPreparedOverlayData(*gpuVolumeParams),
+            gpuVolumeParams,
+            fsSecretary,
+            options)
+            .Apply(BIND([this, this_ = MakeStrong(this)] (const TError& error) {
+                error.ThrowOnError(NExecNode::EErrorCode::RootVolumePreparationFailed, "Failed to prepare GPU check volume");
+                YT_TLOG_DEBUG("GPU check volume prepared");
+                SetNowTime(TimePoints_.PrepareGpuCheckVolumeFinishTime);
+            }).AsyncVia(Invoker_));
     }
 
-    TFuture<void> DoBindRootVolume() override
+    TFuture<void> DoBindJobRootVolume() override
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
@@ -363,8 +323,9 @@ private:
         SetJobPhase(EJobPhase::LinkingVolumes);
 
         auto slot = GetSlot();
-        if (ResultHolder_.RootVolume && !Context_.UserSandboxOptions.DisableRbindRootVolume) {
-            return slot->RbindRootVolume(ResultHolder_.RootVolume)
+        auto rootVolume = GetJobRootVolume();
+        if (rootVolume && !Context_.UserSandboxOptions.DisableRbindRootVolume) {
+            return slot->RbindRootVolume(rootVolume)
                 .Apply(BIND(
                     [
                         this,
@@ -377,8 +338,6 @@ private:
                             THROW_ERROR_EXCEPTION(NExecNode::EErrorCode::RootVolumePreparationFailed, "Failed to prepare root volume")
                                 .With(volumeOrError);
                         }
-
-                        ResultHolder_.RootVolume = std::move(volumeOrError.Value());
                     })
                     .AsyncVia(Invoker_))
                 .ToImmediatelyCancelable();
@@ -394,46 +353,36 @@ private:
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
         ValidateJobPhase(EJobPhase::LinkingVolumes);
-
         SetNowTime(TimePoints_.LinkVolumesStartTime);
 
-        // Combine newly prepared volumes with reused volumes.
-        std::vector<TVolumeResultPtr> allVolumes;
-        allVolumes.reserve(Context_.PreparedNonRootVolumes.size() + Context_.ReusedNonRootVolumes.size());
-        allVolumes.insert(allVolumes.end(), Context_.PreparedNonRootVolumes.begin(), Context_.PreparedNonRootVolumes.end());
-        allVolumes.insert(allVolumes.end(), Context_.ReusedNonRootVolumes.begin(), Context_.ReusedNonRootVolumes.end());
-
         auto slot = GetSlot();
-        return slot->LinkVolumes(ResultHolder_.RootVolume, allVolumes, Context_.UserSandboxOptions.JobVolumeMounts)
-            .Apply(BIND([this, this_ = MakeStrong(this)] (const TErrorOr<void>& error) mutable {
-                if (!error.IsOK()) {
-                    THROW_ERROR_EXCEPTION(NExecNode::EErrorCode::NonRootVolumeLinkingFailed, "Failed to link non-root volumes")
-                        .With(error);
+        auto volumes = GetValues(Context_.FSSecretary->GetNonRootVolumes());
+
+        std::vector<TFuture<void>> linkFutures;
+        linkFutures.push_back(slot->LinkVolumes(GetJobRootVolume(), volumes, Context_.UserSandboxOptions.JobVolumeMounts));
+        for (const auto& [_, volumeMounts] : Context_.FSSecretary->GetSidecarsVolumeMounts()) {
+            if (volumeMounts.size() <= 1) {
+                continue;
+            }
+
+            auto rootMountIt = std::find_if(volumeMounts.begin(), volumeMounts.end(), [] (const auto& volumeMount) {
+                return volumeMount->MountPath == TAbsoluteNormalizedPath("/");
+            });
+            YT_VERIFY(rootMountIt != volumeMounts.end());
+
+            auto rootVolume = Context_.FSSecretary->GetRootVolume((*rootMountIt)->VolumeId);
+            YT_VERIFY(rootVolume);
+            linkFutures.push_back(slot->LinkVolumes(rootVolume, volumes, volumeMounts));
+        }
+
+        return AllSet(std::move(linkFutures))
+            .Apply(BIND([this, this_ = MakeStrong(this)] (const std::vector<TError>& errors) {
+                for (const auto& error : errors) {
+                    error.ThrowOnError(NExecNode::EErrorCode::NonRootVolumeLinkingFailed, "Failed to link non-root volumes");
                 }
 
                 YT_TLOG_DEBUG("Linked non-root volumes")
-                    .With("PreparedVolumes", MakeFormattableView(
-                        Context_.PreparedNonRootVolumes,
-                        [] (TNonNullPtr<TStringBuilderBase> builder, const TVolumeResultPtr& result) {
-                            builder->AppendFormat(
-                                "{VolumeId: %v, VolumePath: %v}",
-                                result->VolumeId,
-                                result->Volume->GetPath());
-                        }))
-                    .With("ReusedVolumes", MakeFormattableView(
-                        Context_.ReusedNonRootVolumes,
-                        [] (TNonNullPtr<TStringBuilderBase> builder, const TVolumeResultPtr& result) {
-                            builder->AppendFormat(
-                                "{VolumeId: %v, VolumePath: %v}",
-                                result->VolumeId,
-                                result->Volume->GetPath());
-                        }));
-
-                // Only pass newly prepared volumes to ResultHolder_.
-                // Reused volumes are already in FSSecretary's NonRootVolumes_ map.
-                ResultHolder_.PreparedNonRootVolumes = std::move(Context_.PreparedNonRootVolumes);
-                Context_.ReusedNonRootVolumes.clear();
-
+                    .With("VolumeIds", GetKeys(Context_.FSSecretary->GetNonRootVolumes()));
                 SetNowTime(TimePoints_.LinkVolumesFinishTime);
             }).AsyncVia(Invoker_))
             .ToUncancelable();
@@ -450,7 +399,7 @@ private:
 
         return Context_.Slot->PrepareSandboxDirectories(Context_.UserSandboxOptions)
             .Apply(BIND([this, this_ = MakeStrong(this)] {
-                if (ResultHolder_.RootVolume) {
+                if (GetJobRootVolume()) {
                     MakeFilesForArtifactBinds();
                 } else {
                     MakeArtifactSymlinks();
@@ -464,7 +413,8 @@ private:
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-        YT_VERIFY(ResultHolder_.RootVolume);
+        auto rootVolume = GetJobRootVolume();
+        YT_VERIFY(rootVolume);
 
         auto binds = Context_.Binds;
 
@@ -473,7 +423,7 @@ private:
         }
 
         return TRootFS{
-            .RootPath = ResultHolder_.RootVolume->GetPath(),
+            .RootPath = rootVolume->GetPath(),
             .IsRootReadOnly = false,
             .Binds = std::move(binds),
         };
@@ -483,7 +433,7 @@ private:
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
-        YT_VERIFY(ResultHolder_.GpuCheckVolume);
+        YT_VERIFY(Context_.FSSecretary->GetGpuCheckVolume());
 
         std::vector<NContainers::TBind> binds;
         for (const auto& path : GpuManager_->GetRequiredHostPaths()) {
@@ -495,7 +445,7 @@ private:
         }
 
         return TRootFS{
-            .RootPath = ResultHolder_.GpuCheckVolume->GetPath(),
+            .RootPath = Context_.FSSecretary->GetGpuCheckVolume()->GetPath(),
             .IsRootReadOnly = false,
             .Binds = std::move(binds),
         };
@@ -508,13 +458,18 @@ private:
         ValidateJobPhase(EJobPhase::PreparingSandboxDirectories);
         SetJobPhase(EJobPhase::RunningSetupCommands);
 
-        if (!ResultHolder_.RootVolume) {
+        const auto& commands = Context_.SetupCommands;
+        if (!GetJobRootVolume()) {
+            if (Context_.Job->HasUserJobSpec() && !commands.empty()) {
+                return MakeFuture(TError(
+                    NExecNode::EErrorCode::UserJobWithoutLayers,
+                    "Running setup commands for a Porto user job requires a job root volume"));
+            }
             return OKFuture;
         }
 
         auto slot = GetSlot();
 
-        const auto& commands = Context_.SetupCommands;
         ResultHolder_.SetupCommandCount = commands.size();
 
         if (commands.empty()) {
@@ -573,7 +528,7 @@ private:
 
         if (Context_.GpuCheckOptions) {
             // NB: The GPU chain does not drive job phases.
-            YT_VERIFY(ResultHolder_.GpuCheckVolume);
+            YT_VERIFY(Context_.FSSecretary->GetGpuCheckVolume());
 
             auto options = *Context_.GpuCheckOptions;
 
@@ -636,11 +591,11 @@ private:
 
         // This chain owns all job phase transitions.
         auto rootChainFuture = networkPriorityFuture
-            .Apply(MakeStep<EStep::PrepareRootVolume>())
+            .Apply(MakeStep<EStep::PrepareRootVolumes>())
             .Apply(MakeStep<EStep::PrepareNonRootVolumes>())
-            .Apply(MakeStep<EStep::BindRootVolume>())
+            .Apply(MakeStep<EStep::BindJobRootVolume>())
             .Apply(MakeStep<EStep::LinkVolumes>())
-            .Apply(MakeStep<EStep::ValidateRootFS>())
+            .Apply(MakeStep<EStep::ValidateJobRootFS>())
             .Apply(MakeStep<EStep::PrepareSandboxDirectories>())
             .Apply(MakeStep<EStep::RunSetupCommand>())
             .Apply(MakeStep<EStep::RunCustomPreparations>());
@@ -649,7 +604,7 @@ private:
             .Apply(MakeStep<EStep::PrepareGpuCheckVolume>())
             .Apply(MakeStep<EStep::RunGpuCheckCommand>());
 
-        // Wait for both chains so that every volume they create reaches FSSecretary for cleanup.
+        // Wait for both chains before handing their volumes to FSSecretary for cleanup.
         auto combinedFuture = AllSet(std::vector<TFuture<void>>{
             std::move(rootChainFuture),
             std::move(gpuChainFuture),

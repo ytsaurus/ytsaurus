@@ -54,7 +54,7 @@ TLayerLocationPtr TVolumeCacheBase<TKey>::PickVolumeLocation()
 {
     return PickLocation(LayerLocations_, [] (const TLayerLocationPtr& candidate, const TLayerLocationPtr& current) {
         return candidate->GetVolumeCount() < current->GetVolumeCount();
-    });
+    }).ValueOrThrow();
 }
 
 template <typename TKey>

@@ -121,7 +121,7 @@ void ReportLayerFetch(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TLayerLocationPtr PickLocation(
+TErrorOr<TLayerLocationPtr> PickLocation(
     const std::vector<TLayerLocationPtr>& locations,
     std::function<bool(const TLayerLocationPtr&, const TLayerLocationPtr&)> isBetter)
 {
@@ -142,7 +142,7 @@ TLayerLocationPtr PickLocation(
     }
 
     if (!location) {
-        THROW_ERROR_EXCEPTION(
+        return TError(
             NExecNode::EErrorCode::NoLayerLocationAvailable,
             "Failed to get layer location; all locations are disabled");
     }
@@ -388,7 +388,8 @@ TFuture<IVolumePtr> TNbdVolumeFactory::GetOrCreateVolume(
 TFuture<IVolumePtr> TNbdVolumeFactory::CreateVolume(
     TGuid tag,
     const TVolumePreparationContext& context,
-    TPrepareRWNbdVolumeOptions options)
+    TPrepareRWNbdVolumeOptions options,
+    TVolumeCreatedCallback onVolumeCreated)
 {
     ValidatePrepareRWNbdVolumeOptions(options);
 
@@ -402,10 +403,10 @@ TFuture<IVolumePtr> TNbdVolumeFactory::CreateVolume(
 
     auto volumeFuture = Visit(options.BackendOptions,
         [&] (const TChunkNbdVolumeOptions& /*chunkOptions*/) {
-            return OpenSessionAndPrepareRWChunkNbdVolume(tag, options);
+            return OpenSessionAndPrepareRWChunkNbdVolume(tag, options, std::move(onVolumeCreated));
         },
         [&] (const TJournalNbdVolumeOptions& /*journalOptions*/) {
-            return PrepareRWJournalNbdVolume(tag, context, options);
+            return PrepareRWJournalNbdVolume(tag, context, options, std::move(onVolumeCreated));
         });
 
     return volumeFuture
@@ -565,7 +566,8 @@ TFuture<IVolumePtr> TNbdVolumeFactory::PrepareNbdVolume(
     TTagSet tagSet,
     TFuture<IBlockDevicePtr> deviceFuture,
     TCreateNbdVolumeOptions options,
-    TVolumeFactory volumeFactory)
+    TVolumeFactory volumeFactory,
+    TVolumeCreatedCallback onVolumeCreated)
 {
     auto nbdServer = Bootstrap_->GetNbdServer();
 
@@ -573,6 +575,7 @@ TFuture<IVolumePtr> TNbdVolumeFactory::PrepareNbdVolume(
 
     TEventTimerGuard volumeCreateTimeGuard(TVolumeProfilerCounters::Get()->GetTimer(tagSet, "/create_time"));
 
+    // Once the device is registered with the NBD server, finish creating and handing off its Porto volume.
     return deviceFuture
         .Apply(BIND(
             [
@@ -608,6 +611,7 @@ TFuture<IVolumePtr> TNbdVolumeFactory::PrepareNbdVolume(
                 tagSet,
                 nbdServer,
                 options,
+                onVolumeCreated = std::move(onVolumeCreated),
                 volumeCreateTimeGuard = std::move(volumeCreateTimeGuard)
             ] (const TErrorOr<IVolumePtr>& errorOrVolume) {
                 if (!errorOrVolume.IsOK()) {
@@ -624,7 +628,15 @@ TFuture<IVolumePtr> TNbdVolumeFactory::PrepareNbdVolume(
 
                 YT_TLOG_DEBUG("Prepared NBD volume");
 
-                return errorOrVolume.Value();
+                const auto& volume = errorOrVolume.Value();
+                if (!onVolumeCreated) {
+                    return MakeFuture(volume);
+                }
+
+                return onVolumeCreated.Run(volume)
+                    .Apply(BIND([volume] {
+                        return volume;
+                    }));
             })
             .AsyncVia(nbdServer->GetInvoker()))
         .ToUncancelable();
@@ -797,7 +809,8 @@ TFuture<IBlockDevicePtr> TNbdVolumeFactory::CreateRWChunkNbdDevice(
 
 TFuture<IVolumePtr> TNbdVolumeFactory::OpenSessionAndPrepareRWChunkNbdVolume(
     TGuid tag,
-    TPrepareRWNbdVolumeOptions options)
+    TPrepareRWNbdVolumeOptions options,
+    TVolumeCreatedCallback onVolumeCreated)
 {
     auto Logger = ExecNodeLogger()
         .WithTag("Tag", tag)
@@ -811,6 +824,7 @@ TFuture<IVolumePtr> TNbdVolumeFactory::OpenSessionAndPrepareRWChunkNbdVolume(
                 tag,
                 Logger,
                 options,
+                onVolumeCreated = std::move(onVolumeCreated),
                 this,
                 this_ = MakeStrong(this)
             ] (const std::optional<std::tuple<NRpc::IChannelPtr, TSessionId>>& response) mutable {
@@ -833,13 +847,14 @@ TFuture<IVolumePtr> TNbdVolumeFactory::OpenSessionAndPrepareRWChunkNbdVolume(
                     .With("Size", options.DeviceSize)
                     .With("FilesystemType", options.FilesystemType);
 
-                return PrepareRWChunkNbdVolume(tag, options);
+                return PrepareRWChunkNbdVolume(tag, options, std::move(onVolumeCreated));
             })).As<IVolumePtr>();
 }
 
 TFuture<IVolumePtr> TNbdVolumeFactory::PrepareRWChunkNbdVolume(
     TGuid tag,
-    TPrepareRWNbdVolumeOptions options)
+    TPrepareRWNbdVolumeOptions options,
+    TVolumeCreatedCallback onVolumeCreated)
 {
     const auto jobId = options.JobId;
     const auto deviceId = options.DeviceId;
@@ -870,13 +885,15 @@ TFuture<IVolumePtr> TNbdVolumeFactory::PrepareRWChunkNbdVolume(
             .FilesystemType = ToString(filesystemType),
             .IsReadOnly = false,
         },
-        MakeVolumeFactory<TRWNbdVolume>());
+        MakeVolumeFactory<TRWNbdVolume>(),
+        std::move(onVolumeCreated));
 }
 
 TFuture<IVolumePtr> TNbdVolumeFactory::PrepareRWJournalNbdVolume(
     TGuid tag,
     const TVolumePreparationContext& context,
-    TPrepareRWNbdVolumeOptions options)
+    TPrepareRWNbdVolumeOptions options,
+    TVolumeCreatedCallback onVolumeCreated)
 {
     const auto jobId = options.JobId;
     const auto deviceId = options.DeviceId;
@@ -907,7 +924,18 @@ TFuture<IVolumePtr> TNbdVolumeFactory::PrepareRWJournalNbdVolume(
             .FilesystemType = ToString(filesystemType),
             .IsReadOnly = false,
         },
-        MakeVolumeFactory<TRWNbdVolume>());
+        MakeVolumeFactory<TRWNbdVolume>(),
+        std::move(onVolumeCreated));
+}
+
+TErrorOr<NObjectClient::TCellTag> TNbdVolumeFactory::PickChunkHostMasterCellTag(
+    const NApi::NNative::IConnectionPtr& connection)
+{
+    try {
+        return connection->GetRandomMasterCellTagWithRoleOrThrow(NCellMasterClient::EMasterCellRole::ChunkHost);
+    } catch (const std::exception& ex) {
+        return TError(ex);
+    }
 }
 
 TFuture<std::vector<std::string>> TNbdVolumeFactory::FindDataNodesWithMedium(
@@ -920,8 +948,11 @@ TFuture<std::vector<std::string>> TNbdVolumeFactory::FindDataNodesWithMedium(
     }
 
     // Create AllocateWriteTargets request.
-    auto cellTag = Bootstrap_->GetConnection()->GetRandomMasterCellTagWithRoleOrThrow(NCellMasterClient::EMasterCellRole::ChunkHost);
-    auto channel = Bootstrap_->GetMasterChannel(std::move(cellTag));
+    auto cellTagOrError = PickChunkHostMasterCellTag(Bootstrap_->GetConnection());
+    if (!cellTagOrError.IsOK()) {
+        return MakeFuture<std::vector<std::string>>(TError(cellTagOrError));
+    }
+    auto channel = Bootstrap_->GetMasterChannel(cellTagOrError.Value());
     TChunkServiceProxy proxy(channel);
     auto req = proxy.AllocateWriteTargets();
     req->SetTimeout(chunkOptions.Spec.MasterRpcTimeout);
@@ -1166,7 +1197,7 @@ bool TLayerCache::IsEnabled() const
     return false;
 }
 
-TLayerLocationPtr TLayerCache::PickVolumeLocation() const
+TErrorOr<TLayerLocationPtr> TLayerCache::PickVolumeLocation() const
 {
     return PickLocation(LayerLocations_, [] (const TLayerLocationPtr& candidate, const TLayerLocationPtr& current) {
         return candidate->GetVolumeCount() < current->GetVolumeCount();
@@ -1517,7 +1548,7 @@ TLayerLocationPtr TLayerCache::PickLayerLocation() const
         }
 
         return candidate->GetAvailableSpace() > current->GetAvailableSpace();
-    });
+    }).ValueOrThrow();
 }
 
 void TLayerCache::OnProfiling()

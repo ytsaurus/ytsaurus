@@ -871,12 +871,6 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         for (const auto& volumeMount : sidecar->SidecarVolumeMounts) {
             if (volumeMount->MountPath == "/") {
                 sidecarRootVolume = volumeMount->VolumeId;
-                auto& volume = spec->Volumes[volumeMount->VolumeId];
-                if (!volume->DiskRequest) {
-                    THROW_ERROR_EXCEPTION("Sidecar root volume must have \"disk_request\"")
-                        .With("volume_id", volumeMount->VolumeId)
-                        .With("volume", volume);
-                }
                 break;
             }
         }
@@ -1067,9 +1061,10 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
     }
 
     int tmpfsVolumeIndex = 0;
+    THashSet<std::string_view> indexedTmpfsVolumeIds;
     for (const auto& jobVolumeMount : spec->JobVolumeMounts) {
         auto& volume = GetOrCrash(spec->Volumes, jobVolumeMount->VolumeId);
-        if (!IsDiskRequestTmpfs(volume->DiskRequest)) {
+        if (!IsDiskRequestTmpfs(volume->DiskRequest) || !indexedTmpfsVolumeIds.insert(jobVolumeMount->VolumeId).second) {
             continue;
         }
         // COMPAT (krasovav)
@@ -1087,7 +1082,7 @@ void ValidateAndEnrichVolumeSpec(TNonNullPtr<TUserJobSpec> spec)
         const auto& sidecar = GetOrCrash(spec->Sidecars, sidecarName);
         for (const auto& volumeMount : sidecar->SidecarVolumeMounts) {
             auto& volume = GetOrCrash(spec->Volumes, volumeMount->VolumeId);
-            if (!IsDiskRequestTmpfs(volume->DiskRequest) || volume->DiskRequest->GetConcrete<TTmpfsStorageRequest>()->TmpfsIndex) {
+            if (!IsDiskRequestTmpfs(volume->DiskRequest) || !indexedTmpfsVolumeIds.insert(volumeMount->VolumeId).second) {
                 continue;
             }
             // COMPAT (krasovav)

@@ -37,6 +37,11 @@ TJobWorkspaceBuilder::TJobWorkspaceBuilder(
     YT_VERIFY(DirectoryManager_);
 }
 
+IVolumePtr TJobWorkspaceBuilder::GetJobRootVolume() const
+{
+    return Context_.FSSecretary->GetJobRootVolume();
+}
+
 void TJobWorkspaceBuilder::ValidateJobPhase(EJobPhase expectedPhase) const
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
@@ -107,7 +112,7 @@ void TJobWorkspaceBuilder::MakeArtifactSymlinks()
                 .With("SandboxKind", artifact.SandboxKind)
                 .With("CompressedDataSize", artifact.Key.GetCompressedDataSize());
 
-            auto sandboxPath = slot->GetSandboxPath(artifact.SandboxKind, ResultHolder_.RootVolume);
+            auto sandboxPath = slot->GetSandboxPath(artifact.SandboxKind, GetJobRootVolume());
             auto symlinkPath = CombinePaths(sandboxPath, artifact.Name);
 
             WaitFor(slot->MakeLink(
@@ -148,7 +153,7 @@ void TJobWorkspaceBuilder::MakeFilesForArtifactBinds()
         if (artifact.AccessedViaBind) {
             const auto& preparedArtifact = Context_.FSSecretary->GetArtifactByName(artifact.Name);
 
-            auto sandboxPath = slot->GetSandboxPath(artifact.SandboxKind, ResultHolder_.RootVolume);
+            auto sandboxPath = slot->GetSandboxPath(artifact.SandboxKind, GetJobRootVolume());
             auto artifactPath = CombinePaths(sandboxPath, artifact.Name);
 
             YT_TLOG_INFO("Set permissions for artifact")
@@ -184,20 +189,21 @@ void TJobWorkspaceBuilder::SetNowTime(std::optional<TInstant>& timeField)
     UpdateTimePoints_.Fire(TimePoints_);
 }
 
-TFuture<void> TJobWorkspaceBuilder::DoValidateRootFS()
+TFuture<void> TJobWorkspaceBuilder::DoValidateJobRootFS()
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
     ValidateJobPhase(EJobPhase::LinkingVolumes);
     SetJobPhase(EJobPhase::ValidatingRootFS);
 
-    if (!ResultHolder_.RootVolume) {
+    auto rootVolume = GetJobRootVolume();
+    if (!rootVolume) {
         return OKFuture;
     }
 
     SetNowTime(TimePoints_.ValidateRootFSStartTime);
     auto slot = Context_.Slot;
-    return slot->ValidateRootFS(ResultHolder_.RootVolume)
+    return slot->ValidateJobRootFS(rootVolume)
         .Apply(BIND([this, this_ = MakeStrong(this)] () {
             SetNowTime(TimePoints_.ValidateRootFSFinishTime);
         })
@@ -239,18 +245,18 @@ TFuture<void> TJobWorkspaceBuilder::GuardedAction(EStep step)
             return DoPrepareLayers();
         case EStep::BuildSlotRootDirectory:
             return DoBuildSlotRootDirectory();
-        case EStep::PrepareRootVolume:
-            return DoPrepareRootVolume();
+        case EStep::PrepareRootVolumes:
+            return DoPrepareRootVolumes();
         case EStep::PrepareNonRootVolumes:
             return DoPrepareNonRootVolumes();
         case EStep::PrepareGpuCheckVolume:
             return DoPrepareGpuCheckVolume();
-        case EStep::BindRootVolume:
-            return DoBindRootVolume();
+        case EStep::BindJobRootVolume:
+            return DoBindJobRootVolume();
         case EStep::LinkVolumes:
             return DoLinkVolumes();
-        case EStep::ValidateRootFS:
-            return DoValidateRootFS();
+        case EStep::ValidateJobRootFS:
+            return DoValidateJobRootFS();
         case EStep::PrepareSandboxDirectories:
             return DoPrepareSandboxDirectories();
         case EStep::RunSetupCommand:
@@ -272,11 +278,11 @@ TFuture<void> TJobWorkspaceBuilder::Run()
     auto future = OKFuture
         .Apply(MakeStep<EStep::PrepareLayers>())
         .Apply(MakeStep<EStep::BuildSlotRootDirectory>())
-        .Apply(MakeStep<EStep::PrepareRootVolume>())
+        .Apply(MakeStep<EStep::PrepareRootVolumes>())
         .Apply(MakeStep<EStep::PrepareNonRootVolumes>())
-        .Apply(MakeStep<EStep::BindRootVolume>())
+        .Apply(MakeStep<EStep::BindJobRootVolume>())
         .Apply(MakeStep<EStep::LinkVolumes>())
-        .Apply(MakeStep<EStep::ValidateRootFS>())
+        .Apply(MakeStep<EStep::ValidateJobRootFS>())
         .Apply(MakeStep<EStep::PrepareSandboxDirectories>())
         .Apply(MakeStep<EStep::RunSetupCommand>())
         .Apply(MakeStep<EStep::RunCustomPreparations>())
@@ -310,12 +316,6 @@ TJobWorkspaceBuildingResult TJobWorkspaceBuilder::ExtractResult()
 {
     if (std::exchange(ResultExtracted_, true)) {
         YT_TLOG_FATAL("Result has already been extracted");
-    }
-
-    // It is expected that a situation where volumes are not linked will be triggered only when canceling job_workspace_builder.
-    // The return of non-linked volumes is necessary in order to delete them correctly and set "disable" if an error occurs.
-    if (ResultHolder_.PreparedNonRootVolumes.empty()) {
-        ResultHolder_.PreparedNonRootVolumes = std::move(Context_.PreparedNonRootVolumes);
     }
 
     return std::move(ResultHolder_);

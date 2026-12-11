@@ -550,7 +550,7 @@ std::string TUserSlotBase::GetSandboxPath(ESandboxKind sandboxKind, const IVolum
     }
 }
 
-TFuture<void> TUserSlotBase::ValidateRootFS(const IVolumePtr& /*rootVolume*/) const
+TFuture<void> TUserSlotBase::ValidateJobRootFS(const IVolumePtr& /*rootVolume*/) const
 {
     VerifyEnabled();
     return OKFuture;
@@ -614,11 +614,11 @@ std::string TUserSlotBase::GetJobProxyPrivateUnixDomainSocketPath() const
         Format("%v-private-%v", NodeTag_, SlotIndex_));
 }
 
-TFuture<std::vector<TVolumeResultPtr>> TUserSlotBase::DoPrepareNonRootVolumes(
+TFuture<TVolumesPreparationResult> TUserSlotBase::DoPrepareNonRootVolumes(
     const IVolumePtr& rootVolume,
     const std::vector<TBaseVolumeParamsPtr>& volumeParams,
     const std::vector<TVolumeMountPtr>& volumeMounts,
-    const TCallback<TFuture<std::vector<TVolumeResultPtr>>(const std::string&)>& prepareAction)
+    const TCallback<TFuture<TVolumesPreparationResult>(const std::string&)>& prepareAction)
 {
     YT_ASSERT_THREAD_AFFINITY(JobThread);
 
@@ -634,7 +634,7 @@ TFuture<std::vector<TVolumeResultPtr>> TUserSlotBase::DoPrepareNonRootVolumes(
     if (!VolumeManager_) {
         static constexpr auto Message = "Failed to prepare non-root volumes since volume manager is not initialized"_sb;
         YT_TLOG_WARNING(Message);
-        return MakeFuture<std::vector<TVolumeResultPtr>>(TError(Message));
+        return MakeFuture<TVolumesPreparationResult>(TError(Message));
     }
 
     auto userSandboxPath = GetSandboxPath(ESandboxKind::User, rootVolume);
@@ -660,7 +660,7 @@ TFuture<std::vector<TVolumeResultPtr>> TUserSlotBase::DoPrepareNonRootVolumes(
                                     "Failed to prepare fake non-root volumes: %v",
                                     error);
                             }
-                            return MakeFuture(std::vector<TVolumeResultPtr>{});
+                            return MakeFuture(TVolumesPreparationResult{});
                         }));
             }
 
@@ -670,24 +670,31 @@ TFuture<std::vector<TVolumeResultPtr>> TUserSlotBase::DoPrepareNonRootVolumes(
                     BIND(
                         [
                             rootVolume,
+                            volumeParams,
                             volumeMounts,
                             this,
                             this_ = MakeStrong(this)
-                        ] (TErrorOr<std::vector<TVolumeResultPtr>>&& volumeResultsOrError) {
-                            if (!volumeResultsOrError.IsOK()) {
+                        ] (TErrorOr<TVolumesPreparationResult>&& resultOrError) {
+                            if (!resultOrError.IsOK()) {
                                 THROW_ERROR_EXCEPTION("Failed to prepare non-root volumes")
-                                    .With(volumeResultsOrError);
+                                    .With(resultOrError);
                             }
 
-                            auto& volumeResults = volumeResultsOrError.Value();
+                            auto& result = resultOrError.Value();
 
-                            // Inform slot location about non-root volumes to be used.
-                            Location_->TakeIntoAccountNonRootVolumes(
-                                SlotIndex_,
-                                rootVolume,
-                                volumeResults,
-                                volumeMounts);
-                            return std::move(volumeResults);
+                            if (result.Error.IsOK()) {
+                                try {
+                                    // All requested volumes are ready, including those reused from the previous job.
+                                    Location_->TakeIntoAccountNonRootVolumes(
+                                        SlotIndex_,
+                                        rootVolume,
+                                        volumeParams,
+                                        volumeMounts);
+                                } catch (const std::exception& ex) {
+                                    result.Error = TError(ex);
+                                }
+                            }
+                            return std::move(result);
                 })
                 .AsyncVia(Bootstrap_->GetJobInvoker()));
         });

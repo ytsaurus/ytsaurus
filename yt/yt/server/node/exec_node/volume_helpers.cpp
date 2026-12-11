@@ -1,4 +1,5 @@
 #include "volume_helpers.h"
+#include "volume.h"
 
 namespace NYT::NExecNode {
 
@@ -34,6 +35,23 @@ void FormatValue(TStringBuilderBase* builder, const TJournalNbdVolumeSpec& volum
         volumeSpec.Account,
         volumeSpec.TransactionId,
         volumeSpec.ChunkListId);
+}
+
+bool TSandboxNbdRootVolumeSpec::IsStaticDescriptionEqualTo(const TSandboxNbdRootVolumeSpec& other) const
+{
+    auto clearJobParameters = [] (TSandboxNbdRootVolumeSpec* spec) {
+        spec->DeviceId.clear();
+        if (auto* journalSpec = std::get_if<TJournalNbdVolumeSpec>(&spec->BackendSpec)) {
+            journalSpec->TransactionId = {};
+            journalSpec->ChunkListId = {};
+        }
+    };
+
+    auto baseline = *this;
+    auto current = other;
+    clearJobParameters(&baseline);
+    clearJobParameters(&current);
+    return baseline == current;
 }
 
 void FormatValue(TStringBuilderBase* builder, const TSandboxNbdRootVolumeSpec& volumeSpec, TStringBuf /*spec*/)
@@ -125,7 +143,16 @@ TBaseVolumeParams::TBaseVolumeParams(std::string volumeId, EVolumeType volumeTyp
 
 bool TBaseVolumeParams::operator==(const TBaseVolumeParams& other) const
 {
-    // First compare all base class members.
+    if (!IsStaticDescriptionEqualTo(other)) {
+        return false;
+    }
+
+    return VolumeType != EVolumeType::Nbd ||
+        static_cast<const TNbdDiskVolumeParams&>(*this) == static_cast<const TNbdDiskVolumeParams&>(other);
+}
+
+bool TBaseVolumeParams::IsStaticDescriptionEqualTo(const TBaseVolumeParams& other) const
+{
     if (VolumeId != other.VolumeId ||
         VolumeType != other.VolumeType ||
         UserId != other.UserId ||
@@ -144,7 +171,8 @@ bool TBaseVolumeParams::operator==(const TBaseVolumeParams& other) const
         case EVolumeType::LocalDisk:
             return static_cast<const TLocalDiskVolumeParams&>(*this) == static_cast<const TLocalDiskVolumeParams&>(other);
         case EVolumeType::Nbd:
-            return static_cast<const TNbdDiskVolumeParams&>(*this) == static_cast<const TNbdDiskVolumeParams&>(other);
+            return static_cast<const TNbdDiskVolumeParams&>(*this).SandboxNbdRootVolumeSpec.IsStaticDescriptionEqualTo(
+                static_cast<const TNbdDiskVolumeParams&>(other).SandboxNbdRootVolumeSpec);
     }
 }
 

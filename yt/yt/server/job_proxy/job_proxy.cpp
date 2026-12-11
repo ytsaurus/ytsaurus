@@ -948,7 +948,6 @@ TJobResult TJobProxy::RunJob()
         environment = CreateJobProxyEnvironment(
             Config_,
             JobThread_->GetInvoker(),
-            GetPreparationPath(),
             GetSlotPath(),
             /*failedSidecarCallback*/ [this] (TError sidecarError) {
                 auto job = FindJob();

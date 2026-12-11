@@ -409,13 +409,16 @@ class TestDiskMediumPorto(YTEnvSetup, DiskMediumTestConfiguration):
         op.abort()
 
     @authors("krasovav")
+    @pytest.mark.parametrize("with_sidecar", [False, True])
     @pytest.mark.parametrize("job_medium, other_medium", [
         (None, "default"),
         ("default", None),
         (None, "ssd"),
         ("ssd", "default"),
     ])
-    def test_different_volume_media(self, job_medium: str | None, other_medium: str | None) -> None:
+    def test_different_volume_media(
+        self, with_sidecar: bool, job_medium: str | None, other_medium: str | None,
+    ) -> None:
         volumes = {}
         for name, medium in (("job", job_medium), ("other", other_medium)):
             request = {"type": "local_disk", "disk_space": 512 * 1024}
@@ -427,10 +430,83 @@ class TestDiskMediumPorto(YTEnvSetup, DiskMediumTestConfiguration):
             "volumes": volumes,
             "job_volume_mounts": [{"volume_id": "job", "mount_path": "/"}],
         }
-        task["job_volume_mounts"].append({"volume_id": "other", "mount_path": "/data"})
+        if with_sidecar:
+            volumes["other"]["layers"] = [{"path": ROOTFS_LAYER_PATH}]
+            task["sidecars"] = {
+                "sidecar": {
+                    "command": "true",
+                    "sidecar_volume_mounts": [{"volume_id": "other", "mount_path": "/"}],
+                },
+            }
+        else:
+            task["job_volume_mounts"].append({"volume_id": "other", "mount_path": "/data"})
 
         with raises_yt_error("Disk requests with two or more different medium are not currently supported"):
             run_test_vanilla(command="true", task_patch=task, track=True)
+
+    @authors("krasovav")
+    @pytest.mark.parametrize("medium", [None, "default", "ssd"])
+    def test_same_root_volume_media(self, medium: str | None) -> None:
+        """Allow roots with the same medium, including two unspecified media."""
+        request = {"type": "local_disk", "disk_space": 512 * 1024}
+        if medium is not None:
+            request["medium_name"] = medium
+        run_test_vanilla(
+            command="true",
+            track=True,
+            task_patch={
+                "volumes": {
+                    name: {
+                        "layers": [{"path": ROOTFS_LAYER_PATH}],
+                        "disk_request": request,
+                    }
+                    for name in ("job", "sidecar")
+                },
+                "job_volume_mounts": [{"volume_id": "job", "mount_path": "/"}],
+                "sidecars": {
+                    "sidecar": {
+                        "command": "true",
+                        "sidecar_volume_mounts": [{"volume_id": "sidecar", "mount_path": "/"}],
+                    },
+                },
+            },
+        )
+
+    @authors("krasovav")
+    def test_unfeasible_root_volume_requests(self) -> None:
+        """Check that scheduling uses the sum of job and sidecar root requests."""
+        op = run_test_vanilla(
+            command="true",
+            task_patch={
+                "volumes": {
+                    name: {
+                        "layers": [{"path": ROOTFS_LAYER_PATH}],
+                        "disk_request": {
+                            "type": "local_disk",
+                            "disk_space": 1280 * 1024,
+                            "medium_name": "ssd",
+                        },
+                    }
+                    for name in ("job", "sidecar")
+                },
+                "job_volume_mounts": [{"volume_id": "job", "mount_path": "/"}],
+                "sidecars": {
+                    "sidecar": {
+                        "command": "true",
+                        "sidecar_volume_mounts": [{"volume_id": "sidecar", "mount_path": "/"}],
+                    },
+                },
+            },
+            spec={"sanity_check_delay": 60000},
+        )
+        wait(lambda: get(
+            scheduler_orchid_operation_path(op.id)
+            + "/min_needed_resources_unsatisfied_count/disk_quota",
+            default=0,
+        ) > 0)
+        for state in ("running", "completed", "failed", "aborted"):
+            assert op.get_job_count(state) == 0
+        op.abort()
 
     @authors("krasovav")
     def test_unfeasible_volume_requests(self):
