@@ -332,6 +332,10 @@ void TDynamicTabletManagerConfig::Register(TRegistrar registrar)
     registrar.Parameter("max_reshard_complexity", &TThis::MaxReshardComplexity)
         .Default(5'000'000);
 
+    registrar.Parameter("enable_originator_chunk_size_distribution", &TThis::EnableOriginatorChunkSizeDistribution)
+        .Default(false)
+        .DontSerializeDefault();
+
     registrar.Parameter("update_table_content_revision_on_heartbeat", &TThis::UpdateTableContentRevisionOnHeartbeat)
         .Default(false)
         .DontSerializeDefault();

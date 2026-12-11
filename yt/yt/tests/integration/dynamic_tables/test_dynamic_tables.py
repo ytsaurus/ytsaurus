@@ -40,6 +40,7 @@ import yt.yson as yson
 import pytest
 from flaky import flaky
 from collections import Counter
+from dataclasses import dataclass
 import time
 import random
 import string
@@ -3451,8 +3452,10 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
         originator_tablets = get(f"#{tablet_id}/@originator_tablets")
         assert _check_originators(originator_tablets, tablet_ids)
 
-    @authors("atalmenev")
-    def test_originator_tablet_size(self):
+    @authors("atalmenev", "dave11ar")
+    @pytest.mark.parametrize("distribute_chunk_size", [False, True])
+    def test_originator_tablet_size(self, distribute_chunk_size):
+        set("//sys/@config/tablet_manager/enable_originator_chunk_size_distribution", distribute_chunk_size)
         sync_create_cells(1)
 
         self._create_sorted_table(
@@ -3473,13 +3476,24 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
             for chunk_id in get("//tmp/t/@chunk_ids")
         ]
 
-        def _check_size(inherited_data, originator_data):
-            for index, inherited_tablet, originator_tablet in zip(range(len(inherited_data)), inherited_data, originator_data):
-                originator_tablets = get(f"#{tablet_ids[index]}/@originator_tablets")
+        left_share = [(size + 1) // 2 for size in chunk_sizes] if distribute_chunk_size else chunk_sizes
+        right_share = [size // 2 for size in chunk_sizes] if distribute_chunk_size else chunk_sizes
 
-                for originator_index, inherited_chunks, originator_chunks in zip(range(len(originator_tablet)), inherited_tablet, originator_tablet):
-                    assert originator_tablets[originator_index]["inherited_compressed_data_size"] == sum(chunk_sizes[i] for i in inherited_chunks)
-                    assert originator_tablets[originator_index]["originator_compressed_data_size"] == sum(chunk_sizes[i] for i in originator_chunks)
+        @dataclass(kw_only=True)
+        class Originator:
+            chunks: list[int]
+            inherited_size: int
+
+        @dataclass(kw_only=True)
+        class Tablet:
+            originators: list[Originator]
+
+        def _check_size(tablet_ids, expected_tablets):
+            for tablet_id, expected_tablet in zip(tablet_ids, expected_tablets, strict=True):
+                originators = get(f"#{tablet_id}/@originator_tablets")
+                for originator, expected in zip(originators, expected_tablet.originators, strict=True):
+                    assert originator["originator_compressed_data_size"] == sum(chunk_sizes[i] for i in expected.chunks)
+                    assert originator["inherited_compressed_data_size"] == expected.inherited_size
 
         # old_pivot_keys 0          3          5          7          10         15         20
         # old_tablets    | tablet_0 | tablet_1 | tablet_2 | tablet_3 | tablet_4 | tablet_5 |
@@ -3489,13 +3503,26 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
         # new_pivot_keys 0                4                   8                            20
         # new_tablets    |    tablet_0    |     tablet_1      |          tablet_2          |
 
-        originator_data = [[[0], [1]], [[1], [2], [3]], [[3], [4], [5]]]
-        inherited_data = [[[0], [1]], [[1], [2], [3]], [[3], [4], [5]]]
         sync_reshard_table("//tmp/t", [[]] + [[pivot] for pivot in [4, 8]])
 
         tablet_ids = [tablet["tablet_id"] for tablet in get("//tmp/t/@tablets")]
 
-        _check_size(inherited_data, originator_data)
+        _check_size(tablet_ids, [
+            Tablet(originators=[
+                Originator(chunks=[0], inherited_size=chunk_sizes[0]),
+                Originator(chunks=[1], inherited_size=left_share[1]),
+            ]),
+            Tablet(originators=[
+                Originator(chunks=[1], inherited_size=right_share[1]),
+                Originator(chunks=[2], inherited_size=chunk_sizes[2]),
+                Originator(chunks=[3], inherited_size=left_share[3]),
+            ]),
+            Tablet(originators=[
+                Originator(chunks=[3], inherited_size=right_share[3]),
+                Originator(chunks=[4], inherited_size=chunk_sizes[4]),
+                Originator(chunks=[5], inherited_size=chunk_sizes[5]),
+            ]),
+        ])
 
         # old_pivot_keys 0                     4                      8                                                20
         # old_tablets    |      tablet_0       |       tablet_1       |                   tablet_2                     |
@@ -3506,12 +3533,37 @@ class TestDynamicTablesSingleCell(DynamicTablesSingleCellBase):
         # new_pivot_keys 0          2          4           6              9          10                    14          20
         # new_tablets    | tablet_0 | tablet_1 | tablet_2  |  tablet_3    | tablet_4  |        tablet_5     |  tablet_6 |
 
-        originator_data = [[[0, 1]], [[0, 1]], [[1, 2, 3]], [[1, 2, 3], [3, 4, 5]], [[3, 4, 5]], [[3, 4, 5]], [[3, 4, 5]]]
-        inherited_data = [[[0]], [[0, 1]], [[1, 2]], [[2, 3], [3]], [[3]], [[4]], [[4, 5]]]
-        sync_reshard_table("//tmp/t", [[]] + [[pivot] for pivot in [2, 4, 6, 9, 10,  14]])
+        sync_reshard_table("//tmp/t", [[]] + [[pivot] for pivot in [2, 4, 6, 9, 10, 14]])
 
         tablet_ids = [tablet["tablet_id"] for tablet in get("//tmp/t/@tablets")]
-        _check_size(inherited_data, originator_data)
+        _check_size(tablet_ids, [
+            Tablet(originators=[Originator(chunks=[0, 1], inherited_size=left_share[0])]),
+            Tablet(originators=[Originator(chunks=[0, 1], inherited_size=right_share[0] + chunk_sizes[1])]),
+            Tablet(originators=[Originator(chunks=[1, 2, 3], inherited_size=chunk_sizes[1] + left_share[2])]),
+            Tablet(originators=[
+                Originator(chunks=[1, 2, 3], inherited_size=right_share[2] + chunk_sizes[3]),
+                Originator(chunks=[3, 4, 5], inherited_size=left_share[3]),
+            ]),
+            Tablet(originators=[Originator(chunks=[3, 4, 5], inherited_size=right_share[3])]),
+            Tablet(originators=[Originator(chunks=[3, 4, 5], inherited_size=left_share[4])]),
+            Tablet(originators=[Originator(chunks=[3, 4, 5], inherited_size=right_share[4] + chunk_sizes[5])]),
+        ])
+
+        if not distribute_chunk_size:
+            # The legacy originator lookup uses tablet indexes relative to the resharded range.
+            return
+
+        # Split old tablets [4, 6) and [6, 9) into [4, 5), [5, 7), and [7, 9).
+        sync_reshard_table("//tmp/t", [[4], [5], [7]], first_tablet_index=2, last_tablet_index=3)
+        tablet_ids = [tablet["tablet_id"] for tablet in get("//tmp/t/@tablets")]
+        _check_size(tablet_ids[2:5], [
+            Tablet(originators=[Originator(chunks=[1, 2], inherited_size=chunk_sizes[1])]),
+            Tablet(originators=[
+                Originator(chunks=[1, 2], inherited_size=chunk_sizes[2]),
+                Originator(chunks=[2, 3], inherited_size=chunk_sizes[2]),
+            ]),
+            Tablet(originators=[Originator(chunks=[2, 3], inherited_size=chunk_sizes[3])]),
+        ])
 
     @authors("atalmenev")
     def test_reshard_many_to_many_tablets(self):

@@ -398,6 +398,9 @@ struct TDynamicTabletManagerConfig
 
     i64 MaxReshardComplexity;
 
+    // COMPAT(dave11ar)
+    bool EnableOriginatorChunkSizeDistribution;
+
     bool UpdateTableContentRevisionOnHeartbeat;
     bool LogReviseOnHeartbeatAtNativeCell;
 

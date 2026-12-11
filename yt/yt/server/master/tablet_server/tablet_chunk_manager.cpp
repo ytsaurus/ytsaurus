@@ -430,6 +430,7 @@ public:
 
             // |new_tablet_index| -> {|old_tablet_index| -> |inherited_size|}.
             std::vector<THashMap<int, i64>> inheritedTabletSizes(newTablets.size());
+            bool distributeChunkSize = GetDynamicConfig()->EnableOriginatorChunkSizeDistribution;
 
             for (auto* chunkOrView : chunksOrViews) {
                 NChunkClient::TReadRange readRange;
@@ -450,6 +451,9 @@ public:
                 }
 
                 auto referencedHunkChunks = GetReferencedHunkChunks(chunk);
+                i64 chunkSize = chunk->GetCompressedDataSize();
+
+                TCompactFlatMap<int, TCompactVector<int, 2>, 2> descendantsByOldTablet;
 
                 auto tabletsRange = GetIntersectingTablets(newTablets, readRange, comparator);
                 for (auto it = tabletsRange.Begin(); it != tabletsRange.End(); ++it) {
@@ -489,7 +493,12 @@ public:
                         relativeOldTabletIndex < endRelativeOldTabletIndex;
                         ++relativeOldTabletIndex)
                     {
-                        inheritedTabletSizes[relativeNewTabletIndex][relativeOldTabletIndex] += chunk->GetCompressedDataSize();
+                        // COMPAT(dave11ar)
+                        if (distributeChunkSize) {
+                            descendantsByOldTablet[relativeOldTabletIndex].push_back(relativeNewTabletIndex);
+                        } else {
+                            inheritedTabletSizes[relativeNewTabletIndex][relativeOldTabletIndex] += chunkSize;
+                        }
                     }
 
                     // Chunks or chunk views created directly from chunks may be attached to tablets as is.
@@ -528,6 +537,16 @@ public:
                         }
                     } else {
                         YT_ABORT();
+                    }
+                }
+
+                for (const auto& [oldTabletIndex, descendants] : descendantsByOldTablet) {
+                    i64 share = chunkSize / std::ssize(descendants);
+                    i64 remainder = chunkSize % std::ssize(descendants);
+
+                    // Give the first descendants one extra byte each to preserve the chunk size.
+                    for (int index = 0; index < std::ssize(descendants); ++index) {
+                        inheritedTabletSizes[descendants[index]][oldTabletIndex] += share + (index < remainder);
                     }
                 }
             }
@@ -577,9 +596,15 @@ public:
                 originatorTablets.reserve(inheritedTabletSizes[relativeNewTabletIndex].size());
 
                 auto lowerPivot = newTablet->GetPivotKeyBound();
-                auto upperPivot = relativeNewTabletIndex == std::ssize(newTablets) - 1
+
+                // COMPAT(dave11ar)
+                int upperPivotTabletIndex = distributeChunkSize
+                    ? newTablet->GetIndex()
+                    : relativeNewTabletIndex;
+
+                auto upperPivot = upperPivotTabletIndex == std::ssize(tablets) - 1
                     ? TOwningKeyBound::MakeEmpty(/*isUpper*/ false)
-                    : tablets[relativeNewTabletIndex + 1]->As<TTablet>()->GetPivotKeyBound();
+                    : tablets[upperPivotTabletIndex + 1]->As<TTablet>()->GetPivotKeyBound();
 
                 auto [relativeOldTabletIndex, endRelativeOldTabletIndex] = GetIntersectingTablets(
                     TRange(oldPivotKeyBounds.begin(), std::prev(oldPivotKeyBounds.end())),
