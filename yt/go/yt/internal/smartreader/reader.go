@@ -3,12 +3,13 @@ package smartreader
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"go.ytsaurus.tech/library/go/core/log"
+	"go.ytsaurus.tech/yt/go/internal/retry"
 	"go.ytsaurus.tech/yt/go/skiff"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yt"
-	"go.ytsaurus.tech/yt/go/yterrors"
 )
 
 func Enabled(options *yt.ReadTableOptions) bool {
@@ -16,7 +17,6 @@ func Enabled(options *yt.ReadTableOptions) bool {
 		return false
 	}
 	// A smart reader counts control attributes as rows, so it would skip rows after a retry.
-	// It would also retry forever the error that ReadTable returns for a format other than skiff.
 	_, isSkiff := options.Format.(skiff.Format)
 	return options.ControlAttributes == nil && (options.Format == nil || isSkiff)
 }
@@ -81,9 +81,12 @@ func NewReader(
 		l:          l,
 		snapshotID: lock.NodeID,
 		options:    &readOptions,
+		after:      time.After,
 		ranges:     ranges,
 	}, nil
 }
+
+const attemptLimit = 10
 
 type smartReader struct {
 	ctx        context.Context
@@ -93,13 +96,16 @@ type smartReader struct {
 	l          log.Structured
 	snapshotID yt.NodeID
 	options    *yt.ReadTableOptions
+	after      func(time.Duration) <-chan time.Time
 
 	currentRangeIndex int
 	currentRowIndex   *int64
 	ranges            []ypath.Range
+	attempts          int
 
-	r   yt.TableReader
-	err error
+	r         yt.TableReader
+	streamErr error
+	err       error
 }
 
 func (r *smartReader) makeRange() *ypath.Rich {
@@ -136,21 +142,19 @@ func (r *smartReader) Next() bool {
 			default:
 			}
 
+			r.attempts++
 			var err error
 			r.r, err = r.tx.ReadTable(r.ctx, r.makeRange(), r.options)
 			if err != nil {
-				if yterrors.ContainsResolveError(err) {
-					r.err = err
+				if !r.waitToRetry(err) {
 					return false
 				}
-
-				r.l.Warn("retrying error in smart reader", log.Error(err))
-				// TODO(prime@): add backoff
 				continue
 			}
 		}
 
 		if r.r.Next() {
+			r.attempts = 0
 			if r.currentRowIndex == nil {
 				rowIndex, ok := yt.StartRowIndex(r.r)
 				if !ok {
@@ -170,8 +174,10 @@ func (r *smartReader) Next() bool {
 			_ = r.r.Close()
 			r.r = nil
 
-			r.l.Warn("retrying error in smart reader", log.Error(err))
-			// TODO(prime@): add backoff
+			r.streamErr = err
+			if !r.waitToRetry(err) {
+				return false
+			}
 			continue
 		}
 
@@ -181,8 +187,41 @@ func (r *smartReader) Next() bool {
 
 		r.currentRangeIndex++
 		r.currentRowIndex = nil
+		r.attempts = 0
+		r.streamErr = nil
 		_ = r.r.Close()
 		r.r = nil
+	}
+}
+
+func (r *smartReader) waitToRetry(err error) bool {
+	if r.ctx.Err() != nil {
+		r.err = r.ctx.Err()
+		return false
+	}
+
+	if r.attempts == 0 {
+		r.l.Warn("retrying error in smart reader", log.Error(err))
+		return true
+	}
+
+	backoff := retry.TryGetReadBackoffDuration(err)
+	if backoff == nil || r.attempts >= attemptLimit {
+		r.l.Warn("smart reader stopped retrying", log.Error(err), log.Int("attempts", r.attempts))
+		r.err = err
+		if r.streamErr != nil {
+			r.err = r.streamErr
+		}
+		return false
+	}
+
+	r.l.Warn("retrying error in smart reader", log.Error(err), log.Duration("backoff", *backoff))
+	select {
+	case <-r.after(*backoff):
+		return true
+	case <-r.ctx.Done():
+		r.err = r.ctx.Err()
+		return false
 	}
 }
 
