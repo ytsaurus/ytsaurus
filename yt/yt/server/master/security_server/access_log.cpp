@@ -101,7 +101,8 @@ void LogAccess(
     std::optional<TYPathBuf> path,
     const NTransactionServer::TTransaction* transaction,
     const TAccessLogAttributes& additionalAttributes,
-    const std::optional<std::string>& methodOverride)
+    const std::optional<std::string>& methodOverride,
+    TYPathBuf relativePath)
 {
     if (NCypressClient::GetSuppressAccessLogging(context->RequestHeader())) {
         return;
@@ -119,7 +120,7 @@ void LogAccess(
     YT_ASSERT(IsAccessLogEnabled(bootstrap));
 
     TMasterTransactionAccessLogInfo txInfo(transaction);
-    NSecurityServer::LogAccess(context, id, *path, txInfo, GetCurrentMutationId(), additionalAttributes, methodOverride);
+    NSecurityServer::LogAccess(context, id, *path, txInfo, GetCurrentMutationId(), additionalAttributes, methodOverride, relativePath);
 }
 
 void LogAccess(

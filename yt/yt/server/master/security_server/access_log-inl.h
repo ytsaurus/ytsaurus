@@ -38,6 +38,12 @@ inline bool IsAccessLogEnabled(NCellMaster::TBootstrap* bootstrap)
     return false;
 }
 
+inline bool IsRecursiveCopyAccessLogEnabled(NCellMaster::TBootstrap* bootstrap)
+{
+    return IsAccessLogEnabled(bootstrap) &&
+        bootstrap->GetConfigManager()->GetConfig()->SecurityManager->EnableRecursiveCopyAccessLog;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NSecurityServer

@@ -121,6 +121,8 @@
 
 #include <yt/yt/client/chunk_client/data_statistics.h>
 
+#include <yt/yt/core/actions/callback.h>
+
 #include <yt/yt/core/misc/sync_expiring_cache.h>
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
@@ -668,6 +670,8 @@ public:
             });
         }
 
+        NodeCloned_.Fire(sourceNode, clonedNode);
+
         return clonedNode;
     }
 
@@ -784,6 +788,8 @@ public:
                 /*skipIsAlreadyIndexCheck*/ true);
         }
     }
+
+    DEFINE_SIGNAL_OVERRIDE(void(TCypressNode*, TCypressNode*), NodeCloned);
 
 private:
     NCellMaster::TBootstrap* const Bootstrap_;
