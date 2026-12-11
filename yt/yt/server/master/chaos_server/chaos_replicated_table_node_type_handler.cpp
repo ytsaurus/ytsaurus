@@ -117,6 +117,10 @@ private:
                 .With("constraints", constraints);
         }
 
+        if (combinedAttributes->Contains(EInternedAttributeKey::HunkStorageId.Unintern())) {
+            THROW_ERROR_EXCEPTION("Hunk storage is not supported for chaos replicated tables");
+        }
+
         const auto& tableManager = this->GetBootstrap()->GetTableManager();
         // NB: Chaos replicated table is always native.
         auto effectiveTableSchema = tableManager->ProcessSchemaFromAttributes(

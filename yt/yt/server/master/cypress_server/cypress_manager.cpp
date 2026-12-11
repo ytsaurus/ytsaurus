@@ -3684,23 +3684,14 @@ private:
 
     void ComputeNodeRefCountersFromTableNodes(THashMap<TCypressNode*, int>& nodeToRefCounter) const
     {
-        auto tryAddRefForHunkStorageNode = [&] (THunkStorageNode* hunkStorageNode) {
-            if (hunkStorageNode) {
-                ++nodeToRefCounter[hunkStorageNode->GetTrunkNode()];
-            }
-        };
-
         for (auto [nodeId, node] : NodeMap_) {
-            if (node->GetType() == EObjectType::Table) {
-                auto* tableNode = node->As<TTableNode>();
-
-                tryAddRefForHunkStorageNode(tableNode->GetHunkStorage());
+            if (!IsTableType(node->GetType())) {
+                continue;
             }
 
-            if (node->GetType() == EObjectType::ReplicatedTable) {
-                auto* replicatedTableNode = node->As<TReplicatedTableNode>();
-
-                tryAddRefForHunkStorageNode(replicatedTableNode->GetHunkStorage());
+            auto* tableNode = node->As<TTableNode>();
+            if (auto* hunkStorageNode = tableNode->GetHunkStorage()) {
+                ++nodeToRefCounter[hunkStorageNode->GetTrunkNode()];
             }
         }
     }
