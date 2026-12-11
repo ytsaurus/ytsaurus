@@ -12,6 +12,8 @@
 # Please refer to the build instructions in the repository for more information about manual
 # changes in this file.
 
+add_subdirectory(lib)
+
 add_executable(unittester-tools-trigrep)
 
 
@@ -32,9 +34,12 @@ target_link_libraries(unittester-tools-trigrep PUBLIC
   library-cpp-cpuid_check
   cpp-testing-gtest
   cpp-testing-gtest_main
+  contrib-libs-zstd
+  cpp-streams-zstd
   yt-yt-core
   yt-core-test_framework
   tools-trigrep-lib
+  lib-unittests-lib
 )
 
 target_allocator(unittester-tools-trigrep
@@ -50,7 +55,20 @@ target_link_options(unittester-tools-trigrep PRIVATE
 )
 
 target_sources(unittester-tools-trigrep PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/block_matcher_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/frame_buffer_pool_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/frame_decoder_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/frame_read_ahead_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/frame_selector_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/index_builder_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/index_io_policy_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/line_filter_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/line_matcher_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/match_writer_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/search_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/trigram_query_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/trindex_reader_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/zstd_frame_walker_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/tools/trigrep/lib/unittests/zstd_reader_ut.cpp
 )
 

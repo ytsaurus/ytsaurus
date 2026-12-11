@@ -22,6 +22,7 @@ target_link_libraries(trigrep PUBLIC
   library-cpp-cpuid_check
   yt-yt-core
   yt-library-program
+  yt-library-log_parser
   tools-trigrep-lib
   library-cpp-getopt
 )

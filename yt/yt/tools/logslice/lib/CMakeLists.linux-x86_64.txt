@@ -31,9 +31,10 @@ target_link_libraries(tools-logslice-lib PUBLIC
   linux-headers-generic::linux-headers-generic
   contrib-libs-cxxsupp
   yutil
-  cpp-streams-zstd
+  yt-library-log_parser
   cpp-yt-assert
   cpp-yt-error
+  cpp-yt-misc
 )
 
 target_sources(tools-logslice-lib PRIVATE
