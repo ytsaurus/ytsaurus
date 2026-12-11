@@ -16,19 +16,14 @@
 
 from __future__ import annotations
 
-import functools
-import socket
 import time as time  # noqa: PLC0414 # needed in sync version
 import uuid
 import weakref
-from collections.abc import Generator, Mapping, MutableMapping, Sequence
 from copy import deepcopy
 from typing import (
     TYPE_CHECKING,
     Any,
     Generic,
-    Optional,
-    Union,
     cast,
 )
 
@@ -52,15 +47,11 @@ from bson.binary import STANDARD, UUID_SUBTYPE, Binary
 from bson.codec_options import CodecOptions
 from bson.raw_bson import DEFAULT_RAW_BSON_OPTIONS, RawBSONDocument, _inflate_bson
 from pymongo import _csot, _op_id
-from pymongo.common import CONNECT_TIMEOUT
 from pymongo.daemon import _spawn_daemon
 from pymongo.encryption_options import (
     AutoEncryptionOpts,
     RangeOpts,
     StringOpts,
-    # Re-exported for backwards compatibility: TextOpts is deprecated but must
-    # remain importable from this module until it is removed.
-    TextOpts,  # noqa: F401
     check_min_pymongocrypt,
 )
 from pymongo.encryption_shared import (
@@ -84,14 +75,11 @@ from pymongo.network_layer import sendall
 from pymongo.operations import UpdateOne
 from pymongo.pool_options import PoolOptions
 from pymongo.pool_shared import (
-    _configured_socket,
     _raise_connection_failure,
 )
 from pymongo.read_concern import ReadConcern
-from pymongo.results import DeleteResult
 from pymongo.ssl_support import BLOCKING_IO_ERRORS, get_ssl_context
-from pymongo.synchronous.collection import Collection
-from pymongo.synchronous.cursor import Cursor
+from pymongo.synchronous._kms_connect import _KMS_CONNECT_TIMEOUT, _connect_kms
 from pymongo.synchronous.database import Database
 from pymongo.synchronous.mongo_client import MongoClient
 from pymongo.typings import _DocumentType, _DocumentTypeArg
@@ -99,16 +87,20 @@ from pymongo.uri_parser_shared import _parse_kms_tls_options, parse_host
 from pymongo.write_concern import WriteConcern
 
 if TYPE_CHECKING:
+    from collections.abc import Generator, Mapping, MutableMapping, Sequence
+    from types import TracebackType
+
     from pymongocrypt.mongocrypt import MongoCryptKmsContext
 
-    from pymongo.pyopenssl_context import _sslConn
-    from pymongo.typings import _Address
+    from pymongo._kms_connect_shared import KMSConnectCallback
+    from pymongo.results import DeleteResult
+    from pymongo.synchronous.collection import Collection
+    from pymongo.synchronous.cursor import Cursor
 
 
 _IS_SYNC = True
 
 _HTTPS_PORT = 443
-_KMS_CONNECT_TIMEOUT = CONNECT_TIMEOUT  # CDRIVER-3262 redefined this value to CONNECT_TIMEOUT
 _MONGOCRYPTD_TIMEOUT_MS = 10000
 
 _DATA_KEY_OPTS: CodecOptions[dict[str, Any]] = CodecOptions(
@@ -119,30 +111,23 @@ _DATA_KEY_OPTS: CodecOptions[dict[str, Any]] = CodecOptions(
 _KEY_VAULT_OPTS = CodecOptions(document_class=RawBSONDocument)
 
 
-def _connect_kms(address: _Address, opts: PoolOptions) -> Union[socket.socket, _sslConn]:
-    try:
-        return _configured_socket(address, opts)
-    except Exception as exc:
-        _raise_connection_failure(address, exc, timeout_details=_get_timeout_details(opts))
-
-
 class _EncryptionIO(MongoCryptCallback):  # type: ignore[misc]
     def __init__(
         self,
-        client: Optional[MongoClient[_DocumentTypeArg]],
+        client: MongoClient[_DocumentTypeArg] | None,
         key_vault_coll: Collection[_DocumentTypeArg],
-        mongocryptd_client: Optional[MongoClient[_DocumentTypeArg]],
+        mongocryptd_client: MongoClient[_DocumentTypeArg] | None,
         opts: AutoEncryptionOpts,
     ):
-        """Internal class to perform I/O on behalf of pymongocrypt."""
+        """Perform I/O on behalf of pymongocrypt (internal class)."""
         self.client_ref: Any
         # Use a weak ref to break reference cycle.
         if client is not None:
             self.client_ref = weakref.ref(client)
         else:
             self.client_ref = None
-        self.key_vault_coll: Optional[Collection[RawBSONDocument]] = cast(
-            Collection[RawBSONDocument],
+        self.key_vault_coll: Collection[RawBSONDocument] | None = cast(
+            "Collection[RawBSONDocument]",
             key_vault_coll.with_options(
                 codec_options=_KEY_VAULT_OPTS,
                 read_concern=ReadConcern(level="majority"),
@@ -178,20 +163,28 @@ class _EncryptionIO(MongoCryptCallback):  # type: ignore[misc]
                 False,  # disable_ocsp_endpoint_check
                 _IS_SYNC,
             )
-        # CSOT: set timeout for socket creation.
+        address = parse_host(endpoint, _HTTPS_PORT)
+        if address[0].endswith(".sock"):
+            raise ConfigurationError(f"Invalid KMS endpoint {endpoint!r}")
+        sleep_u = kms_context.usleep
+        if sleep_u:
+            sleep_sec = float(sleep_u) / 1e6
+            time.sleep(sleep_sec)
+        # Set the connect timeout after the retry backoff so the budget
+        # reflects the sleep.
         connect_timeout = max(_csot.clamp_remaining(_KMS_CONNECT_TIMEOUT), 0.001)
         opts = PoolOptions(
             connect_timeout=connect_timeout,
             socket_timeout=connect_timeout,
             ssl_context=ctx,
         )
-        address = parse_host(endpoint, _HTTPS_PORT)
-        sleep_u = kms_context.usleep
-        if sleep_u:
-            sleep_sec = float(sleep_u) / 1e6
-            time.sleep(sleep_sec)
         try:
-            conn = _connect_kms(address, opts)
+            conn = _connect_kms(
+                address,
+                opts,
+                self.opts._kms_connect_callback,
+                connect_timeout,
+            )
             try:
                 sendall(conn, message)
                 while kms_context.bytes_needed > 0:
@@ -214,7 +207,7 @@ class _EncryptionIO(MongoCryptCallback):  # type: ignore[misc]
             except Exception as exc:
                 # Wrap I/O errors in PyMongo exceptions.
                 if isinstance(exc, BLOCKING_IO_ERRORS):
-                    exc = socket.timeout("timed out")
+                    exc = TimeoutError("timed out")
                 # Async raises an OSError instead of returning empty bytes.
                 if isinstance(exc, OSError):
                     msg_prefix = "KMS connection closed"
@@ -227,6 +220,8 @@ class _EncryptionIO(MongoCryptCallback):  # type: ignore[misc]
                 conn.close()
         except MongoCryptError:
             raise  # Propagate MongoCryptError errors directly.
+        except ConfigurationError:
+            raise  # A callback contract violation is not transient.
         except Exception as exc:
             remaining = _csot.remaining()
             if isinstance(exc, NetworkTimeout) or (remaining is not None and remaining <= 0):
@@ -240,7 +235,7 @@ class _EncryptionIO(MongoCryptCallback):  # type: ignore[misc]
                 )
                 raise exc from final_err
 
-    def collection_info(self, database: str, filter: bytes) -> Optional[list[bytes]]:
+    def collection_info(self, database: str, filter: bytes) -> list[bytes] | None:
         """Get the collection info for a namespace.
 
         The returned collection info is passed to libmongocrypt which reads
@@ -293,7 +288,7 @@ class _EncryptionIO(MongoCryptCallback):  # type: ignore[misc]
         return res.raw
 
     def fetch_keys(self, filter: bytes) -> Generator[bytes | memoryview, None]:
-        """Yields one or more keys from the key vault.
+        """Yield one or more keys from the key vault.
 
         :param filter: The filter to pass to find.
 
@@ -369,7 +364,8 @@ class _Encrypter:
             encrypted_fields_map = _dict_to_bson(opts._encrypted_fields_map, False, _DATA_KEY_OPTS)
         self._bypass_auto_encryption = opts._bypass_auto_encryption
         self._internal_client = None
-        # parsing kms_ssl_contexts here so that parsing errors will be raised before internal clients are created
+        # parsing kms_ssl_contexts here so that parsing errors will be raised before
+        # internal clients are created
         opts._kms_ssl_contexts(_IS_SYNC)
 
         def _get_internal_client(
@@ -443,7 +439,7 @@ class _Encrypter:
             # TODO: PYTHON-1922 avoid decoding the encrypted_cmd.
             return _inflate_bson(encrypted_cmd, DEFAULT_RAW_BSON_OPTIONS)
 
-    def decrypt(self, response: bytes | memoryview) -> Optional[bytes]:
+    def decrypt(self, response: bytes | memoryview) -> bytes | None:
         """Decrypt a MongoDB command response.
 
         :param response: A MongoDB command response as BSON.
@@ -454,7 +450,7 @@ class _Encrypter:
         with _wrap_encryption_errors():
             # Don't let decryption's sub-commands inherit the in-flight op's id.
             with _op_id._OpIdContext(None):
-                return cast(bytes, self._auto_encrypter.decrypt(response))
+                return cast("bytes", self._auto_encrypter.decrypt(response))
 
     def _check_closed(self) -> None:
         if self._closed:
@@ -469,47 +465,6 @@ class _Encrypter:
             self._internal_client = None
 
 
-@functools.lru_cache(maxsize=1)
-def _string_opts_kwarg() -> str:
-    """The name the installed pymongocrypt gives the string index options.
-
-    pymongocrypt renamed ``text_opts`` to ``string_opts`` in 1.19 and accepts
-    only one name per release. The rename landed on master before any release
-    carried it, so resolve the name from the installed signature rather than
-    from a version comparison. Resolved lazily and cached because importing
-    :mod:`inspect` is too expensive to do on the import path.
-    """
-    import inspect
-
-    params = inspect.signature(ExplicitEncrypter.encrypt).parameters
-    return "string_opts" if "string_opts" in params else "text_opts"
-
-
-def _resolve_string_opts(
-    string_opts: Optional[StringOpts], text_opts: Optional[StringOpts]
-) -> Optional[StringOpts]:
-    """Resolve string_opts and its former name, text_opts.
-
-    pymongocrypt accepts only one of the two names per release, so passing the
-    name the installed pymongocrypt does not support is an error.
-    """
-    if string_opts is not None and text_opts is not None:
-        raise ConfigurationError("Cannot set both string_opts and text_opts")
-    if string_opts is None and text_opts is None:
-        return None
-    if text_opts is not None and _string_opts_kwarg() == "string_opts":
-        raise ConfigurationError(
-            "text_opts is not supported by the installed pymongocrypt "
-            "(1.19 or later). Use string_opts instead."
-        )
-    if string_opts is not None and _string_opts_kwarg() == "text_opts":
-        raise ConfigurationError(
-            "string_opts requires pymongocrypt 1.19 or later. Use text_opts "
-            "with the installed pymongocrypt, or upgrade pymongocrypt."
-        )
-    return string_opts if string_opts is not None else text_opts
-
-
 class ClientEncryption(Generic[_DocumentType]):
     """Explicit client-side field level encryption."""
 
@@ -519,8 +474,9 @@ class ClientEncryption(Generic[_DocumentType]):
         key_vault_namespace: str,
         key_vault_client: MongoClient[_DocumentTypeArg],
         codec_options: CodecOptions[_DocumentTypeArg],
-        kms_tls_options: Optional[Mapping[str, Any]] = None,
-        key_expiration_ms: Optional[int] = None,
+        kms_tls_options: Mapping[str, Any] | None = None,
+        key_expiration_ms: int | None = None,
+        kms_connect_callback: KMSConnectCallback | None = None,
     ) -> None:
         """Explicit client-side field level encryption.
 
@@ -533,7 +489,9 @@ class ClientEncryption(Generic[_DocumentType]):
         creating data keys. It does not provide an API to query keys from the
         key vault collection, as this can be done directly on the MongoClient.
 
-        See `explicit client-side encryption <https://www.mongodb.com/docs/manual/core/csfle/fundamentals/manual-encryption/#csfle-explicit-encryption>`_ for an example.
+        See `explicit client-side encryption
+        <https://www.mongodb.com/docs/manual/core/csfle/fundamentals/manual-encryption/#csfle-explicit-encryption>`_
+        for an example.
 
         :param kms_providers: Map of KMS provider options. The `kms_providers`
             map values differ by provider:
@@ -582,7 +540,7 @@ class ClientEncryption(Generic[_DocumentType]):
             :class:`pymongo.mongo_client.MongoClient`. For example, to
             override the system default CA file::
 
-              kms_tls_options={'kmip': {'tlsCAFile': certifi.where()}}
+              kms_tls_options = {"kmip": {"tlsCAFile": certifi.where()}}
 
             Or to supply a client certificate::
 
@@ -590,7 +548,22 @@ class ClientEncryption(Generic[_DocumentType]):
         :param key_expiration_ms: The cache expiration time for data encryption keys.
             Defaults to ``None`` which defers to libmongocrypt's default which is currently 60000.
             Set to 0 to disable key expiration.
+        :param kms_connect_callback: A callable that opens the connection to a
+            KMS host, e.g. to route KMS requests through a proxy. It receives
+            a :class:`~pymongo.encryption_options.KMSConnectContext` and
+            returns a connected, unwrapped :class:`socket.socket`, over which
+            the driver performs the KMS TLS handshake.
+            Must be a regular function.
+            The callback is responsible for honoring ``context.timeout``.
+            When a CSOT timeout is active, the driver stops waiting at the
+            deadline and closes any socket the callback yields later. For an
+            ordinary HTTP proxy, pass
+            :class:`~pymongo.encryption_options.HTTPProxyKMSConnect`.
+            Defaults to ``None``, meaning the driver connects to KMS hosts
+            directly.
 
+        .. versionchanged:: 4.19
+           Added the `kms_connect_callback` parameter.
         .. versionchanged:: 4.12
            Added the `key_expiration_ms` parameter.
         .. versionchanged:: 4.0
@@ -609,7 +582,8 @@ class ClientEncryption(Generic[_DocumentType]):
 
         if not isinstance(codec_options, CodecOptions):
             raise TypeError(
-                f"codec_options must be an instance of bson.codec_options.CodecOptions, not {type(codec_options)}"
+                f"codec_options must be an instance of "
+                f"bson.codec_options.CodecOptions, not {type(codec_options)}"
             )
 
         if not isinstance(key_vault_client, MongoClient):
@@ -630,11 +604,10 @@ class ClientEncryption(Generic[_DocumentType]):
             key_vault_namespace,
             kms_tls_options=kms_tls_options,
             key_expiration_ms=key_expiration_ms,
+            kms_connect_callback=kms_connect_callback,
         )
         self._kms_ssl_contexts = _parse_kms_tls_options(opts._kms_tls_options, _IS_SYNC)
-        self._io_callbacks: Optional[_EncryptionIO] = _EncryptionIO(
-            None, key_vault_coll, None, opts
-        )
+        self._io_callbacks: _EncryptionIO | None = _EncryptionIO(None, key_vault_coll, None, opts)
         self._encryption = ExplicitEncrypter(
             self._io_callbacks,
             _create_mongocrypt_options(
@@ -653,16 +626,16 @@ class ClientEncryption(Generic[_DocumentType]):
         database: Database[_DocumentTypeArg],
         name: str,
         encrypted_fields: Mapping[str, Any],
-        kms_provider: Optional[str] = None,
-        master_key: Optional[Mapping[str, Any]] = None,
+        kms_provider: str | None = None,
+        master_key: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> tuple[Collection[_DocumentTypeArg], Mapping[str, Any]]:
         """Create a collection with encryptedFields.
 
         .. warning::
             This function does not update the encryptedFieldsMap in the client's
-            AutoEncryptionOpts, thus the user must create a new client after calling this function with
-            the encryptedFields returned.
+            AutoEncryptionOpts, thus the user must create a new client after calling this function
+            with the encryptedFields returned.
 
         Normally collection creation is automatic. This method should
         only be used to specify options on
@@ -672,7 +645,8 @@ class ClientEncryption(Generic[_DocumentType]):
         :param database: the database to create the collection
         :param name: the name of the collection to create
         :param encrypted_fields: Document that describes the encrypted fields for
-            Queryable Encryption. The "keyId" may be set to ``None`` to auto-generate the data keys.  For example:
+            Queryable Encryption. The "keyId" may be set to ``None`` to auto-generate the data keys.
+            For example:
 
             .. code-block: python
 
@@ -702,9 +676,13 @@ class ClientEncryption(Generic[_DocumentType]):
 
         All optional `create collection command`_ parameters should be passed
         as keyword arguments to this method.
-        See the documentation for :meth:`~pymongo.database.Database.create_collection` for all valid options.
+        See the documentation for
+        :meth:`~pymongo.database.Database.create_collection` for all valid
+        options.
 
-        :raises: - :class:`~pymongo.errors.EncryptedCollectionError`: When either data-key creation or creating the collection fails.
+        :raises:
+            - :class:`~pymongo.errors.EncryptedCollectionError`: When either data-key creation or
+              creating the collection fails.
 
         .. versionadded:: 4.4
 
@@ -740,9 +718,9 @@ class ClientEncryption(Generic[_DocumentType]):
     def create_data_key(
         self,
         kms_provider: str,
-        master_key: Optional[Mapping[str, Any]] = None,
-        key_alt_names: Optional[Sequence[str]] = None,
-        key_material: Optional[bytes] = None,
+        master_key: Mapping[str, Any] | None = None,
+        key_alt_names: Sequence[str] | None = None,
+        key_material: bytes | None = None,
     ) -> Binary:
         """Create and insert a new data key into the key vault collection.
 
@@ -819,7 +797,7 @@ class ClientEncryption(Generic[_DocumentType]):
         self._check_closed()
         with _wrap_encryption_errors():
             return cast(
-                Binary,
+                "Binary",
                 self._encryption.create_data_key(
                     kms_provider,
                     master_key=master_key,
@@ -832,13 +810,13 @@ class ClientEncryption(Generic[_DocumentType]):
         self,
         value: Any,
         algorithm: str,
-        key_id: Optional[Union[Binary, uuid.UUID]] = None,
-        key_alt_name: Optional[str] = None,
-        query_type: Optional[str] = None,
-        contention_factor: Optional[int] = None,
-        range_opts: Optional[RangeOpts] = None,
+        key_id: Binary | uuid.UUID | None = None,
+        key_alt_name: str | None = None,
+        query_type: str | None = None,
+        contention_factor: int | None = None,
+        range_opts: RangeOpts | None = None,
         is_expression: bool = False,
-        string_opts: Optional[StringOpts] = None,
+        string_opts: StringOpts | None = None,
     ) -> Any:
         self._check_closed()
         if isinstance(key_id, uuid.UUID):
@@ -874,7 +852,7 @@ class ClientEncryption(Generic[_DocumentType]):
                 contention_factor=contention_factor,
                 range_opts=range_opts_bytes,
                 is_expression=is_expression,
-                **({_string_opts_kwarg(): string_opts_bytes} if string_opts_bytes else {}),
+                string_opts=string_opts_bytes,
             )
             return decode(encrypted_doc)["v"]
 
@@ -882,13 +860,12 @@ class ClientEncryption(Generic[_DocumentType]):
         self,
         value: Any,
         algorithm: str,
-        key_id: Optional[Union[Binary, uuid.UUID]] = None,
-        key_alt_name: Optional[str] = None,
-        query_type: Optional[str] = None,
-        contention_factor: Optional[int] = None,
-        range_opts: Optional[RangeOpts] = None,
-        string_opts: Optional[StringOpts] = None,
-        text_opts: Optional[StringOpts] = None,
+        key_id: Binary | uuid.UUID | None = None,
+        key_alt_name: str | None = None,
+        query_type: str | None = None,
+        contention_factor: int | None = None,
+        range_opts: RangeOpts | None = None,
+        string_opts: StringOpts | None = None,
     ) -> Binary:
         """Encrypt a BSON value with a given key and algorithm.
 
@@ -902,7 +879,8 @@ class ClientEncryption(Generic[_DocumentType]):
             :class:`~bson.binary.Binary` with subtype 4 (
             :attr:`~bson.binary.UUID_SUBTYPE`).
         :param key_alt_name: Identifies a key vault document by 'keyAltName'.
-        :param query_type` (str): The query type to execute. See :class:`QueryType` for valid options.
+        :param query_type` (str): The query type to execute. See :class:`QueryType` for valid
+            options.
         :param contention_factor` (int): The contention factor to use
             when the algorithm is :attr:`Algorithm.INDEXED`.  An integer value
             *must* be given when the :attr:`Algorithm.INDEXED` algorithm is
@@ -911,12 +889,11 @@ class ClientEncryption(Generic[_DocumentType]):
             :class:`RangeOpts` for some valid options.
         :param string_opts: Index options for `prefix`, `suffix`, and
             `substring` queries. See :class:`StringOpts` for some valid options.
-        :param text_opts: **DEPRECATED** - The former name of `string_opts`,
-            added in pymongocrypt 1.16 and accepted only through pymongocrypt
-            1.18. Passing it to pymongocrypt 1.19 or later, or passing both
-            names, raises :exc:`~pymongo.errors.ConfigurationError`.
 
         :return: The encrypted value, a :class:`~bson.binary.Binary` with subtype 6.
+
+        .. versionchanged:: 4.20
+           Removed the `text_opts` parameter.
 
         .. versionchanged:: 4.18
            Added the `string_opts` parameter, replacing the deprecated
@@ -935,7 +912,7 @@ class ClientEncryption(Generic[_DocumentType]):
            Added the `query_type` and `contention_factor` parameters.
         """
         return cast(
-            Binary,
+            "Binary",
             self._encrypt_helper(
                 value=value,
                 algorithm=algorithm,
@@ -945,7 +922,7 @@ class ClientEncryption(Generic[_DocumentType]):
                 contention_factor=contention_factor,
                 range_opts=range_opts,
                 is_expression=False,
-                string_opts=_resolve_string_opts(string_opts, text_opts),
+                string_opts=string_opts,
             ),
         )
 
@@ -953,11 +930,11 @@ class ClientEncryption(Generic[_DocumentType]):
         self,
         expression: Mapping[str, Any],
         algorithm: str,
-        key_id: Optional[Union[Binary, uuid.UUID]] = None,
-        key_alt_name: Optional[str] = None,
-        query_type: Optional[str] = None,
-        contention_factor: Optional[int] = None,
-        range_opts: Optional[RangeOpts] = None,
+        key_id: Binary | uuid.UUID | None = None,
+        key_alt_name: str | None = None,
+        query_type: str | None = None,
+        contention_factor: int | None = None,
+        range_opts: RangeOpts | None = None,
     ) -> RawBSONDocument:
         """Encrypt a BSON expression with a given key and algorithm.
 
@@ -991,7 +968,7 @@ class ClientEncryption(Generic[_DocumentType]):
         .. versionadded:: 4.4
         """
         return cast(
-            RawBSONDocument,
+            "RawBSONDocument",
             self._encrypt_helper(
                 value=expression,
                 algorithm=algorithm,
@@ -1021,7 +998,7 @@ class ClientEncryption(Generic[_DocumentType]):
             decrypted_doc = self._encryption.decrypt(doc)
             return decode(decrypted_doc, codec_options=self._codec_options)["v"]
 
-    def get_key(self, id: Binary) -> Optional[RawBSONDocument]:
+    def get_key(self, id: Binary) -> RawBSONDocument | None:
         """Get a data key by id.
 
         :param id` (Binary): The UUID of a key a which must be a
@@ -1064,7 +1041,7 @@ class ClientEncryption(Generic[_DocumentType]):
         return self._key_vault_coll.delete_one({"_id": id})
 
     def add_key_alt_name(self, id: Binary, key_alt_name: str) -> Any:
-        """Add ``key_alt_name`` to the set of alternate names in the key document with UUID ``key_id``.
+        """Add ``key_alt_name`` to the alternate names in the key document with UUID ``key_id``.
 
         :param id: The UUID of a key a which must be a
             :class:`~bson.binary.Binary` with subtype 4 (
@@ -1080,7 +1057,7 @@ class ClientEncryption(Generic[_DocumentType]):
         assert self._key_vault_coll is not None
         return self._key_vault_coll.find_one_and_update({"_id": id}, update)
 
-    def get_key_by_alt_name(self, key_alt_name: str) -> Optional[RawBSONDocument]:
+    def get_key_by_alt_name(self, key_alt_name: str) -> RawBSONDocument | None:
         """Get a key document in the key vault collection that has the given ``key_alt_name``.
 
         :param key_alt_name: (str): The key alternate name of the key to get.
@@ -1093,7 +1070,7 @@ class ClientEncryption(Generic[_DocumentType]):
         assert self._key_vault_coll is not None
         return self._key_vault_coll.find_one({"keyAltNames": key_alt_name})
 
-    def remove_key_alt_name(self, id: Binary, key_alt_name: str) -> Optional[RawBSONDocument]:
+    def remove_key_alt_name(self, id: Binary, key_alt_name: str) -> RawBSONDocument | None:
         """Remove ``key_alt_name`` from the set of keyAltNames in the key document with UUID ``id``.
 
         Also removes the ``keyAltNames`` field from the key document if it would otherwise be empty.
@@ -1132,10 +1109,12 @@ class ClientEncryption(Generic[_DocumentType]):
     def rewrap_many_data_key(
         self,
         filter: Mapping[str, Any],
-        provider: Optional[str] = None,
-        master_key: Optional[Mapping[str, Any]] = None,
+        provider: str | None = None,
+        master_key: Mapping[str, Any] | None = None,
     ) -> RewrapManyDataKeyResult:
-        """Decrypts and encrypts all matching data keys in the key vault with a possibly new `master_key` value.
+        """Decrypts and encrypts all matching data keys in the key vault.
+
+        A possibly new `master_key` value is used.
 
         :param filter: A document used to filter the data keys.
         :param provider: The new KMS provider to use to encrypt the data keys,
@@ -1146,19 +1125,18 @@ class ClientEncryption(Generic[_DocumentType]):
         :return: A :class:`RewrapManyDataKeyResult`.
 
         This method allows you to re-encrypt all of your data-keys with a new CMK, or master key.
-        Note that this does *not* require re-encrypting any of the data in your encrypted collections,
-        but rather refreshes the key that protects the keys that encrypt the data:
+        Note that this does *not* require re-encrypting any of the data in your encrypted
+        collections, but rather refreshes the key that protects the keys that encrypt the data:
 
         .. code-block:: python
 
            client_encryption.rewrap_many_data_key(
                filter={"keyAltNames": "optional filter for which keys you want to update"},
+               provider="azure",  # replace with your cloud provider
                master_key={
-                   "provider": "azure",  # replace with your cloud provider
-                   "master_key": {
-                       # put the rest of your master_key options here
-                       "key": "<your new key>"
-                   },
+                   # put the rest of your master_key options here
+                   "keyVaultEndpoint": "<your key vault endpoint>",
+                   "keyName": "<your new key name>",
                },
            )
 
@@ -1190,7 +1168,12 @@ class ClientEncryption(Generic[_DocumentType]):
     def __enter__(self) -> ClientEncryption[_DocumentType]:
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         self.close()
 
     def _check_closed(self) -> None:

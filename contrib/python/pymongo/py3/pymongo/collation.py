@@ -21,18 +21,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any, Optional, Union
+from typing import TYPE_CHECKING, Any
 
 from pymongo import common
 from pymongo.write_concern import validate_boolean
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
 
 class CollationStrength:
-    """
-    An enum that defines values for `strength` on a
-    :class:`~pymongo.collation.Collation`.
-    """
+    """An enum that defines values for `strength` on a :class:`~pymongo.collation.Collation`."""
 
     PRIMARY = 1
     """Differentiate base (unadorned) characters."""
@@ -51,10 +50,7 @@ class CollationStrength:
 
 
 class CollationAlternate:
-    """
-    An enum that defines values for `alternate` on a
-    :class:`~pymongo.collation.Collation`.
-    """
+    """An enum that defines values for `alternate` on a :class:`~pymongo.collation.Collation`."""
 
     NON_IGNORABLE = "non-ignorable"
     """Spaces and punctuation are treated as base characters."""
@@ -70,10 +66,7 @@ class CollationAlternate:
 
 
 class CollationMaxVariable:
-    """
-    An enum that defines values for `max_variable` on a
-    :class:`~pymongo.collation.Collation`.
-    """
+    """An enum that defines values for `max_variable` on a :class:`~pymongo.collation.Collation`."""
 
     PUNCT = "punct"
     """Both punctuation and spaces are ignored."""
@@ -83,10 +76,7 @@ class CollationMaxVariable:
 
 
 class CollationCaseFirst:
-    """
-    An enum that defines values for `case_first` on a
-    :class:`~pymongo.collation.Collation`.
-    """
+    """An enum that defines values for `case_first` on a :class:`~pymongo.collation.Collation`."""
 
     UPPER = "upper"
     """Sort uppercase characters first."""
@@ -99,7 +89,7 @@ class CollationCaseFirst:
 
 
 class Collation:
-    """Collation
+    """Collation.
 
     :param locale: (string) The locale of the collation. This should be a string
         that identifies an `ICU locale ID` exactly. For example, ``en_US`` is
@@ -161,14 +151,14 @@ class Collation:
     def __init__(
         self,
         locale: str,
-        caseLevel: Optional[bool] = None,
-        caseFirst: Optional[str] = None,
-        strength: Optional[int] = None,
-        numericOrdering: Optional[bool] = None,
-        alternate: Optional[str] = None,
-        maxVariable: Optional[str] = None,
-        normalization: Optional[bool] = None,
-        backwards: Optional[bool] = None,
+        caseLevel: bool | None = None,
+        caseFirst: str | None = None,
+        strength: int | None = None,
+        numericOrdering: bool | None = None,
+        alternate: str | None = None,
+        maxVariable: str | None = None,
+        normalization: bool | None = None,
+        backwards: bool | None = None,
         **kwargs: Any,
     ) -> None:
         locale = common.validate_string("locale", locale)
@@ -207,20 +197,20 @@ class Collation:
         document = self.document
         return "Collation({})".format(", ".join(f"{key}={document[key]!r}" for key in document))
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, Collation):
             return self.document == other.document
         return NotImplemented
 
     __hash__ = None  # type: ignore[assignment]
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other
 
 
 def validate_collation_or_none(
-    value: Optional[Union[Mapping[str, Any], Collation]],
-) -> Optional[dict[str, Any]]:
+    value: Mapping[str, Any] | Collation | None,
+) -> dict[str, Any] | None:
     if value is None:
         return None
     if isinstance(value, Collation):

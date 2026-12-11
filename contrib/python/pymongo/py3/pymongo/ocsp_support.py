@@ -18,10 +18,9 @@ from __future__ import annotations
 
 import logging as _logging
 import re as _re
-from collections.abc import Iterable
 from datetime import datetime as _datetime
 from datetime import timezone
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING
 
 from cryptography.exceptions import InvalidSignature as _InvalidSignature
 from cryptography.hazmat.backends import default_backend as _default_backend
@@ -68,6 +67,8 @@ from pymongo import _csot
 from pymongo.ocsp_cache import _next_update, _this_update
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from cryptography.hazmat.primitives.asymmetric import (
         dsa,
         ec,
@@ -92,20 +93,20 @@ if TYPE_CHECKING:
     # Must stay in step with cryptography's CertificatePublicKeyTypes, the
     # return type of Certificate.public_key(). cryptography does not export a
     # public alias for it, so it is spelled out here.
-    CertificateIssuerPublicKeyTypes = Union[
-        dsa.DSAPublicKey,
-        rsa.RSAPublicKey,
-        ec.EllipticCurvePublicKey,
-        ed25519.Ed25519PublicKey,
-        ed448.Ed448PublicKey,
-        mldsa.MLDSA44PublicKey,
-        mldsa.MLDSA65PublicKey,
-        mldsa.MLDSA87PublicKey,
-        mlkem.MLKEM768PublicKey,
-        mlkem.MLKEM1024PublicKey,
-        x25519.X25519PublicKey,
-        x448.X448PublicKey,
-    ]
+    CertificateIssuerPublicKeyTypes = (
+        dsa.DSAPublicKey
+        | rsa.RSAPublicKey
+        | ec.EllipticCurvePublicKey
+        | ed25519.Ed25519PublicKey
+        | ed448.Ed448PublicKey
+        | mldsa.MLDSA44PublicKey
+        | mldsa.MLDSA65PublicKey
+        | mldsa.MLDSA87PublicKey
+        | mlkem.MLKEM768PublicKey
+        | mlkem.MLKEM1024PublicKey
+        | x25519.X25519PublicKey
+        | x448.X448PublicKey
+    )
 
 # Note: the functions in this module generally return 1 or 0. The reason
 # is simple. The entry point, ocsp_callback, is registered as a callback
@@ -120,8 +121,8 @@ _CERT_REGEX = _re.compile(
 
 
 def _get_issuer_cert(
-    cert: Certificate, chain: Iterable[Certificate], trusted_ca_certs: Optional[list[Certificate]]
-) -> Optional[Certificate]:
+    cert: Certificate, chain: Iterable[Certificate], trusted_ca_certs: list[Certificate] | None
+) -> Certificate | None:
     issuer_name = cert.issuer
     for candidate in chain:
         if candidate.subject == issuer_name:
@@ -141,7 +142,7 @@ def _get_issuer_cert(
 def _verify_signature(
     key: CertificateIssuerPublicKeyTypes,
     signature: bytes,
-    algorithm: Union[Prehashed, HashAlgorithm, None],
+    algorithm: Prehashed | HashAlgorithm | None,
     data: bytes,
 ) -> int:
     # See cryptography.x509.Certificate.public_key
@@ -173,7 +174,7 @@ def _verify_signature(
 
 def _get_extension(
     cert: Certificate, klass: type[ExtensionTypeVar]
-) -> Optional[Extension[ExtensionTypeVar]]:
+) -> Extension[ExtensionTypeVar] | None:
     try:
         return cert.extensions.get_extension_for_class(klass)
     except _ExtensionNotFound:
@@ -198,7 +199,7 @@ def _public_key_hash(cert: Certificate) -> bytes:
 
 
 def _get_certs_by_key_hash(
-    certificates: Iterable[Certificate], issuer: Certificate, responder_key_hash: Optional[bytes]
+    certificates: Iterable[Certificate], issuer: Certificate, responder_key_hash: bytes | None
 ) -> list[Certificate]:
     return [
         cert
@@ -208,7 +209,7 @@ def _get_certs_by_key_hash(
 
 
 def _get_certs_by_name(
-    certificates: Iterable[Certificate], issuer: Certificate, responder_name: Optional[Name]
+    certificates: Iterable[Certificate], issuer: Certificate, responder_name: Name | None
 ) -> list[Certificate]:
     return [
         cert
@@ -305,8 +306,8 @@ def _verify_response(issuer: Certificate, response: OCSPResponse) -> int:
 
 
 def _get_ocsp_response(
-    cert: Certificate, issuer: Certificate, uri: Union[str, bytes], ocsp_response_cache: _OCSPCache
-) -> Optional[OCSPResponse]:
+    cert: Certificate, issuer: Certificate, uri: str | bytes, ocsp_response_cache: _OCSPCache
+) -> OCSPResponse | None:
     ocsp_request = _build_ocsp_request(cert, issuer)
     try:
         ocsp_response = ocsp_response_cache[ocsp_request]
@@ -349,8 +350,8 @@ def _get_ocsp_response(
     return ocsp_response
 
 
-def _ocsp_callback(conn: Connection, ocsp_bytes: bytes, user_data: Optional[_CallbackData]) -> bool:
-    """Callback for use with OpenSSL.SSL.Context.set_ocsp_client_callback."""
+def _ocsp_callback(conn: Connection, ocsp_bytes: bytes, user_data: _CallbackData | None) -> bool:
+    """Act as the callback for use with OpenSSL.SSL.Context.set_ocsp_client_callback."""
     # always pass in user_data but OpenSSL requires it be optional
     assert user_data
     cert = conn.get_peer_certificate(as_cryptography=True)
@@ -434,7 +435,18 @@ def _ocsp_callback(conn: Connection, ocsp_bytes: bytes, user_data: Optional[_Cal
         return False
     if not _verify_response(issuer, response):
         return False
+    # A stapled response must cover the peer certificate; per the OCSP
+    # spec's suggested behavior, end the connection if it does not.
+    ocsp_request = _build_ocsp_request(cert, issuer)
+    if (
+        response.serial_number != ocsp_request.serial_number
+        or response.issuer_name_hash != ocsp_request.issuer_name_hash
+        or response.issuer_key_hash != ocsp_request.issuer_key_hash
+    ):
+        # Non-SHA-1 CertIDs also fail here.
+        _LOGGER.debug("Stapled OCSP response does not cover the peer certificate")
+        return False
     # Cache the verified, stapled response.
-    ocsp_response_cache[_build_ocsp_request(cert, issuer)] = response
+    ocsp_response_cache[ocsp_request] = response
     _LOGGER.debug("OCSP cert status: %r", response.certificate_status)
     return response.certificate_status != _OCSPCertStatus.REVOKED
