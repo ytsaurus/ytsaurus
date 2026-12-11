@@ -65,7 +65,7 @@ def get_default_package_dir(binary_root):
         else:
             return "yt/yt/packages/tests_package"
     else:
-        return "yt/yt"
+        return "yt/yt/server/all"
 
 
 def get_output_path():
