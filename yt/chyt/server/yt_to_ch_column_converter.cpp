@@ -18,7 +18,9 @@
 #include <yt/yt/core/yson/writer.h>
 #include <yt/yt/core/yson/token_writer.h>
 
+#include <AggregateFunctions/AggregateFunctionAvg.h>
 #include <AggregateFunctions/AggregateFunctionFactory.h>
+#include <AggregateFunctions/AggregateFunctionSum.h>
 
 #include <Columns/ColumnAggregateFunction.h>
 #include <Columns/ColumnArray.h>
@@ -32,6 +34,7 @@
 #include <Columns/ColumnVector.h>
 #include <Columns/IColumn.h>
 
+#include <Common/Arena.h>
 #include <Common/IntervalKind.h>
 
 #include <Core/Types.h>
@@ -55,6 +58,7 @@
 
 #include <library/cpp/iterator/functools.h>
 
+#include <memory>
 #include <optional>
 
 namespace NYT::NClickHouseServer {
@@ -395,42 +399,21 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <class TColumn>
-class TAggregateStateDestination
+using TAggregateStateDataTypePtr = std::shared_ptr<const DB::DataTypeAggregateFunction>;
+
+class TAggregateStateDestinationBase
 {
 public:
     static constexpr bool IsAggregateState = true;
 
-    explicit TAggregateStateDestination(std::shared_ptr<const DB::DataTypeAggregateFunction> dataType)
+    explicit TAggregateStateDestinationBase(TAggregateStateDataTypePtr dataType)
         : DataType_(std::move(dataType))
         , Function_(DataType_->getFunction())
-        , Add_(Function_->getAddressOfAddFunction())
     { }
 
     void InitColumn()
     {
         Column_ = DB::ColumnAggregateFunction::create(Function_, DataType_->getVersion());
-        if constexpr (!std::is_same_v<TColumn, DB::ColumnNothing>) {
-            ArgumentColumn_ = DataType_->getArgumentsDataTypes().front()->createColumn();
-            ValueColumn_ = static_cast<TColumn*>(ArgumentColumn_.get());
-            if constexpr (!std::is_same_v<TColumn, DB::ColumnString>) {
-                ValueColumn_->insertDefault();
-            }
-        }
-    }
-
-    template <class TValue>
-    void AppendValue(TValue value)
-    {
-        ValueColumn_->getData()[0] = static_cast<typename TColumn::ValueType>(value);
-        AppendState();
-    }
-
-    void AppendString(TStringBuf value)
-    {
-        ValueColumn_->insertData(value.data(), value.size());
-        AppendState();
-        ValueColumn_->popBack(1);
     }
 
     void AppendDefault()
@@ -458,12 +441,52 @@ public:
         return DataType_;
     }
 
-private:
-    const std::shared_ptr<const DB::DataTypeAggregateFunction> DataType_;
+protected:
+    const TAggregateStateDataTypePtr DataType_;
     const DB::AggregateFunctionPtr Function_;
-    const DB::IAggregateFunction::AddFunc Add_;
 
     DB::ColumnAggregateFunction::MutablePtr Column_;
+};
+
+template <class TColumn>
+class TAggregateStateDestination
+    : public TAggregateStateDestinationBase
+{
+public:
+    explicit TAggregateStateDestination(TAggregateStateDataTypePtr dataType)
+        : TAggregateStateDestinationBase(std::move(dataType))
+        , Add_(Function_->getAddressOfAddFunction())
+    { }
+
+    void InitColumn()
+    {
+        TAggregateStateDestinationBase::InitColumn();
+        if constexpr (!std::is_same_v<TColumn, DB::ColumnNothing>) {
+            ArgumentColumn_ = DataType_->getArgumentsDataTypes().front()->createColumn();
+            ValueColumn_ = static_cast<TColumn*>(ArgumentColumn_.get());
+            if constexpr (!std::is_same_v<TColumn, DB::ColumnString>) {
+                ValueColumn_->insertDefault();
+            }
+        }
+    }
+
+    template <class TValue>
+    void AppendValue(TValue value)
+    {
+        ValueColumn_->getData()[0] = static_cast<typename TColumn::ValueType>(value);
+        AppendState();
+    }
+
+    void AppendString(TStringBuf value)
+    {
+        ValueColumn_->insertData(value.data(), value.size());
+        AppendState();
+        ValueColumn_->popBack(1);
+    }
+
+private:
+    const DB::IAggregateFunction::AddFunc Add_;
+
     DB::MutableColumnPtr ArgumentColumn_;
     TColumn* ValueColumn_ = nullptr;
 
@@ -472,6 +495,203 @@ private:
         Column_->insertDefault();
         const DB::IColumn* arguments[] = {ValueColumn_};
         Add_(Function_.get(), Column_->getData().back(), arguments, /*row_num*/ 0, &Column_->createOrGetArena());
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class TState>
+class TDirectAggregateStateDestination
+    : public TAggregateStateDestinationBase
+{
+public:
+    using TAggregateStateDestinationBase::TAggregateStateDestinationBase;
+
+    void InitColumn()
+    {
+        TAggregateStateDestinationBase::InitColumn();
+        Arena_ = &Column_->createOrGetArena();
+        RemainingSlots_ = 0;
+    }
+
+    void Reserve(i64 count)
+    {
+        TAggregateStateDestinationBase::Reserve(count);
+        if (count > 0) {
+            NextSlot_ = Arena_->alignedAlloc(sizeof(TState) * count, alignof(TState));
+            RemainingSlots_ = count;
+        }
+    }
+
+    void AppendState(TState state)
+    {
+        static_assert(std::is_trivially_copyable_v<TState>);
+        TState* storage;
+        if (RemainingSlots_ > 0) {
+            storage = reinterpret_cast<TState*>(NextSlot_);
+            NextSlot_ += sizeof(TState);
+            --RemainingSlots_;
+        } else {
+            storage = Arena_->alloc<TState>();
+        }
+        // The converter factory verifies the concrete ClickHouse function before we construct its state.
+        auto* place = std::construct_at(storage, state);
+        Column_->getData().push_back(reinterpret_cast<DB::AggregateDataPtr>(place));
+    }
+
+    void AppendDefault()
+    {
+        AppendState({});
+    }
+
+    void AppendDefaults(int count)
+    {
+        for (int index = 0; index < count; ++index) {
+            AppendDefault();
+        }
+    }
+
+private:
+    DB::Arena* Arena_ = nullptr;
+    char* NextSlot_ = nullptr;
+    i64 RemainingSlots_ = 0;
+};
+
+template <class TValue>
+class TSumStateDestination
+    : public TDirectAggregateStateDestination<DB::AggregateFunctionSumData<TValue>>
+{
+public:
+    using TDirectAggregateStateDestination<DB::AggregateFunctionSumData<TValue>>::TDirectAggregateStateDestination;
+
+    void AppendValue(TValue value)
+    {
+        this->AppendState({.sum = value});
+    }
+};
+
+template <class TValue>
+class TAvgStateConverter
+    : public IConverter
+{
+public:
+    explicit TAvgStateConverter(TAggregateStateDataTypePtr dataType)
+        : Destination_(std::move(dataType))
+    { }
+
+    void InitColumn() override
+    {
+        Destination_.InitColumn();
+    }
+
+    void ConsumeNulls(int count) override
+    {
+        Destination_.AppendDefaults(count);
+    }
+
+    void ConsumeYson(TYsonPullParserCursor* cursor) override
+    {
+        if (cursor->GetCurrent().GetType() == EYsonItemType::EntityValue) {
+            Destination_.AppendDefault();
+            cursor->Next();
+            return;
+        }
+
+        EnsureYsonToken("average aggregate state", *cursor, EYsonItemType::BeginList);
+        cursor->Next();
+        auto sum = [&] () -> TValue {
+            if constexpr (std::is_same_v<TValue, DB::Int64>) {
+                EnsureYsonToken("average aggregate state sum", *cursor, EYsonItemType::Int64Value);
+                return cursor->GetCurrent().UncheckedAsInt64();
+            } else if constexpr (std::is_same_v<TValue, DB::UInt64>) {
+                EnsureYsonToken("average aggregate state sum", *cursor, EYsonItemType::Uint64Value);
+                return cursor->GetCurrent().UncheckedAsUint64();
+            } else {
+                EnsureYsonToken("average aggregate state sum", *cursor, EYsonItemType::DoubleValue);
+                return cursor->GetCurrent().UncheckedAsDouble();
+            }
+        }();
+        cursor->Next();
+        EnsureYsonToken("average aggregate state count", *cursor, EYsonItemType::Int64Value);
+        auto count = cursor->GetCurrent().UncheckedAsInt64();
+        cursor->Next();
+        EnsureYsonToken("average aggregate state", *cursor, EYsonItemType::EndList);
+        cursor->Next();
+
+        AppendState(sum, count);
+    }
+
+    void ConsumeUnversionedValues(TUnversionedValueRange values) override
+    {
+        Destination_.Reserve(std::ssize(values));
+        for (const auto& value : values) {
+            if (value.Type == EValueType::Null) {
+                Destination_.AppendDefault();
+            } else {
+                YT_VERIFY(value.Type == EValueType::Composite || value.Type == EValueType::Any);
+                ConsumeSerializedState(TStringBuf(value.Data.String, value.Length));
+            }
+        }
+    }
+
+    void ConsumeYtColumn(const IUnversionedColumnarRowBatch::TColumn& column, TRange<DB::UInt8> filterHint) override
+    {
+        Destination_.Reserve(column.ValueCount);
+        if (!column.Values) {
+            Destination_.AppendDefaults(column.ValueCount);
+            return;
+        }
+
+        VisitNullableStringLikeYTColumnValues(column, filterHint, [&] (std::optional<TStringBuf> value) {
+            if (value) {
+                ConsumeSerializedState(*value);
+            } else {
+                Destination_.AppendDefault();
+            }
+        });
+    }
+
+    DB::ColumnPtr FlushColumn() override
+    {
+        return Destination_.FlushColumn();
+    }
+
+    DB::DataTypePtr GetDataType() const override
+    {
+        return Destination_.GetDataType();
+    }
+
+private:
+    TDirectAggregateStateDestination<DB::AvgFraction<TValue, DB::UInt64>> Destination_;
+
+    void AppendState(TValue sum, i64 count)
+    {
+        if (count < 0) {
+            THROW_ERROR_EXCEPTION("Average aggregate state count %v is negative", count);
+        }
+        Destination_.AppendState({.numerator = sum, .denominator = static_cast<ui64>(count)});
+    }
+
+    void ConsumeSerializedState(TStringBuf value)
+    {
+        TMemoryInput input(value);
+        TYsonPullParser parser(&input, EYsonType::Node);
+        if (parser.ParseOptionalBeginList()) {
+            TValue sum;
+            if constexpr (std::is_same_v<TValue, DB::Int64>) {
+                sum = parser.ParseInt64();
+            } else if constexpr (std::is_same_v<TValue, DB::UInt64>) {
+                sum = parser.ParseUint64();
+            } else {
+                sum = parser.ParseDouble();
+            }
+            auto count = parser.ParseInt64();
+            parser.ParseEndList();
+            AppendState(sum, count);
+        } else {
+            Destination_.AppendDefault();
+        }
+        YT_VERIFY(parser.Next().IsEndOfStream());
     }
 };
 
@@ -1560,14 +1780,31 @@ private:
         }
     }
 
-    std::shared_ptr<const DB::DataTypeAggregateFunction> CreateAggregateStateDataType(
+    TAggregateStateDataTypePtr CreateAggregateStateDataType(
         EAggregateFunction aggregateFunction,
         DB::DataTypePtr argumentType)
     {
+        const char* functionName = nullptr;
+        switch (aggregateFunction) {
+            case EAggregateFunction::Min:
+                functionName = "min";
+                break;
+            case EAggregateFunction::Max:
+                functionName = "max";
+                break;
+            case EAggregateFunction::Sum:
+                functionName = "sum";
+                break;
+            case EAggregateFunction::Avg:
+                functionName = "avg";
+                break;
+        }
+        YT_VERIFY(functionName);
+
         DB::DataTypes argumentTypes{std::move(argumentType)};
         DB::AggregateFunctionProperties properties;
         auto function = DB::AggregateFunctionFactory::instance().get(
-            aggregateFunction == EAggregateFunction::Min ? "min" : "max",
+            functionName,
             DB::NullsAction::EMPTY,
             argumentTypes,
             /*parameters*/ {},
@@ -1833,26 +2070,60 @@ private:
         return std::make_unique<TNothingConverter>();
     }
 
+    template <class TArgument>
+    IConverterPtr CreateAccumulatorStateConverter(
+        EAggregateFunction aggregateFunction,
+        TAggregateStateDataTypePtr dataType)
+    {
+        using TAccumulator = DB::NearestFieldType<TArgument>;
+        if (aggregateFunction == EAggregateFunction::Sum) {
+            using TSum = DB::AggregateFunctionSum<
+                TArgument,
+                TAccumulator,
+                DB::AggregateFunctionSumData<TAccumulator>,
+                DB::AggregateFunctionTypeSum
+            >;
+            YT_VERIFY(dynamic_cast<const TSum*>(dataType->getFunction().get()));
+
+            constexpr auto LogicalType = std::is_floating_point_v<TAccumulator>
+                ? ESimpleLogicalValueType::Double
+                : (std::is_signed_v<TAccumulator> ? ESimpleLogicalValueType::Int64 : ESimpleLogicalValueType::Uint64);
+            using TDestination = TSumStateDestination<TAccumulator>;
+            return std::make_unique<TSimpleValueConverter<LogicalType, TDestination>>(TDestination(std::move(dataType)));
+        }
+
+        YT_VERIFY(aggregateFunction == EAggregateFunction::Avg);
+        YT_VERIFY(dynamic_cast<const DB::AggregateFunctionAvg<TArgument>*>(dataType->getFunction().get()));
+        return std::make_unique<TAvgStateConverter<TAccumulator>>(std::move(dataType));
+    }
+
     IConverterPtr CreateAggregateStateConverter(const TComplexTypeFieldDescriptor& descriptor)
     {
         const auto& aggregate = descriptor.GetType()->AsAggregateStateTypeRef();
-        auto aggregateFunction = aggregate.GetFunction();
-        if (aggregateFunction != EAggregateFunction::Min && aggregateFunction != EAggregateFunction::Max) {
-            ThrowConversionError(descriptor, "Aggregate state function %Qlv is not supported", aggregateFunction);
-        }
-
         ValidateReadOnly(descriptor);
+        auto aggregateFunction = aggregate.GetFunction();
         auto argumentType = aggregate.GetArgumentType()->AsSimpleTypeRef().GetElement();
+        bool usesAccumulator = aggregateFunction == EAggregateFunction::Sum || aggregateFunction == EAggregateFunction::Avg;
         if (argumentType == ESimpleLogicalValueType::Uuid) {
             return std::make_unique<TRawYsonToStringConverter>(descriptor, Settings_);
         }
         return CreateSimpleLogicalTypeConverter(
             argumentType,
             descriptor,
-            [this, aggregateFunction] <ESimpleLogicalValueType LogicalType, class TColumn> (DB::DataTypePtr dataType) {
+            [&] <ESimpleLogicalValueType LogicalType, class TColumn> (DB::DataTypePtr dataType) -> IConverterPtr {
+                auto stateType = CreateAggregateStateDataType(aggregateFunction, std::move(dataType));
+                if constexpr (requires { typename TColumn::ValueType; }) {
+                    using TArgument = typename TColumn::ValueType;
+                    if constexpr (std::is_arithmetic_v<TArgument>) {
+                        if (usesAccumulator) {
+                            return CreateAccumulatorStateConverter<TArgument>(aggregateFunction, std::move(stateType));
+                        }
+                    }
+                }
+
+                YT_VERIFY(!usesAccumulator);
                 using TDestination = TAggregateStateDestination<TColumn>;
-                return std::make_unique<TSimpleValueConverter<LogicalType, TDestination>>(
-                    TDestination(CreateAggregateStateDataType(aggregateFunction, std::move(dataType))));
+                return std::make_unique<TSimpleValueConverter<LogicalType, TDestination>>(TDestination(std::move(stateType)));
             });
     }
 
