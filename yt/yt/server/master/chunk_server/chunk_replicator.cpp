@@ -1541,7 +1541,6 @@ void TChunkReplicator::ScheduleRepairJobs(IJobSchedulingContext* context)
     auto* node = context->GetNode();
     auto nodeHolder = TEphemeralObjectPtr<TNode>(node);
     auto nodeRegistrationRevision = node->GetRegistrationRevision();
-    auto nodeMediumSet = node->GetMediumSet();
 
     const auto& resourceUsage = context->GetNodeResourceUsage();
     const auto& resourceLimits = context->GetNodeResourceLimits();

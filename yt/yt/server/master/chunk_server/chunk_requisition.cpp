@@ -122,19 +122,23 @@ TChunkReplication::TEntry::TEntry(int mediumIndex, TReplicationPolicy policy)
 
 void TChunkReplication::TEntry::RegisterMetadata(auto&& registrar)
 {
-    registrar.VirtualField(1, "MediumIndex_", [] (TThis* this_, auto& context) {
-        // COMPAT(achulkov2)
-        // Copy contexts are unversioned and use the current medium index format.
-        if (auto version = context.GetVersion();
-            version != 0 && version < ToUnderlying(NCellMaster::EMasterReign::IncreaseMaxMediumCount))
-        {
-            this_->MediumIndex_ = NYT::Load<ui8>(context);
-        } else {
-            NYT::Load(context, this_->MediumIndex_);
-        }
-    }, [] (const TThis* this_, auto& context) {
-        NYT::Save(context, this_->MediumIndex_);
-    })();
+    registrar.VirtualField(
+        1,
+        "MediumIndex_",
+        [] (TThis* this_, auto& context) {
+            // COMPAT(achulkov2)
+            // Copy contexts are unversioned and use the current medium index format.
+            if (auto version = context.GetVersion();
+                version != 0 && version < ToUnderlying(NCellMaster::EMasterReign::IncreaseMaxMediumCount))
+            {
+                this_->MediumIndex_ = NYT::Load<ui8>(context);
+            } else {
+                NYT::Load(context, this_->MediumIndex_);
+            }
+        },
+        [] (const TThis* this_, auto& context) {
+            NYT::Save(context, this_->MediumIndex_);
+        })();
     PHOENIX_REGISTER_FIELD(2, Policy_);
 }
 
