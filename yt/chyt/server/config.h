@@ -829,6 +829,7 @@ struct TYtDynamicConfig
     : public NYTree::TYsonStruct
 {
     TQuerySettingsPtr QuerySettings;
+    std::optional<THashSet<int>> ExportedErrorCodes;
 
     REGISTER_YSON_STRUCT(TYtDynamicConfig);
 
@@ -949,6 +950,8 @@ struct TYtConfig
     bool EnableSchemaIdFetching;
 
     TExecutionProfilingConfigPtr ExecutionProfiling;
+
+    THashSet<int> ExportedErrorCodes;
 
     REGISTER_YSON_STRUCT(TYtConfig);
 

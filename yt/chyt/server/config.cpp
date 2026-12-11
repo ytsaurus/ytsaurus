@@ -8,6 +8,8 @@
 
 #include <yt/yt/library/re2/re2.h>
 
+#include <Common/ErrorCodes.h>
+
 namespace NYT::NClickHouseServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -673,10 +675,33 @@ void TExecutionProfilingConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+void ValidateExportedErrorCodes(const THashSet<int>& errorCodes)
+{
+    for (int code : errorCodes) {
+        if (DB::ErrorCodes::getName(code).empty()) {
+            THROW_ERROR_EXCEPTION("Unknown ClickHouse error code %v", code);
+        }
+    }
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TYtDynamicConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("query_settings", &TThis::QuerySettings)
         .DefaultNew();
+
+    registrar.Parameter("exported_error_codes", &TThis::ExportedErrorCodes)
+        .Default()
+        .CheckThat([] (const std::optional<THashSet<int>>& errorCodes) {
+            if (errorCodes) {
+                ValidateExportedErrorCodes(*errorCodes);
+            }
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -823,6 +848,10 @@ void TYtConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("enable_schema_id_fetching", &TThis::EnableSchemaIdFetching)
         .Default(false);
+
+    registrar.Parameter("exported_error_codes", &TThis::ExportedErrorCodes)
+        .Default({DB::ErrorCodes::LOGICAL_ERROR})
+        .CheckThat(&ValidateExportedErrorCodes);
 
     registrar.Parameter("execution_profiling", &TThis::ExecutionProfiling)
         .DefaultNew();
