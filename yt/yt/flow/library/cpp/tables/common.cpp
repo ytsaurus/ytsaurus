@@ -74,7 +74,9 @@ bool IsDataSizeColumnPresent(const NApi::IClientPtr& client, const NYPath::TYPat
         return false;
     }
     // Use the client request wrapper so job recovery retries schema reads with normal diagnostics.
-    auto schemaYson = NConcurrency::WaitFor(client->GetNode(path + "/@schema"))
+    NApi::TGetNodeOptions options;
+    options.ReadFrom = NApi::EMasterChannelKind::Cache;
+    auto schemaYson = NConcurrency::WaitFor(client->GetNode(path + "/@schema", options))
         .ValueOrThrow();
     auto schema = NYTree::ConvertTo<NTableClient::TTableSchemaPtr>(schemaYson);
     return schema->FindColumn("data_size") != nullptr;
