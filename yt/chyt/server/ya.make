@@ -94,6 +94,7 @@ SRCS(
     private.cpp
     query_analyzer.cpp
     query_context.cpp
+    query_execution.cpp
     query_progress.cpp
     query_registry.cpp
     query_service.cpp

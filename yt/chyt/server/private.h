@@ -84,6 +84,8 @@ class TQueryProgressValues;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+DECLARE_REFCOUNTED_STRUCT(IQueryExecution)
+
 DECLARE_REFCOUNTED_STRUCT(TEngineConfig)
 DECLARE_REFCOUNTED_STRUCT(TDictionarySourceYtConfig)
 DECLARE_REFCOUNTED_STRUCT(TDictionarySourceConfig)
