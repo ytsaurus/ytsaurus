@@ -217,6 +217,8 @@ class KafkaProxyBase(TestQueueAgentBase, YTEnvSetup):
 
 
 class TestKafkaProxy(KafkaProxyBase):
+    NUM_TEST_PARTITIONS = 2
+
     @authors("nadya73")
     def test_check_cypress(self):
         address = self.Env.get_kafka_proxy_address()
