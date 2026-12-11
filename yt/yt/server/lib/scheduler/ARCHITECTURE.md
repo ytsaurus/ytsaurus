@@ -99,12 +99,12 @@ Namespace: `NYT::NScheduler` (with `NYT::NScheduler::NProto` for proto messages)
 
 **`allocation_tracker_service_proxy.h`** — `TAllocationTrackerServiceProxy` (`AllocationTrackerService`). One RPC: `Heartbeat`. Used by exec nodes to stream allocation state updates to the scheduler.
 
-**`controller_agent_tracker_service_proxy.h`** — `TControllerAgentTrackerServiceProxy` (`ControllerAgentTrackerService`, protocol version 29). RPCs: `Handshake`, `Heartbeat`, `ScheduleAllocationHeartbeat`. Used by controller agents to register and stream events. The protocol-version number is the cross-binary lock: bump when wire formats or enum domains change in either direction.
+**`controller_agent_tracker_service_proxy.h`** — `TControllerAgentTrackerServiceProxy` (`ControllerAgentTrackerService`). Controller agents register and stream events through the `Handshake`, `Heartbeat`, and `ScheduleAllocationHeartbeat` RPCs.
 
 **`proto/`** — Just the two RPC proto files above: `allocation_tracker_service.proto`, `controller_agent_tracker_service.proto`. All other proto messages (resources, schedule-allocation, patches, …) come from `yt/yt/ytlib/scheduler` or `yt/yt/ytlib/controller_agent`.
 
 **Notes:**
-- **Protocol version is load-bearing.** `TControllerAgentTrackerServiceProxy` pins `.SetProtocolVersion(29)`; adding or removing fields in shared messages, or adding entries to shared enums such as `EAbortReason` / `EAllocationState` / `EOperationAlertType` / `ESchedulerToAgentOperationEventType`, is a **cross-binary** change and must bump this version (see the EAbortReason comment in `yt/yt/client/scheduler/public.h`). Rolling the scheduler and controller agent out of lockstep without bumping will produce silent mis-parses.
+- `TControllerAgentTrackerServiceProxy` defines the common RPC protocol version for the scheduler and controller agent. Changes to shared message layouts or to enum domains such as `EAbortReason`, `EAllocationState`, `EOperationAlertType`, and `ESchedulerToAgentOperationEventType` require a version bump.
 - **Allocation id encoding** (helpers.h) is a three-way contract between the scheduler, the node, and the agent — the node derives the scheduler's cell tag and its own node id from any allocation id in an event, without a separate lookup. Changing the bit layout breaks all three.
 - **Message queues are at-least-once-ish**: the outbox holds items until the peer reports having processed past them in `HandleStatus`. If the peer crashes and reconnects with an earlier "next expected" id, the outbox replays. Consumers must be idempotent (see e.g. `AssignmentHandler::RemoveAssignment(checkForExistence=true)` in GPU policy).
 - **Experiment `Dimension`** — orthogonality across dimensions is by construction (each is sampled independently). Within a dimension, `ValidateExperiments` enforces total fractions ≤ 1.0.
