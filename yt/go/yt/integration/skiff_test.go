@@ -320,13 +320,13 @@ func TestReadTableSkiff(t *testing.T) {
 	suite := NewSuite(t)
 
 	suite.RunClientTests(t, []ClientTest{
-		{Name: "SkiffReadTableStruct", Test: suite.TestSkiffReadTableStruct, SkipRPC: true},
-		{Name: "SkiffReadTableMap", Test: suite.TestSkiffReadTableMap, SkipRPC: true},
-		{Name: "SkiffReadTableMapWithComplexTypes", Test: suite.TestSkiffReadTableMapWithComplexTypes, SkipRPC: true},
-		{Name: "SkiffReadTableMapWeakSchema", Test: suite.TestSkiffReadTableMapWeakSchema, SkipRPC: true},
-		{Name: "SkiffReadTableCompatibleStructs", Test: suite.TestSkiffReadTableCompatibleStructs, SkipRPC: true},
-		{Name: "SkiffReadTableIncompatibleStructs", Test: suite.TestSkiffReadTableIncompatibleStructs, SkipRPC: true},
-		{Name: "SkiffReadTableIntegerOverflow", Test: suite.TestSkiffReadTableIntegerOverflow, SkipRPC: true},
+		{Name: "SkiffReadTableStruct", Test: suite.TestSkiffReadTableStruct},
+		{Name: "SkiffReadTableMap", Test: suite.TestSkiffReadTableMap},
+		{Name: "SkiffReadTableMapWithComplexTypes", Test: suite.TestSkiffReadTableMapWithComplexTypes},
+		{Name: "SkiffReadTableMapWeakSchema", Test: suite.TestSkiffReadTableMapWeakSchema},
+		{Name: "SkiffReadTableCompatibleStructs", Test: suite.TestSkiffReadTableCompatibleStructs},
+		{Name: "SkiffReadTableIncompatibleStructs", Test: suite.TestSkiffReadTableIncompatibleStructs},
+		{Name: "SkiffReadTableIntegerOverflow", Test: suite.TestSkiffReadTableIntegerOverflow},
 	})
 }
 
@@ -351,7 +351,7 @@ func (s *Suite) TestSkiffReadTableStruct(ctx context.Context, t *testing.T, yc y
 	for i := range tableRows {
 		tableRows[i].Init()
 	}
-	mustCreateTableAndWriteRowsYSON(ctx, t, yc, testTable, tableRows)
+	mustCreateTableAndWriteRowsYSON(ctx, t, s.YT, testTable, tableRows)
 
 	readTableRows := mustReadRowsFormat[tableRow](ctx, t, yc, testTable, skiff.MustInferFormat(&tableRow{}))
 
@@ -375,7 +375,7 @@ func (s *Suite) TestSkiffReadTableMap(ctx context.Context, t *testing.T, yc yt.C
 	for i := range tableRows {
 		tableRows[i].Init()
 	}
-	mustCreateTableAndWriteRowsYSON(ctx, t, yc, testTable, tableRows)
+	mustCreateTableAndWriteRowsYSON(ctx, t, s.YT, testTable, tableRows)
 
 	ysonReadRows := mustReadRowsYSON[map[string]any](ctx, t, yc, testTable)
 	skiffReadRows := mustReadRowsFormat[map[string]any](ctx, t, yc, testTable, skiff.MustInferFormat(&tableRow{}))
@@ -391,7 +391,7 @@ func (s *Suite) TestSkiffReadTableMapWithComplexTypes(ctx context.Context, t *te
 
 	testTable := s.TmpPath()
 	mustCreateTable(ctx, t, yc, testTable, schemaWithComplexTypes)
-	mustWriteRowsYSON(ctx, t, yc, testTable, rowsWithComplexTypes)
+	mustWriteRowsYSON(ctx, t, s.YT, testTable, rowsWithComplexTypes)
 
 	ysonReadRows := mustReadRowsYSON[map[string]any](ctx, t, yc, testTable)
 	skiffReadRows := mustReadRowsFormat[map[string]any](ctx, t, yc, testTable, skiff.Format{
@@ -416,7 +416,7 @@ func (s *Suite) TestSkiffReadTableMapWeakSchema(ctx context.Context, t *testing.
 	for i := range tableRows {
 		tableRows[i].Init()
 	}
-	mustWriteRowsYSON(ctx, t, yc, testTableWithWeakSchema, tableRows)
+	mustWriteRowsYSON(ctx, t, s.YT, testTableWithWeakSchema, tableRows)
 
 	ysonReadRows := mustReadRowsYSON[map[string]any](ctx, t, yc, testTableWithWeakSchema)
 	skiffReadRows := mustReadRowsFormat[map[string]any](ctx, t, yc, testTableWithWeakSchema, skiff.MustInferFormat(&tableRow{}))
@@ -443,7 +443,7 @@ func (s *Suite) TestSkiffReadTableCompatibleStructs(ctx context.Context, t *test
 		firstTableRows[i] = firstStruct{Int8: 10, String: "str1"}
 	}
 	firstTestTable := s.TmpPath()
-	mustCreateTableAndWriteRowsYSON(ctx, t, yc, firstTestTable, firstTableRows)
+	mustCreateTableAndWriteRowsYSON(ctx, t, s.YT, firstTestTable, firstTableRows)
 
 	secondStructReadRows := mustReadRowsFormat[secondStruct](ctx, t, yc, firstTestTable, skiff.MustInferFormat(&secondStruct{}))
 	secondStructFirstFormatReadRows := mustReadRowsFormat[secondStruct](ctx, t, yc, firstTestTable, skiff.MustInferFormat(&firstStruct{}))
@@ -458,7 +458,7 @@ func (s *Suite) TestSkiffReadTableCompatibleStructs(ctx context.Context, t *test
 		secondTableRows[i] = secondStruct{Int32: 20}
 	}
 	secondTestTable := s.TmpPath()
-	mustCreateTableAndWriteRowsYSON(ctx, t, yc, secondTestTable, secondTableRows)
+	mustCreateTableAndWriteRowsYSON(ctx, t, s.YT, secondTestTable, secondTableRows)
 
 	firstStructSecondFormatReadRows := mustReadRowsFormat[firstStruct](ctx, t, yc, secondTestTable, skiff.MustInferFormat(&secondStruct{}))
 
@@ -482,7 +482,7 @@ func (s *Suite) TestSkiffReadTableIncompatibleStructs(ctx context.Context, t *te
 		tableRows[i] = firstStruct{Int: 1000}
 	}
 	testTable := s.TmpPath()
-	mustCreateTableAndWriteRowsYSON(ctx, t, yc, testTable, tableRows)
+	mustCreateTableAndWriteRowsYSON(ctx, t, s.YT, testTable, tableRows)
 
 	_, err := readRowsFormat[secondStruct](ctx, yc, testTable, skiff.MustInferFormat(&firstStruct{}))
 	require.Error(t, err)
@@ -504,7 +504,7 @@ func (s *Suite) TestSkiffReadTableIntegerOverflow(ctx context.Context, t *testin
 		tableRows[i] = int32Struct{Int: math.MaxInt32}
 	}
 	testTable := s.TmpPath()
-	mustCreateTableAndWriteRowsYSON(ctx, t, yc, testTable, tableRows)
+	mustCreateTableAndWriteRowsYSON(ctx, t, s.YT, testTable, tableRows)
 
 	_, err := readRowsFormat[int8Struct](ctx, yc, testTable, skiff.MustInferFormat(&int32Struct{}))
 	require.Error(t, err)

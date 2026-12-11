@@ -5,10 +5,41 @@ import (
 	"fmt"
 
 	"go.ytsaurus.tech/library/go/core/log"
+	"go.ytsaurus.tech/yt/go/skiff"
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yterrors"
 )
+
+func Enabled(options *yt.ReadTableOptions) bool {
+	if options == nil || options.Smart == nil || !*options.Smart || options.Unordered {
+		return false
+	}
+	// A smart reader counts control attributes as rows, so it would skip rows after a retry.
+	// It would also retry forever the error that ReadTable returns for a format other than skiff.
+	_, isSkiff := options.Format.(skiff.Format)
+	return options.ControlAttributes == nil && (options.Format == nil || isSkiff)
+}
+
+func NewReaderInNewTx(
+	ctx context.Context,
+	yc yt.Client,
+	l log.Structured,
+	path ypath.YPath,
+	options *yt.ReadTableOptions,
+) (yt.TableReader, error) {
+	tx, err := yc.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	r, err := NewReader(ctx, tx, true, l, path, options)
+	if err != nil {
+		_ = tx.Abort()
+		return nil, err
+	}
+	return r, nil
+}
 
 func NewReader(
 	ctx context.Context,
@@ -40,13 +71,16 @@ func NewReader(
 		ranges = []ypath.Range{{}}
 	}
 
+	readOptions := *options
+	readOptions.Smart = nil
+
 	return &smartReader{
 		ctx:        ctx,
 		tx:         tx,
 		txOwned:    txOwned,
 		l:          l,
 		snapshotID: lock.NodeID,
-		options:    options,
+		options:    &readOptions,
 		ranges:     ranges,
 	}, nil
 }

@@ -9,9 +9,11 @@ import (
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/yt/go/bus"
+	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
 	"go.ytsaurus.tech/yt/go/yt/internal"
+	"go.ytsaurus.tech/yt/go/yt/internal/smartreader"
 )
 
 func (c *client) BeginTx(
@@ -133,6 +135,7 @@ func newTx(
 
 	tx.Encoder.Invoke = tx.Encoder.Invoke.Wrap(tx.Intercept)
 	tx.Encoder.InvokeInTx = tx.Encoder.InvokeInTx.Wrap(tx.Intercept)
+	tx.Encoder.InvokeStream = tx.Encoder.InvokeStream.Wrap(tx.Intercept)
 	tx.Encoder.InvokeReadRow = tx.Encoder.InvokeReadRow.Wrap(tx.ReadRow)
 	tx.Encoder.InvokeMultiLookup = tx.Encoder.InvokeMultiLookup.Wrap(tx.MultiLookup)
 
@@ -176,6 +179,17 @@ func (t *TxInterceptor) Commit() (err error) {
 	return t.pinger.TryAbort(func() error {
 		return t.Client.CommitTx(t.pinger.Ctx(), t.pinger.ID(), nil)
 	})
+}
+
+func (t *TxInterceptor) ReadTable(
+	ctx context.Context,
+	path ypath.YPath,
+	opts *yt.ReadTableOptions,
+) (yt.TableReader, error) {
+	if smartreader.Enabled(opts) {
+		return smartreader.NewReader(ctx, t, false, t.log, path, opts)
+	}
+	return t.Encoder.ReadTable(ctx, path, opts)
 }
 
 func (t *TxInterceptor) setTxID(call *Call) error {

@@ -14,6 +14,7 @@ SRCS(
     proxy_set.go
     retrier.go
     stop_group.go
+    table_reader.go
     tracing.go
     transaction.go
     unmapper.go
