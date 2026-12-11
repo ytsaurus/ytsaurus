@@ -53,11 +53,15 @@ public:
 
     TStreamIdAndSchema GetStreamIdAndSchema(TStreamSpecId specId) const;
 
+    bool operator==(const TStreamSpecs& other) const;
+
 private:
     struct TStreamInfo
     {
         TStreamId StreamId;
         TStreamSpecPtr Spec;
+
+        bool operator==(const TStreamInfo& other) const;
     };
 
 private:

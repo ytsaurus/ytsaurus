@@ -11,27 +11,50 @@ TJobRegistry::TJobRegistry(IInvokerPtr invoker)
     : Invoker_(std::move(invoker))
 { }
 
-void TJobRegistry::PutJob(TJobPtr job)
+void TJobRegistry::PutJob(TJobPtr job, bool allowReconfigure)
 {
-    // Assigned under the lock, destroyed after it: a retired job runs user
-    // function and state store destructors, which must not execute (and may
-    // not be fast) under a spin lock.
-    TJobPtr retired;
-    auto guard = Guard(Lock_);
-    auto& entry = Jobs_[job->GetJobId()];
-    if (!entry.JobInvoker) {
-        // The bounded invoker keeps one batch in flight across fiber suspensions.
-        // It exposes its underlying invoker to callbacks, so the function can
-        // schedule work on the same serialized invoker and wait for it.
-        entry.JobInvoker = NConcurrency::CreateBoundedConcurrencyInvoker(
-            NConcurrency::CreateSerializedInvoker(Invoker_),
-            /*maxConcurrentInvocations*/ 1);
+    const auto& jobId = job->GetJobId();
+    while (true) {
+        TJobPtr current;
+        if (allowReconfigure) {
+            auto guard = Guard(Lock_);
+            current = FindActiveJob(jobId, guard);
+        }
+
+        // Compare specs outside the registry lock. Retry if the entry changed
+        // while we were comparing them.
+        bool reuseJob = current && current->CanReconfigure(*job);
+        auto guard = Guard(Lock_);
+        if (allowReconfigure && current != FindActiveJob(jobId, guard)) {
+            continue;
+        }
+
+        auto& entry = Jobs_[jobId];
+        if (reuseJob) {
+            // Acquired leases already hold the spec their batches will use.
+            entry.Job->DynamicSpec_.Swap(job->DynamicSpec_);
+        } else {
+            if (!entry.JobInvoker) {
+                // The bounded invoker keeps one batch in flight across fiber suspensions.
+                // It exposes its underlying invoker to callbacks, so the function can
+                // schedule work on the same serialized invoker and wait for it.
+                entry.JobInvoker = NConcurrency::CreateBoundedConcurrencyInvoker(
+                    NConcurrency::CreateSerializedInvoker(Invoker_),
+                    /*maxConcurrentInvocations*/ 1);
+            }
+            // The retired job runs user destructors after the registry unlocks.
+            entry.Job.Swap(job);
+        }
+        entry.RemovalPending = false;
+        return;
     }
-    if (entry.Job) {
-        retired = std::move(entry.Job);
-    }
-    entry.Job = std::move(job);
-    entry.RemovalPending = false;
+}
+
+TJobPtr TJobRegistry::FindActiveJob(const TJobId& jobId, const TGuard<TSpinLock>& /*guard*/) const
+{
+    YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
+    auto it = Jobs_.find(jobId);
+    return it != Jobs_.end() && !it->second.RemovalPending ? it->second.Job : nullptr;
 }
 
 void TJobRegistry::RemoveJob(const TJobId& jobId)
@@ -65,6 +88,7 @@ std::optional<TJobRegistry::TJobExecution> TJobRegistry::AcquireJob(const TJobId
     return TJobExecution{
         .Job = it->second.Job,
         .Invoker = it->second.JobInvoker,
+        .DynamicSpec = it->second.Job->DynamicSpec_,
     };
 }
 

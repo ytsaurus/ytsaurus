@@ -22,6 +22,8 @@
 
 #include <util/generic/map.h>
 
+#include <ranges>
+
 namespace NYT::NFlow::NCompanionServer {
 
 using namespace NCompanion;
@@ -107,6 +109,7 @@ TJob::TJob(
     , Profiler_(std::move(profiler))
     , Counters_(std::move(counters))
     , ServerContext_(std::move(serverContext))
+    , SpecYson_(jobInfo.spec())
     // A companion never evaluates expression columns: stream schemas cannot have them, keys arrive
     // on the wire, and joined-state keys are stripped by TCompanionExternalStateJoiner. This keeps
     // the query engine out of every binary users ship, at the price of ComputeKey() on a computed
@@ -114,7 +117,7 @@ TJob::TJob(
     , ConverterCache_(CreatePayloadConverterCache(/*evaluatorCache*/ nullptr))
 {
     try {
-        Spec_ = ConvertTo<TComputationSpecPtr>(NYson::TYsonStringBuf(jobInfo.spec()));
+        Spec_ = ConvertTo<TComputationSpecPtr>(NYson::TYsonStringBuf(SpecYson_));
         DynamicSpec_ = ConvertTo<TDynamicComputationSpecPtr>(
             NYson::TYsonStringBuf(jobInfo.dynamic_spec()));
     } catch (const std::exception& ex) {
@@ -130,6 +133,15 @@ TJob::TJob(
         FromProto(&reference, protoReference);
         CompanionResources_.push_back(std::move(reference));
     }
+    // The last reference for an alias supplies the binding. Earlier references
+    // still participate in readiness checks.
+    THashSet<TResourceId> boundAliases;
+    for (auto& reference : CompanionResources_ | std::views::reverse) {
+        if (reference.Alias && !boundAliases.insert(*reference.Alias).second) {
+            reference.Alias.reset();
+        }
+    }
+
     if (jobInfo.has_partition_id()) {
         PartitionId_ = NYT::FromProto<TPartitionId>(jobInfo.partition_id());
     }
@@ -174,11 +186,6 @@ const std::optional<TPartitionId>& TJob::GetPartitionId() const
 const TComputationSpecPtr& TJob::GetSpec() const
 {
     return Spec_;
-}
-
-const TDynamicComputationSpecPtr& TJob::GetDynamicSpec() const
-{
-    return DynamicSpec_;
 }
 
 const TStreamSpecsPtr& TJob::GetStreamSpecs() const
@@ -244,9 +251,34 @@ const std::vector<TCompanionResourceInstanceReference>& TJob::GetCompanionResour
 
 ////////////////////////////////////////////////////////////////////////////////
 
+std::vector<TResourceId> TJob::FindUnavailableResources() const
+{
+    std::vector<TResourceId> unavailableResources;
+    for (const auto& reference : CompanionResources_) {
+        auto resource = ResourceStore_->FindInitializedResource(reference);
+        // Recovery can install a new object under the same wire reference.
+        // The worker must resend job info so Init binds the replacement.
+        if (!resource ||
+            (InitContext_ && reference.Alias && InitContext_->GetStaticResource(*reference.Alias) != resource))
+        {
+            unavailableResources.push_back(reference.ResourceId);
+        }
+    }
+    return unavailableResources;
+}
+
+bool TJob::CanReconfigure(const TJob& other) const
+{
+    return ComputationId_ == other.ComputationId_ &&
+        PartitionId_ == other.PartitionId_ &&
+        CompanionResources_ == other.CompanionResources_ &&
+        SpecYson_ == other.SpecYson_ &&
+        *StreamSpecs_ == *other.StreamSpecs_;
+}
+
 bool TJob::EnsureInitialized()
 {
-    if (Initialized_) {
+    if (InitContext_) {
         return true;
     }
 
@@ -330,7 +362,7 @@ bool TJob::EnsureInitialized()
     function->Init(context->InitContext);
 
     BatchFunction_ = WrapAsBatch(function);
-    Initialized_ = true;
+    InitContext_ = std::move(initContext);
     return true;
 }
 
@@ -356,6 +388,7 @@ std::optional<THashMap<TResourceId, IResourcePtr>> TJob::AcquireRequiredResource
 
 bool TJob::ProcessBatch(
     const NProto::NCompanion::TReqProcessBatch& request,
+    const TDynamicComputationSpecPtr& dynamicSpec,
     NProto::NCompanion::TResponseData* data,
     const std::vector<TSharedRef>& requestAttachments,
     std::vector<TSharedRef>* responseAttachments)
@@ -386,7 +419,7 @@ bool TJob::ProcessBatch(
             /*throttlerFactory*/ nullptr,
             RuntimeContext_->GetParametersObject())
         : RuntimeContext_;
-    runtimeContext->RefreshBatchState(input, DynamicSpec_->ProcessingFunctionParameters);
+    runtimeContext->RefreshBatchState(input, dynamicSpec->ProcessingFunctionParameters);
 
     auto outputCollector = TGroupingOutputCollector::CreateRoot(
         input.Messages,

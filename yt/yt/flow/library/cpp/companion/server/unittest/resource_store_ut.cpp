@@ -274,13 +274,15 @@ public:
     static inline std::atomic<int> ProcessCount{0};
     static inline std::atomic<bool> ResourceIdWasVisible{false};
     static inline std::string ObservedPath;
+    static inline TWeakPtr<IResource> LastBoundResource;
     static inline TPromise<void> ProcessStarted;
     static inline TFuture<void> ProcessGate;
 
     void Init(const IRuntimeInitContextPtr& initContext) override
     {
-        auto resource = initContext->GetStaticResource(TResourceId("dictionary_alias"));
-        ObservedPath = resource->As<TUnittestDictionaryResource>()->GetParameters()->Path;
+        Resource_ = initContext->GetStaticResource(TResourceId("dictionary_alias"));
+        LastBoundResource = MakeWeak(Resource_);
+        ObservedPath = Resource_->As<TUnittestDictionaryResource>()->GetParameters()->Path;
         // WithPrefix must preserve the resource lookup.
         Y_UNUSED(initContext->WithPrefix("sub")->GetStaticResource(TResourceId("dictionary_alias")));
         try {
@@ -306,6 +308,9 @@ public:
         }
         output->AddMessage(context->ConvertToOutputMessage(*message));
     }
+
+private:
+    IResourcePtr Resource_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1693,6 +1698,7 @@ protected:
         TUnittestResourceConsumerFunction::ProcessCount = 0;
         TUnittestResourceConsumerFunction::ResourceIdWasVisible = false;
         TUnittestResourceConsumerFunction::ObservedPath.clear();
+        TUnittestResourceConsumerFunction::LastBoundResource.Reset();
         TUnittestResourceConsumerFunction::ProcessStarted = {};
         TUnittestResourceConsumerFunction::ProcessGate = {};
     }
@@ -1847,6 +1853,57 @@ TEST_F(TResourceServiceTest, ProcessBatchPreCheckAndHealing)
         EXPECT_FALSE(TUnittestResourceConsumerFunction::ResourceIdWasVisible);
         EXPECT_EQ(rsp->data().output_size(), 1);
     }
+}
+
+TEST_F(TResourceServiceTest, PutJobWithRecreatedResourceRequiresHealing)
+{
+    auto initArgument = BuildInitArgument(
+        BuildResourceSpec(TypeName<TUnittestDictionaryResource>()),
+        BuildDynamicResourceSpec(),
+        ResourceIncarnationId_);
+    ASSERT_EQ(ResourceExecute(ECompanionResourceCommand::Init, initArgument)->status(),
+        NProto::NCompanion::RES_OK);
+    auto initialBatchOrError = BuildProcessBatchRequest()->Invoke().BlockingGet();
+    const auto& initialBatch = initialBatchOrError.ValueOrThrow();
+    ASSERT_EQ(initialBatch->status(), NProto::NCompanion::RS_OK);
+    auto originalResource = TUnittestResourceConsumerFunction::LastBoundResource.Lock();
+    ASSERT_TRUE(originalResource);
+    ASSERT_EQ(TUnittestResourceConsumerFunction::ProcessCount.load(), 1);
+    originalResource->GetCancelableContext()->Cancel(TError(TErrorCode(12345), "Background failure"));
+
+    ASSERT_EQ(ResourceExecute(ECompanionResourceCommand::Init, initArgument)->status(),
+        NProto::NCompanion::RES_ERROR);
+    ASSERT_EQ(ResourceExecute(ECompanionResourceCommand::Init, initArgument)->status(),
+        NProto::NCompanion::RES_OK);
+    ASSERT_EQ(TUnittestDictionaryResource::LoadCount.load(), 2);
+
+    auto cachedRequest = BuildProcessBatchRequest();
+    auto putJob = Proxy_->PutJob();
+    ToProto(putJob->mutable_request_id(), TGuid::Create());
+    *putJob->mutable_job_id() = cachedRequest->job_id();
+    putJob->set_computation_id(cachedRequest->computation_id());
+    *putJob->mutable_job_info() = cachedRequest->job_info();
+    putJob->mutable_job_info()->set_dynamic_spec("{empty_batch_backoff=500}");
+    auto putResponseOrError = putJob->Invoke().BlockingGet();
+    const auto& putResponse = putResponseOrError.ValueOrThrow();
+    ASSERT_EQ(putResponse->status(), NProto::NCompanion::RS_OK);
+
+    cachedRequest->clear_job_info();
+    auto rejectedBatchOrError = cachedRequest->Invoke().BlockingGet();
+    const auto& rejectedBatch = rejectedBatchOrError.ValueOrThrow();
+    EXPECT_EQ(rejectedBatch->status(), NProto::NCompanion::RS_RESOURCE_NOT_INITIALIZED);
+    EXPECT_EQ(TUnittestResourceConsumerFunction::ProcessCount.load(), 1);
+
+    auto healingRequest = BuildProcessBatchRequest();
+    *healingRequest->mutable_job_info() = putJob->job_info();
+    auto healedBatchOrError = healingRequest->Invoke().BlockingGet();
+    const auto& healedBatch = healedBatchOrError.ValueOrThrow();
+    ASSERT_EQ(healedBatch->status(), NProto::NCompanion::RS_OK);
+    auto currentResource = TUnittestResourceConsumerFunction::LastBoundResource.Lock();
+    ASSERT_TRUE(currentResource);
+    EXPECT_NE(currentResource, originalResource);
+    EXPECT_TRUE(currentResource->GetStatus().Error.IsOK());
+    EXPECT_EQ(TUnittestResourceConsumerFunction::ProcessCount.load(), 2);
 }
 
 TEST_F(TResourceServiceTest, StaleIncarnationStatusIsSerialized)

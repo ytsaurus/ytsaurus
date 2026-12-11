@@ -41,6 +41,8 @@
 
 #include <library/cpp/testing/common/network.h>
 
+#include <atomic>
+
 #include <util/folder/tempdir.h>
 
 #include <util/generic/map.h>
@@ -191,6 +193,34 @@ public:
 
 private:
     TIntrusivePtr<TUnittestOffsetParameters> Parameters_;
+};
+
+class TUnittestReconfigureFunction
+    : public IProcessFunction
+{
+public:
+    static inline std::atomic<int> InitCount = 0;
+
+    void Init(const IRuntimeInitContextPtr& /*initContext*/) override
+    {
+        ++InitCount;
+    }
+
+    void ProcessMessage(
+        const TInputMessageConstPtr& message,
+        const IOutputCollectorPtr& output,
+        const IRuntimeContextPtr& context) override
+    {
+        auto builder = context->MakeOutputMessageBuilder(std::nullopt);
+        builder.SetMessageId(TMessageId(Format("out-%v", message->MessageId)));
+        builder.SetSystemTimestamp(message->SystemTimestamp);
+        builder.SetAlignmentTimestamp(message->AlignmentTimestamp);
+        builder.Payload().Set(context->GetDynamicParameters<TUnittestOffsetParameters>()->Offset + ++MessageCount_, "key");
+        output->AddMessage(builder.Finish());
+    }
+
+private:
+    ui64 MessageCount_ = 0;
 };
 
 //! Registered without a parameters type but asks for a typed one; used to test the mismatch path.
@@ -356,6 +386,10 @@ private:
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestCountingFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestLargeStateFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestOffsetFunction, TUnittestOffsetParameters);
+YT_FLOW_DEFINE_PROCESS_FUNCTION(
+    TUnittestReconfigureFunction,
+    TUnittestOffsetParameters,
+    TUnittestOffsetParameters);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestMismatchedParametersFunction);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestHttpFunction, TUnittestHttpParameters);
 YT_FLOW_DEFINE_PROCESS_FUNCTION(TUnittestBusyFunction);
@@ -397,15 +431,7 @@ protected:
 
     void SetUp() override
     {
-        auto config = New<NCompanion::TCompanionExecutionConfig>();
-        config->UnixDomainSocketPath = SocketPath_;
-
-        TPipeline pipeline;
-        pipeline.AddTransform<TUnittestPassthroughFunction>("my_computation");
-
-        Server_ = New<TCompanionServer>(config, pipeline, nullptr, MaxBatchRpcSize_);
-        Server_->Start();
-        Proxy_.emplace(NCompanion::CreateUnixSocketCompanionProxy(SocketPath_));
+        StartServer();
 
         THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>> streamSpecMap;
         for (const auto& [streamId, specId, schema] : {
@@ -417,6 +443,19 @@ protected:
             streamSpecMap[streamId][specId] = std::move(streamSpec);
         }
         StreamSpecs_ = New<TStreamSpecs>(streamSpecMap);
+    }
+
+    void StartServer()
+    {
+        auto config = New<NCompanion::TCompanionExecutionConfig>();
+        config->UnixDomainSocketPath = SocketPath_;
+
+        TPipeline pipeline;
+        pipeline.AddTransform<TUnittestPassthroughFunction>("my_computation");
+
+        Server_ = New<TCompanionServer>(config, pipeline, nullptr, MaxBatchRpcSize_);
+        Server_->Start();
+        Proxy_.emplace(NCompanion::CreateUnixSocketCompanionProxy(SocketPath_));
     }
 
     void TearDown() override
@@ -601,6 +640,71 @@ TEST_F(TProcessBatchTest, RemoveJob)
         auto rsp = req->Invoke().BlockingGet().ValueOrThrow();
         EXPECT_EQ(rsp->status(), NProto::NCompanion::RS_OK);
     }
+}
+
+TEST_F(TProcessBatchTest, DynamicReconfigurationPreservesProcessFunction)
+{
+    constexpr auto FunctionName = "NYT::NFlow::NCompanionServer::TUnittestReconfigureFunction";
+    TUnittestReconfigureFunction::InitCount = 0;
+
+    auto publishJob = [&] (const std::string& dynamicSpec) {
+        auto request = Proxy_->PutJob();
+        ToProto(request->mutable_request_id(), TGuid::Create());
+        ToProto(request->mutable_job_id(), JobId_);
+        request->set_computation_id("my_computation");
+        FillJobInfo(request->mutable_job_info(), FunctionName, "{}");
+        request->mutable_job_info()->set_dynamic_spec(dynamicSpec);
+        auto responseOrError = request->Invoke().BlockingGet();
+        const auto& response = responseOrError.ValueOrThrow();
+        ASSERT_EQ(response->status(), NProto::NCompanion::RS_OK);
+    };
+
+    auto checkBatch = [&] (ui64 expectedKey, int expectedInitCount, std::optional<std::string> recoverySpec = std::nullopt) {
+        auto request = BuildRequest(recoverySpec ? std::optional<std::string>(FunctionName) : std::nullopt);
+        if (recoverySpec) {
+            request->mutable_job_info()->set_dynamic_spec(*recoverySpec);
+        }
+        AddMessage(request, 1, "m");
+        auto responseOrError = request->Invoke().BlockingGet();
+        const auto& response = responseOrError.ValueOrThrow();
+        ASSERT_EQ(response->status(), NProto::NCompanion::RS_OK);
+        ASSERT_EQ(response->data().output_size(), 1);
+        ASSERT_EQ(response->data().output(0).messages_size(), 1);
+        EXPECT_EQ(GetColumnValue<ui64>(DecodeOutputMessage(response, StreamSpecs_), 0), expectedKey);
+        EXPECT_EQ(TUnittestReconfigureFunction::InitCount.load(), expectedInitCount);
+    };
+
+    publishJob("{processing_function_parameters={offset=10u}}");
+    checkBatch(11, 1);
+
+    publishJob("{processing_function_parameters={offset=20u}}");
+    checkBatch(22, 1);
+
+    const std::string latestDynamicSpec = "{processing_function_parameters={offset=20u}; empty_batch_backoff=500}";
+    publishJob(latestDynamicSpec);
+    checkBatch(23, 1);
+
+    publishJob(R"({processing_function_parameters={offset="invalid"}})");
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto request = BuildRequest(std::nullopt);
+        AddMessage(request, 1, "m");
+        EXPECT_FALSE(request->Invoke().BlockingGet().IsOK());
+    }
+    publishJob(latestDynamicSpec);
+    checkBatch(24, 1);
+
+    // Embedded job info forces recreation even when the cached job is compatible.
+    checkBatch(21, 2, latestDynamicSpec);
+
+    Server_->Stop();
+    Proxy_.reset();
+    Server_.Reset();
+    StartServer();
+
+    auto responseOrError = BuildRequest(std::nullopt)->Invoke().BlockingGet();
+    const auto& response = responseOrError.ValueOrThrow();
+    EXPECT_EQ(response->status(), NProto::NCompanion::RS_JOB_NOT_FOUND);
+    checkBatch(21, 3, latestDynamicSpec);
 }
 
 TEST_F(TProcessBatchTest, ListJobs)
