@@ -1,7 +1,11 @@
-#include "first_batch_tracking_base.h"
 #include "profiling_writer.h"
 
+#include "first_batch_tracking_base.h"
+
 #include <yt/yt/client/table_client/row_batch.h>
+#include <yt/yt/client/table_client/unversioned_writer.h>
+
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/profiling/timing.h>
 
@@ -16,6 +20,7 @@ using namespace NTableClient;
 
 class TProfilingMultiChunkWriter
     : public IProfilingMultiChunkWriter
+    , public IColumnarUnversionedWriter
     , public TFirstBatchTimeTrackingBase
 {
 public:
@@ -118,20 +123,22 @@ public:
     // IUnversionedRowsetWriter
     bool Write(TRange<TUnversionedRow> rows) override
     {
-        {
-            auto guard = Guard(Lock_);
-            YT_VERIFY(WriteTimer_.Start());
+        return ProfileWrite(!rows.Empty(), [&] {
+            return Underlying_->Write(rows);
+        });
+    }
+
+    // IColumnarUnversionedWriter
+    bool Write(IUnversionedColumnarRowBatchPtr batch) override
+    {
+        auto* columnarWriter = dynamic_cast<IColumnarUnversionedWriter*>(Underlying_.Get());
+        if (!columnarWriter) {
+            THROW_ERROR_EXCEPTION("Underlying writer does not support columnar writes");
         }
 
-        if (!rows.Empty()) {
-            TryUpdateFirstBatchTime();
-        }
-
-        auto result = Underlying_->Write(rows);
-
-        auto guard = Guard(Lock_);
-        YT_VERIFY(WriteTimer_.Stop());
-        return result;
+        return ProfileWrite(!batch->IsEmpty(), [&] {
+            return columnarWriter->Write(std::move(batch));
+        });
     }
 
     std::optional<TRowsDigest> GetDigest() const override
@@ -160,6 +167,25 @@ private:
     TWallTimer TotalTimer_ = TWallTimer();
     TWallTimer WaitTimer_ = TWallTimer(/*start*/ false);
     TWallTimer CloseTimer_ = TWallTimer(/*start*/ false);
+
+    bool ProfileWrite(bool hasRows, const NMpl::CInvocable<bool()> auto& write)
+    {
+        {
+            auto guard = Guard(Lock_);
+            YT_VERIFY(WriteTimer_.Start());
+        }
+
+        auto stopTimer = Finally([&] {
+            auto guard = Guard(Lock_);
+            YT_VERIFY(WriteTimer_.Stop());
+        });
+
+        if (hasRows) {
+            TryUpdateFirstBatchTime();
+        }
+
+        return write();
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -245,7 +271,7 @@ private:
 ////////////////////////////////////////////////////////////////////////////////
 
 IProfilingMultiChunkWriterPtr CreateProfilingMultiChunkWriter(
-    NTableClient::ISchemalessMultiChunkWriterPtr underlying,
+    ISchemalessMultiChunkWriterPtr underlying,
     TCpuInstant start)
 {
     return New<TProfilingMultiChunkWriter>(std::move(underlying), start);

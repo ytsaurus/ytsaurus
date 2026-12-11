@@ -7,6 +7,8 @@
 #include <yt/yt/ytlib/chunk_client/memory_reader.h>
 #include <yt/yt/ytlib/chunk_client/memory_writer.h>
 
+#include <yt/yt/ytlib/job_proxy/profiling_writer.h>
+
 #include <yt/yt/ytlib/table_client/chunk_meta_extensions.h>
 #include <yt/yt/ytlib/table_client/chunk_state.h>
 #include <yt/yt/ytlib/table_client/columnar_chunk_meta.h>
@@ -34,6 +36,8 @@
 #include <yt/yt/core/concurrency/action_queue.h>
 #include <yt/yt/core/concurrency/scheduler.h>
 
+#include <library/cpp/yt/cpu_clock/clock.h>
+
 #include <util/generic/cast.h>
 
 namespace NYT::NTableClient {
@@ -44,6 +48,7 @@ namespace {
 
 using namespace NChunkClient;
 using namespace NConcurrency;
+using namespace NJobProxy;
 using namespace NObjectClient;
 using namespace NQueryClient;
 
@@ -293,9 +298,13 @@ TEST_F(TSchemalessMultiChunkWriterTest, ConsumerFlushWaitsForColumnarRotation)
             }
             return New<TMemoryWriter>(MakeRandomId(EObjectType::Chunk, TCellTag(1)));
         });
-        auto writer = CreateWriter(std::move(createSink));
+        auto writer = CreateProfilingMultiChunkWriter(
+            CreateWriter(std::move(createSink)),
+            GetCpuInstant());
         TWritingValueConsumer consumer(writer, CreateDisabledTypeConversionConfig());
+        EXPECT_FALSE(writer->GetTimeToFirstBatch().has_value());
         consumer.Write(CreateBatch({1, 2}));
+        EXPECT_TRUE(writer->GetTimeToFirstBatch().has_value());
 
         auto flush = consumer.Flush();
         bool flushWasPending = !flush.IsSet();
@@ -318,7 +327,7 @@ TEST_PI(
 {
     auto queue = New<TActionQueue>("ColumnarFailureTest");
     WaitFor(BIND([this] {
-        auto writer = CreateWriter();
+        auto writer = CreateProfilingMultiChunkWriter(CreateWriter(), GetCpuInstant());
         WriteRow(writer, 0);
         auto batch = CreateBatch({1, 2}, /*failMaterialization*/ true);
         auto* columnarWriter = VerifyDynamicCast<IColumnarUnversionedWriter*>(writer.Get());
