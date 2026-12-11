@@ -1,6 +1,8 @@
 #include <yt/yt/tools/logslice/lib/log_slice_engine.h>
 #include <yt/yt/tools/logslice/lib/time_parser.h>
 
+#include <yt/yt/library/log_parser/codec.h>
+
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/logging/config.h>
@@ -38,6 +40,7 @@ namespace {
 
 using namespace NConcurrency;
 using namespace NLogging;
+using namespace NLogParser;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -185,7 +188,7 @@ protected:
         TInstant to,
         TDuration seekMargin = TDuration::Zero())
     {
-        auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, fileName);
+        auto engine = CreateLogSliceEngine(fileName);
 
         TFile file(fileName, OpenExisting | RdOnly);
         TStringStream output;
@@ -224,51 +227,35 @@ protected:
     void CheckSliceRanges(const TString& fileName, TInstant base)
     {
         auto half = TDuration::MilliSeconds(500);
+        auto messages = [&] (TInstant from, TInstant to) {
+            return MessagesOf(Slice(fileName, from, to));
+        };
 
-        // A middle sub-range.
-        {
-            auto messages = MessagesOf(Slice(fileName, base + TDuration::Seconds(2) - half, base + TDuration::Seconds(5) + half));
-            EXPECT_EQ((std::vector<std::string>{"msg-2", "msg-3", "msg-4", "msg-5"}), messages);
-        }
-
-        // The full range returns everything in order.
-        {
-            auto messages = MessagesOf(Slice(fileName, base - half, base + TDuration::Seconds(9) + half));
-            EXPECT_EQ(10u, messages.size());
-            EXPECT_EQ("msg-0", messages.front());
-            EXPECT_EQ("msg-9", messages.back());
-        }
-
-        // A narrow window around a single event selects exactly that line.
-        {
-            auto messages = MessagesOf(Slice(fileName, base + TDuration::Seconds(7) - half, base + TDuration::Seconds(7) + half));
-            EXPECT_EQ((std::vector<std::string>{"msg-7"}), messages);
-        }
-
-        // A range entirely before the log is empty.
-        {
-            auto messages = MessagesOf(Slice(fileName, base - TDuration::Seconds(100), base - TDuration::Seconds(1)));
-            EXPECT_TRUE(messages.empty());
-        }
-
-        // A range entirely after the log is empty.
-        {
-            auto messages = MessagesOf(Slice(fileName, base + TDuration::Seconds(100), base + TDuration::Seconds(200)));
-            EXPECT_TRUE(messages.empty());
-        }
+        EXPECT_THAT(
+            messages(base + TDuration::Seconds(2) - half, base + TDuration::Seconds(5) + half),
+            ::testing::ElementsAre("msg-2", "msg-3", "msg-4", "msg-5"));
+        EXPECT_THAT(
+            messages(base - half, base + TDuration::Seconds(9) + half),
+            ::testing::ElementsAre(
+                "msg-0", "msg-1", "msg-2", "msg-3", "msg-4", "msg-5", "msg-6", "msg-7", "msg-8", "msg-9"));
+        EXPECT_THAT(
+            messages(base + TDuration::Seconds(7) - half, base + TDuration::Seconds(7) + half),
+            ::testing::ElementsAre("msg-7"));
+        EXPECT_TRUE(messages(base - TDuration::Seconds(100), base - TDuration::Seconds(1)).empty());
+        EXPECT_TRUE(messages(base + TDuration::Seconds(100), base + TDuration::Seconds(200)).empty());
     }
 
     //! Reports the (first, last) timestamps of a log file via an auto-detected engine.
     std::optional<std::pair<TInstant, TInstant>> TimeRange(const TString& fileName)
     {
-        auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, fileName);
+        auto engine = CreateLogSliceEngine(fileName);
         TFile file(fileName, OpenExisting | RdOnly);
         return engine->GetTimeRange(file);
     }
 
     std::optional<TInstant> FindFirstTime(const TString& fileName)
     {
-        auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, fileName);
+        auto engine = CreateLogSliceEngine(fileName);
         TFile file(fileName, OpenExisting | RdOnly);
         return engine->FindFirstTime(file);
     }
@@ -519,15 +506,15 @@ TEST_F(TLogSliceTest, ParseQueryTimeTruncated)
 
 TEST_F(TLogSliceTest, CodecDetectionAndParsing)
 {
-    EXPECT_EQ(ECompressionCodec::Zstd, DetectCompressionCodec("node.debug.log.zst"));
-    EXPECT_EQ(ECompressionCodec::Gzip, DetectCompressionCodec("node.debug.log.gz"));
-    EXPECT_EQ(ECompressionCodec::PlainText, DetectCompressionCodec("node.debug.log"));
-    EXPECT_EQ(ECompressionCodec::PlainText, DetectCompressionCodec("whatever"));
+    EXPECT_EQ(EInputCodec::Zstd, DetectInputCodec("node.debug.log.zst"));
+    EXPECT_EQ(EInputCodec::Gzip, DetectInputCodec("node.debug.log.gz"));
+    EXPECT_EQ(EInputCodec::Uncompressed, DetectInputCodec("node.debug.log"));
+    EXPECT_EQ(EInputCodec::Uncompressed, DetectInputCodec("whatever"));
 
-    EXPECT_EQ(ECompressionCodec::Auto, ParseCompressionCodec("auto"));
-    EXPECT_EQ(ECompressionCodec::Zstd, ParseCompressionCodec("zstd"));
-    EXPECT_EQ(ECompressionCodec::Gzip, ParseCompressionCodec("gzip"));
-    EXPECT_EQ(ECompressionCodec::PlainText, ParseCompressionCodec("plain"));
+    EXPECT_EQ(std::nullopt, ParseCompressionCodec("auto"));
+    EXPECT_EQ(EInputCodec::Zstd, ParseCompressionCodec("zstd"));
+    EXPECT_EQ(EInputCodec::Gzip, ParseCompressionCodec("gzip"));
+    EXPECT_EQ(EInputCodec::Uncompressed, ParseCompressionCodec("plain"));
     EXPECT_THROW(ParseCompressionCodec("lzma"), std::exception);
 }
 
@@ -997,7 +984,7 @@ TEST_F(TLogSliceTest, FindRangeWithoutTimestampedLines)
     CompressAsOneFrame(plainFile.Name(), zstdFile.Name(), ECompressionMethod::Zstd);
 
     for (const auto* logFile : {&plainFile, &zstdFile}) {
-        auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile->Name());
+        auto engine = CreateLogSliceEngine(logFile->Name());
         TFile file(logFile->Name(), OpenExisting | RdOnly);
         std::optional<std::pair<i64, i64>> range;
         auto readBytes = CountReadBytes([&] {
@@ -1026,7 +1013,7 @@ TEST_F(TLogSliceTest, FindRangeReadsLittleOfLargeFrameWithoutTimestamps)
     TTempFile zstdFile(GenerateRandomFileName("log") + ".zst");
     CompressAsOneFrame(plainFile.Name(), zstdFile.Name(), ECompressionMethod::Zstd);
 
-    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, zstdFile.Name());
+    auto engine = CreateLogSliceEngine(zstdFile.Name());
     TFile file(zstdFile.Name(), OpenExisting | RdOnly);
     ASSERT_GT(file.GetLength(), 40_MBs);
 
@@ -1055,7 +1042,7 @@ TEST_F(TLogSliceTest, SliceFrameLargerThanProbeReach)
     TTempFile zstdFile(GenerateRandomFileName("log") + ".zst");
     CompressAsOneFrame(plainFile.Name(), zstdFile.Name(), ECompressionMethod::Zstd);
 
-    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, zstdFile.Name());
+    auto engine = CreateLogSliceEngine(zstdFile.Name());
     TFile file(zstdFile.Name(), OpenExisting | RdOnly);
     i64 fileSize = file.GetLength();
     constexpr i64 FrameProbeLimit = 16_MB;
@@ -1140,7 +1127,7 @@ TEST_F(TLogSliceTest, SliceSkipsLinesOfOtherFormat)
 
     CheckSliceRanges(logFile.Name(), base);
 
-    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+    auto engine = CreateLogSliceEngine(logFile.Name());
     TFile file(logFile.Name(), OpenExisting | RdOnly);
     auto range = engine->FindRange(file, base + TDuration::Seconds(3), base + TDuration::Seconds(4), /*seekMargin*/ TDuration::Zero());
     ASSERT_TRUE(range.has_value());
@@ -1186,7 +1173,7 @@ TEST_F(TLogSliceTest, FindRangeEndsBeforeLongTailWithoutTimestamps)
 
     auto from = base + TDuration::MicroSeconds(99'500);
     auto to = base + TDuration::MicroSeconds(199'500);
-    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+    auto engine = CreateLogSliceEngine(logFile.Name());
     TFile file(logFile.Name(), OpenExisting | RdOnly);
     auto range = engine->FindRange(file, from, to, /*seekMargin*/ TDuration::Zero());
     ASSERT_TRUE(range.has_value());
@@ -1209,7 +1196,7 @@ TEST_F(TLogSliceTest, FindRangeEndsBeforeStretchWithoutTimestamps)
         output << FormatLogTime(base + TDuration::Seconds(20)) << "\tI\tTest\tthird\n";
     }
 
-    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+    auto engine = CreateLogSliceEngine(logFile.Name());
     TFile file(logFile.Name(), OpenExisting | RdOnly);
     auto range = engine->FindRange(file, base, base + TDuration::Seconds(1), /*seekMargin*/ TDuration::Zero());
     ASSERT_TRUE(range.has_value());
@@ -1236,7 +1223,7 @@ TEST_F(TLogSliceTest, GetTimeRangeFindsLastLineAtProbeWindowEdge)
     TTempFile logFile(GenerateRandomFileName("log") + ".log");
     TUnbufferedFileOutput(logFile.Name()).Write(first + gap + last + tail);
 
-    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+    auto engine = CreateLogSliceEngine(logFile.Name());
     TFile file(logFile.Name(), OpenExisting | RdOnly);
     std::optional<std::pair<TInstant, TInstant>> range;
     auto readBytes = CountReadBytes([&] {
@@ -1258,7 +1245,7 @@ TEST_F(TLogSliceTest, FindRangeStartsAtLargeLastFrame)
     TUnbufferedFileOutput(logFile.Name()).Write(firstFrameData + lastFrameData);
 
     auto half = TDuration::MilliSeconds(500);
-    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+    auto engine = CreateLogSliceEngine(logFile.Name());
     TFile file(logFile.Name(), OpenExisting | RdOnly);
     auto range = engine->FindRange(file, base + TDuration::Seconds(7) - half, base + TDuration::Seconds(7) + half, /*seekMargin*/ TDuration::Zero());
     ASSERT_TRUE(range.has_value());
@@ -1304,7 +1291,7 @@ TEST_F(TLogSliceTest, FindRangeBeforeSingleFrameIsEmpty)
     }) {
         TTempFile logFile(GenerateRandomFileName("log") + suffix);
         CompressAsOneFrame(plainFile.Name(), logFile.Name(), method);
-        auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+        auto engine = CreateLogSliceEngine(logFile.Name());
         TFile file(logFile.Name(), OpenExisting | RdOnly);
         auto range = engine->FindRange(file, base - TDuration::Seconds(100), base - TDuration::Seconds(1), /*seekMargin*/ TDuration::Zero());
         ASSERT_TRUE(range.has_value()) << logFile.Name();
@@ -1337,7 +1324,7 @@ TEST_F(TLogSliceTest, SliceTruncatedFileKeepsOutputErrors)
     }
     EXPECT_FALSE(Slice(zstdFile.Name(), TInstant::Zero(), TInstant::Max()).empty());
 
-    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, zstdFile.Name());
+    auto engine = CreateLogSliceEngine(zstdFile.Name());
     TFile file(zstdFile.Name(), OpenExisting | RdOnly);
     TOutputFailingOnce output;
     EXPECT_THROW(engine->Slice(file, TInstant::Zero(), TInstant::Max(), /*seekMargin*/ TDuration::Zero(), output), std::runtime_error);
@@ -1374,7 +1361,7 @@ TEST_F(TLogSliceTest, DecodeOfFoundRangeHoldsSlicedLines)
         TTempFile logFile(GenerateRandomFileName("log") + suffix);
         WriteLog(logFile.Name(), method, MakeEvents(base));
 
-        auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, logFile.Name());
+        auto engine = CreateLogSliceEngine(logFile.Name());
         TFile file(logFile.Name(), OpenExisting | RdOnly);
         auto [start, end] = engine->FindRange(file, from, to, /*seekMargin*/ TDuration::Zero()).value();
         EXPECT_LT(start, end);
@@ -1395,6 +1382,31 @@ TEST_F(TLogSliceTest, DecodeOfFoundRangeHoldsSlicedLines)
     }
 }
 
+TEST_F(TLogSliceTest, DecodePropagatesReadCallbackFailure)
+{
+    TTempFile logFile(GenerateRandomFileName("log") + ".log");
+    {
+        TUnbufferedFileOutput output(logFile.Name());
+        output << "line\n";
+    }
+
+    auto engine = CreateLogSliceEngine(logFile.Name(), EInputCodec::Uncompressed);
+    TFile file(logFile.Name(), OpenExisting | RdOnly);
+    TDecodeOptions options{
+        .OnRead = [readCount = 0] (TReadCallback readCallback) mutable {
+            readCallback();
+            if (++readCount == 1) {
+                THROW_ERROR_EXCEPTION("Read callback failed");
+            }
+        },
+    };
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_THROW_WITH_SUBSTRING(
+            engine->Decode(file, /*start*/ 0, file.GetLength(), [] (TStringBuf) { }, options),
+            "Read callback failed");
+    }
+}
+
 TEST_F(TLogSliceTest, DecodeKeepsRecoveredTail)
 {
     auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
@@ -1412,7 +1424,7 @@ TEST_F(TLogSliceTest, DecodeKeepsRecoveredTail)
         file.Resize(file.GetLength() - 1);
     }
 
-    auto engine = CreateLogSliceEngine(ECompressionCodec::Auto, zstdFile.Name());
+    auto engine = CreateLogSliceEngine(zstdFile.Name());
     TFile file(zstdFile.Name(), OpenExisting | RdOnly);
     auto [start, end] = engine->FindRange(file, TInstant::Zero(), TInstant::Max(), /*seekMargin*/ TDuration::Zero()).value();
     std::string text;

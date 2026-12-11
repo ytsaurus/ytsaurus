@@ -1,7 +1,11 @@
-#include <yt/yt/tools/trigrep/lib/index_builder.h>
-#include <yt/yt/tools/trigrep/lib/matcher.h>
-#include <yt/yt/tools/trigrep/lib/uncompressed_reader.h>
-#include <yt/yt/tools/trigrep/lib/zstd_reader.h>
+#include <yt/yt/tools/trigrep/lib/index/index_builder.h>
+
+#include <yt/yt/tools/trigrep/lib/io/uncompressed_reader.h>
+#include <yt/yt/tools/trigrep/lib/io/zstd_reader.h>
+
+#include <yt/yt/tools/trigrep/lib/query.h>
+
+#include <yt/yt/library/log_parser/codec.h>
 
 #include <yt/yt/library/program/program.h>
 
@@ -9,14 +13,22 @@
 #include <yt/yt/core/logging/log_manager.h>
 
 #include <yt/yt/core/misc/finally.h>
+#include <yt/yt/core/misc/fs.h>
 
 #include <library/cpp/yt/system/exit.h>
 
 #include <util/stream/file.h>
 
+#include <util/system/file.h>
+#include <util/system/tempfile.h>
+
 #include <unistd.h>
 
 namespace NYT::NTrigrep {
+
+using namespace NLogParser;
+using namespace NTrigrep::NIndex;
+using namespace NTrigrep::NIO;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -129,13 +141,6 @@ public:
             .StoreMappedResultT<TStringBuf>(&Format_, &ParseEnumArgMapper<EIndexFormat>);
         Opts_
             .AddLongOption(
-                "index-path",
-                Format("Path to index file (defaults to input with additional %v extension)", DefaultIndexExtension))
-            .AddShortName('i')
-            .RequiredArgument("PATH")
-            .StoreResult(&IndexFile_);
-        Opts_
-            .AddLongOption(
                 "line-number",
                 "Print line number with output lines")
             .AddShortName('n')
@@ -143,8 +148,8 @@ public:
         Opts_
             .AddLongOption(
                 "codec",
-                "Input compression codec (supported options are: uncompressed, zstd)")
-            .StoreMappedResultT<TStringBuf>(&Codec_, &ParseEnumArgMapper<ECompressionCodec>);
+                "Input compression codec (uncompressed, zstd, gzip)")
+            .StoreMappedResultT<TStringBuf>(&Codec_, &ParseEnumArgMapper<EInputCodec>);
         Opts_
             .AddLongOption(
                 "no-terminal",
@@ -152,10 +157,10 @@ public:
             .StoreTrue(&NoTerminalFlag_);
         Opts_
             .AddLongOption(
-                "dry-run",
-                "Report index filtering power (candidate vs total frames/bytes, logged at "
-                "info level) without scanning the input")
-            .StoreTrue(&DryRunFlag_);
+                "literal",
+                "Match literal strings instead of RE2 regular expressions")
+            .AddShortName('F')
+            .StoreTrue(&LiteralFlag_);
 
         Opts_.SetFreeArgsMin(0);
         Opts_.SetFreeArgsMax(NLastGetopt::TOpts::UNLIMITED_ARGS);
@@ -163,7 +168,6 @@ public:
 
 private:
     bool BuildIndexFlag_ = false;
-    std::string IndexFile_;
     i64 FrameSizeMB_ = DefaultUncompressedFrameSize / 1_MBs;
     i64 ChunkSizeMB_ = DefaultChunkSize / 1_MBs;
     i64 BlockSizeMB_ = DefaultBlockSize / 1_MBs;
@@ -171,9 +175,9 @@ private:
     double IndexSizeFactor_ = DefaultIndexSizeFactor;
     EIndexFormat Format_ = DefaultIndexFormat;
     bool PrintLineNumbersFlag_ = false;
-    std::optional<ECompressionCodec> Codec_;
-    bool NoTerminalFlag_ = !IsStdoutTerminal();
-    bool DryRunFlag_ = false;
+    std::optional<EInputCodec> Codec_;
+    bool NoTerminalFlag_ = false;
+    bool LiteralFlag_ = false;
 
     void DoRun() override
     {
@@ -188,12 +192,14 @@ private:
         if (BuildIndexFlag_) {
             BuildIndex();
         } else {
-            RunMatcher();
+            Search();
         }
     }
 
     void Configure()
     {
+        NoTerminalFlag_ |= !IsStdoutTerminal();
+
         if (NLogging::TLogManager::Get()->IsConfiguredFromEnv()) {
             // Disable terminal features when logging is configured.
             NoTerminalFlag_ = true;
@@ -204,48 +210,27 @@ private:
         }
     }
 
-    std::string GetIndexPath(const std::string& inputPath)
-    {
-        return IndexFile_.empty() ? inputPath + DefaultIndexExtension : IndexFile_;
-    }
-
-    ECompressionCodec GetCodec(const std::string& path)
+    EInputCodec GetIndexInputCodec(const std::string& path)
     {
         if (Codec_) {
             return *Codec_;
         }
-
-        if (path.ends_with(DefaultZstdExtension)) {
-            return ECompressionCodec::Zstd;
-        }
-
-        return ECompressionCodec::Uncompressed;
+        return DetectInputCodec(path);
     }
 
     std::unique_ptr<ISequentialReader> CreateSequentialReader(
         const std::string& path,
-        ECompressionCodec codec)
+        EInputCodec codec)
     {
         switch (codec) {
-            case ECompressionCodec::Uncompressed:
+            case EInputCodec::Uncompressed:
                 return CreateSequentialUncompressedReader(path, FrameSizeMB_ * 1_MBs);
 
-            case ECompressionCodec::Zstd:
+            case EInputCodec::Zstd:
                 return CreateSequentialZstdReader(path);
-        }
-        YT_ABORT();
-    }
 
-    std::unique_ptr<IRandomReader> CreateRandomReader(
-        const std::string& path,
-        ECompressionCodec codec)
-    {
-        switch (codec) {
-            case ECompressionCodec::Uncompressed:
-                return CreateRandomUncompressedReader(path);
-
-            case ECompressionCodec::Zstd:
-                return CreateRandomZstdReader(path);
+            case EInputCodec::Gzip:
+                THROW_ERROR_EXCEPTION("Cannot build an index for gzip input");
         }
         YT_ABORT();
     }
@@ -294,11 +279,8 @@ private:
         }
 
         auto inputPath = parseResult.GetFreeArgs()[0];
-        auto codec = GetCodec(inputPath);
+        auto codec = GetIndexInputCodec(inputPath);
         auto reader = CreateSequentialReader(inputPath, codec);
-
-        auto indexPath = GetIndexPath(inputPath);
-        TFileOutput output((TString(indexPath)));
 
         TBuildIndexOptions options{
             .ChunkSize = ChunkSizeMB_ * 1_MBs,
@@ -309,54 +291,55 @@ private:
         };
         TIndexBuilderCallbacks callbacks(this);
         auto finallyGuard = Finally([this] { ClearProgressLine(); });
-        NTrigrep::BuildIndex(reader.get(), &output, options, &callbacks);
+
+        auto indexPath = inputPath + DefaultIndexExtension;
+        auto tempIndexPath = indexPath + std::string(NFS::TempFileSuffix);
+        TTempFile tempIndex{TString(tempIndexPath)};
+        {
+            TFileOutput output{TString(tempIndexPath)};
+            NTrigrep::NIndex::BuildIndex(reader.get(), &output, options, &callbacks);
+            output.Finish();
+        }
+        NFS::Rename(tempIndexPath, indexPath);
     }
 
-    class TMatcherCallbacks
-        : public IMatcherCallbacks
+    class TMatchPrinter
     {
     public:
-        explicit TMatcherCallbacks(TProgram* program)
-            : Program_(program)
-            , Highlighter_(
-                Program_->NoTerminalFlag_
+        explicit TMatchPrinter(bool noTerminal)
+            : Highlighter_(noTerminal
                 ? std::unique_ptr<IHighlighter>(std::make_unique<TNullHighlighter>())
                 : std::unique_ptr<IHighlighter>(std::make_unique<TAnsiHighlighter>()))
         { }
 
+        void Print(const TSearchLine& line)
+        {
+            if (line.LineIndex) {
+                Highlighter_->Highlight(LineNumberHighlightings);
+                Cout << *line.LineIndex + 1 << ":";
+                Highlighter_->Highlight(ResetHighlightings);
+            }
+
+            i64 position = 0;
+            for (const auto& range : line.MatchRanges) {
+                Cout << line.Text.substr(position, range.Begin - position);
+                Highlighter_->Highlight(MatchHighlightings);
+                Cout << line.Text.substr(range.Begin, range.End - range.Begin);
+                Highlighter_->Highlight(ResetHighlightings);
+                position = range.End;
+            }
+            Cout << line.Text.substr(position);
+            Cout.Flush();
+        }
+
     private:
-        TProgram* const Program_;
         const std::unique_ptr<IHighlighter> Highlighter_;
 
         static constexpr auto LineNumberHighlightings = std::array{EHighlighting::GreenForeground};
         static constexpr auto MatchHighlightings = std::array{EHighlighting::Bold, EHighlighting::RedForeground};
-
-        void OnMatch(i64 lineIndex, TStringBuf line, TRange<std::pair<int, int>> matchingRanges) final
-        {
-            if (Program_->PrintLineNumbersFlag_) {
-                Highlighter_->Highlight(LineNumberHighlightings);
-                // NB: Print line index as 1-based.
-                Cout << lineIndex + 1 << ":";
-                Highlighter_->Highlight(ResetHighlightings);
-            }
-
-            int currentRangeIndex = 0;
-            for (int charIndex = 0; charIndex < std::ssize(line); ++charIndex) {
-                if (currentRangeIndex < std::ssize(matchingRanges) && charIndex == matchingRanges[currentRangeIndex].first) {
-                    Highlighter_->Highlight({MatchHighlightings});
-                }
-                Cout << line[charIndex];
-                if (currentRangeIndex < std::ssize(matchingRanges) && charIndex + 1 == matchingRanges[currentRangeIndex].second) {
-                    ++currentRangeIndex;
-                    Highlighter_->Highlight(ResetHighlightings);
-                }
-            }
-
-            Cout << Endl;
-        }
     };
 
-    void RunMatcher()
+    void Search()
     {
         const auto& parseResult = GetOptsParseResult();
         auto freeArgs = parseResult.GetFreeArgs();
@@ -364,17 +347,30 @@ private:
             THROW_ERROR_EXCEPTION("Must specify at least one search pattern and input file");
         }
 
-        auto inputPath = freeArgs.back();
-        auto codec = GetCodec(inputPath);
-        auto reader = CreateRandomReader(inputPath, codec);
-
-        auto indexPath = GetIndexPath(inputPath);
-        TFile indexFile(TString(indexPath), OpenExisting | RdOnly);
-
-        std::vector<std::string> patterns(freeArgs.begin(), freeArgs.end() - 1);
-
-        TMatcherCallbacks callbacks(this);
-        NTrigrep::RunMatcher(reader.get(), &indexFile, patterns, &callbacks, {.DryRun = DryRunFlag_});
+        const auto& inputPath = freeArgs.back();
+        auto query = CompileQuery({
+            .IncludePatterns = {freeArgs.begin(), freeArgs.end() - 1},
+            .Literal = LiteralFlag_,
+        });
+        TMatchPrinter printer(NoTerminalFlag_);
+        auto session = query->CreateSession({
+            .ComputeLineNumbers = PrintLineNumbersFlag_,
+            .ComputeMatchRanges = !NoTerminalFlag_,
+            // FastZstd skips frame checksums.
+            .UseFastZstdDecoder = false,
+            .LineConsumer = [&] (const TSearchLine& line) {
+                printer.Print(line);
+                return true;
+            },
+        });
+        auto result = session->Search(TFile(inputPath.c_str(), OpenExisting | RdOnly | CloseOnExec), inputPath, {.Codec = Codec_});
+        for (const auto& warning : result.Warnings) {
+            Cerr << inputPath << ": " << ToString(warning) << Endl;
+        }
+        if (!result.Error.IsOK()) {
+            THROW_ERROR_EXCEPTION(EErrorCode::SearchFailed, "Search failed")
+                .With(std::move(result.Error));
+        }
     }
 };
 

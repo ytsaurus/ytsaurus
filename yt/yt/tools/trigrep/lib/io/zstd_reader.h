@@ -1,0 +1,16 @@
+#pragma once
+
+#include "reader.h"
+
+#include <string>
+
+namespace NYT::NTrigrep::NIO {
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::unique_ptr<ISequentialReader> CreateSequentialZstdReader(
+    const std::string& path);
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NYT::NTrigrep::NIO
