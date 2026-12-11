@@ -39,6 +39,7 @@
 #include <Access/MemoryAccessStorage.h>
 
 #include <Common/ClickHouseRevision.h>
+#include <Common/ErrorCodes.h>
 #include <Common/MemoryTracker.h>
 #include <Common/SensitiveDataMasker.h>
 
@@ -69,6 +70,8 @@
 #include <DBPoco/DirectoryIterator.h>
 #include <DBPoco/String.h>
 #include <DBPoco/ThreadPool.h>
+
+#include <library/cpp/yt/string/string.h>
 
 #include <util/system/env.h>
 
@@ -163,6 +166,30 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TErrorCodeSensorProducer
+    : public NProfiling::ISensorProducer
+{
+public:
+    explicit TErrorCodeSensorProducer(THostPtr host)
+        : Host_(std::move(host))
+    { }
+
+    void CollectSensors(NProfiling::ISensorWriter* writer) override
+    {
+        auto config = Host_->GetEffectiveConfig();
+        for (int code : config->ExportedErrorCodes) {
+            auto name = DB::ErrorCodes::getName(code);
+            auto errors = DB::ErrorCodes::values[code].get();
+            writer->AddCounter("/" + AsciiStringToLower(name), errors.local.count);
+        }
+    }
+
+private:
+    const THostPtr Host_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TClickHouseServer
     : public DB::IServer
     , public IClickHouseServer
@@ -172,8 +199,9 @@ public:
     TClickHouseServer(
         THost* host,
         TClickHouseConfigPtr config)
-        : Host_(std::move(host))
+        : Host_(host)
         , Config_(config)
+        , ErrorCodeSensorProducer_(New<TErrorCodeSensorProducer>(MakeStrong(host)))
         , SharedContext_(DB::Context::createShared())
         , ServerContext_(DB::Context::createGlobal(SharedContext_.get()))
         , LayeredConfig_(ConvertToLayeredConfig(ConvertToNode(Config_)))
@@ -206,6 +234,9 @@ public:
         SetupServers();
 
         ClickHouseNativeProfiler().AddProducer("", MakeStrong(this));
+        ClickHouseNativeProfiler()
+            .WithProducerRemoveSupport()
+            .AddProducer("/errors", ErrorCodeSensorProducer_);
 
         for (const auto& server : Servers_) {
             server->start();
@@ -256,6 +287,8 @@ public:
 private:
     THost* Host_;
     const TClickHouseConfigPtr Config_;
+    const NProfiling::ISensorProducerPtr ErrorCodeSensorProducer_;
+
     DB::SharedContextHolder SharedContext_;
     DB::ContextMutablePtr ServerContext_;
 

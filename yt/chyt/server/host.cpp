@@ -301,6 +301,9 @@ public:
 
         auto config = CloneYsonStruct(Config_);
         config->QuerySettings = dynamicConfig->QuerySettings;
+        if (dynamicConfig->ExportedErrorCodes) {
+            config->ExportedErrorCodes = *dynamicConfig->ExportedErrorCodes;
+        }
         EffectiveConfig_.Store(std::move(config));
     }
 
