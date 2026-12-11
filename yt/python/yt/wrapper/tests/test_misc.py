@@ -1575,6 +1575,28 @@ class TestClientConfigFromCluster(object):
         client = yt.YtClient(config=client_config)
         return client
 
+    @authors("krock21")
+    @pytest.mark.parametrize("cluster_config, file_cache_config, expected", [
+        ({}, {}, 10),
+        ({"file_cache_replication_factor": 4}, {}, 4),
+        ({"file_cache_replication_factor": 3}, {"replication_factor": 5}, 5),
+        ({"file_cache_replication_factor": 2, "max_replication_factor": 4}, {}, 2),
+    ])
+    def test_file_cache_replication_factor(self, tmp_path, cluster_config, file_cache_config, expected):
+        client = self.prepare_client_with_cluster_config(
+            TEST_DIR + f"/client_config_{expected}",
+            {"default": cluster_config},
+            {
+                "is_local_mode": False,
+                "file_cache": file_cache_config,
+                "remote_temp_files_directory": TEST_DIR + "/files",
+            },
+        )
+        local_file = tmp_path / "input"
+        local_file.write_bytes(os.urandom(16))
+        cached_file = client.smart_upload_file(str(local_file))
+        assert client.get(f"{cached_file}/@replication_factor") == expected
+
     @authors("denvr")
     def test_remote_config_load(self):
         yt.default_config.default_config["apply_remote_patch_at_start"] = False
