@@ -306,6 +306,7 @@ extern const int INCOMPATIBLE_COLUMNS;
 extern const int LOGICAL_ERROR;
 extern const int NOT_IMPLEMENTED;
 extern const int NUMBER_OF_ARGUMENTS_DOESNT_MATCH;
+extern const int QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING;
 extern const int TOO_FEW_ARGUMENTS_FOR_FUNCTION;
 extern const int TOO_MANY_ARGUMENTS_FOR_FUNCTION;
 extern const int UNKNOWN_TYPE;

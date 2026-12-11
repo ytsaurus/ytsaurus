@@ -9,6 +9,8 @@
 
 #include <yt/yt/library/profiling/producer.h>
 
+#include <yt/yt/core/tracing/trace_context.h>
+
 #include <yt/yt/core/ytree/ypath_service.h>
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -280,13 +282,17 @@ public:
             .ThrowOnError();
     }
 
-    void Register(TQueryContextPtr queryContext)
+    bool TryRegister(TQueryContextPtr queryContext)
     {
         YT_ASSERT_INVOKER_AFFINITY(Invoker_);
 
+        NTracing::TCurrentTraceContextGuard traceContextGuard(queryContext->TraceContext);
+
         const auto& Logger = queryContext->Logger;
 
-        YT_VERIFY(QueryContexts_.emplace(queryContext->QueryId, queryContext).second);
+        if (!QueryContexts_.emplace(queryContext->QueryId, queryContext).second) {
+            return false;
+        }
 
         auto& userProfilingEntry = GetOrRegisterUserProfilingEntry(queryContext->User);
         switch (queryContext->QueryKind) {
@@ -309,6 +315,8 @@ public:
         if (QueryContexts_.size() == 1) {
             IdlePromise_ = NewPromise<void>();
         }
+
+        return true;
     }
 
     void Unregister(TQueryContextPtr queryContext)
@@ -605,9 +613,9 @@ TQueryRegistry::TQueryRegistry(IInvokerPtr invoker, DB::ContextPtr context, TQue
 TQueryRegistry::~TQueryRegistry()
 { }
 
-void TQueryRegistry::Register(TQueryContextPtr queryContext)
+bool TQueryRegistry::TryRegister(TQueryContextPtr queryContext)
 {
-    Impl_->Register(std::move(queryContext));
+    return Impl_->TryRegister(std::move(queryContext));
 }
 
 void TQueryRegistry::Unregister(TQueryContextPtr queryContext)

@@ -32,6 +32,8 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 
+#include <Common/Exception.h>
+
 #include <util/generic/algorithm.h>
 
 namespace DB::Setting {
@@ -297,6 +299,10 @@ TQueryContext::~TQueryContext()
 
     if (TraceContext) {
         TraceContext->Finish();
+    }
+
+    if (!FinishTime_) {
+        return;
     }
 
     auto duration = FinishTime_ - StartTime_;
@@ -1097,12 +1103,11 @@ void Serialize(const TQueryContext& queryContext, IYsonConsumer* consumer, const
 struct THostContext
     : public DB::IHostContext
 {
-    THost* Host;
+    THost* const Host;
     TQueryContextPtr QueryContext;
 
-    THostContext(THost* host, TQueryContextPtr queryContext)
+    explicit THostContext(THost* host)
         : Host(host)
-        , QueryContext(std::move(queryContext))
     { }
 
     // Destruction of query context should be done in control invoker as
@@ -1110,6 +1115,10 @@ struct THostContext
     // from control invoker.
     virtual ~THostContext() override
     {
+        if (!QueryContext) {
+            return;
+        }
+
         QueryContext->Finish();
         Host->GetControlInvoker()->Invoke(
             BIND([host = Host, queryContext = std::move(QueryContext)] () mutable {
@@ -1142,6 +1151,27 @@ void SetupHostContext(THost* host,
         std::move(httpHeaders),
         std::move(additionalQueryIds));
 
+    auto registeredHostContext = WaitFor(BIND([host, queryContext] () -> std::shared_ptr<THostContext> {
+        auto hostContext = std::make_shared<THostContext>(host);
+        if (!host->GetQueryRegistry()->TryRegister(queryContext)) {
+            return nullptr;
+        }
+        hostContext->QueryContext = queryContext;
+        return hostContext;
+    })
+        .AsyncVia(host->GetControlInvoker())
+        .Run())
+        .ValueOrThrow();
+
+    if (!registeredHostContext) {
+        throw DB::Exception(
+            DB::ErrorCodes::QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING,
+            "Query with id {} is already running",
+            ToString(queryId));
+    }
+
+    context->getHostContext() = std::move(registeredHostContext);
+
     auto prevCallback = context->getProgressCallback();
     auto curCallback = BIND(&TQueryContext::OnProgress, queryContext);
     context->setProgressCallback([prevCallback = std::move(prevCallback), curCallback = std::move(curCallback)](const DB::Progress& progress) {
@@ -1150,16 +1180,6 @@ void SetupHostContext(THost* host,
             prevCallback(progress);
         }
     });
-
-    WaitFor(BIND(
-        &TQueryRegistry::Register,
-        host->GetQueryRegistry(),
-        queryContext)
-        .AsyncVia(host->GetControlInvoker())
-        .Run())
-        .ThrowOnError();
-
-    context->getHostContext() = std::make_shared<THostContext>(host, std::move(queryContext));
 }
 
 TQueryContext* GetQueryContext(DB::ContextPtr context)

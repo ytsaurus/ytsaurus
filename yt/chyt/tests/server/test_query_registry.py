@@ -1,3 +1,5 @@
+from helpers import get_breakpoint_node, release_breakpoint, wait_breakpoint
+
 from yt_commands import (create, authors, print_debug, write_table)
 
 from base import ClickHouseTestBase, Clique, enable_sequoia
@@ -8,6 +10,8 @@ import yt.packages.requests as requests
 
 import pytest
 import pprint
+
+from concurrent.futures import ThreadPoolExecutor
 
 
 class TestQueryRegistry(ClickHouseTestBase):
@@ -43,7 +47,37 @@ class TestQueryRegistry(ClickHouseTestBase):
             wait(lambda: check_query_registry())
             t.join()
 
-    @authors("max42")
+    @authors("buyval01")
+    def test_duplicate_active_query_id(self):
+        table = "//tmp/t"
+        create("table", table, attributes={"schema": [{"name": "a", "type": "int64"}]})
+        write_table(table, [{"a": 42}])
+
+        breakpoint_name = "duplicate_active_query_id"
+        breakpoint_node = get_breakpoint_node(breakpoint_name)
+        config_patch = {"yt": {"settings": {"testing": {"source_generate_call_breakpoint": breakpoint_node}}}}
+        with Clique(1, config_patch=config_patch) as clique, ThreadPoolExecutor(max_workers=1) as executor:
+            instance = clique.get_active_instances()[0]
+            query_id = "1-2-3-4"
+            original = executor.submit(
+                clique.make_direct_query,
+                instance,
+                f"select * from `{table}`",
+                query_id=query_id,
+                timeout=60,
+            )
+            wait_breakpoint(breakpoint_name)
+            try:
+                duplicate = clique.make_direct_query(
+                    instance, "select 1", query_id=query_id, full_response=True, timeout=30)
+                assert duplicate.headers.get("X-ClickHouse-Exception-Code") == "216", duplicate.text
+                assert query_id in clique.get_orchid(instance, "/queries/running_queries")
+            finally:
+                release_breakpoint(breakpoint_name)
+
+            assert original.result() == [{"a": 42}]
+
+    @authors("ivanzhukov", "max42")
     def test_codicils(self):
         create("table", "//tmp/t", attributes={"schema": [{"name": "a", "type": "string"}]})
         write_table("//tmp/t", [{"a": "foo"}])
