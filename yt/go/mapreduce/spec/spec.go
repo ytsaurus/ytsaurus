@@ -46,6 +46,11 @@ type UserScript struct {
 	// mapreduce package uses command for it's own purpose. User should not set this field.
 	Command string `yson:"command"`
 
+	// DockerImage runs the job inside this image (requires a CRI job environment).
+	//
+	// Registry credentials, if needed, are passed in the operation's secure vault under the "docker_auth" key.
+	DockerImage string `yson:"docker_image,omitempty"`
+
 	Format             any               `yson:"format,omitempty"`
 	InputFormat        any               `yson:"input_format,omitempty"`
 	OutputFormat       any               `yson:"output_format,omitempty"`
@@ -164,7 +169,7 @@ type Spec struct {
 
 	ResourceLimits *ResourceLimits `yson:"resource_limits,omitempty"`
 
-	SecureVault map[string]string `yson:"secure_vault,omitempty"`
+	SecureVault map[string]any `yson:"secure_vault,omitempty"`
 
 	InputTablePaths        []ypath.YPath `yson:"input_table_paths,omitempty"`
 	OutputTablePaths       []ypath.YPath `yson:"output_table_paths,omitempty"`
@@ -285,8 +290,15 @@ func (s *Spec) SetOutput(path ypath.YPath) *Spec {
 }
 
 func (s *Spec) AddSecureVaultVar(name, value string) *Spec {
+	return s.AddSecureVaultValue(name, value)
+}
+
+// AddSecureVaultValue puts a structured value into the secure vault.
+//
+// For example, the "docker_auth" entry read by a CRI job environment is a map with "username" and "password" keys.
+func (s *Spec) AddSecureVaultValue(name string, value any) *Spec {
 	if s.SecureVault == nil {
-		s.SecureVault = map[string]string{}
+		s.SecureVault = map[string]any{}
 	}
 
 	s.SecureVault[name] = value
