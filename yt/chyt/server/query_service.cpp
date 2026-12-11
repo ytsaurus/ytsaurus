@@ -70,7 +70,7 @@ struct TRowset
 {
     TSharedRef Rowset;
     i64 TotalRowCount;
-    bool IsTruncated;
+    bool IsTruncated = false;
 };
 
 template <class TRequest>
@@ -269,7 +269,11 @@ private:
         auto totalRowCount = std::ssize(rowset);
 
         auto wireRowset = ConvertToWireRowset(schema, rowset);
-        Result_.emplace_back(TRowset{wireRowset, totalRowCount, isTruncated});
+        Result_.push_back(TRowset{
+            .Rowset = std::move(wireRowset),
+            .TotalRowCount = totalRowCount,
+            .IsTruncated = isTruncated,
+        });
         BlockIO_.onFinish();
     }
 
