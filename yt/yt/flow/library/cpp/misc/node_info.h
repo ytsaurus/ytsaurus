@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yt/yt/flow/library/cpp/client/public.h>
+
 #include <yt/yt/flow/library/cpp/common/public.h>
 
 namespace NYT::NFlow {
@@ -95,7 +97,7 @@ void RegisterNodeInfoStruct(TRegistrar registrar)
         .Default();
     registrar.BaseClassParameter("build_type", &TNodeInfoBase::BuildType)
         .Default();
-    registrar.BaseClassParameter("certificate_pem", &TNodeInfoBase::CertificatePem)
+    registrar.BaseClassParameter(std::string(LeaderControllerCertificatePemField), &TNodeInfoBase::CertificatePem)
         .Optional();
     registrar.BaseClassParameter("certificate_sha256", &TNodeInfoBase::CertificateSha256)
         .Optional();
