@@ -2021,12 +2021,12 @@ TAllocationPtr TNodeShard::ProcessAllocationHeartbeat(
                 break;
 
             case EAllocationState::Running:
-                AddAllocationToAbort(response, {allocationId, /*AbortReason*/ std::nullopt});
+                AddAllocationToAbort(response, {allocationId, EAbortReason::JobNotKnown});
                 YT_TLOG_DEBUG("Unknown allocation is running, abort it");
                 break;
 
             case EAllocationState::Waiting:
-                AddAllocationToAbort(response, {allocationId, /*AbortReason*/ std::nullopt});
+                AddAllocationToAbort(response, {allocationId, EAbortReason::JobNotKnown});
                 YT_TLOG_DEBUG("Unknown allocation is waiting, abort it");
                 break;
 

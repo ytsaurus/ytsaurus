@@ -1682,8 +1682,9 @@ private:
     {
         YT_ASSERT_THREAD_AFFINITY(JobThread);
 
+        // COMPAT(pogorelov): Older schedulers omit the reason for an unknown allocation.
         auto error = TError(NExecNode::EErrorCode::AbortByScheduler, "Job aborted by scheduler")
-            .With("abort_reason", abortAttributes.AbortReason.value_or(EAbortReason::Unknown));
+            .With("abort_reason", abortAttributes.AbortReason.value_or(EAbortReason::JobNotKnown));
 
         allocation->Abort(std::move(error));
     }
