@@ -17,8 +17,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
-from urllib.parse import unquote_plus
+from typing import TYPE_CHECKING, Any
 
 from pymongo.asynchronous.srv_resolver import _SrvResolver
 from pymongo.common import SRV_SERVICE_NAME, _CaseInsensitiveDictionary
@@ -36,19 +35,23 @@ from pymongo.uri_parser_shared import (
     split_options,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 _IS_SYNC = False
 
 
 async def parse_uri(
     uri: str,
-    default_port: Optional[int] = DEFAULT_PORT,
+    default_port: int | None = DEFAULT_PORT,
     validate: bool = True,
     warn: bool = False,
     normalize: bool = True,
-    connect_timeout: Optional[float] = None,
-    srv_service_name: Optional[str] = None,
-    srv_max_hosts: Optional[int] = None,
-    srv_allowed_hosts_suffix: Optional[str] = None,
+    connect_timeout: float | None = None,
+    srv_service_name: str | None = None,
+    srv_max_hosts: int | None = None,
+    srv_allowed_hosts_suffix: str | None = None,
+    srv_host_validator: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """Parse and validate a MongoDB URI.
 
@@ -118,6 +121,7 @@ async def parse_uri(
             srv_service_name,
             srv_max_hosts,
             srv_allowed_hosts_suffix,
+            srv_host_validator,
         )
     )
     result["options"] = _make_options_case_sensitive(result["options"])
@@ -126,14 +130,15 @@ async def parse_uri(
 
 async def _parse_srv(
     uri: str,
-    default_port: Optional[int] = DEFAULT_PORT,
+    default_port: int | None = DEFAULT_PORT,
     validate: bool = True,
     warn: bool = False,
     normalize: bool = True,
-    connect_timeout: Optional[float] = None,
-    srv_service_name: Optional[str] = None,
-    srv_max_hosts: Optional[int] = None,
-    srv_allowed_hosts_suffix: Optional[str] = None,
+    connect_timeout: float | None = None,
+    srv_service_name: str | None = None,
+    srv_max_hosts: int | None = None,
+    srv_allowed_hosts_suffix: str | None = None,
+    srv_host_validator: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     if uri.startswith(SCHEME):
         is_srv = False
@@ -159,7 +164,6 @@ async def _parse_srv(
     else:
         hosts = host_part
 
-    hosts = unquote_plus(hosts)
     srv_max_hosts = srv_max_hosts or options.get("srvMaxHosts")
     srv_allowed_hosts_suffix = srv_allowed_hosts_suffix or options.get("srvAllowedHostsSuffix")
     if is_srv:
@@ -170,12 +174,21 @@ async def _parse_srv(
         # argument overrides the same option passed in the connection string.
         connect_timeout = connect_timeout or options.get("connectTimeoutMS")
         dns_resolver = _SrvResolver(
-            fqdn, connect_timeout, srv_service_name, srv_max_hosts, srv_allowed_hosts_suffix
+            fqdn,
+            connect_timeout,
+            srv_service_name,
+            srv_max_hosts,
+            srv_allowed_hosts_suffix,
+            srv_host_validator,
         )
         nodes = await dns_resolver.get_hosts()
         dns_options = await dns_resolver.get_options()
         if dns_options:
-            parsed_dns_options = split_options(dns_options, validate, warn, normalize)
+            # DNS TXT record keys are named in errors: they cannot be
+            # credential text, unlike keys taken from a connection string.
+            parsed_dns_options = split_options(
+                dns_options, validate, warn, normalize, from_uri=False
+            )
             if set(parsed_dns_options) - _ALLOWED_TXT_OPTS:
                 raise ConfigurationError(
                     "Only authSource, replicaSet, and loadBalanced are supported from DNS"

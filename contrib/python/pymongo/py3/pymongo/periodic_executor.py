@@ -21,10 +21,9 @@ import sys
 import threading
 import time
 import weakref
-from typing import Any, Optional
+from typing import Any
 
 from pymongo import _csot, _op_id
-from pymongo._asyncio_task import create_task
 from pymongo.lock import _create_lock
 
 _IS_SYNC = False
@@ -36,7 +35,7 @@ class AsyncPeriodicExecutor:
         interval: float,
         min_interval: float,
         target: Any,
-        name: Optional[str] = None,
+        name: str | None = None,
     ):
         """Run a target function periodically on a background task.
 
@@ -53,7 +52,7 @@ class AsyncPeriodicExecutor:
         self._min_interval = min_interval
         self._target = target
         self._stopped = False
-        self._task: Optional[asyncio.Task[Any]] = None
+        self._task: asyncio.Task[Any] | None = None
         self._name = name
         self._skip_sleep = False
 
@@ -65,9 +64,9 @@ class AsyncPeriodicExecutor:
         self._stopped = False
 
         if self._task is None or (
-            self._task.done() and not self._task.cancelled() and not self._task.cancelling()  # type: ignore[unused-ignore, attr-defined]
+            self._task.done() and not self._task.cancelled() and not self._task.cancelling()
         ):
-            self._task = create_task(self._run(), name=self._name)
+            self._task = asyncio.create_task(self._run(), name=self._name)
 
     def close(self, dummy: Any = None) -> None:
         """Stop. To restart, call open().
@@ -76,10 +75,19 @@ class AsyncPeriodicExecutor:
         callback; see monitor.py.
         """
         self._stopped = True
-        if self._task is not None:
+        if self._task is None:
+            return
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            # close() also runs as a weakref callback, off the event loop.
+            current = None
+        # Never cancel the calling task: self-cancellation aborts close()
+        # mid-way and leaves the monitor dead (PYTHON-6226).
+        if self._task is not current:
             self._task.cancel()
 
-    async def join(self, timeout: Optional[int] = None) -> None:
+    async def join(self, timeout: int | None = None) -> None:
         if self._task is not None:
             await asyncio.wait([self._task], timeout=timeout)  # type-ignore: [arg-type]
 
@@ -94,11 +102,12 @@ class AsyncPeriodicExecutor:
         self._skip_sleep = True
 
     async def _run(self) -> None:
-        # The CSOT and op id contextvars must be cleared inside the executor task before execution begins
+        # The CSOT and op id contextvars must be cleared inside the executor task before execution
+        # begins
         _csot.reset_all()
         _op_id.reset()
         while not self._stopped:
-            if self._task and self._task.cancelling():  # type: ignore[unused-ignore, attr-defined]
+            if self._task and self._task.cancelling():
                 raise asyncio.CancelledError
             try:
                 if not await self._target():
@@ -121,13 +130,30 @@ class AsyncPeriodicExecutor:
             self._event = False
 
 
+def _daemon_threads_allowed() -> bool:
+    """Whether daemon threads are allowed in the current interpreter.
+
+    Subinterpreters do not allow daemon threads, so a PeriodicExecutor
+    there runs on a non-daemon thread instead: _shutdown_executors stops
+    and joins it during interpreter shutdown.
+    """
+    # Python 3.12+ exposes the same check CPython itself uses to enforce
+    # the restriction (in the Thread daemon setter), which is reliable in
+    # the current interpreter. On older versions daemon threads are
+    # always allowed.
+    check = getattr(threading, "_daemon_threads_allowed", None)
+    if check is not None:
+        return check()
+    return True
+
+
 class PeriodicExecutor:
     def __init__(
         self,
         interval: float,
         min_interval: float,
         target: Any,
-        name: Optional[str] = None,
+        name: str | None = None,
     ):
         """Run a target function periodically on a background thread.
 
@@ -148,7 +174,7 @@ class PeriodicExecutor:
         self._min_interval = min_interval
         self._target = target
         self._stopped = False
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
         self._name = name
         self._skip_sleep = False
         self._thread_will_exit = False
@@ -185,7 +211,15 @@ class PeriodicExecutor:
 
         if not started:
             thread = threading.Thread(target=self._run, name=self._name)
-            thread.daemon = True
+            try:
+                # Subinterpreters do not allow daemon threads, so fall back
+                # to a non-daemon thread: _shutdown_executors stops and
+                # joins it during interpreter shutdown.
+                thread.daemon = _daemon_threads_allowed()
+            except RuntimeError:
+                # The restriction is enforced when the thread is started,
+                # handled below.
+                pass
             self._thread = weakref.proxy(thread)
             _register_executor(self)
             # Mitigation to RuntimeError firing when thread starts on shutdown
@@ -196,7 +230,13 @@ class PeriodicExecutor:
                 if "interpreter shutdown" in str(e) or sys.is_finalizing():
                     self._thread = None
                     return
-                raise
+                if not thread.daemon:
+                    raise
+                # Some Python versions only enforce the subinterpreter daemon
+                # restriction when the thread is started, so fall back to a
+                # non-daemon thread as above.
+                thread.daemon = False
+                thread.start()
 
     def close(self, dummy: Any = None) -> None:
         """Stop. To restart, call open().
@@ -206,7 +246,7 @@ class PeriodicExecutor:
         """
         self._stopped = True
 
-    def join(self, timeout: Optional[int] = None) -> None:
+    def join(self, timeout: int | None = None) -> None:
         if self._thread is not None:
             try:
                 self._thread.join(timeout)

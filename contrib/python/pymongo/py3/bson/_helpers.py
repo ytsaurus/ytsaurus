@@ -12,14 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Setstate and getstate functions for objects with __slots__, allowing
-compatibility with default pickling protocol
+"""Setstate and getstate functions for objects with __slots__.
+
+These allow compatibility with the default pickling protocol.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 def _setstate_slots(self: Any, state: Any) -> None:

@@ -17,8 +17,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, cast
 
 from pymongo import _csot
 from pymongo.asynchronous.command_runner import run_cursor_command
@@ -30,6 +29,9 @@ from pymongo.response import PinnedResponse, Response
 from pymongo.typings import _DocumentOut, _DocumentType
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from types import TracebackType
+
     from pymongo.asynchronous.client_session import AsyncClientSession
     from pymongo.asynchronous.pool import AsyncConnection
     from pymongo.read_preferences import _ServerMode
@@ -38,7 +40,7 @@ _IS_SYNC = False
 
 
 async def _operation_to_command(
-    operation: Union[_Query, _GetMore],
+    operation: _Query | _GetMore,
     conn: AsyncConnection,
     apply_timeout: bool,
 ) -> tuple[dict[str, Any], str]:
@@ -55,7 +57,7 @@ class _ConnectionManager:
     """Used with exhaust cursors to ensure the connection is returned."""
 
     def __init__(self, conn: AsyncConnection, more_to_come: bool):
-        self.conn: Optional[AsyncConnection] = conn
+        self.conn: AsyncConnection | None = conn
         self.more_to_come = more_to_come
         self._lock = _async_create_lock()
 
@@ -73,26 +75,24 @@ class _AsyncCursorBase(_AgnosticCursorBase[_DocumentType]):
     """Asynchronous cursor base class."""
 
     @property
-    def session(self) -> Optional[AsyncClientSession]:
+    def session(self) -> AsyncClientSession | None:
         """The cursor's :class:`~pymongo.asynchronous.client_session.AsyncClientSession`, or None.
 
         .. versionadded:: 3.6
         """
-        if self._session and not self._session._implicit:
-            return self._session
-        return None
+        return cast("AsyncClientSession | None", super().session)
 
     @abstractmethod
-    async def _next_batch(self, result: list, total: Optional[int] = None) -> bool:  # type: ignore[type-arg]
+    async def _next_batch(self, result: list, total: int | None = None) -> bool:  # type: ignore[type-arg]
         ...
 
     @abstractmethod
     def _unpack_response(
         self,
         response: _OpMsg,
-        cursor_id: Optional[int],
+        cursor_id: int | None,
         codec_options: Any,
-        user_fields: Optional[Mapping[str, Any]] = None,
+        user_fields: Mapping[str, Any] | None = None,
         legacy_response: bool = False,
     ) -> Sequence[_DocumentOut]: ...
 
@@ -100,7 +100,7 @@ class _AsyncCursorBase(_AgnosticCursorBase[_DocumentType]):
     async def _run_with_conn(
         self,
         conn: AsyncConnection,
-        operation: Union[_Query, _GetMore],
+        operation: _Query | _GetMore,
         read_preference: _ServerMode,
     ) -> Response:
         """Execute a cursor operation on the given connection and return a Response.
@@ -166,7 +166,7 @@ class _AsyncCursorBase(_AgnosticCursorBase[_DocumentType]):
         )
 
     async def _die_lock(self) -> None:
-        """Closes this cursor."""
+        """Close this cursor."""
         try:
             already_killed = self._killed
         except AttributeError:
@@ -189,12 +189,17 @@ class _AsyncCursorBase(_AgnosticCursorBase[_DocumentType]):
         """Explicitly close / kill this cursor."""
         await self._die_lock()
 
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         await self.close()
 
     @_csot.apply
-    async def to_list(self, length: Optional[int] = None) -> list[_DocumentType]:
-        """Converts the contents of this cursor to a list more efficiently than ``[doc async for doc in cursor]``.
+    async def to_list(self, length: int | None = None) -> list[_DocumentType]:
+        """Convert this cursor's contents to a list more efficiently than iterating over it.
 
         To use::
 

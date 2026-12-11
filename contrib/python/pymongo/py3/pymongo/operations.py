@@ -25,11 +25,9 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Generic,
-    Optional,
-    Union,
+    cast,
 )
 
-from bson.raw_bson import RawBSONDocument
 from pymongo import helpers_shared
 from pymongo.collation import validate_collation_or_none
 from pymongo.common import validate_is_mapping, validate_list
@@ -39,14 +37,14 @@ from pymongo.typings import _CollationIn, _DocumentType, _Pipeline
 from pymongo.write_concern import validate_boolean
 
 if TYPE_CHECKING:
+    from bson.raw_bson import RawBSONDocument
     from pymongo.typings import _AgnosticBulk, _AgnosticClientBulk
 
 
-# Hint supports index name, "myIndex", a list of either strings or index pairs: [('x', 1), ('y', -1), 'z''], or a dictionary
-_IndexList = Union[
-    Sequence[Union[str, tuple[str, Union[int, str, Mapping[str, Any]]]]], Mapping[str, Any]
-]
-_IndexKeyHint = Union[str, _IndexList]
+# Hint supports index name, "myIndex", a list of either strings or index pairs:
+# [('x', 1), ('y', -1), 'z''], or a dictionary
+_IndexList = Sequence[str | tuple[str, int | str | Mapping[str, Any]]] | Mapping[str, Any]
+_IndexKeyHint = str | _IndexList
 
 
 class _Op(str, enum.Enum):
@@ -105,11 +103,13 @@ class InsertOne(Generic[_DocumentType]):
         "_namespace",
     )
 
-    def __init__(self, document: _DocumentType, namespace: Optional[str] = None) -> None:
+    def __init__(self, document: _DocumentType, namespace: str | None = None) -> None:
         """Create an InsertOne instance.
 
-        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`, :meth:`~pymongo.collection.Collection.bulk_write`,
-        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write` and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
+        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`,
+        :meth:`~pymongo.collection.Collection.bulk_write`,
+        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write`
+        and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
 
         :param document: The document to insert. If the document is missing an
             _id field one will be added.
@@ -129,7 +129,8 @@ class InsertOne(Generic[_DocumentType]):
         """Add this operation to the _AsyncClientBulk/_ClientBulk instance `bulkobj`."""
         if not self._namespace:
             raise InvalidOperation(
-                "MongoClient.bulk_write requires a namespace to be provided for each write operation"
+                "MongoClient.bulk_write requires a namespace to be provided for "
+                "each write operation"
             )
         bulkobj.add_insert(
             self._namespace,
@@ -141,14 +142,15 @@ class InsertOne(Generic[_DocumentType]):
             return f"{self.__class__.__name__}({self._doc!r}, {self._namespace!r})"
         return f"{self.__class__.__name__}({self._doc!r})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if type(other) is type(self):
-            return other._doc == self._doc and other._namespace == self._namespace
+            _other = cast("InsertOne[_DocumentType]", other)
+            return _other._doc == self._doc and _other._namespace == self._namespace
         return NotImplemented
 
     __hash__ = None  # type: ignore[assignment]
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other
 
 
@@ -165,14 +167,14 @@ class _DeleteOp:
     def __init__(
         self,
         filter: Mapping[str, Any],
-        collation: Optional[_CollationIn] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        namespace: Optional[str] = None,
+        collation: _CollationIn | None = None,
+        hint: _IndexKeyHint | None = None,
+        namespace: str | None = None,
     ) -> None:
         if filter is not None:
             validate_is_mapping("filter", filter)
         if hint is not None and not isinstance(hint, str):
-            self._hint: Union[str, dict[str, Any], None] = helpers_shared._index_document(hint)
+            self._hint: str | dict[str, Any] | None = helpers_shared._index_document(hint)
         else:
             self._hint = hint
 
@@ -180,13 +182,14 @@ class _DeleteOp:
         self._collation = collation
         self._namespace = namespace
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if type(other) is type(self):
+            _other = cast("_DeleteOp", other)
             return (
-                other._filter,
-                other._collation,
-                other._hint,
-                other._namespace,
+                _other._filter,
+                _other._collation,
+                _other._hint,
+                _other._namespace,
             ) == (
                 self._filter,
                 self._collation,
@@ -197,12 +200,15 @@ class _DeleteOp:
 
     __hash__ = None  # type: ignore[assignment]
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other
 
     def __repr__(self) -> str:
         if self._namespace:
-            return f"{self.__class__.__name__}({self._filter!r}, {self._collation!r}, {self._hint!r}, {self._namespace!r})"
+            return (
+                f"{self.__class__.__name__}({self._filter!r}, {self._collation!r}, "
+                f"{self._hint!r}, {self._namespace!r})"
+            )
         return f"{self.__class__.__name__}({self._filter!r}, {self._collation!r}, {self._hint!r})"
 
 
@@ -214,14 +220,16 @@ class DeleteOne(_DeleteOp):
     def __init__(
         self,
         filter: Mapping[str, Any],
-        collation: Optional[_CollationIn] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        namespace: Optional[str] = None,
+        collation: _CollationIn | None = None,
+        hint: _IndexKeyHint | None = None,
+        namespace: str | None = None,
     ) -> None:
         """Create a DeleteOne instance.
 
-        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`, :meth:`~pymongo.collection.Collection.bulk_write`,
-        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write` and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
+        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`,
+        :meth:`~pymongo.collection.Collection.bulk_write`,
+        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write`
+        and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
 
         :param filter: A query that matches the document to delete.
         :param collation: An instance of
@@ -229,7 +237,8 @@ class DeleteOne(_DeleteOp):
         :param hint: An index to use to support the query
             predicate specified either by its string name, or in the same
             format as passed to
-            :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_index` or :meth:`~pymongo.collection.Collection.create_index` (e.g.
+            :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_index` or
+            :meth:`~pymongo.collection.Collection.create_index` (e.g.
             ``[('field', ASCENDING)]``). This option is only supported on
             MongoDB 4.4 and above.
         :param namespace: (optional) The namespace in which to delete a document.
@@ -256,7 +265,8 @@ class DeleteOne(_DeleteOp):
         """Add this operation to the _AsyncClientBulk/_ClientBulk instance `bulkobj`."""
         if not self._namespace:
             raise InvalidOperation(
-                "MongoClient.bulk_write requires a namespace to be provided for each write operation"
+                "MongoClient.bulk_write requires a namespace to be provided for "
+                "each write operation"
             )
         bulkobj.add_delete(
             self._namespace,
@@ -275,14 +285,16 @@ class DeleteMany(_DeleteOp):
     def __init__(
         self,
         filter: Mapping[str, Any],
-        collation: Optional[_CollationIn] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        namespace: Optional[str] = None,
+        collation: _CollationIn | None = None,
+        hint: _IndexKeyHint | None = None,
+        namespace: str | None = None,
     ) -> None:
         """Create a DeleteMany instance.
 
-        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`, :meth:`~pymongo.collection.Collection.bulk_write`,
-        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write` and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
+        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`,
+        :meth:`~pymongo.collection.Collection.bulk_write`,
+        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write`
+        and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
 
         :param filter: A query that matches the documents to delete.
         :param collation: An instance of
@@ -290,7 +302,8 @@ class DeleteMany(_DeleteOp):
         :param hint: An index to use to support the query
             predicate specified either by its string name, or in the same
             format as passed to
-            :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_index` or :meth:`~pymongo.collection.Collection.create_index` (e.g.
+            :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_index` or
+            :meth:`~pymongo.collection.Collection.create_index` (e.g.
             ``[('field', ASCENDING)]``). This option is only supported on
             MongoDB 4.4 and above.
         :param namespace: (optional) The namespace in which to delete documents.
@@ -317,7 +330,8 @@ class DeleteMany(_DeleteOp):
         """Add this operation to the _AsyncClientBulk/_ClientBulk instance `bulkobj`."""
         if not self._namespace:
             raise InvalidOperation(
-                "MongoClient.bulk_write requires a namespace to be provided for each write operation"
+                "MongoClient.bulk_write requires a namespace to be provided for "
+                "each write operation"
             )
         bulkobj.add_delete(
             self._namespace,
@@ -344,17 +358,19 @@ class ReplaceOne(Generic[_DocumentType]):
     def __init__(
         self,
         filter: Mapping[str, Any],
-        replacement: Union[_DocumentType, RawBSONDocument],
-        upsert: Optional[bool] = None,
-        collation: Optional[_CollationIn] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        namespace: Optional[str] = None,
-        sort: Optional[Mapping[str, Any]] = None,
+        replacement: _DocumentType | RawBSONDocument,
+        upsert: bool | None = None,
+        collation: _CollationIn | None = None,
+        hint: _IndexKeyHint | None = None,
+        namespace: str | None = None,
+        sort: Mapping[str, Any] | None = None,
     ) -> None:
         """Create a ReplaceOne instance.
 
-        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`, :meth:`~pymongo.collection.Collection.bulk_write`,
-        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write` and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
+        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`,
+        :meth:`~pymongo.collection.Collection.bulk_write`,
+        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write`
+        and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
 
         :param filter: A query that matches the document to replace.
         :param replacement: The new document.
@@ -365,7 +381,8 @@ class ReplaceOne(Generic[_DocumentType]):
         :param hint: An index to use to support the query
             predicate specified either by its string name, or in the same
             format as passed to
-            :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_index` or :meth:`~pymongo.collection.Collection.create_index` (e.g.
+            :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_index` or
+            :meth:`~pymongo.collection.Collection.create_index` (e.g.
             ``[('field', ASCENDING)]``).
         :param sort: Specify which document the operation updates if the query matches
             multiple documents. The first document matched by the sort order will be updated.
@@ -385,7 +402,7 @@ class ReplaceOne(Generic[_DocumentType]):
         if upsert is not None:
             validate_boolean("upsert", upsert)
         if hint is not None and not isinstance(hint, str):
-            self._hint: Union[str, dict[str, Any], None] = helpers_shared._index_document(hint)
+            self._hint: str | dict[str, Any] | None = helpers_shared._index_document(hint)
         else:
             self._hint = hint
 
@@ -411,7 +428,8 @@ class ReplaceOne(Generic[_DocumentType]):
         """Add this operation to the _AsyncClientBulk/_ClientBulk instance `bulkobj`."""
         if not self._namespace:
             raise InvalidOperation(
-                "MongoClient.bulk_write requires a namespace to be provided for each write operation"
+                "MongoClient.bulk_write requires a namespace to be provided for "
+                "each write operation"
             )
         bulkobj.add_replace(
             self._namespace,
@@ -423,16 +441,17 @@ class ReplaceOne(Generic[_DocumentType]):
             sort=self._sort,
         )
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if type(other) is type(self):
+            _other = cast("ReplaceOne[_DocumentType]", other)
             return (
-                other._filter,
-                other._doc,
-                other._upsert,
-                other._collation,
-                other._hint,
-                other._namespace,
-                other._sort,
+                _other._filter,
+                _other._doc,
+                _other._upsert,
+                _other._collation,
+                _other._hint,
+                _other._namespace,
+                _other._sort,
             ) == (
                 self._filter,
                 self._doc,
@@ -446,13 +465,19 @@ class ReplaceOne(Generic[_DocumentType]):
 
     __hash__ = None  # type: ignore[assignment]
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other
 
     def __repr__(self) -> str:
         if self._namespace:
-            return f"{self.__class__.__name__}({self._filter!r}, {self._doc!r}, {self._upsert!r}, {self._collation!r}, {self._hint!r}, {self._namespace!r}, {self._sort!r})"
-        return f"{self.__class__.__name__}({self._filter!r}, {self._doc!r}, {self._upsert!r}, {self._collation!r}, {self._hint!r}, {self._sort!r})"
+            return (
+                f"{self.__class__.__name__}({self._filter!r}, {self._doc!r}, {self._upsert!r}, "
+                f"{self._collation!r}, {self._hint!r}, {self._namespace!r}, {self._sort!r})"
+            )
+        return (
+            f"{self.__class__.__name__}({self._filter!r}, {self._doc!r}, {self._upsert!r}, "
+            f"{self._collation!r}, {self._hint!r}, {self._sort!r})"
+        )
 
 
 class _UpdateOp:
@@ -472,13 +497,13 @@ class _UpdateOp:
     def __init__(
         self,
         filter: Mapping[str, Any],
-        doc: Union[Mapping[str, Any], _Pipeline],
-        upsert: Optional[bool],
-        collation: Optional[_CollationIn],
-        array_filters: Optional[list[Mapping[str, Any]]],
-        hint: Optional[_IndexKeyHint],
-        namespace: Optional[str],
-        sort: Optional[Mapping[str, Any]],
+        doc: Mapping[str, Any] | _Pipeline,
+        upsert: bool | None,
+        collation: _CollationIn | None,
+        array_filters: list[Mapping[str, Any]] | None,
+        hint: _IndexKeyHint | None,
+        namespace: str | None,
+        sort: Mapping[str, Any] | None,
     ):
         if filter is not None:
             validate_is_mapping("filter", filter)
@@ -487,7 +512,7 @@ class _UpdateOp:
         if array_filters is not None:
             validate_list("array_filters", array_filters)
         if hint is not None and not isinstance(hint, str):
-            self._hint: Union[str, dict[str, Any], None] = helpers_shared._index_document(hint)
+            self._hint: str | dict[str, Any] | None = helpers_shared._index_document(hint)
         else:
             self._hint = hint
         self._filter = filter
@@ -523,13 +548,20 @@ class _UpdateOp:
 
     __hash__ = None  # type: ignore[assignment]
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         return not self == other
 
     def __repr__(self) -> str:
         if self._namespace:
-            return f"{self.__class__.__name__}({self._filter!r}, {self._doc!r}, {self._upsert!r}, {self._collation!r}, {self._array_filters!r}, {self._hint!r}, {self._namespace!r}, {self._sort!r})"
-        return f"{self.__class__.__name__}({self._filter!r}, {self._doc!r}, {self._upsert!r}, {self._collation!r}, {self._array_filters!r}, {self._hint!r}, {self._sort!r})"
+            return (
+                f"{self.__class__.__name__}({self._filter!r}, {self._doc!r}, {self._upsert!r}, "
+                f"{self._collation!r}, {self._array_filters!r}, {self._hint!r}, "
+                f"{self._namespace!r}, {self._sort!r})"
+            )
+        return (
+            f"{self.__class__.__name__}({self._filter!r}, {self._doc!r}, {self._upsert!r}, "
+            f"{self._collation!r}, {self._array_filters!r}, {self._hint!r}, {self._sort!r})"
+        )
 
 
 class UpdateOne(_UpdateOp):
@@ -540,18 +572,20 @@ class UpdateOne(_UpdateOp):
     def __init__(
         self,
         filter: Mapping[str, Any],
-        update: Union[Mapping[str, Any], _Pipeline],
-        upsert: Optional[bool] = None,
-        collation: Optional[_CollationIn] = None,
-        array_filters: Optional[list[Mapping[str, Any]]] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        namespace: Optional[str] = None,
-        sort: Optional[Mapping[str, Any]] = None,
+        update: Mapping[str, Any] | _Pipeline,
+        upsert: bool | None = None,
+        collation: _CollationIn | None = None,
+        array_filters: list[Mapping[str, Any]] | None = None,
+        hint: _IndexKeyHint | None = None,
+        namespace: str | None = None,
+        sort: Mapping[str, Any] | None = None,
     ) -> None:
-        """Represents an update_one operation.
+        """Represent an update_one operation.
 
-        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`, :meth:`~pymongo.collection.Collection.bulk_write`,
-        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write` and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
+        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`,
+        :meth:`~pymongo.collection.Collection.bulk_write`,
+        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write`
+        and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
 
         :param filter: A query that matches the document to update.
         :param update: The modifications to apply.
@@ -564,7 +598,8 @@ class UpdateOne(_UpdateOp):
         :param hint: An index to use to support the query
             predicate specified either by its string name, or in the same
             format as passed to
-            :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_index` or :meth:`~pymongo.collection.Collection.create_index` (e.g.
+            :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_index` or
+            :meth:`~pymongo.collection.Collection.create_index` (e.g.
             ``[('field', ASCENDING)]``).
         :param namespace: The namespace in which to update a document.
         :param sort: Specify which document the operation updates if the query matches
@@ -602,7 +637,8 @@ class UpdateOne(_UpdateOp):
         """Add this operation to the _AsyncClientBulk/_ClientBulk instance `bulkobj`."""
         if not self._namespace:
             raise InvalidOperation(
-                "MongoClient.bulk_write requires a namespace to be provided for each write operation"
+                "MongoClient.bulk_write requires a namespace to be provided for "
+                "each write operation"
             )
         bulkobj.add_update(
             self._namespace,
@@ -625,17 +661,19 @@ class UpdateMany(_UpdateOp):
     def __init__(
         self,
         filter: Mapping[str, Any],
-        update: Union[Mapping[str, Any], _Pipeline],
-        upsert: Optional[bool] = None,
-        collation: Optional[_CollationIn] = None,
-        array_filters: Optional[list[Mapping[str, Any]]] = None,
-        hint: Optional[_IndexKeyHint] = None,
-        namespace: Optional[str] = None,
+        update: Mapping[str, Any] | _Pipeline,
+        upsert: bool | None = None,
+        collation: _CollationIn | None = None,
+        array_filters: list[Mapping[str, Any]] | None = None,
+        hint: _IndexKeyHint | None = None,
+        namespace: str | None = None,
     ) -> None:
         """Create an UpdateMany instance.
 
-        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`, :meth:`~pymongo.collection.Collection.bulk_write`,
-        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write` and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
+        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.bulk_write`,
+        :meth:`~pymongo.collection.Collection.bulk_write`,
+        :meth:`~pymongo.asynchronous.mongo_client.AsyncMongoClient.bulk_write`
+        and :meth:`~pymongo.mongo_client.MongoClient.bulk_write`.
 
         :param filter: A query that matches the documents to update.
         :param update: The modifications to apply.
@@ -648,7 +686,8 @@ class UpdateMany(_UpdateOp):
         :param hint: An index to use to support the query
             predicate specified either by its string name, or in the same
             format as passed to
-            :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_index` or :meth:`~pymongo.collection.Collection.create_index` (e.g.
+            :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_index` or
+            :meth:`~pymongo.collection.Collection.create_index` (e.g.
             ``[('field', ASCENDING)]``).
         :param namespace: (optional) The namespace in which to update documents.
 
@@ -681,7 +720,8 @@ class UpdateMany(_UpdateOp):
         """Add this operation to the _AsyncClientBulk/_ClientBulk instance `bulkobj`."""
         if not self._namespace:
             raise InvalidOperation(
-                "MongoClient.bulk_write requires a namespace to be provided for each write operation"
+                "MongoClient.bulk_write requires a namespace to be provided for "
+                "each write operation"
             )
         bulkobj.add_update(
             self._namespace,
@@ -703,7 +743,8 @@ class IndexModel:
     def __init__(self, keys: _IndexKeyHint, **kwargs: Any) -> None:
         """Create an Index instance.
 
-        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_indexes` and :meth:`~pymongo.collection.Collection.create_indexes`.
+        For use with :meth:`~pymongo.asynchronous.collection.AsyncCollection.create_indexes` and
+        :meth:`~pymongo.collection.Collection.create_indexes`.
 
         Takes either a single key or a list containing (key, direction) pairs
         or keys.  If no direction is given, :data:`~pymongo.ASCENDING` will
@@ -772,9 +813,7 @@ class IndexModel:
 
     @property
     def document(self) -> dict[str, Any]:
-        """An index document suitable for passing to the createIndexes
-        command.
-        """
+        """An index document suitable for passing to the createIndexes command."""
         return self.__document
 
     def __repr__(self) -> str:
@@ -793,17 +832,19 @@ class SearchIndexModel:
     def __init__(
         self,
         definition: Mapping[str, Any],
-        name: Optional[str] = None,
-        type: Optional[str] = None,
+        name: str | None = None,
+        type: str | None = None,
         **kwargs: Any,
     ) -> None:
         """Create a Search Index instance.
 
-        For use with :meth:`~pymongo.collection.AsyncCollection.create_search_index` and :meth:`~pymongo.collection.AsyncCollection.create_search_indexes`.
+        For use with :meth:`~pymongo.collection.AsyncCollection.create_search_index` and
+        :meth:`~pymongo.collection.AsyncCollection.create_search_indexes`.
 
         :param definition: The definition for this index.
         :param name: The name for this index, if present.
-        :param type: The type for this index which defaults to "search". Alternative values include "vectorSearch".
+        :param type: The type for this index which defaults to "search". Alternative values include
+            "vectorSearch".
         :param kwargs: Keyword arguments supplying any additional options.
 
         .. note:: Search indexes require a MongoDB server version 7.0+ Atlas cluster.

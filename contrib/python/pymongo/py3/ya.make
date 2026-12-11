@@ -4,7 +4,7 @@ PY3_LIBRARY()
 
 PROVIDES(pymongo)
 
-VERSION(4.18.1)
+VERSION(4.20.3)
 
 LICENSE(Apache-2.0)
 
@@ -71,16 +71,17 @@ PY_SRCS(
     gridfs/synchronous/grid_file.py
     pymongo/__init__.py
     pymongo/_asyncio_lock.py
-    pymongo/_asyncio_task.py
     pymongo/_azure_helpers.py
     pymongo/_client_bulk_shared.py
     pymongo/_csot.py
     pymongo/_gcp_helpers.py
+    pymongo/_kms_connect_shared.py
     pymongo/_op_id.py
     pymongo/_psl.py
     pymongo/_telemetry.py
     pymongo/_version.py
     pymongo/asynchronous/__init__.py
+    pymongo/asynchronous/_kms_connect.py
     pymongo/asynchronous/aggregation.py
     pymongo/asynchronous/auth.py
     pymongo/asynchronous/auth_aws.py
@@ -111,6 +112,7 @@ PY_SRCS(
     pymongo/auth_shared.py
     pymongo/bulk_shared.py
     pymongo/change_stream.py
+    pymongo/change_stream_shared.py
     pymongo/client_options.py
     pymongo/client_session.py
     pymongo/client_session_shared.py
@@ -162,6 +164,7 @@ PY_SRCS(
     pymongo/ssl_context.py
     pymongo/ssl_support.py
     pymongo/synchronous/__init__.py
+    pymongo/synchronous/_kms_connect.py
     pymongo/synchronous/aggregation.py
     pymongo/synchronous/auth.py
     pymongo/synchronous/auth_aws.py

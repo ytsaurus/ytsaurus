@@ -16,8 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, MutableMapping
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any
 
 from pymongo import common
 from pymongo.collation import validate_collation_or_none
@@ -25,6 +24,8 @@ from pymongo.errors import ConfigurationError
 from pymongo.read_preferences import ReadPreference, _AggWritePref
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, MutableMapping
+
     from pymongo.asynchronous.client_session import AsyncClientSession
     from pymongo.asynchronous.collection import AsyncCollection
     from pymongo.asynchronous.command_cursor import AsyncCommandCursor
@@ -47,13 +48,13 @@ class _AggregationCommand:
 
     def __init__(
         self,
-        target: Union[AsyncDatabase[Any], AsyncCollection[Any]],
+        target: AsyncDatabase[Any] | AsyncCollection[Any],
         cursor_class: type[AsyncCommandCursor[Any]],
         pipeline: _Pipeline,
         options: MutableMapping[str, Any],
-        let: Optional[Mapping[str, Any]] = None,
-        user_fields: Optional[MutableMapping[str, Any]] = None,
-        result_processor: Optional[Callable[[Mapping[str, Any]], None]] = None,
+        let: Mapping[str, Any] | None = None,
+        user_fields: MutableMapping[str, Any] | None = None,
+        result_processor: Callable[[Mapping[str, Any]], None] | None = None,
         comment: Any = None,
     ) -> None:
         if "explain" in options:
@@ -103,10 +104,10 @@ class _AggregationCommand:
         self._collation = validate_collation_or_none(options.pop("collation", None))
 
         self._max_await_time_ms = options.pop("maxAwaitTimeMS", None)
-        self._write_preference: Optional[_AggWritePref] = None
+        self._write_preference: _AggWritePref | None = None
 
     @property
-    def _aggregation_target(self) -> Union[str, int]:
+    def _aggregation_target(self) -> str | int:
         """The argument to pass to the aggregate command."""
         raise NotImplementedError
 
@@ -116,7 +117,7 @@ class _AggregationCommand:
         raise NotImplementedError
 
     def _cursor_collection(self, cursor_doc: Mapping[str, Any]) -> AsyncCollection[Any]:
-        """The AsyncCollection used for the aggregate command cursor."""
+        """Return the AsyncCollection used for the aggregate command cursor."""
         raise NotImplementedError
 
     @property
@@ -125,8 +126,8 @@ class _AggregationCommand:
         raise NotImplementedError
 
     def get_read_preference(
-        self, session: Optional[AsyncClientSession]
-    ) -> Union[_AggWritePref, _ServerMode]:
+        self, session: AsyncClientSession | None
+    ) -> _AggWritePref | _ServerMode:
         if self._write_preference:
             return self._write_preference
         pref = self._target._read_preference_for(session)
@@ -136,7 +137,7 @@ class _AggregationCommand:
 
     async def get_cursor(
         self,
-        session: Optional[AsyncClientSession],
+        session: AsyncClientSession | None,
         server: Server,
         conn: AsyncConnection,
         read_preference: _ServerMode,
@@ -214,7 +215,7 @@ class _CollectionAggregationCommand(_AggregationCommand):
         return self._target.full_name
 
     def _cursor_collection(self, cursor: Mapping[str, Any]) -> AsyncCollection[Any]:
-        """The AsyncCollection used for the aggregate command cursor."""
+        """Return the AsyncCollection used for the aggregate command cursor."""
         return self._target
 
     @property
@@ -247,7 +248,7 @@ class _DatabaseAggregationCommand(_AggregationCommand):
         return self._target
 
     def _cursor_collection(self, cursor: Mapping[str, Any]) -> AsyncCollection[Any]:
-        """The AsyncCollection used for the aggregate command cursor."""
+        """Return the AsyncCollection used for the aggregate command cursor."""
         # AsyncCollection level aggregate may not always return the "ns" field
         # according to our MockupDB tests. Let's handle that case for db level
         # aggregate too by defaulting to the <db>.$cmd.aggregate namespace.

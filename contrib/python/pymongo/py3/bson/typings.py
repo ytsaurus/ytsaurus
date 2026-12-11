@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Type aliases used by bson"""
+"""Type aliases used by bson."""
 
 from __future__ import annotations
 
@@ -28,6 +28,6 @@ if TYPE_CHECKING:
 
 # Common Shared Types.
 _DocumentOut = Union[MutableMapping[str, Any], "RawBSONDocument"]
-_DocumentType = TypeVar("_DocumentType", bound=Mapping[str, Any])
-_DocumentTypeArg = TypeVar("_DocumentTypeArg", bound=Mapping[str, Any])
+_DocumentType = TypeVar("_DocumentType", bound=Mapping[str, Any])  # noqa: PYI018
+_DocumentTypeArg = TypeVar("_DocumentTypeArg", bound=Mapping[str, Any])  # noqa: PYI018
 _ReadableBuffer = Union[bytes, memoryview, bytearray, "mmap", "array"]  # type: ignore[type-arg]

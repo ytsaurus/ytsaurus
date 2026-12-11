@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 from collections import namedtuple
-from typing import Optional
+from typing import Self
 
 
 class DriverInfo(namedtuple("DriverInfo", ["name", "version", "platform"])):
@@ -29,18 +29,25 @@ class DriverInfo(namedtuple("DriverInfo", ["name", "version", "platform"])):
     The MongoDB server logs PyMongo's name, version, and platform whenever
     PyMongo establishes a connection. A driver implemented on top of PyMongo
     can add its own info to this log message. Initialize with three strings
-    like 'MyDriver', '1.2.3', 'some platform info'. Any of these strings may be
-    None to accept PyMongo's default.
+    like 'MyDriver', '1.2.3', 'some platform info'. Any of these strings may
+    be None. A None or empty name or version appends an empty metadata
+    segment, keeping the ``driver.name`` and ``driver.version`` segment
+    counts aligned. A None or empty platform omits the platform.
+
+    The ``|`` character is the reserved delimiter used to join appended
+    metadata, so it must not appear in any of the fields. A
+    :class:`ValueError` is raised if it does.
     """
 
-    def __new__(
-        cls, name: str, version: Optional[str] = None, platform: Optional[str] = None
-    ) -> DriverInfo:
+    def __new__(cls, name: str, version: str | None = None, platform: str | None = None) -> Self:
         self = super().__new__(cls, name, version, platform)
         for key, value in self._asdict().items():
             if value is not None and not isinstance(value, str):
                 raise TypeError(
-                    f"Wrong type for DriverInfo {key} option, value must be an instance of str, not {type(value)}"
+                    f"Wrong type for DriverInfo {key} option, value must be an "
+                    f"instance of str, not {type(value)}"
                 )
+            if value and "|" in value:
+                raise ValueError(f"DriverInfo {key} must not contain the '|' delimiter")
 
         return self
