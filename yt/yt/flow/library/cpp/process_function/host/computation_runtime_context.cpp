@@ -49,12 +49,12 @@ void TComputationRuntimeContext::RefreshEpochState(
     WatermarkState_ = std::move(watermarkState);
     const auto& node = dynamicParametersNode ? dynamicParametersNode : EmptyDynamicParametersNode_;
     if (DynamicParametersNode_ != node) {
-        DynamicParametersNode_ = node;
         // A spec without a processing function occurs only under the test builder; there is no
         // registered type to parse into, so the typed accessor falls back to defaults.
         DynamicParameters_ = Spec_->ProcessingFunction
-            ? TRegistry::Get()->ParseDynamicProcessFunctionParameters(Spec_, DynamicParametersNode_)
+            ? TRegistry::Get()->ParseDynamicProcessFunctionParameters(Spec_, node)
             : nullptr;
+        DynamicParametersNode_ = node;
     }
     EpochUniqueSeqNo_ = epochUniqueSeqNo;
 }

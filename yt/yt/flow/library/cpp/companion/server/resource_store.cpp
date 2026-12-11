@@ -140,18 +140,6 @@ IResourcePtr TResourceStore::FindInitializedResource(
     return resource && resource->GetStatus().Error.IsOK() ? resource : nullptr;
 }
 
-std::vector<TCompanionResourceInstanceReference> TResourceStore::FindUninitialized(
-    const std::vector<TCompanionResourceInstanceReference>& references) const
-{
-    std::vector<TCompanionResourceInstanceReference> result;
-    for (const auto& reference : references) {
-        if (!FindInitializedResource(reference)) {
-            result.push_back(reference);
-        }
-    }
-    return result;
-}
-
 TResourceStore::TEntryPtr TResourceStore::FindEntry(const TResourceId& resourceId) const
 {
     auto guard = Guard(Lock_);

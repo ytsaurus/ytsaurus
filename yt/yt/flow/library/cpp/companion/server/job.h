@@ -20,6 +20,8 @@
 
 #include <yt/yt/library/profiling/sensor.h>
 
+#include <string>
+
 namespace NYT::NFlow::NCompanionServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -81,7 +83,6 @@ public:
     const std::vector<NCompanion::TCompanionResourceInstanceReference>& GetCompanionResources() const;
 
     const TComputationSpecPtr& GetSpec() const;
-    const TDynamicComputationSpecPtr& GetDynamicSpec() const;
     const TStreamSpecsPtr& GetStreamSpecs() const;
     const TComputationCountersPtr& GetCounters() const;
 
@@ -92,6 +93,10 @@ public:
     const THashSet<TStateName>& GetExternalStateNames() const;
     //! Keys of |external_state_joiners| from the static spec.
     const THashSet<TStateName>& GetJoinedStateNames() const;
+
+    //! Finds missing resources and replaced instances before user code runs.
+    //! Call on the same per-job invoker as ProcessBatch.
+    std::vector<TResourceId> FindUnavailableResources() const;
 
     void ProfileRequestStates(const NProto::NCompanion::TReqProcessBatch& request) const;
     void ProfileResponseStates(const NProto::NCompanion::TResponseData& response) const;
@@ -104,11 +109,14 @@ public:
     //! service runs batches of one job id on the registry's per-job invoker.
     [[nodiscard]] bool ProcessBatch(
         const NProto::NCompanion::TReqProcessBatch& request,
+        const TDynamicComputationSpecPtr& dynamicSpec,
         NProto::NCompanion::TResponseData* data,
         const std::vector<TSharedRef>& requestAttachments,
         std::vector<TSharedRef>* responseAttachments);
 
 private:
+    friend class TJobRegistry;
+
     const TJobId JobId_;
     const TComputationId ComputationId_;
     const TResourceStorePtr ResourceStore_;
@@ -118,7 +126,9 @@ private:
     //! constructs the job directly.
     const TCompanionServerContextPtr ServerContext_;
 
+    const std::string SpecYson_;
     TComputationSpecPtr Spec_;
+    // Updated under the registry lock and snapshotted when acquiring a batch lease.
     TDynamicComputationSpecPtr DynamicSpec_;
     TStreamSpecsPtr StreamSpecs_;
     std::vector<NCompanion::TCompanionResourceInstanceReference> CompanionResources_;
@@ -143,11 +153,13 @@ private:
     //! Memoizes per-batch stream overrides so their schema pointers repeat.
     TStreamSpecCache OverrideSpecCache_;
 
-    bool Initialized_ = false;
+    IRuntimeInitContextPtr InitContext_;
     TCompanionStateStorePtr StateStore_;
     IBatchProcessFunctionPtr BatchFunction_;
     //! Per-job runtime context, reused for batches without a stream override.
     TCompanionRuntimeContextPtr RuntimeContext_;
+
+    bool CanReconfigure(const TJob& other) const;
 
     [[nodiscard]] bool EnsureInitialized();
     std::optional<THashMap<TResourceId, IResourcePtr>> AcquireRequiredResources() const;
