@@ -13,6 +13,7 @@
 #include "sequoia_tree_visitor.h"
 
 #include <yt/yt/server/lib/security_server/access_log.h>
+#include <yt/yt/server/lib/security_server/access_log_helpers.h>
 
 #include <yt/yt/server/lib/misc/interned_attributes.h>
 
@@ -108,6 +109,12 @@ constinit const auto Logger = CypressProxyLogger;
 bool IsAccessLogEnabled(IBootstrap* bootstrap)
 {
     return bootstrap->GetDynamicConfigManager()->GetConfig()->EnableAccessLog;
+}
+
+bool IsRecursiveCopyAccessLogEnabled(IBootstrap* bootstrap)
+{
+    const auto& config = bootstrap->GetDynamicConfigManager()->GetConfig();
+    return config->EnableAccessLog && config->EnableRecursiveCopyAccessLog;
 }
 
 #define YT_LOG_ACCESS(context, id, path, ...) \
@@ -1642,6 +1649,9 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
     }
 
     auto destinationRootPath = JoinNestedNodesToPath(Path_, destinationSuffixDirectoryTokens);
+    auto logSubtree = IsRecursiveCopyAccessLogEnabled(Bootstrap_) &&
+        !GetSuppressAccessLogging(context->RequestHeader());
+    std::vector<TNodeId> clonedNodeIds;
     auto destinationId = SequoiaSession_->CopySubtree(
         nodesToCopy,
         sourceInheritableAttributes,
@@ -1649,7 +1659,8 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
         destinationParentId,
         destinationInheritedAttributes.Get(),
         ResolvedPrerequisiteRevisions_,
-        options);
+        options,
+        logSubtree ? &clonedNodeIds : nullptr);
 
     ToProto(response->mutable_node_id(), destinationId);
 
@@ -1665,6 +1676,34 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Copy)
         {{"destination_id", ToString(destinationId)},
          {"destination_path", Path_.Underlying()}},
         options.Mode == ENodeCloneMode::Move ? "Move" : "Copy");
+
+    if (logSubtree) {
+        if (nodesToCopy.Nodes.size() != clonedNodeIds.size()) {
+            YT_TLOG_ALERT("Mismatched node counts while logging recursive copy")
+                .With("SourceNodeCount", nodesToCopy.Nodes.size())
+                .With("ClonedNodeCount", clonedNodeIds.size());
+        } else {
+            auto sourceRootPathLength = sourceRootPath.Underlying().size();
+            for (int i = 1; i < std::ssize(nodesToCopy.Nodes); ++i) {
+                const auto& sourceNode = nodesToCopy.Nodes[i];
+                if (!IsAccessLoggedType(TypeFromId(sourceNode.Id))) {
+                    continue;
+                }
+
+                auto relativePath = TYPathBuf(sourceNode.Path.Underlying()).SubStr(sourceRootPathLength);
+                YT_LOG_ACCESS(
+                    context,
+                    sourceNode.Id,
+                    sourceRootPath.Underlying(),
+                    {
+                        {"destination_id", ToString(clonedNodeIds[i])},
+                        {"destination_path", Path_.Underlying()},
+                    },
+                    options.Mode == ENodeCloneMode::Move ? "Move" : "Copy",
+                    relativePath);
+            }
+        }
+    }
 }
 
 DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, Unlock)
@@ -1979,6 +2018,27 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, LockCopySource)
         .With("NodeCount", response->node_id_to_children_size());
 
     FinishSequoiaSessionAndReply(context, CellIdFromObjectId(Id_), /*commitSession*/ true);
+
+    if (IsRecursiveCopyAccessLogEnabled(Bootstrap_) &&
+        !GetSuppressAccessLogging(context->RequestHeader()))
+    {
+        auto rootPathLength = Path_.Underlying().size();
+        for (int i = 1; i < std::ssize(nodesToCopy.Nodes); ++i) {
+            const auto& node = nodesToCopy.Nodes[i];
+            if (!IsAccessLoggedType(TypeFromId(node.Id))) {
+                continue;
+            }
+
+            auto relativePath = TYPathBuf(node.Path.Underlying()).SubStr(rootPathLength);
+            YT_LOG_ACCESS(
+                context,
+                node.Id,
+                Path_.Underlying(),
+                /*additionalAttributes*/ {},
+                /*methodOverride*/ std::nullopt,
+                relativePath);
+        }
+    }
 }
 
 DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, CalculateInheritedAttributes)
@@ -2138,6 +2198,35 @@ DEFINE_YPATH_SERVICE_METHOD(TNodeProxy, AssembleTreeCopy)
         context,
         rootNodeId,
         destinationRootPath.Underlying());
+
+    if (IsRecursiveCopyAccessLogEnabled(Bootstrap_) &&
+        !GetSuppressAccessLogging(context->RequestHeader()))
+    {
+        VisitSubtreeWithRelativePaths(
+            rootNodeId,
+            [&] (TNodeId nodeId) {
+                const auto& childDescriptors = GetOrCrash(nodeIdToChildren, nodeId);
+                std::vector<std::pair<std::string, TNodeId>> children;
+                children.reserve(childDescriptors.size());
+                for (const auto& child : childDescriptors) {
+                    children.emplace_back(child.ChildKey, child.ChildId);
+                }
+                return children;
+            },
+            [&] (TNodeId nodeId, TYPathBuf relativePath) {
+                if (!IsAccessLoggedType(TypeFromId(nodeId))) {
+                    return;
+                }
+
+                YT_LOG_ACCESS(
+                    context,
+                    nodeId,
+                    destinationRootPath.Underlying(),
+                    /*additionalAttributes*/ {},
+                    /*methodOverride*/ std::nullopt,
+                    relativePath);
+            });
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -286,6 +286,14 @@ private:
         const TClonedTreeBuilder& clonedTreeBuilder,
         bool inplace = false);
 
+    void LogClonedSubtree(
+        const TCtxCopyPtr& context,
+        ENodeCloneMode mode,
+        NYPath::TYPathBuf sourcePath,
+        NYPath::TYPathBuf destinationPath,
+        TNodeId clonedRootNodeId,
+        THashMap<TNodeId, TNodeId> clonedNodeIdToSourceNodeId) const;
+
     void ValidateAccessTransaction();
 };
 

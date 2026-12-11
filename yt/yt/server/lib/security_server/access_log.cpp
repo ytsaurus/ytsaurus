@@ -17,6 +17,7 @@
 #include <yt/yt/core/ypath/token.h>
 
 #include <library/cpp/yt/string/raw_formatter.h>
+#include <library/cpp/yt/string/string_builder.h>
 
 namespace NYT::NSecurityServer {
 
@@ -58,7 +59,8 @@ void LogAccess(
     const ITransactionAccessLogInfo& transactionInfo,
     NRpc::TMutationId mutationId,
     const TAccessLogAttributes& additionalAttributes,
-    std::optional<std::string> methodOverride)
+    std::optional<std::string> methodOverride,
+    TYPathBuf relativePath)
 {
     const auto& ypathExt = context->RequestHeader().GetExtension(NYTree::NProto::TYPathHeaderExt::ypath_header_ext);
 
@@ -89,25 +91,31 @@ void LogAccess(
         context->GetMethod() == "AssembleTreeCopy";
 
     auto doPath = [&] (auto fluent, TYPathBuf path, bool appendTargetSuffix) {
-        if (!appendTargetSuffix || !targetSuffix || targetSuffix->empty()) {
-            fluent.Value(path);
-            return;
+        TYPathBuf requestSuffix;
+        // NB: At Cypress proxy, leading ampersand currently is not skipped during resolve.
+        if (appendTargetSuffix && targetSuffix && *targetSuffix != "&") {
+            requestSuffix = *targetSuffix;
         }
 
-        // NB: At Cypress proxy, leading ampersand currently is not skipped during resolve.
-        if (*targetSuffix == "&") {
+        if (requestSuffix.empty() && relativePath.empty()) {
             fluent.Value(path);
             return;
         }
 
         // Try to avoid allocation.
-        if (path.size() + targetSuffix->size() <= AccessLogStackBufferSize) {
+        if (path.size() + requestSuffix.size() + relativePath.size() <= AccessLogStackBufferSize) {
             TRawFormatter<AccessLogStackBufferSize> fullPath;
             fullPath.AppendString(path);
-            fullPath.AppendString(*targetSuffix);
+            fullPath.AppendString(requestSuffix);
+            fullPath.AppendString(relativePath);
             fluent.Value(TStringBuf(fullPath.GetData(), fullPath.GetBytesWritten()));
         } else {
-            fluent.Value(path + *targetSuffix);
+            TStringBuilder fullPath;
+            fullPath.Reserve(path.size() + requestSuffix.size() + relativePath.size());
+            fullPath.AppendString(path);
+            fullPath.AppendString(requestSuffix);
+            fullPath.AppendString(relativePath);
+            fluent.Value(fullPath.GetBuffer());
         }
     };
 
@@ -136,7 +144,9 @@ void LogAccess(
                 const auto& unparsedOriginalPath = ::NYT::FromProto<TYPath>(*originalPath);
                 auto originalPathOrError = TryEscapeNonAsciiYPathLiterals(unparsedOriginalPath);
                 if (!maybeAlert(originalPathOrError, unparsedOriginalPath, "original_path")) {
-                    fluent.Item("original_path").Value(originalPathOrError.Value());
+                    fluent.Item("original_path").Do([&] (auto fluent) {
+                        doPath(fluent, originalPathOrError.Value(), /*appendTargetSuffix*/ false);
+                    });
                 }
             }
         })
@@ -153,7 +163,9 @@ void LogAccess(
                         const auto& unparsedOriginalDestinationPath = ::NYT::FromProto<TYPath>(ypathExt.original_target_path());
                         auto originalDestinationPathOrError = TryEscapeNonAsciiYPathLiterals(unparsedOriginalDestinationPath);
                         if (!maybeAlert(originalDestinationPathOrError, unparsedOriginalDestinationPath, "original_destination_path")) {
-                            fluent.Item("original_destination_path").Value(originalDestinationPathOrError.Value());
+                            fluent.Item("original_destination_path").Do([&] (auto fluent) {
+                                doPath(fluent, originalDestinationPathOrError.Value(), /*appendTargetSuffix*/ false);
+                            });
                         }
                     }
                 } else {
