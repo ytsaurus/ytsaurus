@@ -105,7 +105,7 @@ protected:
 
 TEST_F(TFrameDecoderTest, CancelingQueuedDecodeSkipsRead)
 {
-    WriteYtZstdLog(Path_, MakeText(1), /*cuts*/ {});
+    WriteYTZstdLog(Path_, MakeText(1), /*cuts*/ {});
     auto frames = WalkZstdFrames(Path_);
     ASSERT_EQ(std::ssize(frames), 1);
 
@@ -128,7 +128,7 @@ TEST_F(TFrameDecoderTest, ReadsContentSizeFromFrameHeader)
 {
     auto text = MakeText(3000);
     auto cuts = MakeEvenCuts(std::ssize(text), 40_KB);
-    WriteYtZstdLog(Path_, text, cuts);
+    WriteYTZstdLog(Path_, text, cuts);
     auto frames = WalkZstdFrames(Path_);
     ASSERT_GE(std::ssize(cuts), 2);
     ASSERT_EQ(std::ssize(frames), std::ssize(cuts) + 1);
@@ -151,7 +151,7 @@ TEST_F(TFrameDecoderTest, LeavesMatchesPastLimitToWriter)
         text += index % 3 == 2 ? "beta\n" : "alpha\n";
     }
     text += "alpha";
-    WriteYtZstdLog(Path_, text, /*cuts*/ {});
+    WriteYTZstdLog(Path_, text, /*cuts*/ {});
     auto frames = WalkZstdFrames(Path_);
     ASSERT_EQ(std::ssize(frames), 1);
     auto matcher = CreateBlockMatcher(TQuery{.IncludePatterns = {"alpha"}});
@@ -230,7 +230,7 @@ TEST_F(TFrameDecoderTest, FailsFrameWithoutContentSizeInHeader)
 TEST_F(TFrameDecoderTest, FailsSkippableFrame)
 {
     auto text = MakeText(2000);
-    WriteYtZstdLog(Path_, text, MakeEvenCuts(std::ssize(text), 40_KB));
+    WriteYTZstdLog(Path_, text, MakeEvenCuts(std::ssize(text), 40_KB));
     auto frames = WalkZstdFrames(Path_);
     ASSERT_GE(std::ssize(frames), 2);
     auto syncTagOffset = frames[0].Offset + frames[0].Size;
@@ -298,7 +298,7 @@ TEST_F(TFrameDecoderTest, DecodedFrameSearchesOnlyLineSpan)
         {.Text = allMatching, .FirstLine = 1, .ExpectedLines = {1}},
     };
     for (const auto& testCase : cases) {
-        WriteYtZstdLog(Path_, testCase.Text, /*cuts*/ {});
+        WriteYTZstdLog(Path_, testCase.Text, /*cuts*/ {});
         auto frames = WalkZstdFrames(Path_);
         ASSERT_EQ(std::ssize(frames), 1);
         auto context = MakeContext(matcher);
@@ -315,7 +315,7 @@ TEST_F(TFrameDecoderTest, DecodedFrameSearchesOnlyLineSpan)
             << testCase.Text << " lines [" << testCase.FirstLine << ", " << testCase.EndLine << ")";
     }
 
-    WriteYtZstdLog(Path_, withTail, /*cuts*/ {});
+    WriteYTZstdLog(Path_, withTail, /*cuts*/ {});
     auto context = MakeContext(matcher);
     auto whole = DecodeAndSearchFrame(context, MakeRequest(WalkZstdFrames(Path_).at(0)));
     ASSERT_TRUE(whole);

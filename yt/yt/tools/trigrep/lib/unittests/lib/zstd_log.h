@@ -11,7 +11,7 @@ namespace NYT::NTrigrep::NTesting {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void WriteYtZstdLog(const std::string& path, TStringBuf text, const std::vector<i64>& cuts);
+void WriteYTZstdLog(const std::string& path, TStringBuf text, const std::vector<i64>& cuts);
 std::vector<i64> MakeEvenCuts(i64 textSize, i64 frameSize);
 std::vector<NIO::TZstdFrame> WalkZstdFrames(const std::string& path);
 std::string MakeIncompressibleText(i64 size, int seed);

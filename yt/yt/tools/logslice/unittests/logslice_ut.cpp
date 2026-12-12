@@ -35,6 +35,8 @@
 #include <util/system/file.h>
 #include <util/system/tempfile.h>
 
+#include <array>
+
 namespace NYT::NLogSlice {
 namespace {
 
@@ -43,6 +45,12 @@ using namespace NLogging;
 using namespace NLogParser;
 
 ////////////////////////////////////////////////////////////////////////////////
+
+constexpr auto LogFormats = std::to_array<std::pair<TStringBuf, std::optional<ECompressionMethod>>>({
+    {".log"_sb, std::nullopt},
+    {".zst"_sb, ECompressionMethod::Zstd},
+    {".gz"_sb, ECompressionMethod::Gzip},
+});
 
 const TLoggingCategory* GetTestCategory()
 {
@@ -60,7 +68,7 @@ private:
     {
         if (!Failed_) {
             Failed_ = true;
-            throw std::runtime_error("Output failed");
+            THROW_ERROR_EXCEPTION("Output failed");
         }
     }
 };
@@ -823,11 +831,7 @@ TEST_F(TLogSliceTest, GetTimeRange)
     auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
     auto tolerance = TDuration::MilliSeconds(1);
 
-    for (auto [suffix, method] : std::vector<std::pair<TString, std::optional<ECompressionMethod>>>{
-        {".log", std::nullopt},
-        {".zst", ECompressionMethod::Zstd},
-        {".gz", ECompressionMethod::Gzip},
-    }) {
+    for (const auto& [suffix, method] : LogFormats) {
         TTempFile logFile(GenerateRandomFileName("log") + suffix);
         WriteLog(logFile.Name(), method, MakeEvents(base));
 
@@ -854,11 +858,7 @@ TEST_F(TLogSliceTest, GetTimeRangeBrokenLastLine)
     // block decodes to a final line whose leading timestamp is incomplete (no
     // microseconds). GetTimeRange must drop that broken line and report the
     // timestamp of the previous, complete line as "last".
-    for (auto [suffix, method] : std::vector<std::pair<TString, std::optional<ECompressionMethod>>>{
-        {".log", std::nullopt},
-        {".zst", ECompressionMethod::Zstd},
-        {".gz", ECompressionMethod::Gzip},
-    }) {
+    for (const auto& [suffix, method] : LogFormats) {
         TTempFile logFile(GenerateRandomFileName("log") + suffix);
         WriteLog(logFile.Name(), method, MakeEvents(base));
 
@@ -1327,7 +1327,9 @@ TEST_F(TLogSliceTest, SliceTruncatedFileKeepsOutputErrors)
     auto engine = CreateLogSliceEngine(zstdFile.Name());
     TFile file(zstdFile.Name(), OpenExisting | RdOnly);
     TOutputFailingOnce output;
-    EXPECT_THROW(engine->Slice(file, TInstant::Zero(), TInstant::Max(), /*seekMargin*/ TDuration::Zero(), output), std::runtime_error);
+    EXPECT_THROW_WITH_SUBSTRING(
+        engine->Slice(file, TInstant::Zero(), TInstant::Max(), /*seekMargin*/ TDuration::Zero(), output),
+        "Output failed");
 }
 
 TEST_F(TLogSliceTest, SliceCutsLongLines)
@@ -1353,11 +1355,7 @@ TEST_F(TLogSliceTest, DecodeOfFoundRangeHoldsSlicedLines)
     auto base = ParseQueryTime("2021-06-07T08:09:10.000000Z");
     auto from = base + TDuration::MilliSeconds(2500);
     auto to = base + TDuration::MilliSeconds(6500);
-    for (const auto& [suffix, method] : std::vector<std::pair<std::string, std::optional<ECompressionMethod>>>{
-        {".log", std::nullopt},
-        {".zst", ECompressionMethod::Zstd},
-        {".gz", ECompressionMethod::Gzip},
-    }) {
+    for (const auto& [suffix, method] : LogFormats) {
         TTempFile logFile(GenerateRandomFileName("log") + suffix);
         WriteLog(logFile.Name(), method, MakeEvents(base));
 

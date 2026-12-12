@@ -328,7 +328,7 @@ TEST_F(TSearchTest, SearchesMultipleFramesWithLibzstdOnly)
 TEST_F(TSearchTest, ReportsZstdReadCallbackFailures)
 {
     auto path = GetPath("input.log.zst");
-    WriteYtZstdLog(path, "match\n", /*cuts*/ {});
+    WriteYTZstdLog(path, "match\n", /*cuts*/ {});
 
     auto pool = NConcurrency::CreateThreadPool(/*threadCount*/ 1, "Decode");
     const auto callerThread = TThread::CurrentThreadId();

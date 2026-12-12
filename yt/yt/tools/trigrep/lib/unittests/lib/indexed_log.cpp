@@ -128,7 +128,7 @@ void WriteIndexedLog(
     const std::vector<i64>& cuts,
     const TBuildIndexOptions& options)
 {
-    WriteYtZstdLog(path, text, cuts);
+    WriteYTZstdLog(path, text, cuts);
     auto reader = NIO::CreateSequentialZstdReader(path);
     TFileOutput output((path + DefaultIndexExtension).c_str());
     TNullIndexBuilderCallbacks callbacks;
