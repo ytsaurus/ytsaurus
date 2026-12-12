@@ -642,6 +642,14 @@ class TestSchedulerVanillaCommands(YTEnvSetup):
 
         op.track()
 
+    @authors("yuryalekseev")
+    def test_empty_environment_variable_name(self):
+        run_test_vanilla(
+            'test "$MARKER" = ok',
+            task_patch={"environment": {"": "", "MARKER": "ok"}},
+            track=True,
+        )
+
     @authors("gritukan")
     def test_yt_job_cookie_in_env(self):
         create("table", "//tmp/stderr")
