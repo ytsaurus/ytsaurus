@@ -14,3 +14,5 @@ TEST_SRCS(
 SIZE(SMALL)
 
 END()
+
+RECURSE(yql_sync_v2)

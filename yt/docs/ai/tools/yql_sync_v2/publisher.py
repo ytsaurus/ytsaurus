@@ -1,0 +1,211 @@
+"""Создание одного импортного PR из чистой одноразовой копии робота."""
+
+import json
+import re
+import tempfile
+from pathlib import Path
+
+from .discover import CHECKPOINT
+from .conflicts import exact_repair, reviewed_paths
+from .repository import IMPORT_BRANCH, editable, is_import, metadata
+
+
+def proof_files(evidence):
+    return {path for ev in evidence for path in (ev["path"], ev.get("included_by")) if path}
+
+
+def stage_files(repo, files):
+    selected = {f["path"] for f in files}
+    for f in files:
+        p = repo.path / f["path"]
+        if p.resolve() != p or (p.read_bytes().decode() if p.exists() else None) != f["before"]:
+            raise ValueError(f"Содержимое или тип файла изменились: {p}")
+        if f["after"] is None:
+            repo.arc("rm", f["path"])
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(f["after"].encode())
+            repo.arc("add", f["path"])
+    if set(repo.arc("diff", "--cached", "--name-only").decode().splitlines()) != selected:
+        raise ValueError("Состав коммита расходится с проверенным патчем")
+
+
+def publish_pr(repo, batch, prepared, decisions):
+    if prepared["status"] != "ready" or not batch["contiguous"] or not batch["open_import_prs_checked"]:
+        raise ValueError("Для публикации нужен проверенный непрерывный интервал")
+    title = prepared["title"]
+    patch_hash = prepared["patch_sha256"]
+    source = batch["items"][-1]["commit"]
+    branch = IMPORT_BRANCH + source
+
+    def existing():
+        records = [
+            r for r in repo.imports("all") if metadata(r["description"], "YQL_DOC_SYNC_SOURCE_REVISION") == source
+        ]
+        if not records:
+            return None
+        if len(records) != 1 or metadata(records[0]["description"], "YQL_DOC_SYNC_PATCH") != patch_hash:
+            raise ValueError("Обнаружен конкурирующий результат публикации")
+        if records[0]["status"] in ("discarded", "closed"):
+            raise ValueError("Импортный PR был закрыт, требуется решение человека")
+        return {"status": "existing", "url": records[0]["url"]}
+
+    def fresh():
+        repo.arc("fetch", "trunk")
+        trunk = repo.arc("rev-parse", "arcadia/trunk").decode().strip()
+        if repo.stack(trunk) != (batch["merged_checkpoint"], batch["stack"]):
+            raise ValueError("Курсор или родитель изменились перед публикацией")
+        # Даже при неизменном курсоре локальная правка YT или новый upstream коммит продукта
+        # способны сделать старую проверку неприменимой.
+        for f in prepared["files"]:
+            p = f["path"]
+            if repo.optional(trunk, p) != repo.optional(batch["snapshot"], p):
+                raise ValueError(f"В trunk изменился целевой файл {p}")
+        proof_paths = proof_files(e for row in decisions for a in ("public", "internal") for e in row[a]["evidence"])
+        proof_paths.update(proof_files(prepared.get("review_evidence", [])))
+        for p in proof_paths:
+            if repo.read(trunk, p) != repo.read(batch["snapshot"], p):
+                raise ValueError(f"Изменилась доказательная база {p}")
+
+    duplicate = existing()
+    if duplicate:
+        return duplicate
+    fresh()
+    base = batch["target_revision"]
+    if repo.arc("status", "--short").strip():
+        raise ValueError("Копия издателя должна быть чистой")
+    files = prepared["files"]
+    selected = {f["path"] for f in files}
+    if CHECKPOINT not in selected or any(p != CHECKPOINT and not editable(p) for p in selected):
+        raise ValueError("Пути публикации вышли за область импорта")
+    repo.arc("checkout", base)
+    if repo.arc("rev-parse", "HEAD").decode().strip() != base:
+        raise ValueError("Не удалось закрепить базу издателя")
+    repo.arc("checkout", "-b", branch)
+    stage_files(repo, files)
+    with tempfile.TemporaryDirectory() as tmp:
+        message = Path(tmp) / "pr.md"
+        fields = "\n".join([f"YQL_DOC_SYNC_PATCH: {patch_hash}", *prepared["metadata"]])
+        message.write_text(f"{title}\n\n{prepared['description']}\n\n<!--\n{fields}\n-->\n")
+        repo.arc("commit", "--no-edit", "-F", str(message), "--", *sorted(selected))
+        if repo.arc("rev-parse", "HEAD~1").decode().strip() != base:
+            raise ValueError("Неожиданный родитель коммита")
+        for f in files:
+            if repo.optional("HEAD", f["path"]) != f["after"]:
+                raise ValueError("Результат коммита отличается от проверенного текста")
+        fresh()
+        full = repo.arc("diff", "--name-only", "--base", "arcadia/trunk", "HEAD").decode().splitlines()
+        if any(p != CHECKPOINT and not editable(p) for p in full):
+            raise ValueError("В полном diff ветки есть изменения вне документации YQL")
+        duplicate = existing()
+        if duplicate:
+            return duplicate
+        result = repo.arc(
+            "pr",
+            "create",
+            "--push",
+            "users/robot-infradocs-exp/" + branch,
+            "--publish",
+            "--code-review",
+            "--no-edit",
+            "--no-commits",
+            "--to",
+            "trunk",
+            "-F",
+            str(message),
+        ).decode()
+    match = re.search(r"https://a\.yandex-team\.ru/review/\d+", result)
+    if not match:
+        duplicate = existing()
+        if duplicate:
+            return duplicate
+        raise ValueError("Команда создания PR завершилась без подтверждённого URL")
+    return {"status": "created", "url": match.group()}
+
+
+def publish_repair(repo, state):
+    from .agent import digest
+
+    batch, prepared = state["batch"], state["proposal"]
+    node = batch["repair"]
+    files = prepared["files"]
+    paths = {f["path"] for f in files}
+    reviewed = {r["path"] for r in state["verification"]["items"] if r["verdict"] == "accept"}
+    if (
+        batch["historical"]
+        or prepared.get("publication_blockers")
+        or prepared["status"] != "repair_ready"
+        or node != batch["stack"][-1]
+        or not paths
+        or reviewed != set(batch["parent_conflicts"])
+        or paths != reviewed_paths(state["verification"]["items"])
+        or digest(files) != state["verification"]["files_hash"]
+        or not all(editable(p) for p in paths)
+    ):
+        raise ValueError("Нет проверенного исправления точной версии импортного PR")
+
+    def record():
+        pr = json.loads(repo.arc("pr", "status", "--json", str(node["id"])))
+        branch = pr.get("from_branch", "")
+        if (
+            pr.get("id") != node["id"]
+            or pr.get("author") != "robot-infradocs-exp"
+            or pr.get("to_branch") != "trunk"
+            or not is_import(pr)
+            or not re.fullmatch(r"users/robot-infradocs-exp/[A-Za-z0-9_][A-Za-z0-9_./-]*", branch)
+            or ".." in branch
+            or pr.get("status") != "open"
+        ):
+            raise ValueError("Публикация требует открытого импортного PR робота в trunk")
+        return pr
+
+    pr = record()
+    if pr["from_id"] != node["head"]:
+        if exact_repair(repo, node, pr["from_id"], files):
+            return {"status": "existing", "url": pr["url"]}
+        raise ValueError("Во время исправления обновилась версия импортного PR")
+
+    def fresh():
+        repo.arc("fetch", "trunk")
+        trunk = repo.arc("rev-parse", "arcadia/trunk").decode().strip()
+        if repo.stack(trunk) != (batch["merged_checkpoint"], batch["stack"]):
+            raise ValueError("Изменился стек импортных PR")
+        decisions = state["verification"].get("revised_decisions", state["decisions"])
+        evidence = proof_files(ev for d in decisions for ev in d.get("evidence", []))
+        evidence.update(
+            proof_files(
+                ev
+                for row in state["verification"]["items"]
+                for check in row.get("local_review", [])
+                for ev in check.get("evidence", [])
+            )
+        )
+        for path in paths | evidence:
+            if repo.optional(trunk, path) != repo.optional(batch["snapshot"], path):
+                raise ValueError(f"Изменилась страница или доказательство {path}")
+        current = record()
+        if current["from_id"] != node["head"] or current["from_branch"] != pr["from_branch"]:
+            raise ValueError("Изменилась версия импортного PR")
+
+    fresh()
+    if repo.arc("status", "--short").strip():
+        raise ValueError("Копия издателя должна быть чистой")
+    branch = "yql-repair-" + node["head"]
+    repo.arc("checkout", "-b", branch, node["head"])
+    if repo.arc("rev-parse", "HEAD").decode().strip() != node["head"]:
+        raise ValueError("Не удалось закрепить исходную версию PR")
+    stage_files(repo, files)
+    repo.arc("commit", "-m", prepared["title"], "--", *sorted(paths))
+    commit = repo.arc("rev-parse", "HEAD").decode().strip()
+    if not exact_repair(repo, node, commit, files):
+        raise ValueError("Коммит не соответствует проверенным правкам")
+    if any(
+        p != CHECKPOINT and not editable(p)
+        for p in repo.arc("diff", "--name-only", "--base", "arcadia/trunk", commit).decode().splitlines()
+    ):
+        raise ValueError("В полном изменении ветки есть файлы вне документации YQL")
+    fresh()
+    repo.arc("push", "--wait", "--publish", branch + ":" + pr["from_branch"])
+    if record()["from_id"] != commit:
+        raise ValueError("Arcanum не подтвердил новую версию импортного PR")
+    return {"status": "updated", "url": pr["url"], "commit": commit}

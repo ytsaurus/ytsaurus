@@ -1,0 +1,248 @@
+"""Один job CI. Передаёт следующему этапу только JSON с данными, без исполняемых файлов."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from .agent import Eliza, Offline, write_json
+from .pipeline import STAGES, run_stage
+from .publisher import publish_pr, publish_repair
+from .repository import Repository
+
+
+def build_candidate(repo, state, work):
+    """Только одноразовый checkout задания verify. Сборка не получает токен модели."""
+    from .agent import digest
+    from .publisher import stage_files
+    from .repository import INTERNAL, editable
+
+    batch, review = state["batch"], state["verification"]
+    files = review.get("revised_files", state["draft"]["files"])
+    if not files or review.get("questions"):
+        return None
+    if batch.get("repair") and any(r["verdict"] != "accept" for r in review["items"]):
+        return None
+    if not all(editable(f["path"]) for f in files):
+        raise ValueError("Недопустимый путь сборки")
+    if os.environ.get("SYNC_BUILD_DOCS") != "yes" or os.environ.get("SYNC_STAGE") != "verify":
+        raise ValueError("Сборка требует отдельной копии CI для verify")
+    if repo.arc("status", "--short").strip():
+        raise ValueError("Для сборки нужна чистая копия")
+    base = batch["target_revision"]
+    repo.arc("checkout", base)
+    if repo.arc("rev-parse", "HEAD").decode().strip() != base:
+        raise ValueError("Не удалось закрепить базу сборки")
+    stage_files(repo, files)
+    target = "yt/docs/yandex-specific" if all(f["path"].startswith(INTERNAL + "/") for f in files) else "yt/docs"
+    env = {k: v for k, v in os.environ.items() if k not in ("ELIZA_TOKEN", "YT_TOKEN", "QT_TOKEN")}
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.run(
+            [str(repo.path / "ya"), "make", target, "-o", str(work / "docs")],
+            cwd=repo.path,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            timeout=2400,
+        )
+        if proc.returncode:
+            log.seek(0)
+            lines = [
+                line.decode(errors="replace").strip()
+                for line in log
+                if b"error" in line.lower() or b"fail" in line.lower()
+            ]
+            raise ValueError(f"Ошибка сборки {target} ({proc.returncode}): " + " ".join(lines[:3])[:1100])
+    return {"base": base, "target": target, "files_hash": digest(files)}
+
+
+def require_built(state):
+    from .agent import digest
+    from .discover import CHECKPOINT
+
+    files = [f for f in state["proposal"]["files"] if f["path"] != CHECKPOINT]
+    if not files:
+        return
+    receipt = state["verification"].get("build") or {}
+    if receipt.get("base") != state["batch"]["target_revision"] or receipt.get("files_hash") != digest(files):
+        raise ValueError("Нет успешной сборки точной версии документов")
+
+
+def run_job(
+    stage, profile, repo, backend, revision, previous, work, limit=3, source_pr=None, publish=False, replay=None
+):
+    idx = STAGES.index(stage)
+    if replay and (profile != "shadow" or publish):
+        raise ValueError("Историческая проверка доступна только в теневом режиме")
+    if idx and (
+        previous.get("status") == "failed"
+        or previous.get("stage") != STAGES[idx - 1]
+        or previous.get("profile") != profile
+        or previous.get("revision") != revision
+    ):
+        raise ValueError("Ресурс не соответствует предыдущему кубику, профилю или снимку")
+    config = {"limit": limit, "source_pr": source_pr, "backend": backend.model}
+    if replay:
+        config["replay"] = list(replay)
+    if idx and previous["config"] != config:
+        raise ValueError("Конфигурация пакета изменилась")
+    state = run_stage(stage, previous.get("state", {}), repo, backend, work, revision, limit, source_pr, replay)
+    if profile == "live" and source_pr and state["batch"].get("repair"):
+        raise ValueError("Сначала разберите конфликт открытого импорта запуском без source_pr")
+    if profile in ("live", "shadow") and stage == "verify":
+        state["verification"]["build"] = build_candidate(repo, state, work)
+    if profile == "live" and stage == "analyze":
+        from .discussion import replies
+
+        state["batch"]["replies"] = replies(state)
+    if publish:
+        if stage != "publish" or profile != "live" or not isinstance(backend, Eliza):
+            raise ValueError("Публикация доступна только в отдельном последнем задании live")
+        if state["proposal"].get("questions") and (not source_pr or state["batch"]["contiguous"]):
+            from .discussion import publish_questions
+
+            state["comment_ids"] = publish_questions(state, repo)
+        if state["proposal"]["status"] == "ready":
+            require_built(state)
+            state["publication"] = publish_pr(repo, state["batch"], state["proposal"], state["decisions"])
+        elif state["proposal"]["status"] == "repair_ready":
+            require_built(state)
+            state["publication"] = publish_repair(repo, state)
+    history = list(previous.get("attempts", []))
+    history.extend(json.loads(f.read_bytes()) for f in sorted((work / "attempts").glob("*.json")))
+    return {
+        "stage": stage,
+        "profile": profile,
+        "revision": revision,
+        "config": config,
+        "state": state,
+        "attempts": history,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=STAGES)
+    args = parser.parse_args()
+    stage = args.stage
+    dest = Path(os.environ["TASKLET_RESULT_PATH"])
+    dest.mkdir(parents=True, exist_ok=True)
+    profile = os.environ.get("SYNC_PROFILE", "example")
+    started = time.time()
+    event = {"stage": stage, "profile": profile, "status": "failed", "started_at": started}
+    attempts = []
+    cached = {}
+    rejected = []
+    try:
+        if profile not in ("example", "offline", "shadow", "live"):
+            raise ValueError("Неизвестный профиль")
+        if profile == "live" and os.environ.get("SYNC_ALLOW_PUBLISH") != "yes":
+            raise ValueError("Это тестовое действие CI, издатель отключён")
+        if profile == "live" and any(
+            os.environ.get(k) for k in ("SYNC_REVISION", "SYNC_REPLAY_PR", "SYNC_REPLAY_HEAD")
+        ):
+            raise ValueError("В рабочем режиме доступен только непрерывный интервал trunk")
+        previous_path = os.environ.get("SYNC_INPUT")
+        previous = json.loads(Path(previous_path).read_bytes()) if previous_path else {}
+        if profile == "example":
+            from .example import ExampleRepository, ExampleAgent, SNAP
+
+            repo, backend, revision = ExampleRepository(), ExampleAgent(), SNAP
+        else:
+            repo = Repository(os.environ["ARCADIA_PATH"])
+            revision = (
+                previous.get("revision")
+                or os.environ.get("SYNC_REVISION")
+                or repo.arc("rev-parse", "arcadia/trunk").decode().strip()
+            )
+            backend = Offline() if profile == "offline" else Eliza(repo)
+        source_pr = int(os.environ["SYNC_PR"]) if os.environ.get("SYNC_PR") else None
+        replay = None
+        if os.environ.get("SYNC_REPLAY_PR") or os.environ.get("SYNC_REPLAY_HEAD"):
+            replay = (int(os.environ["SYNC_REPLAY_PR"]), os.environ["SYNC_REPLAY_HEAD"])
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            try:
+                result = run_job(
+                    stage,
+                    profile,
+                    repo,
+                    backend,
+                    revision,
+                    previous,
+                    work,
+                    int(os.environ.get("SYNC_LIMIT", "3")),
+                    source_pr,
+                    publish=(profile == "live" and stage == "publish"),
+                    replay=replay,
+                )
+            finally:
+                attempts = [json.loads(p.read_bytes()) for p in (work / "attempts").glob("*.json")]
+                cached = {p.stem: json.loads(p.read_bytes()) for p in (work / "answers").glob("*.json")}
+                rejected = [json.loads(p.read_bytes()) for p in (work / "rejected").glob("*.json")]
+                write_json(dest / "attempts.json", attempts)
+        if stage == "publish":
+            prop = result["state"]["proposal"]
+            (dest / "proposal.diff").write_text(prop["patch"])
+            labels = {
+                "needs_review": "Вопросы по применимости к YT",
+                "ready": "Пакет готов к ревью",
+                "repair_ready": "Проверено исправление конфликтов импортного PR",
+                "repair_replay": "Историческая проверка разрешения конфликтов",
+                "repair_published": "Проверенное исправление уже находится в импортном PR",
+                "repair_needs_review": "Для части конфликтов требуется решение",
+                "research_only": "Точечный разбор исходного PR вне очереди",
+                "blocked_parent": "Публикацию блокируют конфликты в открытом импортном PR в YT",
+                "empty": "Новых изменений документации YQL нет",
+            }
+            preview = "# " + labels[prop["status"]] + "\n\n" + prop.get("report", prop["description"])
+            published = result["state"].get("publication") or {}
+            if published.get("url"):
+                preview = f"[Открыть импортный PR]({published['url']})\n\n" + preview
+            if prop.get("questions") and prop["status"] == "ready":
+                preview += "\n## Вопросы по следующему интервалу\n" + "\n\n".join(q["text"] for q in prop["questions"])
+            if prop["patch"]:
+                preview += "\n## Предложенные правки\n\n```diff\n" + prop["patch"] + "\n```\n"
+            (dest / "proposal.md").write_text(preview)
+            event["outcome"] = prop["status"]
+            event["publication"] = result["state"].get("publication")
+            event["questions"] = len(prop.get("questions", []))
+            event["comment_ids"] = result["state"].get("comment_ids", [])
+            event["build"] = result["state"]["verification"].get("build")
+            event["corrections"] = len(result["state"]["verification"].get("history", []))
+        event["status"] = "passed"
+    except Exception as error:
+        event["error"] = str(error)[:1500]
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            event["error"] += " " + error.stderr.decode(errors="replace")[-400:]
+    event["duration_seconds"] = round(time.time() - started, 3)
+    if event["status"] == "passed":
+        result["status"] = "passed"
+        result["stages"] = [*previous.get("stages", []), event]
+        write_json(dest / "result.json", result)
+    else:
+        write_json(
+            dest / "result.json",
+            {
+                "status": "failed",
+                "event": event,
+                "attempts": attempts,
+                "completed_answers": cached,
+                "rejected": rejected,
+            },
+        )
+    write_json(dest / "status.json", event)
+    print(json.dumps(event, ensure_ascii=False), flush=True)
+    return 0 if event["status"] == "passed" else 1
+
+
+def entrypoint():
+    sys.exit(main())
+
+
+if __name__ == "__main__":
+    entrypoint()

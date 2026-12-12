@@ -1,0 +1,232 @@
+# Включается из yt/docs/a.yaml. Входы и выходы кубиков — данные JSON.
+any:
+  job: &job
+    task: common/misc/run_command/v2
+    version: stable
+    kill-timeout: 90m
+    runtime:
+      tasklet:
+        account_name: /root/sandbox/generic/linux
+        requirements:
+          container:
+            cpu_limit: 2000
+            ram_limit: 8GB
+            workdir: {type: ssd, space: 20GB}
+          sidecars: {arc: true}
+  arc: &arc
+    enabled: true
+    revision_hash: ${context.target_revision.hash}
+    arc_secret: {label: reader}
+  reader: &reader
+    spec: {id: "${context.secret_uid}", key: ARC_ACCESS_TOKEN}
+  model: &model
+    spec: {id: "${context.secret_uid}", key: eliza_token}
+  parameters: &parameters
+    SYNC_PROFILE: live
+    SYNC_LIMIT: ${to_string(not_null(flow-vars.batch_size, `3`))}
+    SYNC_PR: ${to_string(not_null(flow-vars.source_pr, ''))}
+    SYNC_ALLOW_PUBLISH: "yes"
+  arc-token: &arc-token
+    secret: {label: reader}
+  model-token: &model-token
+    secret: {label: model}
+  input-resource: &input-resource
+    sandbox:
+      resource: {label: input}
+  run: &run
+    cwd: {arcadia: {}}
+    interpreter: {path: /bin/bash, args: [-lc]}
+    cmd_line: |
+      set -euo pipefail
+      module=yt/docs/ai/tools/yql_sync_v2/runner
+      build_dir=$(mktemp -d)
+      "$ARCADIA_PATH/ya" make -r -o "$build_dir" "$ARCADIA_PATH/$module"
+      "$build_dir/$module/yql-docs-sync-v2" "$SYNC_STAGE"
+  result: &result
+    files: &result-files
+      data: {path: result.json, optional: true, process_on_error: true}
+      status: {path: status.json, process_on_error: true}
+      attempts: {path: attempts.json, optional: true, process_on_error: true}
+    sandbox:
+      resources: &result-resources
+        data:
+          spec: {type: OTHER_RESOURCE, description: 'YQL docs v2: stage data'}
+          file: {label: data}
+          options: {pack_type: raw}
+    output: &result-output
+      files:
+        status: {label: status, strip_lines: true}
+      ci:
+        sandbox:
+          resources:
+            data: {label: data}
+
+ci:
+  flows:
+    yql-docs-sync-v2:
+      title: Синхронизация документации YQL over YT
+      jobs:
+        discover:
+          <<: *job
+          title: Найти интервал и проверить стек PR
+          input:
+            config:
+              prepare:
+                arc: *arc
+                secrets:
+                  reader: *reader
+                environment:
+                  values:
+                    <<: *parameters
+                    SYNC_STAGE: discover
+                  sources:
+                    ARC_TOKEN: *arc-token
+              run: *run
+              result: *result
+        analyze:
+          <<: *job
+          title: Разобрать изменения по исходным PR
+          needs: discover
+          input:
+            config:
+              prepare:
+                arc: *arc
+                secrets:
+                  reader: *reader
+                  model: *model
+                sandbox:
+                  resources:
+                    input:
+                      filter:
+                        id: ${tasks.discover.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
+                environment:
+                  values:
+                    <<: *parameters
+                    SYNC_STAGE: analyze
+                  sources:
+                    ARC_TOKEN: *arc-token
+                    SYNC_INPUT: *input-resource
+                    ELIZA_TOKEN: *model-token
+              run: *run
+              result: *result
+        research:
+          <<: *job
+          title: Проверить применимость к YQL over YT по коду и тестам
+          needs: analyze
+          input:
+            config:
+              prepare:
+                arc: *arc
+                secrets:
+                  reader: *reader
+                  model: *model
+                sandbox:
+                  resources:
+                    input:
+                      filter:
+                        id: ${tasks.analyze.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
+                environment:
+                  values:
+                    <<: *parameters
+                    SYNC_STAGE: research
+                  sources:
+                    ARC_TOKEN: *arc-token
+                    SYNC_INPUT: *input-resource
+                    ELIZA_TOKEN: *model-token
+              run: *run
+              result: *result
+        edit:
+          <<: *job
+          title: Подготовить целевые страницы YT
+          needs: research
+          input:
+            config:
+              prepare:
+                arc: *arc
+                secrets:
+                  reader: *reader
+                  model: *model
+                sandbox:
+                  resources:
+                    input:
+                      filter:
+                        id: ${tasks.research.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
+                environment:
+                  values:
+                    <<: *parameters
+                    SYNC_STAGE: edit
+                  sources:
+                    ARC_TOKEN: *arc-token
+                    SYNC_INPUT: *input-resource
+                    ELIZA_TOKEN: *model-token
+              run: *run
+              result: *result
+        verify:
+          <<: *job
+          title: Независимо проверить текст и патч
+          needs: edit
+          input:
+            config:
+              prepare:
+                arc: *arc
+                secrets:
+                  reader: *reader
+                  model: *model
+                sandbox:
+                  resources:
+                    input:
+                      filter:
+                        id: ${tasks.edit.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
+                environment:
+                  values:
+                    <<: *parameters
+                    SYNC_STAGE: verify
+                    SYNC_BUILD_DOCS: "yes"
+                  sources:
+                    ARC_TOKEN: *arc-token
+                    SYNC_INPUT: *input-resource
+                    ELIZA_TOKEN: *model-token
+              run: *run
+              result: *result
+        publish:
+          <<: *job
+          title: Открыть импортный PR на ревью и сохранить отчёт
+          needs: verify
+          input:
+            config:
+              prepare:
+                arc: *arc
+                secrets:
+                  reader: *reader
+                sandbox:
+                  resources:
+                    input:
+                      filter:
+                        id: ${tasks.verify.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
+                environment:
+                  values:
+                    <<: *parameters
+                    SYNC_STAGE: publish
+                  sources:
+                    ARC_TOKEN: *arc-token
+                    SYNC_INPUT: *input-resource
+              run: *run
+              result:
+                <<: *result
+                files:
+                  <<: *result-files
+                  preview: {path: proposal.md, optional: true}
+                sandbox:
+                  resources:
+                    <<: *result-resources
+                    preview:
+                      spec: {type: OTHER_RESOURCE, description: 'YQL docs v2: proposal.md'}
+                      file: {label: preview}
+                      options: {pack_type: raw}
+                output:
+                  <<: *result-output
+                  ci:
+                    sandbox:
+                      resources:
+                        data: {label: data}
+                        preview: {label: preview}
