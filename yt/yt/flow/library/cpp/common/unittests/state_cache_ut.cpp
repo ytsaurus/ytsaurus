@@ -773,6 +773,10 @@ TEST_F(TJobCacheMetricsTest, ExpiringWrapperPreservesTrackingAndCookie)
         auto spec = New<TDynamicExpiringJobNamedStateCacheSpec>();
         spec->Ttl = TDuration::Hours(1);
         auto expiringCache = New<TExpiringJobNamedStateCache>(NamedCache_, spec);
+        EXPECT_TRUE(expiringCache->IsEnabled());
+        expiringCache->Reconfigure(New<TDynamicExpiringJobNamedStateCacheSpec>());
+        EXPECT_FALSE(expiringCache->IsEnabled());
+        expiringCache->Reconfigure(spec);
         auto cookie = TInstant::Now() + spec->Ttl;
         auto value = New<TFixedWeightValue>(17);
         expiringCache->Insert(Key_, value, cookie);

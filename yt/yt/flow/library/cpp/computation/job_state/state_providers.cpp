@@ -498,7 +498,7 @@ TFuture<void> TJobJoinedStateKeyProvider::Init()
 
 void TJobJoinedStateKeyProvider::Reset()
 {
-    if (StateCache_) {
+    if (StateCache_ && !RemoteStates_.empty() && StateCache_->IsEnabled()) {
         for (const auto& [key, remoteState] : RemoteStates_) {
             auto state = GetOrDefault(States_, key);
             std::optional<TExpiringJobNamedStateCache::TCookie> cookie;
