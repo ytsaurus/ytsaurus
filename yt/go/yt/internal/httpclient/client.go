@@ -62,41 +62,40 @@ type httpClient struct {
 
 	proxySet *internal.ProxySet
 
-	bodyCodecOnce sync.Once
-	bodyCodec     blockcodecs.Codec
-	bodyCodecErr  error
+	pooledCodecs sync.Map // zstd level -> blockcodecs.Codec
 }
 
-// requestBodyCodec returns the block codec of request bodies. With ReuseCompressionEncoders, zstd uses a pooled
-// codec owned by the client, so its encoders are reused instead of built for every block.
+var zstdLevels = map[yt.ClientCompressionCodec]int{
+	yt.ClientCodecZSTDFastest:           1,
+	yt.ClientCodecZSTDDefault:           3,
+	yt.ClientCodecZSTDBetterCompression: 7,
+}
+
+// requestBodyCodec returns the block codec of request bodies for the current CompressionCodec, the same value that
+// the Content-Encoding header comes from. With ReuseCompressionEncoders, zstd uses a pooled codec per level owned
+// by the client, so its encoders are reused instead of built for every block.
 func (c *httpClient) requestBodyCodec() (blockcodecs.Codec, error) {
-	c.bodyCodecOnce.Do(func() {
-		cc := c.config.GetClientCompressionCodec()
-		block, ok := cc.BlockCodec()
-		if !ok {
-			c.bodyCodecErr = fmt.Errorf("unsupported compression codec %d", cc)
-			return
+	cc := c.config.GetClientCompressionCodec()
+	block, ok := cc.BlockCodec()
+	if !ok {
+		return nil, fmt.Errorf("unsupported compression codec %d", cc)
+	}
+	if level, ok := zstdLevels[cc]; ok && c.config.ReuseCompressionEncoders {
+		if codec, ok := c.pooledCodecs.Load(level); ok {
+			return codec.(blockcodecs.Codec), nil
 		}
-		switch {
-		case !c.config.ReuseCompressionEncoders:
-			c.bodyCodec = blockcodecs.FindCodecByName(block)
-			if c.bodyCodec == nil {
-				c.bodyCodecErr = fmt.Errorf("unsupported compression codec %q", block)
-			}
-		case cc == yt.ClientCodecZSTDFastest:
-			c.bodyCodec, c.bodyCodecErr = blockzstd.NewPooledCodec(1)
-		case cc == yt.ClientCodecZSTDDefault:
-			c.bodyCodec, c.bodyCodecErr = blockzstd.NewPooledCodec(3)
-		case cc == yt.ClientCodecZSTDBetterCompression:
-			c.bodyCodec, c.bodyCodecErr = blockzstd.NewPooledCodec(7)
-		default:
-			c.bodyCodec = blockcodecs.FindCodecByName(block)
-			if c.bodyCodec == nil {
-				c.bodyCodecErr = fmt.Errorf("unsupported compression codec %q", block)
-			}
+		codec, err := blockzstd.NewPooledCodec(level)
+		if err != nil {
+			return nil, err
 		}
-	})
-	return c.bodyCodec, c.bodyCodecErr
+		actual, _ := c.pooledCodecs.LoadOrStore(level, codec)
+		return actual.(blockcodecs.Codec), nil
+	}
+	codec := blockcodecs.FindCodecByName(block)
+	if codec == nil {
+		return nil, fmt.Errorf("unsupported compression codec %q", block)
+	}
+	return codec, nil
 }
 
 func getTVMOnlyPort(config *yt.Config) int {
@@ -865,6 +864,10 @@ func NewHTTPClient(c *yt.Config) (yt.Client, error) {
 	clusterURL, err := c.GetClusterURL()
 	if err != nil {
 		return nil, err
+	}
+	if c.CompressionBlockSize > yt.MaxCompressionBlockSize {
+		return nil, fmt.Errorf("compression block size %d is bigger than %d, the limit of the HTTP proxy",
+			c.CompressionBlockSize, yt.MaxCompressionBlockSize)
 	}
 
 	client.log = c.GetLogger()

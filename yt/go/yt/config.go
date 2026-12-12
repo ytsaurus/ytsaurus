@@ -219,15 +219,21 @@ type Config struct {
 	CompressionCodec ClientCompressionCodec
 
 	// CompressionBlockSize is the size of the blocks that the HTTP client compresses request bodies in, for the block
-	// codecs (snappy, zstd, brotli). Every block is compressed on its own, so bigger blocks compress better: zstd_1
-	// gets about twice the ratio with 1 MiB blocks than with the default 32 KiB on table rows.
+	// codecs (snappy, zstd, brotli). Every block is compressed on its own, so bigger blocks compress better: on log
+	// rows, zstd_1 gets about twice the ratio with 1 MiB blocks than with 32 KiB. Blocks bigger than the zstd window
+	// (4 MiB for zstd_1, 8 MiB for zstd_3 and zstd_7) do not improve the ratio.
 	//
-	// Zero means 32 KiB. Applies to the HTTP client only.
+	// Every write request allocates a buffer of this size, so a big value makes small writes more expensive. Set it
+	// on clients that write big bodies.
+	//
+	// Zero means 32 KiB. The maximum is MaxCompressionBlockSize, the decompressed block limit of the HTTP proxy;
+	// the client refuses a bigger value. Applies to the HTTP client only.
 	CompressionBlockSize int
 
 	// ReuseCompressionEncoders makes the HTTP client keep zstd encoders for request bodies in a pool
-	// (blockzstd.NewPooledCodec) instead of building a new one for every block. It compresses about twice as
-	// fast, and the client keeps warm encoder workspaces in memory. Applies to the zstd codecs only.
+	// (blockzstd.NewPooledCodec) instead of building a new one for every block. The client keeps warm encoder
+	// workspaces in memory. The pool takes an encoder back only while the compressed blocks of the request stay
+	// within 1 MiB, so it helps with blocks of 1-2 MiB and not with much bigger ones. Applies to the zstd codecs only.
 	ReuseCompressionEncoders bool
 
 	// IPVersion restricts the address family used for outbound connections.
@@ -444,8 +450,12 @@ func (c *Config) GetTxPingPeriod() time.Duration {
 	return c.TxPingPeriod
 }
 
-// DefaultCompressionBlockSize is the request body block size when CompressionBlockSize is not set.
-const DefaultCompressionBlockSize = 32 << 10
+const (
+	// DefaultCompressionBlockSize is the request body block size when CompressionBlockSize is not set.
+	DefaultCompressionBlockSize = 32 << 10
+	// MaxCompressionBlockSize is the biggest decompressed block that the HTTP proxy accepts.
+	MaxCompressionBlockSize = 128 << 20
+)
 
 func (c *Config) GetCompressionBlockSize() int {
 	if c.CompressionBlockSize <= 0 {

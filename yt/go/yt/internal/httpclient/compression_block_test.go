@@ -19,38 +19,44 @@ import (
 	"go.ytsaurus.tech/yt/go/yt"
 )
 
-type recordedBody struct {
+type compressionTestRequest struct {
 	encoding string
-	raw      []byte
+	body     []byte
 }
 
-func newRecordingServer(t *testing.T) (*httptest.Server, func() []recordedBody) {
+func newCompressionTestServer(t *testing.T) (*httptest.Server, func() []compressionTestRequest) {
 	t.Helper()
 	var mu sync.Mutex
-	var bodies []recordedBody
+	var requests []compressionTestRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
 		mu.Lock()
-		bodies = append(bodies, recordedBody{encoding: r.Header.Get("Content-Encoding"), raw: raw})
+		requests = append(requests, compressionTestRequest{encoding: r.Header.Get("Content-Encoding"), body: body})
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(srv.Close)
-	return srv, func() []recordedBody {
+	return srv, func() []compressionTestRequest {
 		mu.Lock()
 		defer mu.Unlock()
-		return bodies
+		return requests
 	}
 }
 
-// blockSizes returns the decoded size of every non-empty block of a blockcodecs stream.
-func blockSizes(t *testing.T, stream []byte) []int {
+type compressionTestBlock struct {
+	codec blockcodecs.CodecID
+	size  int // decoded
+}
+
+// compressionTestBlocks parses a blockcodecs stream into its non-empty blocks.
+func compressionTestBlocks(t *testing.T, stream []byte) []compressionTestBlock {
 	t.Helper()
-	var sizes []int
+	var blocks []compressionTestBlock
 	for len(stream) > 0 {
 		require.GreaterOrEqual(t, len(stream), 10)
-		codec := blockcodecs.FindCodec(blockcodecs.CodecID(binary.LittleEndian.Uint16(stream[:2])))
+		id := blockcodecs.CodecID(binary.LittleEndian.Uint16(stream[:2]))
+		codec := blockcodecs.FindCodec(id)
 		require.NotNil(t, codec)
 		n := int(binary.LittleEndian.Uint64(stream[2:10]))
 		block := stream[10 : 10+n]
@@ -58,72 +64,130 @@ func blockSizes(t *testing.T, stream []byte) []int {
 		if n == 0 {
 			continue
 		}
-		decoded, err := codec.DecodedLen(block)
+		size, err := codec.DecodedLen(block)
 		require.NoError(t, err)
-		if decoded > 0 {
-			sizes = append(sizes, decoded)
+		if size > 0 {
+			blocks = append(blocks, compressionTestBlock{codec: id, size: size})
 		}
 	}
-	return sizes
+	return blocks
 }
 
-type testRow struct {
+type compressionTestRow struct {
 	Key   string `yson:"key"`
 	Value string `yson:"value"`
 }
 
-func testRows() []any {
+func compressionTestRows() []any {
 	rows := make([]any, 0, 3000)
 	for i := 0; i < 3000; i++ {
-		rows = append(rows, &testRow{Key: strings.Repeat("k", 10), Value: strings.Repeat("v", 1000)})
+		rows = append(rows, &compressionTestRow{Key: fmt.Sprintf("key-%d", i), Value: strings.Repeat("v", 1000)})
 	}
 	return rows
 }
 
+// writeCompressionTestRows sends the rows with InsertRows and with InsertRowBatch and returns both requests.
+func writeCompressionTestRows(t *testing.T, config yt.Config) []compressionTestRequest {
+	t.Helper()
+	srv, requests := newCompressionTestServer(t)
+	config.Proxy = srv.URL
+	config.DisableProxyDiscovery = true
+	yc, err := NewHTTPClient(&config)
+	require.NoError(t, err)
+	defer yc.Stop()
+
+	require.NoError(t, yc.InsertRows(context.Background(), ypath.Path("//tmp/t"), compressionTestRows(), nil))
+
+	bw := yc.NewRowBatchWriter()
+	for _, row := range compressionTestRows() {
+		require.NoError(t, bw.Write(row))
+	}
+	require.NoError(t, bw.Commit())
+	require.NoError(t, yc.InsertRowBatch(context.Background(), ypath.Path("//tmp/t"), bw.Batch(), nil))
+
+	got := requests()
+	require.Len(t, got, 2)
+	return got
+}
+
 func TestCompressionBlockSize(t *testing.T) {
+	// The bodies of an uncompressed client are the reference the decoded bodies must match.
+	plain := writeCompressionTestRows(t, yt.Config{CompressionCodec: yt.ClientCodecNone})
+	for _, body := range plain {
+		require.Empty(t, body.encoding)
+		require.Greater(t, len(body.body), 2<<20, "several 1 MiB blocks")
+	}
+
 	for _, tc := range []struct {
 		name      string
-		blockSize int
-		want      int
+		config    yt.Config
+		wantBlock int
 	}{
-		{name: "default", want: yt.DefaultCompressionBlockSize},
-		{name: "1 MiB", blockSize: 1 << 20, want: 1 << 20},
+		{name: "default", config: yt.Config{CompressionCodec: yt.ClientCodecZSTDFastest}, wantBlock: 32 << 10},
+		{
+			name:      "1 MiB",
+			config:    yt.Config{CompressionCodec: yt.ClientCodecZSTDFastest, CompressionBlockSize: 1 << 20},
+			wantBlock: 1 << 20,
+		},
+		{
+			name: "1 MiB with reused encoders",
+			config: yt.Config{
+				CompressionCodec:         yt.ClientCodecZSTDFastest,
+				CompressionBlockSize:     1 << 20,
+				ReuseCompressionEncoders: true,
+			},
+			wantBlock: 1 << 20,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, bodies := newRecordingServer(t)
-			yc, err := NewHTTPClient(&yt.Config{
-				Proxy:                    srv.URL,
-				DisableProxyDiscovery:    true,
-				CompressionCodec:         yt.ClientCodecZSTDFastest,
-				CompressionBlockSize:     tc.blockSize,
-				ReuseCompressionEncoders: true,
-			})
-			require.NoError(t, err)
-			defer yc.Stop()
-
-			require.NoError(t, yc.InsertRows(context.Background(), ypath.Path("//tmp/t"), testRows(), nil))
-
-			bw := yc.NewRowBatchWriter()
-			for _, row := range testRows() {
-				require.NoError(t, bw.Write(row))
-			}
-			require.NoError(t, bw.Commit())
-			require.NoError(t, yc.InsertRowBatch(context.Background(), ypath.Path("//tmp/t"), bw.Batch(), nil))
-
-			got := bodies()
-			require.Len(t, got, 2)
-			for _, body := range got {
-				require.Equal(t, "z-zstd_1", body.encoding)
-				sizes := blockSizes(t, body.raw)
-				require.Greater(t, len(sizes), 1)
-				for _, size := range sizes[:len(sizes)-1] {
-					require.Equal(t, tc.want, size)
+			got := writeCompressionTestRows(t, tc.config)
+			for i, req := range got {
+				require.Equal(t, "z-zstd_1", req.encoding)
+				blocks := compressionTestBlocks(t, req.body)
+				require.Len(t, blocks, (len(plain[i].body)+tc.wantBlock-1)/tc.wantBlock)
+				for j, block := range blocks {
+					if j < len(blocks)-1 {
+						require.Equal(t, tc.wantBlock, block.size)
+					}
 				}
-				decoded, err := io.ReadAll(blockcodecs.NewDecoder(bytes.NewReader(body.raw)))
+				decoded, err := io.ReadAll(blockcodecs.NewDecoder(bytes.NewReader(req.body)))
 				require.NoError(t, err)
-				require.Equal(t, (len(decoded)+tc.want-1)/tc.want, len(sizes))
+				require.Equal(t, plain[i].body, decoded)
 			}
 		})
+	}
+}
+
+func TestCompressionBlockSizeLimit(t *testing.T) {
+	for _, size := range []int{yt.MaxCompressionBlockSize + 1, 1 << 40} {
+		_, err := NewHTTPClient(&yt.Config{Proxy: "localhost", CompressionBlockSize: size})
+		require.ErrorContains(t, err, "limit of the HTTP proxy")
+	}
+	yc, err := NewHTTPClient(&yt.Config{Proxy: "localhost", CompressionBlockSize: yt.MaxCompressionBlockSize})
+	require.NoError(t, err)
+	yc.Stop()
+}
+
+// The Content-Encoding header and the body follow CompressionCodec at the time of the write.
+func TestCompressionCodecChangeBetweenWrites(t *testing.T) {
+	srv, requests := newCompressionTestServer(t)
+	config := &yt.Config{Proxy: srv.URL, DisableProxyDiscovery: true, CompressionCodec: yt.ClientCodecSnappy, ReuseCompressionEncoders: true}
+	yc, err := NewHTTPClient(config)
+	require.NoError(t, err)
+	defer yc.Stop()
+
+	rows := compressionTestRows()[:10]
+	require.NoError(t, yc.InsertRows(context.Background(), ypath.Path("//tmp/t"), rows, nil))
+	config.CompressionCodec = yt.ClientCodecZSTDFastest
+	require.NoError(t, yc.InsertRows(context.Background(), ypath.Path("//tmp/t"), rows, nil))
+
+	got := requests()
+	require.Len(t, got, 2)
+	for i, want := range []string{"snappy", "zstd_1"} {
+		require.Equal(t, "z-"+want, got[i].encoding)
+		blocks := compressionTestBlocks(t, got[i].body)
+		require.NotEmpty(t, blocks)
+		require.Equal(t, blockcodecs.FindCodecByName(want).ID(), blocks[0].codec)
 	}
 }
 
@@ -159,7 +223,7 @@ func TestRequestBodyCodec(t *testing.T) {
 			}
 			again, err := c.requestBodyCodec()
 			require.NoError(t, err)
-			require.Equal(t, fmt.Sprintf("%p", codec), fmt.Sprintf("%p", again), "one codec per client")
+			require.Equal(t, fmt.Sprintf("%p", codec), fmt.Sprintf("%p", again), "one codec per client and level")
 		})
 	}
 }

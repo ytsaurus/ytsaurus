@@ -134,3 +134,45 @@ func (r *uploadEncodingRecorder) RoundTrip(req *http.Request) (*http.Response, e
 	}
 	return http.DefaultTransport.RoundTrip(req)
 }
+
+func TestClientCompressionBlockSize(t *testing.T) {
+	t.Parallel()
+
+	env := yttest.New(t)
+
+	for _, tc := range []struct {
+		name   string
+		config yt.Config
+	}{
+		{name: "1MiB", config: yt.Config{CompressionCodec: yt.ClientCodecZSTDFastest, CompressionBlockSize: 1 << 20}},
+		{name: "1MiB_reused", config: yt.Config{CompressionCodec: yt.ClientCodecZSTDFastest, CompressionBlockSize: 1 << 20, ReuseCompressionEncoders: true}},
+		{name: "16MiB_snappy", config: yt.Config{CompressionCodec: yt.ClientCodecSnappy, CompressionBlockSize: 16 << 20}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := tc.config
+			config.Logger = env.L
+			yc, err := ythttp.NewClient(&config)
+			require.NoError(t, err)
+
+			tmpPath := env.TmpPath()
+			_, err = yc.CreateNode(env.Ctx, tmpPath, yt.NodeTable, nil)
+			require.NoError(t, err)
+
+			var want []testRow
+			for i := 0; i < 5000; i++ {
+				want = append(want, testRow{Key: fmt.Sprintf("key-%d", i), Value: strings.Repeat("v", 1000)})
+			}
+			w, err := yc.WriteTable(env.Ctx, tmpPath, nil)
+			require.NoError(t, err)
+			defer w.Rollback()
+			for _, row := range want {
+				require.NoError(t, w.Write(row))
+			}
+			require.NoError(t, w.Commit())
+
+			rows, err := readRowsFormat[testRow](env.Ctx, yc, tmpPath, nil)
+			require.NoError(t, err)
+			require.Equal(t, want, rows)
+		})
+	}
+}
