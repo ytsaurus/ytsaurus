@@ -232,8 +232,8 @@ type Config struct {
 
 	// ReuseCompressionEncoders makes the HTTP client keep zstd encoders for request bodies in a pool
 	// (blockzstd.NewPooledCodec) instead of building a new one for every block. The client keeps warm encoder
-	// workspaces in memory. The pool takes an encoder back only while the compressed output of the request has
-	// stayed within 1 MiB, so blocks that compress to more than 1 MiB get no reuse. Applies to the zstd codecs only.
+	// workspaces in memory. The pool takes an encoder back only while every compressed block of the request so far
+	// has fit in 1 MiB, so blocks that compress to more than 1 MiB stop the reuse. Applies to the zstd codecs only.
 	ReuseCompressionEncoders bool
 
 	// IPVersion restricts the address family used for outbound connections.

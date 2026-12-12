@@ -67,13 +67,6 @@ type httpClient struct {
 	compressionBlockSize int
 }
 
-func (c *httpClient) blockSize() int {
-	if c.compressionBlockSize == 0 {
-		return yt.DefaultCompressionBlockSize
-	}
-	return c.compressionBlockSize
-}
-
 var zstdLevels = map[yt.ClientCompressionCodec]int{
 	yt.ClientCodecZSTDFastest:           1,
 	yt.ClientCodecZSTDDefault:           3,
@@ -631,7 +624,7 @@ func (c *httpClient) doWrite(ctx context.Context, call *internal.Call) (w io.Wri
 				return
 			}
 
-			encoder := blockcodecs.NewEncoderBuffer(hw.w, codec, c.blockSize())
+			encoder := blockcodecs.NewEncoderBuffer(hw.w, codec, c.compressionBlockSize)
 			hw.w = encoder
 			hw.c = &compressorCloser{enc: encoder, pw: pw}
 		}

@@ -68,7 +68,7 @@ func (c *httpClient) NewRowBatchWriter() yt.RowBatchWriter {
 		if err != nil {
 			return &rowBatchWriter{errTableWriter{err}, batch}
 		}
-		w = blockcodecs.NewEncoderBuffer(&batch.buf, codec, c.blockSize())
+		w = blockcodecs.NewEncoderBuffer(&batch.buf, codec, c.compressionBlockSize)
 	}
 
 	tw, err := newTableWriter(w, nil, nil)
