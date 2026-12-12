@@ -75,10 +75,17 @@ class PilotTests(TestCase):
             self.pr,
             self.release,
         ]
+        choice = {"finish_reason": "stop", "message": {"content": '{"ok":true,"reason":"Текст совпадает"}'}}
+        eliza = {"response": {"choices": [choice]}, "attempt_count": 1}
         with patch.object(watch, "gh", side_effect=responses), patch.object(
             watch, "arc", return_value=self.old
-        ), patch.object(watch, "editorial", return_value={"ok": True}), patch.object(watch, "reviews", return_value={}):
-            self.assertEqual(watch.inspect(1932, [], {}, "trunk", {}), "кандидат на импорт")
+        ), patch.dict(watch.os.environ, ELIZA_TOKEN="fake"), patch.object(
+            watch, "fetch", return_value=eliza
+        ) as fetch, patch.object(watch, "reviews", return_value={}):
+            result = {}
+            self.assertEqual(watch.inspect(1932, [], {}, "trunk", result), "кандидат на импорт")
+            self.assertEqual(result["editorial"], {"ok": True, "reason": "Текст совпадает"})
+            fetch.assert_called_once()
         with patch.object(watch, "gh", side_effect=responses[:5]), patch.object(
             watch, "arc", side_effect=[self.old, "+1.2.18"]
         ), patch.object(watch, "active", return_value=(123, "a", "b")), patch.object(watch, "editorial") as model:
@@ -270,9 +277,26 @@ class TaskletTests(TestCase):
                 with self.assertRaisesRegex(watch.ServiceError, "ok и reason"):
                     watch.editorial("text", release)
                 self.assertEqual(fetch.call_count, 2)
-            with patch.object(watch, "fetch", return_value={"error": "private"}) as fetch:
-                with self.assertRaisesRegex(watch.ServiceError, "choices"):
-                    watch.editorial("text", release)
+            with patch.object(watch, "fetch", side_effect=[{"response": missing}, {"response": valid}]) as fetch:
+                self.assertFalse(watch.editorial("text", release)["ok"])
+                self.assertEqual(fetch.call_count, 2)
+
+    def test_eliza_invalid_envelope(self):
+        choice = {"finish_reason": "stop", "message": {"content": '{"ok":true,"reason":"Текст совпадает"}'}}
+        for reply in (
+            {"error": "private"},
+            {"response": None},
+            {"response": {"choices": []}},
+            {"response": {"error": "private"}, "choices": [choice]},
+            {"error": "private", "response": {"choices": [choice]}},
+            {"response": {"error": "private", "choices": [choice]}},
+        ):
+            with self.subTest(reply=reply), patch.dict(watch.os.environ, ELIZA_TOKEN="fake"), patch.object(
+                watch, "fetch", return_value=reply
+            ) as fetch:
+                with self.assertRaises(watch.ServiceError) as error:
+                    watch.editorial("text", {"body": "text", "created_at": "date"})
+                self.assertNotIn("private", str(error.exception))
                 fetch.assert_called_once()
 
     def test_safe_error_fields(self):

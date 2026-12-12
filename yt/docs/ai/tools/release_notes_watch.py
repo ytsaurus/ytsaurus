@@ -203,7 +203,13 @@ def editorial(block, release):
     # допустима только при нарушении формата, не при отказе API.
     for attempt in range(2):
         reply = fetch(ELIZA, token=os.environ["ELIZA_TOKEN"], payload=payload)
-        if not isinstance(reply, dict) or not reply.get("choices"):
+        # Eliza оборачивает ответ модели в response. Поддерживаем и прямой ответ API.
+        if not isinstance(reply, dict) or reply.get("error"):
+            raise ServiceError("Eliza: ошибка API")
+        reply = reply.get("response", reply)
+        if not isinstance(reply, dict) or reply.get("error"):
+            raise ServiceError("Eliza: ошибка в ответе модели")
+        if not isinstance(reply.get("choices"), list) or not reply["choices"]:
             raise ServiceError("Eliza: нет вариантов ответа (choices)")
         try:
             return parse_verdict(reply)
