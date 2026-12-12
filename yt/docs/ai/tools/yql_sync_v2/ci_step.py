@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from .agent import Eliza, Offline, write_json
+from .labels import sync_labels
 from .pipeline import STAGES, run_stage
 from .publisher import publish_pr, publish_repair
 from .repository import Repository
@@ -91,6 +92,9 @@ def run_job(
     if idx and previous["config"] != config:
         raise ValueError("Конфигурация пакета изменилась")
     state = run_stage(stage, previous.get("state", {}), repo, backend, work, revision, limit, source_pr, replay)
+    updates = list(previous.get("label_sync", []))
+    if stage == "discover" and profile == "live" and not source_pr and os.environ.get("SYNC_ALLOW_PUBLISH") == "yes":
+        updates.append(sync_labels(repo, revision))
     if profile == "live" and source_pr and state["batch"].get("repair"):
         raise ValueError("Сначала разберите конфликт открытого импорта запуском без source_pr")
     if profile in ("live", "shadow") and stage == "verify":
@@ -109,6 +113,7 @@ def run_job(
         if state["proposal"]["status"] == "ready":
             require_built(state)
             state["publication"] = publish_pr(repo, state["batch"], state["proposal"], state["decisions"])
+            updates.append(sync_labels(repo, revision, state["publication"]))
         elif state["proposal"]["status"] == "repair_ready":
             require_built(state)
             state["publication"] = publish_repair(repo, state)
@@ -121,6 +126,7 @@ def run_job(
         "config": config,
         "state": state,
         "attempts": history,
+        "label_sync": updates,
     }
 
 
@@ -185,6 +191,8 @@ def main():
                 cached = {p.stem: json.loads(p.read_bytes()) for p in (work / "answers").glob("*.json")}
                 rejected = [json.loads(p.read_bytes()) for p in (work / "rejected").glob("*.json")]
                 write_json(dest / "attempts.json", attempts)
+        if stage in ("discover", "publish") and result["label_sync"]:
+            event["label_sync"] = result["label_sync"]
         if stage == "publish":
             prop = result["state"]["proposal"]
             (dest / "proposal.diff").write_text(prop["patch"])
@@ -203,6 +211,14 @@ def main():
             published = result["state"].get("publication") or {}
             if published.get("url"):
                 preview = f"[Открыть импортный PR]({published['url']})\n\n" + preview
+            changes = []
+            for update in result["label_sync"]:
+                for pr, label in update["changed"].items():
+                    action = "Снята метка ожидания" if label == "removed" else label
+                    changes.append(f"- [PR {pr}](https://a.yandex-team.ru/review/{pr}) — {action}")
+                changes.extend(f"- Предупреждение. {warning}" for warning in update["warnings"])
+            if changes:
+                preview += "\n\n## Метки исходных PR в YQL\n\n" + "\n".join(changes) + "\n"
             if prop.get("questions") and prop["status"] == "ready":
                 preview += "\n## Вопросы по следующему интервалу\n" + "\n\n".join(q["text"] for q in prop["questions"])
             if prop["patch"]:

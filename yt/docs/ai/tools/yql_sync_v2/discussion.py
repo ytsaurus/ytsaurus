@@ -93,13 +93,17 @@ def questions(state, calls):
     return result
 
 
-def request(path, data=None):
+def request(path, data=None, *, method=None):
     req = urllib.request.Request(
         BASE + path,
+        method=method,
         data=encoded(data) if data else None,
         headers={"Authorization": "OAuth " + os.environ["ARC_TOKEN"], "Content-Type": "application/json"},
     )
     with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
+        if method == "PUT":
+            # Arcanum может вернуть пустой ответ. Запись проверяется отдельным GET.
+            return
         return json.load(resp)["data"]
 
 

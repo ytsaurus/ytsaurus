@@ -4,6 +4,7 @@ TEST_SRCS(
     test_ci.py
     test_conflicts.py
     test_discover.py
+    test_labels.py
     test_pipeline.py
     test_publication.py
     test_quality.py

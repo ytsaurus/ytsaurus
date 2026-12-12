@@ -24,6 +24,7 @@ from .doc_checks import (
     product_wording,
 )
 from .discover import CHECKPOINT, HASH, SOURCE, discover
+from .labels import outcome_field
 from .repository import Repository, TARGET, EN, INTERNAL, editable, safe_path
 
 STAGES = ("discover", "analyze", "research", "edit", "verify", "publish")
@@ -744,6 +745,7 @@ def proposal(repo, state):
         return {"status": "empty", "files": [], "patch": "", "description": "Новых изменений нет."}
     last = batch["items"][-1]["commit"]
     metadata = [f"YQL_DOC_SYNC_SOURCE_REVISION: {last}", f"YQL_DOC_SYNC_VALIDATION_BASE: {batch['target_revision']}"]
+    metadata.append(outcome_field(batch["items"], state["claims"], draft["outcomes"]))
     if stack:
         metadata.extend(
             [f"YQL_DOC_SYNC_PARENT_ID: {stack[-1]['id']}", f"YQL_DOC_SYNC_PARENT_HEAD: {stack[-1]['head']}"]

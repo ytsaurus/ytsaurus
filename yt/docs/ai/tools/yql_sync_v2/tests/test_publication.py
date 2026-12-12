@@ -83,6 +83,7 @@ class PublicationTest(unittest.TestCase):
             self.assertTrue(fields.strip().endswith("-->"))
             self.assertNotIn("YQL_DOC_SYNC_", visible)
             self.assertNotIn("Подробности проверки", body)
+            self.assertEqual(metadata(body, "YQL_DOC_SYNC_OUTCOMES"), '{"42":"done"}')
             self.assertEqual(metadata(body, "YQL_DOC_SYNC_PATCH"), prop["patch_sha256"])
             self.assertEqual(metadata(body, "YQL_DOC_SYNC_SOURCE_REVISION"), state["batch"]["items"][-1]["commit"])
             self.assertEqual(metadata(body, "YQL_DOC_SYNC_VALIDATION_BASE"), state["batch"]["target_revision"])
