@@ -263,6 +263,10 @@ type LinkNodeOptions struct {
 	*PrerequisiteOptions
 }
 
+type ConcatenateOptions struct {
+	*TransactionOptions
+}
+
 type CypressClient interface {
 	// http:verb:"create"
 	// http:params:"path","type"
@@ -363,6 +367,28 @@ type CypressClient interface {
 		link ypath.YPath,
 		options *LinkNodeOptions,
 	) (id NodeID, err error)
+
+	// Concatenate concatenates sources into destination.
+	//
+	// Sources and destination must be tables or files of the same type, and destination must exist.
+	// Destination is overwritten, unless it has the append attribute (ypath.Rich.SetAppend).
+	// Sources must be non-empty. Paths with the cluster attribute are rejected,
+	// because the command runs on the cluster of the client.
+	//
+	// The command does not support retries by mutation id, so the client never retries it.
+	// A failed call may still have been applied. Retrying it is safe only when the previous attempt is known
+	// to have had no effect, for example when it ran in a transaction that was aborted,
+	// or when the destination is overwritten from unchanged sources.
+	// A lost response to a transaction commit does not prove that the transaction was aborted.
+	//
+	// http:verb:"concatenate"
+	// http:params:"source_paths","destination_path"
+	Concatenate(
+		ctx context.Context,
+		sources []ypath.YPath,
+		destination ypath.YPath,
+		options *ConcatenateOptions,
+	) (err error)
 }
 
 type StartTxOptions struct {

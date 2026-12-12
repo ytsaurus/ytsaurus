@@ -693,6 +693,37 @@ func (r *LinkNodeRequest) SetRetry(retry bool) {
 	*r.MutatingOptions.Retry = retry
 }
 
+var _ TransactionalRequest = (*ConcatenateNodesRequest)(nil)
+
+type ConcatenateNodesRequest struct {
+	*rpc_proxy.TReqConcatenateNodes
+}
+
+func NewConcatenateNodesRequest(r *rpc_proxy.TReqConcatenateNodes) *ConcatenateNodesRequest {
+	return &ConcatenateNodesRequest{TReqConcatenateNodes: r}
+}
+
+func (r ConcatenateNodesRequest) Log() []log.Field {
+	sources := make([]string, 0, len(r.GetSrcPaths()))
+	for _, source := range r.GetSrcPaths() {
+		sources = append(sources, string(source))
+	}
+	fields := []log.Field{
+		log.Strings("sources", sources),
+		log.String("destination", string(r.GetDstPath())),
+	}
+	fields = appendEmbeddedOptions(fields, r.TReqConcatenateNodes)
+	return fields
+}
+
+func (r ConcatenateNodesRequest) Path() (string, bool) {
+	return string(r.GetDstPath()), true
+}
+
+func (r *ConcatenateNodesRequest) SetTxOptions(opts *TransactionOptions) {
+	r.TransactionalOptions = convertTransactionOptions(opts.TransactionOptions)
+}
+
 var _ TransactionalRequest = (*StartTxRequest)(nil)
 var _ ReadRetryRequest = (*StartTxRequest)(nil)
 var _ MutatingRequest = (*StartTxRequest)(nil)

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"reflect"
 
 	"golang.org/x/xerrors"
 
@@ -215,6 +216,59 @@ func (e *Encoder) LinkNode(
 	call := e.newCall(NewLinkNodeParams(target, link, options))
 	err = e.do(ctx, call, LinkNodeResultDecoder(&id))
 	return
+}
+
+func (e *Encoder) Concatenate(
+	ctx context.Context,
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) (err error) {
+	if err = ValidateConcatenatePaths(sources, destination); err != nil {
+		return
+	}
+	call := e.newCall(NewConcatenateParams(sources, destination, options))
+	call.DisableRetries = true
+	err = e.do(ctx, call, noopResultDecoder)
+	return
+}
+
+// ValidateConcatenatePaths rejects arguments that the concatenate command would accept with a harmful result:
+// an empty source list overwrites the destination with nothing, and the cluster attribute is ignored.
+func ValidateConcatenatePaths(sources []ypath.YPath, destination ypath.YPath) error {
+	if len(sources) == 0 {
+		return xerrors.New("concatenate: sources must be non-empty")
+	}
+	for i, source := range sources {
+		if err := validateConcatenatePath(source); err != nil {
+			return xerrors.Errorf("concatenate: source %d: %w", i, err)
+		}
+	}
+	if err := validateConcatenatePath(destination); err != nil {
+		return xerrors.Errorf("concatenate: destination: %w", err)
+	}
+	return nil
+}
+
+func validateConcatenatePath(path ypath.YPath) error {
+	if path == nil {
+		return xerrors.New("path is nil")
+	}
+	if v := reflect.ValueOf(path); v.Kind() == reflect.Pointer && v.IsNil() {
+		return xerrors.New("path is nil")
+	}
+
+	var cluster string
+	switch p := path.(type) {
+	case ypath.Rich:
+		cluster = p.Cluster
+	case *ypath.Rich:
+		cluster = p.Cluster
+	}
+	if cluster != "" {
+		return xerrors.Errorf("cluster attribute %q is not supported", cluster)
+	}
+	return nil
 }
 
 func (e *Encoder) LockNode(

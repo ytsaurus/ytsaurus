@@ -14,6 +14,7 @@ const (
 	MethodCopyNode                   Method = "CopyNode"
 	MethodMoveNode                   Method = "MoveNode"
 	MethodLinkNode                   Method = "LinkNode"
+	MethodConcatenateNodes           Method = "ConcatenateNodes"
 	MethodCheckPermission            Method = "CheckPermission"
 	MethodCheckPermissionByACL       Method = "CheckPermissionByAcl"
 	MethodCheckOperationPermission   Method = "CheckOperationPermission"
