@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +11,7 @@ import (
 	"github.com/golang/protobuf/proto"
 	"github.com/stretchr/testify/require"
 
+	"go.ytsaurus.tech/library/go/core/xerrors"
 	"go.ytsaurus.tech/yt/go/bus"
 	"go.ytsaurus.tech/yt/go/guid"
 	"go.ytsaurus.tech/yt/go/ypath"
@@ -412,34 +412,9 @@ func (rt *failingConcatenateRoundTripper) RoundTrip(req *http.Request) (*http.Re
 	return http.DefaultClient.Do(req)
 }
 
+// failingConcatenateRPCConn does not connect anywhere: it fails every ConcatenateNodes call and counts them.
 type failingConcatenateRPCConn struct {
-	rpcclient.BusConn
 	calls *atomic.Int32
-}
-
-type failingConcatenateRPCDialer struct {
-	calls atomic.Int32
-
-	mu    sync.Mutex
-	conns []rpcclient.BusConn
-}
-
-func (d *failingConcatenateRPCDialer) Dial(ctx context.Context, addr string) rpcclient.BusConn {
-	conn := rpcclient.DefaultDial(ctx, addr)
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.conns = append(d.conns, conn)
-
-	return &failingConcatenateRPCConn{BusConn: conn, calls: &d.calls}
-}
-
-func (d *failingConcatenateRPCDialer) Close() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for _, conn := range d.conns {
-		conn.Close()
-	}
 }
 
 func (c *failingConcatenateRPCConn) Send(
@@ -448,12 +423,18 @@ func (c *failingConcatenateRPCConn) Send(
 	request, reply proto.Message,
 	opts ...bus.SendOption,
 ) error {
-	if method == "ConcatenateNodes" {
-		c.calls.Add(1)
-		return yterrors.Err(yterrors.CodeUnavailable, "injected error")
+	if method != "ConcatenateNodes" {
+		return xerrors.Errorf("unexpected method %q", method)
 	}
-	return c.BusConn.Send(ctx, service, method, request, reply, opts...)
+	c.calls.Add(1)
+	return yterrors.Err(yterrors.CodeUnavailable, "injected error")
 }
+
+func (c *failingConcatenateRPCConn) Err() error { return nil }
+
+func (c *failingConcatenateRPCConn) Close() {}
+
+func (c *failingConcatenateRPCConn) Done() <-chan struct{} { return nil }
 
 func TestConcatenateIsNotRetried(t *testing.T) {
 	env := yttest.New(t)
@@ -477,11 +458,13 @@ func TestConcatenateIsNotRetried(t *testing.T) {
 		{
 			name: "rpc",
 			prepare: func(t *testing.T) (yt.Client, context.Context, *atomic.Int32) {
-				dialer := &failingConcatenateRPCDialer{}
-				t.Cleanup(dialer.Close)
+				calls := &atomic.Int32{}
+				dialer := func(ctx context.Context, addr string) rpcclient.BusConn {
+					return &failingConcatenateRPCConn{calls: calls}
+				}
 				yc := clienttest.NewRPCClient(t, env.L)
 				t.Cleanup(yc.Stop)
-				return yc, rpcclient.WithDialer(env.Ctx, dialer.Dial), &dialer.calls
+				return yc, rpcclient.WithDialer(env.Ctx, dialer), calls
 			},
 		},
 	} {
