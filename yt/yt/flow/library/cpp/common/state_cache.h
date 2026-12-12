@@ -226,6 +226,7 @@ public:
 
     std::optional<std::pair<IStateCacheValuePtr, TCookie>> Extract(const std::optional<TKey>& key);
 
+    bool IsEnabled() const;
     void Reconfigure(TDynamicExpiringJobNamedStateCacheSpecPtr dynamicSpec);
 
 private:

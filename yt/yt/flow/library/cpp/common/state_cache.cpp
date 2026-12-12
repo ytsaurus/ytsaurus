@@ -259,9 +259,7 @@ TExpiringJobNamedStateCache::TExpiringJobNamedStateCache(TJobNamedStateCachePtr 
 
 void TExpiringJobNamedStateCache::Insert(const std::optional<TKey>& key, IStateCacheValuePtr value, const std::optional<TCookie>& cookie)
 {
-    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(SerializedInvoker_);
-
-    if (DynamicSpec_->Ttl != TDuration::Zero()) {
+    if (IsEnabled()) {
         TExpiringCacheValuePtr expiringValue = New<TExpiringCacheValue>(std::move(value), cookie.value_or(TInstant::Now() + DynamicSpec_->Ttl), Metrics_);
         if (TInstant::Now() < expiringValue->InvalidationTime) {
             StateCache_->Insert(key, std::move(expiringValue));
@@ -271,9 +269,7 @@ void TExpiringJobNamedStateCache::Insert(const std::optional<TKey>& key, IStateC
 
 std::optional<std::pair<IStateCacheValuePtr, TExpiringJobNamedStateCache::TCookie>> TExpiringJobNamedStateCache::Extract(const std::optional<TKey>& key)
 {
-    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(SerializedInvoker_);
-
-    if (DynamicSpec_->Ttl == TDuration::Zero()) {
+    if (!IsEnabled()) {
         return std::nullopt;
     }
 
@@ -289,6 +285,12 @@ std::optional<std::pair<IStateCacheValuePtr, TExpiringJobNamedStateCache::TCooki
     Metrics_->ExtractedNotExpiredCounter.Increment();
     Metrics_->ExtractedNotExpiredBytesCounter.Increment(result->GetWeight());
     return std::pair<IStateCacheValuePtr, TCookie>{result->Value, result->InvalidationTime};
+}
+
+bool TExpiringJobNamedStateCache::IsEnabled() const
+{
+    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(SerializedInvoker_);
+    return DynamicSpec_->Ttl != TDuration::Zero();
 }
 
 void TExpiringJobNamedStateCache::Reconfigure(TDynamicExpiringJobNamedStateCacheSpecPtr dynamicSpec)

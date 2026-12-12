@@ -702,12 +702,14 @@ void TSimpleExternalStateJoiner::Reset()
     YT_TLOG_DEBUG("Resetting")
         .With("Count", States_.size());
 
-    for (const auto& [key, state] : States_) {
-        std::optional<TCacheCookie> cookie;
-        if (auto it = Cookies_.find(key); it != Cookies_.end()) {
-            cookie = it->second;
+    if (!States_.empty() && StateCache_->IsEnabled()) {
+        for (const auto& [key, state] : States_) {
+            std::optional<TCacheCookie> cookie;
+            if (auto it = Cookies_.find(key); it != Cookies_.end()) {
+                cookie = it->second;
+            }
+            UpdateCache(key, state->Get().Payload, state->Get().Schema, cookie);
         }
-        UpdateCache(key, state->Get().Payload, state->Get().Schema, cookie);
     }
     States_.clear();
     Cookies_.clear();
