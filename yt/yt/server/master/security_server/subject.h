@@ -54,6 +54,7 @@ protected:
     std::string Name_;
 
     PHOENIX_DECLARE_TYPE(TSubject, 0x1d6f9a43);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TSubject);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TSubject)

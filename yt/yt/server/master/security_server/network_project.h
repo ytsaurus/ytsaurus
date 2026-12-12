@@ -27,6 +27,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TNetworkProject, 0x3ac1dd5a);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TNetworkProject);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

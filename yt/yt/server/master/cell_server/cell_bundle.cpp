@@ -16,6 +16,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCellServer {
 
@@ -71,8 +72,6 @@ void TCellBundle::RegisterMetadata(auto&& registrar)
         this_->InitializeProfilingCounters();
     });
 }
-
-PHOENIX_DEFINE_TYPE(TCellBundle);
 
 void TCellBundle::SetName(const std::string& name)
 {
@@ -165,6 +164,9 @@ TArea* TCellBundle::GetAreaOrThrow(const std::string& name)
     }
     return it->second;
 }
+
+PHOENIX_DEFINE_TYPE(TCellBundle);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCellBundle);
 
 ////////////////////////////////////////////////////////////////////////////////
 

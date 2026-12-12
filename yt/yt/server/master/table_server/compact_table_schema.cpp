@@ -9,6 +9,7 @@
 #include <yt/yt_proto/yt/client/table_chunk_format/proto/chunk_meta.pb.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTableServer {
 
@@ -134,8 +135,6 @@ void TCompactTableSchema::RegisterMetadata(auto&& registrar)
     });
 }
 
-PHOENIX_DEFINE_TYPE(TCompactTableSchema);
-
 void TCompactTableSchema::InitializePartial(
     bool empty,
     bool strict,
@@ -176,6 +175,9 @@ void TCompactTableSchema::SerializeToProto(NTableClient::NProto::TTableSchemaExt
         protoSchema->ParseFromString(TableSchema_),
         "Failed to deserialize table schema from wire protobuf");
 }
+
+PHOENIX_DEFINE_TYPE(TCompactTableSchema);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCompactTableSchema);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -26,6 +26,7 @@ TEST_SRCS(
     test_media.py
     test_node_tracker.py
     test_object_service_cache.py
+    test_object_snapshot_dump.py
     test_racks.py
     test_response_keeper.py
     test_rff.py

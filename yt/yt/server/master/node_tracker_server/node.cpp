@@ -43,6 +43,7 @@
 #include <yt/yt/core/ypath/token.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <atomic>
 
@@ -94,8 +95,6 @@ void TCellSlot::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(6, PreloadFailedStoreCount);
 }
 
-PHOENIX_DEFINE_TYPE(TCellSlot);
-
 ////////////////////////////////////////////////////////////////////////////////
 
 bool TNode::TCellNodeDescriptor::IsReliable() const
@@ -112,6 +111,7 @@ void TNode::TCellNodeDescriptor::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TNode::TCellNodeDescriptor);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TNode::TCellNodeDescriptor);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -757,8 +757,6 @@ void TNode::RegisterMetadata(auto&& registrar)
         this_->ComputeFillFactorsAndTotalSpace();
     });
 }
-
-PHOENIX_DEFINE_TYPE(TNode);
 
 TChunkPtrWithReplicaInfo TNode::PickRandomReplica(int mediumIndex)
 {
@@ -1437,6 +1435,11 @@ bool TCellSlot::IsWarmedUp() const
         (PeerState == EPeerState::Leading || PeerState == EPeerState::Following);
 }
 
+PHOENIX_DEFINE_TYPE(TCellSlot);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCellSlot);
+
+////////////////////////////////////////////////////////////////////////////////
+
 i64 TNode::ComputeTotalChunkRemovalQueuesSize() const
 {
     return std::transform_reduce(
@@ -1468,6 +1471,9 @@ bool TNode::CheckDataNodeIsAliveAndUnchanged(NHydra::TRevision revision) const
         ReportedDataNodeHeartbeat() &&
         RegistrationRevision_ == revision;
 }
+
+PHOENIX_DEFINE_TYPE(TNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

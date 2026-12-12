@@ -5,6 +5,7 @@
 #include <yt/yt/server/master/transaction_server/transaction.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -30,6 +31,9 @@ void TSequoiaActionsExecutorState::TPreparedNodeModification::RegisterMetadata(a
 }
 
 PHOENIX_DEFINE_TYPE(TSequoiaActionsExecutorState::TPreparedNodeModification);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TSequoiaActionsExecutorState::TPreparedNodeModification);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void TSequoiaActionsExecutorState::SaveValues(NCellMaster::TSaveContext& context)
 {

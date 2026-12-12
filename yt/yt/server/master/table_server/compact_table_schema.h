@@ -5,6 +5,7 @@
 #include <yt/yt/server/master/cell_master/public.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 namespace NYT::NTableServer {
 
@@ -72,6 +73,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TCompactTableSchema, 0xaaf86c61);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TCompactTableSchema);
 };
 
 DEFINE_REFCOUNTED_TYPE(TCompactTableSchema)

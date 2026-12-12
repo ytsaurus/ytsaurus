@@ -27,6 +27,8 @@
 
 #include <yt/yt/library/profiling/sensor.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <library/cpp/yt/compact_containers/compact_vector.h>
 
 #include <library/cpp/yt/memory/ref_tracked.h>
@@ -99,6 +101,7 @@ struct TCellSlot
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TCellSlot, 0xd95e796a);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TCellSlot);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -148,7 +151,9 @@ public:
         bool IsReliable() const;
 
         PHOENIX_DECLARE_TYPE(TCellNodeDescriptor, 0xe506c2ed);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TCellNodeDescriptor);
     };
+
     using TMulticellDescriptors = THashMap<NObjectClient::TCellTag, TCellNodeDescriptor>;
     DEFINE_BYREF_RO_PROPERTY(TMulticellDescriptors, MulticellDescriptors);
 
@@ -517,6 +522,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TNode, 0x21db3cd6);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TNode);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TNode)

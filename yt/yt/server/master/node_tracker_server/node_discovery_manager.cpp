@@ -17,6 +17,7 @@
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NNodeTrackerServer {
 
@@ -49,6 +50,7 @@ void TNodeListForRole::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TNodeListForRole);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TNodeListForRole);
 
 ////////////////////////////////////////////////////////////////////////////////
 

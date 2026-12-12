@@ -20,6 +20,7 @@
 #include <yt/yt/client/object_client/helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <util/generic/algorithm.h>
 
@@ -46,6 +47,23 @@ constinit const auto Logger = ObjectServerLogger;
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace NDetail {
+
+TVersionedObjectId GetVersionedObjectReferenceId(const TObject* object)
+{
+    return object && IsVersionedType(object->GetType())
+        ? object->As<TCypressNode>()->GetVersionedId()
+        : TVersionedObjectId(GetObjectId(object));
+}
+
+std::string FormatObjectId(const TObject* object)
+{
+    if (!object) {
+        return "<null>";
+    }
+    return IsVersionedType(object->GetType())
+        ? ToString(GetVersionedObjectReferenceId(object))
+        : ToString(object->GetId());
+}
 
 struct TThreadState
 {
@@ -255,6 +273,7 @@ void TEpochRefCounter::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TEpochRefCounter);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TEpochRefCounter);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -500,8 +519,6 @@ void TObject::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(9, ContentRevision_);
 }
 
-PHOENIX_DEFINE_TYPE(TObject);
-
 void TObject::SaveEctoplasm(TStreamSaveContext& context) const
 {
     YT_VERIFY(RefCounter_ == 0);
@@ -528,6 +545,9 @@ void TObject::LoadEctoplasm(TStreamLoadContext& context)
     Load(context, RopSanTag_);
 #endif
 }
+
+PHOENIX_DEFINE_TYPE(TObject);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TObject);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -651,7 +671,6 @@ NCellMaster::TBootstrap* GetBootstrap()
 void BeginEpoch()
 {
     VerifyAutomatonThreadAffinity();
-
 
     const auto* threadState = NDetail::GetThreadState();
     const auto& epochContext = threadState->EpochContext;

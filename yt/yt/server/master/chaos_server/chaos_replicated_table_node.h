@@ -65,6 +65,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TChaosReplicatedTableNode, 0xfbb2c481);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TChaosReplicatedTableNode);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TChaosReplicatedTableNode)

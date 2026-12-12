@@ -21,6 +21,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -71,6 +72,8 @@ void TReplicationPolicy::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TReplicationPolicy);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, TReplicationPolicy policy, TStringBuf /*spec*/)
 {
@@ -143,6 +146,7 @@ void TChunkReplication::TEntry::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkReplication::TEntry);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkReplication::TEntry);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -151,8 +155,6 @@ void TChunkReplication::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(1, Entries_);
     PHOENIX_REGISTER_FIELD(2, Vital_);
 }
-
-PHOENIX_DEFINE_TYPE(TChunkReplication);
 
 void TChunkReplication::ClearEntries()
 {
@@ -202,6 +204,11 @@ bool TChunkReplication::IsDurabilityRequired(const IChunkManagerPtr& chunkManage
 {
     return GetVital() && IsDurable(chunkManager, isErasureChunk);
 }
+
+PHOENIX_DEFINE_TYPE(TChunkReplication);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkReplication);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TChunkReplication& replication, TStringBuf /*spec*/)
 {
@@ -332,6 +339,9 @@ void TRequisitionEntry::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TRequisitionEntry);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TRequisitionEntry);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TRequisitionEntry& entry, TStringBuf /*spec*/)
 {
@@ -465,8 +475,6 @@ void TChunkRequisition::RegisterMetadata(auto&& registrar)
         this_->AssertEntriesSorted();
     });
 }
-
-PHOENIX_DEFINE_TYPE(TChunkRequisition);
 
 void TChunkRequisition::AssertEntriesSorted() const
 {
@@ -620,6 +628,11 @@ void TChunkRequisition::AddEntry(
     Entries_.emplace_back(account, mediumIndex, replicationPolicy, committed);
 }
 
+PHOENIX_DEFINE_TYPE(TChunkRequisition);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkRequisition);
+
+////////////////////////////////////////////////////////////////////////////////
+
 void FormatValue(TStringBuilderBase* builder, const TChunkRequisition& requisition, TStringBuf /*spec*/)
 {
     builder->AppendFormat(
@@ -633,7 +646,6 @@ void FormatValue(TStringBuilderBase* builder, const TChunkRequisition& requisiti
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-
 
 TSerializableChunkRequisition::TSerializableChunkRequisition(
     const TChunkRequisition& requisition,
@@ -706,6 +718,7 @@ void TChunkRequisitionRegistry::TIndexedItem::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkRequisitionRegistry::TIndexedItem);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkRequisitionRegistry::TIndexedItem);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -793,8 +806,6 @@ void TChunkRequisitionRegistry::RegisterMetadata(auto&& registrar)
     });
 }
 
-PHOENIX_DEFINE_TYPE(TChunkRequisitionRegistry);
-
 TChunkRequisitionIndex TChunkRequisitionRegistry::GetOrCreate(
     const TChunkRequisition& requisition,
     const NObjectServer::IObjectManagerPtr& objectManager)
@@ -814,7 +825,6 @@ std::optional<TChunkRequisitionIndex> TChunkRequisitionRegistry::Find(
     auto it = RequisitionToIndex_.find(requisition);
     return it != RequisitionToIndex_.end() ? it->second : std::optional<TChunkRequisitionIndex>();
 }
-
 
 TChunkRequisitionIndex TChunkRequisitionRegistry::Insert(
     const TChunkRequisition& requisition,
@@ -924,6 +934,9 @@ void TChunkRequisitionRegistry::Serialize(
                 .EndMap();
         });
 }
+
+PHOENIX_DEFINE_TYPE(TChunkRequisitionRegistry);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkRequisitionRegistry);
 
 ////////////////////////////////////////////////////////////////////////////////
 

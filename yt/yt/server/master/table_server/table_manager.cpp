@@ -67,6 +67,7 @@
 #include <yt/yt/core/misc/random_access_queue.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTableServer {
 
@@ -115,8 +116,6 @@ void TStatisticsUpdateRequest::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(5, UseNativeContentRevisionCas);
 }
 
-PHOENIX_DEFINE_TYPE(TStatisticsUpdateRequest);
-
 TStatisticsUpdateRequest& TStatisticsUpdateRequest::operator|=(const TStatisticsUpdateRequest& rhs)
 {
     UpdateDataStatistics |= rhs.UpdateDataStatistics;
@@ -126,6 +125,11 @@ TStatisticsUpdateRequest& TStatisticsUpdateRequest::operator|=(const TStatistics
     UseNativeContentRevisionCas |= rhs.UseNativeContentRevisionCas;
     return *this;
 }
+
+PHOENIX_DEFINE_TYPE(TStatisticsUpdateRequest);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TStatisticsUpdateRequest);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TStatisticsUpdateRequest& req, TStringBuf /*spec*/)
 {
@@ -1948,7 +1952,6 @@ private:
         // Getting rid of an artificial ref.
         objectManager->UnrefObject(schema);
     }
-
 
     void Clear() override
     {

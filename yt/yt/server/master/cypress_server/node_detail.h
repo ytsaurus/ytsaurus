@@ -33,6 +33,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ytree/ephemeral_node_factory.h>
 #include <yt/yt/core/ytree/fluent.h>
@@ -555,12 +556,9 @@ public:
     }
 
 private:
-    PHOENIX_DECLARE_POLYMORPHIC_TEMPLATE_TYPE(TScalarNode, 0xe26ad9d5)
-    {
-        registrar.template BaseType<TCypressNode>();
+    PHOENIX_DECLARE_POLYMORPHIC_TEMPLATE_TYPE(TScalarNode, 0xe26ad9d5);
 
-        PHOENIX_REGISTER_FIELD(1, Value_);
-    }
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_TEMPLATE_MIXIN(TScalarNode);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -807,6 +805,7 @@ protected:
 
 private:
     PHOENIX_DECLARE_POLYMORPHIC_TEMPLATE_TYPE(TMapNodeImpl, 0x09718979);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_TEMPLATE_MIXIN(TMapNodeImpl);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -916,6 +915,9 @@ protected:
 };
 
 using TSequoiaMapNodeTypeHandler = TSequoiaMapNodeTypeHandlerImpl<TSequoiaMapNode>;
+
+template <class TNonOwnedChild>
+void Serialize(const TMapNodeChildren<TNonOwnedChild>& children, NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

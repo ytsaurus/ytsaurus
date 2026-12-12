@@ -8,6 +8,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -23,6 +24,9 @@ void TLockKey::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TLockKey);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TLockKey);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TLockKey& key, TStringBuf /*format*/)
 {
@@ -62,8 +66,6 @@ void TLockRequest::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(3, Timestamp);
 }
 
-PHOENIX_DEFINE_TYPE(TLockRequest);
-
 bool TLockRequest::operator==(const TLockRequest& other) const
 {
     return Mode == other.Mode && Key == other.Key;
@@ -73,6 +75,11 @@ std::strong_ordering TLockRequest::operator<=>(const TLockRequest& other) const
 {
     return std::tie(Mode, Key) <=> std::tie(other.Mode, other.Key);
 }
+
+PHOENIX_DEFINE_TYPE(TLockRequest);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TLockRequest);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void FormatValue(TStringBuilderBase* builder, const TLockRequest& lockRequest, TStringBuf /*spec*/)
 {
@@ -356,6 +363,9 @@ void TCypressNodeLockingState::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TCypressNodeLockingState);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCypressNodeLockingState);
+
+////////////////////////////////////////////////////////////////////////////////
 
 const TCypressNodeLockingState TCypressNodeLockingState::Empty = TCypressNodeLockingState();
 
@@ -386,6 +396,7 @@ void TLock::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TLock);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TLock);
 
 ////////////////////////////////////////////////////////////////////////////////
 

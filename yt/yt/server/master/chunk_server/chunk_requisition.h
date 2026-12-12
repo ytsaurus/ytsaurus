@@ -20,6 +20,7 @@
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <library/cpp/yt/misc/property.h>
 
@@ -139,6 +140,7 @@ public:
         using TLoadContext = TStreamLoadContext;
 
         PHOENIX_DECLARE_TYPE(TEntry, 0xe12393cc);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TEntry);
     };
 
 private:
@@ -248,6 +250,7 @@ private:
     using TLoadContext = TStreamLoadContext;
 
     PHOENIX_DECLARE_TYPE(TChunkReplication, 0xc3f4ea9f);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TChunkReplication);
 };
 
 static_assert(sizeof(TChunkReplication) == 24, "TChunkReplication's size is wrong");
@@ -358,6 +361,7 @@ struct TRequisitionEntry
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TRequisitionEntry, 0xa2bbe236);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TRequisitionEntry);
 };
 
 void FormatValue(TStringBuilderBase* builder, const TRequisitionEntry& entry, TStringBuf /*spec*/ = {});
@@ -540,6 +544,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TChunkRequisition, 0x40273823);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TChunkRequisition);
 };
 
 void ToProto(
@@ -659,7 +664,10 @@ private:
         using TLoadContext = NCellMaster::TLoadContext;
 
         PHOENIX_DECLARE_TYPE(TIndexedItem, 0x6dc7aaed);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TIndexedItem);
     };
+
+    friend void Serialize(const TIndexedItem& value, NYson::IYsonConsumer* consumer);
 
     THashMap<TChunkRequisitionIndex, TIndexedItem> IndexToItem_;
     THashMap<TChunkRequisition, TChunkRequisitionIndex> RequisitionToIndex_;
@@ -682,6 +690,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TChunkRequisitionRegistry, 0x72936c55);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TChunkRequisitionRegistry);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

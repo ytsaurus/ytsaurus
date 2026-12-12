@@ -10,6 +10,7 @@
 #include <yt/yt/client/chunk_client/read_limit.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 namespace NYT::NChunkServer {
 
@@ -49,6 +50,7 @@ public:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TChunkViewModifier, 0x8a171820);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TChunkViewModifier);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -92,6 +94,7 @@ public:
 
 private:
     PHOENIX_DECLARE_TYPE(TChunkView, 0x8ef7bf76);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TChunkView);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
