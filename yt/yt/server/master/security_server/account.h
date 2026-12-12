@@ -15,6 +15,8 @@
 
 #include <yt/yt/core/yson/public.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <library/cpp/yt/misc/property.h>
 
 namespace NYT::NSecurityServer {
@@ -42,6 +44,7 @@ struct TAccountStatistics
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TAccountStatistics, 0x8ab2d765);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TAccountStatistics);
 };
 
 void ToProto(NProto::TAccountStatistics* protoStatistics, const TAccountStatistics& statistics);
@@ -123,6 +126,7 @@ struct TAccountBackupConfig
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TAccountBackupConfig, 0xd8848730);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TAccountBackupConfig);
 };
 
 void SerializeAccountBackupConfig(
@@ -290,6 +294,7 @@ private:
     std::string GetRootName() const override;
 
     PHOENIX_DECLARE_TYPE(TAccount, 0x36181a9e);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TAccount);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TAccount)

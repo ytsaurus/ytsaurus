@@ -38,6 +38,7 @@ private:
     bool Sealed_ = true;
 
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TJournalNode, 0xaef4df4d);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TJournalNode);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

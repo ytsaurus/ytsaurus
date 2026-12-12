@@ -4,6 +4,10 @@
 #include "composite_node.h"
 #endif
 
+#include <yt/yt/core/ytree/fluent.h>
+
+#include <library/cpp/yt/string/string.h>
+
 namespace NYT::NCypressServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -39,6 +43,18 @@ void TCompositeCypressNode::TAttributes<Transient>::RegisterMetadata(auto&& regi
     PHOENIX_REGISTER_FIELD(17, ChaosCellBundle);
     PHOENIX_REGISTER_FIELD(18, HunkMedia);
     PHOENIX_REGISTER_FIELD(19, HunkPrimaryMediumIndex);
+}
+
+template <bool Transient>
+void Serialize(const TCompositeCypressNode::TAttributes<Transient>& attributes, NYson::IYsonConsumer* consumer)
+{
+    NYTree::BuildYsonFluently(consumer)
+        .DoMap([&] (NYTree::TFluentMap fluent) {
+#define XX(fieldName, attributeKey) \
+            fluent.Item(CamelCaseToUnderscoreCase(#fieldName)).Value(attributes.fieldName);
+            FOR_EACH_INHERITABLE_ATTRIBUTE(XX)
+#undef XX
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

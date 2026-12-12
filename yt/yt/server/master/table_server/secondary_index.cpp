@@ -3,6 +3,7 @@
 #include <yt/yt/server/master/table_server/table_node.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTableServer {
 
@@ -23,14 +24,18 @@ struct TUnfoldedColumnsCompat
     using TSaveContext = NCellMaster::TSaveContext;
     using TLoadContext = NCellMaster::TLoadContext;
 
-    PHOENIX_DECLARE_TYPE(TUnfoldedColumnsCompat, 0x0de599a9)
-    {
-        PHOENIX_REGISTER_FIELD(1, TableColumn);
-        PHOENIX_REGISTER_FIELD(2, IndexColumn);
-    }
+    PHOENIX_DECLARE_TYPE(TUnfoldedColumnsCompat, 0x0de599a9);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TUnfoldedColumnsCompat);
 };
 
+void TUnfoldedColumnsCompat::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, TableColumn);
+    PHOENIX_REGISTER_FIELD(2, IndexColumn);
+}
+
 PHOENIX_DEFINE_TYPE(TUnfoldedColumnsCompat);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TUnfoldedColumnsCompat);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -96,6 +101,7 @@ void TSecondaryIndex::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TSecondaryIndex);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TSecondaryIndex);
 
 ////////////////////////////////////////////////////////////////////////////////
 

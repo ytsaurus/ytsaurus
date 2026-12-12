@@ -5,6 +5,7 @@
 #include <yt/yt/core/misc/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTableServer {
 
@@ -68,6 +69,7 @@ void TSchemafulNode::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TSchemafulNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TSchemafulNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

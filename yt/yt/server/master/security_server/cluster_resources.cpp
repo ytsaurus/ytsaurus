@@ -13,6 +13,7 @@
 #include <yt/yt/server/lib/security_server/proto/security_manager.pb.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -178,8 +179,6 @@ void TClusterResources::RegisterMetadata(auto&& registrar)
         })();
 }
 
-PHOENIX_DEFINE_TYPE(TClusterResources);
-
 void TClusterResources::Save(NCypressServer::TSerializeNodeContext& context) const
 {
     using NYT::Save;
@@ -339,6 +338,9 @@ bool TClusterResources::operator==(const TClusterResources& other) const
     }
     return true;
 }
+
+PHOENIX_DEFINE_TYPE(TClusterResources);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TClusterResources);
 
 ////////////////////////////////////////////////////////////////////////////////
 

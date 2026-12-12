@@ -12,6 +12,7 @@
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -41,6 +42,8 @@ void TCypressShardAccountStatistics::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TCypressShardAccountStatistics);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void Serialize(const TCypressShardAccountStatistics& statistics, IYsonConsumer* consumer)
 {
@@ -98,8 +101,6 @@ void TCypressShard::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(3, Name_);
 }
 
-PHOENIX_DEFINE_TYPE(TCypressShard);
-
 NYPath::TYPath TCypressShard::MaybeRewritePath(const NYPath::TYPath& path, bool useBetterCheckWhenRewritingPath)
 {
     auto rootNode = GetRoot();
@@ -156,6 +157,9 @@ NYPath::TYPath TCypressShard::MaybeRewritePath(const NYPath::TYPath& path, bool 
 
     return FromObjectId(exitNode->GetId()) + pathTokenizer.GetInput();
 }
+
+PHOENIX_DEFINE_TYPE(TCypressShard);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCypressShard);
 
 ////////////////////////////////////////////////////////////////////////////////
 

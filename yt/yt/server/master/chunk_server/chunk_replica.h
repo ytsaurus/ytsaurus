@@ -11,6 +11,7 @@
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <library/cpp/yt/yson/public.h>
 
@@ -270,6 +271,7 @@ struct TSequoiaChunkReplica
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TSequoiaChunkReplica, 0x01c26f88);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TSequoiaChunkReplica);
 };
 
 void FromProto(TSequoiaChunkReplica* replica, const NProto::TSequoiaReplicaInfo& protoReplica);

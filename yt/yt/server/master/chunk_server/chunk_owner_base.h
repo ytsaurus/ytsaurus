@@ -157,6 +157,7 @@ private:
     NSecurityServer::TClusterResources GetDiskUsage(const TChunkOwnerDataStatistics& statistics) const;
 
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TChunkOwnerBase, 0x04c09c88);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TChunkOwnerBase);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TChunkOwnerBase)

@@ -37,6 +37,7 @@
 
 #include <yt/yt/core/phoenix/type_decl.h>
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -225,13 +226,17 @@ struct TChunkAutotomyState
     using TSaveContext = NCellMaster::TSaveContext;
     using TLoadContext = NCellMaster::TLoadContext;
 
-    PHOENIX_DECLARE_TYPE(TChunkAutotomyState, 0xd6163d92)
-    {
-        PHOENIX_REGISTER_FIELD(1, ChunkSealInfo);
-    }
+    PHOENIX_DECLARE_TYPE(TChunkAutotomyState, 0xd6163d92);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TChunkAutotomyState);
 };
 
+void TChunkAutotomyState::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, ChunkSealInfo);
+}
+
 PHOENIX_DEFINE_TYPE(TChunkAutotomyState);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkAutotomyState);
 
 ////////////////////////////////////////////////////////////////////////////////
 

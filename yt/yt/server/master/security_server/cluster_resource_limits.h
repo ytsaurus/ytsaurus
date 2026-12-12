@@ -13,6 +13,8 @@
 
 #include <yt/yt/core/ytree/fluent.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 #include <library/cpp/yt/yson/public.h>
 
 namespace NYT::NSecurityServer {
@@ -95,6 +97,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_TYPE(TClusterResourceLimits, 0x401b7d3a);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TClusterResourceLimits);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

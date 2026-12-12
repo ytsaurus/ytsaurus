@@ -6,6 +6,11 @@
 
 #include <yt/yt/server/master/cell_master/serialize.h>
 
+#include <yt/yt/core/ytree/fluent.h>
+#include <yt/yt/core/ytree/serialize.h>
+
+#include <library/cpp/yt/yson/consumer.h>
+
 namespace NYT::NCypressServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -504,6 +509,53 @@ std::optional<TInstant> TCypressNode::TExpirationProperties<TTime>::GetArmingTim
 
     const auto& [user, expiration, armingTime] = std::get<TValue>(ExpirationValue_);
     return armingTime;
+}
+
+template <class T>
+void Serialize(const TClonableBuiltinAttributePtr<T>& ptr, NYson::IYsonConsumer* consumer)
+{
+    using NYTree::Serialize;
+
+    if (ptr) {
+        Serialize(*ptr.Get(), consumer);
+    } else {
+        consumer->OnEntity();
+    }
+}
+
+template <class T>
+void Serialize(const TVersionedBuiltinAttribute<T>& attribute, NYson::IYsonConsumer* consumer)
+{
+    using NYTree::Serialize;
+
+    if (attribute.IsSet()) {
+        Serialize(attribute.Unbox(), consumer);
+    } else if (attribute.IsTombstoned()) {
+        NYTree::BuildYsonFluently(consumer)
+            .BeginAttributes()
+                .Item("tombstone").Value(true)
+            .EndAttributes()
+            .Entity();
+    } else {
+        consumer->OnEntity();
+    }
+}
+
+template <std::copyable TTime>
+void Serialize(const TCypressNode::TExpirationProperties<TTime>& properties, NYson::IYsonConsumer* consumer)
+{
+    NYTree::BuildYsonFluently(consumer)
+        .DoMap([&] (NYTree::TFluentMap fluent) {
+            if (auto view = properties.AsView()) {
+                const auto& [user, expiration, armingTime] = *view;
+                fluent
+                    .Item("user").Value(user)
+                    .Item("expiration").Value(expiration)
+                    .Item("arming_time").Value(armingTime);
+            } else if (auto lastResetTime = properties.GetLastResetTime()) {
+                fluent.Item("last_reset_time").Value(*lastResetTime);
+            }
+        });
 }
 
 ////////////////////////////////////////////////////////////////////////////////

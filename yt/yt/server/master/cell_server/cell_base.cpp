@@ -25,6 +25,7 @@
 #include <yt/yt/core/ytree/fluent.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCellServer {
 
@@ -66,6 +67,8 @@ void TCellStatus::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TCellStatus);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void ToProto(NProto::TCellStatus* protoStatus, const TCellStatus& status)
 {
@@ -112,6 +115,7 @@ void TCellBase::TPeer::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TCellBase::TPeer);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCellBase::TPeer);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -141,8 +145,6 @@ void TCellBase::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(15, MaxSnapshotId_);
     PHOENIX_REGISTER_FIELD(16, MaxChangelogId_);
 }
-
-PHOENIX_DEFINE_TYPE(TCellBase);
 
 int TCellBase::FindPeerId(const std::string& address) const
 {
@@ -450,6 +452,9 @@ bool TCellBase::IsValidPeer(int peerId) const
 {
     return 0 <= peerId && peerId < std::ssize(Peers_);
 }
+
+PHOENIX_DEFINE_TYPE(TCellBase);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TCellBase);
 
 ////////////////////////////////////////////////////////////////////////////////
 

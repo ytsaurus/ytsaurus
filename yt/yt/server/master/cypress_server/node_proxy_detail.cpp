@@ -741,6 +741,11 @@ bool TNontemplateCypressNodeProxyBase::GetBuiltinAttribute(
     auto isNative = node->IsNative();
 
     switch (key) {
+        case EInternedAttributeKey::SnapshotDump:
+            ValidateSuperuserOnAttributeAccess(Bootstrap_->GetSecurityManager(), key.Unintern());
+            Serialize(*node, consumer);
+            return true;
+
         case EInternedAttributeKey::ParentId:
             if (!NodeHasParentId(node)) {
                 break;

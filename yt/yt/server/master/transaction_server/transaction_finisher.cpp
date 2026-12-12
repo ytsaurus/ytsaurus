@@ -22,6 +22,7 @@
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/rpc/service.h>
 
@@ -111,6 +112,9 @@ void TTransactionFinishRequestBase::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTransactionFinishRequestBase);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTransactionFinishRequestBase);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void TTransactionCommitRequest::RegisterMetadata(auto&& registrar)
 {
@@ -120,6 +124,9 @@ void TTransactionCommitRequest::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTransactionCommitRequest);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTransactionCommitRequest);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void TTransactionAbortRequest::RegisterMetadata(auto&& registrar)
 {
@@ -129,11 +136,15 @@ void TTransactionAbortRequest::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTransactionAbortRequest);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTransactionAbortRequest);
+
+////////////////////////////////////////////////////////////////////////////////
 
 void TTransactionExpirationRequest::RegisterMetadata(auto&& /*registrar*/)
 { }
 
 PHOENIX_DEFINE_TYPE(TTransactionExpirationRequest);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTransactionExpirationRequest);
 
 ////////////////////////////////////////////////////////////////////////////////
 

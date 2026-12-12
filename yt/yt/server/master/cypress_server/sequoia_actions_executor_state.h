@@ -9,6 +9,7 @@
 #include <yt/yt/server/master/transaction_server/public.h>
 
 #include <yt/yt/core/phoenix/type_decl.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 namespace NYT::NCypressServer {
 
@@ -30,7 +31,10 @@ protected:
         using TLoadContext = NCellMaster::TLoadContext;
 
         PHOENIX_DECLARE_TYPE(TPreparedNodeModification, 0xe8e3c29f);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TPreparedNodeModification);
     };
+
+    friend void Serialize(const TPreparedNodeModification& value, NYson::IYsonConsumer* consumer);
 
     THashMap<
         NObjectServer::TRawObjectPtr<NTransactionServer::TTransaction>,

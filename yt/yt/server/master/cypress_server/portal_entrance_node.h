@@ -22,6 +22,7 @@ public:
 
 private:
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TPortalEntranceNode, 0x534f317e);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TPortalEntranceNode);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TPortalEntranceNode)

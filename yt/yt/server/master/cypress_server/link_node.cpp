@@ -7,6 +7,7 @@
 #include <yt/yt/core/ypath/helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NCypressServer {
 
@@ -28,6 +29,7 @@ void TLinkNode::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TLinkNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TLinkNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

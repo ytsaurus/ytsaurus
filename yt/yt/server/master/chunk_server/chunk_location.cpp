@@ -11,6 +11,7 @@
 #include <yt/yt/ytlib/node_tracker_client/helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -288,8 +289,6 @@ void TChunkLocation::RegisterMetadata(auto&& registrar)
     });
 }
 
-PHOENIX_DEFINE_TYPE(TChunkLocation);
-
 i64 TChunkLocation::GetDestroyedReplicasCount() const
 {
     i64 count = 0;
@@ -330,6 +329,11 @@ TChunkLocation::TDestroyedReplicasIterator TChunkLocation::GetDestroyedReplicasI
 {
     return TDestroyedReplicasIterator(DestroyedReplicas_[shardId], DestroyedReplicasIterators_[shardId]);
 }
+
+PHOENIX_DEFINE_TYPE(TChunkLocation);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkLocation);
+
+////////////////////////////////////////////////////////////////////////////////
 
 TChunkLocation::TDestroyedReplicasIterator::TDestroyedReplicasIterator(
     const TDestroyedReplicaSet& replicas,

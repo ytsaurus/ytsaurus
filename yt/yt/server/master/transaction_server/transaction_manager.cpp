@@ -110,6 +110,7 @@
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/rpc/response_keeper.h>
 #include <yt/yt/core/rpc/authentication_identity.h>
@@ -747,7 +748,6 @@ public:
             title,
             EmptyAttributes());
     }
-
 
     TTransaction* StartTransaction(
         ETransactionType transactionType,
@@ -2715,12 +2715,11 @@ private:
         using TSaveContext = NCellMaster::TSaveContext;
         using TLoadContext = NCellMaster::TLoadContext;
 
-        PHOENIX_DECLARE_TYPE(TTimestampHolder, 0x743671ec)
-        {
-            PHOENIX_REGISTER_FIELD(1, Timestamp);
-            PHOENIX_REGISTER_FIELD(2, RefCount);
-        }
+        PHOENIX_DECLARE_TYPE(TTimestampHolder, 0x743671ec);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTimestampHolder);
     };
+
+    friend void Serialize(const TTimestampHolder& value, NYson::IYsonConsumer* consumer);
 
     using TCtxCommitCypressTransaction = NRpc::TTypedServiceContext<
         NProto::TReqCommitCypressTransaction,
@@ -5109,7 +5108,14 @@ DEFINE_ENTITY_MAP_ACCESSORS(TTransactionManager, Transaction, TTransaction, Tran
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TTransactionManager::TTimestampHolder::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, Timestamp);
+    PHOENIX_REGISTER_FIELD(2, RefCount);
+}
+
 PHOENIX_DEFINE_TYPE(TTransactionManager::TTimestampHolder);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTransactionManager::TTimestampHolder);
 
 ////////////////////////////////////////////////////////////////////////////////
 

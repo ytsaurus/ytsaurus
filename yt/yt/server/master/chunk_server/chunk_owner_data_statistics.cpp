@@ -3,6 +3,7 @@
 #include <yt_proto/yt/client/chunk_client/proto/data_statistics.pb.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -25,8 +26,6 @@ void TChunkOwnerDataStatistics::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(6, ErasureDiskSpace);
     PHOENIX_REGISTER_FIELD(7, DataWeight);
 }
-
-PHOENIX_DEFINE_TYPE(TChunkOwnerDataStatistics);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -74,6 +73,8 @@ bool TChunkOwnerDataStatistics::operator==(const TChunkOwnerDataStatistics& othe
             !other.IsDataWeightValid() ||
             DataWeight == other.DataWeight);
 }
+
+PHOENIX_DEFINE_TYPE(TChunkOwnerDataStatistics);
 
 ////////////////////////////////////////////////////////////////////////////////
 

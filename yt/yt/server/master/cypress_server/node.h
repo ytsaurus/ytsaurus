@@ -25,6 +25,7 @@
 #include <yt/yt/library/erasure/public.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_decl.h>
 
 #include <library/cpp/yt/memory/ref_tracked.h>
 
@@ -77,6 +78,7 @@ struct TNullVersionedBuiltinAttribute
     using TLoadContext = TStreamLoadContext;
 
     PHOENIX_DECLARE_TYPE(TNullVersionedBuiltinAttribute, 0x1c2f88e3);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TNullVersionedBuiltinAttribute);
 };
 
 struct TTombstonedVersionedBuiltinAttribute
@@ -86,6 +88,7 @@ struct TTombstonedVersionedBuiltinAttribute
     using TLoadContext = TStreamLoadContext;
 
     PHOENIX_DECLARE_TYPE(TTombstonedVersionedBuiltinAttribute, 0xcfb5f765);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTombstonedVersionedBuiltinAttribute);
 };
 
 template <class T>
@@ -377,7 +380,11 @@ public:
         bool Tombstone = false;
 
         PHOENIX_DECLARE_TYPE(TMutableSequoiaProperties, 0x4b07ccce);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TMutableSequoiaProperties);
     };
+
+    friend void Serialize(const TMutableSequoiaProperties& value, NYson::IYsonConsumer* consumer);
+
     DEFINE_BYREF_RW_PROPERTY(std::unique_ptr<TMutableSequoiaProperties>, MutableSequoiaProperties);
 
     using TObject::TObject;
@@ -492,6 +499,7 @@ private:
     // Similar methods are also declared in TObject but starting from TCypressNode
     // they become virtual.
     PHOENIX_DECLARE_VIRTUAL_TYPE(TCypressNode, 0x6df7b82a);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TCypressNode);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TCypressNode)
@@ -509,6 +517,15 @@ struct TCypressNodeIdComparer
 };
 
 NObjectServer::TVersionedObjectId GetObjectId(const TCypressNode* object);
+
+template <class T>
+void Serialize(const TClonableBuiltinAttributePtr<T>& ptr, NYson::IYsonConsumer* consumer);
+
+template <class T>
+void Serialize(const TVersionedBuiltinAttribute<T>& attribute, NYson::IYsonConsumer* consumer);
+
+template <std::copyable TTime>
+void Serialize(const TCypressNode::TExpirationProperties<TTime>& properties, NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

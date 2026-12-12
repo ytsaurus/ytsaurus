@@ -14,6 +14,7 @@
 #include <yt/yt/core/misc/collection_helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -158,8 +159,6 @@ void TClusterResourceLimits::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(5, TabletStaticMemory_);
     PHOENIX_REGISTER_FIELD(6, MasterMemory_);
 }
-
-PHOENIX_DEFINE_TYPE(TClusterResourceLimits);
 
 void TClusterResourceLimits::Save(NCypressServer::TSerializeNodeContext& context) const
 {
@@ -395,6 +394,9 @@ void TClusterResourceLimits::IncreaseWithInfinityAllowed(
         &TMasterMemoryLimits::IncreaseWithInfinityAllowed,
         /*UseUnderlyingValue*/ false>(*this, that, diskSpaceDefault);
 }
+
+PHOENIX_DEFINE_TYPE(TClusterResourceLimits);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TClusterResourceLimits);
 
 ////////////////////////////////////////////////////////////////////////////////
 

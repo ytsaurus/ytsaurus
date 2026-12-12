@@ -31,6 +31,7 @@
 #include <yt/yt/client/table_client/unversioned_row.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
@@ -69,16 +70,22 @@ struct TTableUpdateQueueRecord
     using TSaveContext = NCellMaster::TSaveContext;
     using TLoadContext = NCellMaster::TLoadContext;
 
-    PHOENIX_DECLARE_TYPE(TTableUpdateQueueRecord, 0x8da78285)
-    {
-        PHOENIX_REGISTER_FIELD(1, Table);
-        PHOENIX_REGISTER_FIELD(2, Row);
-        PHOENIX_REGISTER_FIELD(3, SequenceNumber);
-        PHOENIX_REGISTER_FIELD(4, Action);
-    }
+    PHOENIX_DECLARE_TYPE(TTableUpdateQueueRecord, 0x8da78285);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTableUpdateQueueRecord);
 };
 
+void TTableUpdateQueueRecord::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, Table);
+    PHOENIX_REGISTER_FIELD(2, Row);
+    PHOENIX_REGISTER_FIELD(3, SequenceNumber);
+    PHOENIX_REGISTER_FIELD(4, Action);
+}
+
 PHOENIX_DEFINE_TYPE(TTableUpdateQueueRecord);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTableUpdateQueueRecord);
+
+////////////////////////////////////////////////////////////////////////////////
 
 struct TTableUpdateQueueState
 {
@@ -95,16 +102,20 @@ struct TTableUpdateQueueState
     using TSaveContext = NCellMaster::TSaveContext;
     using TLoadContext = NCellMaster::TLoadContext;
 
-    PHOENIX_DECLARE_TYPE(TTableUpdateQueueState, 0xba6eb808)
-    {
-        PHOENIX_REGISTER_FIELD(1, Records);
-        PHOENIX_REGISTER_FIELD(2, OngoingFlushTransactionId);
-        PHOENIX_REGISTER_FIELD(3, NextRecordSequenceNumber);
-        PHOENIX_REGISTER_FIELD(4, LastFlushedSequenceNumber);
-    }
+    PHOENIX_DECLARE_TYPE(TTableUpdateQueueState, 0xba6eb808);
+    PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTableUpdateQueueState);
 };
 
+void TTableUpdateQueueState::RegisterMetadata(auto&& registrar)
+{
+    PHOENIX_REGISTER_FIELD(1, Records);
+    PHOENIX_REGISTER_FIELD(2, OngoingFlushTransactionId);
+    PHOENIX_REGISTER_FIELD(3, NextRecordSequenceNumber);
+    PHOENIX_REGISTER_FIELD(4, LastFlushedSequenceNumber);
+}
+
 PHOENIX_DEFINE_TYPE(TTableUpdateQueueState);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTableUpdateQueueState);
 
 ////////////////////////////////////////////////////////////////////////////////
 

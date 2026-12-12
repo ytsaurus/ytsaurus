@@ -7,6 +7,8 @@
 
 #include <yt/yt/server/lib/misc/assert_sizeof.h>
 
+#include <yt/yt/core/phoenix/yson_decl.h>
+
 namespace NYT::NTabletServer {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -53,7 +55,10 @@ private:
         void MaterializeNode(NCypressServer::TMaterializeNodeContext* context);
 
         PHOENIX_DECLARE_TYPE(TTabletOwnerAttributes, 0x845e811c);
+        PHOENIX_DECLARE_YSON_DUMPABLE_MIXIN(TTabletOwnerAttributes);
     };
+
+    friend void Serialize(const TTabletOwnerAttributes& value, NYson::IYsonConsumer* consumer);
 
 public:
     DECLARE_EXTRA_PROPERTY_HOLDER(TTabletOwnerAttributes, TabletOwnerAttributes);
@@ -136,6 +141,7 @@ private:
     void ValidateExpectedTabletState(TStringBuf message, bool allowFrozen) const;
 
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TTabletOwnerBase, 0xd1f3a7c2);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TTabletOwnerBase);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TTabletOwnerBase)

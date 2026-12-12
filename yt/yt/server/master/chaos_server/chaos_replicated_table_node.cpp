@@ -11,6 +11,7 @@
 #include <yt/yt/server/lib/misc/interned_attributes.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChaosServer {
 
@@ -77,8 +78,6 @@ void TChaosReplicatedTableNode::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(6, QueueAgentStage_);
 }
 
-PHOENIX_DEFINE_TYPE(TChaosReplicatedTableNode);
-
 void TChaosReplicatedTableNode::CheckInvariants(NCellMaster::TBootstrap* bootstrap) const
 {
     NCypressServer::TCypressNode::CheckInvariants(bootstrap);
@@ -137,6 +136,10 @@ bool TChaosReplicatedTableNode::HasNonEmptySchema() const
     const auto& schema = GetSchema();
     return schema && !schema->AsCompactTableSchema()->IsEmpty();
 }
+
+PHOENIX_DEFINE_TYPE(TChaosReplicatedTableNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChaosReplicatedTableNode);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NChaosServer

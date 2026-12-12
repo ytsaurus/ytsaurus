@@ -3,6 +3,7 @@
 #include <yt/yt/server/master/cell_master/serialize.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -32,6 +33,7 @@ void TS3Medium::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TS3Medium);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TS3Medium);
 
 ////////////////////////////////////////////////////////////////////////////////
 

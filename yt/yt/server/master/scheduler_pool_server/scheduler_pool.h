@@ -72,6 +72,7 @@ private:
     void OnAfterLoad(NCellMaster::TLoadContext& context);
 
     PHOENIX_DECLARE_TYPE(TSchedulerPool, 0xa40453bc);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TSchedulerPool);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TSchedulerPool)
@@ -105,6 +106,7 @@ private:
     mutable NScheduler::TStrategyTreeConfigPtr MemoizedDeserializedPoolTreeConfig_;
 
     PHOENIX_DECLARE_TYPE(TSchedulerPoolTree, 0xb1a518e8);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TSchedulerPoolTree);
 };
 
 DEFINE_MASTER_OBJECT_TYPE(TSchedulerPoolTree)

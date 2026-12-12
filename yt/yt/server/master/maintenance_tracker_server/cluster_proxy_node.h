@@ -20,6 +20,7 @@ private:
     using TLoadContext = NCellMaster::TLoadContext;
 
     PHOENIX_DECLARE_POLYMORPHIC_TYPE(TClusterProxyNode, 0xe4e7051b);
+    PHOENIX_DECLARE_YSON_DUMPABLE_POLYMORPHIC_MIXIN(TClusterProxyNode);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

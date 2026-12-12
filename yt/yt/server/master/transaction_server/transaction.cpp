@@ -16,6 +16,7 @@
 #include <yt/yt/ytlib/transaction_client/helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 #include <yt/yt/core/ytree/fluent.h>
 
@@ -114,6 +115,7 @@ void TBranchedNodeSet::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TBranchedNodeSet);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TBranchedNodeSet);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -188,8 +190,6 @@ void TBulkInsertState::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(4, DescendantTransactionsPresentedInTimestampHolder_);
 }
 
-PHOENIX_DEFINE_TYPE(TBulkInsertState);
-
 void TBulkInsertState::FindTopmostTransaction()
 {
     if (TopmostTransaction_ == nullptr) {
@@ -214,6 +214,9 @@ void TBulkInsertState::AddToLockableDynamicTables(TLockableDynamicTables&& locka
     }
 }
 
+PHOENIX_DEFINE_TYPE(TBulkInsertState);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TBulkInsertState);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 void TTransaction::TExportEntry::RegisterMetadata(auto&& registrar)
@@ -223,6 +226,7 @@ void TTransaction::TExportEntry::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TTransaction::TExportEntry);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTransaction::TExportEntry);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -272,6 +276,11 @@ void TTransaction::RegisterMetadata(auto&& registrar)
                 "relies on all transactions being externalized, so this may lead to data corruption; "
                 "please abort said transaction")
                 .With("TransactionId", this_->Id_);
+        })
+        .YsonDumper([] (const TThis* this_, IYsonConsumer* consumer) {
+            consumer->OnBeginMap();
+            NPhoenix::NDetail::YsonSerializeFieldsImpl(static_cast<const TObject*>(this_), consumer);
+            consumer->OnEndMap();
         })();
 
     registrar.PropertyField(
@@ -429,8 +438,6 @@ void TTransaction::RegisterMetadata(auto&& registrar)
                 EMasterReign::StrongOrderingTags_26_2 <= version;
         })();
 }
-
-PHOENIX_DEFINE_TYPE(TTransaction);
 
 const TTransaction* TTransaction::GetTopmostTransaction() const
 {
@@ -668,6 +675,9 @@ TYsonString TTransaction::GetErrorDescription() const
             DumpTransaction(fluent, this, true);
         });
 }
+
+PHOENIX_DEFINE_TYPE(TTransaction);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTransaction);
 
 ////////////////////////////////////////////////////////////////////////////////
 

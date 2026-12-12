@@ -37,6 +37,7 @@
 #include <yt/yt/client/object_client/helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NTableServer {
 
@@ -72,6 +73,7 @@ void TDynamicTableLock::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TDynamicTableLock);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TDynamicTableLock);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -124,8 +126,6 @@ void TTableNode::TDynamicTableAttributes::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(38, CustomRuntimeData);
 }
 
-PHOENIX_DEFINE_TYPE(TTableNode::TDynamicTableAttributes);
-
 #define FOR_EACH_COPYABLE_ATTRIBUTE(XX) \
     XX(Dynamic) \
     XX(Atomicity) \
@@ -173,6 +173,11 @@ void TTableNode::TDynamicTableAttributes::MaterializeNode(TMaterializeNodeContex
     TabletBalancerConfig = ConvertTo<NTabletBalancer::TMasterTableTabletBalancerConfigPtr>(Load<TYsonString>(*context));
     MountConfigStorage = ConvertTo<TMountConfigStoragePtr>(Load<TYsonString>(*context));
 }
+
+PHOENIX_DEFINE_TYPE(TTableNode::TDynamicTableAttributes);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTableNode::TDynamicTableAttributes);
+
+////////////////////////////////////////////////////////////////////////////////
 
 #undef FOR_EACH_COPYABLE_ATTRIBUTE
 
@@ -346,8 +351,6 @@ void TTableNode::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(4, DynamicTableAttributes_,
         .template Serializer<TUniquePtrSerializer<>>());
 }
-
-PHOENIX_DEFINE_TYPE(TTableNode);
 
 bool TTableNode::IsDynamic() const
 {
@@ -872,6 +875,9 @@ THunkStorageNode* TTableNode::GetHunkStorage() const
 }
 
 DEFINE_EXTRA_PROPERTY_HOLDER(TTableNode, TTableNode::TDynamicTableAttributes, DynamicTableAttributes);
+
+PHOENIX_DEFINE_TYPE(TTableNode);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TTableNode);
 
 ////////////////////////////////////////////////////////////////////////////////
 

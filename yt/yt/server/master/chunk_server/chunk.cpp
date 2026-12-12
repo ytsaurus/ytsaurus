@@ -32,6 +32,7 @@
 #include <yt/yt/core/misc/collection_helpers.h>
 
 #include <yt/yt/core/phoenix/type_def.h>
+#include <yt/yt/core/phoenix/yson_def.h>
 
 namespace NYT::NChunkServer {
 
@@ -75,6 +76,7 @@ void TChunkExportData::RegisterMetadata(auto&& registrar)
 }
 
 PHOENIX_DEFINE_TYPE(TChunkExportData);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunkExportData);
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -338,8 +340,6 @@ void TChunk::RegisterMetadata(auto&& registrar)
         }
     });
 }
-
-PHOENIX_DEFINE_TYPE(TChunk);
 
 void TChunk::AddParent(TChunkTree* parent)
 {
@@ -1058,6 +1058,9 @@ TStoredChunkReplicaList TChunk::GetStoredReplicaList(bool includeNonOnlineReplic
     }
     return replicas;
 }
+
+PHOENIX_DEFINE_TYPE(TChunk);
+PHOENIX_DEFINE_YSON_DUMPABLE_TYPE_MIXIN(TChunk);
 
 ////////////////////////////////////////////////////////////////////////////////
 
