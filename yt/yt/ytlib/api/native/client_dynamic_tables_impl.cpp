@@ -2522,7 +2522,7 @@ std::vector<TLegacyOwningKey> TClient::PickUniformPivotKeys(
 
     auto schema = ConvertTo<TTableSchemaPtr>(TYsonString(rspOrError.Value()->value()));
 
-    return NQueryClient::ComputeUniformPivotKeys(*schema, tabletCount);
+    return ComputeUniformPivotKeys(*schema, tabletCount);
 }
 
 void TClient::DoReshardTableWithPivotKeys(
