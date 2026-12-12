@@ -6693,14 +6693,18 @@ class TestChaosMetaCluster(ChaosTestBase):
             for lease_id in lease_ids:
                 wait(lambda: get_chaos_lease_from_orchid(disabled_cell, lease_id)["state"] == "normal", ignore_exceptions=True)
 
-            remove(f"#{lease_ids[0]}")
-
             for lease_id in lease_ids:
                 with raises_yt_error("Node .* has no child with key .*"):
                     get_chaos_lease_from_orchid(enabled_cell, lease_id)
 
                 retry_enabled_cell(lambda: get(f"#{lease_id}"))
                 retry_enabled_cell(lambda: ping_chaos_lease(lease_id))
+
+            remove(f"#{lease_ids[0]}")
+
+            for lease_id in lease_ids:
+                with raises_yt_error("Node .* has no child with key .*"):
+                    get_chaos_lease_from_orchid(disabled_cell, lease_id)
 
         check_suspend(alpha_cell, beta_cell)
         check_suspend(beta_cell, alpha_cell)
