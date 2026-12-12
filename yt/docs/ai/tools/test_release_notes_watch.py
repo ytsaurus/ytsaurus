@@ -255,6 +255,30 @@ class TaskletTests(TestCase):
         with patch.dict(watch.os.environ, ELIZA_TOKEN="fake"), patch.object(watch, "fetch", return_value=reply):
             self.assertRaises(watch.ServiceError, watch.editorial, "text", {"body": "text", "created_at": "date"})
 
+    def test_incomplete_editorial_response(self):
+        def answer(content):
+            return {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+
+        release = {"body": "text", "created_at": "date"}
+        missing = answer('{"ok":true}')
+        valid = answer('{"ok":false,"reason":"Проверить термин"}')
+        with patch.dict(watch.os.environ, ELIZA_TOKEN="fake"):
+            with patch.object(watch, "fetch", side_effect=[missing, valid]) as fetch:
+                self.assertFalse(watch.editorial("text", release)["ok"])
+                self.assertEqual(fetch.call_count, 2)
+            with patch.object(watch, "fetch", return_value=missing) as fetch:
+                with self.assertRaisesRegex(watch.ServiceError, "ok и reason"):
+                    watch.editorial("text", release)
+                self.assertEqual(fetch.call_count, 2)
+            with patch.object(watch, "fetch", return_value={"error": "private"}) as fetch:
+                with self.assertRaisesRegex(watch.ServiceError, "choices"):
+                    watch.editorial("text", release)
+                fetch.assert_called_once()
+
+    def test_safe_error_fields(self):
+        self.assertIn("merge", watch.failure(KeyError("merge")))
+        self.assertNotIn("sensitive", watch.failure(KeyError("sensitive")))
+
     def test_report_on_failure(self):
         import json
         import tempfile
@@ -353,6 +377,50 @@ class NotificationTests(TestCase):
         with patch.object(watch, "fetch", side_effect=pages) as fetch:
             watch.notify(self.report, "fake")
             self.assertIn("page_token=second", fetch.call_args.args[0])
+
+    def status_only(self, url, *, token, payload=None):
+        if url.startswith(watch.JNS + "history?"):
+            raise watch.HistoryDenied("JNS history HTTP 403")
+        if url.startswith(watch.JNS + "status?"):
+            return {"messages": [row for row in self.history if row["request_id"] in url]}
+        return self.fake_jns(url, token=token, payload=payload)
+
+    def test_status_only_delivery(self):
+        with patch.object(watch, "fetch", side_effect=self.status_only), patch.object(watch.time, "sleep"):
+            self.deliver = False
+            self.assertRaises(watch.ServiceError, watch.notify, self.report, "fake")
+            self.deliver = True
+            watch.notify(self.report, "fake")
+            self.assertEqual(len(self.report["notifications"]), 1)
+            watch.notify(self.report, "fake")
+            self.assertEqual(self.report["notification_mode"], "status_only")
+            self.assertEqual(len(self.sent), 2)
+            self.row["decision"] = "ручная проверка"
+            watch.notify(self.report, "fake")
+            self.assertEqual(len({p["request_id"] for p in self.sent}), 3)
+
+    def test_no_send_without_status(self):
+        for response in (
+            {"messages": [dict(self.entry, done_at=0)]},
+            {"messages": [dict(self.entry, method="email")]},
+            {},
+            watch.ServiceError("status HTTP 403"),
+        ):
+            with patch.object(watch, "fetch", side_effect=[watch.HistoryDenied(), response]) as fetch:
+                self.assertRaises(watch.ServiceError, watch.notify, self.report, "fake")
+                self.assertEqual(fetch.call_count, 2)
+                for call in fetch.call_args_list:
+                    self.assertNotIn("payload", call.kwargs)
+
+    def test_history_denied_only_on_history_endpoint(self):
+        for method, expected in (("history", watch.HistoryDenied), ("status", watch.ServiceError)):
+            url = watch.JNS + method + "?project=yt_docs"
+            with patch.object(watch.request, "build_opener") as opener:
+                opener.return_value.open.side_effect = watch.error.HTTPError(url, 403, "private", {}, None)
+                with self.assertRaises(expected) as ctx:
+                    watch.fetch(url, token="fake")
+                self.assertIs(type(ctx.exception), expected)
+                self.assertNotIn("private", str(ctx.exception))
 
     def test_preserve_results_when_history_unavailable(self):
         import json

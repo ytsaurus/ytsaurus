@@ -35,6 +35,10 @@ class ServiceError(Exception):
     pass
 
 
+class HistoryDenied(ServiceError):
+    pass
+
+
 class NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
@@ -63,8 +67,11 @@ def fetch(url, *, token=None, diff=False, payload=None):
                     raise ServiceError("Превышен размер ответа API")
                 return raw.decode() if diff else json.loads(raw)
         except error.HTTPError as exc:
+            if exc.code == 403 and url.startswith(JNS + "history?"):
+                raise HistoryDenied("JNS history HTTP 403") from None
             if data or exc.code not in (429, 500, 502, 503, 504) or attempt == 3:
-                raise ServiceError(f"{req.host} HTTP {exc.code}") from None
+                endpoint = req.host + (parse.urlsplit(url).path if url.startswith(JNS) else "")
+                raise ServiceError(f"{endpoint} HTTP {exc.code}") from None
         except OSError:
             if data or attempt == 3:
                 raise ServiceError(f"{req.host} недоступен") from None
@@ -192,17 +199,39 @@ def editorial(block, release):
             {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
         ],
     }
-    reply = fetch(ELIZA, token=os.environ["ELIZA_TOKEN"], payload=payload)
+    # Не передавать ошибочный ответ обратно модели. Одна повторная попытка
+    # допустима только при нарушении формата, не при отказе API.
+    for attempt in range(2):
+        reply = fetch(ELIZA, token=os.environ["ELIZA_TOKEN"], payload=payload)
+        if not isinstance(reply, dict) or not reply.get("choices"):
+            raise ServiceError("Eliza: нет вариантов ответа (choices)")
+        try:
+            return parse_verdict(reply)
+        except (KeyError, TypeError, IndexError, ValueError, ServiceError):
+            if attempt:
+                raise ServiceError("Eliza: не получены корректные поля ok и reason за две попытки") from None
+            payload["messages"][0]["content"] = (
+                PROMPT + '\nОбязательны два поля: ok (true/false) и reason (непустая строка). Не используй Markdown.'
+            )
+
+
+def parse_verdict(reply):
     choice = reply["choices"][0]
     if choice["finish_reason"] != "stop":
         raise ServiceError("Редакторская проверка не завершена")
     verdict = json.loads(choice["message"]["content"])
-    if type(verdict["ok"]) is not bool or not isinstance(verdict["reason"], str) or not verdict["reason"].strip():
+    if (
+        not isinstance(verdict, dict)
+        or type(verdict.get("ok")) is not bool
+        or not isinstance(verdict.get("reason"), str)
+        or not verdict["reason"].strip()
+    ):
         raise ServiceError("Некорректный ответ редактора")
     return {"ok": verdict["ok"], "reason": verdict["reason"][:1200]}
 
 
 def inspect(number, imports, rows, trunk, result):
+    result["stage"] = "GitHub PR"
     path = f"pulls/{number}"
     pr = gh(path)
     if pr["head"]["ref"] != policy.BRANCH:
@@ -216,6 +245,7 @@ def inspect(number, imports, rows, trunk, result):
     result["imports"] = [f"https://a.yandex-team.ru/review/{n}" for n in imports]
     policy.require(len(imports) <= 1, "Несколько импортов одного PR")
     if imports:
+        result["stage"] = "Arcanum PR"
         result["auto_merge"] = details(imports[0])["auto_merge"]
     if not imports and pr["comments"]:
         comments = gh(path.replace("pulls/", "issues/") + "/comments?per_page=100")
@@ -227,6 +257,7 @@ def inspect(number, imports, rows, trunk, result):
         internal = imports[0]
         iteration, auto = snapshot(internal, result["github"], sha)
         result.update(iteration=iteration[0], auto_merge=auto, preview="Не проверено")
+    result["stage"] = "GitHub files"
     files = gh(path + "/files?per_page=100")
     version, block = policy.insertion(files)
     file = files[0]
@@ -237,19 +268,24 @@ def inspect(number, imports, rows, trunk, result):
     tag = component.tag(version)
     release_path = "releases/tags/" + tag
     repo = "ytsaurus/" + component.repo
+    result["stage"] = "GitHub Release"
     release = gh(release_path, repo)
     policy.require(policy.expected_release(release, version, component, block) == block, "Текст расходится с релизом")
     result["release"] = release["html_url"]
+    result["stage"] = "Arc trunk"
     old = arc("show", f"{trunk}:{name}")
+    result["stage"] = "GitHub contents"
     base = gh(f"contents/{name}?ref={revision(pr['base']['sha'])}")
     policy.verify_files(old, version, block, file, base["sha"], gh(path, diff=True))
     for other in rows:
         if other in imports:
             continue
+        result["stage"] = f"Arcanum #{other}"
         _, start, end = active(other)
         changes = arc("diff", start, end, name)
         added = "\n".join(line for line in changes.splitlines() if line.startswith("+"))
         policy.require(not policy.contains_version(added, version), f"Возможный дубль в Arcanum #{other}")
+    result["stage"] = "GitHub build-docs"
     runs = gh(f"commits/{sha}/check-runs?per_page=100")
     policy.require(
         runs["total_count"] == len(runs["check_runs"])
@@ -262,13 +298,17 @@ def inspect(number, imports, rows, trunk, result):
         "Нет успешного build-docs на текущем SHA",
     )
     if imports:
+        result["stage"] = "Arcanum import"
         verify_import(internal, iteration, file, old, result)
+    result["stage"] = "Eliza"
     result["editorial"] = editorial(block, release)
+    result["stage"] = "Повторная сверка GitHub и Arcanum"
     final = gh(path)
     policy.unchanged(pr, final, imported=bool(imports))
     policy.require(gh(release_path, repo) == release and reviews() == rows, "Релиз или список импортов изменился")
     if imports:
         policy.require(snapshot(internal, result["github"], sha) == (iteration, auto), "Импорт изменился")
+    result.pop("stage", None)
     policy.require(result["editorial"]["ok"], "Есть редакторские замечания")
     return "импорт сверен, требуется preview" if imports else "кандидат на импорт"
 
@@ -276,6 +316,37 @@ def inspect(number, imports, rows, trunk, result):
 def failure(exc):
     if isinstance(exc, ServiceError):
         return str(exc)
+    if (
+        isinstance(exc, KeyError)
+        and exc.args
+        and exc.args[0]
+        in {
+            "data",
+            "commit_ids",
+            "base",
+            "merge",
+            "sha",
+            "app",
+            "slug",
+            "head_sha",
+            "check_runs",
+            "total_count",
+            "conclusion",
+            "name",
+            "id",
+            "status",
+            "patch",
+            "choices",
+            "entries",
+            "messages",
+            "ARC_BIN",
+            "ARCADIA_PATH",
+            "ELIZA_TOKEN",
+            "ARCANUM_TOKEN",
+            "TARGET_REVISION",
+        }
+    ):
+        return f"Нет поля {exc.args[0]}"
     return type(exc).__name__
 
 
@@ -296,6 +367,7 @@ def run(report):
             if result["decision"] == "другая ветка":
                 continue
         except policy.Review as exc:
+            result.pop("stage", None)
             result.update(decision="ручная проверка", reason=str(exc))
         except Exception as exc:
             result.update(decision="нет решения", reason=failure(exc))
@@ -344,7 +416,7 @@ def notifications(report):
         subject = f"YTsaurus · PR #{number}"
         if "file" in row:
             subject += f" · {Path(row['file']).stem} {row['version']}"
-        lines = [subject, decision.capitalize(), reason]
+        lines = [subject, decision.capitalize(), row.get("stage", ""), reason]
         if reason == "Есть редакторские замечания":
             # Комментарий модели — только пояснение. Ссылки формируем сами.
             comment = re.sub(r"\S*(?:@|://|www\.|\.[a-zA-Z]{2,})\S*", "", row["editorial"]["reason"])
@@ -358,15 +430,52 @@ def notifications(report):
         yield number, digest(decision + "\n" + reason), "\n".join(filter(None, lines))
 
 
-def check_delivery(token, request_id):
+def delivery_status(token, request_id):
     query = parse.urlencode({"project": TEMPLATE["project"], "request_id": request_id})
+    reply = fetch(JNS + "status?" + query, token=token)
+    messages = reply.get("messages") if isinstance(reply, dict) else None
+    if not isinstance(messages, list) or len(messages) > 1 or (messages and not isinstance(messages[0], dict)):
+        raise ServiceError("JNS status: неоднозначный ответ")
+    if not messages:
+        return None
+    message = messages[0]
+    if message.get("resolved_target") != LOGIN or message.get("method") != "yachats":
+        raise ServiceError("JNS status: получатель или метод не совпадает")
+    if not isinstance(message.get("done_at"), int) or message["done_at"] <= 0:
+        return "pending"
+    if type(message.get("success")) is not bool:
+        raise ServiceError("JNS status: нет результата доставки")
+    return "delivered" if message["success"] else "failed"
+
+
+def request_key(item, state, previous):
+    return "yt-rn-" + digest(f"{item}:{state}:{previous}")
+
+
+def pending_request(token, item, state):
+    # Нет права читать общую историю. Запрашиваем только свой request_id.
+    # Не повторяем отправку при неопределённом статусе.
+    previous = ""
+    for _ in range(10):
+        key = request_key(item, state, previous)
+        status = delivery_status(token, key)
+        if status is None:
+            return key
+        if status == "delivered":
+            return None
+        if status == "pending":
+            raise ServiceError("JNS: предыдущая доставка ещё не завершена")
+        previous = key
+    raise ServiceError("JNS: превышено число неудачных попыток доставки")
+
+
+def check_delivery(token, request_id):
     for delay in (1, 2, 4):
         time.sleep(delay)
-        messages = fetch(JNS + "status?" + query, token=token)["messages"]
-        if len(messages) == 1 and messages[0].get("done_at"):
-            message = messages[0]
-            if message["resolved_target"] == LOGIN and message["method"] == "yachats" and message["success"]:
-                return
+        status = delivery_status(token, request_id)
+        if status == "delivered":
+            return
+        if status == "failed":
             break
     raise ServiceError("Доставка в Мессенджер не подтверждена")
 
@@ -375,15 +484,24 @@ def notify(report, token):
     if not token:
         raise ServiceError("Нет токена JNS")
     report["notifications"] = []
-    delivered, attempted = notification_history(token)
-    failures = 0
+    try:
+        delivered, attempted = notification_history(token)
+    except HistoryDenied:
+        delivered, attempted = None, {}
+        report["notification_mode"] = "status_only"
+    failures = []
     for item, state, message in notifications(report):
-        if item in delivered and delivered[item]["labels"]["state"] == state:
-            continue
-        previous = attempted.get(item, {}).get("request_id", "")
+        if delivered is None:
+            key = pending_request(token, item, state)
+            if key is None:
+                continue
+        else:
+            if item in delivered and delivered[item]["labels"]["state"] == state:
+                continue
+            key = request_key(item, state, attempted.get(item, {}).get("request_id", ""))
         payload = {
             **TEMPLATE,
-            "request_id": "yt-rn-" + digest(f"{item}:{state}:{previous}"),
+            "request_id": key,
             "recipient": {"yachats": {"internal": [{"login": LOGIN}]}},
             "labels": {"source": TEMPLATE["template"], "item": item, "state": state},
             "params": {"message": {"string_value": message}},
@@ -394,10 +512,10 @@ def notify(report, token):
                 raise ServiceError("JNS не принял сообщение")
             check_delivery(token, payload["request_id"])
             report["notifications"].append(payload["request_id"])
-        except (ServiceError, ValueError):
-            failures += 1
+        except (ServiceError, ValueError) as exc:
+            failures.append(failure(exc))
     if failures:
-        raise ServiceError(f"JNS не подтвердил доставку сообщений ({failures})")
+        raise ServiceError(f"JNS не подтвердил доставку сообщений ({len(failures)}): {failures[0]}")
 
 
 def main(send_notifications=False):
