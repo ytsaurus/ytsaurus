@@ -694,7 +694,6 @@ func (r *LinkNodeRequest) SetRetry(retry bool) {
 }
 
 var _ TransactionalRequest = (*ConcatenateNodesRequest)(nil)
-var _ MutatingRequest = (*ConcatenateNodesRequest)(nil)
 
 type ConcatenateNodesRequest struct {
 	*rpc_proxy.TReqConcatenateNodes
@@ -723,18 +722,6 @@ func (r ConcatenateNodesRequest) Path() (string, bool) {
 
 func (r *ConcatenateNodesRequest) SetTxOptions(opts *TransactionOptions) {
 	r.TransactionalOptions = convertTransactionOptions(opts.TransactionOptions)
-}
-
-func (r *ConcatenateNodesRequest) HasMutatingOptions() bool {
-	return r.MutatingOptions != nil
-}
-
-func (r *ConcatenateNodesRequest) SetMutatingOptions(opts *yt.MutatingOptions) {
-	r.MutatingOptions = convertMutatingOptions(opts)
-}
-
-func (r *ConcatenateNodesRequest) SetRetry(retry bool) {
-	*r.MutatingOptions.Retry = retry
 }
 
 var _ TransactionalRequest = (*StartTxRequest)(nil)

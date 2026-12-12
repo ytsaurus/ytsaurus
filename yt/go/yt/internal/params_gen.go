@@ -688,7 +688,6 @@ func writeConcatenateOptions(w *yson.Writer, o *yt.ConcatenateOptions) {
 		return
 	}
 	writeTransactionOptions(w, o.TransactionOptions)
-	writeMutatingOptions(w, o.MutatingOptions)
 }
 
 func logConcatenateOptions(o *yt.ConcatenateOptions) []log.Field {
@@ -697,7 +696,6 @@ func logConcatenateOptions(o *yt.ConcatenateOptions) []log.Field {
 	}
 	fields := []log.Field{}
 	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
-	fields = append(fields, logMutatingOptions(o.MutatingOptions)...)
 	return fields
 }
 
@@ -4056,10 +4054,6 @@ func (p *ConcatenateParams) MarshalHTTP(w *yson.Writer) {
 
 func (p *ConcatenateParams) TransactionOptions() **yt.TransactionOptions {
 	return &p.options.TransactionOptions
-}
-
-func (p *ConcatenateParams) MutatingOptions() **yt.MutatingOptions {
-	return &p.options.MutatingOptions
 }
 
 type StartTxParams struct {

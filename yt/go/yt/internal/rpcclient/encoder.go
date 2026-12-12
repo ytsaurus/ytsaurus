@@ -17,6 +17,7 @@ import (
 	"go.ytsaurus.tech/yt/go/ypath"
 	"go.ytsaurus.tech/yt/go/yson"
 	"go.ytsaurus.tech/yt/go/yt"
+	"go.ytsaurus.tech/yt/go/yt/internal"
 	"go.ytsaurus.tech/yt/go/yterrors"
 )
 
@@ -506,17 +507,20 @@ func (e *Encoder) Concatenate(
 	if opts == nil {
 		opts = &yt.ConcatenateOptions{}
 	}
+	if err = internal.ValidateConcatenatePaths(sources, destination); err != nil {
+		return
+	}
 
 	srcPaths := make([][]byte, 0, len(sources))
 	for _, source := range sources {
-		srcPath, err := convertRichPath(source)
+		srcPath, err := convertConcatenatePath(source)
 		if err != nil {
 			return xerrors.Errorf("unable to serialize source path: %w", err)
 		}
 		srcPaths = append(srcPaths, srcPath)
 	}
 
-	dstPath, err := convertRichPath(destination)
+	dstPath, err := convertConcatenatePath(destination)
 	if err != nil {
 		return xerrors.Errorf("unable to serialize destination path: %w", err)
 	}
@@ -526,7 +530,6 @@ func (e *Encoder) Concatenate(
 		DstPath:              dstPath,
 		Fetcher:              nil, // The proxy uses its default fetcher config, as with the C++ RPC client.
 		TransactionalOptions: convertTransactionOptions(opts.TransactionOptions),
-		MutatingOptions:      convertMutatingOptions(opts.MutatingOptions),
 	}
 
 	call := e.newCall(MethodConcatenateNodes, NewConcatenateNodesRequest(req), nil)
@@ -535,6 +538,17 @@ func (e *Encoder) Concatenate(
 	var rsp rpc_proxy.TRspConcatenateNodes
 	err = e.Invoke(ctx, call, &rsp)
 	return
+}
+
+// convertConcatenatePath accepts only path types whose attributes convertRichPath can serialize.
+// Attributes of other types would be lost, and append would silently become overwrite.
+func convertConcatenatePath(path ypath.YPath) ([]byte, error) {
+	switch path.(type) {
+	case ypath.Path, *ypath.Path, ypath.Rich, *ypath.Rich, yt.NodeID:
+		return convertRichPath(path)
+	default:
+		return nil, xerrors.Errorf("unsupported path type %T", path)
+	}
 }
 
 var _ yt.FileClient = (*client)(nil)
