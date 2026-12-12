@@ -220,20 +220,20 @@ type Config struct {
 
 	// CompressionBlockSize is the size of the blocks that the HTTP client compresses request bodies in, for the block
 	// codecs (snappy, zstd, brotli). Every block is compressed on its own, so bigger blocks compress better: on log
-	// rows, zstd_1 gets about twice the ratio with 1 MiB blocks than with 32 KiB. Blocks bigger than the zstd window
-	// (4 MiB for zstd_1, 8 MiB for zstd_3 and zstd_7) do not improve the ratio.
+	// rows, zstd_1 got about twice the ratio with 1 MiB blocks than with 32 KiB.
 	//
 	// Every write request allocates a buffer of this size, so a big value makes small writes more expensive. Set it
 	// on clients that write big bodies.
 	//
 	// Zero means 32 KiB. The maximum is MaxCompressionBlockSize, the decompressed block limit of the HTTP proxy;
-	// the client refuses a bigger value. Applies to the HTTP client only.
+	// the client refuses a bigger value. The client reads the value when it is created. Applies to the HTTP client
+	// only.
 	CompressionBlockSize int
 
 	// ReuseCompressionEncoders makes the HTTP client keep zstd encoders for request bodies in a pool
 	// (blockzstd.NewPooledCodec) instead of building a new one for every block. The client keeps warm encoder
-	// workspaces in memory. The pool takes an encoder back only while the compressed blocks of the request stay
-	// within 1 MiB, so it helps with blocks of 1-2 MiB and not with much bigger ones. Applies to the zstd codecs only.
+	// workspaces in memory. The pool takes an encoder back only while the compressed output of the request has
+	// stayed within 1 MiB, so blocks that compress to more than 1 MiB get no reuse. Applies to the zstd codecs only.
 	ReuseCompressionEncoders bool
 
 	// IPVersion restricts the address family used for outbound connections.

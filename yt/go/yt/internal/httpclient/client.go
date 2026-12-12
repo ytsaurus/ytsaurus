@@ -63,6 +63,15 @@ type httpClient struct {
 	proxySet *internal.ProxySet
 
 	pooledCodecs sync.Map // zstd level -> blockcodecs.Codec
+	// compressionBlockSize is CompressionBlockSize checked when the client is created.
+	compressionBlockSize int
+}
+
+func (c *httpClient) blockSize() int {
+	if c.compressionBlockSize == 0 {
+		return yt.DefaultCompressionBlockSize
+	}
+	return c.compressionBlockSize
 }
 
 var zstdLevels = map[yt.ClientCompressionCodec]int{
@@ -544,8 +553,13 @@ func (c *httpClient) doWrite(ctx context.Context, call *internal.Call) (w io.Wri
 		close(readStarted)
 	}
 
-	switch c.config.GetClientCompressionCodec() {
-	case yt.ClientCodecGZIP, yt.ClientCodecNone:
+	switch {
+	case call.RowBatch != nil:
+		// The batch was compressed when it was built, maybe with another codec than the current one.
+		if encoding := call.RowBatch.(*rowBatch).encoding; encoding != "" {
+			req.Header.Add("Content-Encoding", encoding)
+		}
+	case c.config.GetClientCompressionCodec() == yt.ClientCodecGZIP, c.config.GetClientCompressionCodec() == yt.ClientCodecNone:
 		// do nothing
 	default:
 		encoding, err := toHTTPEncoding(c.config.GetClientCompressionCodec())
@@ -617,7 +631,7 @@ func (c *httpClient) doWrite(ctx context.Context, call *internal.Call) (w io.Wri
 				return
 			}
 
-			encoder := blockcodecs.NewEncoderBuffer(hw.w, codec, c.config.GetCompressionBlockSize())
+			encoder := blockcodecs.NewEncoderBuffer(hw.w, codec, c.blockSize())
 			hw.w = encoder
 			hw.c = &compressorCloser{enc: encoder, pw: pw}
 		}
@@ -869,6 +883,7 @@ func NewHTTPClient(c *yt.Config) (yt.Client, error) {
 		return nil, fmt.Errorf("compression block size %d is bigger than %d, the limit of the HTTP proxy",
 			c.CompressionBlockSize, yt.MaxCompressionBlockSize)
 	}
+	client.compressionBlockSize = c.GetCompressionBlockSize()
 
 	client.log = c.GetLogger()
 	client.tracer = c.GetTracer()

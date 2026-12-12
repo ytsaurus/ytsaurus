@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.ytsaurus.tech/library/go/blockcodecs"
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/log/ctxlog"
 	"go.ytsaurus.tech/yt/go/ypath"
@@ -154,15 +156,19 @@ func TestClientCompressionBlockSize(t *testing.T) {
 			yc, err := ythttp.NewClient(&config)
 			require.NoError(t, err)
 
+			recorder := &uploadBlockRecorder{}
+			ctx := httpclient.WithRoundTripper(env.Ctx, recorder)
+
 			tmpPath := env.TmpPath()
-			_, err = yc.CreateNode(env.Ctx, tmpPath, yt.NodeTable, nil)
+			_, err = yc.CreateNode(ctx, tmpPath, yt.NodeTable, nil)
 			require.NoError(t, err)
 
+			// About 20 MiB, so the body has at least one full block of every tested size.
 			var want []testRow
-			for i := 0; i < 5000; i++ {
+			for i := 0; i < 20000; i++ {
 				want = append(want, testRow{Key: fmt.Sprintf("key-%d", i), Value: strings.Repeat("v", 1000)})
 			}
-			w, err := yc.WriteTable(env.Ctx, tmpPath, nil)
+			w, err := yc.WriteTable(ctx, tmpPath, nil)
 			require.NoError(t, err)
 			defer w.Rollback()
 			for _, row := range want {
@@ -170,9 +176,46 @@ func TestClientCompressionBlockSize(t *testing.T) {
 			}
 			require.NoError(t, w.Commit())
 
-			rows, err := readRowsFormat[testRow](env.Ctx, yc, tmpPath, nil)
+			require.Equal(t, config.CompressionBlockSize, recorder.firstBlockSize(t))
+
+			rows, err := readRowsFormat[testRow](ctx, yc, tmpPath, nil)
 			require.NoError(t, err)
 			require.Equal(t, want, rows)
 		})
 	}
+}
+
+// uploadBlockRecorder keeps the beginning of the write_table bodies.
+type uploadBlockRecorder struct {
+	mu   sync.Mutex
+	head []byte
+}
+
+func (r *uploadBlockRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Path, "/write_table") && req.Body != nil {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		r.mu.Lock()
+		r.head = append([]byte(nil), body...)
+		r.mu.Unlock()
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		req.ContentLength = int64(len(body))
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// firstBlockSize returns the decoded size of the first block of the last write_table body.
+func (r *uploadBlockRecorder) firstBlockSize(t *testing.T) int {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	require.GreaterOrEqual(t, len(r.head), 10)
+	codec := blockcodecs.FindCodec(blockcodecs.CodecID(binary.LittleEndian.Uint16(r.head[:2])))
+	require.NotNil(t, codec)
+	n := int(binary.LittleEndian.Uint64(r.head[2:10]))
+	size, err := codec.DecodedLen(r.head[10 : 10+n])
+	require.NoError(t, err)
+	return size
 }

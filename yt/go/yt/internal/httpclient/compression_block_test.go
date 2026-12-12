@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -159,7 +160,7 @@ func TestCompressionBlockSize(t *testing.T) {
 }
 
 func TestCompressionBlockSizeLimit(t *testing.T) {
-	for _, size := range []int{yt.MaxCompressionBlockSize + 1, 1 << 40} {
+	for _, size := range []int{yt.MaxCompressionBlockSize + 1, math.MaxInt} {
 		_, err := NewHTTPClient(&yt.Config{Proxy: "localhost", CompressionBlockSize: size})
 		require.ErrorContains(t, err, "limit of the HTTP proxy")
 	}
@@ -168,7 +169,47 @@ func TestCompressionBlockSizeLimit(t *testing.T) {
 	yc.Stop()
 }
 
-// The Content-Encoding header and the body follow CompressionCodec at the time of the write.
+// The client keeps the block size it checked when it was created.
+func TestCompressionBlockSizeFixedAtCreation(t *testing.T) {
+	srv, requests := newCompressionTestServer(t)
+	config := &yt.Config{Proxy: srv.URL, DisableProxyDiscovery: true, CompressionCodec: yt.ClientCodecZSTDFastest, CompressionBlockSize: 1 << 20}
+	yc, err := NewHTTPClient(config)
+	require.NoError(t, err)
+	defer yc.Stop()
+
+	config.CompressionBlockSize = math.MaxInt
+	require.NoError(t, yc.InsertRows(context.Background(), ypath.Path("//tmp/t"), compressionTestRows(), nil))
+	bw := yc.NewRowBatchWriter()
+	require.NoError(t, bw.Write(compressionTestRows()[0]))
+	require.NoError(t, bw.Commit())
+	require.NoError(t, yc.InsertRowBatch(context.Background(), ypath.Path("//tmp/t"), bw.Batch(), nil))
+
+	got := requests()
+	require.Len(t, got, 2)
+	require.Equal(t, 1<<20, compressionTestBlocks(t, got[0].body)[0].size)
+}
+
+// A row batch keeps the codec it was built with, and its request says so.
+func TestCompressionCodecChangeAfterBatch(t *testing.T) {
+	srv, requests := newCompressionTestServer(t)
+	config := &yt.Config{Proxy: srv.URL, DisableProxyDiscovery: true, CompressionCodec: yt.ClientCodecSnappy}
+	yc, err := NewHTTPClient(config)
+	require.NoError(t, err)
+	defer yc.Stop()
+
+	bw := yc.NewRowBatchWriter()
+	require.NoError(t, bw.Write(compressionTestRows()[0]))
+	require.NoError(t, bw.Commit())
+	config.CompressionCodec = yt.ClientCodecZSTDFastest
+	require.NoError(t, yc.InsertRowBatch(context.Background(), ypath.Path("//tmp/t"), bw.Batch(), nil))
+
+	got := requests()
+	require.Len(t, got, 1)
+	require.Equal(t, "z-snappy", got[0].encoding)
+	require.Equal(t, blockcodecs.FindCodecByName("snappy").ID(), compressionTestBlocks(t, got[0].body)[0].codec)
+}
+
+// The Content-Encoding header and the body of a streamed write follow CompressionCodec at the time of the write.
 func TestCompressionCodecChangeBetweenWrites(t *testing.T) {
 	srv, requests := newCompressionTestServer(t)
 	config := &yt.Config{Proxy: srv.URL, DisableProxyDiscovery: true, CompressionCodec: yt.ClientCodecSnappy, ReuseCompressionEncoders: true}

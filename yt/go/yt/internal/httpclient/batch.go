@@ -10,6 +10,8 @@ import (
 
 type rowBatch struct {
 	buf bytes.Buffer
+	// encoding is the Content-Encoding of buf, fixed when the batch is built.
+	encoding string
 }
 
 func (b *rowBatch) Len() int {
@@ -62,7 +64,11 @@ func (c *httpClient) NewRowBatchWriter() yt.RowBatchWriter {
 			return &rowBatchWriter{errTableWriter{err}, batch}
 		}
 
-		w = blockcodecs.NewEncoderBuffer(&batch.buf, codec, c.config.GetCompressionBlockSize())
+		batch.encoding, err = toHTTPEncoding(c.config.GetClientCompressionCodec())
+		if err != nil {
+			return &rowBatchWriter{errTableWriter{err}, batch}
+		}
+		w = blockcodecs.NewEncoderBuffer(&batch.buf, codec, c.blockSize())
 	}
 
 	tw, err := newTableWriter(w, nil, nil)
