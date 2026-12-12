@@ -507,7 +507,7 @@ func (e *Encoder) Concatenate(
 	if opts == nil {
 		opts = &yt.ConcatenateOptions{}
 	}
-	if err = internal.ValidateConcatenatePaths(sources, destination); err != nil {
+	if sources, destination, err = internal.PrepareConcatenatePaths(sources, destination); err != nil {
 		return
 	}
 
@@ -544,7 +544,7 @@ func (e *Encoder) Concatenate(
 // Attributes of other types would be lost, and append would silently become overwrite.
 func convertConcatenatePath(path ypath.YPath) ([]byte, error) {
 	switch path.(type) {
-	case ypath.Path, *ypath.Path, ypath.Rich, *ypath.Rich, yt.NodeID:
+	case ypath.Path, *ypath.Path, ypath.Rich, *ypath.Rich:
 		return convertRichPath(path)
 	default:
 		return nil, xerrors.Errorf("unsupported path type %T", path)

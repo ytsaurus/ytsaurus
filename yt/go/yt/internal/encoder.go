@@ -224,7 +224,7 @@ func (e *Encoder) Concatenate(
 	destination ypath.YPath,
 	options *yt.ConcatenateOptions,
 ) (err error) {
-	if err = ValidateConcatenatePaths(sources, destination); err != nil {
+	if sources, destination, err = PrepareConcatenatePaths(sources, destination); err != nil {
 		return
 	}
 	call := e.newCall(NewConcatenateParams(sources, destination, options))
@@ -233,42 +233,44 @@ func (e *Encoder) Concatenate(
 	return
 }
 
-// ValidateConcatenatePaths rejects arguments that the concatenate command would accept with a harmful result:
-// an empty source list overwrites the destination with nothing, and the cluster attribute is ignored.
-func ValidateConcatenatePaths(sources []ypath.YPath, destination ypath.YPath) error {
+// PrepareConcatenatePaths checks the arguments of Concatenate and converts node ids to paths.
+// An empty source list is rejected: the command would overwrite the destination with nothing.
+// A yt.NodeID is converted to its "#<id>" path, because its YSON form is a bare GUID.
+func PrepareConcatenatePaths(
+	sources []ypath.YPath,
+	destination ypath.YPath,
+) (preparedSources []ypath.YPath, preparedDestination ypath.YPath, err error) {
 	if len(sources) == 0 {
-		return xerrors.New("concatenate: sources must be non-empty")
+		return nil, nil, xerrors.New("concatenate: sources must be non-empty")
 	}
+	preparedSources = make([]ypath.YPath, 0, len(sources))
 	for i, source := range sources {
-		if err := validateConcatenatePath(source); err != nil {
-			return xerrors.Errorf("concatenate: source %d: %w", i, err)
+		source, err = prepareConcatenatePath(source)
+		if err != nil {
+			return nil, nil, xerrors.Errorf("concatenate: source %d: %w", i, err)
 		}
+		preparedSources = append(preparedSources, source)
 	}
-	if err := validateConcatenatePath(destination); err != nil {
-		return xerrors.Errorf("concatenate: destination: %w", err)
+	if preparedDestination, err = prepareConcatenatePath(destination); err != nil {
+		return nil, nil, xerrors.Errorf("concatenate: destination: %w", err)
 	}
-	return nil
+	return
 }
 
-func validateConcatenatePath(path ypath.YPath) error {
+func prepareConcatenatePath(path ypath.YPath) (ypath.YPath, error) {
 	if path == nil {
-		return xerrors.New("path is nil")
+		return nil, xerrors.New("path is nil")
 	}
 	if v := reflect.ValueOf(path); v.Kind() == reflect.Pointer && v.IsNil() {
-		return xerrors.New("path is nil")
+		return nil, xerrors.New("path is nil")
 	}
-
-	var cluster string
 	switch p := path.(type) {
-	case ypath.Rich:
-		cluster = p.Cluster
-	case *ypath.Rich:
-		cluster = p.Cluster
+	case yt.NodeID:
+		return p.YPath(), nil
+	case *yt.NodeID:
+		return p.YPath(), nil
 	}
-	if cluster != "" {
-		return xerrors.Errorf("cluster attribute %q is not supported", cluster)
-	}
-	return nil
+	return path, nil
 }
 
 func (e *Encoder) LockNode(

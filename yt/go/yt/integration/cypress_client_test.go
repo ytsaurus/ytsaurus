@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -334,6 +335,22 @@ func (s *Suite) TestConcatenate(ctx context.Context, t *testing.T, yc yt.Client)
 		require.Error(t, err)
 	})
 
+	t.Run("NodeID", func(t *testing.T) {
+		dst := tmpPath()
+		require.NoError(t, s.UploadSlice(dst, []exampleRow{{A: "old", B: 0}}))
+
+		var srcID, dstID yt.NodeID
+		require.NoError(t, yc.GetNode(ctx, src2.Attr("id"), &srcID, nil))
+		require.NoError(t, yc.GetNode(ctx, dst.Attr("id"), &dstID, nil))
+
+		err := yc.Concatenate(ctx, []ypath.YPath{srcID, &srcID}, dstID, nil)
+		require.NoError(t, err)
+
+		var rows []exampleRow
+		require.NoError(t, s.DownloadSlice(dst, &rows))
+		require.Equal(t, []exampleRow{{A: "c", B: 3}, {A: "c", B: 3}}, rows)
+	})
+
 	t.Run("InvalidArguments", func(t *testing.T) {
 		dst := tmpPath()
 		require.NoError(t, s.UploadSlice(dst, []exampleRow{{A: "old", B: 0}}))
@@ -348,8 +365,6 @@ func (s *Suite) TestConcatenate(ctx context.Context, t *testing.T, yc yt.Client)
 			{name: "NilSource", sources: []ypath.YPath{nil}, destination: dst},
 			{name: "NilRichSource", sources: []ypath.YPath{(*ypath.Rich)(nil)}, destination: dst},
 			{name: "NilDestination", sources: []ypath.YPath{src1}, destination: nil},
-			{name: "SourceCluster", sources: []ypath.YPath{ypath.NewRich(src1.String()).SetCluster("other")}, destination: dst},
-			{name: "DestinationCluster", sources: []ypath.YPath{src1}, destination: ypath.NewRich(dst.String()).SetCluster("other")},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				err := yc.Concatenate(ctx, tc.sources, tc.destination, nil)
@@ -370,6 +385,7 @@ type wrappedPath struct {
 func TestConcatenateRPCUnsupportedPathType(t *testing.T) {
 	env := yttest.New(t)
 	yc := clienttest.NewRPCClient(t, env.L)
+	t.Cleanup(yc.Stop)
 
 	src := env.TmpPath()
 	dst := env.TmpPath()
@@ -401,6 +417,31 @@ type failingConcatenateRPCConn struct {
 	calls *atomic.Int32
 }
 
+type failingConcatenateRPCDialer struct {
+	calls atomic.Int32
+
+	mu    sync.Mutex
+	conns []rpcclient.BusConn
+}
+
+func (d *failingConcatenateRPCDialer) Dial(ctx context.Context, addr string) rpcclient.BusConn {
+	conn := rpcclient.DefaultDial(ctx, addr)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.conns = append(d.conns, conn)
+
+	return &failingConcatenateRPCConn{BusConn: conn, calls: &d.calls}
+}
+
+func (d *failingConcatenateRPCDialer) Close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, conn := range d.conns {
+		conn.Close()
+	}
+}
+
 func (c *failingConcatenateRPCConn) Send(
 	ctx context.Context,
 	service, method string,
@@ -419,8 +460,6 @@ func TestConcatenateIsNotRetried(t *testing.T) {
 
 	src := env.TmpPath()
 	dst := env.TmpPath()
-	require.NoError(t, env.UploadSlice(src, []exampleRow{{A: "a", B: 1}}))
-	require.NoError(t, env.UploadSlice(dst, []exampleRow{{A: "old", B: 0}}))
 
 	for _, tc := range []struct {
 		name    string
@@ -430,17 +469,19 @@ func TestConcatenateIsNotRetried(t *testing.T) {
 			name: "http",
 			prepare: func(t *testing.T) (yt.Client, context.Context, *atomic.Int32) {
 				rt := &failingConcatenateRoundTripper{}
-				return clienttest.NewHTTPClient(t, env.L), httpclient.WithRoundTripper(env.Ctx, rt), &rt.calls
+				yc := clienttest.NewHTTPClient(t, env.L)
+				t.Cleanup(yc.Stop)
+				return yc, httpclient.WithRoundTripper(env.Ctx, rt), &rt.calls
 			},
 		},
 		{
 			name: "rpc",
 			prepare: func(t *testing.T) (yt.Client, context.Context, *atomic.Int32) {
-				calls := &atomic.Int32{}
-				dialer := func(ctx context.Context, addr string) rpcclient.BusConn {
-					return &failingConcatenateRPCConn{BusConn: rpcclient.DefaultDial(ctx, addr), calls: calls}
-				}
-				return clienttest.NewRPCClient(t, env.L), rpcclient.WithDialer(env.Ctx, dialer), calls
+				dialer := &failingConcatenateRPCDialer{}
+				t.Cleanup(dialer.Close)
+				yc := clienttest.NewRPCClient(t, env.L)
+				t.Cleanup(yc.Stop)
+				return yc, rpcclient.WithDialer(env.Ctx, dialer.Dial), &dialer.calls
 			},
 		},
 	} {

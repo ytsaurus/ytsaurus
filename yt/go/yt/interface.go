@@ -372,13 +372,11 @@ type CypressClient interface {
 	//
 	// Sources and destination must be tables or files of the same type, and destination must exist.
 	// Destination is overwritten, unless it has the append attribute (ypath.Rich.SetAppend).
-	// Sources must be non-empty. Paths with the cluster attribute are rejected,
-	// because the command runs on the cluster of the client.
+	// Sources must be non-empty.
 	//
 	// The command does not support retries by mutation id, so the client never retries it.
 	// A failed call may still have been applied. Retrying it is safe only when the previous attempt is known
-	// to have had no effect, for example when it ran in a transaction that was aborted,
-	// or when the destination is overwritten from unchanged sources.
+	// to have had no effect, for example when it ran in a transaction that was aborted.
 	// A lost response to a transaction commit does not prove that the transaction was aborted.
 	//
 	// http:verb:"concatenate"
