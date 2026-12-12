@@ -1030,6 +1030,9 @@ message TProtobufStorageRawAliasOptions
     optional int32 number = 2;
     // Standard protobuf deprecation marker for the public raw alias field.
     optional bool deprecated = 3;
+    // Whether the alias is omitted when its parent is read; overrides the owner's opaque option.
+    // Unset: the alias inherits the owner's visibility.
+    optional bool opaque = 4;
 }
 
 enum EMessageStorageFormat
@@ -1217,6 +1220,7 @@ extend google.protobuf.FieldOptions
     // Expose a bytes (or repeated bytes) alias of a protobuf_storage field; each alias element
     // is one serialized message. The alias may have any name: it always uses the owner's column.
     // The alias shares its owner's storage and uses the owner's write mode.
+    // Not supported in messages that are not generated, e.g. from inplace packages.
     optional TProtobufStorageRawAliasOptions protobuf_storage_raw_alias = 31067;
 
     // Write format for singular/repeated message columns of type Any, at codegen edition 12+.
