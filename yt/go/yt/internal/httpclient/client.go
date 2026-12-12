@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -18,6 +19,7 @@ import (
 
 	"go.ytsaurus.tech/library/go/blockcodecs"
 	_ "go.ytsaurus.tech/library/go/blockcodecs/all"
+	"go.ytsaurus.tech/library/go/blockcodecs/blockzstd"
 	"go.ytsaurus.tech/library/go/core/log"
 	"go.ytsaurus.tech/library/go/core/log/ctxlog"
 	"go.ytsaurus.tech/library/go/core/xerrors"
@@ -59,6 +61,42 @@ type httpClient struct {
 	credentials yt.Credentials
 
 	proxySet *internal.ProxySet
+
+	bodyCodecOnce sync.Once
+	bodyCodec     blockcodecs.Codec
+	bodyCodecErr  error
+}
+
+// requestBodyCodec returns the block codec of request bodies. With ReuseCompressionEncoders, zstd uses a pooled
+// codec owned by the client, so its encoders are reused instead of built for every block.
+func (c *httpClient) requestBodyCodec() (blockcodecs.Codec, error) {
+	c.bodyCodecOnce.Do(func() {
+		cc := c.config.GetClientCompressionCodec()
+		block, ok := cc.BlockCodec()
+		if !ok {
+			c.bodyCodecErr = fmt.Errorf("unsupported compression codec %d", cc)
+			return
+		}
+		switch {
+		case !c.config.ReuseCompressionEncoders:
+			c.bodyCodec = blockcodecs.FindCodecByName(block)
+			if c.bodyCodec == nil {
+				c.bodyCodecErr = fmt.Errorf("unsupported compression codec %q", block)
+			}
+		case cc == yt.ClientCodecZSTDFastest:
+			c.bodyCodec, c.bodyCodecErr = blockzstd.NewPooledCodec(1)
+		case cc == yt.ClientCodecZSTDDefault:
+			c.bodyCodec, c.bodyCodecErr = blockzstd.NewPooledCodec(3)
+		case cc == yt.ClientCodecZSTDBetterCompression:
+			c.bodyCodec, c.bodyCodecErr = blockzstd.NewPooledCodec(7)
+		default:
+			c.bodyCodec = blockcodecs.FindCodecByName(block)
+			if c.bodyCodec == nil {
+				c.bodyCodecErr = fmt.Errorf("unsupported compression codec %q", block)
+			}
+		}
+	})
+	return c.bodyCodec, c.bodyCodecErr
 }
 
 func getTVMOnlyPort(config *yt.Config) int {
@@ -574,19 +612,13 @@ func (c *httpClient) doWrite(ctx context.Context, call *internal.Call) (w io.Wri
 		case yt.ClientCodecGZIP, yt.ClientCodecNone:
 			// do nothing
 		default:
-			block, ok := c.config.GetClientCompressionCodec().BlockCodec()
-			if !ok {
-				err = fmt.Errorf("unsupported compression codec %d", c.config.GetClientCompressionCodec())
+			var codec blockcodecs.Codec
+			codec, err = c.requestBodyCodec()
+			if err != nil {
 				return
 			}
 
-			codec := blockcodecs.FindCodecByName(block)
-			if codec == nil {
-				err = fmt.Errorf("unsupported compression codec %q", block)
-				return
-			}
-
-			encoder := blockcodecs.NewEncoder(hw.w, codec)
+			encoder := blockcodecs.NewEncoderBuffer(hw.w, codec, c.config.GetCompressionBlockSize())
 			hw.w = encoder
 			hw.c = &compressorCloser{enc: encoder, pw: pw}
 		}

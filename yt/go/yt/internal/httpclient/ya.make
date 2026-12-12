@@ -26,6 +26,7 @@ ENDIF()
 
 GO_TEST_SRCS(
     client_test.go
+    compression_block_test.go
     write_params_test.go
 )
 
