@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "reviewed_on": "2026-09-01",
+  "reviewed_on": "2026-12-12",
   "top_level_directories": [
     "admin",
     "airflow-provider",
