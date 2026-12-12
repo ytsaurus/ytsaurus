@@ -7,7 +7,12 @@ from unittest.mock import patch
 from yt.docs.ai.tools.yql_sync_v2 import discussion
 from yt.docs.ai.tools.yql_sync_v2.agent import digest
 from yt.docs.ai.tools.yql_sync_v2.ci_step import build_candidate, require_built
-from yt.docs.ai.tools.yql_sync_v2.doc_checks import changes_to_review, check_markup, check_preservation
+from yt.docs.ai.tools.yql_sync_v2.doc_checks import (
+    ReviewFormatError,
+    changes_to_review,
+    check_markup,
+    check_preservation,
+)
 from yt.docs.ai.tools.yql_sync_v2.example import BASE, CHANGE, EN_PAGE, PAGE, SNAP, ExampleAgent, ExampleRepository
 from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES, run_stage
 from yt.docs.ai.tools.yql_sync_v2.repository import editable
@@ -208,6 +213,59 @@ class QualityTest(unittest.TestCase):
         seen = []
         check_preservation(changes, answer, files, seen.append)
         self.assertEqual(seen, [{"line": 12}])
+
+    def test_list_marker_is_optional_in_quote_but_version_must_match(self):
+        for path, condition in (
+            (PAGE, "Диапазоны поддерживаются начиная с версии [2026.02](v.md)."),
+            (EN_PAGE, "Ranges are supported starting with version [2026.02](v.md)."),
+        ):
+            with self.subTest(path=path):
+                files = [dict(path=path, before=f"* {condition} A.", after=f"* {condition} B.")]
+                changes = changes_to_review(files)
+                version = dict(id="yt-1", result="retained", reason="Версия сохранена", quote=condition)
+                answer = dict(local_review=[version, dict(id="yt-2", result="editorial", reason="Правка примера")])
+                check_preservation(changes, answer, files, self.fail)
+                version["quote"] = "* " + condition
+                check_preservation(changes, answer, files, self.fail)
+                version["quote"] = condition.replace("2026.02", "2026.03")
+                files[0]["after"] = f"* {version['quote']} B."
+                with self.assertRaisesRegex(ValueError, "старое условие"):
+                    check_preservation(changes, answer, files, self.fail)
+
+    def test_prose_cannot_replace_structured_evidence_for_either_language(self):
+        files = [
+            dict(path=PAGE, before="Типы должны совпадать.", after="Типы могут различаться."),
+            dict(path=EN_PAGE, before="Types must match.", after="Types may differ."),
+        ]
+        changes = changes_to_review(files)
+        rows = [dict(id=c["id"], result="obsolete", reason="Есть ссылка в тексте r1:42") for c in changes]
+        for wrong in ("r1:42", ["r1:42"], {"read_id": "r1", "line": 42}, None):
+            rows[0]["evidence"] = wrong
+            with self.subTest(evidence=wrong), self.assertRaisesRegex(ReviewFormatError, "yt-1, yt-2.*read_id"):
+                check_preservation(changes, dict(local_review=rows), files, self.fail)
+
+    def test_reviewer_corrects_evidence_without_rewriting_draft(self):
+        from yt.docs.ai.tools.yql_sync_v2.example import CODE
+
+        calls = []
+
+        def change(stage, answer, payload):
+            calls.append(stage)
+            if stage == "edit":
+                page = answer["files"][0]
+                page["after"] = page["after"].replace("Локальная оговорка YT.", "Локальное правило YT.")
+            if stage == "verify":
+                row = dict(id="yt-1", result="obsolete", reason="Проверено по коду")
+                if calls.count(stage) == 1:
+                    row["evidence"] = "r1:1"
+                else:
+                    self.assertIn("yt-1", payload["correction"])
+                    row["evidence"] = [dict(path=CODE["yql"], line=1, quote="enable_x();")]
+                answer["local_review"] = [row]
+
+        state = self.flow(change)
+        self.assertEqual(calls, ["analyze", "research", "edit", "verify", "verify"])
+        self.assertEqual(state["proposal"]["review_evidence"][0]["quote"], "enable_x();")
 
     def test_title_is_short_and_cannot_inject_metadata(self):
         def change(stage, answer, payload):

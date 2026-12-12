@@ -15,7 +15,14 @@ from tempfile import TemporaryDirectory
 
 from . import conflicts
 from .agent import Calls, CODE_PREFIX, DOC_PREFIX, Eliza, Offline, code_file, digest, proof_format, write_json
-from .doc_checks import check_links, changes_to_review, check_preservation, check_markup, product_wording
+from .doc_checks import (
+    ReviewFormatError,
+    check_links,
+    changes_to_review,
+    check_preservation,
+    check_markup,
+    product_wording,
+)
 from .discover import CHECKPOINT, HASH, SOURCE, discover
 from .repository import Repository, TARGET, EN, INTERNAL, editable, safe_path
 
@@ -602,7 +609,7 @@ class ReviewRejected(ValueError):
         super().__init__("Независимая проверка отклонила результат: " + str(answer.get("issues")))
 
 
-def verify(repo, state, calls):
+def verify(repo, state, calls, review_feedback=None):
     batch, draft = state["batch"], state["draft"]
     require(sha(patch_text(draft["files"])) == draft["patch_sha256"], "Патч изменился")
     for f in draft["files"]:
@@ -647,6 +654,7 @@ def verify(repo, state, calls):
                 },
                 "link_check": link_report,
                 "local_changes": changes,
+                **({"correction": review_feedback} if review_feedback else {}),
                 "rules": {p: repo.read(batch["snapshot"], p) for p in RULES[:-1]},
             },
             validate,
@@ -665,11 +673,12 @@ def verified_state(repo, state, calls):
     from .discussion import questions
 
     history = []
+    review_feedback = None
     for attempt in range(3):
         if state["draft"].get("pending"):
             return {"questions": questions(state, calls), "history": history}
         try:
-            result = verify(repo, state, calls)
+            result = verify(repo, state, calls, review_feedback)
             if "deferred" in state["batch"]:
                 tail = state["batch"]["deferred"]
                 result["deferred_questions"] = questions(
@@ -687,6 +696,10 @@ def verified_state(repo, state, calls):
             feedback = error.answer if isinstance(error, ReviewRejected) else {"issues": [str(error)]}
             feedback = {**feedback, "revision_attempt": attempt + 1}
             history.append(feedback)
+            if isinstance(error, ReviewFormatError):
+                review_feedback = str(error)
+                continue
+            review_feedback = None
             if feedback.get("research_again"):
                 selected = set(feedback["research_again"])
                 require(selected <= {c["id"] for c in state["claims"]}, "Чужой id исследования")

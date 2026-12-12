@@ -139,30 +139,56 @@ def changes_to_review(files):
     return result
 
 
+class ReviewFormatError(ValueError):
+    """Исправить нужно ответ проверяющего, а не текст статьи."""
+
+
 def check_preservation(changes, answer, files, proof):
     by_id = {c["id"]: c for c in changes}
     rows = answer.get("local_review", [])
-    if not isinstance(rows, list) or len(rows) != len(by_id) or {r["id"] for r in rows} != set(by_id):
-        raise ValueError("Нет независимой оценки каждого изменённого фрагмента YT")
+    if (
+        not isinstance(rows, list)
+        or len(rows) != len(by_id)
+        or not all(isinstance(r, dict) and isinstance(r.get("id"), str) for r in rows)
+        or {r["id"] for r in rows} != set(by_id)
+    ):
+        raise ReviewFormatError("Нет независимой оценки каждого изменённого фрагмента YT")
+    invalid = []
+    for row in rows:
+        evidence = row.get("evidence", [])
+        if (
+            not isinstance(evidence, list)
+            or any(not isinstance(ev, dict) for ev in evidence)
+            or (row.get("result") == "obsolete" and not evidence)
+        ):
+            invalid.append(row["id"])
+    if invalid:
+        raise ReviewFormatError(
+            f"local_review для {', '.join(invalid)}: неверный формат доказательств. "
+            'Для obsolete нужны ссылки на прочитанный код в поле "evidence":[{"read_id":"r2","line":42}]. '
+            "Текст в reason не заменяет evidence. Если подтверждения нет, отклони правку. "
+            "Для дословно сохранённого условия достаточно quote без evidence."
+        )
     results = {f["path"]: f["after"] or "" for f in files}
     for r in rows:
         kind = r["result"]
         if not r["reason"].strip() or kind not in ("retained", "editorial", "obsolete"):
             raise ValueError(f"Не объяснена потеря текста YT {r['id']}")
-        if kind == "retained":
-            path = r.get("path", by_id[r["id"]]["path"])
-            if not r["quote"].strip() or r["quote"] not in results.get(path, ""):
-                raise ValueError(f"Нет указанной цитаты в результате {r['id']}")
         old = by_id[r["id"]]
+        path = r.get("path", old["path"])
+        quote = r.get("quote", "")
+        if kind == "retained":
+            if not isinstance(quote, str) or not quote.strip():
+                raise ReviewFormatError(f"{r['id']}: для retained нужна точная цитата в поле quote")
+            if quote not in results.get(path, ""):
+                raise ValueError(f"Нет указанной цитаты в результате {r['id']}")
         if old.get("proof_if_changed") and kind != "obsolete" and not r.get("evidence"):
-            path = r.get("path", old["path"])
-            quote = r.get("quote", "")
-            if old["before"] not in quote or quote not in results.get(path, ""):
+            # Маркер списка бывает за пределами цитаты. Само условие сверяем дословно.
+            condition = re.sub(r"^[-+*][ \t]+", "", old["before"])
+            if not isinstance(quote, str) or condition not in quote or quote not in results.get(path, ""):
                 raise ValueError(
                     f"{r['id']}: проверь старое условие YT. Если оно изменилось, нужны evidence из кода и верная оценка его судьбы"
                 )
-        if kind == "obsolete" and not r.get("evidence"):
-            raise ValueError("Снятие продуктового ограничения требует доказательств")
         for ev in r.get("evidence", []):
             proof(ev)
 
