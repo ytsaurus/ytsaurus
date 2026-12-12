@@ -17,7 +17,7 @@ using namespace NTrigrep::NIO;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void WriteYtZstdLog(const std::string& path, TStringBuf text, const std::vector<i64>& cuts)
+void WriteYTZstdLog(const std::string& path, TStringBuf text, const std::vector<i64>& cuts)
 {
     auto codec = NLogging::CreateZstdLogCodec();
     TBuffer output;

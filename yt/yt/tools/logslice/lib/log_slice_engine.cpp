@@ -85,15 +85,15 @@ TString ReadFileRange(const TFile& file, i64 offset, i64 size)
 
 bool IsLogStartLine(TStringBuf line)
 {
-    if (line.StartsWith('{')) {
-        return line.Contains(JsonLogStartField) || line.Contains(YsonLogStartField);
+    if (line.starts_with('{')) {
+        return line.contains(JsonLogStartField) || line.contains(YsonLogStartField);
     }
 
     TStringBuf message = line;
     message.NextTok('\t');
     message.NextTok('\t');
     message.NextTok('\t');
-    return message.StartsWith(LogStartMessage);
+    return message.starts_with(LogStartMessage);
 }
 
 void EmitIfInRange(TStringBuf line, TInstant from, TInstant to, IOutputStream& output)

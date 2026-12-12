@@ -80,7 +80,7 @@ TEST_F(TZstdFrameWalkerTest, WalksFramesOfYtLog)
     auto path = GetPath("node.debug.log.zst");
     auto text = MakeText(/*lineCount*/ 5000);
     auto cuts = MakeEvenCuts(std::ssize(text), /*frameSize*/ 40_KB);
-    WriteYtZstdLog(path, text, cuts);
+    WriteYTZstdLog(path, text, cuts);
 
     for (i64 windowSize : std::vector<i64>{ZstdFrameWalkWindowSize, 2_KB}) {
         TZstdFrameWalker walker(TFile(path.c_str(), OpenExisting | RdOnly), /*start*/ 0, GetFileSize(path), windowSize);
@@ -95,7 +95,7 @@ TEST_F(TZstdFrameWalkerTest, WalksPartOfFile)
 {
     auto path = GetPath("node.debug.log.zst");
     auto text = MakeText(/*lineCount*/ 3000);
-    WriteYtZstdLog(path, text, MakeEvenCuts(std::ssize(text), /*frameSize*/ 30_KB));
+    WriteYTZstdLog(path, text, MakeEvenCuts(std::ssize(text), /*frameSize*/ 30_KB));
     auto frames = WalkZstdFrames(path);
     ASSERT_GE(std::ssize(frames), 5);
 
@@ -114,7 +114,7 @@ TEST_F(TZstdFrameWalkerTest, StopsAtOversizedFrame)
         if (windowSize == ZstdFrameWalkWindowSize) {
             ASSERT_GT(std::ssize(text), MaxZstdFrameContentSize);
         }
-        WriteYtZstdLog(path, text, /*cuts*/ {});
+        WriteYTZstdLog(path, text, /*cuts*/ {});
         TZstdFrameWalker walker(TFile(path.c_str(), OpenExisting | RdOnly), /*start*/ 0, GetFileSize(path), windowSize);
         EXPECT_FALSE(walker.Next());
         EXPECT_EQ(walker.GetOffset(), 0);
@@ -146,7 +146,7 @@ TEST_F(TZstdFrameWalkerTest, StopsAtCutOffFrame)
 {
     auto path = GetPath("node.debug.log.zst");
     auto text = MakeText(/*lineCount*/ 3000);
-    WriteYtZstdLog(path, text, MakeEvenCuts(std::ssize(text), /*frameSize*/ 50_KB));
+    WriteYTZstdLog(path, text, MakeEvenCuts(std::ssize(text), /*frameSize*/ 50_KB));
     auto frames = WalkZstdFrames(path);
     auto last = frames.back();
     TFile(path.c_str(), OpenExisting | RdWr).Resize(last.Offset + last.Size / 2);
@@ -161,7 +161,7 @@ TEST_F(TZstdFrameWalkerTest, StopsAtGarbage)
 {
     auto path = GetPath("node.debug.log.zst");
     auto text = MakeText(/*lineCount*/ 3000);
-    WriteYtZstdLog(path, text, MakeEvenCuts(std::ssize(text), /*frameSize*/ 50_KB));
+    WriteYTZstdLog(path, text, MakeEvenCuts(std::ssize(text), /*frameSize*/ 50_KB));
     auto frames = WalkZstdFrames(path);
     ASSERT_GE(std::ssize(frames), 4);
 
