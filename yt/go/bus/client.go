@@ -270,8 +270,8 @@ func (c *ClientConn) runSender() {
 
 			packetID := guid.New()
 			c.log.Trace("Sending cancel packet",
-				log.String("id", packetID.String()),
-				log.String("request_id", misc.NewGUIDFromProto(req.reqHeader.RequestId).String()))
+				log.Stringer("id", packetID),
+				log.Stringer("request_id", misc.NewGUIDFromProto(req.reqHeader.RequestId)))
 
 			if err := c.bus.Send(packetID, msg, &busSendOptions{}); err != nil {
 				c.fail(err)
@@ -300,8 +300,8 @@ func (c *ClientConn) runSender() {
 			}
 
 			c.log.Trace("Sending packet",
-				log.String("id", packetID.String()),
-				log.String("request_id", misc.NewGUIDFromProto(req.reqHeader.RequestId).String()))
+				log.Stringer("id", packetID),
+				log.Stringer("request_id", misc.NewGUIDFromProto(req.reqHeader.RequestId)))
 
 			if err := c.bus.Send(packetID, msg, opts); err != nil {
 				c.fail(err)
