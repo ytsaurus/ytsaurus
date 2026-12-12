@@ -683,6 +683,24 @@ func logLinkNodeOptions(o *yt.LinkNodeOptions) []log.Field {
 	return fields
 }
 
+func writeConcatenateOptions(w *yson.Writer, o *yt.ConcatenateOptions) {
+	if o == nil {
+		return
+	}
+	writeTransactionOptions(w, o.TransactionOptions)
+	writeMutatingOptions(w, o.MutatingOptions)
+}
+
+func logConcatenateOptions(o *yt.ConcatenateOptions) []log.Field {
+	if o == nil {
+		return nil
+	}
+	fields := []log.Field{}
+	fields = append(fields, logTransactionOptions(o.TransactionOptions)...)
+	fields = append(fields, logMutatingOptions(o.MutatingOptions)...)
+	return fields
+}
+
 func writeStartTxOptions(w *yson.Writer, o *yt.StartTxOptions) {
 	if o == nil {
 		return
@@ -3987,6 +4005,61 @@ func (p *LinkNodeParams) MutatingOptions() **yt.MutatingOptions {
 
 func (p *LinkNodeParams) PrerequisiteOptions() **yt.PrerequisiteOptions {
 	return &p.options.PrerequisiteOptions
+}
+
+type ConcatenateParams struct {
+	verb        Verb
+	sources     []ypath.YPath
+	destination ypath.YPath
+	options     *yt.ConcatenateOptions
+}
+
+func NewConcatenateParams(
+	sources []ypath.YPath,
+	destination ypath.YPath,
+	options *yt.ConcatenateOptions,
+) *ConcatenateParams {
+	if options == nil {
+		options = &yt.ConcatenateOptions{}
+	}
+	optionsCopy := *options
+	return &ConcatenateParams{
+		Verb("concatenate"),
+		sources,
+		destination,
+		&optionsCopy,
+	}
+}
+
+func (p *ConcatenateParams) HTTPVerb() Verb {
+	return p.verb
+}
+func (p *ConcatenateParams) YPath() (ypath.YPath, bool) {
+	return nil, false
+}
+func (p *ConcatenateParams) Log() []log.Field {
+	fields := []log.Field{
+		log.Any("sources", p.sources),
+		log.Any("destination", p.destination),
+	}
+	fields = append(fields, logConcatenateOptions(p.options)...)
+	return fields
+}
+
+func (p *ConcatenateParams) MarshalHTTP(w *yson.Writer) {
+	w.MapKeyString("source_paths")
+	w.Any(p.sources)
+	w.MapKeyString("destination_path")
+	w.Any(p.destination)
+	writeConcatenateOptions(w, p.options)
+}
+
+func (p *ConcatenateParams) TransactionOptions() **yt.TransactionOptions {
+	return &p.options.TransactionOptions
+}
+
+func (p *ConcatenateParams) MutatingOptions() **yt.MutatingOptions {
+	return &p.options.MutatingOptions
 }
 
 type StartTxParams struct {

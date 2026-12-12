@@ -27,6 +27,7 @@ func TestCypressClient(t *testing.T) {
 		{Name: "CopyNode", Test: suite.TestCopyNode},
 		{Name: "MoveNode", Test: suite.TestMoveNode},
 		{Name: "LinkNode", Test: suite.TestLinkNode},
+		{Name: "Concatenate", Test: suite.TestConcatenate},
 		{Name: "CreateObject", Test: suite.TestCreateObject},
 		{Name: "BinaryPath", Test: suite.TestBinaryPath},
 	})
@@ -260,6 +261,69 @@ func (s *Suite) TestLinkNode(ctx context.Context, t *testing.T, yc yt.Client) {
 	err = yc.GetNode(ctx, link.SuppressSymlink().Attr("type"), &typ, nil)
 	require.NoError(t, err)
 	require.Equal(t, yt.NodeLink, typ)
+}
+
+func (s *Suite) TestConcatenate(ctx context.Context, t *testing.T, yc yt.Client) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(ctx, time.Second*60)
+	defer cancel()
+
+	src1 := tmpPath()
+	src2 := tmpPath()
+	require.NoError(t, s.UploadSlice(src1, []exampleRow{{A: "a", B: 1}, {A: "b", B: 2}}))
+	require.NoError(t, s.UploadSlice(src2, []exampleRow{{A: "c", B: 3}}))
+
+	t.Run("Overwrite", func(t *testing.T) {
+		dst := tmpPath()
+		require.NoError(t, s.UploadSlice(dst, []exampleRow{{A: "old", B: 0}}))
+
+		err := yc.Concatenate(ctx, []ypath.YPath{src1, src2}, dst, nil)
+		require.NoError(t, err)
+
+		var rows []exampleRow
+		require.NoError(t, s.DownloadSlice(dst, &rows))
+		require.Equal(t, []exampleRow{{A: "a", B: 1}, {A: "b", B: 2}, {A: "c", B: 3}}, rows)
+	})
+
+	t.Run("Append", func(t *testing.T) {
+		dst := tmpPath()
+		require.NoError(t, s.UploadSlice(dst, []exampleRow{{A: "old", B: 0}}))
+
+		err := yc.Concatenate(ctx, []ypath.YPath{src2, src1}, ypath.NewRich(dst.String()).SetAppend(), nil)
+		require.NoError(t, err)
+
+		var rows []exampleRow
+		require.NoError(t, s.DownloadSlice(dst, &rows))
+		require.Equal(t, []exampleRow{{A: "old", B: 0}, {A: "c", B: 3}, {A: "a", B: 1}, {A: "b", B: 2}}, rows)
+	})
+
+	t.Run("Tx", func(t *testing.T) {
+		dst := tmpPath()
+		require.NoError(t, s.UploadSlice(dst, []exampleRow{{A: "old", B: 0}}))
+
+		tx, err := yc.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Abort() }()
+
+		err = tx.Concatenate(ctx, []ypath.YPath{src1}, dst, nil)
+		require.NoError(t, err)
+
+		var rows []exampleRow
+		require.NoError(t, s.DownloadSlice(dst, &rows))
+		require.Equal(t, []exampleRow{{A: "old", B: 0}}, rows)
+
+		require.NoError(t, tx.Commit())
+
+		rows = nil
+		require.NoError(t, s.DownloadSlice(dst, &rows))
+		require.Equal(t, []exampleRow{{A: "a", B: 1}, {A: "b", B: 2}}, rows)
+	})
+
+	t.Run("MissingDestination", func(t *testing.T) {
+		err := yc.Concatenate(ctx, []ypath.YPath{src1}, tmpPath(), nil)
+		require.Error(t, err)
+	})
 }
 
 func (s *Suite) TestCreateObject(ctx context.Context, t *testing.T, yc yt.Client) {

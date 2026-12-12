@@ -13,6 +13,7 @@ const (
 	VerbCopy               Verb = "copy"
 	VerbMove               Verb = "move"
 	VerbLink               Verb = "link"
+	VerbConcatenate        Verb = "concatenate"
 
 	VerbWriteFile        Verb = "write_file"
 	VerbReadFile         Verb = "read_file"
