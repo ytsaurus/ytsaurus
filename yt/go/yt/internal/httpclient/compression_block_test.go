@@ -232,6 +232,19 @@ func TestCompressionCodecChangeBetweenWrites(t *testing.T) {
 	}
 }
 
+// A client built without NewHTTPClient compresses in default blocks instead of a zero-sized buffer.
+func TestCompressionBlockSizeOfBareClient(t *testing.T) {
+	c := &httpClient{config: &yt.Config{CompressionCodec: yt.ClientCodecZSTDFastest}}
+	bw := c.NewRowBatchWriter()
+	for _, row := range compressionTestRows() {
+		require.NoError(t, bw.Write(row))
+	}
+	require.NoError(t, bw.Commit())
+	blocks := compressionTestBlocks(t, bw.Batch().(*rowBatch).buf.Bytes())
+	require.Greater(t, len(blocks), 1)
+	require.Equal(t, 32<<10, blocks[0].size)
+}
+
 func TestRequestBodyCodec(t *testing.T) {
 	for _, tc := range []struct {
 		codec  yt.ClientCompressionCodec
