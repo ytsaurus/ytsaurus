@@ -55,6 +55,7 @@ target_link_options(unittester-cri PRIVATE
 )
 
 target_sources(unittester-cri PRIVATE
+  ${PROJECT_SOURCE_DIR}/yt/yt/library/containers/cri/unittests/cri_executor_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/library/containers/cri/unittests/image_cache_ut.cpp
 )
 

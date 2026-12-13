@@ -196,7 +196,9 @@ DEFINE_REFCOUNTED_TYPE(ICriExecutor)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-ICriExecutorPtr CreateCriExecutor(TCriExecutorConfigPtr config);
+ICriExecutorPtr CreateCriExecutor(
+    TCriExecutorConfigPtr config,
+    NRpc::IChannelFactoryPtr channelFactory = nullptr);
 
 ////////////////////////////////////////////////////////////////////////////////
 
