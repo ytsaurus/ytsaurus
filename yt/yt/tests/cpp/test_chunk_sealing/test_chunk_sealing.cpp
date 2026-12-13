@@ -196,7 +196,7 @@ protected:
             auto record = MakeRandomString(recordSize);
             result.TotalDataSize += record.size();
             result.Records.push_back(record);
-            auto recordFuture = writer->WriteRecord(TSharedRef::FromString(record)).AsVoid();
+            auto recordFuture = writer->WriteReplicated(TSharedRef::FromString(record)).AsVoid();
             if (burstWrite) {
                 recordFutures.push_back(std::move(recordFuture));
             } else {

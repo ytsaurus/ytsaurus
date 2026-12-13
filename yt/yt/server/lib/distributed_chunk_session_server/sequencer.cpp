@@ -203,8 +203,8 @@ public:
 
         // NB: A nonzero PendingSubmissionCount_ blocks TryClaimWriterClose, so
         // Writer_->Close() cannot be enqueued ahead of this submission and reject it;
-        // WriteRecord is noexcept, so the count cannot leak.
-        auto result = Writer_->WriteRecord(std::move(record))
+        // WriteReplicated is noexcept, so the count cannot leak.
+        auto result = Writer_->WriteReplicated(std::move(record))
             .Apply(BIND_NO_PROPAGATE(
                 &TDistributedChunkSessionSequencer::OnWriteFinished,
                 MakeStrong(this),

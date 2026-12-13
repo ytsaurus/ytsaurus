@@ -48,7 +48,7 @@ public:
         return ClosePromise_.ToFuture();
     }
 
-    TFuture<i64> WriteRecord(TSharedRef record) noexcept override
+    TFuture<i64> WriteReplicated(TSharedRef record) noexcept override
     {
         Records_.push_back(std::move(record));
         auto promise = NewPromise<i64>();
@@ -56,7 +56,7 @@ public:
         return promise.ToFuture();
     }
 
-    TFuture<void> WriteEncodedRecordParts(std::vector<TSharedRef> /*recordParts*/) noexcept override
+    TFuture<i64> WriteErasureCoded(TJournalRecordParts /*recordParts*/) noexcept override
     {
         YT_ABORT();
     }

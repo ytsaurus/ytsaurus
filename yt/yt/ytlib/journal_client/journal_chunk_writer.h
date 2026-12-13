@@ -26,14 +26,12 @@ struct IJournalChunkWriter
     virtual TFuture<void> Open() = 0;
     virtual TFuture<void> Close() = 0;
 
-    //! Writes #record to nodes. Performs its erasure encoding beforehand if needed.
+    //! Writes a record to a replicated chunk.
     //! The returned future is set with the record's index once it reaches the write quorum.
-    virtual TFuture<i64> WriteRecord(TSharedRef record) noexcept = 0;
+    virtual TFuture<i64> WriteReplicated(TSharedRef record) noexcept = 0;
 
-    //! Only for erasure chunk writer.
-    //! Writes #recordParts as-is to corresponding nodes without performing erasure encoding.
-    //! Size of #recordParts must coinside with number of nodes (i.e. total part count).
-    virtual TFuture<void> WriteEncodedRecordParts(std::vector<TSharedRef> recordParts) noexcept = 0;
+    //! Writes one part per erasure target and returns the record index at write quorum.
+    virtual TFuture<i64> WriteErasureCoded(TJournalRecordParts recordParts) noexcept = 0;
 
     virtual bool IsCloseDemanded() const = 0;
 

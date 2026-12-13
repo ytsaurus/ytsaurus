@@ -350,6 +350,7 @@ SRCS(
     journal_client/helpers.cpp
     journal_client/journal_chunk_writer.cpp
     journal_client/journal_hunk_chunk_writer.cpp
+    journal_client/journal_hunk_record.cpp
     journal_client/public.cpp
 
     journal_client/proto/format.proto
