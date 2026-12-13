@@ -8,6 +8,33 @@ Is released as a docker image.
 
 **Releases:**
 
+{% cut "**2.12.0**" %}
+
+**Release date:** 2026-12-03
+
+
+**Release page:** [2.12.0](https://github.com/ytsaurus/ytsaurus-spyt/releases/tag/spyt/2.12.0)
+
+
+**Docker image:** [ghcr.io/ytsaurus/spyt:2.12.0](https://github.com/orgs/ytsaurus/packages/container/spyt/1694678957?tag=2.12.0)
+
+
+Major release that adds Spark 4.3.x support, hash bucketing for YTsaurus tables, YSON as Spark VARIANT, a plugin API for vectorized functions, and some query optimizations.
+
+- Column statistics. Spark can plan queries using statistics from the selected static YTsaurus tables.
+- Hash bucketing (off by default). Spark can skip the shuffle when joining compatibly bucketed tables on the bucket key. Check docs for details.
+- YSON as VARIANT (Spark 4.0+, off by default). Read top-level YSON columns as VARIANT and write VARIANT values back as YSON.
+- Various optimizations (Spark 4.2+, off by default): aggregate reuse and advanced broadcast joins. Check spark.ytsaurus.read.* parameters in docs for details.
+- Improved Spark Connect server stability by fixing a hang after server failures.
+- Added support for reusing a running Spark Connect server with matching settings.
+- Select a custom Docker image for drivers and executors
+- Route YTsaurus RPC traffic through an HTTP CONNECT proxy, or supply a custom authentication provider.
+- Distributed reads and writes are now enabled by default for eligible YTsaurus tables.
+- Other minor fixes and improvements
+
+{% endcut %}
+
+
 {% cut "**2.11.2**" %}
 
 **Release date:** 2026-10-02
