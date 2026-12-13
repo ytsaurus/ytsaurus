@@ -1,13 +1,42 @@
 import copy
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
 
+from yt.docs.ai.tools.yql_sync_v2 import discussion
+from yt.docs.ai.tools.yql_sync_v2.agent import Eliza, encoded, read_tool
 from yt.docs.ai.tools.yql_sync_v2.discover import CHECKPOINT, SOURCE
-from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES, pr_description, run_stage
+from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES, analyze, model_sources, pr_description, run_stage
 from yt.docs.ai.tools.yql_sync_v2.repository import Repository
 
-from yt.docs.ai.tools.yql_sync_v2.example import BASE, SNAP, PARENT, CHANGE, ExampleRepository, ExampleAgent
+from yt.docs.ai.tools.yql_sync_v2.example import (
+    BASE,
+    SNAP,
+    PARENT,
+    CHANGE,
+    SOURCE_PAGE,
+    PAGE,
+    ExampleRepository,
+    ExampleAgent,
+)
+
+
+class RejectAnalysis(ExampleAgent):
+    def __init__(self, pr, failures=2, code=400):
+        super().__init__()
+        self.pr, self.failures, self.code = pr, failures, code
+        self.requests = []
+
+    def __call__(self, stage, key, payload, identity):
+        if stage == "analyze" and payload["pr"] == self.pr:
+            self.requests.append(payload)
+            if len(self.requests) <= self.failures:
+                raise HTTPError("fixture", self.code, "rejected", {}, None)
+        return super().__call__(stage, key, payload, identity)
 
 
 class FlowTest(unittest.TestCase):
@@ -56,6 +85,131 @@ class FlowTest(unittest.TestCase):
         self.repo.rows = []
         self.assertEqual(self.run_to()["proposal"]["status"], "empty")
         self.assertEqual(self.agent.calls, [])
+
+    def test_exact_repetition_keeps_raw_diff_without_sending_copies_to_model(self):
+        state = self.run_to("discover")
+        items = state["batch"]["items"]
+        hunk = items[0]["hunks"][0]
+        text = "## Условия\n" + "Доступно с версии 2.\n" * 4800
+        hunk["diff"] = "-" + text
+        original = self.repo.optional
+
+        def optional(revision, path):
+            if path == hunk["path"]:
+                return text * 2 if revision == PARENT else text
+            return original(revision, path)
+
+        self.repo.optional = optional
+        claims = analyze(self.repo, state, self.agent)
+        self.assertEqual(self.agent.calls, [])
+        self.assertEqual(claims[0]["kind"], "editorial")
+        self.assertEqual(claims[0]["hunks"], [hunk["id"]])
+        self.assertEqual(hunk["repetition"]["copies_before"], 2)
+        self.assertEqual(hunk["repetition"]["lines_per_copy"], 4801)
+        self.assertNotIn(text, str(model_sources(items)))
+        self.assertEqual(hunk["diff"], "-" + text)
+
+    def test_near_duplicate_with_changed_version_still_requires_research(self):
+        state = self.run_to("discover")
+        item = state["batch"]["items"][0]
+        hunk = item["hunks"][0]
+        text = "Доступно с версии 2.\n"
+        hunk["diff"] = "-Доступно с версии 3.\n"
+        original = self.repo.optional
+
+        def optional(revision, path):
+            if path == hunk["path"]:
+                return text + text.replace("2", "3") if revision == PARENT else text
+            return original(revision, path)
+
+        self.repo.optional = optional
+        result = self.run_to("analyze", state, "analyze")
+        self.assertEqual(self.agent.calls, ["analyze"])
+        self.assertNotIn("repetition", hunk)
+        self.assertEqual(result["claims"][0]["kind"], "product")
+
+    def test_analysis_retries_with_same_diff_and_smaller_context(self):
+        self.agent = RejectAnalysis("42", 1, 413)
+        self.repo.data[SOURCE_PAGE] = "# Heading\n" + "tail\n" * 10000
+        state = self.run_to()
+        first, retry = self.agent.requests
+        self.assertIn("Heading", first["pages"][SOURCE_PAGE]["after"]["outline"])
+        self.assertLess(len(encoded(first)), 16000)
+        self.assertLess(len(encoded(retry)), len(encoded(first)))
+        self.assertEqual(first["hunks"], retry["hunks"])
+        self.assertEqual(first["source_versions"], retry["source_versions"])
+        self.assertEqual(state["proposal"]["status"], "ready")
+        attempts = [json.loads(p.read_bytes()) for p in (self.work / "attempts").glob("*.json")]
+        self.assertCountEqual([a["status"] for a in attempts if a["stage"] == "analyze"], ["passed", "failed"])
+
+    def test_model_reads_original_versions_and_target_on_demand(self):
+        state = self.run_to("discover")
+        self.agent = Eliza(self.repo)
+        responses = [
+            dict(tool=dict(op="read", path=SOURCE_PAGE, version="source_before")),
+            dict(tool=dict(op="find", path=SOURCE_PAGE, version="source_after", text="Источник")),
+            dict(tool=dict(op="read", path=PAGE)),
+            dict(claims=[dict(hunks=["part-1"], kind="product", claim="Feature X")]),
+        ]
+        replies = [dict(choices=[dict(message=dict(content=json.dumps(r)))]) for r in responses]
+        with patch.dict(os.environ, ELIZA_TOKEN="fixture"), patch.object(
+            self.agent, "request", side_effect=replies
+        ), patch.object(self.repo, "read", wraps=self.repo.read) as reads:
+            self.run_to("analyze", state, "analyze")
+            self.assertEqual(
+                [c.args for c in reads.call_args_list], [(PARENT, SOURCE_PAGE), (CHANGE, SOURCE_PAGE), (SNAP, PAGE)]
+            )
+        for path, version in ((PAGE, "source_before"), ("yql/module/a.cpp", "source_after"), (SOURCE_PAGE, BASE)):
+            with self.assertRaises(ValueError):
+                read_tool(
+                    self.repo,
+                    SNAP,
+                    BASE,
+                    dict(op="read", path=path, version=version),
+                    source_versions={"source_before": PARENT, "source_after": CHANGE},
+                )
+
+    def test_failed_analysis_keeps_only_verified_prefix_and_one_question(self):
+        for n in (4, 5):
+            self.repo.rows.append(
+                dict(self.repo.rows[0], commit=str(n) * 40, revision=n, attributes={"pr.id": str(39 + n)})
+            )
+        self.agent = RejectAnalysis("43")
+        state = self.run_to()
+        batch, pr = state["batch"], state["proposal"]
+        self.assertEqual(len(self.agent.requests), 2)
+        self.assertEqual(batch["remaining_source_changes"], 2)
+        self.assertEqual([i["pr_id"] for i in batch["deferred"]["items"]], ["43", "44"])
+        self.assertEqual(batch["deferred"]["analyzed_claims"][0]["pr_id"], "44")
+        self.assertEqual([c["pr_id"] for c in state["claims"]], ["42"])
+        self.assertEqual(pr["status"], "ready")
+        self.assertIn("verify", self.agent.calls)
+        self.assertEqual(pr["files"][-1]["after"], CHANGE + ";" + SOURCE + "\n")
+        self.assertNotIn("review/43", pr["description"])
+        (question,) = pr["questions"]
+        self.assertEqual(question["pr"], "43")
+        self.assertIn("остаётся в очереди", question["text"])
+        existing = dict(user=dict(login=discussion.ROBOT), content=question["text"])
+        with patch.object(discussion, "comments", return_value=[existing]), patch.object(
+            discussion, "request"
+        ) as post:
+            self.assertEqual(discussion.publish_questions(state), [])
+            post.assert_not_called()
+
+    def test_first_failure_does_not_create_import(self):
+        self.agent = RejectAnalysis("42")
+        state = self.run_to()
+        self.assertEqual(state["proposal"]["status"], "needs_review")
+        self.assertFalse(state["proposal"]["files"])
+        self.assertEqual(state["batch"]["remaining_source_changes"], 1)
+        self.assertEqual(state["proposal"]["questions"][0]["pr"], "42")
+        self.assertEqual(self.agent.calls, [])
+
+    def test_access_error_is_not_treated_as_source_problem(self):
+        self.agent = RejectAnalysis("42", code=403)
+        with self.assertRaises(HTTPError):
+            self.run_to()
+        self.assertEqual(len(self.agent.requests), 1)
 
     def test_incomplete_diff_coverage(self):
         self.agent.bad = "coverage"

@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -143,6 +144,89 @@ def change_context(repo, item):
     }
 
 
+def describe_repetitions(item, pages):
+    """Распознаём только доказуемое удаление целых копий одной и той же страницы."""
+    for h in item["hunks"]:
+        h.pop("repetition", None)
+    for path, versions in pages.items():
+        before, after = versions["before"], versions["after"]
+        if not after or not before or not after.endswith("\n") or len(before) <= len(after):
+            continue
+        copies, remainder = divmod(len(before), len(after))
+        if remainder or before != after * copies:
+            continue
+        parts = [h for h in item["hunks"] if h["path"] == path]
+        if len(parts) != 1 or not path.endswith(".md"):
+            continue
+        parts[0]["repetition"] = {
+            "copies_before": copies,
+            "copies_after": 1,
+            "lines_per_copy": len(after.splitlines()),
+            "before_sha256": sha(before),
+            "after_sha256": sha(after),
+        }
+
+
+def model_fragment(hunk):
+    # Полный diff остаётся в артефакте CI. Модели достаточно результата точного сравнения.
+    if "repetition" not in hunk:
+        return hunk
+    return {**hunk, "diff": "Удалены дословные копии страницы. Одна копия сохранена без изменений."}
+
+
+def model_sources(items):
+    return [dict(item, hunks=[model_fragment(h) for h in item["hunks"]]) for item in items]
+
+
+def preview(text, budget, ranges=()):
+    """Номера строк для read. Сначала показываем заголовки разделов с правками и края diff."""
+    if text is None:
+        return None
+    lines = text.splitlines()
+    headings = [n for n, line in enumerate(lines, 1) if re.match(r"^#{1,6}\s", line)]
+    nearby = set()
+    edges = set()
+    for start, count in ranges:
+        end = start + max(1, count)
+        nearby.add(next((n for n in reversed(headings) if n < end), 1))
+        edges.update(range(max(1, start - 4), start))
+        edges.update(range(end, end + 4))
+
+    def excerpt(numbers, limit):
+        result = []
+        for n in numbers:
+            if limit <= 0:
+                break
+            if 1 <= n <= len(lines):
+                row = f"{n}: {lines[n-1][:300]}"[:limit]
+                result.append(row)
+                limit -= len(row) + 1
+        return "\n".join(result)
+
+    outline = excerpt(dict.fromkeys([*sorted(nearby), *headings]), budget // 2)
+    context = excerpt(sorted(edges) if edges else range(1, 13), budget - len(outline))
+    return {"lines": len(lines), "outline": outline, "context": context}
+
+
+def analysis_context(repo, base, pages, hunks):
+    # Делим бюджет выдержек между файлами. Текст самих правок остаётся целиком в hunks.
+    budget = 16000 // (4 * len(pages))
+    ranges = {p: {"before": [], "after": []} for p in pages}
+    for h in hunks:
+        match = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", h["diff"])
+        if match:
+            old, removed, new, added = map(int, match.groups("1"))
+            ranges[h["path"]]["before"].append((old, removed))
+            ranges[h["path"]]["after"].append((new, added))
+    source, target = {}, {}
+    for path, versions in pages.items():
+        source[path] = {k: preview(v, budget, ranges[path][k]) for k, v in versions.items()}
+        for root in (TARGET, INTERNAL):
+            p = root + path[len(SOURCE) :]
+            target[p] = preview(repo.optional(base, p), budget)
+    return {"pages": source, "yt_pages": target}
+
+
 def needs_research(claim, hunks):
     """Проверяем риск изменения контракта, даже если поведение системы осталось прежним."""
     if claim["kind"] != "editorial":
@@ -154,10 +238,24 @@ def needs_research(claim, hunks):
 
 def analyze(repo, state, calls):
     def one(item):
+        item.pop("analysis_error", None)
         claims = []
-        hunks = [h for h in item["hunks"] if h["editable"]]
+        pages = change_context(repo, item)
+        describe_repetitions(item, pages)
+        hunks = [h for h in item["hunks"] if h["editable"] and "repetition" not in h]
         for h in item["hunks"]:
-            if not h["editable"]:
+            if "repetition" in h:
+                pages.pop(h["path"])
+                copies = h["repetition"]["copies_before"]
+                claims.append(
+                    {
+                        "hunks": [h["id"]],
+                        "kind": "editorial",
+                        "claim": f"В {h['path']} из {copies} одинаковых копий текста оставлена одна без изменений.",
+                        "local_context": "Проверь, есть ли такой же повтор в документации YT.",
+                    }
+                )
+            elif not h["editable"]:
                 claims.append(
                     {
                         "hunks": [h["id"]],
@@ -173,28 +271,42 @@ def analyze(repo, state, calls):
                 require(isinstance(rows, list) and rows, "Агент не разобрал изменение")
                 covered = set()
                 for row in rows:
-                    require(row["kind"] in ("editorial", "product") and row["claim"].strip(), "Некорректный факт")
+                    require(
+                        row["kind"] in ("editorial", "product")
+                        and isinstance(row["claim"], str)
+                        and row["claim"].strip(),
+                        "Некорректный факт",
+                    )
                     require(isinstance(row["hunks"], list) and row["hunks"], "Пункт без фрагмента")
                     covered.update(row["hunks"])
                 require(covered == expected, "Неполный охват исходного diff")
 
-            answer = calls.ask(
-                "analyze",
-                item["commit"],
-                {
-                    "pr": item["pr_id"],
-                    "title": item["title"],
-                    "hunks": hunks,
-                    "pages": change_context(repo, item),
-                    "yt_pages": {
-                        p: repo.optional(state["batch"]["target_revision"], p)
-                        for p in sorted(
-                            {root + h["target"][len(TARGET) :] for h in hunks for root in (TARGET, INTERNAL)}
-                        )
-                    },
-                },
-                validate,
-            )
+            payload = {
+                "pr": item["pr_id"],
+                "title": item["title"],
+                "hunks": hunks,
+                "source_versions": {"source_before": item["first_parent"], "source_after": item["commit"]},
+            }
+            context = analysis_context(repo, state["batch"]["target_revision"], pages, hunks)
+            replies = state["batch"].get("replies", {}).get(item["commit"])
+            if replies:
+                context["replies"] = replies[-2:]
+            for extra in (context, {"yt_paths": list(context["yt_pages"])}):
+                try:
+                    answer = calls.ask("analyze", item["commit"], {**payload, **extra}, validate)
+                    break
+                except urllib.error.HTTPError as error:
+                    if error.code not in (400, 413):
+                        raise
+                    reason = f"HTTP {error.code}"
+                except (ValueError, KeyError, TypeError) as error:
+                    # Только ошибки ответа Eliza. Ошибки чтения, конфигурации и локальных проверок не скрываем.
+                    if not getattr(error, "usage", None):
+                        raise
+                    reason = "Ответ агента не прошёл проверку"
+            else:
+                item["analysis_error"] = reason
+                return []
             for row in answer["claims"]:
                 relevant = [h for h in hunks if h["id"] in row["hunks"]]
                 if needs_research(row, relevant):
@@ -204,8 +316,23 @@ def analyze(repo, state, calls):
             claim.update(id=f"{item['commit']}:{n+1}", commit=item["commit"], pr_id=item["pr_id"])
         return claims
 
+    batch = state["batch"]
+    items = batch["items"]
     with ThreadPoolExecutor(max_workers=3) as pool:
-        return [r for rows in pool.map(one, state["batch"]["items"]) for r in rows]
+        results = list(pool.map(one, items))
+    for i, item in enumerate(items):
+        if item.get("analysis_error"):
+            batch["deferred"] = {
+                "items": items[i:],
+                "claims": [],
+                "decisions": [],
+                "analyzed_claims": [c for rows in results[i:] for c in rows],
+            }
+            batch["items"] = items[:i]
+            batch["remaining_source_changes"] = batch["total_source_changes"] - i
+            results = results[:i]
+            break
+    return [c for rows in results for c in rows]
 
 
 def check_evidence(repo, revision, evidence):
@@ -275,7 +402,7 @@ def research(repo, state, calls, feedback=None, selected=None):
 
             args = {
                 "claims": group,
-                "hunks": [sources[k] for k in claim["hunks"]],
+                "hunks": [model_fragment(sources[k]) for k in claim["hunks"]],
                 "code_revision": snap,
                 "code_map": repo.read(snap, RULES[-1]),
             }
@@ -370,8 +497,8 @@ def keep_checked_prefix(state):
     first = next(i for i, item in enumerate(batch["items"]) if item["commit"] in commits)
     if first == 0:
         return
-    deferred = {"items": batch["items"][first:]}
     prior_tail = batch.get("deferred", {})
+    deferred = {**prior_tail, "items": batch["items"][first:]}
     ids = {c["id"] for c in state["claims"] if c["commit"] in {i["commit"] for i in deferred["items"]}}
     for field in ("claims", "decisions"):
         deferred[field] = [r for r in state[field] if r["id"] in ids]
@@ -424,15 +551,21 @@ def draft_once(repo, state, calls, feedback):
     if manual:
         return {"files": [], "outcomes": [], "pending": manual, "patch_sha256": sha("")}
     transfer = {r["id"] for r in decisions if audience_results(r) & {"transfer", "adapt"}}
+    paths = {
+        root + h["target"][len(TARGET) :]
+        for item in batch["items"]
+        for h in item["hunks"]
+        if h["editable"]
+        for root in (TARGET, EN, INTERNAL)
+    }
+    budget = 32000 // max(1, len(paths))
     pages = {}
-    for item in batch["items"]:
-        for h in item["hunks"]:
-            if h["editable"]:
-                for root in (TARGET, EN, INTERNAL):
-                    path = root + h["target"][len(TARGET) :]
-                    if path not in pages:
-                        before = repo.optional(base, path)
-                        pages[path] = {"text": before, "sha256": sha(before)}
+    for path in sorted(paths):
+        before = repo.optional(base, path)
+        if before and len(before) > budget:
+            pages[path] = {"preview": preview(before, budget), "sha256": sha(before)}
+        else:
+            pages[path] = {"text": before, "sha256": sha(before)}
 
     def validate(answer):
         if answer.get("research_again"):
@@ -568,14 +701,16 @@ def draft_once(repo, state, calls, feedback):
 
     if transfer:
         payload = {
-            "changes": batch["items"],
+            "changes": model_sources(batch["items"]),
             "claims": claims,
             "decisions": decisions,
             "pages": pages,
             "rules": {p: repo.read(batch["snapshot"], p) for p in RULES[:-1]},
         }
         if feedback:
-            payload.update(feedback=feedback, previous_draft=state.get("draft"))
+            previous = dict(state.get("draft") or {})
+            previous["diff"] = patch_text(previous.pop("files", []))
+            payload.update(feedback=feedback, previous_draft=previous)
         try:
             answer = calls.ask("edit", "batch", payload, validate)
         except UnresolvedDraft as error:
@@ -644,7 +779,7 @@ def verify(repo, state, calls, review_feedback=None):
             "verify",
             "batch",
             {
-                "sources": batch["items"],
+                "sources": model_sources(batch["items"]),
                 "claims": state["claims"],
                 "decisions": state["decisions"],
                 "draft": {
@@ -682,9 +817,8 @@ def verified_state(repo, state, calls):
             result = verify(repo, state, calls, review_feedback)
             if "deferred" in state["batch"]:
                 tail = state["batch"]["deferred"]
-                result["deferred_questions"] = questions(
-                    {**tail, "batch": {**state["batch"], "items": tail["items"]}}, calls
-                )
+                field = "deferred_questions" if state["batch"]["items"] else "questions"
+                result[field] = questions({**tail, "batch": {**state["batch"], "items": tail["items"]}}, calls)
             return {**result, "history": history}
         except (ValueError, KeyError, TypeError) as error:
             if attempt == 2:

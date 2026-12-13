@@ -90,6 +90,26 @@ def questions(state, calls):
         if batch.get("repair") and len(claim["blocks"]) == 1:
             item["line"] = claim["blocks"][0]["first"] + 1
         result.append(item)
+    for item in batch.get("items", []):
+        error = item.get("analysis_error")
+        if not error:
+            continue
+        key = item["commit"]
+        tag = marker(["analysis", key])
+        reason = (
+            "Сервис отклонил запрос на разбор правки."
+            if error.startswith("HTTP")
+            else "Не удалось подтвердить, что разбор охватывает все изменения."
+        )
+        text = (
+            "**Вопрос по документации YQL over YT**\n\n"
+            f"{reason} Повторная попытка с меньшим объёмом текста тоже не помогла. "
+            "Правка остаётся в очереди. Следующие изменения подождут, чтобы сохранить порядок переноса.\n\n"
+            "Какие изменения в этом PR важны для пользователей YT и в каком разделе их можно проверить?\n\n"
+            f"[Изменение YQL](https://a.yandex-team.ru/arcadia/commit/{key})\n\n{tag}"
+        )
+        result.append(dict(pr=destinations[key], key=key, marker=tag, text=text))
+        break
     return result
 
 
@@ -144,6 +164,8 @@ def publish_questions(state, repo=None):
     destinations = targets(state)
     posted = []
     for q in state["proposal"]["questions"]:
+        if not q["pr"] and not destinations[q["key"]] and q["marker"] == marker(["analysis", q["key"]]):
+            continue  # У коммита без PR вопрос останется в отчёте CI.
         if not q["pr"] or q["pr"] != destinations[q["key"]]:
             raise ValueError("Нет связанного PR для вопроса")
         pr = int(q["pr"])

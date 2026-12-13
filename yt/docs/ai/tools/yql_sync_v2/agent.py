@@ -11,6 +11,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+from .discover import SOURCE
 from .repository import safe_path
 
 RESEARCH = """Исследуй каждое продуктовое утверждение на закреплённой ревизии. Найди реализацию и тесты,
@@ -76,6 +77,11 @@ preimport_yt), matches_in_preimport_yt показывает совпадающи
 product_change, отклони неподтверждённое изменение. Верни {"verdict":"accept|reject","reason":"...","local_review":[]}.""",
     "analyze": """Разбери смысл исходного изменения YQL, включая замены и удаления, и выдели затронутые
 особенности YT. Разделяй независимые факты в одной строке. Покрой все id из hunks. Особенности YT запиши в local_context исходного факта, не создавай для них отдельный claim.
+В hunks дан полный diff. В pages и yt_pages могут быть только заголовки и выдержки с номерами строк.
+Если есть replies, используй ответы людей как подсказки для поиска. Перепроверь их по исходным материалам.
+Если не хватает контекста, дочитай условия, примеры и связанные разделы через find и read.
+Для исходного файла YQL передай в tool поле version со значением source_before или source_after
+для чтения до или после правки. Для YT не указывай version. Отсутствие в выдержке ничего не доказывает.
 Верни {"claims":[{"hunks":["id"],"kind":"product|editorial","claim":"...","local_context":"..."}]}.
 Изменение любого продуктового утверждения, включая исправление ранее неверного описания,
 снятие требования или изменение примера с другим результатом — product, даже если код не менялся.
@@ -97,6 +103,8 @@ product_change, отклони неподтверждённое изменени
     "edit": WRITING
     + """
 Примени принятые решения по порядку. Сначала подготовь русский текст, затем согласованный перевод.
+Если вместо text дан preview, найди и прочти нужный раздел через find и read. Не заменяй файл выдержкой.
+Для repetition проверь, есть ли такой же повтор в YT. Не удаляй уникальные местные сведения.
 Если решению о доступности противоречат найденные данные, вместо патча верни
 {"research_again":["id спорных утверждений"],"issues":["что именно нужно перепроверить и почему"]}.
 Для существующих файлов вместо полного after предпочитай replacements:[{"before":"точная уникальная
@@ -204,7 +212,7 @@ def code_file(repo, snapshot, path, parent=None):
     return path in headers
 
 
-def read_tool(repo, snapshot, base, query, preimport=None, reviewed_pages=None):
+def read_tool(repo, snapshot, base, query, preimport=None, reviewed_pages=None, source_versions=None):
     if query["op"] == "search_code":
         return {"paths": repo.search(CODE_PREFIX, query["text"]), "index": "trunk; verify with find/read"}
     path = safe_path(query["path"].rstrip("/") if query["op"] in ("list", "search") else query["path"])
@@ -216,7 +224,12 @@ def read_tool(repo, snapshot, base, query, preimport=None, reviewed_pages=None):
     if not allowed or any(p.startswith(".") for p in path.split("/")):
         raise ValueError("Путь вне разрешённого дерева")
     revision = base if path.startswith("yt/docs/") else snapshot
-    if "version" in query:
+    if source_versions and path.startswith(SOURCE + "/") and query["op"] in ("read", "find"):
+        version = query.get("version", "source_after")
+        if version not in ("source_before", "source_after"):
+            raise ValueError("Для этой операции недоступна запрошенная версия")
+        revision = source_versions[version]
+    elif "version" in query:
         if (
             query["version"] != "preimport_yt"
             or not preimport
@@ -239,7 +252,7 @@ def read_tool(repo, snapshot, base, query, preimport=None, reviewed_pages=None):
     if query["op"] not in ("read", "find"):
         raise ValueError("Доступны read, find, list и search")
     if (
-        not (path.startswith("yt/docs/") and path.endswith(".yaml"))
+        not (path.startswith(DOC_PREFIX) and path.endswith(".yaml"))
         and not path.endswith(".md")
         and not proof_format(path)
     ):
@@ -478,6 +491,7 @@ read_id — метка прочитанного файла, line — номер 
                     reply["tool"],
                     identity.get("preimport"),
                     identity.get("reviewed_pages"),
+                    payload.get("source_versions") if stage == "analyze" else None,
                 )
             except (KeyError, ValueError, UnicodeError) as error:
                 observation = {"error": str(error)}
@@ -506,7 +520,12 @@ class Calls:
         try:
             return self._ask(stage, key, payload, validate)
         except (ValueError, KeyError, TypeError) as error:
-            if not isinstance(self.backend, Eliza) or hasattr(error, "answer") or hasattr(error, "rejected"):
+            if (
+                stage == "analyze"
+                or not isinstance(self.backend, Eliza)
+                or hasattr(error, "answer")
+                or hasattr(error, "rejected")
+            ):
                 raise
             return self._ask(
                 stage,
@@ -528,6 +547,7 @@ class Calls:
             "stage": stage,
             "item": key,
             "input_hash": cache_id,
+            "input_bytes": len(encoded(payload)),
             "model": self.backend.model,
             "started_at": started,
         }

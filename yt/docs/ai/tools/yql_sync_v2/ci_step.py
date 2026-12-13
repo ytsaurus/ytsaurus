@@ -91,7 +91,12 @@ def run_job(
         config["replay"] = list(replay)
     if idx and previous["config"] != config:
         raise ValueError("Конфигурация пакета изменилась")
-    state = run_stage(stage, previous.get("state", {}), repo, backend, work, revision, limit, source_pr, replay)
+    state = previous.get("state", {})
+    if profile == "live" and stage == "analyze" and not state["batch"].get("repair"):
+        from .discussion import replies
+
+        state["batch"]["replies"] = replies(state)
+    state = run_stage(stage, state, repo, backend, work, revision, limit, source_pr, replay)
     updates = list(previous.get("label_sync", []))
     if stage == "discover" and profile == "live" and not source_pr and os.environ.get("SYNC_ALLOW_PUBLISH") == "yes":
         updates.append(sync_labels(repo, revision))
@@ -99,7 +104,7 @@ def run_job(
         raise ValueError("Сначала разберите конфликт открытого импорта запуском без source_pr")
     if profile in ("live", "shadow") and stage == "verify":
         state["verification"]["build"] = build_candidate(repo, state, work)
-    if profile == "live" and stage == "analyze":
+    if profile == "live" and stage == "analyze" and state["batch"].get("repair"):
         from .discussion import replies
 
         state["batch"]["replies"] = replies(state)
@@ -193,6 +198,14 @@ def main():
                 write_json(dest / "attempts.json", attempts)
         if stage in ("discover", "publish") and result["label_sync"]:
             event["label_sync"] = result["label_sync"]
+        tail = result["state"]["batch"].get("deferred", {}).get("items", [])
+        failures = [
+            {"pr": i["pr_id"], "commit": i["commit"], "reason": i["analysis_error"]}
+            for i in tail
+            if i.get("analysis_error")
+        ]
+        if failures:
+            event["analysis_errors"] = failures
         if stage == "publish":
             prop = result["state"]["proposal"]
             (dest / "proposal.diff").write_text(prop["patch"])
@@ -219,6 +232,12 @@ def main():
                 changes.extend(f"- Предупреждение. {warning}" for warning in update["warnings"])
             if changes:
                 preview += "\n\n## Метки исходных PR в YQL\n\n" + "\n".join(changes) + "\n"
+            if failures:
+                preview += "\n\n## Не удалось разобрать за две попытки\n\n"
+                for failure in failures:
+                    pr = failure["pr"]
+                    link = f"[PR {pr}](https://a.yandex-team.ru/review/{pr})" if pr else failure["commit"]
+                    preview += f"- {link} — {failure['reason']}\n"
             if prop.get("questions") and prop["status"] == "ready":
                 preview += "\n## Вопросы по следующему интервалу\n" + "\n\n".join(q["text"] for q in prop["questions"])
             if prop["patch"]:
