@@ -130,7 +130,7 @@ The table for External State must be created in advance. The key columns of the 
 
 {% if audience == "internal" %}
 
-To create the table, we recommend using [YtSync]({{yt-sync-docs}}/). Here is the description of the state table from [Shuffle](examples/shuffle.md), whose `reducer` computation groups messages by `farm_hash(value), value`:
+To create the table, we recommend using [YtSync](../../../ru/pando/index.md). Here is the description of the state table from [Shuffle](examples/shuffle.md), whose `reducer` computation groups messages by `farm_hash(value), value`:
 
 {% code '/yt/yt/flow/examples/go/shuffle/test/yt_sync.py' lang='python' lines='[BEGIN yt_sync_tables]-[END yt_sync_tables]' %}
 

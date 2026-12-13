@@ -204,7 +204,7 @@ Joiner использует отдельный TTL-кэш в каждой джо
 
 Таблица для External State должна быть создана заранее. Схема ключевых колонок таблицы должна совпадать с `group_by_schema` компьютейшена.
 
-{% if audience == "internal" %}Для создания таблицы рекомендуется использовать [YtSync]({{yt-sync-docs}}/).{% endif %}
+{% if audience == "internal" %}Для создания таблицы рекомендуется использовать [YtSync](../../../pando/index.md).{% endif %}
 
 ## Полный пример — EventReducer из Shuffle {#example}
 

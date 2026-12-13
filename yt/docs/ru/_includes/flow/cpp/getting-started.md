@@ -201,7 +201,7 @@ ya make yt/yt/flow/examples/cpp/word_count
 - Таблицу стейтов (для `ExternalState`).
 {% if audience == "internal" %}- Объект пайплайна с [внутренними таблицами Flow](../../../flow/concepts/glossary.md#inner-pipeline-tables).{% endif %}
 
-{% if audience == "internal" %}Для создания объектов используйте утилиту [YtSync]({{yt-sync-docs}}/) (спецификация пайплайна описана [здесь]({{yt-sync-docs}}/pipeline_specification)).{% else %}Как создать очередь, консьюмера и таблицу стейтов, показано в разделе [Подготовьте пайплайн](../../../flow/quickstart.md#prepare) быстрого старта. C++-раннер при первом запуске создаёт пайплайн и его внутренние таблицы; если хотите создать их заранее, см. [Создание пайплайна](../../../flow/concepts/pipeline-object.md#create).{% endif %}
+{% if audience == "internal" %}Для создания объектов используйте утилиту [YtSync](../../../pando/index.md) (спецификация пайплайна описана [здесь](../../../pando/yt_sync/pipeline_specification.md)).{% else %}Как создать очередь, консьюмера и таблицу стейтов, показано в разделе [Подготовьте пайплайн](../../../flow/quickstart.md#prepare) быстрого старта. C++-раннер при первом запуске создаёт пайплайн и его внутренние таблицы; если хотите создать их заранее, см. [Создание пайплайна](../../../flow/concepts/pipeline-object.md#create).{% endif %}
 
 ### 9. Запустите и протестируйте {#run-and-test}
 

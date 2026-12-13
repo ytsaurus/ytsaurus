@@ -312,13 +312,13 @@ Flow по умолчанию обеспечивает exactly-once семант�
 ||
 |#
 
-{% if audience == "internal" %}Большинство миграций выполняется пользователем посредством запуска [сценария ensure_heavy]({{yt-sync-docs}}/getting_started#ensure-heavy-scenario) в YtSync.{% endif %}
+{% if audience == "internal" %}Большинство миграций выполняется пользователем посредством запуска [сценария ensure_heavy](../../../pando/yt_sync/legacy/getting_started.md#ensure-heavy-scenario) в YtSync.{% endif %}
 
 ### Окружение (environment) {#environment}
 
 Инсталляция, где запускается пайплайн, &mdash; тестинг, препродакшн или продакшн.
 
-Является синонимом понятия «стейдж» (stage){% if audience == "internal" %} &mdash; это название аналогичной сущности в конфигурации [YtSync]({{yt-sync-docs}}/){% endif %}.
+Является синонимом понятия «стейдж» (stage){% if audience == "internal" %} &mdash; это название аналогичной сущности в конфигурации [YtSync](../../../pando/index.md){% endif %}.
 
 
 <style>

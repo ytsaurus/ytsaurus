@@ -8,7 +8,7 @@ Create the pipeline root at the configured `path` before launch. It is needed to
 
 {% if audience == "internal" %}
 
-Use the [YtSync]({{yt-sync-docs}}/) pipeline configuration to provision the root together with the pipeline objects.
+Use the [YtSync](../../../../ru/pando/index.md) pipeline configuration to provision the root together with the pipeline objects.
 
 {% endif %}
 

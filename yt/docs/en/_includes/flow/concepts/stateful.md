@@ -24,7 +24,7 @@ This is the simplest way to work with state: you don't need to create tables —
 
 ### External State {#external-state}
 
-This is state in a user-managed dynamic table. You create and manage the tables{% if audience == "internal" %} (for example, via [YtSync]({{yt-sync-docs}})){% endif %}. You get read-write access through the same client you use for internal state, but the backend is a **state manager** (`TSimpleExternalStateManager`{% if audience == "internal" %}, `NBigRTExtensions::TProfileManager`{% endif %}). You declare it in the computation spec in the top-level `external_state_managers` section; the implementation resolves via `external_state_manager_class_name`. It supports caching.
+This is state in a user-managed dynamic table. You create and manage the tables{% if audience == "internal" %} (for example, via [YtSync](../../../../ru/pando/index.md)){% endif %}. You get read-write access through the same client you use for internal state, but the backend is a **state manager** (`TSimpleExternalStateManager`{% if audience == "internal" %}, `NBigRTExtensions::TProfileManager`{% endif %}). You declare it in the computation spec in the top-level `external_state_managers` section; the implementation resolves via `external_state_manager_class_name`. It supports caching.
 
 ### External State Joiner {#external-state-joiner}
 
