@@ -1586,18 +1586,48 @@ TEST_F(TYTToCHConversionTest, SumAndAvgAggregateStates)
         EXPECT_EQ((*finalized)[1], expectedValues[1]);
     };
 
-    check(EAggregateFunction::Sum, ESimpleLogicalValueType::Int8, "Int8",
-        {"300", "-500"}, {DB::Field(300), DB::Field(-500)}, DB::Field(-200));
-    check(EAggregateFunction::Sum, ESimpleLogicalValueType::Uint8, "UInt8",
-        {"5u", "600u"}, {DB::Field(5u), DB::Field(600u)}, DB::Field(605u));
-    check(EAggregateFunction::Sum, ESimpleLogicalValueType::Float, "Float32",
-        {"16777217.0", "0.5"}, {DB::Field(16'777'217.0), DB::Field(0.5)}, DB::Field(16'777'217.5));
-    check(EAggregateFunction::Avg, ESimpleLogicalValueType::Int8, "Int8",
-        {"[300;3]", "[130;1]"}, {DB::Field(100.0), DB::Field(130.0)}, DB::Field(107.5));
-    check(EAggregateFunction::Avg, ESimpleLogicalValueType::Uint8, "UInt8",
-        {"[600u;150]", "[155u;1]"}, {DB::Field(4.0), DB::Field(155.0)}, DB::Field(5.0));
-    check(EAggregateFunction::Avg, ESimpleLogicalValueType::Float, "Float32",
-        {"[16777217.0;1]", "[0.5;1]"}, {DB::Field(16'777'217.0), DB::Field(0.5)}, DB::Field(8'388'608.75));
+    check(
+        EAggregateFunction::Sum,
+        ESimpleLogicalValueType::Int8,
+        "Int8",
+        {"300", "-500"},
+        {DB::Field(300), DB::Field(-500)},
+        DB::Field(-200));
+    check(
+        EAggregateFunction::Sum,
+        ESimpleLogicalValueType::Uint8,
+        "UInt8",
+        {"5u", "600u"},
+        {DB::Field(5u), DB::Field(600u)},
+        DB::Field(605u));
+    check(
+        EAggregateFunction::Sum,
+        ESimpleLogicalValueType::Float,
+        "Float32",
+        {"16777217.0", "0.5"},
+        {DB::Field(16'777'217.0), DB::Field(0.5)},
+        DB::Field(16'777'217.5));
+    check(
+        EAggregateFunction::Avg,
+        ESimpleLogicalValueType::Int8,
+        "Int8",
+        {"[300;3]", "[130;1]"},
+        {DB::Field(100.0), DB::Field(130.0)},
+        DB::Field(107.5));
+    check(
+        EAggregateFunction::Avg,
+        ESimpleLogicalValueType::Uint8,
+        "UInt8",
+        {"[600u;150]", "[155u;1]"},
+        {DB::Field(4.0), DB::Field(155.0)},
+        DB::Field(5.0));
+    check(
+        EAggregateFunction::Avg,
+        ESimpleLogicalValueType::Float,
+        "Float32",
+        {"[16777217.0;1]", "[0.5;1]"},
+        {DB::Field(16'777'217.0), DB::Field(0.5)},
+        DB::Field(8'388'608.75));
 
     auto avgType = AggregateStateLogicalType(EAggregateFunction::Avg, SimpleLogicalType(ESimpleLogicalValueType::Int64));
     TYTToCHColumnConverter converter(TComplexTypeFieldDescriptor(avgType), Settings_);
@@ -1607,6 +1637,23 @@ TEST_F(TYTToCHConversionTest, SumAndAvgAggregateStates)
     EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0u;1]")), "average aggregate state sum");
     EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0;1u]")), "average aggregate state count");
     EXPECT_THROW_WITH_SUBSTRING(converter.ConsumeYson(TYsonStringBuf("[0;-1]")), "Average aggregate state count -1 is negative");
+}
+
+TEST_F(TYTToCHConversionTest, SumAggregateStateRejectsMismatchedYsonTokens)
+{
+    auto check = [&] (ESimpleLogicalValueType argumentType, TStringBuf yson) {
+        SCOPED_TRACE(Format("%v", argumentType));
+        auto logicalType = AggregateStateLogicalType(EAggregateFunction::Sum, SimpleLogicalType(argumentType));
+        TYTToCHColumnConverter converter(TComplexTypeFieldDescriptor(logicalType), Settings_);
+        converter.InitColumn();
+        EXPECT_THROW_WITH_SUBSTRING(
+            converter.ConsumeYson(TYsonStringBuf(yson)),
+            "Cannot parse \"numeric aggregate state\"");
+    };
+
+    check(ESimpleLogicalValueType::Int8, "1u");
+    check(ESimpleLogicalValueType::Uint8, "1");
+    check(ESimpleLogicalValueType::Float, "1");
 }
 
 TEST_F(TYTToCHConversionTest, AggregateStateAvgColumnarNullBitmap)
@@ -1778,9 +1825,10 @@ TEST_F(TYTToCHConversionTest, AggregateStateArgumentTypes)
 TEST_F(TYTToCHConversionTest, AggregateStateUuidAsYson)
 {
     auto toYsonField = [this] (TYsonStringBuf yson) {
-        return DB::Field(std::string(ConvertToYsonStringExtendedFormat(
+        auto convertedYson = ConvertToYsonStringExtendedFormat(
             yson,
-            Settings_->Composite->DefaultYsonFormat).AsStringBuf()));
+            Settings_->Composite->DefaultYsonFormat);
+        return DB::Field(std::string(convertedYson.AsStringBuf()));
     };
 
     for (auto function : {EAggregateFunction::Min, EAggregateFunction::Max}) {
