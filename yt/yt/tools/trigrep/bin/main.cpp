@@ -46,6 +46,8 @@ DEFINE_ENUM(EHighlighting,
     ((Bold)               ( 1))
     ((RedForeground)      (31))
     ((GreenForeground)    (32))
+    ((MagentaForeground)  (35))
+    ((CyanForeground)     (36))
 );
 
 static constexpr auto ResetHighlightings = std::array{EHighlighting::Reset};
@@ -101,6 +103,8 @@ public:
     TProgram()
     {
         Opts_.SetTitle("trigrep: TRIGRam-Empowered Pattern matcher and indexer");
+        Opts_.SetCmdLineDescr(
+            "[OPTIONS] PATTERN FILE... | [OPTIONS] -e PATTERN [-e PATTERN]... FILE... | --build-index [OPTIONS] FILE");
 
         Opts_
             .AddLongOption(
@@ -151,6 +155,9 @@ public:
                 "Input compression codec (uncompressed, zstd, gzip)")
             .StoreMappedResultT<TStringBuf>(&Codec_, &ParseEnumArgMapper<EInputCodec>);
         Opts_
+            .AddLongOption("no-fast-zstd-decoder", "Use libzstd to verify Zstd frame checksums")
+            .StoreFalse(&UseFastZstdDecoder_);
+        Opts_
             .AddLongOption(
                 "no-terminal",
                 "Suppress terminal features (e.g. highlighting and progress reporting)")
@@ -161,6 +168,10 @@ public:
                 "Match literal strings instead of RE2 regular expressions")
             .AddShortName('F')
             .StoreTrue(&LiteralFlag_);
+        Opts_
+            .AddLongOption("regexp", "Specify a search pattern (repeatable)")
+            .AddShortName('e')
+            .AppendTo(&Patterns_);
 
         Opts_.SetFreeArgsMin(0);
         Opts_.SetFreeArgsMax(NLastGetopt::TOpts::UNLIMITED_ARGS);
@@ -176,8 +187,10 @@ private:
     EIndexFormat Format_ = DefaultIndexFormat;
     bool PrintLineNumbersFlag_ = false;
     std::optional<EInputCodec> Codec_;
+    bool UseFastZstdDecoder_ = true;
     bool NoTerminalFlag_ = false;
     bool LiteralFlag_ = false;
+    std::vector<std::string> Patterns_;
 
     void DoRun() override
     {
@@ -274,6 +287,9 @@ private:
     void BuildIndex()
     {
         const auto& parseResult = GetOptsParseResult();
+        if (!Patterns_.empty()) {
+            THROW_ERROR_EXCEPTION("Cannot use --regexp with --build-index");
+        }
         if (parseResult.GetFreeArgCount() != 1) {
             THROW_ERROR_EXCEPTION("Must specify exactly one free argument, i.e. the input file path");
         }
@@ -312,12 +328,17 @@ private:
                 : std::unique_ptr<IHighlighter>(std::make_unique<TAnsiHighlighter>()))
         { }
 
-        void Print(const TSearchLine& line)
+        void Print(const TSearchLine& line, TStringBuf path)
         {
+            if (!path.empty()) {
+                Highlighter_->Highlight(FileNameHighlightings);
+                Cout << path;
+                PrintSeparator();
+            }
             if (line.LineIndex) {
                 Highlighter_->Highlight(LineNumberHighlightings);
-                Cout << *line.LineIndex + 1 << ":";
-                Highlighter_->Highlight(ResetHighlightings);
+                Cout << *line.LineIndex + 1;
+                PrintSeparator();
             }
 
             i64 position = 0;
@@ -335,41 +356,67 @@ private:
     private:
         const std::unique_ptr<IHighlighter> Highlighter_;
 
+        static constexpr auto FileNameHighlightings = std::array{EHighlighting::MagentaForeground};
+        static constexpr auto SeparatorHighlightings = std::array{EHighlighting::CyanForeground};
         static constexpr auto LineNumberHighlightings = std::array{EHighlighting::GreenForeground};
         static constexpr auto MatchHighlightings = std::array{EHighlighting::Bold, EHighlighting::RedForeground};
+
+        void PrintSeparator()
+        {
+            Highlighter_->Highlight(SeparatorHighlightings);
+            Cout << ":";
+            Highlighter_->Highlight(ResetHighlightings);
+        }
     };
 
     void Search()
     {
         const auto& parseResult = GetOptsParseResult();
         auto freeArgs = parseResult.GetFreeArgs();
-        if (freeArgs.size() < 2) {
+        auto patterns = std::move(Patterns_);
+        int firstInput = patterns.empty() ? 1 : 0;
+        if (std::ssize(freeArgs) <= firstInput) {
             THROW_ERROR_EXCEPTION("Must specify at least one search pattern and input file");
         }
+        if (patterns.empty()) {
+            patterns.emplace_back(freeArgs[0]);
+        }
 
-        const auto& inputPath = freeArgs.back();
         auto query = CompileQuery({
-            .IncludePatterns = {freeArgs.begin(), freeArgs.end() - 1},
+            .IncludePatterns = std::move(patterns),
             .Literal = LiteralFlag_,
         });
         TMatchPrinter printer(NoTerminalFlag_);
-        auto session = query->CreateSession({
-            .ComputeLineNumbers = PrintLineNumbersFlag_,
-            .ComputeMatchRanges = !NoTerminalFlag_,
-            // FastZstd skips frame checksums.
-            .UseFastZstdDecoder = false,
-            .LineConsumer = [&] (const TSearchLine& line) {
-                printer.Print(line);
-                return true;
-            },
-        });
-        auto result = session->Search(TFile(inputPath.c_str(), OpenExisting | RdOnly | CloseOnExec), inputPath, {.Codec = Codec_});
-        for (const auto& warning : result.Warnings) {
-            Cerr << inputPath << ": " << ToString(warning) << Endl;
+        bool printPath = std::ssize(freeArgs) - firstInput > 1;
+        std::vector<TError> errors;
+        for (int index = firstInput; index < std::ssize(freeArgs); ++index) {
+            const auto& path = freeArgs[index];
+            TError error;
+            try {
+                auto session = query->CreateSession({
+                    .ComputeLineNumbers = PrintLineNumbersFlag_,
+                    .ComputeMatchRanges = !NoTerminalFlag_,
+                    .UseFastZstdDecoder = UseFastZstdDecoder_,
+                    .LineConsumer = [&] (const TSearchLine& line) {
+                        printer.Print(line, printPath ? TStringBuf(path) : TStringBuf());
+                        return true;
+                    },
+                });
+                auto result = session->Search(TFile(path.c_str(), OpenExisting | RdOnly | CloseOnExec), path, {.Codec = Codec_});
+                for (const auto& warning : result.Warnings) {
+                    Cerr << path << ": " << ToString(warning) << Endl;
+                }
+                error = std::move(result.Error);
+            } catch (const std::exception& ex) {
+                error = TError(ex);
+            }
+            if (!error.IsOK()) {
+                errors.push_back(TError("Cannot search %v", path).With(std::move(error)));
+            }
         }
-        if (!result.Error.IsOK()) {
+        if (!errors.empty()) {
             THROW_ERROR_EXCEPTION(EErrorCode::SearchFailed, "Search failed")
-                .With(std::move(result.Error));
+                .With(std::move(errors));
         }
     }
 };
