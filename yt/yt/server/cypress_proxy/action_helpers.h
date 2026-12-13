@@ -80,7 +80,8 @@ NCypressClient::TNodeId CopySubtree(
     const TCopyOptions& options,
     const THashMap<NCypressClient::TNodeId, NYPath::TYPath>& subtreeLinks,
     const TProgenitorTransactionCache& progenitorTransactionCache,
-    const NSequoiaClient::ISequoiaTransactionPtr& transaction);
+    const NSequoiaClient::ISequoiaTransactionPtr& transaction,
+    std::vector<NCypressClient::TNodeId>* clonedNodeIds = nullptr);
 
 //! Removes previously selected subtree. If root removal is requested then
 //! #subtreeParent has to be provided (it's needed to detach removed root from

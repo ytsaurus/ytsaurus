@@ -58,6 +58,10 @@ struct TDynamicSecurityManagerConfig
     bool EnableDetailedMasterMemoryProfiling;
     bool EnableDelayedMembershipClosureRecomputation;
     bool EnableAccessLog;
+
+    //! Logs nodes below the subtree root during copy and move operations.
+    bool EnableRecursiveCopyAccessLog;
+
     TDuration MembershipClosureRecomputePeriod;
     bool EnableMasterMemoryUsageValidation;
     bool EnableMasterMemoryUsageAccountOvercommitValidation;
