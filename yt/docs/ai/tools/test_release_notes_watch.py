@@ -81,7 +81,9 @@ class PilotTests(TestCase):
             watch, "arc", return_value=self.old
         ), patch.dict(watch.os.environ, ELIZA_TOKEN="fake"), patch.object(
             watch, "fetch", return_value=eliza
-        ) as fetch, patch.object(watch, "reviews", return_value={}):
+        ) as fetch, patch.object(
+            watch, "reviews", return_value={}
+        ):
             result = {}
             self.assertEqual(watch.inspect(1932, [], {}, "trunk", result), "кандидат на импорт")
             self.assertEqual(result["editorial"], {"ok": True, "reason": "Текст совпадает"})
@@ -217,6 +219,82 @@ class ComponentTests(TestCase):
         fields = {"Release date": "**Release date:** 2026-09-26"}
         self.assertEqual(description("**Release date:** 2026-09-26\n\nText", comp, fields), "Text")
         self.assertRaises(c.Review, description, "**Release date:** 2026-09-28\n\nText", comp, fields)
+
+
+class ImportTriggerTests(TestCase):
+    def setUp(self):
+        self.base = "a" * 40
+        self.merge = "b" * 40
+        self.iteration = (123, self.base, self.merge)
+        self.env = {
+            "WATCH_ACTION": "release-notes-import",
+            "TARGET_REVISION": self.base,
+            "ARCADIA_PATH": "/arcadia",
+            "IMPORT_PR": "42",
+            "IMPORT_DIFF_SET": "123",
+            "IMPORT_MERGE": self.merge,
+        }
+        self.rows = {i: {"author": {"name": "robot-piglet"}} for i in [42, 43]}
+        self.sources = {42: 1932, 43: 1765}
+
+    def run_event(self, iterations):
+        def details(number):
+            return {"description": f"GitHub-Pr-Id: https://github.com/ytsaurus/ytsaurus/pull/{self.sources[number]}"}
+
+        report = {"results": [], "errors": 0}
+        with patch.dict(watch.os.environ, self.env), patch.object(
+            watch, "arc", side_effect=["/arcadia", '{"hash":"' + self.base + '"}', ""]
+        ), patch.object(watch, "reviews", return_value=self.rows), patch.object(
+            watch, "active", side_effect=iterations
+        ), patch.object(
+            watch, "details", side_effect=details
+        ), patch.object(
+            watch, "gh"
+        ) as github, patch.object(
+            watch, "inspect", side_effect=c.Review("Проверьте CI")
+        ) as inspect:
+            watch.run(report)
+            github.assert_not_called()
+        return report, inspect
+
+    def test_only_triggering_pair(self):
+        report, inspect = self.run_event([self.iteration, self.iteration])
+        inspect.assert_called_once_with(1932, [42], self.rows, self.base, report["results"][0])
+        self.assertEqual((report["import_pr"], report["diff_set"]), (42, 123))
+        self.assertEqual(report["results"][0]["decision"], "ручная проверка")
+
+    def test_same_source_is_still_ambiguous(self):
+        self.sources[43] = 1932
+        report, inspect = self.run_event([self.iteration, self.iteration])
+        inspect.assert_called_once_with(1932, [42, 43], self.rows, self.base, report["results"][0])
+
+    def test_no_decision_for_wrong_author_or_closed_pr(self):
+        self.rows[42]["author"]["name"] = "other"
+        for _ in range(2):
+            report, inspect = self.run_event([])
+            inspect.assert_not_called()
+            self.assertIn("skipped", report)
+            self.rows.pop(42, None)
+
+    def test_stale_iteration_before_or_during_check(self):
+        newer = (124, self.base, "c" * 40)
+        for iterations in ([newer], [(123, self.base, "c" * 40)], [self.iteration, newer]):
+            report, inspect = self.run_event(iterations)
+            self.assertEqual(inspect.call_count, len(iterations) - 1)
+            self.assertIn("skipped", report)
+            self.assertEqual(list(watch.notifications(report)), [])
+
+    def test_invalid_context_never_falls_back_to_daily_scan(self):
+        for key, value in [
+            ("IMPORT_PR", ""),
+            ("IMPORT_DIFF_SET", "0"),
+            ("IMPORT_MERGE", self.base),
+            ("WATCH_ACTION", "other"),
+        ]:
+            with patch.dict(watch.os.environ, self.env | {key: value}):
+                self.assertRaises(watch.ServiceError, watch.import_context, self.base)
+        with patch.dict(watch.os.environ, WATCH_ACTION="release-notes-watch"):
+            self.assertIsNone(watch.import_context(self.base))
 
 
 class TaskletTests(TestCase):

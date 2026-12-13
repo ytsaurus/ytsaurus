@@ -119,12 +119,14 @@ def details(number):
     return api(f"/v2/pull-requests/{number}?fields={fields}")
 
 
-def discover(rows):
-    args = parse.urlencode({"state": "open", "base": "main", "head": "ytsaurus:" + policy.BRANCH, "per_page": 100})
-    pulls = gh("pulls?" + args)
-    if len(pulls) >= 100:
-        raise ServiceError("Неполный список GitHub")
-    pairs = {int(pr["number"]): [] for pr in pulls}
+def discover(rows, import_pr=None):
+    pairs = {}
+    if import_pr is None:
+        args = parse.urlencode({"state": "open", "base": "main", "head": "ytsaurus:" + policy.BRANCH, "per_page": 100})
+        pulls = gh("pulls?" + args)
+        if len(pulls) >= 100:
+            raise ServiceError("Неполный список GitHub")
+        pairs = {int(pr["number"]): [] for pr in pulls}
     # Обнаруживаем активные импорты независимо от текущего состояния PR на GitHub.
     for number, row in rows.items():
         if row["author"]["name"] != "robot-piglet":
@@ -135,6 +137,9 @@ def discover(rows):
             pairs.setdefault(int(ids[0]), []).append(number)
         else:
             raise ServiceError(f"Неоднозначный источник Arcanum #{number}")
+    if import_pr is not None:
+        # Сохраняем все импорты одного источника для проверки на дубли.
+        return {source: imports for source, imports in pairs.items() if import_pr in imports}
     return pairs
 
 
@@ -356,6 +361,20 @@ def failure(exc):
     return type(exc).__name__
 
 
+def import_context(trunk):
+    action = os.environ.get("WATCH_ACTION", "release-notes-watch")
+    if action == "release-notes-watch":
+        return None
+    if action != "release-notes-import":
+        raise ServiceError("Неизвестный режим проверки")
+    pr = os.environ.get("IMPORT_PR", "")
+    diff_set = os.environ.get("IMPORT_DIFF_SET", "")
+    merge = revision(os.environ.get("IMPORT_MERGE", ""))
+    if not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (pr, diff_set)) or merge == trunk:
+        raise ServiceError("Некорректный контекст импорта")
+    return int(pr), (int(diff_set), trunk, merge)
+
+
 def run(report):
     trunk = revision(os.environ["TARGET_REVISION"])
     report["revision"] = trunk
@@ -365,8 +384,19 @@ def run(report):
         or arc("status", "--short").strip()
     ):
         raise ServiceError("Рабочая копия не совпадает с ревизией CI")
+    event = import_context(trunk)
     rows = reviews()
-    for number, imports in discover(rows).items():
+    import_pr = None
+    if event:
+        import_pr, iteration = event
+        report.update(import_pr=import_pr, diff_set=iteration[0])
+        if import_pr not in rows or rows[import_pr]["author"]["name"] != "robot-piglet":
+            report["skipped"] = "Нет открытого опубликованного импорта robot-piglet"
+            return
+        if active(import_pr) != iteration:
+            report["skipped"] = "Итерация импорта изменилась"
+            return
+    for number, imports in discover(rows, import_pr).items():
         result = {"github": f"https://github.com/{policy.REPO}/pull/{number}"}
         try:
             result["decision"] = inspect(number, imports, rows, trunk, result)
@@ -378,6 +408,10 @@ def run(report):
         except Exception as exc:
             result.update(decision="нет решения", reason=failure(exc))
             report["errors"] += 1
+        # Даже при раннем выходе на ручную проверку не отправляем устаревшее решение.
+        if event and active(import_pr) != iteration:
+            report["skipped"] = "Итерация импорта изменилась"
+            return
         report["results"].append(result)
 
 
