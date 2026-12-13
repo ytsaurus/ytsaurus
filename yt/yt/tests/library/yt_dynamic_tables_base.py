@@ -33,11 +33,8 @@ import time
 
 
 def map_in_parallel(mapper, args):
-    mapped = []
     with ThreadPoolExecutor() as executor:
-        for r in executor.map(mapper, args):
-            mapped.append(r)
-    return mapped
+        return list(executor.map(mapper, args))
 
 
 class DynamicTablesBase(YTEnvSetup):

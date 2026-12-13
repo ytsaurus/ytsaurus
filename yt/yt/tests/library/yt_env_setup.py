@@ -53,7 +53,6 @@ import yt.yson as yson
 
 import pytest
 
-import inspect
 import copy
 import gc
 import os
@@ -67,6 +66,7 @@ import math
 
 from time import sleep, time
 from threading import Thread
+from concurrent.futures import ThreadPoolExecutor
 
 OUTPUT_PATH = None
 SANDBOX_ROOTDIR = None
@@ -100,49 +100,29 @@ def update_inplace(object, patch):
 ##################################################################
 
 
-class AdditionalThread:
-    def __init__(self, target, name=None):
-        self.name = inspect.getsourcelines(target) if name is None else name
-        self._result = None
-        self._exception = None
-        self._target = target
-        self._thread = Thread(name=name, target=self._run)
-
-    def _run(self):
-        try:
-            self._result = self._target()
-        except Exception as ex:
-            self._exception = ex
-
-    def start(self):
-        self._thread.start()
-
-    def wait(self):
-        yt_commands.print_debug(f"Waiting for additional thread {self.name}")
-        self._thread.join()
-        yt_commands.print_debug(f"Additional thread {self.name} finished")
-
-    def join(self):
-        self.wait()
-        if self._exception is not None:
-            raise self._exception
-        return self._result
-
-
 def with_portals_dir(func):
     """Asks the environment for a //portals map node for the duration of the test."""
     func.requires_portals_dir = True
     return func
 
 
-def with_additional_threads(func):
+def with_additional_threads(func=None, *, max_workers=None):
+    if func is None:
+        return lambda func: with_additional_threads(func, max_workers=max_workers)
+
     def wrapper(func, self, *args, **kwargs):
-        self._additional_threads = []
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        self._additional_executor = executor
+        self._additional_futures = []
         try:
-            return func(self, *args, **kwargs)
+            with executor:
+                result = func(self, *args, **kwargs)
+                for future in self._additional_futures:
+                    future.result()
+                return result
         finally:
-            for t in self._additional_threads:
-                t.join()
+            del self._additional_executor
+            del self._additional_futures
 
     return decorator.decorate(func, wrapper)
 
@@ -2105,8 +2085,6 @@ class YTEnvSetup(object):
             wait(self._has_bundle_controller_transaction)
 
     def teardown_method(self, method, wait_for_nodes=True):
-        self._maybe_cleanup_additional_threads()
-
         yt_commands._zombie_responses[:] = []
 
         envs = [self.Env] + self.remote_envs + self.ground_envs
@@ -3012,22 +2990,12 @@ class YTEnvSetup(object):
             assert not nonzero, "\n".join(
                 f"Node {node} has non-zero {type}: {value}" for node, type, value in nonzero)
 
-    def spawn_additional_thread(self, target, name=None):
-        assert \
-            hasattr(self, "_additional_threads"), \
-            "@with_additional_threads is required to use additional threads"
-        t = AdditionalThread(name=name, target=target)
-        t.start()
-        self._additional_threads.append(t)
-        return t
-
-    def _maybe_cleanup_additional_threads(self):
-        if not hasattr(self, "_additional_threads"):
-            return
-
-        for t in self._additional_threads:
-            t.wait()
-        del self._additional_threads
+    def submit_additional_task(self, target):
+        assert hasattr(self, "_additional_executor"), \
+            "@with_additional_threads is required to submit additional tasks"
+        future = self._additional_executor.submit(target)
+        self._additional_futures.append(future)
+        return future
 
     def _update_specific_nodes_dynamic_config(self, nodes, config):
         new_config = yt_commands.get("//sys/cluster_nodes/@config")
