@@ -183,64 +183,21 @@ TCompanionResourceExecuteResponsePtr ParseResourceExecuteResponse(
 ////////////////////////////////////////////////////////////////////////////////
 
 TCompanionClient::TCompanionClient(
-    const std::string& address,
-    const TDuration& timeout,
-    const TExponentialBackoffOptions& backoffOptions,
-    const IStatusProfilerPtr& statusProfiler,
-    NProfiling::TProfiler profiler)
-    : TCompanionClient(address, ECompanionTransport::Grpc, timeout, backoffOptions, statusProfiler, std::move(profiler))
-{ }
-
-TCompanionClient::TCompanionClient(
-    const std::string& address,
-    ECompanionTransport transport,
-    const TDuration& timeout,
-    const TExponentialBackoffOptions& backoffOptions,
-    const IStatusProfilerPtr& statusProfiler,
-    NProfiling::TProfiler profiler,
-    size_t maxBatchRpcSize)
-    : TCompanionClient(
-        CreateCompanionProxy(address, transport),
-        transport,
-        timeout,
-        backoffOptions,
-        statusProfiler,
-        std::move(profiler),
-        maxBatchRpcSize)
-{ }
-
-TCompanionClient::TCompanionClient(
     const TCompanionExecutionConfig& config,
     const std::string& address,
     const TDuration& timeout,
+    const TDuration& processBatchTimeout,
     const TExponentialBackoffOptions& backoffOptions,
     const IStatusProfilerPtr& statusProfiler,
     NProfiling::TProfiler profiler,
     size_t maxBatchRpcSize)
-    : TCompanionClient(
-        CreateCompanionProxy(config, address),
-        config.Transport,
-        timeout,
-        backoffOptions,
-        statusProfiler,
-        std::move(profiler),
-        maxBatchRpcSize)
-{ }
-
-TCompanionClient::TCompanionClient(
-    TCompanionProxy proxy,
-    ECompanionTransport transport,
-    const TDuration& timeout,
-    const TExponentialBackoffOptions& backoffOptions,
-    const IStatusProfilerPtr& statusProfiler,
-    NProfiling::TProfiler profiler,
-    size_t maxBatchRpcSize)
-    : Transport_(transport)
+    : Transport_(config.Transport)
     , MaxBatchRpcSize_(maxBatchRpcSize)
     , Timeout_(timeout)
+    , ProcessBatchTimeout_(processBatchTimeout)
     , BackoffOptions_(backoffOptions)
     , Logger(CompanionLogger().WithTag("Client", "Companion"))
-    , CompanionProxy_(std::move(proxy))
+    , CompanionProxy_(CreateCompanionProxy(config, address))
     , StatusProfiler_(statusProfiler)
     , Profiler_(profiler.WithPrefix("/companion_client"))
 {
@@ -252,7 +209,7 @@ TCompanionResponsePtr TCompanionClient::DoProcessWithCompanionSync(
     const IExternalPerformanceMetricsReporterPtr& reporter)
 {
     auto request = CompanionProxy_.ProcessBatch();
-    request->SetTimeout(Timeout_);
+    request->SetTimeout(ProcessBatchTimeout_);
     const bool useAttachments = Transport_ == ECompanionTransport::YTRpc;
     auto* requestAttachments = useAttachments ? &request->Attachments() : nullptr;
 

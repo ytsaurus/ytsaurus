@@ -82,9 +82,12 @@ TEST(TCompanionClientTest, RemoveJobIsSingleAttempt)
 {
     // No companion behind the address: the single-attempt best-effort call
     // must resolve with an error instead of retrying or hanging.
+    auto config = New<TCompanionExecutionConfig>();
     auto client = New<TCompanionClient>(
+        *config,
         "localhost:1",
         /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         TExponentialBackoffOptions{},
         /*statusProfiler*/ nullptr);
 
@@ -97,9 +100,12 @@ TEST(TCompanionClientTest, RetriesAreCountedPerOperation)
     auto registry = New<NProfiling::TSolomonRegistry>();
     registry->SetWindowSize(12);
     // No companion behind the address: every attempt fails.
+    auto config = New<TCompanionExecutionConfig>();
     auto client = New<TCompanionClient>(
+        *config,
         "localhost:1",
         /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         TExponentialBackoffOptions{
             .InvocationCount = 2,
             .MinBackoff = TDuration::MilliSeconds(1),
@@ -193,7 +199,8 @@ TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
     auto limitedClient = New<TCompanionClient>(
         *config,
         /*address*/ "",
-        TDuration::Seconds(5),
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         backoffOptions,
         statusProfiler,
         NProfiling::TProfiler{},
@@ -206,14 +213,73 @@ TEST(TCompanionClientTest, AggregateRequestLimitAndRemoteBatchSizeLimitError)
     auto client = New<TCompanionClient>(
         *config,
         /*address*/ "",
-        TDuration::Seconds(5),
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         backoffOptions,
-        statusProfiler,
-        NProfiling::TProfiler{});
+        statusProfiler);
     EXPECT_THROW_WITH_ERROR_CODE(
         client->DoProcessWithCompanionSync(request, nullptr),
         EErrorCode::CompanionBatchTooLarge);
     EXPECT_EQ(service->GetAttemptCount(), 1);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TTimeoutTestService
+    : public NRpc::TServiceBase
+{
+public:
+    TTimeoutTestService()
+        : TServiceBase(GetSyncInvoker(), TCompanionProxy::GetDescriptor(), NLogging::TLogger("TimeoutTest"))
+    {
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(CompanionInfo));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(ProcessBatch));
+    }
+
+private:
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, CompanionInfo)
+    {
+        EXPECT_EQ(context->GetTimeout(), TDuration::Seconds(5));
+        response->set_status(NProto::NCompanion::RS_OK);
+        response->set_payload("{}");
+        context->Reply();
+    }
+
+    DECLARE_RPC_SERVICE_METHOD(NProto::NCompanion, ProcessBatch)
+    {
+        EXPECT_EQ(context->GetTimeout(), TDuration::Seconds(20));
+        context->Reply(TError("Batch received"));
+    }
+};
+
+TEST(TCompanionClientTest, ProcessBatchTimeoutDoesNotAffectControlRequests)
+{
+    TTempDir socketDirectory;
+    auto config = New<TCompanionExecutionConfig>();
+    config->Transport = ECompanionTransport::YTRpc;
+    config->UnixDomainSocketPath = (socketDirectory.Path() / "rpc.sock").GetPath();
+    auto server = NRpc::NBus::CreateBusServer(
+        NBus::NTcp::CreateBusServer(NBus::NTcp::TBusServerConfig::CreateUds(*config->UnixDomainSocketPath)));
+    server->RegisterService(New<TTimeoutTestService>());
+    server->Start();
+    auto stopServer = Finally([&] {
+        NConcurrency::WaitFor(server->Stop()).ThrowOnError();
+    });
+
+    auto client = New<TCompanionClient>(
+        *config,
+        /*address*/ "",
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(20),
+        TExponentialBackoffOptions{.InvocationCount = 0},
+        CreateSyncStatusProfiler());
+
+    auto request = New<TCompanionProcessRequest>();
+    request->ComputationId = TComputationId("test");
+    request->JobId = TJobId(TGuid::Create());
+    request->ComputationSpec = New<TComputationSpec>();
+    EXPECT_THROW_WITH_SUBSTRING(client->DoProcessWithCompanionSync(request, nullptr), "Batch received");
+    EXPECT_NO_THROW(client->GetCompanionInfo());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

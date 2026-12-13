@@ -533,6 +533,8 @@ To start a Go companion, declare the `CompanionManager` resource in the static s
 };
 ```
 
+Use `parameters.process_batch_timeout` to set the [batch timeout](../concepts/companion.md#timeouts) independently of `parameters.timeout` for control requests.
+
 The `resource_class_name` parameter points to the resource class that will start the companion.
 For a Go companion, `resource_class_name` must always be `NYT::NFlow::NCompanion::TCompanionManager`.
 

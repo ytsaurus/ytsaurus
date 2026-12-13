@@ -420,6 +420,7 @@ To run a companion in Java or Kotlin, you must declare the `CompanionManager` re
     "resource_class_name" = "NYT::NFlow::NCompanion::TJavaCompanionManager";
     "parameters" = {
         "timeout" = "10s";
+        "process_batch_timeout" = "10m";
         "jdk_bin_path" = "/app/ytflow/jdk/bin/java";
         "main_class" = "tech.ytsaurus.flow.examples.waitclickjoin.PipelineMain";
         "classpath" = "/app/ytflow/lib/*";
@@ -427,6 +428,8 @@ To run a companion in Java or Kotlin, you must declare the `CompanionManager` re
     "dependencies" = {};
 };
 ```
+
+Use `parameters.process_batch_timeout` to set the [batch timeout](../../../flow/concepts/companion.md#timeouts) independently of `parameters.timeout` for control requests.
 
 The `resource_class_name` parameter specifies the resource class that will run the companion.
 For a Java or Kotlin companion, `resource_class_name` must always be `NYT::NFlow::NCompanion::TJavaCompanionManager` (it supports both languages via the JVM).
