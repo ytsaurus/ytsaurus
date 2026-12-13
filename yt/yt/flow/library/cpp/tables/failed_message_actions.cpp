@@ -103,6 +103,8 @@ TPreparedRepair PrepareRepairedMessage(
     THROW_ERROR_EXCEPTION_UNLESS(streamSpecs->GetStreamSpecs()->GetStreamId(TStreamSpecId(streamSpecId)) == *argument.StreamId, "Stored stream spec does not belong to the requested stream");
 
     TMessage message;
+    message.MessageId = argument.MessageId;
+    message.StreamId = *argument.StreamId;
     message.PayloadSchema = streamSpecs->GetSchema(TStreamSpecId(streamSpecId));
     message.Payload = ParseRepairedPayload(*argument.Payload, message.PayloadSchema, evaluatorCache, logger);
     DoValidatePayload("payload", message.Payload, "stream schema", message.PayloadSchema)
@@ -115,8 +117,14 @@ TPreparedRepair PrepareRepairedMessage(
 
     THROW_ERROR_EXCEPTION_UNLESS(eventTimestamp > 0 && eventTimestamp <= MaxAdequateTimestamp.Underlying(), "Repair event timestamp is outside the supported message timestamp range");
 
+    auto payload = ToProto<TProtobufString>(message.Payload);
+    // Measure the decoded representation used by the repair reader.
+    message.Payload = NYT::FromProto<TPayload>(payload);
+    auto messageByteSize = GetMessageByteSize(message);
+    THROW_ERROR_EXCEPTION_IF(messageByteSize > MaxStringValueLength, "Repair message is too big: size %v, limit %v", messageByteSize, MaxStringValueLength);
+
     return {
-        .Payload = ToProto<TProtobufString>(message.Payload),
+        .Payload = std::move(payload),
         .EventTimestamp = eventTimestamp,
         .StreamSpecId = streamSpecId,
     };
@@ -242,7 +250,7 @@ std::string ApplyFailedMessageAction(
         TLookupRowsOptions options;
         options.KeepMissingRows = true;
         options.Timestamp = transaction->GetStartTimestamp();
-        options.ColumnFilter = TColumnFilter(std::move(columnIds));
+        options.ColumnFilter = TColumnFilter(columnIds);
         return WaitFor(transaction->LookupRows(path, names, keys, options))
             .ValueOrThrow()
             .Rowset;
@@ -260,7 +268,8 @@ std::string ApplyFailedMessageAction(
     const std::string targetStatus = repair ? "Queued" : "Discarded";
     const std::string targetAction = repair ? "Repair" : "Discard";
 
-    THROW_ERROR_EXCEPTION_IF(status && (status != targetStatus || action != targetAction), "Failed message already has a different or terminal action")
+    const auto failedReplay = status == "Failed" && action == "Repair";
+    THROW_ERROR_EXCEPTION_IF(status && !failedReplay && (status != targetStatus || action != targetAction), "Failed message already has a different or terminal action")
         .With("replay_status", status)
         .With("replay_action", action);
     THROW_ERROR_EXCEPTION_IF(!status && action, "Failed message has an action without a status");
@@ -272,11 +281,11 @@ std::string ApplyFailedMessageAction(
     std::optional<TPreparedRepair> preparedRepair;
     if (repair) {
         preparedRepair = PrepareRepairedMessage(argument, failedRows, streamSpecs, evaluatorCache, logger);
-        if (status) {
+        if (status == "Queued") {
             ValidateQueuedRepair(*preparedRepair, failedRows, repairedRows);
             return targetStatus;
         }
-    } else if (status) {
+    } else if (status == "Discarded") {
         THROW_ERROR_EXCEPTION_IF(repaired, "Discarded message has a repair request");
 
         return targetStatus;

@@ -1,0 +1,39 @@
+#pragma once
+
+#include "public.h"
+
+#include <yt/yt/flow/library/cpp/tables/public.h>
+
+#include <yt/yt/core/actions/future.h>
+
+#include <util/datetime/base.h>
+
+namespace NYT::NFlow {
+
+////////////////////////////////////////////////////////////////////////////////
+
+class TRepairReader
+    : public TRefCounted
+{
+public:
+    TRepairReader(
+        NTables::TRepairedMessagesStorePtr store,
+        THashSet<TStreamId> inputStreamIds);
+
+    //! Returns a null future if no read is started.
+    TFuture<std::vector<TInputMessageConstPtr>> GetNextBatch(
+        const THashSet<TStreamId>& allowedStreams,
+        TDuration pollPeriod);
+
+private:
+    const NTables::TRepairedMessagesStorePtr Store_;
+    const THashSet<TStreamId> InputStreamIds_;
+
+    std::optional<TInstant> LastEmptyReadAt_;
+};
+
+DEFINE_REFCOUNTED_TYPE(TRepairReader);
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NYT::NFlow

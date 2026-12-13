@@ -28,6 +28,7 @@ SRCS(
     stores/compact_output_store.cpp
     stores/input_store.cpp
     stores/paged_timer_store.cpp
+    stores/repair_reader.cpp
     stores/timer_page_catalogue.cpp
     stores/timer_page_data.cpp
     stores/timer_store_conversion.cpp

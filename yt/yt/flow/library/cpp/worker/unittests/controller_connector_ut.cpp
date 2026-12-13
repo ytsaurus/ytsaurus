@@ -329,6 +329,8 @@ struct TJobDestructionProbe
     TManualEvent FinishRun;
     TManualEvent FinishDestruction;
     std::atomic<int> DestructionCount = 0;
+    TDuration InitialRepairPollPeriod;
+    const TPromise<TDuration> UpdatedRepairPollPeriod = NewPromise<TDuration>();
 };
 
 struct TJobDestructionProbes
@@ -346,10 +348,12 @@ public:
     using TComputationController = TUniversalComputationController;
     static constexpr auto InputAcknowledgementPolicy = EInputAcknowledgementPolicy::PersistAfterEpoch;
 
-    TDestructionProbeComputation(TComputationContextPtr context, TDynamicComputationContextPtr /*dynamicContextPtr*/)
+    TDestructionProbeComputation(TComputationContextPtr context, TDynamicComputationContextPtr dynamicContext)
         : Context_(std::move(context))
         , Probe_(FindProbe(Context_->Job->JobId))
-    { }
+    {
+        Probe_->InitialRepairPollPeriod = dynamicContext->FailureHandler->RepairedMessagesPollPeriod;
+    }
 
     ~TDestructionProbeComputation() override
     {
@@ -391,8 +395,13 @@ public:
             "Timed out waiting to finish computation");
     }
 
-    void Reconfigure(TDynamicComputationContextPtr /*dynamicContextPtr*/) override
-    { }
+    void Reconfigure(TDynamicComputationContextPtr dynamicContext) override
+    {
+        auto period = dynamicContext->FailureHandler->RepairedMessagesPollPeriod;
+        if (period != Probe_->InitialRepairPollPeriod) {
+            Probe_->UpdatedRepairPollPeriod.TrySet(period);
+        }
+    }
 
     void SubscribeOnReconfigure(
         TCallback<void()> /*callback*/,
@@ -643,6 +652,26 @@ private:
         }
     }
 };
+
+TEST_F(TJobDestructionTest, UpdatesGlobalRepairPollPeriodWithoutRestartingJob)
+{
+    StartJobs(1, /*blockedDestructionCount*/ 0, /*delayedRunJobIndex*/ 0);
+    const auto& probe = GetProbe(JobIds_.front());
+    EXPECT_EQ(probe->InitialRepairPollPeriod, TDuration::Minutes(1));
+
+    WaitFor(BIND([this] {
+        auto spec = CloneYsonStruct(Spec_->DynamicPipelineSpec->GetValue());
+        spec->FailureHandler->RepairedMessagesPollPeriod = TDuration::Seconds(5);
+        Spec_->DynamicPipelineSpec->TrySetValue(spec, TestVersionProvider());
+    }).AsyncVia(ServiceQueue_->GetInvoker())
+            .Run())
+        .ThrowOnError();
+
+    EXPECT_EQ(
+        WaitFor(probe->UpdatedRepairPollPeriod.ToFuture().WithTimeout(JobDestructionTestTimeout)).ValueOrThrow(),
+        TDuration::Seconds(5));
+    EXPECT_EQ(probe->DestructionCount.load(), 0);
+}
 
 TEST_F(TJobDestructionTest, SendsNextHeartbeatWhileJobDestructionIsBlocked)
 {

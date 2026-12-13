@@ -106,6 +106,7 @@ struct TDynamicComputationContextBase
     i64 SpecGeneration = 0;
     TDynamicComputationSpecPtr DynamicComputationSpec;
     TDynamicPartitionSpecPtr DynamicPartitionSpec;
+    TDynamicFailureHandlerSpecPtr FailureHandler = New<TDynamicFailureHandlerSpec>();
     THashMap<TThrottlerId, TDynamicThrottlerSpecPtr> Throttlers;
 };
 

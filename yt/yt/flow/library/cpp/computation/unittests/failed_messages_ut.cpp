@@ -1,6 +1,7 @@
 #include <yt/yt/flow/library/cpp/computation/swift_map_computation.h>
 #include <yt/yt/flow/library/cpp/computation/transform_computation.h>
 
+#include <yt/yt/flow/library/cpp/common/distributing_tracker.h>
 #include <yt/yt/flow/library/cpp/common/partition_buffer_state.h>
 #include <yt/yt/flow/library/cpp/common/registry.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
@@ -15,6 +16,7 @@
 
 #include <yt/yt/client/hedging/unittests/mock/cache.h>
 
+#include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/row_buffer.h>
 #include <yt/yt/client/table_client/schema.h>
@@ -25,6 +27,8 @@
 
 #include <yt/yt/core/concurrency/action_queue.h>
 
+#include <yt/yt/core/misc/protobuf_helpers.h>
+
 #include <yt/yt/core/rpc/local_channel.h>
 #include <yt/yt/core/rpc/local_server.h>
 #include <yt/yt/core/rpc/server.h>
@@ -32,6 +36,9 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/ytree/convert.h>
+
+#include <array>
+#include <optional>
 
 namespace NYT::NFlow {
 namespace {
@@ -55,6 +62,7 @@ DEFINE_ENUM(ECommitOutcome,
 struct TCaptureProbe
 {
     ECommitOutcome Outcome = ECommitOutcome::Success;
+    EProgressMode ProgressMode = EProgressMode::Traverse;
     bool Captured = false;
     bool PrematureAcknowledgement = false;
     int Acknowledged = 0;
@@ -62,7 +70,58 @@ struct TCaptureProbe
     ui64 FailureTimestamp = 0;
     TTimestamp LastCommittedStartTimestamp = TTimestamp(0);
     TTimestamp LastCommitTimestamp = TTimestamp(0);
+    bool Replay = false;
+    bool CaptureReplay = false;
+    bool MixedBatch = false;
+    bool RedeliveryFails = false;
+    int Deduplicated = 0;
+    std::vector<size_t> ProcessedBatchSizes;
+    bool Replayed = false;
+    int ReplayAttempts = 0;
+    int DedupLookups = 0;
+    TError RepairReadError;
+    bool InvalidRepairPayload = false;
+    int RepairReadAttempts = 0;
+    std::optional<int> RepairReadAttemptsBeforeFirstInputBatch;
 };
+
+IUnversionedRowsetPtr MakeRepairRows(TStringBuf kind, bool present = true, bool validPayload = true)
+{
+    TPayloadBuilder payloadBuilder(New<TTableSchema>(std::vector{TColumnSchema("key", EValueType::Uint64)}));
+    payloadBuilder.Set(ui64(validPayload ? 7 : 8), 0);
+    auto payload = ToProto<TProtobufString>(payloadBuilder.Finish());
+    std::vector<TColumnSchema> columns;
+    TUnversionedRowsBuilder builder;
+    if (kind == "failed") {
+        columns = {
+            TColumnSchema("replay_status", EValueType::String),
+            TColumnSchema("replay_action", EValueType::String),
+            TColumnSchema("repair_payload", EValueType::String),
+            TColumnSchema("replay_attempts", EValueType::Uint64),
+        };
+        builder.AddRow(TAnnotatedValue("Queued", 0), TAnnotatedValue("Repair", 1), TAnnotatedValue(payload, 2), TAnnotatedValue(ui64(0), 3));
+    } else if (kind == "request") {
+        columns = {
+            TColumnSchema("payload", EValueType::String),
+            TColumnSchema("stream_spec_id", EValueType::Int64),
+            TColumnSchema("event_timestamp", EValueType::Uint64),
+        };
+        builder.AddRow(TAnnotatedValue(payload, 0), TAnnotatedValue(i64(1), 1), TAnnotatedValue(ui64(1), 2));
+    } else {
+        columns = {
+            TColumnSchema("computation_id", EValueType::String),
+            TColumnSchema("key", EValueType::Any),
+            TColumnSchema("stream_id", EValueType::String),
+            TColumnSchema("message_id", EValueType::String),
+            TColumnSchema("payload", EValueType::String),
+            TColumnSchema("stream_spec_id", EValueType::Int64),
+            TColumnSchema("event_timestamp", EValueType::Uint64),
+        };
+        auto key = ConvertToYsonString(MakeKey(ui64(7)).Underlying());
+        builder.AddRow(TAnnotatedValue("capture", 0), TAnnotatedValue(key, 1), TAnnotatedValue("input", 2), TAnnotatedValue("failed-input", 3), TAnnotatedValue(payload, 4), TAnnotatedValue(i64(1), 5), TAnnotatedValue(ui64(1), 6));
+    }
+    return CreateRowset(New<TTableSchema>(std::move(columns)), present ? builder.Build() : MakeSharedRange(std::vector<TUnversionedRow>{}));
+}
 
 class TCaptureRunContext
     : public IComputationRunContext
@@ -75,6 +134,28 @@ public:
 
     TFuture<std::vector<TInputMessageConstPtr>> GetNextBatch(const THashSet<TStreamId>&) override
     {
+        if (!Probe_->RepairReadAttemptsBeforeFirstInputBatch) {
+            Probe_->RepairReadAttemptsBeforeFirstInputBatch = Probe_->RepairReadAttempts;
+        }
+        if (Probe_->Replay) {
+            if (Probe_->Replayed) {
+                return MakeFuture<std::vector<TInputMessageConstPtr>>(TError("Finished replay test"));
+            }
+            if (!Probe_->MixedBatch) {
+                return MakeFuture(std::vector<TInputMessageConstPtr>{});
+            }
+            std::vector<TInputMessageConstPtr> messages;
+            for (const auto* id : {"ordinary-input", "failed-input"}) {
+                TMessageBuilder builder(InputStreamId, Schema_);
+                builder.Payload().Set(ui64(7), 0);
+                builder.SetMessageId(TMessageId(id));
+                builder.SetSystemTimestamp(TSystemTimestamp(1));
+                builder.SetAlignmentTimestamp(TSystemTimestamp(1));
+                builder.SetEventTimestamp(TSystemTimestamp(1));
+                messages.push_back(New<TInputMessage>(builder.Finish(), MakeKey(ui64(7))));
+            }
+            return MakeFuture(std::move(messages));
+        }
         if (Read_) {
             return MakeFuture<std::vector<TInputMessageConstPtr>>(TError("Finished capture test"));
         }
@@ -97,14 +178,32 @@ public:
     void MarkPersisted(std::span<const TMessageId> messages) override
     {
         Probe_->Acknowledged += std::ssize(messages);
-        Probe_->PrematureAcknowledgement |= !messages.empty() && !Probe_->Captured;
+        Probe_->PrematureAcknowledgement |= !messages.empty() && !(Probe_->Captured || Probe_->Replayed);
+        if (Probe_->MixedBatch) {
+            if (Probe_->RedeliveryFails) {
+                EXPECT_THAT(messages, ElementsAre(TMessageId("ordinary-input"), TMessageId("failed-input")));
+            } else {
+                EXPECT_THAT(messages, ElementsAre(TMessageId("ordinary-input")));
+            }
+        }
     }
 
-    void MarkDeduplicated(std::span<const TMessageId>) override
-    { }
+    void MarkDeduplicated(std::span<const TMessageId> messages) override
+    {
+        Probe_->Deduplicated += std::ssize(messages);
+        if (Probe_->MixedBatch && !messages.empty()) {
+            ASSERT_EQ(messages.size(), 1u);
+            EXPECT_EQ(messages.front(), TMessageId("failed-input"));
+        }
+    }
 
-    void RegisterOutputMessages(std::span<const TOutputMessageConstPtr>, std::span<TDistributingTracker>) override
-    { }
+    void RegisterOutputMessages(std::span<const TOutputMessageConstPtr>, std::span<TDistributingTracker> trackers) override
+    {
+        // Keep a downstream destination unacknowledged throughout the test.
+        for (auto& tracker : trackers) {
+            PendingDeliveries_.push_back(tracker.AddDestination());
+        }
+    }
 
     void Commit() override
     { }
@@ -117,6 +216,8 @@ public:
 private:
     TCaptureProbe* const Probe_;
     const TTableSchemaPtr Schema_;
+
+    std::vector<TOnDistributedCallback> PendingDeliveries_;
     bool Read_ = false;
 };
 
@@ -144,8 +245,65 @@ public:
     }
 };
 
+class TReplayTransform
+    : public TTransformComputation
+{
+public:
+    TReplayTransform(TComputationContextPtr context, TDynamicComputationContextPtr dynamicContext, TCaptureProbe* probe = nullptr)
+        : TTransformComputation(std::move(context), std::move(dynamicContext))
+        , Probe_(probe)
+    { }
+
+    void DoProcess(IInputContextPtr input, IOutputCollectorPtr output) override
+    {
+        Probe_->ProcessedBatchSizes.push_back(input->GetMessages().size());
+        TTransformComputation::DoProcess(std::move(input), std::move(output));
+    }
+
+    void DoInit(IJobInitContextPtr context) override
+    {
+        context->InitClient<i64>(Count_, "count");
+    }
+
+    void DoProcessMessage(const TInputMessageConstPtr& message, IOutputCollectorPtr output) override
+    {
+        EXPECT_TRUE(message->MessageId == TMessageId("failed-input") || message->MessageId == TMessageId("ordinary-input"));
+        EXPECT_EQ(message->EventTimestamp, TSystemTimestamp(1));
+        EXPECT_NO_THROW(ValidateMessage(*message));
+        EXPECT_EQ(message->SystemTimestamp, message->AlignmentTimestamp);
+        if (Probe_->RedeliveryFails && message->MessageId == TMessageId("failed-input") && message->SystemTimestamp == TSystemTimestamp(1)) {
+            output->AddFailedMessage(message, TError("Original delivery failed"));
+            return;
+        }
+        auto state = Count_.GetState(message->Key);
+        ++*state;
+        output->AddMessage(MakeOutputMessageBuilder().Finish());
+    }
+
+private:
+    TCaptureProbe* const Probe_;
+    TMutableStateKeyClient<i64> Count_;
+};
+
+class TRecaptureTransform
+    : public TReplayTransform
+{
+public:
+    using TReplayTransform::TReplayTransform;
+
+    void DoProcessMessage(const TInputMessageConstPtr& message, IOutputCollectorPtr output) override
+    {
+        // Capture preserves the state and output effects explicitly performed by the handler.
+        TReplayTransform::DoProcessMessage(message, output);
+        output->AddFailedMessage(message, TError("Repeated failure"));
+        output->AddFailedMessage(message, TError("Duplicate capture"));
+    }
+};
+
 YT_FLOW_DEFINE_COMPUTATION(TCaptureTransform);
 YT_FLOW_DEFINE_COMPUTATION(TCaptureSwiftMap);
+YT_FLOW_DEFINE_COMPUTATION(TReplayTransform);
+YT_FLOW_DEFINE_COMPUTATION(TRecaptureTransform);
 
 TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
 {
@@ -168,11 +326,51 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
         TColumnSchema("trigger_timestamp", EValueType::Int64),
     });
     ON_CALL(*client, SelectRows(_, _))
-        .WillByDefault(Return(MakeFuture(TSelectRowsResult{
-            .Rowset = CreateRowset(timerSchema, MakeSharedRange(std::vector<TUnversionedRow>{})),
-        })));
+        .WillByDefault([probe, timerSchema] (const std::string& query, const auto&) {
+            if (probe->Replay && query.find("repaired_messages") != std::string::npos) {
+                ++probe->RepairReadAttempts;
+                if (probe->RepairReadAttempts == 1 && !probe->RepairReadError.IsOK()) {
+                    return MakeFuture<TSelectRowsResult>(probe->RepairReadError);
+                }
+                return MakeFuture(TSelectRowsResult{
+                    .Rowset = MakeRepairRows("select", !probe->Replayed, !probe->InvalidRepairPayload),
+                });
+            }
+            return MakeFuture(TSelectRowsResult{
+                .Rowset = CreateRowset(timerSchema, MakeSharedRange(std::vector<TUnversionedRow>{})),
+            });
+        });
     ON_CALL(*client, LookupRows(_, _, _, _))
-        .WillByDefault([probe] (const auto& path, const auto&, const auto& keys, const auto&) {
+        .WillByDefault([probe] (const auto& path, const auto& nameTable, const auto& keys, const auto&) {
+            if (probe->Replay && path == "//pipeline/input_messages") {
+                ++probe->DedupLookups;
+                EXPECT_TRUE(probe->MixedBatch);
+                EXPECT_EQ(keys.Size(), 2u);
+                const auto messageIdColumn = nameTable->GetIdOrThrow("message_id");
+                auto buffer = New<TRowBuffer>();
+                std::vector<TUnversionedRow> rows;
+                for (const auto& key : keys) {
+                    const auto id = FromUnversionedValue<std::string>(key[messageIdColumn]);
+                    EXPECT_TRUE(id == "ordinary-input" || id == "failed-input");
+                    rows.push_back(id == "failed-input" ? buffer->CaptureRow(key) : TUnversionedRow{});
+                }
+                return MakeFuture(TUnversionedLookupRowsResult{
+                    .Rowset = CreateRowset(New<TTableSchema>(), MakeSharedRange(std::move(rows), buffer)),
+                });
+            }
+            if (path == "//pipeline/states") {
+                auto schema = New<TTableSchema>(std::vector{
+                    TColumnSchema("computation_id", EValueType::String),
+                    TColumnSchema("key", EValueType::Any),
+                    TColumnSchema("name", EValueType::String),
+                    TColumnSchema("state", EValueType::Any),
+                    TColumnSchema("compressed", EValueType::String),
+                    TColumnSchema("compressed_patch", EValueType::String),
+                });
+                return MakeFuture(TUnversionedLookupRowsResult{
+                    .Rowset = CreateRowset(schema, MakeSharedRange(std::vector<TUnversionedRow>{})),
+                });
+            }
             if (path == "//pipeline/partition_transactions") {
                 auto schema = New<TTableSchema>(std::vector{
                     TColumnSchema("last_transaction_start_timestamp", EValueType::Uint64),
@@ -195,14 +393,57 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
             auto transaction = New<NiceMock<TMockTransaction>>();
             transaction->StartTimestamp = TTimestamp((*nextTimestamp)++);
             auto hasCapture = std::make_shared<bool>(false);
+            auto replayWrites = std::make_shared<std::array<bool, 5>>();
             ON_CALL(*transaction, LookupRows(_, _, _, _))
-                .WillByDefault([] (const auto&, const auto&, const auto& keys, const auto&) {
+                .WillByDefault([probe] (const auto& path, const auto&, const auto& keys, const auto&) {
+                    if (probe->Replay && (path == "//pipeline/failed_messages" || path == "//pipeline/repaired_messages")) {
+                        return MakeFuture(TUnversionedLookupRowsResult{
+                            .Rowset = MakeRepairRows(path == "//pipeline/failed_messages" ? "failed" : "request"),
+                        });
+                    }
                     return MakeFuture(TUnversionedLookupRowsResult{
                         .Rowset = CreateRowset(New<TTableSchema>(), MakeSharedRange(std::vector<TUnversionedRow>(keys.Size()))),
                     });
                 });
             ON_CALL(*transaction, ModifyRows(_, _, _, _))
-                .WillByDefault([probe, hasCapture] (const auto& path, const auto& nameTable, const auto& modifications, const auto&) {
+                .WillByDefault([probe, hasCapture, replayWrites] (const auto& path, const auto& nameTable, const auto& modifications, const auto&) {
+                    if (probe->Replay) {
+                        if (path == "//pipeline/failed_messages") {
+                            (*replayWrites)[0] = true;
+                            ASSERT_EQ(modifications.Size(), 1u);
+                            const auto row = std::get<NRowModifications::TWriteRow>(modifications[0]).Row;
+                            auto field = [&] (const char* name) {
+                                auto id = nameTable->GetIdOrThrow(name);
+                                for (const auto& value : row) {
+                                    if (value.Id == id) {
+                                        return value;
+                                    }
+                                }
+                                YT_ABORT();
+                            };
+                            EXPECT_EQ(FromUnversionedValue<std::string>(field("replay_status")), probe->CaptureReplay ? "Failed" : "Repaired");
+                            EXPECT_EQ(FromUnversionedValue<ui64>(field("replay_attempts")), 1u);
+                            if (probe->CaptureReplay) {
+                                EXPECT_EQ(FromUnversionedValue<std::string>(field("message_id")), "failed-input");
+                                auto diagnostic = ConvertToNode(TYsonString(field("diagnostic").AsStringBuf()))->AsMap();
+                                EXPECT_EQ(diagnostic->GetChildValueOrThrow<TError>("error").GetMessage(), "Repeated failure");
+                            }
+                        } else if (path == "//pipeline/repaired_messages") {
+                            (*replayWrites)[1] = true;
+                            ASSERT_EQ(modifications.Size(), 1u);
+                            EXPECT_TRUE(std::holds_alternative<NRowModifications::TDeleteRow>(modifications[0]));
+                        } else if (path.find("output_messages") != std::string::npos) {
+                            (*replayWrites)[2] = true;
+                        } else if (path == "//pipeline/states") {
+                            (*replayWrites)[3] = true;
+                        } else if (path == "//pipeline/input_messages") {
+                            (*replayWrites)[4] = true;
+                            ASSERT_EQ(modifications.Size(), 1u);
+                            const auto row = std::get<NRowModifications::TWriteRow>(modifications[0]).Row;
+                            EXPECT_EQ(FromUnversionedValue<std::string>(row[nameTable->GetIdOrThrow("message_id")]), "ordinary-input");
+                        }
+                        return;
+                    }
                     if (path != "//pipeline/failed_messages") {
                         return;
                     }
@@ -227,7 +468,20 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
                     }
                 });
             ON_CALL(*transaction, Commit(_))
-                .WillByDefault([probe, hasCapture, nextTimestamp, timestamp = transaction->StartTimestamp] (const auto&) {
+                .WillByDefault([probe, hasCapture, replayWrites, nextTimestamp, timestamp = transaction->StartTimestamp] (const auto&) {
+                    if ((*replayWrites)[0]) {
+                        ++probe->ReplayAttempts;
+                        EXPECT_TRUE((*replayWrites)[1]);
+                        EXPECT_TRUE((*replayWrites)[2]);
+                        EXPECT_TRUE((*replayWrites)[3]);
+                        EXPECT_EQ(probe->Acknowledged, 0);
+                        EXPECT_EQ(probe->DedupLookups, probe->MixedBatch && !probe->RedeliveryFails ? 1 : 0);
+                        EXPECT_EQ((*replayWrites)[4], probe->MixedBatch && !probe->RedeliveryFails);
+                        if (probe->Outcome == ECommitOutcome::Failure) {
+                            return MakeFuture<TTransactionCommitResult>(TError(NYT::EErrorCode::Canceled, "Replay commit rejected"));
+                        }
+                        probe->Replayed = true;
+                    }
                     if (*hasCapture) {
                         ++probe->CaptureAttempts;
                         EXPECT_EQ(probe->Acknowledged, 0);
@@ -238,7 +492,7 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
                     }
                     probe->LastCommittedStartTimestamp = timestamp;
                     probe->LastCommitTimestamp = TTimestamp((*nextTimestamp)++);
-                    if (*hasCapture && probe->Outcome == ECommitOutcome::Uncertain) {
+                    if ((*hasCapture || (*replayWrites)[0]) && probe->Outcome == ECommitOutcome::Uncertain) {
                         return MakeFuture<TTransactionCommitResult>(TError(NYT::EErrorCode::Timeout, "Response lost after commit"));
                     }
                     return MakeFuture(TTransactionCommitResult{.PrimaryCommitTimestamp = probe->LastCommitTimestamp});
@@ -248,11 +502,24 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
     auto clientsCache = New<NiceMock<NClient::NHedging::TMockClientsCache>>();
     ON_CALL(*clientsCache, GetClient(_)).WillByDefault(Return(client));
     auto spec = New<TComputationSpec>();
-    spec->ComputationClassName = swift ? TypeName<TCaptureSwiftMap>() : TypeName<TCaptureTransform>();
+    spec->ComputationClassName = probe->CaptureReplay ? TypeName<TRecaptureTransform>() : probe->Replay ? TypeName<TReplayTransform>()
+        : swift                                                                                         ? TypeName<TCaptureSwiftMap>()
+                                                                                                        : TypeName<TCaptureTransform>();
     spec->InputStreamIds = {InputStreamId};
+    spec->UseCompactInputMessages = false;
     spec->Parameters = ConvertTo<IMapNodePtr>(New<TPartitioningSpec>());
+    if (probe->RedeliveryFails) {
+        spec->Parameters->AddChild("processing_mode", ConvertToNode(EProcessingMode::AtLeastOnceConsistent));
+    }
+    if (probe->Replay) {
+        spec->OutputStreamIds = {TStreamId("output")};
+        spec->StreamsDependency[TStreamId("output")] = {InputStreamId};
+        spec->GroupBySchema = New<TTableSchema>(std::vector{TColumnSchema("key", EValueType::Uint64)});
+    }
     auto context = New<TComputationContext>();
     context->ComputationSpec = spec;
+    context->ProgressMode = probe->ProgressMode;
+    context->ClockClusterTag = NObjectClient::TCellTag(17);
     context->FailureHandlerEnabled = enabled;
     context->FlowCoreTarget = TFlowCoreTarget("capture-core-target");
     context->ClientsCache = clientsCache;
@@ -262,6 +529,12 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
     context->Partition->ComputationId = TComputationId("capture");
     context->Partition->State = EPartitionState::Executing;
     context->Partition->PartitionId = TPartitionId(TGuid::Create());
+    context->Partition->LowerKey = MinKey();
+    context->Partition->UpperKey = MaxKey();
+    if (probe->Replay) {
+        context->Partition->LowerKey = MakeKey(ui64(0));
+        context->Partition->UpperKey = MakeKey(ui64(10));
+    }
     context->Job = New<TJob>();
     context->Job->WorkerAddress = "capture-worker:9012";
     context->Job->JobId = TJobId(TGuid::Create());
@@ -273,13 +546,21 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
     context->Logger = NLogging::TLogger("CaptureTest");
     context->StatusProfiler = CreateSyncStatusProfiler();
     context->LoadThroughputThrottler = New<TLoadThroughputThrottler>("CaptureTest", context->Logger, context->Profiler);
-    context->PartitionBufferState = CreateDetachedPartitionBufferState({});
+    context->PartitionBufferState = CreateDetachedPartitionBufferState(probe->Replay
+            ? TStreamLimitUsageStateMap{{TStreamId("output"), New<TStreamLimitUsageState>()}}
+            : TStreamLimitUsageStateMap{});
     auto streamSpec = New<TStreamSpec>();
-    streamSpec->Schema = New<TTableSchema>();
-    context->StreamSpecStorage = New<TComputationStreamSpecStorage>(
-        New<TStreamSpecs>(THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>>{{InputStreamId, {{TStreamSpecId(1), streamSpec}}}}),
-        New<TTableSchema>(),
-        nullptr);
+    streamSpec->Schema = probe->Replay
+        ? New<TTableSchema>(std::vector{TColumnSchema("key", EValueType::Uint64)})
+        : New<TTableSchema>();
+    auto specs = THashMap<TStreamId, TMap<TStreamSpecId, TStreamSpecPtr>>{{InputStreamId, {{TStreamSpecId(1), streamSpec}}}};
+    if (probe->Replay) {
+        auto outputSpec = New<TStreamSpec>();
+        outputSpec->Schema = New<TTableSchema>();
+        specs[TStreamId("output")][TStreamSpecId(2)] = outputSpec;
+    }
+    context->ConverterCache = CreatePayloadConverterCache(nullptr);
+    context->StreamSpecStorage = New<TComputationStreamSpecStorage>(New<TStreamSpecs>(specs), probe->Replay ? spec->GroupBySchema : New<TTableSchema>(), context->ConverterCache);
     auto throttlerConfig = New<NDistributedThrottler::TDistributedThrottlerServiceConfig>();
     throttlerConfig->Throttlers[FailedMessagesThrottlerId.Underlying()] =
         New<NDistributedThrottler::TDistributedThrottlerBucketConfig>();
@@ -299,16 +580,27 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
     dynamic->DynamicPartitionSpec = ConvertTo<TDynamicPartitionSpecPtr>(TYsonStringBuf("{computation_partition_spec={};}"));
     auto result = WaitFor(BIND([=] {
         TIntrusivePtr<TUniversalComputationBase> computation;
-        if (swift) {
+        if (probe->CaptureReplay) {
+            computation = New<TRecaptureTransform>(context, dynamic, probe);
+        } else if (probe->Replay) {
+            computation = New<TReplayTransform>(context, dynamic, probe);
+        } else if (swift) {
             computation = New<TCaptureSwiftMap>(context, dynamic);
         } else {
             computation = New<TCaptureTransform>(context, dynamic);
         }
         computation->UpdateWatermarkState(New<TWatermarkState>());
-        auto input = New<TStreamTraverseData>();
-        input->State = EStreamState::Active;
-        input->InflightMetrics = New<TInflightMetrics>();
-        computation->SetInputTraverse({{InputStreamId, input}});
+        if (context->ProgressMode == EProgressMode::InflightWindows) {
+            auto input = New<TStreamProgress>();
+            input->State = EStreamState::Active;
+            input->Epoch = dynamic->SpecGeneration;
+            computation->SetInputProgress({{InputStreamId, input}});
+        } else {
+            auto input = New<TStreamTraverseData>();
+            input->State = EStreamState::Active;
+            input->InflightMetrics = New<TInflightMetrics>();
+            computation->SetInputTraverse({{InputStreamId, input}});
+        }
         static_cast<IComputation*>(computation.Get())->Run(New<TCaptureRunContext>(probe, context->StreamSpecStorage->GetSchema(InputStreamId)));
     }).AsyncVia(queue->GetInvoker())
             .Run());
@@ -316,10 +608,23 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
     return result;
 }
 
-TEST(TFailedMessageCaptureTest, AcknowledgesOnlyAfterSuccessfulOrRecoveredCommit)
+class TFailedMessageCaptureTest
+    : public TestWithParam<EProgressMode>
+{ };
+
+INSTANTIATE_TEST_SUITE_P(
+    ProgressModes,
+    TFailedMessageCaptureTest,
+    Values(EProgressMode::Traverse, EProgressMode::InflightWindows),
+    [] (const TestParamInfo<EProgressMode>& info) {
+        return info.param == EProgressMode::Traverse ? "Traverse" : "InflightWindows";
+    });
+
+TEST_P(TFailedMessageCaptureTest, AcknowledgesOnlyAfterSuccessfulOrRecoveredCommit)
 {
     for (auto outcome : {ECommitOutcome::Success, ECommitOutcome::Failure, ECommitOutcome::Uncertain}) {
         TCaptureProbe probe;
+        probe.ProgressMode = GetParam();
         probe.Outcome = outcome;
         const auto error = RunCapture(&probe, /*swift*/ false);
         EXPECT_FALSE(error.IsOK());
@@ -334,19 +639,145 @@ TEST(TFailedMessageCaptureTest, AcknowledgesOnlyAfterSuccessfulOrRecoveredCommit
     }
 }
 
-TEST(TFailedMessageCaptureTest, DisabledHandlerDoesNotAcknowledgeOrWrite)
+TEST_P(TFailedMessageCaptureTest, DisabledHandlerDoesNotAcknowledgeOrWrite)
 {
     TCaptureProbe probe;
+    probe.ProgressMode = GetParam();
     const auto error = RunCapture(&probe, /*swift*/ false, /*enabled*/ false);
     EXPECT_THAT(ToString(error), HasSubstr("Failure handler is disabled"));
     EXPECT_EQ(probe.CaptureAttempts, 0);
     EXPECT_EQ(probe.Acknowledged, 0);
 }
 
-TEST(TFailedMessageCaptureTest, SwiftRejectsCaptureRegardlessOfPipelineFlag)
+TEST_P(TFailedMessageCaptureTest, RepairCommitsWithStateAndOutputWithoutNormalInputAcknowledgements)
+{
+    for (auto outcome : {ECommitOutcome::Success, ECommitOutcome::Failure, ECommitOutcome::Uncertain}) {
+        TCaptureProbe probe;
+        probe.ProgressMode = GetParam();
+        probe.Replay = true;
+        probe.Outcome = outcome;
+        auto error = RunCapture(&probe, /*swift*/ false);
+        EXPECT_FALSE(error.IsOK());
+        EXPECT_EQ(probe.ReplayAttempts, 1);
+        EXPECT_EQ(probe.Replayed, outcome != ECommitOutcome::Failure);
+        EXPECT_EQ(probe.DedupLookups, 0);
+        EXPECT_EQ(probe.Acknowledged, 0);
+        if (outcome != ECommitOutcome::Failure) {
+            EXPECT_THAT(ToString(error), HasSubstr("Finished replay test"));
+        }
+    }
+}
+
+TEST_P(TFailedMessageCaptureTest, RepairReadRetriesTransientError)
+{
+    TCaptureProbe probe;
+    probe.ProgressMode = GetParam();
+    probe.Replay = true;
+    probe.RepairReadError = TError(NYT::EErrorCode::Timeout, "Transient repair read failure");
+    const auto error = RunCapture(&probe, /*swift*/ false);
+    EXPECT_THAT(ToString(error), HasSubstr("Finished replay test"));
+    EXPECT_GE(probe.RepairReadAttempts, 2);
+    EXPECT_EQ(probe.RepairReadAttemptsBeforeFirstInputBatch, 2);
+    EXPECT_EQ(probe.ReplayAttempts, 1);
+    EXPECT_TRUE(probe.Replayed);
+}
+
+TEST_P(TFailedMessageCaptureTest, RepairReadFailureStopsComputation)
+{
+    TCaptureProbe probe;
+    probe.ProgressMode = GetParam();
+    probe.Replay = true;
+    probe.MixedBatch = true;
+    probe.RepairReadError = TError("Permanent repair read failure");
+    const auto error = RunCapture(&probe, /*swift*/ false);
+    EXPECT_THAT(ToString(error), HasSubstr("Permanent repair read failure"));
+    EXPECT_EQ(probe.RepairReadAttempts, 1);
+    EXPECT_TRUE(probe.ProcessedBatchSizes.empty());
+    EXPECT_EQ(probe.ReplayAttempts, 0);
+    EXPECT_EQ(probe.Acknowledged, 0);
+}
+
+TEST_P(TFailedMessageCaptureTest, InvalidRepairPayloadStopsComputation)
+{
+    TCaptureProbe probe;
+    probe.ProgressMode = GetParam();
+    probe.Replay = true;
+    probe.MixedBatch = true;
+    probe.InvalidRepairPayload = true;
+    const auto error = RunCapture(&probe, /*swift*/ false);
+    EXPECT_THAT(ToString(error), HasSubstr("Repair payload does not preserve its grouping key"));
+    EXPECT_EQ(probe.RepairReadAttempts, 1);
+    EXPECT_TRUE(probe.ProcessedBatchSizes.empty());
+    EXPECT_EQ(probe.ReplayAttempts, 0);
+    EXPECT_EQ(probe.Acknowledged, 0);
+}
+
+TEST_P(TFailedMessageCaptureTest, MixedBatchDeduplicatesAndAcknowledgesOnlyOrdinaryInput)
+{
+    for (auto outcome : {ECommitOutcome::Success, ECommitOutcome::Failure, ECommitOutcome::Uncertain}) {
+        TCaptureProbe probe;
+        probe.ProgressMode = GetParam();
+        probe.Replay = true;
+        probe.MixedBatch = true;
+        probe.Outcome = outcome;
+        auto error = RunCapture(&probe, /*swift*/ false);
+        EXPECT_FALSE(error.IsOK());
+        EXPECT_THAT(probe.ProcessedBatchSizes, ElementsAre(2u));
+        EXPECT_EQ(probe.ReplayAttempts, 1);
+        EXPECT_EQ(probe.Replayed, outcome != ECommitOutcome::Failure);
+        EXPECT_EQ(probe.DedupLookups, 1);
+        EXPECT_EQ(probe.Deduplicated, 1);
+        EXPECT_FALSE(probe.PrematureAcknowledgement);
+        EXPECT_EQ(probe.Acknowledged, outcome != ECommitOutcome::Failure ? 1 : 0);
+        if (outcome != ECommitOutcome::Failure) {
+            EXPECT_THAT(ToString(error), HasSubstr("Finished replay test"));
+        }
+    }
+}
+
+TEST_P(TFailedMessageCaptureTest, FailedRedeliveryDoesNotFailSuccessfulRepairInTheSameBatch)
+{
+    TCaptureProbe probe;
+    probe.ProgressMode = GetParam();
+    probe.Replay = true;
+    probe.MixedBatch = true;
+    probe.RedeliveryFails = true;
+    auto error = RunCapture(&probe, /*swift*/ false);
+    EXPECT_THAT(ToString(error), HasSubstr("Finished replay test"));
+    EXPECT_THAT(probe.ProcessedBatchSizes, ElementsAre(3u));
+    EXPECT_EQ(probe.ReplayAttempts, 1);
+    EXPECT_TRUE(probe.Replayed);
+    EXPECT_EQ(probe.DedupLookups, 0);
+    EXPECT_EQ(probe.Deduplicated, 0);
+    EXPECT_FALSE(probe.PrematureAcknowledgement);
+    EXPECT_EQ(probe.Acknowledged, 2);
+}
+
+TEST_P(TFailedMessageCaptureTest, RepeatedCapturePreservesStateAndOutputInTheSameEpoch)
+{
+    for (auto outcome : {ECommitOutcome::Success, ECommitOutcome::Failure, ECommitOutcome::Uncertain}) {
+        TCaptureProbe probe;
+        probe.ProgressMode = GetParam();
+        probe.Replay = true;
+        probe.CaptureReplay = true;
+        probe.Outcome = outcome;
+        auto error = RunCapture(&probe, /*swift*/ false);
+        EXPECT_FALSE(error.IsOK());
+        EXPECT_EQ(probe.ReplayAttempts, 1);
+        EXPECT_EQ(probe.Replayed, outcome != ECommitOutcome::Failure);
+        EXPECT_EQ(probe.DedupLookups, 0);
+        EXPECT_EQ(probe.Acknowledged, 0);
+        if (outcome != ECommitOutcome::Failure) {
+            EXPECT_THAT(ToString(error), HasSubstr("Finished replay test"));
+        }
+    }
+}
+
+TEST_P(TFailedMessageCaptureTest, SwiftRejectsCaptureRegardlessOfPipelineFlag)
 {
     for (bool enabled : {false, true}) {
         TCaptureProbe probe;
+        probe.ProgressMode = GetParam();
         const auto error = RunCapture(&probe, /*swift*/ true, enabled);
         EXPECT_THAT(ToString(error), HasSubstr("supported only by transform computations"));
         EXPECT_EQ(probe.CaptureAttempts, 0);
@@ -354,7 +785,7 @@ TEST(TFailedMessageCaptureTest, SwiftRejectsCaptureRegardlessOfPipelineFlag)
     }
 }
 
-TEST(TFailedMessageCaptureTest, PipelineSpecDefaultsToDisabled)
+TEST_P(TFailedMessageCaptureTest, PipelineSpecDefaultsToDisabled)
 {
     EXPECT_FALSE(New<TPipelineSpec>()->FailureHandler->Enabled);
     auto spec = ConvertTo<TPipelineSpecPtr>(TYsonStringBuf("{failure_handler={enabled=%true;};}"));

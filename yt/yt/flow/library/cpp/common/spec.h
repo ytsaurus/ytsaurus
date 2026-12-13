@@ -1673,6 +1673,20 @@ DEFINE_REFCOUNTED_TYPE(TDynamicStateCacheSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TDynamicFailureHandlerSpec
+    : public NYTree::TYsonStruct
+{
+    TDuration RepairedMessagesPollPeriod;
+
+    REGISTER_YSON_STRUCT(TDynamicFailureHandlerSpec);
+
+    static void Register(TRegistrar registrar);
+};
+
+DEFINE_REFCOUNTED_TYPE(TDynamicFailureHandlerSpec);
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct TDynamicPipelineSpec
     : public NYTree::TYsonStruct
 {
@@ -1681,6 +1695,8 @@ struct TDynamicPipelineSpec
     THashMap<TComputationId, TDynamicComputationSpecPtr> Computations;
     THashMap<TResourceId, TDynamicResourceSpecPtr> Resources;
     THashMap<TThrottlerId, TDynamicThrottlerSpecPtr> Throttlers;
+
+    TDynamicFailureHandlerSpecPtr FailureHandler;
 
     TDynamicJobManagerSpecPtr JobManager;
     TDynamicMessageDistributorSpecPtr MessageDistributor;

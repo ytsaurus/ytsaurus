@@ -114,6 +114,22 @@ TDynamicSpecPatchChange MakeChange(std::string path, int value)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST_F(TDynamicSpecPatchTest, RepairedMessagesPollPeriodIsGlobalAndValidated)
+{
+    SetBase("{}");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesPollPeriod, TDuration::Minutes(1));
+
+    Set("/failure_handler/repaired_messages_poll_period", "\"5s\"");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesPollPeriod, TDuration::Seconds(5));
+    auto restored = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(State_->GetValue()));
+    EXPECT_EQ(restored->FailureHandler->RepairedMessagesPollPeriod, TDuration::Seconds(5));
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        Set("/failure_handler/repaired_messages_poll_period", "\"0s\""),
+        "repaired_messages_poll_period");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesPollPeriod, TDuration::Seconds(5));
+}
+
 TEST_F(TDynamicSpecPatchTest, EqualBaseValueIsPinnedAcrossRelease)
 {
     SetBase("{x=1;}");

@@ -45,7 +45,7 @@ class TestFailedMessages(FlowTestBase):
         self.output_queue = f"{self.work_yt_path}/output_queue"
         self.failed_messages = f"{self.pipeline_path}/failed_messages"
 
-    def prepare_config(self):
+    def prepare_config(self, progress_mode):
         config = get_yson_config(
             yatest.common.source_path(f"{yatest.common.context.project_path}/pipeline/pipeline.yson")
         )
@@ -57,16 +57,18 @@ class TestFailedMessages(FlowTestBase):
         )
         config["spec"]["computations"]["capture"]["sinks"]["queue"]["parameters"]["queue_path"] = self.output_queue
         self.patch_config(config)
+        config["spec"]["experimental_progress_mode"] = progress_mode
         return self.dump_config_to_log_dir(config, "pipeline.yson")
 
     def write_input(self, begin, end):
         batching_write_rows(input_rows(begin, end), lambda batch: self.client.insert_rows(self.input_queue, batch), 100)
 
     def read_failures(self):
-        return list(
+        return sorted(
             self.client.select_rows(
                 f"* from [{self.failed_messages}]", format=yt.wrapper.format.YsonFormat(encoding=None)
-            )
+            ),
+            key=lambda row: (row[b"computation_id"], row[b"message_id"], row[b"stream_id"], row[b"key"]),
         )
 
     def check_results(self, event_count, stream_specs, flow_core_target):
@@ -110,7 +112,8 @@ class TestFailedMessages(FlowTestBase):
         def execute(action, args):
             return self.client.flow_execute(self.pipeline_path, action + "-failed-message", flow_argument=args)
 
-        first, second = failures[:2]
+        available = [row for row in failures if row.get(b"replay_status") not in (b"Queued", b"Repaired", b"Discarded")]
+        first, second = available[:2]
         event_id = first[b"diagnostic"][b"error"][b"attributes"][b"event_id"]
         repair = argument(first)
         repair["payload"] = {
@@ -176,7 +179,7 @@ class TestFailedMessages(FlowTestBase):
         assert execute("discard", argument(removed))["replay_status"] == "Discarded"
         assert execute("discard", argument(removed))["replay_status"] == "Discarded"
 
-        third = failures[2]
+        third = available[2]
         duplicate_key = dict(third)
         duplicate_key[b"key"] = [yson.YsonUint64(100)]
         duplicate_stream = dict(third)
@@ -210,7 +213,7 @@ class TestFailedMessages(FlowTestBase):
         assert execute("discard", dict(argument(third), key=duplicate_key[b"key"]))["replay_status"] == "Discarded"
         full_key = dict(argument(third), stream_id=third[b"stream_id"], key=third[b"key"])
         assert execute("discard", full_key)["replay_status"] == "Discarded"
-        self.check_binary_action_selectors(failures[-1])
+        self.check_binary_action_selectors(available[-1])
 
     def check_binary_action_selectors(self, original):
         import yt.yson as yson
@@ -266,9 +269,115 @@ class TestFailedMessages(FlowTestBase):
                 else:
                     assert repaired == []
 
+    def check_replay_and_restart(self, federation):
+        import yt.yson as yson
+
+        repaired_path = f"{self.pipeline_path}/repaired_messages"
+
+        def repair(row, value):
+            event_id = row[b"diagnostic"][b"error"][b"attributes"][b"event_id"]
+            return self.client.flow_execute(
+                self.pipeline_path,
+                "repair-failed-message",
+                flow_argument={
+                    "computation_id": row[b"computation_id"],
+                    "message_id": row[b"message_id"],
+                    "payload": {
+                        "event_id": event_id,
+                        "key": yson.YsonUint64(event_id % 5),
+                        "value": value,
+                        "event_timestamp": yson.YsonUint64(EVENT_TIMESTAMP + event_id),
+                    },
+                    "event_timestamp": yson.YsonUint64(EVENT_TIMESTAMP + 1000),
+                },
+            )
+
+        def completed(original):
+            return any(
+                row[b"message_id"] == original[b"message_id"] and row.get(b"replay_status") == b"Repaired"
+                for row in self.read_failures()
+            )
+
+        def start_pipeline():
+            self.client.start_pipeline(self.pipeline_path)
+            return True
+
+        first, second = self.read_failures()[:2]
+        assert repair(first, -2) == {"replay_status": "Queued"}
+        wait(start_pipeline, timeout=120, ignore_exceptions=True)
+        dynamic_spec = self.client.get_pipeline_dynamic_spec(self.pipeline_path)
+        wait(
+            lambda: any(
+                row[b"message_id"] == first[b"message_id"] and row.get(b"replay_status") == b"Failed"
+                for row in self.read_failures()
+            ),
+            timeout=120,
+        )
+        recaptured = next(row for row in self.read_failures() if row[b"message_id"] == first[b"message_id"])
+        assert len(self.read_failures()) == EVENT_COUNT // 3
+        assert recaptured[b"replay_attempts"] == 1
+        assert recaptured[b"payload"] != first[b"payload"]
+        assert recaptured[b"event_timestamp"] == EVENT_TIMESTAMP + 1000
+        assert list(self.client.select_rows(f"* from [{repaired_path}]")) == []
+        assert repair(first, 42) == {"replay_status": "Queued"}
+        wait(lambda: completed(first), timeout=120)
+        # Ordinary input continues after the repair-only epoch, with no deduplication acknowledgements for it.
+        self.write_input(EVENT_COUNT, EVENT_COUNT + 12)
+        wait(lambda: len(self.read_failures()) == EVENT_COUNT // 3 + 4, timeout=120)
+        wait(
+            lambda: len(list(self.client.select_rows(f"* from [{self.output_queue}]"))) == EVENT_COUNT * 2 // 3 + 9,
+            timeout=120,
+        )
+
+        assert self.client.get_pipeline_dynamic_spec(self.pipeline_path) == dynamic_spec
+        self.client.pause_pipeline(self.pipeline_path)
+        self.wait_pipeline_state("paused", timeout=120)
+        paused_dynamic_spec = self.client.get_pipeline_dynamic_spec(self.pipeline_path)
+        assert repair(second, 43) == {"replay_status": "Queued"}
+        assert self.client.get_pipeline_dynamic_spec(self.pipeline_path) == paused_dynamic_spec
+        assert len(list(self.client.select_rows(f"* from [{repaired_path}]"))) == 1
+        for process in [*federation.controllers, *federation.workers]:
+            process.restart(soft=True)
+
+        wait(start_pipeline, timeout=120, ignore_exceptions=True)
+        wait(lambda: completed(second), timeout=120)
+        wait(
+            lambda: len(list(self.client.select_rows(f"* from [{self.output_queue}]"))) == EVENT_COUNT * 2 // 3 + 10,
+            timeout=120,
+        )
+        assert self.client.get_pipeline_dynamic_spec(self.pipeline_path)["spec"] == dynamic_spec["spec"]
+        self.client.stop_pipeline(self.pipeline_path)
+        self.wait_pipeline_state("stopped", timeout=120)
+
+        assert list(self.client.select_rows(f"* from [{repaired_path}]")) == []
+        audit = {row[b"message_id"]: row for row in self.read_failures()}
+        expected = [row for row in input_rows(0, EVENT_COUNT + 12) if row["value"] >= 0]
+        for original, value, attempts in ((recaptured, 42, 2), (second, 43, 1)):
+            row = audit[original[b"message_id"]]
+            assert row[b"payload"] == original[b"payload"]
+            assert row[b"diagnostic"] == original[b"diagnostic"]
+            assert row[b"replay_status"] == b"Repaired"
+            assert row[b"replay_attempts"] == attempts
+            assert row[b"replay_at"] > 0
+            event_id = original[b"diagnostic"][b"error"][b"attributes"][b"event_id"]
+            expected.append(dict(input_rows(event_id, event_id + 1)[0], value=value))
+        for row in expected:
+            del row["$tablet_index"]
+        output = list(self.client.select_rows(f"event_id, key, value, event_timestamp from [{self.output_queue}]"))
+        assert sorted(output, key=lambda row: row["event_id"]) == sorted(expected, key=lambda row: row["event_id"])
+        states = self.client.read_states(self.pipeline_path, computation_id="capture", limit=100)
+        assert sum(row["states"]["/success_count"] for row in states["key_states"]) == len(expected)
+
     @pytest.mark.authors(["timoninmaxim"])
-    @pytest.mark.parametrize("problems", [pytest.param(False, id="stable"), pytest.param(True, id="unstable")])
-    def test_capture(self, problems):
+    @pytest.mark.parametrize(
+        ("problems", "progress_mode"),
+        [
+            pytest.param(False, "traverse", id="stable-traverse"),
+            pytest.param(False, "inflight_windows", id="stable-inflight-windows"),
+            pytest.param(True, "traverse", id="unstable-traverse"),
+        ],
+    )
+    def test_capture(self, problems, progress_mode):
         run_yt_sync(
             "primary",
             self.work_yt_path,
@@ -284,7 +393,7 @@ class TestFailedMessages(FlowTestBase):
         )
         self.write_input(0, EVENT_COUNT // 2)
         with self.start_flow_process_federation(
-            pipeline_binary_args={"--config": self.prepare_config()},
+            pipeline_binary_args={"--config": self.prepare_config(progress_mode)},
             workers_count=2,
             problems=problems,
             controller_problems_config=(
@@ -335,6 +444,7 @@ class TestFailedMessages(FlowTestBase):
             self.wait_pipeline_state("stopped", timeout=120)
             self.check_results(EVENT_COUNT, stream_specs, flow_core_target)
             if not problems:
+                self.check_replay_and_restart(federation)
                 self.check_repair_and_discard()
 
 
@@ -370,7 +480,14 @@ def test_failed_message_cli_preserves_binary_values(monkeypatch, action, selecto
     args = yt_binary._prepare_parser().parse_args(arguments)
     kwargs = {
         name: getattr(args, name)
-        for name in ("pipeline_path", "action", "computation_id", "stream_id", "key", "message_id")
+        for name in (
+            "pipeline_path",
+            "action",
+            "computation_id",
+            "stream_id",
+            "key",
+            "message_id",
+        )
     }
     if action == "repair":
         kwargs.update(payload=args.payload, event_timestamp=args.event_timestamp)

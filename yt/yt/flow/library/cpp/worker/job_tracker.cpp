@@ -966,9 +966,11 @@ private:
                 newDynamicJobSpec->DynamicComputationPartitionSpec = newDynamicComputationPartitionSpec;
             }
 
+            newDynamicJobSpec->FailureHandler = newExecutionSpec->DynamicPipelineSpec->GetValue()->FailureHandler;
             newDynamicJobSpec->Throttlers = newExecutionSpec->DynamicPipelineSpec->GetValue()->Throttlers;
             if (oldDynamicJobSpec &&
                 oldDynamicJobSpec->Throttlers == newDynamicJobSpec->Throttlers &&
+                oldDynamicJobSpec->FailureHandler == newDynamicJobSpec->FailureHandler &&
                 oldDynamicJobSpec->DynamicComputationPartitionSpec == newDynamicJobSpec->DynamicComputationPartitionSpec &&
                 oldDynamicJobSpec->DynamicComputationSpec == newDynamicJobSpec->DynamicComputationSpec)
             {

@@ -39,7 +39,7 @@ TFailedMessageActionArg ResolveFailedMessageActionArg(
 
 //! Reads the current status and stages an atomic repair or discard in |transaction|.
 //! Requires the complete key returned by #ResolveFailedMessageActionArg().
-//! Returns the resulting status; an identical repeated action leaves its audit unchanged.
+//! Identical Queued/Discarded actions leave the audit unchanged; Failed accepts a new action.
 std::string ApplyFailedMessageAction(
     const NApi::ITransactionPtr& transaction,
     const NYPath::TYPath& pipelinePath,
