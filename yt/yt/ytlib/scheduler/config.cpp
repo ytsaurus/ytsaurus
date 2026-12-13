@@ -1571,7 +1571,10 @@ void TUserJobSpec::Register(TRegistrar registrar)
         }
 
         for (const auto& [variableName, _] : spec->Environment) {
-            NControllerAgent::ValidateEnvironmentVariableName(variableName);
+            // User job environments accept empty names because some clients emit them for unset options.
+            if (!variableName.empty()) {
+                NControllerAgent::ValidateEnvironmentVariableName(variableName);
+            }
         }
 
         for (const auto& [sidecarName, _] : spec->Sidecars) {
