@@ -1,13 +1,59 @@
 """Создание одного импортного PR из чистой одноразовой копии робота."""
 
+import http.client
 import json
 import re
 import tempfile
 from pathlib import Path
 
-from .discover import CHECKPOINT
+from .discover import CHECKPOINT, HASH
 from .conflicts import exact_repair, reviewed_paths
-from .repository import IMPORT_BRANCH, editable, is_import, metadata
+from .discussion import ROBOT, request
+from .repository import IMPORT_BRANCH, REMOTE_IMPORT_BRANCH, editable, is_import, metadata
+
+IMPORT_EDITOR = "ogorbacheva"
+
+
+def share_import(pr, source):
+    """Выдать доступ только к проверенному открытому импорту робота, сохранив остальных редакторов."""
+    path = f"/v2/pull-requests/{int(pr)}"
+
+    def access():
+        data = request(
+            path + "?fields=id,status,author(name),vcs(from_branch,to_branch),shared_type,shared_users(name)"
+        )
+        if (
+            data["id"] != int(pr)
+            or data["status"] != "open"
+            or data["author"]["name"] != ROBOT
+            or data["vcs"]["to_branch"] != "trunk"
+            or not HASH.fullmatch(source)
+            or data["vcs"]["from_branch"] != REMOTE_IMPORT_BRANCH + source
+        ):
+            raise ValueError("Не подтверждён открытый импортный PR робота")
+        mode = data["shared_type"]
+        if mode == "for_all":
+            return None
+        users = {u["name"] for u in data["shared_users"]}
+        if mode not in ("for_owner", "for_some") or bool(users) != (mode == "for_some") or not all(users):
+            raise ValueError("Не удалось определить текущих редакторов PR")
+        return users
+
+    try:
+        users = access()
+        if users is None or IMPORT_EDITOR in users:
+            return {"pr": pr, "status": "existing"}
+        # PUT заменяет список целиком. Не перезаписываем изменения между чтениями.
+        if access() != users:
+            raise ValueError("Список редакторов изменился во время проверки")
+        wanted = users | {IMPORT_EDITOR}
+        request(path + "/shared", {"shared_type": "for_some", "users": sorted(wanted)}, method="PUT")
+        confirmed = access()
+        if confirmed is not None and not wanted <= confirmed:
+            raise ValueError("Arcanum не подтвердил доступ к PR")
+        return {"pr": pr, "status": "granted"}
+    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as error:
+        return {"pr": pr, "status": "warning", "reason": str(error)[:300]}
 
 
 def proof_files(evidence):

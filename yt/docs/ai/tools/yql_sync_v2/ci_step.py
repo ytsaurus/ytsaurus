@@ -12,7 +12,7 @@ from pathlib import Path
 from .agent import Eliza, Offline, write_json
 from .labels import sync_labels
 from .pipeline import STAGES, run_stage
-from .publisher import publish_pr, publish_repair
+from .publisher import IMPORT_EDITOR, publish_pr, publish_repair, share_import
 from .repository import Repository
 
 
@@ -98,7 +98,9 @@ def run_job(
         state["batch"]["replies"] = replies(state)
     state = run_stage(stage, state, repo, backend, work, revision, limit, source_pr, replay)
     updates = list(previous.get("label_sync", []))
+    sharing = list(previous.get("sharing", []))
     if stage == "discover" and profile == "live" and not source_pr and os.environ.get("SYNC_ALLOW_PUBLISH") == "yes":
+        sharing.extend(share_import(node["id"], node["end"]) for node in state["batch"]["stack"])
         updates.append(sync_labels(repo, revision))
     if profile == "live" and source_pr and state["batch"].get("repair"):
         raise ValueError("Сначала разберите конфликт открытого импорта запуском без source_pr")
@@ -118,6 +120,8 @@ def run_job(
         if state["proposal"]["status"] == "ready":
             require_built(state)
             state["publication"] = publish_pr(repo, state["batch"], state["proposal"], state["decisions"])
+            pr = int(state["publication"]["url"].rstrip("/").split("/")[-1])
+            sharing.append(share_import(pr, state["batch"]["items"][-1]["commit"]))
             updates.append(sync_labels(repo, revision, state["publication"]))
         elif state["proposal"]["status"] == "repair_ready":
             require_built(state)
@@ -132,6 +136,7 @@ def run_job(
         "state": state,
         "attempts": history,
         "label_sync": updates,
+        "sharing": sharing,
     }
 
 
@@ -198,6 +203,8 @@ def main():
                 write_json(dest / "attempts.json", attempts)
         if stage in ("discover", "publish") and result["label_sync"]:
             event["label_sync"] = result["label_sync"]
+        if stage in ("discover", "publish") and result["sharing"]:
+            event["sharing"] = result["sharing"]
         tail = result["state"]["batch"].get("deferred", {}).get("items", [])
         failures = [
             {"pr": i["pr_id"], "commit": i["commit"], "reason": i["analysis_error"]}
@@ -224,6 +231,13 @@ def main():
             published = result["state"].get("publication") or {}
             if published.get("url"):
                 preview = f"[Открыть импортный PR]({published['url']})\n\n" + preview
+            for entry in result["sharing"]:
+                pr = entry["pr"]
+                link = f"[PR {pr}](https://a.yandex-team.ru/review/{pr})"
+                if entry["status"] == "warning":
+                    preview += f"\n\nНе удалось подтвердить доступ {IMPORT_EDITOR} к {link}. {entry['reason']}\n"
+                elif entry["status"] == "granted":
+                    preview += f"\n\n{IMPORT_EDITOR} может редактировать {link}.\n"
             changes = []
             for update in result["label_sync"]:
                 for pr, label in update["changed"].items():

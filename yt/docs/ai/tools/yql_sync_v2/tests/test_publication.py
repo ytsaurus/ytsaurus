@@ -1,8 +1,11 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from yt.docs.ai.tools.yql_sync_v2.example import SNAP, PAGE, EN_PAGE, ExampleRepository, ExampleAgent, AFTER
+from yt.docs.ai.tools.yql_sync_v2 import ci_step, publisher
+from yt.docs.ai.tools.yql_sync_v2.example import SNAP, PAGE, EN_PAGE, ExampleRepository, ExampleAgent, AFTER, CHANGE
 from yt.docs.ai.tools.yql_sync_v2.discover import CHECKPOINT
 from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES, run_stage
 from yt.docs.ai.tools.yql_sync_v2.publisher import publish_pr
@@ -99,6 +102,89 @@ class PublicationTest(unittest.TestCase):
             repo.prs.append(dict(repo.prs[0], summary=title, description=body.replace(source, "f" * 40)))
             self.assertEqual(publish_pr(repo, state["batch"], prop, state["decisions"])["status"], "existing")
             self.assertEqual(sum(cmd[:2] == ("pr", "create") for cmd in repo.commands), 1)
+
+
+class SharingTest(unittest.TestCase):
+    def setUp(self):
+        self.record = dict(
+            id=111,
+            status="open",
+            author=dict(name="robot-infradocs-exp"),
+            vcs=dict(from_branch=REMOTE_IMPORT_BRANCH + CHANGE, to_branch="trunk"),
+            shared_type="for_owner",
+            shared_users=[],
+        )
+        self.shared = dict(self.record, shared_type="for_some", shared_users=[dict(name="ogorbacheva")])
+
+    def test_only_adds_editor_and_confirms_access(self):
+        for existing in ([], ["another-editor"]):
+            before = self.record if not existing else dict(self.shared, shared_users=[dict(name=existing[0])])
+            wanted = [*existing, "ogorbacheva"]
+            after = dict(self.shared, shared_users=[dict(name=user) for user in wanted])
+            with patch.object(publisher, "request", side_effect=[before, before, None, after, after]) as request:
+                self.assertEqual(publisher.share_import(111, CHANGE)["status"], "granted")
+                request.assert_any_call(
+                    "/v2/pull-requests/111/shared", {"shared_type": "for_some", "users": wanted}, method="PUT"
+                )
+                self.assertEqual(publisher.share_import(111, CHANGE)["status"], "existing")
+                self.assertEqual(request.call_count, 5)
+
+    def test_does_not_replace_changed_or_unrelated_access(self):
+        for record in (
+            dict(self.record, status="merged"),
+            dict(self.record, author=dict(name="other")),
+            dict(self.record, vcs=dict(from_branch="users/someone/other", to_branch="trunk")),
+            dict(self.record, shared_type="for_some"),
+        ):
+            with patch.object(publisher, "request", return_value=record) as request:
+                self.assertEqual(publisher.share_import(111, CHANGE)["status"], "warning")
+                self.assertEqual(request.call_count, 1)
+        with patch.object(publisher, "request", side_effect=[self.record, self.shared]) as request:
+            self.assertEqual(publisher.share_import(111, CHANGE)["status"], "warning")
+            self.assertEqual(request.call_count, 2)
+        with patch.object(publisher, "request", return_value=dict(self.record, shared_type="for_all")) as request:
+            self.assertEqual(publisher.share_import(111, CHANGE)["status"], "existing")
+            self.assertEqual(request.call_count, 1)
+
+    def test_missing_confirmation_is_reported(self):
+        for responses in ([self.record, self.record, None, self.record], [OSError("denied")]):
+            with patch.object(publisher, "request", side_effect=responses):
+                self.assertEqual(publisher.share_import(111, CHANGE)["status"], "warning")
+
+    def test_open_import_rechecked_even_when_queue_empty(self):
+        repo = ExampleRepository()
+        repo.rows = []
+        repo.open_stack = [dict(id=111, end=CHANGE, base=SNAP, head=SNAP)]
+        repo.stack_conflicts = lambda *_: []
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, SYNC_ALLOW_PUBLISH="yes"), patch.object(
+            ci_step, "sync_labels", return_value={}
+        ), patch.object(ci_step, "share_import", return_value=dict(pr=111, status="granted")) as share:
+            for profile in ("example", "shadow", "live"):
+                result = ci_step.run_job("discover", profile, repo, ExampleAgent(), SNAP, {}, Path(work))
+                self.assertEqual(bool(result["sharing"]), profile == "live")
+            share.assert_called_once_with(111, CHANGE)
+
+    def test_share_only_after_successful_live_publication(self):
+        repo = ExampleRepository()
+        backend = ci_step.Eliza(repo)
+        previous = dict(
+            profile="live", stage="verify", revision=SNAP, config=dict(limit=3, source_pr=None, backend=backend.model)
+        )
+        state = dict(proposal=dict(status="ready"), batch=dict(items=[dict(commit=CHANGE)]), decisions=[])
+        publication = dict(url="https://a.yandex-team.ru/review/111", status="created")
+        with tempfile.TemporaryDirectory() as work, patch.object(
+            ci_step, "run_stage", return_value=state
+        ), patch.object(ci_step, "require_built"), patch.object(
+            ci_step, "publish_pr", return_value=publication
+        ), patch.object(
+            ci_step, "sync_labels", return_value={}
+        ), patch.object(
+            ci_step, "share_import", return_value=dict(pr=111, status="warning")
+        ) as share:
+            result = ci_step.run_job("publish", "live", repo, backend, SNAP, previous, Path(work), publish=True)
+            share.assert_called_once_with(111, CHANGE)
+            self.assertEqual(result["state"]["publication"], publication)
+            self.assertEqual(result["sharing"][0]["status"], "warning")
 
 
 class ReportTest(unittest.TestCase):
