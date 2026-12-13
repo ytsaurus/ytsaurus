@@ -761,9 +761,9 @@ TEST_F(TProcessBatchTest, ClientRemoveJob)
         *config,
         /*address*/ "",
         /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         TExponentialBackoffOptions{},
-        /*statusProfiler*/ nullptr,
-        NProfiling::TProfiler{});
+        /*statusProfiler*/ nullptr);
     client->RemoveJob(JobId_).BlockingGet().ThrowOnError();
 
     {
@@ -992,9 +992,9 @@ TEST_F(TProcessBatchTest, PartitionAndEpochStateReachProcessFunction)
         *config,
         /*address*/ "",
         /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         TExponentialBackoffOptions{},
-        CreateSyncStatusProfiler(),
-        NProfiling::TProfiler{});
+        CreateSyncStatusProfiler());
     auto reporter = New<TMetricsReporter>();
 
     auto request = New<NCompanion::TCompanionProcessRequest>();

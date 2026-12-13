@@ -44,6 +44,7 @@ Computation на стороне Worker-a собирает батч сообще�
     "parameters" = {
         "main_class" = "tech.ytsaurus.flow.examples.wordcount.WordCountApplication";
         "timeout" = "10s";
+        "process_batch_timeout" = "10m";
         "jdk_bin_path" = "/app/ytflow/jdk/bin/java";
         "classpath" = "/app/ytflow/lib/*";
     };
@@ -80,6 +81,15 @@ Computation на стороне Worker-a собирает батч сообще�
 ```
 
 Ключевое в данном примере – использование ресурса `CompanionManager` для запуска процесса-компаньона и специализированный класс Computation-a `NYT::NFlow::NCompanion::TTransformCompanionComputation`.
+
+### Таймауты запросов к компаньону {#timeouts}
+
+В статической спеке в секции `parameters` ресурса `CompanionManager` для любого SDK можно задать два таймаута.
+
+- `timeout` ограничивает время каждого служебного запроса, включая `CompanionInfo`. Значение по умолчанию — `10s`.
+- `process_batch_timeout` ограничивает время одной попытки обработки всего батча, включая все последовательные ожидания. Значение по умолчанию — `10m`.
+
+Если раньше вы ограничивали время обработки батча с помощью `timeout`, задайте такое же значение в `process_batch_timeout`.
 
 ### C++ компаньон {#cpp-companion}
 

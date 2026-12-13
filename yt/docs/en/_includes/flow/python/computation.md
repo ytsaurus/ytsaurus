@@ -341,6 +341,8 @@ To run a Python companion, you need to declare the `CompanionManager` resource i
 };
 ```
 
+Use `parameters.process_batch_timeout` to set the [batch timeout](../../../flow/concepts/companion.md#timeouts) independently of `parameters.timeout` for control requests.
+
 The `resource_class_name` parameter specifies the resource class that will launch the companion.
 For a Python companion, `resource_class_name` must always be `NYT::NFlow::NCompanion::TCompanionManager`.
 

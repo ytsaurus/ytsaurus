@@ -43,6 +43,7 @@ Here’s an example of declaring the resource in a static spec for Java:
     "resource_class_name" = "NYT::NFlow::NCompanion::TJavaCompanionManager";
     "parameters" = {
         "timeout" = "10s";
+        "process_batch_timeout" = "10m";
         "jdk_bin_path" = "/app/ytflow/jdk/bin/java";
         "main_class" = "tech.ytsaurus.flow.examples.wordcount.WordCountApplication";
         "classpath" = "/app/ytflow/lib/*";
@@ -81,6 +82,15 @@ Here’s an example of declaring a Computation in a static spec:
 ```
 
 The key point in this example is using the `CompanionManager` resource to launch the companion process and the specialized Computation class `NYT::NFlow::NCompanion::TTransformCompanionComputation`.
+
+### Companion request timeouts {#timeouts}
+
+In the static spec, set the following fields in the `parameters` of the `CompanionManager` resource for any companion SDK.
+
+- `timeout` limits each control request, including `CompanionInfo`. The default is `10s`.
+- `process_batch_timeout` limits one attempt to process the entire batch, including all sequential waits. The default is `10m`.
+
+If your pipeline previously used `timeout` to limit batch processing, set `process_batch_timeout` to the same value.
 
 ### C++ companion {#cpp-companion}
 

@@ -100,6 +100,9 @@ void TCompanionManagerParameters::Register(TRegistrar registrar)
         .DontSerializeDefault();
     registrar.Parameter("timeout", &TThis::Timeout)
         .Default(TDuration::Seconds(10));
+    registrar.Parameter("process_batch_timeout", &TThis::ProcessBatchTimeout)
+        .Default(TDuration::Minutes(10))
+        .GreaterThan(TDuration::Zero());
     registrar.Parameter("backoff", &TThis::Backoff)
         .Default(TExponentialBackoffOptions{
             .InvocationCount = 30,
@@ -167,11 +170,13 @@ ICompanionClientPtr TCompanionManager::CreateCompanionClient(
     IStatusProfilerPtr statusProfiler,
     NProfiling::TProfiler profiler)
 {
+    const auto& parameters = GetParameters();
     return New<TCompanionClient>(
         *CompanionConfig_,
         CompanionAddress_,
-        GetParameters()->Timeout,
-        GetParameters()->Backoff,
+        parameters->Timeout,
+        parameters->ProcessBatchTimeout,
+        parameters->Backoff,
         statusProfiler,
         std::move(profiler));
 }

@@ -424,12 +424,15 @@ Options по умолчанию используют порядковый ном
     "parameters" = {
         "main_class" = "tech.ytsaurus.flow.examples.waitclickjoin.PipelineMain";
         "timeout" = "10s";
+        "process_batch_timeout" = "10m";
         "jdk_bin_path" = "/app/ytflow/jdk/bin/java";
         "classpath" = "/app/ytflow/lib/*";
     };
     "dependencies" = {};
 };
 ```
+
+Задайте `parameters.process_batch_timeout`, чтобы настроить [таймаут батча](../../../flow/concepts/companion.md#timeouts) независимо от таймаута служебных запросов `parameters.timeout`.
 
 Параметр `resource_class_name` указывает на класс ресурса, который будет осуществлять запуск компаньона.
 В случае компаньона на Java или Kotlin `resource_class_name` всегда должен быть `NYT::NFlow::NCompanion::TJavaCompanionManager` (поддерживает оба языка через JVM).

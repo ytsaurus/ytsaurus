@@ -24,8 +24,11 @@ namespace NYT::NFlow::NCompanion {
 struct TCompanionManagerParameters
     : public NYTree::TYsonStruct
 {
-    //! Timeout for individual RPC calls to the companion process.
+    //! Timeout for a single control request.
     TDuration Timeout;
+
+    //! Timeout for a single ProcessBatch attempt.
+    TDuration ProcessBatchTimeout;
 
     ECompanionTransport Transport = ECompanionTransport::Grpc;
 

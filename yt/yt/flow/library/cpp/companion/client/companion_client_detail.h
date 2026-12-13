@@ -24,28 +24,13 @@ class TCompanionClient
 public:
     //! |profiler| receives the client's retry counters.
     TCompanionClient(
-        const std::string& address,
-        const TDuration& timeout,
-        const TExponentialBackoffOptions& backoffOptions,
-        const IStatusProfilerPtr& statusProfiler,
-        NProfiling::TProfiler profiler = {});
-
-    TCompanionClient(
-        const std::string& address,
-        ECompanionTransport transport,
-        const TDuration& timeout,
-        const TExponentialBackoffOptions& backoffOptions,
-        const IStatusProfilerPtr& statusProfiler,
-        NProfiling::TProfiler profiler = {},
-        size_t maxBatchRpcSize = MaxCompanionBatchRpcSize);
-
-    TCompanionClient(
         const TCompanionExecutionConfig& config,
         const std::string& address,
         const TDuration& timeout,
+        const TDuration& processBatchTimeout,
         const TExponentialBackoffOptions& backoffOptions,
         const IStatusProfilerPtr& statusProfiler,
-        NProfiling::TProfiler profiler,
+        NProfiling::TProfiler profiler = {},
         size_t maxBatchRpcSize = MaxCompanionBatchRpcSize);
 
     ~TCompanionClient() override = default;
@@ -70,15 +55,6 @@ public:
         const NYson::TYsonString& argument) override;
 
 private:
-    TCompanionClient(
-        TCompanionProxy proxy,
-        ECompanionTransport transport,
-        const TDuration& timeout,
-        const TExponentialBackoffOptions& backoffOptions,
-        const IStatusProfilerPtr& statusProfiler,
-        NProfiling::TProfiler profiler,
-        size_t maxBatchRpcSize);
-
     template <typename TResponse>
     TFuture<TResponse> ExecuteWithRetry(
         const TCallback<TFuture<TResponse>()>& callback,
@@ -90,6 +66,7 @@ private:
     const ECompanionTransport Transport_;
     const size_t MaxBatchRpcSize_;
     const TDuration Timeout_;
+    const TDuration ProcessBatchTimeout_;
     const TExponentialBackoffOptions BackoffOptions_;
     const NLogging::TLogger Logger;
     const TCompanionProxy CompanionProxy_;

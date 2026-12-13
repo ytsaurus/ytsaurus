@@ -83,6 +83,7 @@ TEST(TCompanionServerTest, LegacyTcpClientConnectsWithPortOnly)
     auto port = NTesting::GetFreePort();
     auto config = New<NCompanion::TCompanionExecutionConfig>();
     config->Port = port;
+    config->Transport = NCompanion::ECompanionTransport::YTRpc;
 
     TPipeline pipeline;
     pipeline.AddTransform<TServerUnittestFunction>("my_transform");
@@ -93,9 +94,10 @@ TEST(TCompanionServerTest, LegacyTcpClientConnectsWithPortOnly)
     });
 
     auto client = New<NCompanion::TCompanionClient>(
+        *config,
         Format("localhost:%v", static_cast<int>(port)),
-        NCompanion::ECompanionTransport::YTRpc,
-        TDuration::Seconds(5),
+        /*timeout*/ TDuration::Seconds(5),
+        /*processBatchTimeout*/ TDuration::Seconds(5),
         TExponentialBackoffOptions{},
         CreateSyncStatusProfiler());
     EXPECT_TRUE(client->GetCompanionInfo()->Computations.contains("my_transform"));
