@@ -100,7 +100,7 @@ Internal State поддерживает сжатие данных. Оно нас
 
 ## External State {#external-state}
 
-External State — стейт, хранимый в пользовательской динамической таблице {{product-name}}. В отличие от Internal State, таблицы создаются и управляются пользователем{% if audience == "internal" %} (например, через [YtSync]({{yt-sync-docs}}/)){% endif %}.
+External State — стейт, хранимый в пользовательской динамической таблице {{product-name}}. В отличие от Internal State, таблицы создаются и управляются пользователем{% if audience == "internal" %} (например, через [YtSync](../../../pando/index.md)){% endif %}.
 
 External state manager объявляется в спеке `Computation` под уникальным именем в секции `external_state_managers` и подключается к `Computation` через типизированный клиент `TMutableStateKeyClient<TState>`. Имена в спеке должны начинаться с `/` (например, `"/state"`) и совпадают с именем, передаваемым в `InitExternalStateClient`. Реализация ищется в реестре по `external_state_manager_class_name`.
 

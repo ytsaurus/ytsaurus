@@ -312,13 +312,13 @@ Examples of changes:
 ||
 |#
 
-{% if audience == "internal" %}Most migrations are run by the user by launching the [ensure_heavy scenario]({{yt-sync-docs}}/getting_started#ensure-heavy-scenario) in YtSync.{% endif %}
+{% if audience == "internal" %}Most migrations are run by the user by launching the [ensure_heavy scenario](../../../../ru/pando/yt_sync/legacy/getting_started.md#ensure-heavy-scenario) in YtSync.{% endif %}
 
 ### Environment {#environment}
 
 The installation where the pipeline runs — testing, pre-production, or production.
 
-It’s a synonym for the term “stage”{% if audience == "internal" %} — this is the name of the similar entity in the [YtSync]({{yt-sync-docs}}/) configuration{% endif %}.
+It’s a synonym for the term “stage”{% if audience == "internal" %} — this is the name of the similar entity in the [YtSync](../../../../ru/pando/index.md) configuration{% endif %}.
 
 
 <style>

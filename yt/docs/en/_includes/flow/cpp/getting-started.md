@@ -201,7 +201,7 @@ Before you run the pipeline, you need to create:
 - A state table (for `ExternalState`).
 {% if audience == "internal" %}- A pipeline object with [Flow inner tables](../../../flow/concepts/glossary.md#inner-pipeline-tables).{% endif %}
 
-{% if audience == "internal" %}To create the objects, use the [YtSync]({{yt-sync-docs}}/) utility (the pipeline spec is described [here]({{yt-sync-docs}}/pipeline_specification)).{% else %}For a working example of creating the queue, consumer, and state table, see [Prepare the pipeline](../../../flow/quickstart.md#prepare) in the quick start. The C++ runner creates the pipeline and internal tables on first launch; for a separate preparation step, see [Creating a pipeline](../../../flow/concepts/pipeline-object.md#create).{% endif %}
+{% if audience == "internal" %}To create the objects, use the [YtSync](../../../../ru/pando/index.md) utility (the pipeline spec is described [here](../../../../ru/pando/yt_sync/pipeline_specification.md)).{% else %}For a working example of creating the queue, consumer, and state table, see [Prepare the pipeline](../../../flow/quickstart.md#prepare) in the quick start. The C++ runner creates the pipeline and internal tables on first launch; for a separate preparation step, see [Creating a pipeline](../../../flow/concepts/pipeline-object.md#create).{% endif %}
 
 ### 9. Run and test {#run-and-test}
 

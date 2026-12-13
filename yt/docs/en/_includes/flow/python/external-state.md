@@ -204,7 +204,7 @@ See the [joiner implementation]({{source-root}}/yt/yt/flow/library/cpp/computati
 
 You must create the table for External State in advance. The schema of the table's key columns must match the computation's `group_by_schema`.
 
-{% if audience == "internal" %}To create the table, we recommend using [YtSync]({{yt-sync-docs}}/).{% endif %}
+{% if audience == "internal" %}To create the table, we recommend using [YtSync](../../../../ru/pando/index.md).{% endif %}
 
 ## Complete example — EventReducer from Shuffle {#example}
 
