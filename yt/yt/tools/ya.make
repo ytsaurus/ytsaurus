@@ -36,5 +36,8 @@ RECURSE(
 )
 
 IF (OS_LINUX AND NOT OPENSOURCE)
-    RECURSE(nbd_server)
+    RECURSE(
+        nbd_server
+        periscope
+    )
 ENDIF()
