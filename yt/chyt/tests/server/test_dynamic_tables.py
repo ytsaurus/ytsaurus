@@ -94,6 +94,32 @@ class TestClickHouseDynamicTables(DynamicTablesTestBase, ClickHouseTestBaseWithS
                 {"value": "foo5"}
             ]
 
+    @authors("buyval01")
+    def test_key_condition_with_empty_integer_slice(self, clique):
+        table = f"{self.tmp_path}/dt"
+        self._create_simple_dynamic_table(
+            table,
+            enable_compaction_and_partitioning=False,
+            enable_dynamic_store_read=False,
+        )
+        sync_mount_table(table)
+
+        # The first chunk overlaps both singleton chunks, creating a slice for (1, 2).
+        for keys in ([0, 3], [1], [2]):
+            insert_rows(table, [{"key": key, "value": str(key)} for key in keys])
+            sync_flush_table(table)
+
+        assert clique.make_query(
+            f"select key from `{table}` where key >= 1 order by key",
+            settings={
+                "chyt.dynamic_table.enable_dynamic_store_read": 0,
+                "chyt.execution.enable_min_max_filtering": 0,
+                "chyt.execution.enable_read_range_inferring": 0,
+                "chyt.make_upper_bound_inclusive": 1,
+                "optimize_move_to_prewhere": 0,
+            },
+        ) == [{"key": 1}, {"key": 2}, {"key": 3}]
+
     @authors("ivanzhukov", "achulkov2")
     def test_simple_ordered_table(self, clique):
         create(

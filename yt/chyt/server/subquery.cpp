@@ -941,6 +941,15 @@ private:
             .With("MinKey", toFormattable(chKeys.MinKey.data(), usedKeyColumnCount))
             .With("MaxKey", toFormattable(chKeys.MaxKey.data(), usedKeyColumnCount));
 
+        if (keyCondition->getKeyOrder().compareTuples(
+                chKeys.MinKey.data(),
+                chKeys.MaxKey.data(),
+                usedKeyColumnCount) > 0)
+        {
+            // Bound conversion is approximate, so keep ranges with crossed bounds.
+            return BoolMask(true, true);
+        }
+
         YT_TLOG_TRACE("Checking if predicate can be true in range")
             .With("Scale", scale)
             .With("KeyColumnCount", usedKeyColumnCount)
