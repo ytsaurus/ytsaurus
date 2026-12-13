@@ -216,7 +216,11 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
         if (repairReader && !dynamicSpec->Draining) {
             if (auto future = repairReader->GetNextBatch(
                 allowedInputStreams,
-                GetDynamicContext()->FailureHandler->RepairedMessagesPollPeriod)) {
+                GetDynamicContext()->FailureHandler->RepairedMessagesPollPeriod,
+                std::min<i64>(
+                    GetDynamicContext()->FailureHandler->RepairedMessagesMaxRowsPerRead,
+                    dynamicSpec->MaxRowsPerBatch),
+                dynamicSpec->MaxBytesPerBatch)) {
                 TTraceContextGuard waitGuard(Tracer_->CreateEpochPartTraceContext("Repair.WaitForBatch", EEpochPartKind::WaitingForInput));
                 repairedInputs = WaitFor(future).ValueOrThrow();
             }

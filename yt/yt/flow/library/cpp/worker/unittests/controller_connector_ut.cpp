@@ -330,6 +330,8 @@ struct TJobDestructionProbe
     TManualEvent FinishDestruction;
     std::atomic<int> DestructionCount = 0;
     TDuration InitialRepairPollPeriod;
+    i64 InitialRepairReadLimit = 0;
+    const TPromise<i64> UpdatedRepairReadLimit = NewPromise<i64>();
     const TPromise<TDuration> UpdatedRepairPollPeriod = NewPromise<TDuration>();
 };
 
@@ -353,6 +355,7 @@ public:
         , Probe_(FindProbe(Context_->Job->JobId))
     {
         Probe_->InitialRepairPollPeriod = dynamicContext->FailureHandler->RepairedMessagesPollPeriod;
+        Probe_->InitialRepairReadLimit = dynamicContext->FailureHandler->RepairedMessagesMaxRowsPerRead;
     }
 
     ~TDestructionProbeComputation() override
@@ -397,6 +400,10 @@ public:
 
     void Reconfigure(TDynamicComputationContextPtr dynamicContext) override
     {
+        auto limit = dynamicContext->FailureHandler->RepairedMessagesMaxRowsPerRead;
+        if (limit != Probe_->InitialRepairReadLimit) {
+            Probe_->UpdatedRepairReadLimit.TrySet(limit);
+        }
         auto period = dynamicContext->FailureHandler->RepairedMessagesPollPeriod;
         if (period != Probe_->InitialRepairPollPeriod) {
             Probe_->UpdatedRepairPollPeriod.TrySet(period);
@@ -653,23 +660,28 @@ private:
     }
 };
 
-TEST_F(TJobDestructionTest, UpdatesGlobalRepairPollPeriodWithoutRestartingJob)
+TEST_F(TJobDestructionTest, UpdatesGlobalFailureHandlerWithoutRestartingJob)
 {
     StartJobs(1, /*blockedDestructionCount*/ 0, /*delayedRunJobIndex*/ 0);
     const auto& probe = GetProbe(JobIds_.front());
     EXPECT_EQ(probe->InitialRepairPollPeriod, TDuration::Minutes(1));
+    EXPECT_EQ(probe->InitialRepairReadLimit, 1);
 
     WaitFor(BIND([this] {
         auto spec = CloneYsonStruct(Spec_->DynamicPipelineSpec->GetValue());
         spec->FailureHandler->RepairedMessagesPollPeriod = TDuration::Seconds(5);
+        spec->FailureHandler->RepairedMessagesMaxRowsPerRead = 10;
         Spec_->DynamicPipelineSpec->TrySetValue(spec, TestVersionProvider());
     }).AsyncVia(ServiceQueue_->GetInvoker())
             .Run())
         .ThrowOnError();
 
-    EXPECT_EQ(
-        WaitFor(probe->UpdatedRepairPollPeriod.ToFuture().WithTimeout(JobDestructionTestTimeout)).ValueOrThrow(),
-        TDuration::Seconds(5));
+    auto updatedPollPeriod = WaitFor(probe->UpdatedRepairPollPeriod.ToFuture().WithTimeout(JobDestructionTestTimeout))
+        .ValueOrThrow();
+    auto updatedReadLimit = WaitFor(probe->UpdatedRepairReadLimit.ToFuture().WithTimeout(JobDestructionTestTimeout))
+        .ValueOrThrow();
+    EXPECT_EQ(updatedPollPeriod, TDuration::Seconds(5));
+    EXPECT_EQ(updatedReadLimit, 10);
     EXPECT_EQ(probe->DestructionCount.load(), 0);
 }
 

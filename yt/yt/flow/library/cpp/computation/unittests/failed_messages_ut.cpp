@@ -71,6 +71,12 @@ struct TCaptureProbe
     TTimestamp LastCommittedStartTimestamp = TTimestamp(0);
     TTimestamp LastCommitTimestamp = TTimestamp(0);
     bool Replay = false;
+    int RepairedMessageCount = 1;
+    std::optional<int> AvailableRepairedMessageCount;
+    std::optional<i64> RepairRowLimit;
+    i64 MaxRowsPerBatch = 1'000;
+    i64 MaxBytesPerBatch = 32_MB;
+    bool Draining = false;
     bool CaptureReplay = false;
     bool MixedBatch = false;
     bool RedeliveryFails = false;
@@ -85,7 +91,7 @@ struct TCaptureProbe
     std::optional<int> RepairReadAttemptsBeforeFirstInputBatch;
 };
 
-IUnversionedRowsetPtr MakeRepairRows(TStringBuf kind, bool present = true, bool validPayload = true)
+IUnversionedRowsetPtr MakeRepairRows(TStringBuf kind, bool present = true, bool validPayload = true, int count = 1)
 {
     TPayloadBuilder payloadBuilder(New<TTableSchema>(std::vector{TColumnSchema("key", EValueType::Uint64)}));
     payloadBuilder.Set(ui64(validPayload ? 7 : 8), 0);
@@ -99,14 +105,18 @@ IUnversionedRowsetPtr MakeRepairRows(TStringBuf kind, bool present = true, bool 
             TColumnSchema("repair_payload", EValueType::String),
             TColumnSchema("replay_attempts", EValueType::Uint64),
         };
-        builder.AddRow(TAnnotatedValue("Queued", 0), TAnnotatedValue("Repair", 1), TAnnotatedValue(payload, 2), TAnnotatedValue(ui64(0), 3));
+        for (int index = 0; index < count; ++index) {
+            builder.AddRow(TAnnotatedValue("Queued", 0), TAnnotatedValue("Repair", 1), TAnnotatedValue(payload, 2), TAnnotatedValue(ui64(0), 3));
+        }
     } else if (kind == "request") {
         columns = {
             TColumnSchema("payload", EValueType::String),
             TColumnSchema("stream_spec_id", EValueType::Int64),
             TColumnSchema("event_timestamp", EValueType::Uint64),
         };
-        builder.AddRow(TAnnotatedValue(payload, 0), TAnnotatedValue(i64(1), 1), TAnnotatedValue(ui64(1), 2));
+        for (int index = 0; index < count; ++index) {
+            builder.AddRow(TAnnotatedValue(payload, 0), TAnnotatedValue(i64(1), 1), TAnnotatedValue(ui64(1), 2));
+        }
     } else {
         columns = {
             TColumnSchema("computation_id", EValueType::String),
@@ -118,7 +128,10 @@ IUnversionedRowsetPtr MakeRepairRows(TStringBuf kind, bool present = true, bool 
             TColumnSchema("event_timestamp", EValueType::Uint64),
         };
         auto key = ConvertToYsonString(MakeKey(ui64(7)).Underlying());
-        builder.AddRow(TAnnotatedValue("capture", 0), TAnnotatedValue(key, 1), TAnnotatedValue("input", 2), TAnnotatedValue("failed-input", 3), TAnnotatedValue(payload, 4), TAnnotatedValue(i64(1), 5), TAnnotatedValue(ui64(1), 6));
+        for (int index = 0; index < count; ++index) {
+            auto messageId = index == 0 ? std::string("failed-input") : "failed-input-" + std::to_string(index);
+            builder.AddRow(TAnnotatedValue("capture", 0), TAnnotatedValue(key, 1), TAnnotatedValue("input", 2), TAnnotatedValue(messageId, 3), TAnnotatedValue(payload, 4), TAnnotatedValue(i64(1), 5), TAnnotatedValue(ui64(1), 6));
+        }
     }
     return CreateRowset(New<TTableSchema>(std::move(columns)), present ? builder.Build() : MakeSharedRange(std::vector<TUnversionedRow>{}));
 }
@@ -138,6 +151,9 @@ public:
             Probe_->RepairReadAttemptsBeforeFirstInputBatch = Probe_->RepairReadAttempts;
         }
         if (Probe_->Replay) {
+            if (Probe_->Draining) {
+                return MakeFuture<std::vector<TInputMessageConstPtr>>(TError("Finished draining test"));
+            }
             if (Probe_->Replayed) {
                 return MakeFuture<std::vector<TInputMessageConstPtr>>(TError("Finished replay test"));
             }
@@ -267,7 +283,7 @@ public:
 
     void DoProcessMessage(const TInputMessageConstPtr& message, IOutputCollectorPtr output) override
     {
-        EXPECT_TRUE(message->MessageId == TMessageId("failed-input") || message->MessageId == TMessageId("ordinary-input"));
+        EXPECT_TRUE(message->MessageId.Underlying().starts_with("failed-input") || message->MessageId == TMessageId("ordinary-input"));
         EXPECT_EQ(message->EventTimestamp, TSystemTimestamp(1));
         EXPECT_NO_THROW(ValidateMessage(*message));
         EXPECT_EQ(message->SystemTimestamp, message->AlignmentTimestamp);
@@ -295,8 +311,10 @@ public:
     {
         // Capture preserves the state and output effects explicitly performed by the handler.
         TReplayTransform::DoProcessMessage(message, output);
-        output->AddFailedMessage(message, TError("Repeated failure"));
-        output->AddFailedMessage(message, TError("Duplicate capture"));
+        if (message->MessageId == TMessageId("failed-input")) {
+            output->AddFailedMessage(message, TError("Repeated failure"));
+            output->AddFailedMessage(message, TError("Duplicate capture"));
+        }
     }
 };
 
@@ -326,14 +344,14 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
         TColumnSchema("trigger_timestamp", EValueType::Int64),
     });
     ON_CALL(*client, SelectRows(_, _))
-        .WillByDefault([probe, timerSchema] (const std::string& query, const auto&) {
+        .WillByDefault([probe, timerSchema] (const std::string& query, const TSelectRowsOptions& options) {
             if (probe->Replay && query.find("repaired_messages") != std::string::npos) {
                 ++probe->RepairReadAttempts;
                 if (probe->RepairReadAttempts == 1 && !probe->RepairReadError.IsOK()) {
                     return MakeFuture<TSelectRowsResult>(probe->RepairReadError);
                 }
                 return MakeFuture(TSelectRowsResult{
-                    .Rowset = MakeRepairRows("select", !probe->Replayed, !probe->InvalidRepairPayload),
+                    .Rowset = MakeRepairRows("select", !probe->Replayed, !probe->InvalidRepairPayload, std::min<int>(probe->AvailableRepairedMessageCount.value_or(probe->RepairedMessageCount), *options.OutputRowLimit)),
                 });
             }
             return MakeFuture(TSelectRowsResult{
@@ -398,7 +416,7 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
                 .WillByDefault([probe] (const auto& path, const auto&, const auto& keys, const auto&) {
                     if (probe->Replay && (path == "//pipeline/failed_messages" || path == "//pipeline/repaired_messages")) {
                         return MakeFuture(TUnversionedLookupRowsResult{
-                            .Rowset = MakeRepairRows(path == "//pipeline/failed_messages" ? "failed" : "request"),
+                            .Rowset = MakeRepairRows(path == "//pipeline/failed_messages" ? "failed" : "request", /*present*/ true, /*validPayload*/ true, keys.Size()),
                         });
                     }
                     return MakeFuture(TUnversionedLookupRowsResult{
@@ -410,28 +428,32 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
                     if (probe->Replay) {
                         if (path == "//pipeline/failed_messages") {
                             (*replayWrites)[0] = true;
-                            ASSERT_EQ(modifications.Size(), 1u);
-                            const auto row = std::get<NRowModifications::TWriteRow>(modifications[0]).Row;
-                            auto field = [&] (const char* name) {
-                                auto id = nameTable->GetIdOrThrow(name);
-                                for (const auto& value : row) {
-                                    if (value.Id == id) {
-                                        return value;
+                            ASSERT_EQ(modifications.Size(), probe->RepairedMessageCount);
+                            for (const auto& modification : modifications) {
+                                const auto row = std::get<NRowModifications::TWriteRow>(modification).Row;
+                                auto field = [&] (const char* name) {
+                                    auto columnId = nameTable->GetIdOrThrow(name);
+                                    for (const auto& value : row) {
+                                        if (value.Id == columnId) {
+                                            return value;
+                                        }
                                     }
+                                    YT_ABORT();
+                                };
+                                auto failed = probe->CaptureReplay && FromUnversionedValue<std::string>(field("message_id")) == "failed-input";
+                                EXPECT_EQ(FromUnversionedValue<std::string>(field("replay_status")), failed ? "Failed" : "Repaired");
+                                EXPECT_EQ(FromUnversionedValue<ui64>(field("replay_attempts")), 1u);
+                                if (failed) {
+                                    auto diagnostic = ConvertToNode(TYsonString(field("diagnostic").AsStringBuf()))->AsMap();
+                                    EXPECT_EQ(diagnostic->GetChildValueOrThrow<TError>("error").GetMessage(), "Repeated failure");
                                 }
-                                YT_ABORT();
-                            };
-                            EXPECT_EQ(FromUnversionedValue<std::string>(field("replay_status")), probe->CaptureReplay ? "Failed" : "Repaired");
-                            EXPECT_EQ(FromUnversionedValue<ui64>(field("replay_attempts")), 1u);
-                            if (probe->CaptureReplay) {
-                                EXPECT_EQ(FromUnversionedValue<std::string>(field("message_id")), "failed-input");
-                                auto diagnostic = ConvertToNode(TYsonString(field("diagnostic").AsStringBuf()))->AsMap();
-                                EXPECT_EQ(diagnostic->GetChildValueOrThrow<TError>("error").GetMessage(), "Repeated failure");
                             }
                         } else if (path == "//pipeline/repaired_messages") {
                             (*replayWrites)[1] = true;
-                            ASSERT_EQ(modifications.Size(), 1u);
-                            EXPECT_TRUE(std::holds_alternative<NRowModifications::TDeleteRow>(modifications[0]));
+                            ASSERT_EQ(modifications.Size(), probe->RepairedMessageCount);
+                            for (const auto& modification : modifications) {
+                                EXPECT_TRUE(std::holds_alternative<NRowModifications::TDeleteRow>(modification));
+                            }
                         } else if (path.find("output_messages") != std::string::npos) {
                             (*replayWrites)[2] = true;
                         } else if (path == "//pipeline/states") {
@@ -577,6 +599,12 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
     auto dynamic = New<TDynamicComputationContext>();
     dynamic->Throttlers = New<TDynamicPipelineSpec>()->Throttlers;
     dynamic->DynamicComputationSpec = New<TDynamicComputationSpec>();
+    dynamic->DynamicComputationSpec->Draining = probe->Draining;
+    dynamic->DynamicComputationSpec->MaxRowsPerBatch = NYTree::TSize(probe->MaxRowsPerBatch);
+    dynamic->DynamicComputationSpec->MaxBytesPerBatch = NYTree::TSize(probe->MaxBytesPerBatch);
+    if (probe->RepairRowLimit) {
+        dynamic->FailureHandler->RepairedMessagesMaxRowsPerRead = *probe->RepairRowLimit;
+    }
     dynamic->DynamicPartitionSpec = ConvertTo<TDynamicPartitionSpecPtr>(TYsonStringBuf("{computation_partition_spec={};}"));
     auto result = WaitFor(BIND([=] {
         TIntrusivePtr<TUniversalComputationBase> computation;
@@ -733,6 +761,67 @@ TEST_P(TFailedMessageCaptureTest, MixedBatchDeduplicatesAndAcknowledgesOnlyOrdin
             EXPECT_THAT(ToString(error), HasSubstr("Finished replay test"));
         }
     }
+}
+
+TEST_P(TFailedMessageCaptureTest, SeveralRepairsShareAnEpochWithOrdinaryInput)
+{
+    for (auto outcome : {ECommitOutcome::Success, ECommitOutcome::Failure, ECommitOutcome::Uncertain}) {
+        TCaptureProbe probe;
+        probe.ProgressMode = GetParam();
+        probe.Replay = true;
+        probe.MixedBatch = true;
+        probe.CaptureReplay = true;
+        probe.RepairedMessageCount = 2;
+        probe.RepairRowLimit = 2;
+        probe.Outcome = outcome;
+        auto error = RunCapture(&probe, /*swift*/ false);
+        EXPECT_FALSE(error.IsOK());
+        EXPECT_THAT(probe.ProcessedBatchSizes, ElementsAre(3u));
+        EXPECT_EQ(probe.ReplayAttempts, 1);
+        EXPECT_EQ(probe.Replayed, outcome != ECommitOutcome::Failure);
+        EXPECT_EQ(probe.DedupLookups, 1);
+        EXPECT_EQ(probe.Deduplicated, 1);
+        EXPECT_FALSE(probe.PrematureAcknowledgement);
+        EXPECT_EQ(probe.Acknowledged, outcome != ECommitOutcome::Failure ? 1 : 0);
+    }
+}
+
+TEST_P(TFailedMessageCaptureTest, RepairBatchRespectsGlobalAndComputationLimits)
+{
+    auto checkBatch = [&] (std::optional<i64> repairLimit, i64 rowLimit, i64 byteLimit, int expectedCount) {
+        TCaptureProbe probe;
+        probe.ProgressMode = GetParam();
+        probe.Replay = true;
+        probe.MixedBatch = true;
+        probe.AvailableRepairedMessageCount = 4;
+        probe.RepairedMessageCount = expectedCount;
+        probe.RepairRowLimit = repairLimit;
+        probe.MaxRowsPerBatch = rowLimit;
+        probe.MaxBytesPerBatch = byteLimit;
+        auto error = RunCapture(&probe, /*swift*/ false);
+        EXPECT_THAT(ToString(error), HasSubstr("Finished replay test"));
+        EXPECT_THAT(probe.ProcessedBatchSizes, ElementsAre(expectedCount + 1));
+        EXPECT_TRUE(probe.Replayed);
+        EXPECT_EQ(probe.ReplayAttempts, 1);
+    };
+    checkBatch(std::nullopt, 100, 32_MB, 1);
+    checkBatch(2, 100, 32_MB, 2);
+    checkBatch(100, 2, 32_MB, 2);
+    checkBatch(100, 100, 1, 1);
+}
+
+TEST_P(TFailedMessageCaptureTest, DrainingDoesNotReadRepairs)
+{
+    TCaptureProbe probe;
+    probe.ProgressMode = GetParam();
+    probe.Replay = true;
+    probe.Draining = true;
+    probe.RepairedMessageCount = 10;
+    auto error = RunCapture(&probe, /*swift*/ false);
+    EXPECT_THAT(ToString(error), HasSubstr("Finished draining test"));
+    EXPECT_EQ(probe.RepairReadAttempts, 0);
+    EXPECT_TRUE(probe.ProcessedBatchSizes.empty());
+    EXPECT_EQ(probe.ReplayAttempts, 0);
 }
 
 TEST_P(TFailedMessageCaptureTest, FailedRedeliveryDoesNotFailSuccessfulRepairInTheSameBatch)

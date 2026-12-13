@@ -95,6 +95,24 @@ yt select-rows \
 
 Для строки со статусом `Failed` повторите `repair-failed-message` с новым payload или отклоните её через `discard-failed-message`. Повтор команды repair для уже обработанной неудачной попытки считается новым запросом. Пока строка остаётся в `Queued`, идентичный повтор команды не создаёт ещё одну попытку.
 
+### Размер батча replay {#replay-batch-size}
+
+По умолчанию каждый джоб читает одно repaired-сообщение за цикл. Чтобы увеличить это число для всего пайплайна, задайте `failure_handler.repaired_messages_max_rows_per_read`. Значение должно быть положительным. Например:
+
+```yson
+{
+    failure_handler = {
+        repaired_messages_max_rows_per_read = 100;
+        repaired_messages_poll_period = "60s";
+    };
+}
+```
+
+Фактический лимит строк — минимум из `failure_handler.repaired_messages_max_rows_per_read` и `max_rows_per_batch` целевого computation. Лимит байтов берётся из его `max_bytes_per_batch`. Например, при глобальном repair-лимите 100 и лимите computation 20 в батч попадёт не более 20 repaired-сообщений. Увеличение только repair-настройки не меняет размер батчей обычного входа и таймеров.
+
+Глобальная настройка `failure_handler.repaired_messages_poll_period` задаёт паузу после цикла, в котором не принято ни одного сообщения из разрешённых входов. После непустого цикла этой паузы нет.
+
+
 ## Метрики
 
 Счётчик `yt.flow.worker.computation.tables.captured_rows` показывает число сообщений, принятых для сохранения в `failed_messages` после удаления дублей внутри батча. Он увеличивается при подготовке записи, до коммита эпохи. Повторные попытки транзакции не увеличивают счётчик повторно.

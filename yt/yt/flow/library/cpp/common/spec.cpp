@@ -1885,6 +1885,9 @@ void TDynamicFailureHandlerSpec::Register(TRegistrar registrar)
     registrar.Parameter("repaired_messages_poll_period", &TThis::RepairedMessagesPollPeriod)
         .Default(TDuration::Minutes(1))
         .GreaterThan(TDuration::Zero());
+    registrar.Parameter("repaired_messages_max_rows_per_read", &TThis::RepairedMessagesMaxRowsPerRead)
+        .Default(1)
+        .GreaterThan(0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
