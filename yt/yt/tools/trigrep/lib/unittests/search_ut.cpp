@@ -373,6 +373,7 @@ TEST_F(TSearchTest, UsesCompanionIndexAndFallsBackFromBadIndex)
     i64 indexBytesRead = 0;
     i64 matchCount = 0;
     auto session = query->CreateSession({
+        .UseFastZstdDecoder = false,
         .ReadThrottler = [&] (EReadSource source, TReadCallback readCallback) {
             auto bytesRead = readCallback();
             if (source == EReadSource::Index) {
