@@ -57,12 +57,12 @@ public:
     MOCK_METHOD(i64, GetAvailable, (), (const, override));
 };
 
-class TFailedMessagesTest
+class TFailedMessagesStoreTest
     : public Test
 {
 protected:
     const NProfiling::TSolomonRegistryPtr Registry_ = New<NProfiling::TSolomonRegistry>();
-    TFailedMessagesPtr Table_;
+    TFailedMessagesStorePtr Table_;
     TIntrusivePtr<StrictMock<TMockWriteThrottler>> WriteThrottler_;
     IStatusProfilerPtr StatusProfiler_;
     TStreamSpecsPtr StreamSpecs_;
@@ -88,7 +88,7 @@ protected:
         });
         WriteThrottler_ = New<StrictMock<TMockWriteThrottler>>();
         StatusProfiler_ = CreateSyncStatusProfiler();
-        Table_ = New<TFailedMessages>(
+        Table_ = New<TFailedMessagesStore>(
             context,
             StreamSpecs_,
             "capture-worker:9012",
@@ -134,7 +134,7 @@ protected:
     }
 };
 
-TEST_W(TFailedMessagesTest, PreservesOriginalStreamSpecIdPayloadSourceKeyAndFirstCapture)
+TEST_W(TFailedMessagesStoreTest, PreservesOriginalStreamSpecIdPayloadSourceKeyAndFirstCapture)
 {
     EXPECT_EQ(StreamSpecs_->GetLastSpecId(TStreamId("source")), TStreamSpecId(2));
     auto failure = MakeFailure();
@@ -187,7 +187,7 @@ TEST_W(TFailedMessagesTest, PreservesOriginalStreamSpecIdPayloadSourceKeyAndFirs
     EXPECT_EQ(CollectCapturedRows(), 0);
 }
 
-TEST_W(TFailedMessagesTest, RereadsEveryAttemptAndNeverOverwritesAnExistingFailure)
+TEST_W(TFailedMessagesStoreTest, RereadsEveryAttemptAndNeverOverwritesAnExistingFailure)
 {
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
         .Times(2)
@@ -222,7 +222,7 @@ TEST_W(TFailedMessagesTest, RereadsEveryAttemptAndNeverOverwritesAnExistingFailu
     EXPECT_EQ(CollectCapturedRows(), 2);
 }
 
-TEST_W(TFailedMessagesTest, EmptyWriteDoesNotIncrementCaptureCount)
+TEST_W(TFailedMessagesStoreTest, EmptyWriteDoesNotIncrementCaptureCount)
 {
     auto transaction = CreateRetryableTransaction();
     Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {});
@@ -231,7 +231,7 @@ TEST_W(TFailedMessagesTest, EmptyWriteDoesNotIncrementCaptureCount)
     EXPECT_EQ(CollectCapturedRows(), 0);
 }
 
-TEST_W(TFailedMessagesTest, FailedLookupDoesNotRepeatCaptureCount)
+TEST_W(TFailedMessagesStoreTest, FailedLookupDoesNotRepeatCaptureCount)
 {
     auto transaction = CreateRetryableTransaction();
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
@@ -252,7 +252,7 @@ TEST_W(TFailedMessagesTest, FailedLookupDoesNotRepeatCaptureCount)
     EXPECT_EQ(CollectCapturedRows(), 0);
 }
 
-TEST_W(TFailedMessagesTest, AcquiresQuotaInSingleMessagePortions)
+TEST_W(TFailedMessagesStoreTest, AcquiresQuotaInSingleMessagePortions)
 {
     auto transaction = CreateRetryableTransaction();
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
@@ -262,7 +262,7 @@ TEST_W(TFailedMessagesTest, AcquiresQuotaInSingleMessagePortions)
     EXPECT_FALSE(transaction->IsEmpty());
 }
 
-TEST_W(TFailedMessagesTest, WaitsForQuotaBeforePreparingWrites)
+TEST_W(TFailedMessagesStoreTest, WaitsForQuotaBeforePreparingWrites)
 {
     auto queue = New<NConcurrency::TActionQueue>("WriteQuotaTest");
     auto transaction = CreateRetryableTransaction();
@@ -292,14 +292,14 @@ TEST_W(TFailedMessagesTest, WaitsForQuotaBeforePreparingWrites)
     queue->Shutdown();
 }
 
-TEST_W(TFailedMessagesTest, EmptyCaptureDoesNotRequestQuota)
+TEST_W(TFailedMessagesStoreTest, EmptyCaptureDoesNotRequestQuota)
 {
     auto transaction = CreateRetryableTransaction();
     Table_->Write(transaction, TComputationId("computation"), PartitionId_, BatchTimestamp_, {});
     EXPECT_TRUE(transaction->IsEmpty());
 }
 
-TEST_W(TFailedMessagesTest, RetriesQuotaWithoutReacquiringGrantedPrefix)
+TEST_W(TFailedMessagesStoreTest, RetriesQuotaWithoutReacquiringGrantedPrefix)
 {
     auto transaction = CreateRetryableTransaction();
     EXPECT_CALL(*WriteThrottler_, Throttle(1))
@@ -316,7 +316,7 @@ TEST_W(TFailedMessagesTest, RetriesQuotaWithoutReacquiringGrantedPrefix)
     EXPECT_TRUE(StatusProfiler_->GetStatus().Errors.empty());
 }
 
-TEST_W(TFailedMessagesTest, ThrottlingCancellationDoesNotPrepareWrites)
+TEST_W(TFailedMessagesStoreTest, ThrottlingCancellationDoesNotPrepareWrites)
 {
     auto transaction = CreateRetryableTransaction();
     EXPECT_CALL(*WriteThrottler_, Throttle(1))

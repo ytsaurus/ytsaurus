@@ -42,7 +42,7 @@ using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TFailedMessages::TFailedMessages(
+TFailedMessagesStore::TFailedMessagesStore(
     TContextPtr context,
     TStreamSpecsPtr streamSpecs,
     std::string workerId,
@@ -62,46 +62,18 @@ TFailedMessages::TFailedMessages(
             .Counter("/captured_rows"))
 { }
 
-void TFailedMessages::Write(
-    const IRetryableTransactionPtr& transaction,
-    const TComputationId& computationId,
+std::vector<TPreparedFailedMessage> TFailedMessagesStore::Prepare(
     const TPartitionId& partitionId,
     TSystemTimestamp systemTimestamp,
     const std::vector<TFailedMessage>& messages)
 {
-    if (messages.empty()) {
-        return;
-    }
-
-    auto nameTable = New<TNameTable>();
-    const auto computationIdField = nameTable->GetIdOrRegisterName("computation_id");
-    const auto streamIdField = nameTable->GetIdOrRegisterName("stream_id");
-    const auto keyField = nameTable->GetIdOrRegisterName("key");
-    const auto messageIdField = nameTable->GetIdOrRegisterName("message_id");
-    const auto eventTimestampField = nameTable->GetIdOrRegisterName("event_timestamp");
-    const auto payloadField = nameTable->GetIdOrRegisterName("payload");
-    const auto streamSpecIdField = nameTable->GetIdOrRegisterName("stream_spec_id");
-    const auto failedAtField = nameTable->GetIdOrRegisterName("failed_at");
-    const auto replayAttemptsField = nameTable->GetIdOrRegisterName("replay_attempts");
-    const auto diagnosticField = nameTable->GetIdOrRegisterName("diagnostic");
-
-    auto rowBuffer = New<TRowBuffer>();
-    std::vector<TUnversionedRow> keys;
-    std::vector<TUnversionedRow> rows;
+    std::vector<TPreparedFailedMessage> result;
     THashSet<std::tuple<TStreamId, TKey, TMessageId>> seen;
     for (const auto& failure : messages) {
         const auto& message = failure.Message;
         if (!seen.emplace(message->StreamId, message->Key, message->MessageId).second) {
             continue;
         }
-
-        TUnversionedRowBuilder builder;
-        builder.AddValue(MakeUnversionedStringValue(computationId.Underlying(), computationIdField));
-        builder.AddValue(MakeUnversionedStringValue(message->StreamId.Underlying(), streamIdField));
-        auto key = ConvertToYsonString(message->Key.Underlying());
-        builder.AddValue(MakeUnversionedAnyValue(key.AsStringBuf(), keyField));
-        builder.AddValue(MakeUnversionedStringValue(message->MessageId.Underlying(), messageIdField));
-        keys.push_back(rowBuffer->CaptureRow(builder.GetRow()));
 
         auto payload = ToProto<TProtobufString>(message->Payload);
         auto streamSpecId = StreamSpecs_->GetStreamSpecId(message->PayloadSchema);
@@ -115,19 +87,19 @@ void TFailedMessages::Write(
                 .Item("error").Value(failure.Reason)
             .EndMap();
         // clang-format on
-        builder.AddValue(MakeUnversionedUint64Value(message->EventTimestamp.Underlying(), eventTimestampField));
-        builder.AddValue(MakeUnversionedStringValue(payload, payloadField));
-        builder.AddValue(MakeUnversionedInt64Value(streamSpecId.Underlying(), streamSpecIdField));
-        builder.AddValue(MakeUnversionedUint64Value(TInstant::Seconds(systemTimestamp.Underlying()).MilliSeconds(), failedAtField));
-        builder.AddValue(MakeUnversionedUint64Value(0, replayAttemptsField));
-        builder.AddValue(MakeUnversionedAnyValue(diagnostic.AsStringBuf(), diagnosticField));
-        rows.push_back(rowBuffer->CaptureRow(builder.GetRow()));
+        result.push_back({
+            .Message = message,
+            .Payload = std::move(payload),
+            .StreamSpecId = streamSpecId,
+            .FailedAt = TInstant::Seconds(systemTimestamp.Underlying()),
+            .Diagnostic = std::move(diagnostic),
+        });
     }
 
-    CapturedRows_.Increment(std::ssize(rows));
+    CapturedRows_.Increment(std::ssize(result));
 
     // Wait before a native transaction is opened; a low capture limit may delay the epoch for minutes.
-    for (i64 index = 0; index < std::ssize(keys); ++index) {
+    for (i64 index = 0; index < std::ssize(result); ++index) {
         while (true) {
             auto error = WaitFor(WriteThrottler_->Throttle(1));
             if (error.IsOK()) {
@@ -142,6 +114,51 @@ void TFailedMessages::Write(
             WriteQuotaErrorState_->SetError(error);
             TDelayedExecutor::WaitForDuration(TDuration::Seconds(1));
         }
+    }
+    return result;
+}
+
+void TFailedMessagesStore::Write(
+    const IRetryableTransactionPtr& transaction,
+    const TComputationId& computationId,
+    const TPartitionId& partitionId,
+    TSystemTimestamp systemTimestamp,
+    const std::vector<TFailedMessage>& messages)
+{
+    auto prepared = Prepare(partitionId, systemTimestamp, messages);
+    if (prepared.empty()) {
+        return;
+    }
+    auto nameTable = New<TNameTable>();
+    const auto computationIdField = nameTable->GetIdOrRegisterName("computation_id");
+    const auto streamIdField = nameTable->GetIdOrRegisterName("stream_id");
+    const auto keyField = nameTable->GetIdOrRegisterName("key");
+    const auto messageIdField = nameTable->GetIdOrRegisterName("message_id");
+    const auto eventTimestampField = nameTable->GetIdOrRegisterName("event_timestamp");
+    const auto payloadField = nameTable->GetIdOrRegisterName("payload");
+    const auto streamSpecIdField = nameTable->GetIdOrRegisterName("stream_spec_id");
+    const auto failedAtField = nameTable->GetIdOrRegisterName("failed_at");
+    const auto replayAttemptsField = nameTable->GetIdOrRegisterName("replay_attempts");
+    const auto diagnosticField = nameTable->GetIdOrRegisterName("diagnostic");
+    auto rowBuffer = New<TRowBuffer>();
+    std::vector<TUnversionedRow> keys;
+    std::vector<TUnversionedRow> rows;
+    for (const auto& failure : prepared) {
+        const auto& message = failure.Message;
+        TUnversionedRowBuilder builder;
+        builder.AddValue(MakeUnversionedStringValue(computationId.Underlying(), computationIdField));
+        builder.AddValue(MakeUnversionedStringValue(message->StreamId.Underlying(), streamIdField));
+        auto key = ConvertToYsonString(message->Key.Underlying());
+        builder.AddValue(MakeUnversionedAnyValue(key.AsStringBuf(), keyField));
+        builder.AddValue(MakeUnversionedStringValue(message->MessageId.Underlying(), messageIdField));
+        keys.push_back(rowBuffer->CaptureRow(builder.GetRow()));
+        builder.AddValue(MakeUnversionedUint64Value(message->EventTimestamp.Underlying(), eventTimestampField));
+        builder.AddValue(MakeUnversionedStringValue(failure.Payload, payloadField));
+        builder.AddValue(MakeUnversionedInt64Value(failure.StreamSpecId.Underlying(), streamSpecIdField));
+        builder.AddValue(MakeUnversionedUint64Value(failure.FailedAt.MilliSeconds(), failedAtField));
+        builder.AddValue(MakeUnversionedUint64Value(0, replayAttemptsField));
+        builder.AddValue(MakeUnversionedAnyValue(failure.Diagnostic.AsStringBuf(), diagnosticField));
+        rows.push_back(rowBuffer->CaptureRow(builder.GetRow()));
     }
 
     // Check every attempt to keep a repeated capture from overwriting an existing failure.

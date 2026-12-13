@@ -79,6 +79,7 @@ target_sources(library-cpp-computation PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/compact_output_store.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/input_store.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/paged_timer_store.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/repair_reader.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/timer_page_catalogue.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/timer_page_data.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/computation/stores/timer_store_conversion.cpp

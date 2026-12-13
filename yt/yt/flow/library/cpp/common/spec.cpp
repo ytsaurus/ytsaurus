@@ -1880,6 +1880,15 @@ void TDynamicPartitioningCoordinatorSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TDynamicFailureHandlerSpec::Register(TRegistrar registrar)
+{
+    registrar.Parameter("repaired_messages_poll_period", &TThis::RepairedMessagesPollPeriod)
+        .Default(TDuration::Minutes(1))
+        .GreaterThan(TDuration::Zero());
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TDynamicPipelineSpec::Register(TRegistrar registrar)
 {
     // Keep unrecognized fields so they survive the round-trip through the struct;
@@ -1899,6 +1908,9 @@ void TDynamicPipelineSpec::Register(TRegistrar registrar)
                 {FailedMessagesThrottlerId, CreateDefaultFailedMessagesThrottlerSpec()},
             };
         });
+
+    registrar.Parameter("failure_handler", &TThis::FailureHandler)
+        .DefaultNew();
 
     registrar.Parameter("job_manager", &TThis::JobManager)
         .DefaultNew();

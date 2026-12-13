@@ -6,6 +6,7 @@ SRCS(
     async_processor_manager_ut.cpp
     async_processor_ut.cpp
     failed_messages_ut.cpp
+    repaired_messages_ut.cpp
     read_delay_ut.cpp
     compact_output_store_ut.cpp
     key_count_observer_ut.cpp
@@ -46,6 +47,7 @@ SRCS(
 PEERDIR(
     yt/yt/client/hedging/unittests/mock
     yt/yt/client/unittests/mock
+    yt/yt/core/test_framework
     yt/yt/flow/library/cpp/computation
     yt/yt/flow/library/cpp/common/unittests/mock
     yt/yt/flow/library/cpp/connectors/common

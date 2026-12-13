@@ -272,6 +272,7 @@ public:
         dynamicComputationContext->SpecGeneration = SpecGeneration_;
         dynamicComputationContext->DynamicComputationSpec = DynamicJobSpec_->DynamicComputationSpec;
         dynamicComputationContext->DynamicPartitionSpec = DynamicJobSpec_->DynamicComputationPartitionSpec;
+        dynamicComputationContext->FailureHandler = DynamicJobSpec_->FailureHandler;
         dynamicComputationContext->Throttlers = DynamicJobSpec_->Throttlers;
         ThrottlerFactory_->SetQuotaClasses(DynamicJobSpec_->DynamicComputationSpec->GetThrottlerQuotaClasses());
         YT_VERIFY(Computation_);
@@ -857,6 +858,7 @@ private:
         dynamicComputationContext->SpecGeneration = specGeneration;
         dynamicComputationContext->DynamicComputationSpec = dynamicJobSpec->DynamicComputationSpec;
         dynamicComputationContext->DynamicPartitionSpec = dynamicJobSpec->DynamicComputationPartitionSpec;
+        dynamicComputationContext->FailureHandler = dynamicJobSpec->FailureHandler;
         dynamicComputationContext->Throttlers = dynamicJobSpec->Throttlers;
 
         THashSet<TResourceInstanceId> requiredResourceIds;

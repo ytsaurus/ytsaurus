@@ -31,6 +31,7 @@
 
 #include <yt/yt/flow/library/cpp/distributed_throttler/public.h>
 
+#include <yt/yt/flow/library/cpp/tables/public.h>
 #include <yt/yt/flow/library/cpp/tables/transaction_manager.h>
 
 #include <yt/yt/flow/library/cpp/serializer/serializer.h>
@@ -683,6 +684,10 @@ protected:
     const IMessageFilterPtr Filter_;
 
     TOutputSystemTimestampProvider OutputSystemTimestampProvider_;
+
+    NTables::TFailedMessagesStorePtr CreateFailedMessagesStore();
+    NTables::TRepairedMessagesStorePtr CreateRepairedMessagesStore();
+    TRepairReaderPtr CreateRepairReader(const NTables::TRepairedMessagesStorePtr& repairStore);
 
 private:
     struct TStreamMessageCounters

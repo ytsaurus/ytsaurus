@@ -5,6 +5,7 @@
 #include "meta_setter.h"
 #include "stores/input_store.h"
 #include "stores/output_store.h"
+#include "stores/repair_reader.h"
 #include "stores/timer_store.h"
 
 #include <yt/yt/flow/library/cpp/common/flow_view.h>
@@ -14,15 +15,16 @@
 #include <yt/yt/flow/library/cpp/common/time_provider.h>
 #include <yt/yt/flow/library/cpp/common/visit.h>
 
-#include <yt/yt/flow/library/cpp/misc/retryable_client.h>
 #include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/native_client/public.h>
 
-#include <yt/yt/flow/library/cpp/tables/context.h>
 #include <yt/yt/flow/library/cpp/tables/failed_messages.h>
+#include <yt/yt/flow/library/cpp/tables/repaired_messages.h>
 
 #include <library/cpp/iterator/zip.h>
+
+#include <algorithm>
 
 namespace NYT::NFlow {
 
@@ -70,30 +72,7 @@ TTransformComputation::TTransformComputation(
     TComputationContextPtr context,
     TDynamicComputationContextPtr dynamicContext)
     : TUniversalComputationBase(std::move(context), std::move(dynamicContext))
-    , FailedMessages_(CreateFailedMessages())
 { }
-
-NTables::TFailedMessagesPtr TTransformComputation::CreateFailedMessages()
-{
-    if (GetPartitionState() != EPartitionState::Executing || !GetContext()->FailureHandlerEnabled) {
-        return nullptr;
-    }
-
-    auto tableContext = New<NTables::TContext>();
-    tableContext->Client = GetRetryableClient()->WithErrorComponent(Format("/%v", FailedMessagesTableName));
-    tableContext->PipelinePath = GetContext()->PipelinePath;
-    tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
-    tableContext->Logger = Logger;
-    tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
-    tableContext->Tag = Format("%s:%s", GetContext()->Partition->ComputationId, FailedMessagesTableName);
-    return New<NTables::TFailedMessages>(
-        std::move(tableContext),
-        GetContext()->StreamSpecStorage->GetStreamSpecs(),
-        GetContext()->Job->WorkerAddress,
-        GetContext()->FlowCoreTarget,
-        GetThrottlerOrThrow(FailedMessagesThrottlerId),
-        GetContext()->StatusProfiler->ErrorState("/failed_messages/write_quota"));
-}
 
 void TTransformComputation::DoPrepare(const IComputationRunContextPtr& context)
 {
@@ -181,6 +160,9 @@ void ValidateSwiftTimerTriggers(const TComputationSpec& spec, const std::vector<
 void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, TTraceContextGuard&& initTraceContextGuard)
 {
     YT_TLOG_INFO("Started DoExecute");
+    const auto failedMessages = CreateFailedMessagesStore();
+    const auto repairStore = CreateRepairedMessagesStore();
+    const auto repairReader = CreateRepairReader(repairStore);
     YT_VERIFY(TimerStore_);
     YT_VERIFY(InputStore_);
     WaitFor(TimerStore_->Init()).ThrowOnError();
@@ -230,6 +212,16 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
             completedTaskStatistics.ByteSize += task->ByteSize;
         }
 
+        std::vector<TInputMessageConstPtr> repairedInputs;
+        if (repairReader && !dynamicSpec->Draining) {
+            if (auto future = repairReader->GetNextBatch(
+                allowedInputStreams,
+                GetDynamicContext()->FailureHandler->RepairedMessagesPollPeriod)) {
+                TTraceContextGuard waitGuard(Tracer_->CreateEpochPartTraceContext("Repair.WaitForBatch", EEpochPartKind::WaitingForInput));
+                repairedInputs = WaitFor(future).ValueOrThrow();
+            }
+        }
+
         std::vector<TInputMessageConstPtr> inputs;
         std::vector<TInputTimerConstPtr> inputTimers;
         std::vector<TInputVisitConstPtr> inputVisits;
@@ -259,14 +251,26 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
             }
         }
         ObserveKeyCountInput(inputs, inputTimers, inputVisits);
+        if (!repairedInputs.empty()) {
+            ObserveKeyCountInput(repairedInputs, /*timers*/ {}, /*visits*/ {});
+        }
         const auto [now, uniqueSeqNo] = GenerateGlobalUniqueSeqNo();
+        for (auto& input : repairedInputs) {
+            TMessage message = *input;
+            // Repaired data is new work; its event time does not rewind the watermark.
+            message.SystemTimestamp = now;
+            message.AlignmentTimestamp = now;
+            ValidateMessage(message);
+            input = New<TInputMessage>(std::move(message), input->Key);
+        }
         YT_TLOG_INFO("Got batch")
             .With("Inputs", inputs.size())
+            .With("Repaired", repairedInputs.size())
             .With("Timers", inputTimers.size())
             .With("Visits", inputVisits.size())
             .With("CompletedTasks", completedTasks.size());
 
-        auto emptyInput = inputs.empty() && inputTimers.empty() && inputVisits.empty() && completedTasks.empty();
+        auto emptyInput = inputs.empty() && inputTimers.empty() && inputVisits.empty() && completedTasks.empty() && repairedInputs.empty();
         auto filteredInputs = FilterInputBatch(context, std::move(inputs));
 
         auto unprocessedInputs = [&] () {
@@ -278,6 +282,8 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
             return unprocessedInputs;
         }();
 
+        const auto ordinaryInputCount = unprocessedInputs.size();
+        unprocessedInputs.insert(unprocessedInputs.end(), repairedInputs.begin(), repairedInputs.end());
         // The results are inputs of the epoch too: they count toward the input quotas.
         ThrottleInputBatch(unprocessedInputs, inputTimers, inputVisits, completedTaskStatistics);
 
@@ -325,6 +331,8 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
         ValidateHeldRootTimersHaveNoOutputs(processResult, processResult.TaskRootTimerIds);
         ValidateSwiftTimerTriggers(*GetSpec(), processResult.OutputTimers, now);
 
+        // Only ordinary inputs participate in delivery deduplication and acknowledgements.
+        unprocessedInputs.resize(ordinaryInputCount);
         if (deduplicateInput) {
             InputStore_->Register(unprocessedInputs);
         }
@@ -355,15 +363,43 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
         {
             TTraceContextGuard traceGuard(Tracer_->CreateEpochPartTraceContext("Sync"));
             DoSync(tx);
-            if (!processResult.FailedMessages.empty()) {
-                YT_VERIFY(FailedMessages_);
+            std::vector<TFailedMessage> ordinaryFailures;
+            std::vector<TFailedMessage> replayFailures;
+            const auto* failuresToWrite = &processResult.FailedMessages;
+            if (repairedInputs.size() > 0 && processResult.FailedMessages.size() > 0) {
+                // In at_least_once_consistent mode, an original redelivery and its repair can share a batch.
+                // Match by input object so the redelivery's failure does not overwrite the repair outcome.
+                for (const auto& failure : processResult.FailedMessages) {
+                    const auto isRepaired = std::any_of(
+                        repairedInputs.begin(),
+                        repairedInputs.end(),
+                        [&] (const auto& input) {
+                            return input.Get() == failure.Message.Get();
+                        });
+                    auto& destination = isRepaired ? replayFailures : ordinaryFailures;
+                    destination.push_back(failure);
+                }
+                failuresToWrite = &ordinaryFailures;
+            }
+            if (repairStore) {
+                std::vector<NTables::TPreparedFailedMessage> preparedFailures;
+                if (replayFailures.size() > 0) {
+                    preparedFailures = failedMessages->Prepare(
+                        GetContext()->Partition->PartitionId,
+                        now,
+                        replayFailures);
+                }
+                repairStore->Confirm(tx, repairedInputs, TInstant::Seconds(now.Underlying()), preparedFailures);
+            }
+            if (failuresToWrite->size() > 0) {
+                YT_VERIFY(failedMessages);
 
-                FailedMessages_->Write(
+                failedMessages->Write(
                     tx,
                     GetContext()->Partition->ComputationId,
                     GetContext()->Partition->PartitionId,
                     now,
-                    processResult.FailedMessages);
+                    *failuresToWrite);
             }
             YT_TLOG_INFO("Transaction prepared");
         }
@@ -385,6 +421,7 @@ void TTransformComputation::DoExecute(const IComputationRunContextPtr& context, 
             std::move(inputTimers),
             std::move(inputVisits),
             std::move(completedTasks),
+            std::move(repairedInputs),
             std::move(unprocessedInputs),
             std::move(filteredInputs),
             std::move(processResult));

@@ -13,21 +13,37 @@
 
 #include <yt/yt/core/concurrency/public.h>
 
+#include <yt/yt/core/yson/string.h>
+
 namespace NYT::NFlow::NTables {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TFailedMessages
+struct TPreparedFailedMessage
+{
+    TInputMessageConstPtr Message;
+    std::string Payload;
+    TStreamSpecId StreamSpecId;
+    TInstant FailedAt;
+    NYson::TYsonString Diagnostic;
+};
+
+class TFailedMessagesStore
     : public TRefCounted
 {
 public:
-    TFailedMessages(
+    TFailedMessagesStore(
         TContextPtr context,
         TStreamSpecsPtr streamSpecs,
         std::string workerId,
         TFlowCoreTarget flowCoreTarget,
         NConcurrency::IThroughputThrottlerPtr writeThrottler,
         IStatusErrorStatePtr writeQuotaErrorState);
+
+    std::vector<TPreparedFailedMessage> Prepare(
+        const TPartitionId& partitionId,
+        TSystemTimestamp systemTimestamp,
+        const std::vector<TFailedMessage>& messages);
 
     void Write(
         const IRetryableTransactionPtr& transaction,
@@ -47,7 +63,7 @@ private:
     const NProfiling::TCounter CapturedRows_;
 };
 
-DEFINE_REFCOUNTED_TYPE(TFailedMessages);
+DEFINE_REFCOUNTED_TYPE(TFailedMessagesStore);
 
 ////////////////////////////////////////////////////////////////////////////////
 

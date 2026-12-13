@@ -370,6 +370,7 @@ DECLARE_REFCOUNTED_STRUCT(TStateCacheConfig);
 DECLARE_REFCOUNTED_STRUCT(TDynamicStateCacheSpec);
 DECLARE_REFCOUNTED_STRUCT(TThroughputSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPartitioningCoordinatorSpec);
+DECLARE_REFCOUNTED_STRUCT(TDynamicFailureHandlerSpec);
 DECLARE_REFCOUNTED_STRUCT(TDynamicPipelineSpec);
 
 using TVersionedPipelineSpec = TVersionedValue<TPipelineSpecPtr>;

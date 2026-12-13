@@ -43,6 +43,8 @@ Before using either command on an existing pipeline, [migrate its internal table
 
 The `yt flow repair-failed-message` and `yt flow discard-failed-message` commands repair and discard failed messages, respectively. For repair, the stream must still be an input of the specified computation in the currently applied spec. Discard also works for errors whose computation or stream has since been removed.
 
+Replay is currently supported only for unbounded input streams. Do not submit repair requests for finite inputs: replay is not yet coordinated with downstream completion or the final KeyVisitor pass. After an input completes, a request may remain `Queued`. If the job is still processing another input, a repair may be marked `Repaired` even though the completed downstream branch will not process its output.
+
 `repair` takes the **complete** replacement payload as a YSON map with column names or a YSON list in stored schema order. In map form, specify every non-computed column, using `#` for absent optional values.
 
 For example, for a payload schema `{key: uint64, value: int64}` and grouping key `[7u]`:
@@ -62,7 +64,36 @@ yt flow discard-failed-message //home/example/pipeline \
   --computation-id transform --message-id '"original-id"'
 ```
 
-At this stage, `repair` only persists a replay request. Workers do not read `repaired_messages` yet. Automatic replay, notifications, list/gc commands, and UI will be added separately.
+## Replay {#replay}
+
+After `repair-failed-message`, the corrected message is passed to the same `ProcessMessage` that processed the original message. Its `message_id`, stream, and key are preserved. A `replay_status = Queued` response means that the request has been saved and is waiting to be processed. Processing is asynchronous and may not start immediately.
+
+To check the result, read the statuses from `<pipeline_path>/failed_messages`, filtering rows by `computation_id` and `message_id`:
+
+```bash
+yt select-rows \
+  'computation_id, stream_id, key, message_id,
+   replay_status, replay_attempts, replay_at, diagnostic
+   from [//home/example/pipeline/failed_messages]
+   where computation_id = "transform" and message_id = "original-id"'
+```
+
+If multiple rows match, also filter by `stream_id` and `key`.
+
+The `replay_status` field shows the result:
+
+- `Queued`: The message is waiting to be replayed. Check that the pipeline is running and the required input is still being processed. Only an identical repair command can be repeated in this state; changing the payload or discarding the message is not allowed. These actions become available again after the status changes to `Failed`.
+- `Repaired`: The message has been processed successfully. Its request has been removed from `repaired_messages`, while the row in `failed_messages` is retained for history.
+- `Failed`: During replay, the handler called `AddFailedMessage` again. Check the updated payload and `diagnostic`, then repair the message again or discard it.
+- `Discarded`: The message was rejected with `discard-failed-message` and will not be replayed.
+
+`replay_attempts` contains the number of completed replay attempts. `replay_at` is the time of the last attempt in milliseconds. After successful processing, the payload and `diagnostic` in `failed_messages` describe the last failure rather than the corrected version of the message.
+
+### Repeated failure {#repeated-failure}
+
+On a repeated failure, the same `failed_messages` row is updated with the new payload, event timestamp, failure time, and `diagnostic`. The message ID is preserved.
+
+For a row with the `Failed` status, call `repair-failed-message` again with a new payload or reject it with `discard-failed-message`. Repeating a repair command after an unsuccessful replay is treated as a new request. While the row remains `Queued`, repeating an identical command does not create another attempt.
 
 ## Metrics
 

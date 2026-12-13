@@ -7,6 +7,7 @@
 #include "stores/compact_output_store.h"
 #include "stores/input_store.h"
 #include "stores/output_store.h"
+#include "stores/repair_reader.h"
 #include "stores/timer_page_catalogue.h"
 #include "stores/timer_store.h"
 
@@ -28,7 +29,9 @@
 #include <yt/yt/flow/library/cpp/tables/compact_output_messages.h>
 #include <yt/yt/flow/library/cpp/tables/compact_partition_output_messages.h>
 #include <yt/yt/flow/library/cpp/tables/context.h>
+#include <yt/yt/flow/library/cpp/tables/failed_messages.h>
 #include <yt/yt/flow/library/cpp/tables/input_messages.h>
+#include <yt/yt/flow/library/cpp/tables/repaired_messages.h>
 #include <yt/yt/flow/library/cpp/tables/timer_pages.h>
 #include <yt/yt/flow/library/cpp/tables/timers.h>
 #include <yt/yt/flow/library/cpp/tables/transaction_manager.h>
@@ -1295,6 +1298,52 @@ ISourcePtr TUniversalComputationBase::CreateActiveSource()
         return TRegistry::Get()->CreateSource(context, dynamicSourceContext);
     }
     return nullptr;
+}
+
+NTables::TFailedMessagesStorePtr TUniversalComputationBase::CreateFailedMessagesStore()
+{
+    if (!GetContext()->FailureHandlerEnabled) {
+        return nullptr;
+    }
+
+    auto tableContext = New<NTables::TContext>();
+    tableContext->Client = GetRetryableClient()->WithErrorComponent(Format("/%v", FailedMessagesTableName));
+    tableContext->PipelinePath = GetContext()->PipelinePath;
+    tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
+    tableContext->Logger = Logger;
+    tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
+    tableContext->Tag = Format("%s:%s", GetContext()->Partition->ComputationId, FailedMessagesTableName);
+    return New<NTables::TFailedMessagesStore>(
+        std::move(tableContext),
+        GetContext()->StreamSpecStorage->GetStreamSpecs(),
+        GetContext()->Job->WorkerAddress,
+        GetContext()->FlowCoreTarget,
+        GetThrottlerOrThrow(FailedMessagesThrottlerId),
+        GetContext()->StatusProfiler->ErrorState("/failed_messages/write_quota"));
+}
+
+NTables::TRepairedMessagesStorePtr TUniversalComputationBase::CreateRepairedMessagesStore()
+{
+    // A transform with only key visitors has no input messages to repair.
+    if (!GetContext()->FailureHandlerEnabled || GetSpec()->InputStreamIds.empty()) {
+        return nullptr;
+    }
+    auto tableContext = New<NTables::TContext>();
+    tableContext->Client = GetRetryableClient()->WithErrorComponent("/repaired_messages");
+    tableContext->PipelinePath = GetContext()->PipelinePath;
+    tableContext->LoadThroughputThrottler = GetContext()->LoadThroughputThrottler;
+    tableContext->Logger = Logger;
+    tableContext->Profiler = GetContext()->Profiler.WithPrefix("/tables");
+    tableContext->Tag = Format("%s:%s", GetContext()->Partition->ComputationId, RepairedMessagesTableName);
+    return New<NTables::TRepairedMessagesStore>(tableContext, GetContext()->Partition, GetContext()->StreamSpecStorage, GetSpec()->InputStreamIds);
+}
+
+TRepairReaderPtr TUniversalComputationBase::CreateRepairReader(const NTables::TRepairedMessagesStorePtr& repairStore)
+{
+    if (!repairStore) {
+        return nullptr;
+    }
+    return New<TRepairReader>(repairStore, GetSpec()->InputStreamIds);
 }
 
 IInputStorePtr TUniversalComputationBase::CreateInputStore()

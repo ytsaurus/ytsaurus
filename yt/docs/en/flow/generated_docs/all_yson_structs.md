@@ -156,6 +156,8 @@ This file contains descriptions of all specs and configs used for {{product-name
 
 {% include [_](./NYT_NFlow_TDynamicExternalStateManagerSpec.md) %}
 
+{% include [_](./NYT_NFlow_TDynamicFailureHandlerSpec.md) %}
+
 {% include [_](./NYT_NFlow_TDynamicFileProviderSpec.md) %}
 
 {% include [_](./NYT_NFlow_TDynamicInputStoreSpec.md) %}
