@@ -1118,12 +1118,115 @@ assert QueueConsumerRegistrationManagerBase._get_registration_manager_config()["
 ##################################################################
 
 
-class TestQueueAgentBase(QueueConsumerRegistrationManagerBase, YTEnvSetup):
+class QueueObjectHelpers:
+    def create_queue_path(self, ctx=""):
+        if ctx:
+            ctx = f"-{ctx}"
+        return f"//tmp/queue{ctx}-{generate_uuid()}"
+
+    def create_producer_path(self, ctx=""):
+        if ctx:
+            ctx = f"-{ctx}"
+        return f"//tmp/producer{ctx}-{generate_uuid()}"
+
+    def create_consumer_path(self, ctx=""):
+        if ctx:
+            ctx = f"-{ctx}"
+        return f"//tmp/consumer{ctx}-{generate_uuid()}"
+
+    @staticmethod
+    def _create_queue(path, partition_count=1, enable_timestamp_column=True,
+                      enable_cumulative_data_weight_column=True, mount=True, max_inline_hunk_size=None, driver=None, **kwargs):
+        schema = [{"name": "data", "type": "string"}]
+        if max_inline_hunk_size is not None:
+            schema[0]["max_inline_hunk_size"] = max_inline_hunk_size
+        if enable_timestamp_column:
+            schema += [{"name": "$timestamp", "type": "uint64"}]
+        if enable_cumulative_data_weight_column:
+            schema += [{"name": "$cumulative_data_weight", "type": "int64"}]
+        attributes = {
+            "dynamic": True,
+            "schema": schema,
+        }
+        attributes.update(kwargs)
+        queue_id = create("table", path, driver=driver, attributes=attributes)
+        if partition_count != 1:
+            sync_reshard_table(path, partition_count, driver=driver)
+        if mount:
+            sync_mount_table(path, driver=driver)
+
+        return schema, queue_id
+
+    @staticmethod
+    def _create_consumer(path, mount=True, without_meta=False, driver=None, multi_consumer=False, hash_expression=None, without_hash_column=False, **kwargs):
+        assert (hash_expression is None and not without_hash_column) or multi_consumer
+        assert hash_expression is None or not without_hash_column
+        if mount and hash_expression is None and not without_hash_column:
+            if multi_consumer:
+                assert not without_meta
+                create("queue_multi_consumer", path, driver=driver, attributes=kwargs)
+                return
+
+            if not without_meta:
+                create("queue_consumer", path, driver=driver, attributes=kwargs)
+                return
+
+        if multi_consumer:
+            schema = init_queue_agent_state.MULTI_CONSUMER_OBJECT_TABLE_SCHEMA
+            if hash_expression is not None:
+                schema = [{**schema[0], "expression": hash_expression}] + schema[1:]
+            elif without_hash_column:
+                schema = schema[1:]
+        elif without_meta:
+            schema = init_queue_agent_state.CONSUMER_OBJECT_TABLE_SCHEMA_WITHOUT_META
+        else:
+            schema = init_queue_agent_state.CONSUMER_OBJECT_TABLE_SCHEMA
+
+        attributes = {
+            "dynamic": True,
+            "schema": schema,
+            "treat_as_queue_consumer": True,
+        }
+        attributes.update(kwargs)
+        create("table", path, attributes=attributes, driver=driver)
+        if mount:
+            sync_mount_table(path, driver=driver)
+
+    def _create_producer(self, producer_path, wait_for_mount=True, **kwargs):
+        create("queue_producer", producer_path, attributes=kwargs)
+        wait_for_tablet_state(producer_path, "mounted")
+
+    @classmethod
+    def _set_clock_cluster_tag(cls):
+        primary_cell_tag = get("//sys/@primary_cell_tag")
+        for cluster_name in cls.get_cluster_names():
+            driver = get_driver(cluster=cluster_name)
+            set(
+                "//sys/tablet_cell_bundles/default/@options/clock_cluster_tag",
+                primary_cell_tag,
+                driver=driver,
+            )
+
+
+class BaseTestQueueApi(QueueObjectHelpers, QueueConsumerRegistrationManagerBase):
+    USE_DYNAMIC_TABLES = True
+    NUM_QUEUE_AGENTS = 0
+    NUM_DISCOVERY_SERVERS = 0
+
+    def setup_method(self, method):
+        super().setup_method(method)
+
+        self._set_clock_cluster_tag()
+        for cluster in self.get_cluster_names():
+            sync_create_cells(1, driver=get_driver(cluster=cluster))
+
+
+class TestQueueAgentBase(QueueObjectHelpers, QueueConsumerRegistrationManagerBase, YTEnvSetup):
     # NB(apachee): Create Queue Agent instances only on primary cluster
     NUM_QUEUE_AGENTS_PRIMARY = 1
     NUM_QUEUE_AGENTS = 0
 
-    NUM_DISCOVERY_SERVERS = 3
+    NUM_DISCOVERY_SERVERS = 1
 
     USE_DYNAMIC_TABLES = True
 
@@ -1236,11 +1339,15 @@ class TestQueueAgentBase(QueueConsumerRegistrationManagerBase, YTEnvSetup):
         create("document", cls.config_path, attributes={"value": cls.BASE_QUEUE_AGENT_DYNAMIC_CONFIG})
 
         # COMPAT(apachee): Temporary hack to ease compatability with old queue exporter implementation for the time being.
+        queue_exporter_implementation = "old" if cls.USE_OLD_QUEUE_EXPORTER_IMPL else "new"
         delta_queue_agent_dynamic_config = update(
             getattr(cls, "DELTA_QUEUE_AGENT_DYNAMIC_CONFIG", dict()),
-            cls._get_queue_exporter_implementation_patch("old" if getattr(cls, "USE_OLD_QUEUE_EXPORTER_IMPL") else "new")
+            cls._get_queue_exporter_implementation_patch(queue_exporter_implementation)
         )
         cls._apply_dynamic_config_patch(delta_queue_agent_dynamic_config)
+        assert get(
+            f"{cls.config_path}/queue_agent/controller/queue_exporter/implementation"
+        ) == queue_exporter_implementation
 
         cls.INSTANCES = cls._wait_for_instances()
         cls._wait_for_elections()
@@ -1266,17 +1373,6 @@ class TestQueueAgentBase(QueueConsumerRegistrationManagerBase, YTEnvSetup):
 
         if self.QUEUE_AGENT_DO_WAIT_FOR_GLOBAL_SYNC_ON_SETUP:
             self._wait_for_global_sync()
-
-    @classmethod
-    def _set_clock_cluster_tag(cls):
-        primary_cell_tag = get("//sys/@primary_cell_tag")
-        for cluster_name in cls.get_cluster_names():
-            driver = get_driver(cluster=cluster_name)
-            set(
-                "//sys/tablet_cell_bundles/default/@options/clock_cluster_tag",
-                primary_cell_tag,
-                driver=driver,
-            )
 
     @classmethod
     def _restore_default_bundle_options(cls, cluster_index):
@@ -1358,44 +1454,6 @@ class TestQueueAgentBase(QueueConsumerRegistrationManagerBase, YTEnvSetup):
     def _drop_tables(self):
         init_queue_agent_state.delete_all_tables(self.client)
 
-    def create_queue_path(self, ctx=""):
-        if ctx:
-            ctx = f"-{ctx}"
-        return f"//tmp/queue{ctx}-{generate_uuid()}"
-
-    def create_producer_path(self, ctx=""):
-        if ctx:
-            ctx = f"-{ctx}"
-        return f"//tmp/producer{ctx}-{generate_uuid()}"
-
-    def create_consumer_path(self, ctx=""):
-        if ctx:
-            ctx = f"-{ctx}"
-        return f"//tmp/consumer{ctx}-{generate_uuid()}"
-
-    @staticmethod
-    def _create_queue(path, partition_count=1, enable_timestamp_column=True,
-                      enable_cumulative_data_weight_column=True, mount=True, max_inline_hunk_size=None, driver=None, **kwargs):
-        schema = [{"name": "data", "type": "string"}]
-        if max_inline_hunk_size is not None:
-            schema[0]["max_inline_hunk_size"] = max_inline_hunk_size
-        if enable_timestamp_column:
-            schema += [{"name": "$timestamp", "type": "uint64"}]
-        if enable_cumulative_data_weight_column:
-            schema += [{"name": "$cumulative_data_weight", "type": "int64"}]
-        attributes = {
-            "dynamic": True,
-            "schema": schema,
-        }
-        attributes.update(kwargs)
-        queue_id = create("table", path, driver=driver, attributes=attributes)
-        if partition_count != 1:
-            sync_reshard_table(path, partition_count, driver=driver)
-        if mount:
-            sync_mount_table(path, driver=driver)
-
-        return schema, queue_id
-
     # NB: This method must be kept in sync with _create_queue.
     @staticmethod
     def _make_create_queue_batch_request(path, partition_count=1, enable_timestamp_column=True,
@@ -1416,41 +1474,6 @@ class TestQueueAgentBase(QueueConsumerRegistrationManagerBase, YTEnvSetup):
         }
         attributes.update(kwargs)
         return make_batch_request("create", type="table", path=path, attributes=attributes)
-
-    @staticmethod
-    def _create_consumer(path, mount=True, without_meta=False, driver=None, multi_consumer=False, hash_expression=None, without_hash_column=False, **kwargs):
-        assert (hash_expression is None and not without_hash_column) or multi_consumer
-        assert hash_expression is None or not without_hash_column
-        if mount and hash_expression is None and not without_hash_column:
-            if multi_consumer:
-                assert not without_meta
-                create("queue_multi_consumer", path, driver=driver, attributes=kwargs)
-                return
-
-            if not without_meta:
-                create("queue_consumer", path, driver=driver, attributes=kwargs)
-                return
-
-        if multi_consumer:
-            schema = init_queue_agent_state.MULTI_CONSUMER_OBJECT_TABLE_SCHEMA
-            if hash_expression is not None:
-                schema = [{**schema[0], "expression": hash_expression}] + schema[1:]
-            elif without_hash_column:
-                schema = schema[1:]
-        elif without_meta:
-            schema = init_queue_agent_state.CONSUMER_OBJECT_TABLE_SCHEMA_WITHOUT_META
-        else:
-            schema = init_queue_agent_state.CONSUMER_OBJECT_TABLE_SCHEMA
-
-        attributes = {
-            "dynamic": True,
-            "schema": schema,
-            "treat_as_queue_consumer": True,
-        }
-        attributes.update(kwargs)
-        create("table", path, attributes=attributes, driver=driver)
-        if mount:
-            sync_mount_table(path, driver=driver)
 
     def _create_registered_consumer(
         self,
@@ -1493,10 +1516,6 @@ class TestQueueAgentBase(QueueConsumerRegistrationManagerBase, YTEnvSetup):
         else:
             for partition_index, offset in partition_index_to_offset.items():
                 advance_consumer(consumer_path, queue_path, partition_index=partition_index, old_offset=None, new_offset=offset, client_side=client_side)
-
-    def _create_producer(self, producer_path, wait_for_mount=True, **kwargs):
-        create("queue_producer", producer_path, attributes=kwargs)
-        wait_for_tablet_state(producer_path, "mounted")
 
     @staticmethod
     def _flush_table(path, first_tablet_index=None, last_tablet_index=None):

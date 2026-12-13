@@ -1697,10 +1697,16 @@ class TestMultipleAgents(TestQueueAgentBase):
         assert mapping == get_mapping()
 
 
-class TestOrchid(TestMultipleAgents):
-    NUM_QUEUE_AGENTS = 2
+class TestOrchid(TestQueueAgentBase):
+    NUM_QUEUE_AGENTS_PRIMARY = 2
 
     ENABLE_MULTIDAEMON = True
+
+    DELTA_QUEUE_AGENT_DYNAMIC_CONFIG = {
+        "cypress_synchronizer": {
+            "policy": "watching",
+        },
+    }
 
     @authors("apachee")
     def test_queue_agent_orchid_for_queues_and_consumers(self):
@@ -4710,15 +4716,6 @@ class TestQueueStaticExport(TestQueueStaticExportBase):
             "queue_agent_queue_controller_static_export_misconfiguration",
             text="Queue exporter configuration requires an \"export_period\" parameter")
 
-    # COMPAT(apachee): Ensure old implementation is actually used.
-    @authors("apachee")
-    def test_use_old_queue_exporter_impl(self):
-        config_value = get("//sys/queue_agents/config/queue_agent/controller/queue_exporter/implementation")
-        is_config_value_old = config_value == "old"
-        use_old_queue_exporter_impl = getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL")
-        print_debug(f"{config_value=}, {is_config_value_old=}, {use_old_queue_exporter_impl=}")
-        assert is_config_value_old == use_old_queue_exporter_impl
-
     @authors("apachee")
     def test_export_table_name_uniqueness_invariant_violated(self):
         if getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL"):
@@ -5734,15 +5731,6 @@ class TestAutomaticTrimmingWithExports(TestQueueStaticExportBase):
 
         self._wait_for_row_count("//tmp/q", 0, 0)
 
-    # COMPAT(apachee): Ensure old implementation is actually used.
-    @authors("apachee")
-    def test_use_old_queue_exporter_impl(self):
-        config_value = get("//sys/queue_agents/config/queue_agent/controller/queue_exporter/implementation")
-        is_config_value_old = config_value == "old"
-        use_old_queue_exporter_impl = getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL")
-        print_debug(f"{config_value=}, {is_config_value_old=}, {use_old_queue_exporter_impl=}")
-        assert is_config_value_old == use_old_queue_exporter_impl
-
 
 # COMPAT(apachee): Same tests, but use old implementation.
 class TestAutomaticTrimmingWithExportsOldImpl(TestAutomaticTrimmingWithExports):
@@ -6362,15 +6350,6 @@ class TestMultiClusterReplicatedTableObjectsTrimWithExports(TestMultiClusterRepl
         self._wait_for_replicated_queue_row_range(replicas, range(3, 6))
 
         wait_for_all_exports(0)
-
-    # COMPAT(apachee): Ensure old implementation is actually used.
-    @authors("apachee")
-    def test_use_old_queue_exporter_impl(self):
-        config_value = get("//sys/queue_agents/config/queue_agent/controller/queue_exporter/implementation")
-        is_config_value_old = config_value == "old"
-        use_old_queue_exporter_impl = getattr(self, "USE_OLD_QUEUE_EXPORTER_IMPL")
-        print_debug(f"{config_value=}, {is_config_value_old=}, {use_old_queue_exporter_impl=}")
-        assert is_config_value_old == use_old_queue_exporter_impl
 
 
 # COMPAT(apachee): Same tests, but use old implementation.

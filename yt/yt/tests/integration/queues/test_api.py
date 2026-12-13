@@ -1,8 +1,9 @@
-from yt_queue_agent_test_base import TestQueueAgentBase, GenericObjectPath
+from yt_queue_agent_test_base import BaseTestQueueApi, GenericObjectPath
 
 from yt_commands import (
     authors,
     create,
+    remove,
     get,
     sync_mount_table,
     insert_rows,
@@ -63,7 +64,29 @@ def validate_consumer_table(consumer_path: str, expected_offsets: dict[str, dict
 ##################################################################
 
 
-class TestQueueApi(TestQueueAgentBase):
+class TestQueueApi(BaseTestQueueApi):
+    STATE_TABLE_SCHEMAS = {
+        "consumer_registrations": init_queue_agent_state.REGISTRATION_TABLE_SCHEMA,
+        "replicated_table_mapping": init_queue_agent_state.REPLICATED_TABLE_MAPPING_TABLE_SCHEMA,
+        "replica_mapping": init_queue_agent_state.REPLICA_MAPPING_TABLE_SCHEMA,
+    }
+
+    def setup_method(self, method):
+        super().setup_method(method)
+
+        for table_name, schema in self.STATE_TABLE_SCHEMAS.items():
+            table_path = f"//sys/queue_agents/{table_name}"
+            create("table", table_path, recursive=True, attributes={
+                "dynamic": True,
+                "schema": schema,
+            })
+            sync_mount_table(table_path)
+
+    def teardown_method(self, method):
+        for table_name in self.STATE_TABLE_SCHEMAS:
+            remove(f"//sys/queue_agents/{table_name}", force=True)
+        super().teardown_method(method)
+
     @pytest.mark.parametrize("partition_to_insert, hash_expression", [
         (0, None),
         (1, None),
