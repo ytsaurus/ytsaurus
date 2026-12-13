@@ -61,7 +61,7 @@ def questions(state, calls):
             if not any(row[a]["decision"] == "manual" for a in ("public", "internal")):
                 continue
             key = claim["commit"]
-            subject = {"claim": claim, "research": row}
+            subject = {"claim": claim, "research": {k: v for k, v in row.items() if k != "research_error"}}
             topic = [key, sorted(claim["hunks"]), claim["id"]]
 
         def check_draft(answer):
@@ -164,7 +164,7 @@ def publish_questions(state, repo=None):
     destinations = targets(state)
     posted = []
     for q in state["proposal"]["questions"]:
-        if not q["pr"] and not destinations[q["key"]] and q["marker"] == marker(["analysis", q["key"]]):
+        if not q["pr"] and not destinations[q["key"]] and not state["batch"].get("repair"):
             continue  # У коммита без PR вопрос останется в отчёте CI.
         if not q["pr"] or q["pr"] != destinations[q["key"]]:
             raise ValueError("Нет связанного PR для вопроса")

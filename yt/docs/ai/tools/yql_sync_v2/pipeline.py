@@ -18,6 +18,7 @@ from . import conflicts
 from .agent import Calls, CODE_PREFIX, DOC_PREFIX, Eliza, Offline, code_file, digest, proof_format, write_json
 from .doc_checks import (
     ReviewFormatError,
+    YQL_STAND,
     check_links,
     changes_to_review,
     check_preservation,
@@ -29,8 +30,10 @@ from .labels import outcome_field
 from .repository import Repository, TARGET, EN, INTERNAL, editable, safe_path
 
 STAGES = ("discover", "analyze", "research", "edit", "verify", "publish")
+SYNC_RULES = "yt/docs/ai/tools/yql_sync_v2/sync_rules.md"
 RULES = (
     "yt/docs/AGENTS.md",
+    SYNC_RULES,
     "yt/docs/ai/artifacts/reference/writing-rules.md",
     "yt/docs/ai/artifacts/reference/target-audience.md",
     "yt/docs/ai/artifacts/reference/glossary.md",
@@ -227,16 +230,46 @@ def analysis_context(repo, base, pages, hunks):
     return {"pages": source, "yt_pages": target}
 
 
-def needs_research(claim, hunks):
-    """Проверяем риск изменения контракта, даже если поведение системы осталось прежним."""
+def separate_stand_links(hunks, claims):
+    """Отделяем адреса от текста. Исходный diff остаётся для независимой проверки."""
+    remaining = []
+    for h in hunks:
+        old, new = ([line[1:] for line in h["diff"].splitlines() if line.startswith(sign)] for sign in ("-", "+"))
+        added = YQL_STAND.findall("\n".join(new))
+        if not added or added == YQL_STAND.findall("\n".join(old)):
+            remaining.append(h)
+            continue
+        claims.append(dict(kind="stand_link", hunks=[h["id"]], claim=f"Изменена ссылка на стенд YQL в {h['path']}."))
+        # Не исключаем из анализа подпись, код примера, условия и другие правки на той же строке.
+        masked = YQL_STAND.sub("YQL_STAND", h["diff"])
+        # Учитываем и положение строк относительно неизменённого текста.
+        before, after = ([s[1:] for s in masked.splitlines() if s.startswith((sign, " "))] for sign in ("-", "+"))
+        if before != after:
+            remaining.append({**h, "diff": masked})
+    return remaining
+
+
+def needs_research(claim, hunks, product_parts=()):
+    """Оцениваем сам факт. Нельзя списать весь фрагмент с условием на редактуру."""
     if claim["kind"] != "editorial":
         return claim["kind"] == "product"
-    changes = [line[1:] for h in hunks for line in h["diff"].splitlines() if line.startswith(("+", "-"))]
-    text = "\n".join(changes)
-    return product_wording(text)
+    if product_wording(claim.get("claim", "")):
+        return True
+    for h in hunks:
+        changes = [line[1:] for line in h["diff"].splitlines() if line.startswith(("+", "-"))]
+        if h.get("id") in product_parts:
+            # В смешанном фрагменте соседнее условие уже исследуется отдельно.
+            quotes = claim.get("quotes") or []
+            if quotes and all(isinstance(q, str) and q.strip() and any(q in s for s in changes) for q in quotes):
+                changes = quotes
+        if product_wording("\n".join(changes)):
+            return True
+    return False
 
 
 def analyze(repo, state, calls):
+    rules = repo.read(state["batch"]["snapshot"], SYNC_RULES)
+
     def one(item):
         item.pop("analysis_error", None)
         claims = []
@@ -263,7 +296,9 @@ def analyze(repo, state, calls):
                         "claim": f"Изменён файл {h['path']}",
                     }
                 )
+        hunks = separate_stand_links(hunks, claims)
         if hunks:
+            pages = {h["path"]: pages[h["path"]] for h in hunks}
             expected = {h["id"] for h in hunks}
 
             def validate(answer):
@@ -278,10 +313,12 @@ def analyze(repo, state, calls):
                         "Некорректный факт",
                     )
                     require(isinstance(row["hunks"], list) and row["hunks"], "Пункт без фрагмента")
+                    require(isinstance(row.get("quotes", []), list), "В quotes нужен список цитат")
                     covered.update(row["hunks"])
                 require(covered == expected, "Неполный охват исходного diff")
 
             payload = {
+                "sync_rules": rules,
                 "pr": item["pr_id"],
                 "title": item["title"],
                 "hunks": hunks,
@@ -307,9 +344,10 @@ def analyze(repo, state, calls):
             else:
                 item["analysis_error"] = reason
                 return []
+            product_parts = {k for r in answer["claims"] if r["kind"] == "product" for k in r["hunks"]}
             for row in answer["claims"]:
                 relevant = [h for h in hunks if h["id"] in row["hunks"]]
-                if needs_research(row, relevant):
+                if needs_research(row, relevant, product_parts):
                     row["kind"] = "product"
                 claims.append(row)
         for n, claim in enumerate(claims):
@@ -366,17 +404,85 @@ def check_evidence(repo, revision, evidence):
 
 def research(repo, state, calls, feedback=None, selected=None):
     snap = state["batch"]["snapshot"]
+    rules = repo.read(snap, SYNC_RULES)
     sources = {h["id"]: h for i in state["batch"]["items"] for h in i["hunks"]}
 
     previous = {r["id"]: r for r in state.get("decisions", [])}
 
+    def make_decision(claim, action, reason):
+        return dict(
+            id=claim["id"], **{a: dict(decision=action, reason=reason, evidence=[]) for a in ("public", "internal")}
+        )
+
+    def reconsider(claim, request, product_parts):
+        hunks = [sources[k] for k in claim["hunks"]]
+        candidate = dict(claim, kind="editorial", quotes=request.get("quotes", []))
+        if needs_research(candidate, hunks, product_parts):
+            return None
+
+        def validate(result):
+            require(
+                result["kind"] in ("editorial", "product")
+                and isinstance(result.get("reason"), str)
+                and result["reason"].strip(),
+                "Обоснуй классификацию правки",
+            )
+
+        result = calls.ask(
+            "reclassify",
+            claim["id"],
+            {
+                "claim": claim,
+                "hunks": hunks,
+                "sync_rules": rules,
+                "request": request["reclassify"],
+            },
+            validate,
+        )
+        if result["kind"] == "editorial":
+            claim.update(kind="editorial", reclassification=result["reason"])
+            return make_decision(claim, "adapt", result["reason"])
+
     def one(group, retry=None):
+        try:
+            return investigate(group, retry)
+        except urllib.error.HTTPError as error:
+            if error.code not in (400, 413):
+                raise
+            problem = f"HTTP {error.code}"
+        except (ValueError, KeyError, TypeError) as error:
+            if not getattr(error, "usage", None):
+                raise
+            problem = str(error)[:350]
+        # После исчерпания исправлений в диалоге повторяем только спорную часть.
+        if len(group) > 1:
+            return [one([c], {"issues": [problem]})[0] for c in group]
+        if not retry and selected is None:
+            return one(group, {"issues": [problem]})
+        row = make_decision(group[0], "manual", "Не удалось подтвердить применимость изменения к YT по коду и тестам.")
+        return [dict(row, research_error=problem)]
+
+    def investigate(group, retry):
         claim = group[0]
         if selected is not None and claim["id"] not in selected:
             return [previous[claim["id"]]]
+        if claim["kind"] == "stand_link":
+            return [make_decision(claim, "skip", "Ссылки на стенд YQL в документацию YT не переносим.")]
         if claim["kind"] == "product" or selected is not None:
 
             def validate_row(answer):
+                if "reclassify" in answer:
+                    require(
+                        selected is None
+                        and not retry
+                        and isinstance(answer["reclassify"], str)
+                        and answer["reclassify"].strip()
+                        and isinstance(answer.get("quotes", []), list)
+                        and "public" not in answer
+                        and "internal" not in answer,
+                        "Нужны решения по коду или manual. Повторный пересмотр классификации недоступен.",
+                    )
+                    return
                 require(
                     "public" in answer and "internal" in answer,
                     "Верни полный результат с двумя ключами public и internal, даже если уточнялась одна аудитория",
@@ -384,10 +490,14 @@ def research(repo, state, calls, feedback=None, selected=None):
                 for audience in ("public", "internal"):
                     r = answer[audience]
                     require(
-                        r["decision"] in ("transfer", "skip", "manual") and bool(r["reason"].strip()), "Нет решения"
+                        r["decision"] in ("transfer", "skip", "manual")
+                        and isinstance(r["reason"], str)
+                        and bool(r["reason"].strip()),
+                        "Нет решения",
                     )
                     if r["decision"] == "manual":
                         r["evidence"] = []
+                    require(isinstance(r["evidence"], list), "Передай evidence списком")
                     for ev in r["evidence"]:
                         check_evidence(repo, snap, ev)
                     if r["decision"] != "manual":
@@ -402,6 +512,7 @@ def research(repo, state, calls, feedback=None, selected=None):
 
             args = {
                 "claims": group,
+                "sync_rules": rules,
                 "hunks": [model_fragment(sources[k]) for k in claim["hunks"]],
                 "code_revision": snap,
                 "code_map": repo.read(snap, RULES[-1]),
@@ -425,18 +536,19 @@ def research(repo, state, calls, feedback=None, selected=None):
                 args["feedback"] = retry
             for attempt in range(1 if selected is not None else (2 if retry else 3)):
                 answer = calls.ask("research_group" if grouped else "research", claim["id"], args, validate)
-                if grouped:
-                    rows = {r["id"]: r for r in answer["items"]}
-                    unresolved = {
-                        key
-                        for key, row in rows.items()
-                        if any(row[a]["decision"] == "manual" for a in ("public", "internal"))
-                    }
-                    if unresolved and selected is None:
-                        # Повторно исследуем спорные факты, сохраняя проверенные решения.
-                        for c in group:
-                            if c["id"] in unresolved:
-                                rows[c["id"]] = one([c], rows[c["id"]])[0]
+                if grouped or "reclassify" in answer:
+                    rows = {r["id"]: r for r in answer["items"]} if grouped else {claim["id"]: answer}
+                    product_parts = {k for c in group if "reclassify" not in rows[c["id"]] for k in c["hunks"]}
+                    for c in group:
+                        row = rows[c["id"]]
+                        if "reclassify" in row:
+                            revised = reconsider(c, row, product_parts)
+                            rows[c["id"]] = (
+                                revised
+                                or one([c], {"issues": ["Пересмотр не подтвердил редактуру. Проверь по коду."]})[0]
+                            )
+                        elif any(row[a]["decision"] == "manual" for a in ("public", "internal")):
+                            rows[c["id"]] = one([c], row)[0]
                     return [rows[c["id"]] for c in group]
                 if all(answer[a]["decision"] != "manual" for a in ("public", "internal")):
                     break
@@ -454,7 +566,7 @@ def research(repo, state, calls, feedback=None, selected=None):
                 "unsupported": ("manual", "Нужно проверить изменение файла вне текстовой документации"),
                 "editorial": ("adapt", "Редакционное изменение, проверить наличие соответствующего текста YT"),
             }[claim["kind"]]
-            answer = {a: {"decision": decision, "reason": reason, "evidence": []} for a in ("public", "internal")}
+            return [make_decision(claim, decision, reason)]
         return [{**answer, "id": claim["id"]}]
 
     groups = {}

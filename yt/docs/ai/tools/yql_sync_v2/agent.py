@@ -24,6 +24,11 @@ RESEARCH = """Исследуй каждое продуктовое утверж�
 Если найдено только определение функции, а доступность неясна, продолжи поиск или укажи manual.
 Не выполняй запросов к сервисам. Пустая выдача не доказывает неприменимость.
 Если есть feedback, проверь замечания и исследуй пробелы. Ответы людей — контекст, факты перепроверь."""
+RECLASSIFY = """
+Следуй sync_rules. Если утверждение касается только редакторской правки, можно вместо решений
+для двух аудиторий вернуть {"reclassify":"почему изменился только текст","quotes":["цитата из изменённой строки"]}.
+В группе сохрани id пункта. Независимый агент проверит эту оценку. Если изменились поведение, условие,
+способ использования или результат примера, исследуй их по коду. Отсутствие доказательств не означает редактуру."""
 WRITING = """Пиши для пользователя по выданным правилам и глоссарию. Объясни задачу, действие, результат,
 укажи существенные условия. Для новой возможности или изменённого поведения добавь или обнови
 минимальный рабочий пример и поясни ожидаемый результат, если подходящего примера ещё нет.
@@ -77,7 +82,9 @@ preimport_yt), matches_in_preimport_yt показывает совпадающи
 product_change, отклони неподтверждённое изменение. Верни {"verdict":"accept|reject","reason":"...","local_review":[]}.""",
     "analyze": """Разбери смысл исходного изменения YQL, включая замены и удаления, и выдели затронутые
 особенности YT. Разделяй независимые факты в одной строке. Покрой все id из hunks. Особенности YT запиши в local_context исходного факта, не создавай для них отдельный claim.
-В hunks дан полный diff. В pages и yt_pages могут быть только заголовки и выдержки с номерами строк.
+Следуй sync_rules. Адреса с пометкой YQL_STAND уже исключены по этим правилам. Не создавай для них
+отдельного утверждения. Разбери остальные изменения в тех же строках, включая инструкции и примеры.
+В pages и yt_pages могут быть только заголовки и выдержки с номерами строк.
 Если есть replies, используй ответы людей как подсказки для поиска. Перепроверь их по исходным материалам.
 Если не хватает контекста, дочитай условия, примеры и связанные разделы через find и read.
 Для исходного файла YQL передай в tool поле version со значением source_before или source_after
@@ -86,8 +93,14 @@ product_change, отклони неподтверждённое изменени
 Изменение любого продуктового утверждения, включая исправление ранее неверного описания,
 снятие требования или изменение примера с другим результатом — product, даже если код не менялся.
 Разбери только документацию. Код исследует следующий агент. Правка языка, ссылки или иллюстративных
-данных без изменения поведения — editorial.""",
+данных без изменения поведения — editorial. Для editorial добавь quotes со списком точных цитат
+из изменённых строк, относящихся только к этому пункту. Выдели соседние продуктовые условия отдельно.""",
+    "reclassify": """Независимо проверь по diff и sync_rules, относится ли спорный пункт только к редактуре.
+Проверь старое и новое содержание, не полагайся на вывод предыдущего агента. Изменение требований,
+доступности, способа применения или результата примера требует исследования по коду.
+Верни {"kind":"editorial|product","reason":"обоснование"}. При сомнении выбери product.""",
     "research_group": RESEARCH
+    + RECLASSIFY
     + """
 Исследуй общую реализацию для группы утверждений из одного фрагмента за один проход.
 Верни {"items":[{"id":"id утверждения","public":{"decision":"transfer|skip|manual","reason":"...","evidence":[]},
@@ -95,6 +108,7 @@ product_change, отклони неподтверждённое изменени
 Для каждого id и каждой аудитории обоснуй решение. Доказательства можно использовать повторно.
 Если сомнение касается одного утверждения, пометь manual только его.""",
     "research": RESEARCH
+    + RECLASSIFY
     + """
 Даже при повторе верни полный объект для обеих аудиторий
 {"public":{"decision":"transfer|skip|manual","reason":"...","evidence":[]},
@@ -297,6 +311,13 @@ def map_claim_ids(data, mapping):
     return result
 
 
+DOC_HINT = (
+    "Документация помогает понять правку, но не подтверждает поведение продукта. "
+    "Найди реализацию или тест через find/read и укажи выданный read_id и номер строки. "
+    "Если изменился только текст или ссылка, на этапе исследования запроси пересмотр через reclassify с объяснением."
+)
+
+
 def materialize_references(value, reads):
     """Раскрываем ссылки только на строки, реально показанные в текущем диалоге."""
     if isinstance(value, list):
@@ -306,14 +327,23 @@ def materialize_references(value, reads):
         for k, v in value.items():
             if k == "evidence" and isinstance(v, list):
                 for ev in v:
-                    if not isinstance(ev, dict) or "read_id" not in ev:
-                        continue
                     if value.get("decision") == "manual" or value.get("status") == "manual":
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if str(ev.get("path", "")).startswith(DOC_PREFIX):
+                        raise ValueError(DOC_HINT)
+                    if "read_id" not in ev:
                         continue
                     key = (ev["read_id"], ev["line"])
                     # При повторном чтении метка может быть перепутана. Восстанавливаем её
                     # только по точному совпадению строки и номера среди прочитанных файлов.
-                    literal = (ev.get("quote") or "").strip()
+                    literal = ev.get("quote") or ""
+                    if not isinstance(literal, str):
+                        raise ValueError(
+                            "Для доказательства укажи read_id и номер строки. Цитату подставит исполнитель."
+                        )
+                    literal = literal.strip()
                     if len(literal) >= 16 and (key not in reads or reads[key][1].strip() != literal):
                         candidates = [
                             k
@@ -324,8 +354,15 @@ def materialize_references(value, reads):
                             key = candidates[0]
                     if key not in reads:
                         nearby = sorted(n for label, n in reads if label == key[0])
+                        if not nearby:
+                            labels = sorted({label for label, _ in reads})
+                            raise ValueError(
+                                f"Для {key[0]} нет прочитанных строк кода. Доступные read_id кода и тестов: "
+                                f"{', '.join(labels) or 'пока нет'}. {DOC_HINT}"
+                            )
                         raise ValueError(
-                            f"Строка не прочитана: {key}. Показанные номера для этой метки: {nearby[:80]}"
+                            f"Для {key[0]} ты не видел строку {key[1]}. Прочитай нужный участок через read "
+                            f"или выбери подтверждение из уже прочитанных строк: {nearby[:80]}."
                         )
                     path, quote, parent = reads[key]
                     if ev.get("path") and ev["path"] != path:
@@ -344,6 +381,9 @@ def materialize_references(value, reads):
 
 def register_read(reads, key, query, result):
     path = query.get("path", "")
+    if path.startswith(DOC_PREFIX) and query["op"] in ("read", "find") and "error" not in result:
+        result["context_only"] = DOC_HINT
+        return
     parent = None if path.startswith(CODE_PREFIX) else query.get("included_by")
     if (not path.startswith(CODE_PREFIX) and not parent) or "/docs" in path or "error" in result:
         return

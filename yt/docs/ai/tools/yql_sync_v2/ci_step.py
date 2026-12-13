@@ -213,6 +213,16 @@ def main():
         ]
         if failures:
             event["analysis_errors"] = failures
+        state = result["state"]
+        research_errors = []
+        for part in (state, state["batch"].get("deferred", {})):
+            for claim, row in zip(part.get("claims", []), part.get("decisions", [])):
+                if row.get("research_error"):
+                    research_errors.append(
+                        {"pr": claim["pr_id"], "claim": claim["id"], "reason": row["research_error"]}
+                    )
+        if research_errors:
+            event["research_errors"] = research_errors
         if stage == "publish":
             prop = result["state"]["proposal"]
             (dest / "proposal.diff").write_text(prop["patch"])
@@ -252,6 +262,12 @@ def main():
                     pr = failure["pr"]
                     link = f"[PR {pr}](https://a.yandex-team.ru/review/{pr})" if pr else failure["commit"]
                     preview += f"- {link} — {failure['reason']}\n"
+            if research_errors:
+                preview += "\n\n## Не удалось подтвердить факты по коду\n\n"
+                for failure in research_errors:
+                    pr = failure["pr"]
+                    link = f"[PR {pr}](https://a.yandex-team.ru/review/{pr})" if pr else failure["claim"]
+                    preview += f"- {link} — проверка доказательств не прошла. Подробности в `research_errors` в `status.json`.\n"
             if prop.get("questions") and prop["status"] == "ready":
                 preview += "\n## Вопросы по следующему интервалу\n" + "\n\n".join(q["text"] for q in prop["questions"])
             if prop["patch"]:

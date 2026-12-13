@@ -6,6 +6,11 @@ from urllib.parse import unquote, urlsplit
 
 from .repository import safe_path
 
+# Сравниваем сами адреса, чтобы заметить и замену одной операции на другую.
+YQL_STAND = re.compile(
+    r"""(?i)(?<![\w.-])(?:https?:)?//yql\.yandex-team\.ru(?::\d+)?(?![\w.-])(?:[/?#][^\s<>"'()]*[^\s<>"'().,;])?"""
+)
+
 
 def prose(text):
     return re.sub(r"(?ms)^\s*(`{3,}|~{3,})[^\n]*\n.*?^\s*\1\s*$", "", text or "")
@@ -200,6 +205,8 @@ def check_markup(files):
     for f in files:
         path = f["path"]
         old, new = f["before"] or "", f["after"] or ""
+        if Counter(YQL_STAND.findall(new)) - Counter(YQL_STAND.findall(old)):
+            raise ValueError(f"В {path} добавлена ссылка на стенд YQL. Приведи пример прямо в статье.")
         if not path.startswith(INTERNAL + "/"):
             addresses = re.compile(r"(?i)\b(?:[\w-]+\.)*yandex-team\.ru\b")
             if Counter(addresses.findall(new)) - Counter(addresses.findall(old)):

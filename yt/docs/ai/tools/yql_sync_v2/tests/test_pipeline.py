@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from yt.docs.ai.tools.yql_sync_v2 import discussion
 from yt.docs.ai.tools.yql_sync_v2.agent import Eliza, encoded, read_tool
 from yt.docs.ai.tools.yql_sync_v2.discover import CHECKPOINT, SOURCE
-from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES, analyze, model_sources, pr_description, run_stage
+from yt.docs.ai.tools.yql_sync_v2.pipeline import STAGES, SYNC_RULES, analyze, model_sources, pr_description, run_stage
 from yt.docs.ai.tools.yql_sync_v2.repository import Repository
 
 from yt.docs.ai.tools.yql_sync_v2.example import (
@@ -157,7 +157,8 @@ class FlowTest(unittest.TestCase):
         ), patch.object(self.repo, "read", wraps=self.repo.read) as reads:
             self.run_to("analyze", state, "analyze")
             self.assertEqual(
-                [c.args for c in reads.call_args_list], [(PARENT, SOURCE_PAGE), (CHANGE, SOURCE_PAGE), (SNAP, PAGE)]
+                [c.args for c in reads.call_args_list],
+                [(SNAP, SYNC_RULES), (PARENT, SOURCE_PAGE), (CHANGE, SOURCE_PAGE), (SNAP, PAGE)],
             )
         for path, version in ((PAGE, "source_before"), ("yql/module/a.cpp", "source_after"), (SOURCE_PAGE, BASE)):
             with self.assertRaises(ValueError):
@@ -210,6 +211,95 @@ class FlowTest(unittest.TestCase):
         with self.assertRaises(HTTPError):
             self.run_to()
         self.assertEqual(len(self.agent.requests), 1)
+
+    def test_stand_link_change_alone_needs_no_code_proof(self):
+        state = self.run_to("discover")
+        hunk = state["batch"]["items"][0]["hunks"][0]
+        url = "https://yql.yandex-team.ru/Operations/"
+        hunk["diff"] = f"-Можно открыть [пример]({url}old).\n+Можно открыть [пример]({url}new).\n"
+        result = self.run_to(state=state, first="analyze")
+        self.assertEqual(self.agent.calls, ["verify"])
+        self.assertEqual(result["claims"][0]["kind"], "stand_link")
+        self.assertEqual(result["draft"]["files"], [])
+        self.assertIn("Ссылки на стенд YQL", result["proposal"]["report"])
+        self.assertEqual(result["proposal"]["status"], "ready")
+
+    def test_same_line_keeps_instruction_and_skips_stand_url(self):
+        state = self.run_to("discover")
+        hunk = state["batch"]["items"][0]["hunks"][0]
+        url = "https://yql.yandex-team.ru/Operations/"
+        hunk["diff"] = f"-Нужно выбрать хост. [Пример]({url}old)\n+Можно указать хост. [Пример]({url}new)\n"
+        result = self.run_to("research", state, "analyze")
+        self.assertEqual(self.agent.calls, ["analyze", "research"])
+        self.assertEqual([r["kind"] for r in result["claims"]], ["stand_link", "product"])
+        self.assertEqual([r["public"]["decision"] for r in result["decisions"]], ["skip", "transfer"])
+        self.assertIn(url + "new", hunk["diff"])
+
+    def test_rules_reach_every_agent(self):
+        seen = {}
+        backend = self.agent
+
+        def capture(stage, key, payload, identity):
+            seen[stage] = payload.get("sync_rules", payload.get("rules", {}).get(SYNC_RULES))
+            return backend(stage, key, payload, identity)
+
+        capture.model = backend.model
+        self.agent = capture
+        self.repo.data[SYNC_RULES] = "Правило с закреплённой ревизии"
+        self.run_to()
+        self.assertEqual(seen, dict.fromkeys(("analyze", "research", "edit", "verify"), self.repo.data[SYNC_RULES]))
+
+    def test_failed_proof_keeps_verified_prefix(self):
+        for n in (4, 5):
+            self.repo.rows.append(
+                dict(self.repo.rows[0], commit=str(n) * 40, revision=n, attributes={"pr.id": str(39 + n)})
+            )
+        backend = self.agent
+        failures = []
+
+        def fail_second(stage, key, payload, identity):
+            if stage == "research" and key.startswith("4" * 40):
+                failures.append(key)
+                error = ValueError("Нет подтверждения из кода")
+                error.usage = [{"total_tokens": 25}]
+                raise error
+            return backend(stage, key, payload, identity)
+
+        fail_second.model = backend.model
+        self.agent = fail_second
+        result = self.run_to()
+        self.assertEqual(len(failures), 2)
+        self.assertEqual(result["proposal"]["status"], "ready")
+        self.assertEqual(result["proposal"]["files"][-1]["after"], CHANGE + ";" + SOURCE + "\n")
+        self.assertEqual([q["pr"] for q in result["proposal"]["questions"]], ["43"])
+        self.assertIn("verify", backend.calls)
+        tail = result["batch"]["deferred"]
+        self.assertEqual([i["pr_id"] for i in tail["items"]], ["43", "44"])
+        self.assertIn("research_error", tail["decisions"][0])
+        self.assertEqual(tail["decisions"][1]["public"]["decision"], "transfer")
+
+    def test_only_confirmed_editorial_change_can_leave_research(self):
+        state = self.run_to("analyze")
+        backend = self.agent
+
+        def request_review(stage, key, payload, identity):
+            if stage == "research" and "feedback" not in payload:
+                return {"reclassify": "Исправлена опечатка", "quotes": ["цвет"]}, []
+            if stage == "reclassify":
+                return {"kind": "editorial", "reason": "Изменено написание слова"}, []
+            return backend(stage, key, payload, identity)
+
+        request_review.model = backend.model
+        self.agent = request_review
+        hunk = state["batch"]["items"][0]["hunks"][0]
+        hunk["diff"] = "-цввет\n+цвет"
+        fixed = self.run_to("research", copy.deepcopy(state), "research")
+        self.assertEqual(fixed["decisions"][0]["public"]["decision"], "adapt")
+        self.assertEqual(fixed["claims"][0]["kind"], "editorial")
+        hunk["diff"] = "-Нужно выбрать цвет, допустим только красный.\n+Выберите цвет."
+        guarded = self.run_to("research", state, "research")
+        self.assertEqual(guarded["decisions"][0]["public"]["decision"], "transfer")
+        self.assertTrue(guarded["decisions"][0]["public"]["evidence"])
 
     def test_incomplete_diff_coverage(self):
         self.agent.bad = "coverage"

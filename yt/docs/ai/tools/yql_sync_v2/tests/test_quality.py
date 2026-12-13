@@ -19,6 +19,45 @@ from yt.docs.ai.tools.yql_sync_v2.repository import editable
 
 
 class QualityTest(unittest.TestCase):
+    def test_stand_urls_cannot_be_added_or_replaced_in_any_audience(self):
+        from yt.docs.ai.tools.yql_sync_v2.repository import INTERNAL
+
+        old = "[Пример](https://yql.yandex-team.ru/Operations/old)"
+        for path in (PAGE, EN_PAGE, INTERNAL + "/x.md", INTERNAL + "/toc.yaml"):
+            for before, after in (
+                ("", old),
+                (old, old.replace("/old", "/new")),
+                ("", "href: //YQL.yandex-team.ru/Operations/demo"),
+            ):
+                with self.subTest(path=path, after=after), self.assertRaisesRegex(ValueError, "стенд YQL"):
+                    check_markup([dict(path=path, before=before, after=after)])
+        check_markup([dict(path=PAGE, before=old, after=old + "\n\nСуществующий пример.")])
+        check_markup([dict(path=PAGE, before=old, after="Пример в статье.")])
+
+    def test_document_read_explains_why_code_is_needed(self):
+        from yt.docs.ai.tools.yql_sync_v2.agent import register_read, materialize_references
+
+        reads = {}
+        observation = dict(text="10: Инструкция")
+        register_read(reads, "r4", dict(op="read", path="yql/docs_yfm/main/ru/file.md"), observation)
+        self.assertIn("не подтверждает", observation["context_only"])
+        self.assertNotIn("read_id", observation)
+        register_read(reads, "r3", dict(op="read", path="yql/cli/cli_config.py"), dict(text="111: add_argument()"))
+        with self.assertRaisesRegex(ValueError, "r3.*Документация.*reclassify"):
+            materialize_references(dict(evidence=[dict(read_id="r4", line=10)]), reads)
+        with self.assertRaisesRegex(ValueError, "111"):
+            materialize_references(dict(evidence=[dict(read_id="r3", line=10)]), reads)
+
+    def test_editorial_claim_uses_its_own_excerpt_only_with_product_coverage(self):
+        from yt.docs.ai.tools.yql_sync_v2.pipeline import needs_research
+
+        hunk = dict(id="h", diff="-Только для A. [Справка](a.md)\n+Для A и B. [Справка](b.md)")
+        row = dict(kind="editorial", claim="Исправлен адрес справки", quotes=["[Справка](b.md)"])
+        self.assertFalse(needs_research(row, [hunk], {"h"}))
+        self.assertTrue(needs_research(row, [hunk]))
+        self.assertTrue(needs_research(dict(row, quotes=["не из diff"]), [hunk], {"h"}))
+        self.assertTrue(needs_research(dict(row, quotes=["Только для A"]), [hunk], {"h"}))
+
     def test_pinned_declarations_and_test_results(self):
         from yt.docs.ai.tools.yql_sync_v2.agent import read_tool
         from yt.docs.ai.tools.yql_sync_v2.pipeline import check_evidence
