@@ -2586,8 +2586,7 @@ class TestCypress(YTEnvSetup):
 
         def wait_for_counter_to_change():
             wait(lambda: gauge.get() > 0, ignore_exceptions=True)
-        checker = self.spawn_additional_thread(name="wait for profiling counter to change",
-                                               target=wait_for_counter_to_change)
+        checker = self.submit_additional_task(wait_for_counter_to_change)
 
         # Both tables should exceed it's expiration time by now, and only 1 table processed at a time,
         # the other one should be lagging behind.
@@ -2595,7 +2594,7 @@ class TestCypress(YTEnvSetup):
         assert exists("//tmp/table")
         assert exists("//tmp/other_table")
 
-        checker.join()
+        checker.result()
 
     @authors("babenko")
     def test_copy_preserve_expiration_time(self):
