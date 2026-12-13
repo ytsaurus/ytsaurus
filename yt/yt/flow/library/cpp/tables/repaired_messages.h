@@ -23,9 +23,13 @@ public:
         TComputationStreamSpecStoragePtr streamSpecs,
         THashSet<TStreamId> inputStreamIds);
 
-    //! Reads at most one repair for |streamId| from the beginning of the partition's range.
+    //! Reads a batch of repairs for |streamId| from the beginning of the partition's range.
+    //! The last message may exceed |byteLimit|. A nonempty batch contains at least one message.
     //! Returned system and alignment timestamps are temporary and must be replaced before processing.
-    TFuture<std::vector<TInputMessageConstPtr>> Read(TStreamId streamId);
+    TFuture<std::vector<TInputMessageConstPtr>> Read(
+        TStreamId streamId,
+        i64 rowLimit,
+        i64 byteLimit);
 
     //! Completes repairs and repeated captures in the caller's epoch transaction.
     void Confirm(
@@ -44,9 +48,9 @@ private:
     const THashSet<TStreamId> InputStreamIds_;
     const NYPath::TYPath TablePath_;
 
-    TReadQuery BuildReadQuery(const TStreamId& streamId) const;
+    TReadQuery BuildReadQuery(const TStreamId& streamId, i64 rowLimit) const;
 
-    std::vector<TInputMessageConstPtr> DecodeMessages(const NApi::IUnversionedRowsetPtr& rows) const;
+    std::vector<TInputMessageConstPtr> DecodeMessages(const NApi::IUnversionedRowsetPtr& rows, i64 byteLimit) const;
 
     TConfirmation PrepareConfirmation(
         const std::vector<TInputMessageConstPtr>& messages,

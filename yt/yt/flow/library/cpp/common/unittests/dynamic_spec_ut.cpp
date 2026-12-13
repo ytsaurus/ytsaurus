@@ -12,6 +12,8 @@
 #include <yt/yt/core/ytree/fluent.h>
 #include <yt/yt/core/ytree/ypath_client.h>
 
+#include <util/generic/size_literals.h>
+
 namespace NYT::NFlow {
 namespace {
 
@@ -128,6 +130,40 @@ TEST_F(TDynamicSpecPatchTest, RepairedMessagesPollPeriodIsGlobalAndValidated)
         Set("/failure_handler/repaired_messages_poll_period", "\"0s\""),
         "repaired_messages_poll_period");
     EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesPollPeriod, TDuration::Seconds(5));
+}
+
+TEST_F(TDynamicSpecPatchTest, RepairedMessagesReadLimitIsGlobalAndValidated)
+{
+    SetBase("{}");
+    EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesMaxRowsPerRead, 1);
+    for (auto limit : {100, 2}) {
+        Set("/failure_handler/repaired_messages_max_rows_per_read", ToString(limit));
+        EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesMaxRowsPerRead, limit);
+        auto restored = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(State_->GetValue()));
+        EXPECT_EQ(restored->FailureHandler->RepairedMessagesMaxRowsPerRead, limit);
+    }
+    for (auto invalid : {"0", "-1"}) {
+        EXPECT_THROW_WITH_SUBSTRING(
+            Set("/failure_handler/repaired_messages_max_rows_per_read", invalid),
+            "repaired_messages_max_rows_per_read");
+        EXPECT_EQ(State_->GetValue()->FailureHandler->RepairedMessagesMaxRowsPerRead, 2);
+    }
+}
+
+TEST_F(TDynamicSpecPatchTest, ComputationBatchLimitsAreIndependent)
+{
+    SetBase("{computations={first={};second={};};}");
+    for (auto limit : {100, 2}) {
+        Set("/computations/first/max_rows_per_batch", ToString(limit));
+        Set("/computations/first/max_bytes_per_batch", ToString(limit * 1024));
+        auto restored = ConvertTo<TDynamicPipelineSpecPtr>(ConvertToYsonString(State_->GetValue()));
+        const auto& first = restored->Computations.at(TComputationId("first"));
+        const auto& second = restored->Computations.at(TComputationId("second"));
+        EXPECT_EQ(first->MaxRowsPerBatch, limit);
+        EXPECT_EQ(first->MaxBytesPerBatch, limit * 1024);
+        EXPECT_EQ(second->MaxRowsPerBatch, 1'000);
+        EXPECT_EQ(second->MaxBytesPerBatch, 10_MB);
+    }
 }
 
 TEST_F(TDynamicSpecPatchTest, EqualBaseValueIsPinnedAcrossRelease)

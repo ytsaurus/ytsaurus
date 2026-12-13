@@ -95,6 +95,24 @@ On a repeated failure, the same `failed_messages` row is updated with the new pa
 
 For a row with the `Failed` status, call `repair-failed-message` again with a new payload or reject it with `discard-failed-message`. Repeating a repair command after an unsuccessful replay is treated as a new request. While the row remains `Queued`, repeating an identical command does not create another attempt.
 
+### Replay batch size {#replay-batch-size}
+
+By default, each job reads one repaired message per cycle. To increase this number for the pipeline, set `failure_handler.repaired_messages_max_rows_per_read`. The value must be positive. For example:
+
+```yson
+{
+    failure_handler = {
+        repaired_messages_max_rows_per_read = 100;
+        repaired_messages_poll_period = "60s";
+    };
+}
+```
+
+The effective row limit is the smaller of `failure_handler.repaired_messages_max_rows_per_read` and the target computation's `max_rows_per_batch`. The byte limit comes from that computation's `max_bytes_per_batch`. For example, a global repair limit of 100 and a computation row limit of 20 allow at most 20 repairs in one batch. Raising only the repair setting does not change ordinary input or timer batching.
+
+The global `failure_handler.repaired_messages_poll_period` controls the pause after a cycle that accepted no messages from eligible inputs. A nonempty cycle does not incur this pause.
+
+
 ## Metrics
 
 The `yt.flow.worker.computation.tables.captured_rows` counter tracks messages accepted for capture into `failed_messages` after removing duplicates within the batch. It increments when preparing the write, before the epoch commits. Transaction retries do not increment it again.

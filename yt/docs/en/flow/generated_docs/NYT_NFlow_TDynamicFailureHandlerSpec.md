@@ -10,5 +10,8 @@ Pipeline-wide dynamic settings for failure handling.
 || `repaired_messages_poll_period` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `1m`
 Minimum delay between repaired_messages polls after an empty read. Must be positive. No delay is applied while messages remain to be replayed. Changes take effect without restarting jobs; the actual interval also depends on epoch duration and table reads. ||
+|| `repaired_messages_max_rows_per_read` | **Type**: `long`
+**Default value**: `1`
+Maximum number of repaired messages requested by each job per read cycle, across all its inputs. Must be positive; defaults to 1. The effective row limit is also capped by the computation's max_rows_per_batch, and its max_bytes_per_batch limits the batch size in bytes. Changes apply to subsequent reads without restarting jobs. ||
 |#
 

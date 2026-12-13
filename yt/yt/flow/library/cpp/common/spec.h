@@ -1677,6 +1677,7 @@ struct TDynamicFailureHandlerSpec
     : public NYTree::TYsonStruct
 {
     TDuration RepairedMessagesPollPeriod;
+    i64 RepairedMessagesMaxRowsPerRead;
 
     REGISTER_YSON_STRUCT(TDynamicFailureHandlerSpec);
 

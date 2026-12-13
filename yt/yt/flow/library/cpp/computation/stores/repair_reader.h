@@ -23,7 +23,9 @@ public:
     //! Returns a null future if no read is started.
     TFuture<std::vector<TInputMessageConstPtr>> GetNextBatch(
         const THashSet<TStreamId>& allowedStreams,
-        TDuration pollPeriod);
+        TDuration pollPeriod,
+        i64 rowLimit,
+        i64 byteLimit);
 
 private:
     const NTables::TRepairedMessagesStorePtr Store_;

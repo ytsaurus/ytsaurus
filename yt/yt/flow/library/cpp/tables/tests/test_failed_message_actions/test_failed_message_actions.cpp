@@ -261,7 +261,7 @@ TEST_W(TFailedMessageActionsTest, RepairReaderUsesCapturedSchemaAndEventTimestam
     Argument_.EventTimestamp = 99;
     QueueRepair();
     const auto readStartedAt = TSystemTimestamp(TInstant::Now().Seconds());
-    auto messages = WaitFor(CreateRepairedMessagesStore()->Read(TStreamId("input")))
+    auto messages = WaitFor(CreateRepairedMessagesStore()->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(messages.size(), 1u);
     EXPECT_EQ(messages[0]->StreamId, *Argument_.StreamId);
@@ -278,25 +278,25 @@ TEST_W(TFailedMessageActionsTest, RepairReaderUsesCapturedSchemaAndEventTimestam
 TEST_W(TFailedMessageActionsTest, RepairReaderSeesNewCommitAfterEmptyReadAndRestart)
 {
     auto reader = CreateRepairedMessagesStore();
-    EXPECT_TRUE(WaitFor(reader->Read(*Argument_.StreamId))
+    EXPECT_TRUE(WaitFor(reader->Read(*Argument_.StreamId, 1, 10_MB))
             .ValueOrThrow()
             .empty());
 
     auto transaction = Begin();
     EXPECT_EQ(Apply(transaction), "Queued");
-    EXPECT_TRUE(WaitFor(reader->Read(*Argument_.StreamId))
+    EXPECT_TRUE(WaitFor(reader->Read(*Argument_.StreamId, 1, 10_MB))
             .ValueOrThrow()
             .empty());
     WaitFor(transaction->Commit())
         .ThrowOnError();
 
-    auto batch = WaitFor(reader->Read(*Argument_.StreamId))
+    auto batch = WaitFor(reader->Read(*Argument_.StreamId, 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(batch.size(), 1u);
     EXPECT_EQ(batch.front()->MessageId, Argument_.MessageId);
 
     reader = CreateRepairedMessagesStore();
-    batch = WaitFor(reader->Read(*Argument_.StreamId))
+    batch = WaitFor(reader->Read(*Argument_.StreamId, 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(batch.size(), 1u);
     EXPECT_EQ(batch.front()->MessageId, Argument_.MessageId);
@@ -309,7 +309,7 @@ TEST_W(TFailedMessageActionsTest, RepairReaderChecksHalfOpenRangeAndRestartsAtIt
     partition->LowerKey = MakeKey(ui64(7));
     partition->UpperKey = MakeKey(ui64(8));
     auto reader = CreateRepairedMessagesStore(partition);
-    ASSERT_EQ(WaitFor(reader->Read(TStreamId("input")))
+    ASSERT_EQ(WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
             .ValueOrThrow()
             .size(),
         1u);
@@ -318,27 +318,91 @@ TEST_W(TFailedMessageActionsTest, RepairReaderChecksHalfOpenRangeAndRestartsAtIt
     Argument_.MessageId = TMessageId("earlier");
     QueueRepair();
     // A prior read must not hide a repair inserted before its last returned key.
-    auto messages = WaitFor(reader->Read(TStreamId("input")))
+    auto messages = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(messages.size(), 1u);
     EXPECT_EQ(messages[0]->MessageId, Argument_.MessageId);
     CompleteRepairs(reader, messages);
-    auto remaining = WaitFor(reader->Read(TStreamId("input")))
+    auto remaining = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(remaining.size(), 1u);
     EXPECT_EQ(remaining[0]->MessageId, originalId);
     auto neighbour = New<TPartition>();
     neighbour->LowerKey = MakeKey(ui64(6));
     neighbour->UpperKey = MakeKey(ui64(7));
-    EXPECT_TRUE(WaitFor(CreateRepairedMessagesStore(neighbour)->Read(TStreamId("input")))
+    EXPECT_TRUE(WaitFor(CreateRepairedMessagesStore(neighbour)->Read(TStreamId("input"), 1, 10_MB))
             .ValueOrThrow()
             .empty());
     neighbour = New<TPartition>();
     neighbour->LowerKey = MakeKey(ui64(8));
     neighbour->UpperKey = MaxKey();
-    EXPECT_TRUE(WaitFor(CreateRepairedMessagesStore(neighbour)->Read(TStreamId("input")))
+    EXPECT_TRUE(WaitFor(CreateRepairedMessagesStore(neighbour)->Read(TStreamId("input"), 1, 10_MB))
             .ValueOrThrow()
             .empty());
+}
+
+TEST_W(TFailedMessageActionsTest, RepairReaderReadsAcrossKeysAndBinaryIds)
+{
+    std::vector<std::pair<TKey, TMessageId>> expected;
+    for (ui64 key : {5, 6, 7}) {
+        for (int suffix = 0; suffix < 3; ++suffix) {
+            auto messageId = TMessageId(std::string("id\0", 3) + static_cast<char>(suffix));
+            CloneFailure(TStreamId("input"), MakeKey(key), messageId, /*resetAction*/ true);
+            Argument_.Key = MakeKey(key);
+            Argument_.MessageId = messageId;
+            // clang-format off
+            Argument_.Payload = BuildYsonStringFluently()
+                .BeginMap()
+                    .Item("key").Value(key)
+                    .Item("value").Value("fixed")
+                .EndMap();
+            // clang-format on
+            QueueRepair();
+            expected.emplace_back(*Argument_.Key, messageId);
+        }
+    }
+    auto partition = New<TPartition>();
+    partition->LowerKey = MakeKey(ui64(5));
+    partition->UpperKey = MakeKey(ui64(8));
+    auto store = CreateRepairedMessagesStore(partition);
+    auto messages = WaitFor(store->Read(TStreamId("input"), 20, 10_MB))
+        .ValueOrThrow();
+    ASSERT_EQ(messages.size(), expected.size());
+    for (int index = 0; index < std::ssize(messages); ++index) {
+        EXPECT_EQ(messages[index]->Key, expected[index].first);
+        EXPECT_EQ(messages[index]->MessageId, expected[index].second);
+    }
+    CompleteRepairs(store, messages);
+    EXPECT_TRUE(Read("repaired_messages")->GetRows().Empty());
+}
+
+TEST_W(TFailedMessageActionsTest, RepairReaderLeavesByteLimitedSuffixForNextRead)
+{
+    // clang-format off
+    Argument_.Payload = BuildYsonStringFluently()
+        .BeginMap()
+            .Item("key").Value(ui64(7))
+            .Item("value").Value(std::string(4_KB, 'x'))
+        .EndMap();
+    // clang-format on
+    for (auto messageId : {"a", "b", "c"}) {
+        CloneFailure(*Argument_.StreamId, *Argument_.Key, TMessageId(messageId), /*resetAction*/ true);
+        Argument_.MessageId = TMessageId(messageId);
+        QueueRepair();
+    }
+    auto store = CreateRepairedMessagesStore();
+    auto first = WaitFor(store->Read(TStreamId("input"), 1, 10_MB))
+        .ValueOrThrow();
+    ASSERT_EQ(first.size(), 1u);
+    const auto byteLimit = first.front()->ByteSize + 1;
+    for (auto messageId : {"a", "c"}) {
+        auto messages = WaitFor(store->Read(TStreamId("input"), 10, byteLimit))
+            .ValueOrThrow();
+        ASSERT_EQ(messages.size(), messageId == std::string_view("a") ? 2u : 1u);
+        EXPECT_EQ(messages.front()->MessageId, TMessageId(messageId));
+        CompleteRepairs(store, messages);
+    }
+    EXPECT_TRUE(Read("repaired_messages")->GetRows().Empty());
 }
 
 TEST_W(TFailedMessageActionsTest, RepairReaderRequiresOwnershipAndKeepsRepairUntilCommit)
@@ -353,22 +417,22 @@ TEST_W(TFailedMessageActionsTest, RepairReaderRequiresOwnershipAndKeepsRepairUnt
     CloneFailure(TStreamId("input"), MakeKey(ui64(7)), TMessageId("another"), /*resetAction*/ true);
     Argument_.MessageId = TMessageId("another");
     QueueRepair();
-    auto messages = WaitFor(reader->Read(TStreamId("input")))
+    auto messages = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(messages.size(), 1u);
     EXPECT_EQ(messages[0]->MessageId, Argument_.MessageId);
-    auto repeated = WaitFor(reader->Read(TStreamId("input")))
+    auto repeated = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(repeated.size(), 1u);
     EXPECT_EQ(repeated[0]->MessageId, messages[0]->MessageId);
     CompleteRepairs(reader, messages);
-    auto next = WaitFor(reader->Read(TStreamId("input")))
+    auto next = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(next.size(), 1u);
     EXPECT_EQ(next[0]->MessageId, originalId);
     partition = New<TPartition>();
     partition->SourceKey = MakeKey(ui64(8));
-    EXPECT_TRUE(WaitFor(CreateRepairedMessagesStore(partition)->Read(TStreamId("input")))
+    EXPECT_TRUE(WaitFor(CreateRepairedMessagesStore(partition)->Read(TStreamId("input"), 1, 10_MB))
             .ValueOrThrow()
             .empty());
 }
@@ -384,14 +448,14 @@ TEST_W(TFailedMessageActionsTest, RepairReaderSeparatesComputationsWithTheSameMe
     ASSERT_EQ(Read("repaired_messages")->GetRows().Size(), 2u);
 
     Argument_.ComputationId = originalComputationId;
-    auto messages = WaitFor(CreateRepairedMessagesStore()->Read(TStreamId("input")))
+    auto messages = WaitFor(CreateRepairedMessagesStore()->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(messages.size(), 1u);
     EXPECT_EQ(messages[0]->MessageId, Argument_.MessageId);
     EXPECT_EQ(GetColumnValue<std::string>(*messages[0], "value"), "fixed");
 
     Argument_.ComputationId = TComputationId("another_computation");
-    messages = WaitFor(CreateRepairedMessagesStore()->Read(TStreamId("input")))
+    messages = WaitFor(CreateRepairedMessagesStore()->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(messages.size(), 1u);
     EXPECT_EQ(messages[0]->MessageId, Argument_.MessageId);
@@ -405,9 +469,9 @@ TEST_W(TFailedMessageActionsTest, RepairReaderPreservesSeveralInputStreamsForThe
     Argument_.StreamId = TStreamId("second_input");
     QueueRepair();
     auto store = CreateRepairedMessagesStore(/*partition*/ nullptr, {TStreamId("input"), TStreamId("second_input")});
-    auto first = WaitFor(store->Read(TStreamId("input")))
+    auto first = WaitFor(store->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
-    auto second = WaitFor(store->Read(TStreamId("second_input")))
+    auto second = WaitFor(store->Read(TStreamId("second_input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(first.size(), 1u);
     ASSERT_EQ(second.size(), 1u);
@@ -426,13 +490,13 @@ TEST_W(TFailedMessageActionsTest, RepairReaderFiltersRemovedAndBlockedInputsBefo
     Argument_.StreamId = TStreamId("second_input");
     QueueRepair();
     auto activeReader = CreateRepairedMessagesStore(/*partition*/ nullptr, {TStreamId("second_input")});
-    auto messages = WaitFor(activeReader->Read(TStreamId("second_input")))
+    auto messages = WaitFor(activeReader->Read(TStreamId("second_input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(messages.size(), 1u);
     EXPECT_EQ(messages[0]->StreamId, TStreamId("second_input"));
 
     auto bothReader = CreateRepairedMessagesStore(/*partition*/ nullptr, {TStreamId("input"), TStreamId("second_input")});
-    messages = WaitFor(bothReader->Read(TStreamId("second_input")))
+    messages = WaitFor(bothReader->Read(TStreamId("second_input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(messages.size(), 1u);
     EXPECT_EQ(messages[0]->StreamId, TStreamId("second_input"));
@@ -446,7 +510,7 @@ TEST_W(TFailedMessageActionsTest, RepairReaderFiltersRemovedAndBlockedInputsBefo
     auto remaining = Read("repaired_messages");
     ASSERT_EQ(remaining->GetRows().Size(), 1u);
     EXPECT_EQ(FromUnversionedValue<TStreamId>(remaining->GetRows()[0][remaining->GetSchema()->GetColumnIndexOrThrow("stream_id")]), TStreamId("input"));
-    EXPECT_TRUE(WaitFor(activeReader->Read(TStreamId("second_input")))
+    EXPECT_TRUE(WaitFor(activeReader->Read(TStreamId("second_input"), 1, 10_MB))
             .ValueOrThrow()
             .empty());
 }
@@ -455,7 +519,7 @@ TEST_W(TFailedMessageActionsTest, RepairCompletionAbortsAndRetriesAtomically)
 {
     QueueRepair();
     auto reader = CreateRepairedMessagesStore();
-    auto messages = WaitFor(reader->Read(TStreamId("input")))
+    auto messages = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     auto before = Snapshot("failed_messages");
     auto pending = Snapshot("repaired_messages");
@@ -478,7 +542,7 @@ TEST_W(TFailedMessageActionsTest, RepairCompletionAbortsAndRetriesAtomically)
     EXPECT_EQ(FromUnversionedValue<std::string>(audit->GetRows()[0][audit->GetSchema()->GetColumnIndexOrThrow("replay_status")]), "Repaired");
     EXPECT_EQ(FromUnversionedValue<ui64>(audit->GetRows()[0][audit->GetSchema()->GetColumnIndexOrThrow("replay_attempts")]), 1u);
     EXPECT_EQ(FromUnversionedValue<ui64>(audit->GetRows()[0][audit->GetSchema()->GetColumnIndexOrThrow("replay_at")]), replayAt.MilliSeconds());
-    EXPECT_TRUE(WaitFor(CreateRepairedMessagesStore()->Read(TStreamId("input")))
+    EXPECT_TRUE(WaitFor(CreateRepairedMessagesStore()->Read(TStreamId("input"), 1, 10_MB))
             .ValueOrThrow()
             .empty());
     EXPECT_THROW(batch->DoAttempt(Begin()), TErrorException);
@@ -488,7 +552,7 @@ TEST_W(TFailedMessageActionsTest, ConcurrentRepairCompletionsCannotBothCommit)
 {
     QueueRepair();
     auto reader = CreateRepairedMessagesStore();
-    auto messages = WaitFor(reader->Read(TStreamId("input")))
+    auto messages = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     auto first = CreateRetryableTransaction();
     auto second = CreateRetryableTransaction();
@@ -509,7 +573,7 @@ TEST_W(TFailedMessageActionsTest, RepairCompletionRechecksRequestAndAuditOnEvery
 {
     QueueRepair();
     auto reader = CreateRepairedMessagesStore();
-    auto messages = WaitFor(reader->Read(TStreamId("input")))
+    auto messages = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     auto batch = CreateRetryableTransaction();
     reader->Confirm(batch, messages, TInstant::MilliSeconds(123456));
@@ -543,9 +607,9 @@ TEST_W(TFailedMessageActionsTest, MixedRepairOutcomesAndOrdinaryCaptureCommitTog
     CloneFailure(*Argument_.StreamId, *Argument_.Key, Argument_.MessageId, /*resetAction*/ true);
     QueueRepair();
     auto reader = CreateRepairedMessagesStore(/*partition*/ nullptr, {TStreamId("input"), TStreamId("second_input")});
-    auto first = WaitFor(reader->Read(TStreamId("input")))
+    auto first = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
-    auto second = WaitFor(reader->Read(TStreamId("second_input")))
+    auto second = WaitFor(reader->Read(TStreamId("second_input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(first.size(), 1u);
     ASSERT_EQ(second.size(), 1u);
@@ -614,7 +678,7 @@ TEST_W(TFailedMessageActionsTest, RecapturedMessageCanBeRepairedAgainWithIdentic
 {
     QueueRepair();
     auto reader = CreateRepairedMessagesStore();
-    auto original = WaitFor(reader->Read(TStreamId("input")))
+    auto original = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(original.size(), 1u);
     auto failed = CreateRetryableTransaction();
@@ -632,7 +696,7 @@ TEST_W(TFailedMessageActionsTest, RecapturedMessageCanBeRepairedAgainWithIdentic
     auto queued = Snapshot("failed_messages");
     QueueRepair();
     EXPECT_EQ(Snapshot("failed_messages"), queued);
-    auto fresh = WaitFor(reader->Read(TStreamId("input")))
+    auto fresh = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(fresh.size(), 1u);
     auto complete = CreateRetryableTransaction();
@@ -649,7 +713,7 @@ TEST_W(TFailedMessageActionsTest, RecapturedMessageAllowsDiscard)
 {
     QueueRepair();
     auto reader = CreateRepairedMessagesStore();
-    auto messages = WaitFor(reader->Read(TStreamId("input")))
+    auto messages = WaitFor(reader->Read(TStreamId("input"), 1, 10_MB))
         .ValueOrThrow();
     auto batch = CreateRetryableTransaction();
     auto failures = FailureWriter_->Prepare(
@@ -791,7 +855,7 @@ TEST_W(TFailedMessageActionsTest, OversizedRepairDoesNotChangeEitherTable)
     value.resize(value.size() - 4_KB);
     setPayload();
     QueueRepair();
-    auto messages = WaitFor(CreateRepairedMessagesStore()->Read(*Argument_.StreamId))
+    auto messages = WaitFor(CreateRepairedMessagesStore()->Read(*Argument_.StreamId, 1, 10_MB))
         .ValueOrThrow();
     ASSERT_EQ(messages.size(), 1u);
     EXPECT_EQ(GetColumnValue<std::string>(*messages[0], "value"), value);

@@ -368,6 +368,87 @@ class TestFailedMessages(FlowTestBase):
         states = self.client.read_states(self.pipeline_path, computation_id="capture", limit=100)
         assert sum(row["states"]["/success_count"] for row in states["key_states"]) == len(expected)
 
+    def check_batched_replay(self):
+        import yt.yson as yson
+
+        def wait_dynamic_spec_sync(version):
+            wait(
+                lambda: self.client.get_flow_view(
+                    self.pipeline_path,
+                    view_path="/state/execution_spec/dynamic_pipeline_spec/version",
+                    cache=False,
+                )
+                == version,
+                timeout=120,
+            )
+
+        repaired_path = f"{self.pipeline_path}/repaired_messages"
+        candidates = [row for row in self.read_failures() if row[b"key"][-1] == 0 and not row.get(b"replay_status")][
+            :10
+        ]
+        assert len(candidates) == 10
+        original_output_count = len(list(self.client.select_rows(f"* from [{self.output_queue}]")))
+        self.client.start_pipeline(self.pipeline_path)
+        self.wait_pipeline_state("working", timeout=120)
+
+        for limit, row_limit, batch in ((8, 2, candidates[:8]), (2, 8, candidates[8:])):
+            dynamic = self.client.get_pipeline_dynamic_spec(self.pipeline_path)
+            dynamic["spec"].setdefault("failure_handler", {}).update(
+                {"repaired_messages_max_rows_per_read": limit, "repaired_messages_poll_period": "2s"}
+            )
+            dynamic["spec"]["computations"]["capture"].update(
+                {"max_rows_per_batch": row_limit, "max_bytes_per_batch": 1024 * 1024}
+            )
+            result = self.client.set_pipeline_dynamic_spec(
+                self.pipeline_path, dynamic["spec"], expected_version=dynamic["version"]
+            )
+            wait_dynamic_spec_sync(result["version"])
+            for row in batch:
+                event_id = row[b"diagnostic"][b"error"][b"attributes"][b"event_id"]
+                assert self.client.flow_execute(
+                    self.pipeline_path,
+                    "repair-failed-message",
+                    flow_argument={
+                        "computation_id": row[b"computation_id"],
+                        "message_id": row[b"message_id"],
+                        "payload": {
+                            "event_id": event_id,
+                            "key": yson.YsonUint64(0),
+                            "value": 44,
+                            "event_timestamp": yson.YsonUint64(EVENT_TIMESTAMP + event_id),
+                        },
+                    },
+                ) == {"replay_status": "Queued"}
+            ids = {row[b"message_id"] for row in batch}
+            wait(
+                lambda: sum(
+                    row[b"message_id"] in ids and row.get(b"replay_status") == b"Repaired"
+                    for row in self.read_failures()
+                )
+                == len(batch),
+                timeout=120,
+            )
+        wait(
+            lambda: len(list(self.client.select_rows(f"* from [{self.output_queue}]"))) == original_output_count + 10,
+            timeout=120,
+        )
+        assert list(self.client.select_rows(f"* from [{repaired_path}]")) == []
+        ids = {row[b"message_id"] for row in candidates}
+        assert all(row[b"replay_attempts"] == 1 for row in self.read_failures() if row[b"message_id"] in ids)
+        dynamic = self.client.get_pipeline_dynamic_spec(self.pipeline_path)
+        dynamic["spec"]["failure_handler"].update(
+            {"repaired_messages_max_rows_per_read": 1, "repaired_messages_poll_period": "60s"}
+        )
+        dynamic["spec"]["computations"]["capture"].update(
+            {"max_rows_per_batch": 1000, "max_bytes_per_batch": 10 * 1024 * 1024}
+        )
+        result = self.client.set_pipeline_dynamic_spec(
+            self.pipeline_path, dynamic["spec"], expected_version=dynamic["version"]
+        )
+        wait_dynamic_spec_sync(result["version"])
+        self.client.stop_pipeline(self.pipeline_path)
+        self.wait_pipeline_state("stopped", timeout=120)
+
     @pytest.mark.authors(["timoninmaxim"])
     @pytest.mark.parametrize(
         ("problems", "progress_mode"),
@@ -445,6 +526,7 @@ class TestFailedMessages(FlowTestBase):
             self.check_results(EVENT_COUNT, stream_specs, flow_core_target)
             if not problems:
                 self.check_replay_and_restart(federation)
+                self.check_batched_replay()
                 self.check_repair_and_discard()
 
 

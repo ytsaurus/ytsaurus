@@ -46,12 +46,6 @@ using namespace NYson;
 
 using NYT::FromProto;
 
-namespace {
-
-constexpr i64 RepairReadRowLimit = 1;
-
-} // namespace
-
 ////////////////////////////////////////////////////////////////////////////////
 
 struct TRepairedMessagesStore::TReadQuery
@@ -76,7 +70,9 @@ TRepairedMessagesStore::TRepairedMessagesStore(
     THROW_ERROR_EXCEPTION_UNLESS((Partition_->LowerKey && Partition_->UpperKey) || Partition_->SourceKey, "Repair reader requires a partition key range or a source key");
 }
 
-TRepairedMessagesStore::TReadQuery TRepairedMessagesStore::BuildReadQuery(const TStreamId& streamId) const
+TRepairedMessagesStore::TReadQuery TRepairedMessagesStore::BuildReadQuery(
+    const TStreamId& streamId,
+    i64 rowLimit) const
 {
     THROW_ERROR_EXCEPTION_UNLESS(InputStreamIds_.contains(streamId), "Repair stream is not an input of the computation")
         .With("stream_id", streamId);
@@ -98,18 +94,18 @@ TRepairedMessagesStore::TReadQuery TRepairedMessagesStore::BuildReadQuery(const 
     }
     conditions.push_back(Format("stream_id = %Qv", streamId));
     auto query = Format("computation_id, key, stream_id, message_id, payload, stream_spec_id, event_timestamp "
-        "from %v where %v limit %v",
+        "from %v where %v order by computation_id, key, stream_id, message_id limit %v",
         NQueryClient::NAst::FormatId(TablePath_),
         JoinSeq(" and ", conditions),
-        RepairReadRowLimit);
+        rowLimit);
     TSelectRowsOptions options;
     options.Timestamp = NTransactionClient::SyncLastCommittedTimestamp;
-    options.OutputRowLimit = RepairReadRowLimit;
+    options.OutputRowLimit = rowLimit;
     options.FailOnIncompleteResult = true;
     return {std::move(query), std::move(options)};
 }
 
-std::vector<TInputMessageConstPtr> TRepairedMessagesStore::DecodeMessages(const IUnversionedRowsetPtr& rows) const
+std::vector<TInputMessageConstPtr> TRepairedMessagesStore::DecodeMessages(const IUnversionedRowsetPtr& rows, i64 byteLimit) const
 {
     const auto& schema = rows->GetSchema();
     auto field = [&] (TUnversionedRow row, const char* name) {
@@ -140,24 +136,32 @@ std::vector<TInputMessageConstPtr> TRepairedMessagesStore::DecodeMessages(const 
 
         THROW_ERROR_EXCEPTION_IF(message.MessageId.Underlying().empty(), "Repair message id is empty");
         THROW_ERROR_EXCEPTION_UNLESS(message.EventTimestamp > ZeroSystemTimestamp && message.EventTimestamp <= MaxAdequateTimestamp, "Repair event timestamp is outside the supported message timestamp range");
-        THROW_ERROR_EXCEPTION_IF(GetMessageByteSize(message) > MaxStringValueLength, "Repair message is too big");
+        auto byteSize = GetMessageByteSize(message);
+        THROW_ERROR_EXCEPTION_IF(byteSize > MaxStringValueLength, "Repair message is too big");
 
         DoValidatePayload("message.Payload", message.Payload, "message.PayloadSchema", message.PayloadSchema)
             .ThrowOnError();
 
         THROW_ERROR_EXCEPTION_UNLESS(StreamSpecs_->ComputeKey(message) == key, "Repair payload does not preserve its grouping key");
 
+        byteLimit -= byteSize;
         messages.push_back(New<TInputMessage>(std::move(message), std::move(key)));
+        if (byteLimit <= 0) {
+            break;
+        }
     }
     return messages;
 }
 
-TFuture<std::vector<TInputMessageConstPtr>> TRepairedMessagesStore::Read(TStreamId streamId)
+TFuture<std::vector<TInputMessageConstPtr>> TRepairedMessagesStore::Read(TStreamId streamId, i64 rowLimit, i64 byteLimit)
 {
-    return BIND([this, this_ = MakeStrong(this), streamId = std::move(streamId)] {
-        auto query = BuildReadQuery(streamId);
+    // Like ordinary input batches, accept the first message even when a limit is zero.
+    rowLimit = std::max<i64>(1, rowLimit);
+    byteLimit = std::max<i64>(1, byteLimit);
+    return BIND([this, this_ = MakeStrong(this), streamId = std::move(streamId), rowLimit, byteLimit] {
+        auto query = BuildReadQuery(streamId, rowLimit);
         const auto tag = Context_->Tag.value_or(std::string(RepairedMessagesTableName));
-        WaitFor(Context_->LoadThroughputThrottler->ThrottleRows(tag, RepairReadRowLimit))
+        WaitFor(Context_->LoadThroughputThrottler->ThrottleRows(tag, rowLimit))
             .ThrowOnError();
         auto rows = WaitFor(Context_->Client->SelectRows(query.Query, query.Options))
             .ValueOrThrow()
@@ -167,7 +171,7 @@ TFuture<std::vector<TInputMessageConstPtr>> TRepairedMessagesStore::Read(TStream
             sizes.push_back(GetDataWeight(row));
         }
         Context_->LoadThroughputThrottler->RegisterRows(tag, sizes);
-        return DecodeMessages(rows);
+        return DecodeMessages(rows, byteLimit);
     })
         .AsyncVia(GetCurrentInvoker())
         .Run();
