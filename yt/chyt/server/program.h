@@ -27,7 +27,6 @@
 
 #include <util/system/env.h>
 #include <util/system/hostname.h>
-
 #include <util/system/thread.h>
 
 namespace NYT::NClickHouseServer {

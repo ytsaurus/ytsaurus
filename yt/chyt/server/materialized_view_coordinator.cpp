@@ -149,7 +149,7 @@ struct TMaterializedViewPartitionProgress
     }
 };
 
-DECLARE_REFCOUNTED_STRUCT(TMaterializedViewPartitionProgress)
+using TMaterializedViewPartitionProgressPtr = TIntrusivePtr<TMaterializedViewPartitionProgress>;
 DEFINE_REFCOUNTED_TYPE(TMaterializedViewPartitionProgress)
 
 class TMaterializedViewProgress

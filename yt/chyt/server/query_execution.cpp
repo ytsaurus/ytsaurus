@@ -94,7 +94,7 @@ public:
             return error;
         }
 
-        return Result_;
+        return std::move(Result_);
     }
 
     void Cancel() override
@@ -130,8 +130,17 @@ private:
         auto traceContext = NTracing::TTraceContext::NewRoot("ChytRpcQueryHandler");
         if (queries.size() > 1) {
             // Need fake context to get additional_query_ids from queryRegistry while polling progress.
-            SetupHostContext(Host_, queryContext, Options_.QueryId, traceContext, std::nullopt, std::nullopt, nullptr, {}, additionalQueryIds);
-        } else if (queries.size() == 1) {
+            SetupHostContext(
+                Host_,
+                queryContext,
+                Options_.QueryId,
+                traceContext,
+                /*dataLensRequestId*/ std::nullopt,
+                /*yqlOperationId*/ std::nullopt,
+                /*secondaryQueryHeader*/ nullptr,
+                /*httpHeaders*/ {},
+                additionalQueryIds);
+        } else {
             additionalQueryIds[0] = Options_.QueryId;
         }
         // Move fake context if has one to keep it alive while processing queries.
@@ -282,7 +291,7 @@ private:
     {
         std::vector<TColumnSchema> columnSchemas;
         columnSchemas.reserve(block.columns());
-        for (auto& column : block) {
+        for (const auto& column : block) {
             columnSchemas.emplace_back(column.name, ToLogicalType(column.type, ConversionSettings_));
         }
         return TTableSchema(columnSchemas);

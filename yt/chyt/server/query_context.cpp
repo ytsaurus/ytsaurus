@@ -1206,7 +1206,7 @@ void SetupHostContext(THost* host,
     if (!registeredHostContext) {
         throw DB::Exception(
             DB::ErrorCodes::QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING,
-            "Query with id {} is already running",
+            "Query with ID {} is already running",
             ToString(queryId));
     }
 

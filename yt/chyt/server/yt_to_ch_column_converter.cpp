@@ -481,7 +481,7 @@ public:
     {
         ValueColumn_->insertData(value.data(), value.size());
         AppendState();
-        ValueColumn_->popBack(1);
+        ValueColumn_->popBack(/*n*/ 1);
     }
 
 private:
@@ -730,6 +730,14 @@ public:
                 Destination_.AppendDefault();
                 cursor->Next();
                 return;
+            }
+
+            if constexpr (IsSignedIntegerType) {
+                EnsureYsonToken("numeric aggregate state", *cursor, EYsonItemType::Int64Value);
+            } else if constexpr (IsUnsignedIntegerType) {
+                EnsureYsonToken("numeric aggregate state", *cursor, EYsonItemType::Uint64Value);
+            } else if constexpr (IsFloatingPointType) {
+                EnsureYsonToken("numeric aggregate state", *cursor, EYsonItemType::DoubleValue);
             }
         }
 
