@@ -113,7 +113,17 @@ class TestClickHouseDdl(ClickHouseTestBaseWithSharedClique):
             assert get(definition_path + "/@type") == "map_node"
             remove(definition_path)
 
-            clique.make_query("CREATE TABLE " + definition, user="broker_ddl_manager")
+            with raises_yt_error(message_pattern="kafka_broker_list.* cannot override the named collection"):
+                clique.make_query(
+                    "CREATE TABLE " + definition + " SETTINGS kafka_broker_list = '127.0.0.1:2'",
+                    user="broker_ddl_manager",
+                )
+            assert not exists(definition_path)
+
+            clique.make_query(
+                "CREATE TABLE " + definition + " SETTINGS kafka_group_name = 'events-reader'",
+                user="broker_ddl_manager",
+            )
             assert get(definition_path + "/@type") == "document"
             assert get(definition_path + "/@chyt_object_type") == "table"
             definition_id = get(definition_path + "/@id")
@@ -126,6 +136,29 @@ class TestClickHouseDdl(ClickHouseTestBaseWithSharedClique):
             with raises_yt_error(message_pattern="CHYT_TEST_BROKER_TOKEN.* is empty"):
                 clique.make_query("SELECT payload, _partition, _offset, _key FROM broker_events")
 
+            clique.make_query("DROP TABLE broker_events")
+            assert not exists(definition_path)
+
+            inline_definition = "CREATE TABLE broker_events (payload String) ENGINE = BrokerTopic SETTINGS "
+            for name, value, error in (
+                ("kafka_topic_list", r"events\0other", "kafka_topic_list.* contains a NUL byte"),
+                ("kafka_broker_list", r"127.0.0.1:1\0other", "kafka_broker_list.* contains a NUL byte"),
+                ("kafka_group_name", r"group\0other", "kafka_group_name.* contains a NUL byte"),
+                ("kafka_broker_list", " , , ", "requires at least one broker"),
+            ):
+                settings = {
+                    "kafka_broker_list": "127.0.0.1:1",
+                    "kafka_topic_list": "events",
+                }
+                settings[name] = value
+                settings_clause = ", ".join(f"{key} = '{setting}'" for key, setting in settings.items())
+                with raises_yt_error(message_pattern=error):
+                    clique.make_query(inline_definition + settings_clause)
+                assert not exists(definition_path)
+
+            clique.make_query(inline_definition + "kafka_broker_list = '127.0.0.1:1', kafka_topic_list = 'events'")
+            show_create = clique.make_query("SHOW CREATE TABLE broker_events")[0]["statement"]
+            assert "kafka_broker_list = '127.0.0.1:1'" in show_create
             clique.make_query("DROP TABLE broker_events")
             assert not exists(definition_path)
 
@@ -155,7 +188,7 @@ class TestClickHouseDdl(ClickHouseTestBaseWithSharedClique):
         definitions = [
             ("missing_collection", "(payload String)", "BrokerTopic(missing)",
              "requires a server-configured named collection"),
-            ("wrong_type", "(payload UInt8)", "BrokerTopic(missing)",
+            ("wrong_type", "(payload UInt8)", "BrokerTopic",
              "Broker column .* must have type"),
             ("wrong_engine", "(payload String)", "Memory",
              "Persisted broker table requires engine"),
@@ -357,6 +390,11 @@ class TestClickHouseBrokerRead(ClickHouseTestBase):
     @authors("buyval01")
     def test_broker_table_read(self):
         queue_path, config_patch = self._create_broker_queue()
+        collection = config_patch["clickhouse"]["named_collections"]["events"]
+        brokers = collection["kafka_broker_list"]
+        collection["kafka_broker_list"] = yson.to_yson_type("", attributes={"overridable": True})
+        collection["kafka_topic_list"] = "//nonexistent"
+        collection["kafka_format"] = "RowBinary"
         insert_rows(queue_path, [
             {"$tablet_index": 0, "key": "event", "value": gzip.compress(bytes((1, 11)))},
             {"$tablet_index": 0, "key": "event", "value": gzip.compress(bytes((2, 22)))},
@@ -367,7 +405,8 @@ class TestClickHouseBrokerRead(ClickHouseTestBase):
         with Clique(1, config_patch=config_patch) as clique:
             clique.make_query(
                 "CREATE TABLE broker_events (a UInt8, b UInt8) ENGINE = BrokerTopic(events) "
-                "SETTINGS kafka_format = 'RowBinary', logbroker_payload_codec = 'gzip'",
+                f"SETTINGS kafka_broker_list = '{brokers}', kafka_topic_list = '{queue_path}', "
+                "kafka_poll_timeout_ms = 60000, logbroker_payload_codec = 'gzip'",
             )
             assert clique.make_query(
                 "SELECT b, _partition, _offset FROM broker_events ORDER BY _partition, _offset",
