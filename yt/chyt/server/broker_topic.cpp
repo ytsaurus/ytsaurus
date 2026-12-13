@@ -125,6 +125,7 @@ struct TBrokerTopicConfiguration
     std::string SecurityProtocol;
     std::string PasswordEnvironmentVariable;
     std::optional<TDuration> PollTimeout;
+    bool PollTimeoutFromSql = false;
     std::optional<TBrokerPayloadFormat> PayloadFormat;
 };
 
@@ -637,12 +638,17 @@ public:
         auto decoder = CreateDecoder(topic.PayloadFormat, header, snapshot, context, maxBlockSize);
         auto consumer = CreateBrokerConsumer(topic);
         const auto& config = GetQueryContext(context)->Host->GetConfig()->BrokerReader;
+        auto pollTimeout = topic.PollTimeout.value_or(config->PollTimeout);
+        if (topic.PollTimeoutFromSql) {
+            pollTimeout = std::min(pollTimeout, config->PollTimeout);
+        }
+
         auto ranges = GetBrokerSnapshot(consumer.get(), topic.Topic, config->MetadataRequestTimeout);
         return DB::Pipe(std::make_shared<TBrokerSource>(
             std::move(header),
             topic.Topic,
             config,
-            topic.PollTimeout.value_or(config->PollTimeout),
+            pollTimeout,
             std::move(ranges),
             std::move(consumer),
             maxBlockSize,
@@ -693,14 +699,17 @@ private:
     }
 };
 
-const std::string& GetBrokerTableCollectionName(const DB::ASTCreateQuery& createQuery)
+std::optional<std::string> TryGetBrokerTableCollectionName(const DB::ASTCreateQuery& createQuery)
 {
     const auto* engine = createQuery.storage ? createQuery.storage->engine : nullptr;
     THROW_ERROR_EXCEPTION_IF(!engine || engine->name != BrokerTopicEngineName,
         "Persisted broker table requires engine %Qv",
         BrokerTopicEngineName);
-    THROW_ERROR_EXCEPTION_IF(!engine->arguments || engine->arguments->children.size() != 1,
-        "Broker topic engine requires exactly one named collection");
+    if (!engine->arguments || engine->arguments->children.empty()) {
+        return std::nullopt;
+    }
+    THROW_ERROR_EXCEPTION_IF(engine->arguments->children.size() != 1,
+        "BrokerTopic accepts at most one named collection");
     const auto& argument = engine->arguments->children[0];
     if (const auto* identifier = argument->as<DB::ASTIdentifier>()) {
         return identifier->name();
@@ -711,45 +720,29 @@ const std::string& GetBrokerTableCollectionName(const DB::ASTCreateQuery& create
     return literal->value.safeGet<std::string>();
 }
 
-bool IsBrokerPayloadSetting(std::string_view name)
+bool IsBrokerTopicSetting(std::string_view name)
 {
-    return name == "kafka_format" || name == "kafka_schema" || name == "logbroker_payload_codec";
+    return name == "kafka_format" || name == "kafka_schema" || name == "logbroker_payload_codec" ||
+        name == "kafka_broker_list" || name == "kafka_topic_list" ||
+        name == "kafka_group_name" || name == "kafka_poll_timeout_ms";
 }
 
 std::optional<TBrokerPayloadFormat> ParseBrokerPayloadFormat(
-    const DB::ASTStorage& storage,
+    const DB::KafkaSettings& kafkaSettings,
+    const std::optional<std::string>& payloadCodec,
     const DB::ContextPtr& context)
 {
-    if (!storage.settings) {
-        return std::nullopt;
-    }
-    THROW_ERROR_EXCEPTION_IF(!storage.settings->default_settings.empty() || !storage.settings->query_parameters.empty(),
-        "BrokerTopic settings require explicit values");
-    if (storage.settings->changes.empty()) {
+    if (!kafkaSettings[DB::KafkaSetting::kafka_format].changed &&
+        !kafkaSettings[DB::KafkaSetting::kafka_schema].changed &&
+        !payloadCodec)
+    {
         return std::nullopt;
     }
 
-    auto kafkaStorageAst = storage.clone();
-    auto& kafkaStorage = kafkaStorageAst->as<DB::ASTStorage&>();
-    auto& changes = kafkaStorage.settings->changes;
-    std::string codec = "auto";
-    for (const auto& change : changes) {
-        THROW_ERROR_EXCEPTION_IF(!IsBrokerPayloadSetting(change.name),
-            "Unknown BrokerTopic setting %Qv",
-            change.name);
-        if (change.name == "logbroker_payload_codec") {
-            codec = change.value.safeGet<std::string>();
-        }
-    }
-    std::erase_if(changes, [] (const auto& change) {
-        return change.name == "logbroker_payload_codec";
-    });
-
-    DB::KafkaSettings kafkaSettings;
-    kafkaSettings.loadFromQuery(kafkaStorage);
     auto format = kafkaSettings[DB::KafkaSetting::kafka_format].value;
     auto schema = kafkaSettings[DB::KafkaSetting::kafka_schema].value;
-    THROW_ERROR_EXCEPTION_IF(format.empty(), "BrokerTopic requires kafka_format when table settings are specified");
+    auto codec = payloadCodec.value_or("auto");
+    THROW_ERROR_EXCEPTION_IF(format.empty(), "BrokerTopic requires kafka_format when payload settings are specified");
     THROW_ERROR_EXCEPTION_IF(!DB::FormatFactory::instance().isInputFormat(format),
         "BrokerTopic requires an input format, got %Qv",
         format);
@@ -791,48 +784,104 @@ TBrokerTopicConfiguration GetBrokerTopicConfigurationOrThrow(
     const DB::ColumnsDescription& columns,
     const DB::ContextPtr& context)
 {
-    const auto& collectionName = GetBrokerTableCollectionName(createQuery);
-    auto payloadFormat = ParseBrokerPayloadFormat(*createQuery.storage, context);
-    ValidateBrokerColumns(columns, payloadFormat.has_value());
+    auto collectionName = TryGetBrokerTableCollectionName(createQuery);
+    const auto& storage = *createQuery.storage;
 
-    auto& collections = DB::NamedCollectionFactory::instance();
-    collections.loadIfNot();
-    auto collection = collections.tryGet(collectionName);
-    THROW_ERROR_EXCEPTION_IF(!collection || collection->getSourceId() != DB::NamedCollection::SourceId::CONFIG,
-        "BrokerTopic requires a server-configured named collection %Qv",
-        collectionName);
+    DB::NamedCollectionPtr collection;
+    if (collectionName) {
+        auto& collections = DB::NamedCollectionFactory::instance();
+        collections.loadIfNot();
+        collection = collections.tryGet(*collectionName);
+        THROW_ERROR_EXCEPTION_IF(!collection || collection->getSourceId() != DB::NamedCollection::SourceId::CONFIG,
+            "BrokerTopic requires a server-configured named collection %Qv",
+            *collectionName);
+    }
 
-    DB::KafkaSettings settings;
-    settings.loadFromNamedCollection(collection->duplicate());
-    auto topic = StripString(settings[DB::KafkaSetting::kafka_topic_list].value);
-    THROW_ERROR_EXCEPTION_IF(topic.empty() || topic.find(',') != std::string::npos,
-        "Broker named collection %Qv must specify exactly one Kafka topic",
-        collectionName);
-    const auto& brokers = settings[DB::KafkaSetting::kafka_broker_list].value;
-    THROW_ERROR_EXCEPTION_IF(brokers.empty(),
-        "Broker named collection %Qv requires kafka_broker_list",
-        collectionName);
-
-    auto securityProtocol = collection->getOrDefault<std::string>("kafka.security_protocol", "PLAINTEXT");
+    auto securityProtocol = collection
+        ? collection->getOrDefault<std::string>("kafka.security_protocol", "PLAINTEXT")
+        : "PLAINTEXT";
     std::ranges::transform(securityProtocol, securityProtocol.begin(), [] (char ch) {
         return AsciiToUpper(ch);
     });
 
+    DB::KafkaSettings settings;
+    if (collection) {
+        settings.loadFromNamedCollection(collection->duplicate());
+    }
+
+    auto usesSasl = UsesSasl(securityProtocol);
+    bool pollTimeoutFromSql = false;
+    std::optional<std::string> codec;
+    if (storage.settings) {
+        THROW_ERROR_EXCEPTION_IF(
+            !storage.settings->default_settings.empty() || !storage.settings->query_parameters.empty(),
+            "BrokerTopic settings require explicit values");
+        auto kafkaSettingsAst = std::make_shared<DB::ASTSetQuery>();
+        kafkaSettingsAst->is_standalone = false;
+        kafkaSettingsAst->changes.reserve(storage.settings->changes.size());
+        for (const auto& change : storage.settings->changes) {
+            THROW_ERROR_EXCEPTION_IF(!IsBrokerTopicSetting(change.name),
+                "Unknown BrokerTopic setting %Qv",
+                change.name);
+            // Redirecting SASL credentials requires an explicit opt-in from the collection owner.
+            auto overridableByDefault = !usesSasl || change.name != "kafka_broker_list";
+            THROW_ERROR_EXCEPTION_IF(collection && !collection->isOverridable(change.name, overridableByDefault),
+                "BrokerTopic setting %Qv cannot override the named collection",
+                change.name);
+            if (change.name == "logbroker_payload_codec") {
+                codec = change.value.safeGet<std::string>();
+                continue;
+            }
+
+            pollTimeoutFromSql |= change.name == "kafka_poll_timeout_ms";
+            kafkaSettingsAst->changes.push_back(change);
+        }
+
+        auto kafkaStorage = storage;
+        kafkaStorage.replace(kafkaStorage.settings, kafkaSettingsAst);
+        settings.loadFromQuery(kafkaStorage);
+    }
+
+    auto payloadFormat = ParseBrokerPayloadFormat(settings, codec, context);
+    ValidateBrokerColumns(columns, payloadFormat.has_value());
+
+    auto topic = StripString(settings[DB::KafkaSetting::kafka_topic_list].value);
+    const auto& brokers = settings[DB::KafkaSetting::kafka_broker_list].value;
+    const auto& groupName = settings[DB::KafkaSetting::kafka_group_name].value;
+
+    const std::pair<std::string_view, std::string_view> connectionSettings[] = {
+        {"kafka_topic_list", topic},
+        {"kafka_broker_list", brokers},
+        {"kafka_group_name", groupName},
+    };
+    for (const auto& [name, value] : connectionSettings) {
+        THROW_ERROR_EXCEPTION_IF(value.find('\0') != std::string_view::npos,
+            "BrokerTopic setting %Qv contains a NUL byte",
+            name)
+            .With("named_collection", collectionName);
+    }
+
+    THROW_ERROR_EXCEPTION_IF(topic.empty() || topic.find(',') != std::string::npos,
+        "BrokerTopic requires exactly one Kafka topic in kafka_topic_list")
+        .With("named_collection", collectionName);
+    THROW_ERROR_EXCEPTION_IF(brokers.find_first_not_of(", \t\n\v\f\r") == std::string::npos,
+        "BrokerTopic requires at least one broker in kafka_broker_list")
+        .With("named_collection", collectionName);
+
     std::string passwordEnvironmentVariable;
-    if (UsesSasl(securityProtocol)) {
+    if (collectionName && usesSasl) {
         // Read the from_env directive from server config since named collections only copy values.
         passwordEnvironmentVariable = context->getConfigRef().getString(
-            Format("named_collections.%v.kafka.sasl_password[@from_env]", collectionName),
+            Format("named_collections.%v.kafka.sasl_password[@from_env]", *collectionName),
             "");
         THROW_ERROR_EXCEPTION_IF(
             collection->getOrDefault<std::string>("kafka.sasl_username", "").empty() ||
             (passwordEnvironmentVariable.empty() &&
                 collection->getOrDefault<std::string>("kafka.sasl_password", "").empty()),
             "Broker named collection %Qv requires a SASL username and password",
-            collectionName);
+            *collectionName);
     }
 
-    const auto& groupName = settings[DB::KafkaSetting::kafka_group_name].value;
     const auto& pollTimeout = settings[DB::KafkaSetting::kafka_poll_timeout_ms];
     return {
         .Collection = std::move(collection),
@@ -844,6 +893,7 @@ TBrokerTopicConfiguration GetBrokerTopicConfigurationOrThrow(
         .PollTimeout = pollTimeout.changed
             ? std::optional(TDuration::MilliSeconds(pollTimeout.totalMilliseconds()))
             : std::nullopt,
+        .PollTimeoutFromSql = pollTimeoutFromSql,
         .PayloadFormat = std::move(payloadFormat),
     };
 }
@@ -893,7 +943,7 @@ void RegisterStorageBrokerTopic(DB::StorageFactory& factory)
     };
     factory.registerStorage(BrokerTopicEngineName, createStorage, {
         .supports_settings = true,
-        .has_builtin_setting_fn = IsBrokerPayloadSetting,
+        .has_builtin_setting_fn = IsBrokerTopicSetting,
     });
 }
 
