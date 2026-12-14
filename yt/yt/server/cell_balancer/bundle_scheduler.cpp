@@ -1331,20 +1331,43 @@ void MiscBundleChecks(const TSchedulerInputState& input, TSchedulerMutations* mu
                 .Description = "Hotfix mode is enabled for the bundle",
             });
         }
+
+        if (const auto& targetConfig = bundleInfo->TargetConfig;
+            targetConfig && (!targetConfig->ForbiddenDataCenters.empty() ||
+                !targetConfig->NodesForbiddenDataCenters.empty() ||
+                !targetConfig->RpcProxiesForbiddenDataCenters.empty()))
+        {
+            mutations->AlertsToFire.push_back({
+                .Id = "bundle_has_forbidden_dc",
+                .BundleName = bundleName,
+                .Description = Format("Data centers are forbidden for bundle %Qv "
+                    "(all instances: %v, nodes: %v, RPC proxies: %v)",
+                    bundleName,
+                    targetConfig->ForbiddenDataCenters,
+                    targetConfig->NodesForbiddenDataCenters,
+                    targetConfig->RpcProxiesForbiddenDataCenters),
+            });
+        }
     }
 
     for (const auto& [zoneName, zoneInfo] : input.Zones) {
         for (const auto& [dataCenterName, dataCenter] : zoneInfo->DataCenters) {
-            if (dataCenter->Forbidden) {
+            bool nodesForbidden = dataCenter->Forbidden || dataCenter->NodesForbidden;
+            bool rpcProxiesForbidden = dataCenter->Forbidden || dataCenter->RpcProxiesForbidden;
+            if (nodesForbidden || rpcProxiesForbidden) {
                 YT_TLOG_WARNING("Data center is forbidden")
                     .With("Zone", zoneName)
-                    .With("DataCenter", dataCenterName);
+                    .With("DataCenter", dataCenterName)
+                    .With("NodesForbidden", nodesForbidden)
+                    .With("RpcProxiesForbidden", rpcProxiesForbidden);
 
                 mutations->AlertsToFire.push_back({
                     .Id = "dc_is_forbidden",
                     .DataCenter = dataCenterName,
-                    .Description = Format("Data center %Qv is forbidden",
-                        dataCenterName),
+                    .Description = Format("Data center %Qv is forbidden (nodes: %v, RPC proxies: %v)",
+                        dataCenterName,
+                        nodesForbidden,
+                        rpcProxiesForbidden),
                 });
             }
         }
