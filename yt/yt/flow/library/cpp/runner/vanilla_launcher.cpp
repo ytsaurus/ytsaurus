@@ -741,7 +741,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
             });
     };
 
-    auto buildSpec = [&, operationAcl] (std::vector<TVanillaTaskSpec> tasks) {
+    auto buildOperationSpec = [&, operationAcl] (std::vector<TVanillaTaskSpec> tasks) {
         TVanillaSpec spec;
         spec.Pool = vanillaConfig->Pool;
         spec.Alias = alias;
@@ -755,7 +755,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
         spec.SecretEnv = vanillaConfig->SecretEnv;
         spec.Tasks = std::move(tasks);
         spec.Acl = operationAcl;
-        return spec;
+        return WithFlowPipelineUiLink(BuildVanillaOperationSpec(spec), pipelineCluster, pipelinePath.GetPath());
     };
 
     // Prepare: upload the canon into the runtime cluster's cache while a prior operation, if any,
@@ -765,7 +765,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
         buildTask("controller", "Controller", vanillaConfig->Controller, /*persist*/ false),
         buildTask("worker", "Worker", vanillaConfig->Worker, /*persist*/ false),
     };
-    auto launchSpec = BuildVanillaOperationSpec(buildSpec(std::move(runtimeTasks)));
+    auto launchSpec = buildOperationSpec(std::move(runtimeTasks));
     InjectSecureVaultFromEnv(launchSpec);
 
     // Switch (make-before-break): stop the prior operation, record the manifest, then start the
@@ -817,7 +817,7 @@ TVanillaOperationHandle LaunchInVanillaJob(
         buildTask("controller", "Controller", vanillaConfig->Controller, /*persist*/ true),
         buildTask("worker", "Worker", vanillaConfig->Worker, /*persist*/ true),
     };
-    auto persistSpec = BuildVanillaOperationSpec(buildSpec(std::move(persistTasks)));
+    auto persistSpec = buildOperationSpec(std::move(persistTasks));
     WriteVanillaOperationSpec(pipelineClient, pipelinePath.GetPath(), persistSpec);
 
     PruneVanillaFiles(pipelineClient, filesDir, keepNames);
@@ -829,6 +829,25 @@ TVanillaOperationHandle LaunchInVanillaJob(
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+IMapNodePtr NDetail::BuildFlowVanillaOperationSpec(const TFlowVanillaOptions& options, std::vector<TVanillaTaskSpec> tasks)
+{
+    const auto& nodeConfig = options.NodeConfig;
+    TVanillaSpec spec;
+    spec.Pool = options.Pool;
+    NYPath::TRichYPath pipelinePath(nodeConfig->Path);
+    pipelinePath.SetCluster(nodeConfig->ClusterUrl);
+    spec.Alias = options.Alias.value_or(BuildVanillaOperationAlias(pipelinePath));
+    spec.Title = options.Title;
+    spec.MaxFailedJobCount = options.MaxFailedJobCount;
+    spec.MaxStderrCount = options.MaxStderrCount;
+    spec.SolomonResolverTag = options.SolomonResolverTag;
+    spec.MonitoringPort = nodeConfig->MonitoringPort;
+    spec.Description = options.Description;
+    spec.UsePorto = !options.Controller.Layers.empty() || !options.Worker.Layers.empty();
+    spec.Tasks = std::move(tasks);
+    return WithFlowPipelineUiLink(BuildVanillaOperationSpec(spec), nodeConfig->ClusterUrl, nodeConfig->Path);
+}
 
 std::string StartFlowVanillaOperation(const TFlowVanillaOptions& options)
 {
@@ -896,24 +915,12 @@ std::string StartFlowVanillaOperation(const TFlowVanillaOptions& options)
             });
     };
 
-    TVanillaSpec spec;
-    spec.Pool = options.Pool;
-    NYPath::TRichYPath pipelinePath(nodeConfig->Path);
-    pipelinePath.SetCluster(nodeConfig->ClusterUrl);
-    spec.Alias = options.Alias.value_or(BuildVanillaOperationAlias(pipelinePath));
-    spec.Title = options.Title;
-    spec.MaxFailedJobCount = options.MaxFailedJobCount;
-    spec.MaxStderrCount = options.MaxStderrCount;
-    spec.SolomonResolverTag = options.SolomonResolverTag;
-    spec.MonitoringPort = nodeConfig->MonitoringPort;
-    spec.Description = options.Description;
-    spec.UsePorto = !options.Controller.Layers.empty() || !options.Worker.Layers.empty();
-    spec.Tasks = {
-        buildTask("controller", "Controller", options.Controller),
-        buildTask("worker", "Worker", options.Worker),
-    };
-
-    auto specNode = BuildVanillaOperationSpec(spec);
+    auto specNode = NDetail::BuildFlowVanillaOperationSpec(
+        options,
+        {
+            buildTask("controller", "Controller", options.Controller),
+            buildTask("worker", "Worker", options.Worker),
+        });
     // External launchers deliver a literal secure vault rather than secret_env names.
     specNode->RemoveChild("secret_env");
     auto secureVault = GetEphemeralNodeFactory()->CreateMap();

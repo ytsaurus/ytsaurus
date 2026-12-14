@@ -208,7 +208,7 @@ struct TFlowVanillaOptions
     int MaxFailedJobCount = 10000;
     //! Number of jobs whose stderr the scheduler retains after they finish.
     int MaxStderrCount = DefaultMaxStderrCount;
-    //! Optional operation `description` annotation.
+    //! Optional operation `description` annotation. An installed pipeline UI link provider owns its `Flow UI` entry.
     NYTree::IMapNodePtr Description;
     //! Cluster to run the operation on; defaults to the node config's cluster.
     std::optional<std::string> RuntimeCluster;
@@ -248,6 +248,8 @@ TVanillaTaskSpec BuildVanillaTaskSpec(
     const std::optional<std::string>& localBinaryPath,
     const std::vector<TJobSharedLibrary>& sharedLibraries,
     const TResolveJobFile& resolveFile);
+
+NYTree::IMapNodePtr BuildFlowVanillaOperationSpec(const TFlowVanillaOptions& options, std::vector<TVanillaTaskSpec> tasks);
 
 } // namespace NDetail
 

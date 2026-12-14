@@ -37,6 +37,7 @@
 
 #include <yt/yt/flow/library/cpp/pipeline_helpers/pipeline.h>
 #include <yt/yt/flow/library/cpp/common/spec.h>
+#include <yt/yt/flow/library/cpp/vanilla/pipeline_ui_link_provider.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/guid.h>
@@ -47,6 +48,7 @@
 #include <util/stream/file.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
+#include <util/system/env.h>
 #include <util/system/guard.h>
 #include <util/system/shellcommand.h>
 #include <util/system/spinlock.h>
@@ -680,6 +682,9 @@ private:
             // TODO(ngc224): avoid excessive var passing
             {"YT_TOKEN", runtimeClusterToken}
         };
+        if (auto flowUiBaseUrl = TryGetEnv(TString(NYT::NFlow::FlowUiBaseUrlEnvName))) {
+            environment.emplace(NYT::NFlow::FlowUiBaseUrlEnvName, *flowUiBaseUrl);
+        }
 
         YQL_CLOG(INFO, ProviderYtflow)
             << "Setting runtime cluster setting on pipeline node...";
