@@ -60,7 +60,7 @@ class Test(KeyVisitorTestBase):
 
             # Each change interrupts the current partitions and creates a new
             # overlapping set; poll for the conflict while the old ones drain.
-            for count in [8, 2, 8, 3]:
+            for count in [5, 2, 7, 3]:
                 old_ids = set(self._tester_partition_ids())
                 self._set_tester_partition_count(count)
                 wait(

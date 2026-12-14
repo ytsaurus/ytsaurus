@@ -29,6 +29,10 @@ using namespace NConcurrency;
 
 namespace {
 
+// Throughput sensors use the same hash blocks as THashRangeThrottler.
+constexpr ui64 HashBlockSize = 1ULL << 20;
+constexpr double MaxCatchupSpeedup = 1.2;
+
 ui64 GetRangeHashSpan(const TKeyRange& range)
 {
     if (range.Lower == range.Upper) {
@@ -42,23 +46,9 @@ ui64 GetRangeHashSpan(const TKeyRange& range)
     return upper - lower;
 }
 
-ui64 GetRangeHashLength(const TKeyRange& range)
-{
-    if (range.Lower == range.Upper) {
-        return 0;
-    }
-    // A non-empty range always spans at least one unit: keys that differ only
-    // beyond the hash column (e.g. [[5u, "a"]; [5u, "z"])) have an equal hash
-    // bound but still contain keys, so they must be read, not skipped.
-    return std::max<ui64>(1, GetRangeHashSpan(range));
-}
-
 TKeyRange TruncateRangeHashLength(const TKeyRange& range, ui64 length)
 {
-    if (length == 0) {
-        return TKeyRange{.Lower = range.Lower, .Upper = range.Lower};
-    }
-    if (length >= GetRangeHashLength(range)) {
+    if (length >= GetRangeHashSpan(range)) {
         return range;
     }
     const auto lower = ExtractFirstUintFromKey(range.Lower)
@@ -67,6 +57,26 @@ TKeyRange TruncateRangeHashLength(const TKeyRange& range, ui64 length)
         .Lower = range.Lower,
         .Upper = MakeUintKey(lower + length),
     };
+}
+
+std::optional<TSystemTimestamp> EstimateEventTimestamp(
+    TSystemTimestamp now,
+    i64 readyCount,
+    std::optional<double> desiredRate)
+{
+    if (readyCount == 0 || now == ZeroSystemTimestamp) {
+        return now;
+    }
+    if (!desiredRate || *desiredRate <= 0) {
+        return std::nullopt;
+    }
+
+    const long double lagSeconds = static_cast<long double>(readyCount) / *desiredRate;
+    // Zero is reserved for an unknown timestamp.
+    if (lagSeconds >= now.Underlying()) {
+        return TSystemTimestamp(1);
+    }
+    return TSystemTimestamp(now.Underlying() - static_cast<ui64>(lagSeconds));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -87,10 +97,6 @@ TKeyVisitor::TKeyVisitor(
     TDynamicKeyVisitorContextPtr dynamicContext)
     : Context_(std::move(context))
     , DynamicContext_(std::move(dynamicContext))
-    , Throttler_(
-        BuildThrottlerConfig(),
-        Context_->Logger,
-        Context_->Profiler.WithPrefix("/throttler").WithMemOnly())
     , Logger(Context_->Logger)
     , Store_(New<TKeyVisitorStore>(
         Context_->ComputationId,
@@ -100,6 +106,8 @@ TKeyVisitor::TKeyVisitor(
         Context_->KeyVisitorStates,
         Logger))
     , BackgroundFillError_(Context_->StatusProfiler->ErrorState("/background_fill"))
+    , ScannedBlocksCounter_(Context_->Profiler.WithMemOnly().Counter("/throttler/value"))
+    , ScanRateLimitGauge_(Context_->Profiler.WithMemOnly().Gauge("/throttler/limit"))
     , RegisteredCounter_(Context_->Profiler.WithMemOnly().Counter("/registered_count"))
     , PersistedCounter_(Context_->Profiler.WithMemOnly().Counter("/persisted_count"))
 {
@@ -143,6 +151,7 @@ TKeyVisitor::TKeyVisitor(
                     joiner->ValidateTimestampFilter();
                 }
                 joiner->ValidateListable();
+                HasVisitorDrivenJoiner_ = true;
             } catch (const std::exception& ex) {
                 THROW_ERROR_EXCEPTION(
                     "External state joiner %Qv cannot serve key visitor stream %Qv",
@@ -153,6 +162,7 @@ TKeyVisitor::TKeyVisitor(
         }
     }
 
+    ScanRateLimitGauge_.Update(ComputeMaxScanRate() / HashBlockSize);
     const auto now = TInstant::Now();
     ScannedKeyRate_.Update(0, now);
     ScannedHashRate_.Update(0, now);
@@ -162,9 +172,18 @@ TKeyVisitor::TKeyVisitor(
 TFuture<void> TKeyVisitor::Init(bool upstreamCompleted)
 {
     return BIND([this, strongThis = MakeStrong(this), upstreamCompleted] {
-        WaitFor(Store_->Init()).ThrowOnError();
+        auto timestamp = WaitFor(Context_->TimeProvider->GetTimestamp(/*barrier*/ true))
+            .ValueOrThrow();
+        ScanClockOrigin_ = LastBudgetUpdate_ = TInstant::Seconds(timestamp.Underlying());
+        ScanClock_.Restart();
+        WaitFor(Store_->Init(ScanClockOrigin_, DynamicContext_->DynamicSpec->Period))
+            .ThrowOnError();
+        // Keep sub-hash credit on the same clock phase across ownership changes.
+        AvailableHashes_ = std::fmod(TInstant::Now().MicroSeconds() * (ComputeMaxScanRate() / 1'000'000), 1.0L);
+        FinalPassCommitted_ = Store_->IsFinalPassComplete();
         if (upstreamCompleted) {
-            SetUpstreamCompleted();
+            // The signal predates restoration. A slow read may span several rounds.
+            OnUpstreamCompleted(ScanClockOrigin_);
         }
         BackgroundFillExecutor_ = New<TPeriodicExecutor>(
             Context_->SerializedInvoker,
@@ -188,8 +207,16 @@ void TKeyVisitor::Reconfigure(TDynamicKeyVisitorContextPtr dynamicContext)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
     YT_VERIFY(dynamicContext);
+    if (dynamicContext->DynamicSpec->Period != DynamicContext_->DynamicSpec->Period ||
+        dynamicContext->DynamicSpec->CatchupSpeedupMultiplier != DynamicContext_->DynamicSpec->CatchupSpeedupMultiplier)
+    {
+        ScansInvalidated_ |= dynamicContext->DynamicSpec->Period != DynamicContext_->DynamicSpec->Period;
+        AvailableHashes_ = 0;
+        DueHashes_ = 0;
+        LastBudgetUpdate_ = ScanClockOrigin_ + ScanClock_.GetElapsedTime();
+    }
     DynamicContext_ = std::move(dynamicContext);
-    Throttler_.Reconfigure(BuildThrottlerConfig());
+    ScanRateLimitGauge_.Update(ComputeMaxScanRate() / HashBlockSize);
     if (BackgroundFillExecutor_) {
         BackgroundFillExecutor_->SetPeriod(DynamicContext_->DynamicSpec->BackgroundFillPeriod);
     }
@@ -204,25 +231,31 @@ void TKeyVisitor::UpdateWatermarkState(TWatermarkStatePtr watermarkState)
 void TKeyVisitor::SetUpstreamCompleted()
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
+    OnUpstreamCompleted(ScanClockOrigin_ + ScanClock_.GetElapsedTime());
+}
+
+void TKeyVisitor::OnUpstreamCompleted(TInstant now)
+{
     if (!DynamicContext_->DynamicSpec->Finite) {
         // Dropped, not just ignored: a rotation must not inherit a signal taken back.
         UpstreamCompleted_ = false;
+        Store_->CancelCompletion();
         return;
     }
     if (UpstreamCompleted_) {
         return;
     }
     UpstreamCompleted_ = true;
-    // A pass that has swept nothing yet began at or after the completion moment, so it can
-    // be the final one; a pass already in flight is left to finish and the rotation marks
-    // the next one instead. A scan that is still awaiting its snapshot also counts as
-    // already in flight: it may have started before the last upstream write became visible.
-    const bool canFinalizeCurrentPass =
-        Store_->HasCurrentPassSweptNothing() &&
-        Scans_.empty();
-    if (canFinalizeCurrentPass || !DynamicContext_->DynamicSpec->FullFinalPass) {
-        Store_->MarkCurrentPassFinal();
+    DueHashes_ = 0;
+    if (!DynamicContext_->DynamicSpec->FullFinalPass) {
+        // A suspended read may now belong to a range finalized in place.
+        ScansInvalidated_ = true;
     }
+    Store_->OnUpstreamCompleted(
+        now,
+        DynamicContext_->DynamicSpec->Period,
+        DynamicContext_->DynamicSpec->FullFinalPass,
+        !Scans_.empty());
     if (BackgroundFillExecutor_) {
         BackgroundFillExecutor_->ScheduleOutOfBand();
     }
@@ -239,13 +272,18 @@ std::vector<TVisit> TKeyVisitor::GetNextBatch(i64 batchSize)
     while (std::ssize(result) < batchSize && !Buffer_.empty()) {
         auto& front = Buffer_.front();
         const i64 want = batchSize - std::ssize(result);
+        if (!front.Visits.empty()) {
+            const auto& visit = front.Visits.front();
+            PendingMinSystemTimestamp_ = std::min(PendingMinSystemTimestamp_, visit.SystemTimestamp);
+            PendingMinEventTimestamp_ = std::min(PendingMinEventTimestamp_, visit.EventTimestamp);
+        }
         if (std::ssize(front.Visits) <= want) {
             // Consume the whole chunk and promote its full range.
             for (auto& visit : front.Visits) {
                 result.push_back(std::move(visit));
             }
             BufferRowCount_ -= std::ssize(front.Visits);
-            Store_->MarkCommitted(front.Range);
+            Store_->MarkProcessed(front.Range, std::ssize(front.Visits));
             Buffer_.pop_front();
         } else {
             // Take a prefix; split the chunk's range at the first remaining
@@ -259,88 +297,136 @@ std::vector<TVisit> TKeyVisitor::GetNextBatch(i64 batchSize)
             front.Visits.erase(front.Visits.begin(), front.Visits.begin() + want);
             front.Range.Lower = std::move(splitKey);
             BufferRowCount_ -= want;
-            Store_->MarkCommitted(takenRange);
+            Store_->MarkProcessed(takenRange, want);
             break;
         }
     }
-    if (!result.empty()) {
-        PendingProcessedCount_ += std::ssize(result);
+    PendingProcessedCount_ += std::ssize(result);
+    if (HasVisitorDrivenJoiner_) {
+        for (const auto& visit : result) {
+            PendingJoinerKeys_.insert(visit.Key);
+        }
     }
     return result;
 }
 
-THashMap<TStreamId, TInflightStreamTraverseDataPtr> TKeyVisitor::BuildInflight(TSystemTimestamp now) const
+THashMap<TStreamId, TInflightStreamTraverseDataPtr> TKeyVisitor::BuildInflight(TSystemTimestamp now)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
     auto inflight = New<TInflightStreamTraverseData>();
     inflight->Suspended = DynamicContext_->Draining;
-    inflight->Empty =
-        Store_->IsCurrentPassFinal() && Store_->IsAllCommitted() && Buffer_.empty();
-    inflight->InflightMetrics->ReadyCount = BufferRowCount_;
-    if (inflight->Empty) {
-        inflight->InflightMetrics->NewCountPerSec = 0;
-    } else {
-        // Bootstrap from paired totals until the EMA window matures, even if the buffer fills first.
-        const auto keyRate = ScannedKeyRate_.GetLastRate().value_or(ScannedKeyRate_.GetTotal());
-        const auto hashRate = ScannedHashRate_.GetLastRate().value_or(ScannedHashRate_.GetTotal());
-        if (hashRate > 0) {
-            double estimatedKeyCount = keyRate / hashRate * GetRangeHashSpan(Context_->PartitionRange);
-            double periodSeconds = DynamicContext_->DynamicSpec->Period.SecondsFloat();
-            inflight->InflightMetrics->NewCountPerSec = estimatedKeyCount / periodSeconds;
-            if (auto passStartedAt = Store_->GetMinPassStartedAt(); passStartedAt && now > *passStartedAt) {
-                double elapsedSeconds = now.Underlying() - passStartedAt->Underlying();
-                // Missed periods do not enqueue extra passes; scanned work already includes the buffer.
-                double overdueFraction = std::max(
-                    0.0,
-                    std::min(1.0, elapsedSeconds / periodSeconds) - Store_->GetScannedFraction());
-                double readyCount = BufferRowCount_ + std::ceil(estimatedKeyCount * overdueFraction);
-                inflight->InflightMetrics->ReadyCount = readyCount >= static_cast<double>(std::numeric_limits<i64>::max())
-                    ? std::numeric_limits<i64>::max()
-                    : static_cast<i64>(readyCount);
+    inflight->Empty = FinalPassCommitted_;
+    auto& metrics = inflight->InflightMetrics;
+    metrics->Count = Store_->EstimateDueVisitCount(
+        now,
+        DynamicContext_->DynamicSpec->Period,
+        TKeyVisitorStore::EProgress::Committed);
+    metrics->ReadyCount = metrics->Count;
+    metrics->NewCountPerSec = FinalPassCommitted_ ? std::optional(0.0) : GetDesiredVisitRate();
+    metrics->OfferedCountPerSec = metrics->NewCountPerSec;
+    metrics->ProcessedCountPerSec = ProcessedRate_.GetDecayedRate();
+    if (!inflight->Empty) {
+        auto timestamp = EstimateEventTimestamp(now, metrics->Count, metrics->NewCountPerSec)
+            .value_or(ZeroSystemTimestamp);
+        auto system = std::min(timestamp, PendingMinSystemTimestamp_);
+        auto event = std::min(timestamp, PendingMinEventTimestamp_);
+        // Each page shares one pair of timestamps. Event time can decrease between pages.
+        for (const auto& entry : Buffer_) {
+            if (!entry.Visits.empty()) {
+                system = std::min(system, entry.Visits.front().SystemTimestamp);
+                event = std::min(event, entry.Visits.front().EventTimestamp);
             }
         }
-    }
-    inflight->InflightMetrics->Count = *inflight->InflightMetrics->ReadyCount;
-    inflight->InflightMetrics->OfferedCountPerSec = inflight->InflightMetrics->NewCountPerSec;
-    inflight->InflightMetrics->ProcessedCountPerSec = ProcessedRate_.GetDecayedRate();
-    if (!inflight->Empty && !Buffer_.empty() && !Buffer_.front().Visits.empty()) {
-        const auto& head = Buffer_.front().Visits.front();
-        inflight->MinSystemTimestamp = head.SystemTimestamp;
-        inflight->MinEventTimestamp = head.EventTimestamp;
+        inflight->MinSystemTimestamp = system;
+        inflight->MinEventTimestamp = event;
     }
     THashMap<TStreamId, TInflightStreamTraverseDataPtr> result;
     result[Context_->StreamId] = std::move(inflight);
     return result;
 }
 
+std::optional<double> TKeyVisitor::GetDesiredVisitRate() const
+{
+    // Use paired totals until the first rate sample is available.
+    const auto keyRate = ScannedKeyRate_.GetLastRate().value_or(ScannedKeyRate_.GetTotal());
+    const auto hashRate = ScannedHashRate_.GetLastRate().value_or(ScannedHashRate_.GetTotal());
+    if (hashRate <= 0) {
+        return std::nullopt;
+    }
+
+    const auto estimatedKeyCount = keyRate / hashRate * GetRangeHashSpan(Context_->PartitionRange);
+    return estimatedKeyCount / DynamicContext_->DynamicSpec->Period.SecondsFloat();
+}
+
 void TKeyVisitor::Sync(NApi::IDynamicTableTransactionPtr transaction)
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
+    FinalPassSynced_ = Store_->IsFinalPassComplete();
     Store_->Sync(std::move(transaction));
 }
 
 void TKeyVisitor::Commit()
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
+    Store_->Commit();
+    FinalPassCommitted_ = FinalPassSynced_;
     ProcessedRate_.Inc(PendingProcessedCount_);
     PersistedCounter_.Increment(PendingProcessedCount_);
     PendingProcessedCount_ = 0;
+    PendingMinSystemTimestamp_ = InfinitySystemTimestamp;
+    PendingMinEventTimestamp_ = InfinitySystemTimestamp;
+    PendingJoinerKeys_.clear();
 }
 
-THashRangeThrottler::TConfig TKeyVisitor::BuildThrottlerConfig() const
+long double TKeyVisitor::ComputeMaxScanRate() const
 {
-    return {
-        .HashCount = GetRangeHashLength(Context_->PartitionRange),
-        .SweepPeriod = DynamicContext_ && DynamicContext_->DynamicSpec
-            ? DynamicContext_->DynamicSpec->Period
-            : TDuration::Zero(),
-    };
+    const auto& spec = DynamicContext_->DynamicSpec;
+    return static_cast<long double>(GetRangeHashSpan(Context_->PartitionRange)) *
+        std::min(MaxCatchupSpeedup, spec->CatchupSpeedupMultiplier) / spec->Period.SecondsFloat();
 }
 
-bool TKeyVisitor::IsInCatchup() const
+void TKeyVisitor::RefillScanBudget(TInstant now)
 {
-    YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
-    return InCatchup_;
+    const auto& spec = DynamicContext_->DynamicSpec;
+    const auto elapsed = now - LastBudgetUpdate_;
+    if (elapsed < spec->BackgroundFillPeriod) {
+        return;
+    }
+
+    const auto width = GetRangeHashSpan(Context_->PartitionRange);
+    const auto rate = ComputeMaxScanRate();
+    // Keep whole hashes until they are due, including the last indivisible hash of a narrow partition.
+    const auto burst = std::max(TDuration::Seconds(1), spec->BackgroundFillPeriod);
+    const auto earned = AvailableHashes_ + rate * std::min(elapsed, burst).SecondsFloat();
+    const auto whole = std::floor(earned);
+    const auto capacity = std::ceil(rate * burst.SecondsFloat());
+    AvailableHashes_ = std::min<long double>(width, std::min(whole, capacity) + (earned - whole));
+    LastBudgetUpdate_ = now;
+
+    DueHashes_ = Store_->GetDueHashCount(now, spec->Period);
+    for (const auto& [_, scan] : Scans_) {
+        // The unread suffix has already been reserved but is not buffered yet.
+        DueHashes_ -= std::min(DueHashes_, GetRangeHashSpan(scan.Range));
+    }
+}
+
+void TKeyVisitor::TScan::DiscardListed() const
+{
+    for (const auto& source : Sources) {
+        if (source.Joiner) {
+            source.Joiner->RetainListed(Range, {});
+        }
+    }
+}
+
+void TKeyVisitor::DiscardScans()
+{
+    for (const auto& [_, scan] : Scans_) {
+        scan.DiscardListed();
+    }
+    Scans_.clear();
+    ScansInvalidated_ = false;
+    DueHashes_ = 0;
 }
 
 TKeyVisitor::TScan TKeyVisitor::StartScan(TKeyRange range)
@@ -441,7 +527,7 @@ TKeyVisitor::TScan TKeyVisitor::StartScan(TKeyRange range)
                     return joiner->List(joinerFilter, limit, offset);
                 },
                 .ContributesKeys = contributesKeys,
-                .Joiner = (!contributesKeys || timestampUpperBound) ? joiner : nullptr,
+                .Joiner = joiner,
             });
         }
     }
@@ -514,7 +600,7 @@ TKey TKeyVisitor::ReadScanPages(TScan* scan, i64 rowBudget)
 void TKeyVisitor::RunBackgroundFillIteration()
 {
     YT_ASSERT_SERIALIZED_INVOKER_AFFINITY(Context_->SerializedInvoker);
-    if (DoRunBackgroundFillIteration() == EIterationOutcome::ContinueImmediately) {
+    if (DoRunBackgroundFillIteration() == EIterationOutcome::ContinueImmediately && BackgroundFillExecutor_) {
         BackgroundFillExecutor_->ScheduleOutOfBand();
     }
 }
@@ -552,29 +638,47 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
         return EIterationOutcome::Idle;
     }
 
-    auto range = Store_->GetNextRange();
-    if (!range) {
-        if (!Store_->IsAllCommitted() || Store_->IsCurrentPassFinal()) {
-            return EIterationOutcome::Idle;
+    const auto nowOnPlan = ScanClockOrigin_ + ScanClock_.GetElapsedTime();
+    const auto period = DynamicContext_->DynamicSpec->Period;
+    // Only the fill loop can release scans. A signal may arrive while List is suspended.
+    if (Store_->TryStartFinalPass(nowOnPlan) || ScansInvalidated_) {
+        DiscardScans();
+    }
+    RefillScanBudget(nowOnPlan);
+    auto findScan = [&] (const TKeyRange& range) {
+        // Consumption may have coalesced the reserved suffix with an adjacent range.
+        auto it = Scans_.lower_bound(range.Lower);
+        return it != Scans_.end() && it->first < range.Upper ? it : Scans_.end();
+    };
+    auto range = Store_->GetNextRange(nowOnPlan, period, [&] (const TKeyRange& candidate) {
+        if (findScan(candidate) != Scans_.end()) {
+            return true;
         }
-        Store_->StartNewPass(/*finalPass*/ UpstreamCompleted_);
-        return EIterationOutcome::ContinueImmediately;
+        auto key = PendingJoinerKeys_.lower_bound(candidate.Lower);
+        if (key != PendingJoinerKeys_.end() && *key < candidate.Upper) {
+            return false;
+        }
+        return (DueHashes_ > 0 && AvailableHashes_ >= 1) || GetRangeHashSpan(candidate) == 0;
+    });
+    if (!range) {
+        return EIterationOutcome::Idle;
     }
 
-    auto scanIt = Scans_.find(range->Lower);
+    auto scanIt = findScan(*range);
     if (scanIt == Scans_.end()) {
-        // Catch-up scales the scanned slice (not the throttler config) — Reconfigure
-        // would drop accumulated delays and briefly free-run.
-        const auto length = GetRangeHashLength(*range);
-        auto acquired = Throttler_.TryAcquireAvailable(length);
-        if (acquired == 0) {
+        const auto length = GetRangeHashSpan(*range);
+        const auto requested = std::min(length, DueHashes_);
+        const auto acquired = AvailableHashes_ >= requested ? requested : static_cast<ui64>(AvailableHashes_);
+        if (length > 0 && acquired == 0) {
             return EIterationOutcome::Idle;
         }
-        if (InCatchup_) {
-            const auto scaled = acquired * DynamicContext_->DynamicSpec->CatchupSpeedupMultiplier;
-            acquired = scaled >= length ? length : static_cast<ui64>(scaled);
-        }
+
         scanIt = Scans_.emplace(range->Lower, StartScan(TruncateRangeHashLength(*range, acquired))).first;
+        AvailableHashes_ -= acquired;
+        DueHashes_ -= acquired;
+        const auto remainder = UnreportedHashes_ + acquired % HashBlockSize;
+        ScannedBlocksCounter_.Increment(acquired / HashBlockSize + remainder / HashBlockSize);
+        UnreportedHashes_ = remainder % HashBlockSize;
     }
 
     auto& scan = scanIt->second;
@@ -582,54 +686,36 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
         .Lower = scan.Range.Lower,
         .Upper = ReadScanPages(&scan, DynamicContext_->DynamicSpec->MaxScanRowsPerIteration),
     };
-    if (readRange.Lower == readRange.Upper) {
+    if (ScansInvalidated_ || readRange.Lower == readRange.Upper) {
         return EIterationOutcome::ContinueImmediately;
     }
 
     const auto [now, uniqueSeqNo] = WaitFor(Context_->TimeProvider->GenerateGlobalUniqueSeqNo())
         .ValueOrThrow();
 
+    if (ScansInvalidated_) {
+        return EIterationOutcome::ContinueImmediately;
+    }
+
     auto end = scan.Matches.lower_bound(readRange.Upper);
     std::set<TKey> sortedKeys(scan.Matches.begin(), end);
     for (const auto& source : scan.Sources) {
-        if (source.Joiner) {
+        if (source.Joiner && (!source.ContributesKeys || scan.TimestampUpperBound)) {
             source.Joiner->RetainListed(readRange, sortedKeys);
         }
     }
     scan.Matches.erase(scan.Matches.begin(), end);
-    Store_->MarkBuffered(readRange, now);
-
     const auto observationTime = TInstant::Now();
     ScannedKeyRate_.Inc(std::ssize(sortedKeys), observationTime);
-    ScannedHashRate_.Inc(GetRangeHashSpan(readRange), observationTime);
-
-    // Snapshot schedule lag once: anchors both the per-visit EventTimestamp
-    // stamp and the catch-up toggle. Sweep anchor = oldest non-Pending
-    // interval's PassStartedAt (persisted in key_visitor_states, so it
-    // survives restart/rebalance); on a fresh pass we fall back to "now".
-    const auto period = DynamicContext_->DynamicSpec->Period;
-    const ui64 nowSeconds = now.Underlying();
-    const auto minPassStartedAt = Store_->GetMinPassStartedAt();
-    const ui64 startSeconds = minPassStartedAt
-        ? minPassStartedAt->Underlying()
-        : nowSeconds;
-    const double elapsedSeconds = nowSeconds > startSeconds
-        ? static_cast<double>(nowSeconds - startSeconds)
-        : 0.0;
-    const double scheduledSeconds = Store_->GetScannedFraction() * period.SecondsFloat();
-    const double rawLagSeconds = elapsedSeconds - scheduledSeconds;
-    const auto scheduleLagSeconds = static_cast<ui64>(std::max(0.0, rawLagSeconds));
-
-    InCatchup_ = rawLagSeconds >
-        DynamicContext_->DynamicSpec->CatchupLagThreshold.SecondsFloat();
+    const auto span = GetRangeHashSpan(readRange);
+    ScannedHashRate_.Inc(span, observationTime);
 
     TBufferEntry entry;
     entry.Range = readRange;
     if (!sortedKeys.empty()) {
-        // EventTimestamp = scheduled visit time = now − scheduleLag (clamped
-        // to "now" so it never exceeds current YT time).
-        const auto expectedEventTimestamp = TSystemTimestamp(nowSeconds - scheduleLagSeconds);
-
+        // Timestamp the start of this page, including previously generated pages in the progress.
+        const auto readyCount = Store_->EstimateDueVisitCount(now, period, TKeyVisitorStore::EProgress::Generated);
+        const auto eventTimestamp = EstimateEventTimestamp(now, readyCount, GetDesiredVisitRate()).value_or(now);
         i64 index = 0;
         for (const auto& key : sortedKeys) {
             TVisit visit;
@@ -638,7 +724,7 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
                 Context_->StreamId,
                 LexicographicallySerialize(index));
             visit.SystemTimestamp = now;
-            visit.EventTimestamp = expectedEventTimestamp;
+            visit.EventTimestamp = eventTimestamp;
             visit.AlignmentTimestamp = now;
             visit.StreamId = Context_->StreamId;
             visit.Key = key;
@@ -647,6 +733,13 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
             ++index;
         }
     }
+
+    // Interpolate sub-second boundaries between whole-second YT timestamps.
+    auto visitTime = period.MicroSeconds() % TDuration::Seconds(1).MicroSeconds() == 0
+        ? TInstant::Seconds(now.Underlying())
+        : ScanClockOrigin_ + ScanClock_.GetElapsedTime();
+    Store_->MarkBuffered(readRange, visitTime, period);
+
     if (!entry.Visits.empty()) {
         RegisteredCounter_.Increment(std::ssize(entry.Visits));
     }
@@ -660,7 +753,7 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
         return EIterationOutcome::ContinueImmediately;
     }
     Scans_.erase(scanIt);
-    return EIterationOutcome::Idle;
+    return EIterationOutcome::ContinueImmediately;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

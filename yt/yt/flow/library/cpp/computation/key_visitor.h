@@ -12,7 +12,6 @@
 #include <yt/yt/flow/library/cpp/common/visit.h>
 
 #include <yt/yt/flow/library/cpp/misc/counter.h>
-#include <yt/yt/flow/library/cpp/misc/hash_range_throttler.h>
 #include <yt/yt/flow/library/cpp/status_profiler/status_profiler.h>
 
 #include <yt/yt/flow/library/cpp/tables/key_states.h>
@@ -26,6 +25,8 @@
 #include <yt/yt/core/concurrency/periodic_executor.h>
 
 #include <yt/yt/core/logging/log.h>
+
+#include <yt/yt/core/profiling/timing.h>
 
 #include <yt/yt/library/profiling/sensor.h>
 
@@ -106,7 +107,7 @@ public:
 
     //! Single-entry inflight map; Empty becomes true once the Final pass is
     //! fully committed and the buffer is drained.
-    THashMap<TStreamId, TInflightStreamTraverseDataPtr> BuildInflight(TSystemTimestamp now) const;
+    THashMap<TStreamId, TInflightStreamTraverseDataPtr> BuildInflight(TSystemTimestamp now);
 
     //! Persists the coverage diff produced since the last Sync.
     void Sync(NApi::IDynamicTableTransactionPtr transaction);
@@ -117,11 +118,6 @@ public:
     //! Stops the background fill executor so the owner can drop its last
     //! strong reference. Idempotent.
     void Stop();
-
-    //! True while the throttler is scaled up by `CatchupSpeedupMultiplier` to
-    //! drain accumulated schedule lag. Intended for tests; production code
-    //! observes the throttler rate.
-    bool IsInCatchup() const;
 
 private:
     struct TScanSource
@@ -141,11 +137,12 @@ private:
         std::vector<TScanSource> Sources;
         //! Matching keys read ahead of the common cursor.
         std::set<TKey> Matches;
+
+        void DiscardListed() const;
     };
 
     const TKeyVisitorContextPtr Context_;
     TDynamicKeyVisitorContextPtr DynamicContext_;
-    THashRangeThrottler Throttler_;
     const NLogging::TLogger Logger;
 
     const TKeyVisitorStorePtr Store_;
@@ -155,17 +152,25 @@ private:
     TWatermarkStatePtr WatermarkState_;
 
     bool UpstreamCompleted_ = false;
+    bool FinalPassSynced_{};
+    bool FinalPassCommitted_{};
 
     //! Partial scans indexed by the next pending lower bound in the coverage store.
     std::map<TKey, TScan> Scans_;
+    bool ScansInvalidated_ = false;
+
+    // Joiners retain one listed row per key until preload in the current epoch.
+    bool HasVisitorDrivenJoiner_ = false;
+    std::set<TKey> PendingJoinerKeys_;
 
     THashSet<TStateName> NonVisitorJoinerWarned_;
 
-    //! Catch-up mode toggle. Flips to true when the schedule lag exceeds
-    //! `CatchupLagThreshold` and scales the throttler by `CatchupSpeedupMultiplier`.
-    //! Mutated only on transitions in DoRunBackgroundFillIteration to avoid
-    //! churning Throttler_.Reconfigure on every iteration.
-    bool InCatchup_ = false;
+    NProfiling::TWallTimer ScanClock_;
+    TInstant ScanClockOrigin_;
+    TInstant LastBudgetUpdate_;
+    long double AvailableHashes_ = 0;
+    ui64 DueHashes_{};
+    ui64 UnreportedHashes_{};
 
     //! One chunk of background-prefetched coverage: the sub-range that the
     //! filler MarkScanned'd, plus the visits whose keys still live in it.
@@ -191,6 +196,11 @@ private:
     // Visits whose coverage transaction has committed, not merely prefetched or consumed.
     TSimpleEmaCounter ProcessedRate_;
     i64 PendingProcessedCount_ = 0;
+    TSystemTimestamp PendingMinSystemTimestamp_ = InfinitySystemTimestamp;
+    TSystemTimestamp PendingMinEventTimestamp_ = InfinitySystemTimestamp;
+
+    const NProfiling::TCounter ScannedBlocksCounter_;
+    const NProfiling::TGauge ScanRateLimitGauge_;
 
     //! Worker-side raw counters surfaced as
     //! /key_visitor_streams/{registered,persisted}_count, mirroring
@@ -211,12 +221,16 @@ private:
         ContinueImmediately,
     };
 
+    void OnUpstreamCompleted(TInstant now);
+    void DiscardScans();
     TScan StartScan(TKeyRange range);
     TKey ReadScanPages(TScan* scan, i64 rowBudget);
     void RunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIteration();
     EIterationOutcome DoRunBackgroundFillIterationGuarded();
-    THashRangeThrottler::TConfig BuildThrottlerConfig() const;
+    std::optional<double> GetDesiredVisitRate() const;
+    long double ComputeMaxScanRate() const;
+    void RefillScanBudget(TInstant now);
 };
 
 DEFINE_REFCOUNTED_TYPE(TKeyVisitor);
