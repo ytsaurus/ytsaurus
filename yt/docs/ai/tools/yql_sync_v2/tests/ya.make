@@ -8,6 +8,7 @@ TEST_SRCS(
     test_pipeline.py
     test_publication.py
     test_quality.py
+    test_topics.py
 )
 
 PEERDIR(

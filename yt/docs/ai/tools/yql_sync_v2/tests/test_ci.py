@@ -27,7 +27,7 @@ else:
 
 
 class CIContractTest(unittest.TestCase):
-    def test_graph_executes_six_independent_processes(self):
+    def test_graph_executes_seven_independent_processes(self):
         flow = yaml.safe_load((ROOT / "ci/flow.a.yaml").read_text())["ci"]["flows"]["yql-docs-sync-v2"]
         self.assertEqual(list(flow["jobs"]), list(STAGES))
         with tempfile.TemporaryDirectory() as tmp:
@@ -38,6 +38,10 @@ class CIContractTest(unittest.TestCase):
                 values = config["prepare"]["environment"]["values"]
                 self.assertEqual(values["SYNC_PROFILE"], "live")
                 self.assertEqual(values["SYNC_ALLOW_PUBLISH"], "yes")
+                self.assertNotIn("SYNC_LIMIT", values)
+                self.assertIn("flow-vars.date_from", values["SYNC_DATE_FROM"])
+                self.assertIn("flow-vars.date_to", values["SYNC_DATE_TO"])
+                self.assertEqual(values.get("SYNC_BUILD_DOCS") == "yes", stage == "verify")
                 self.assertNotIn("SYNC_REVISION", values)
                 self.assertNotIn("SYNC_REPLAY_PR", values)
                 self.assertIn("yql-docs-sync-v2", config["run"]["cmd_line"])
@@ -50,15 +54,35 @@ class CIContractTest(unittest.TestCase):
                     source = config["prepare"]["sandbox"]["resources"]["input"]["filter"]["id"]
                     self.assertIn(f"tasks.{STAGES[index-1]}.resources", source)
                     env["SYNC_INPUT"] = str(previous)
-                subprocess.run(
+                proc = subprocess.run(
                     [*COMMAND, env["SYNC_STAGE"]], cwd=COMMAND_CWD, env=env, check=True, capture_output=True
                 )
                 output = Path(tmp) / stage
+                result_config = config["result"]
+                self.assertEqual(result_config["output"]["files"]["summary"]["label"], "summary")
+                self.assertTrue(result_config["files"]["summary"]["process_on_error"])
+                self.assertEqual(result_config["ci"]["badges"]["details"]["file"]["label"], "badges")
+                exported = result_config["output"]["ci"]["sandbox"]["resources"]
+                self.assertEqual(set(exported), {"data", "preview"} if stage == "publish" else {"data"})
+                summary = (output / "summary.txt").read_text()
+                self.assertIn(summary, proc.stdout.decode())
+                badges = [json.loads(row) for row in (output / "badges.jsonl").read_text().splitlines()]
+                self.assertEqual(badges[0]["status"], "SUCCESSFUL")
+                self.assertTrue(badges[0]["text"])
+                if stage == "discover":
+                    self.assertIn("PR 42", summary)
+                    self.assertEqual(badges[1]["url"], "https://a.yandex-team.ru/review/42")
+                elif stage == "analyze":
+                    self.assertIn("PR 42 — Feature X", summary)
+                elif stage == "research":
+                    self.assertIn("Public — перенести · Internal — перенести", summary)
+                elif stage == "writer":
+                    self.assertIn("infradocs-yfm-writer", summary)
                 self.assertEqual(json.loads((output / "status.json").read_bytes())["status"], "passed")
                 previous = output / config["result"]["files"]["data"]["path"]
             result = json.loads(previous.read_bytes())
             self.assertEqual(result["state"]["proposal"]["status"], "ready")
-            self.assertEqual(len(result["attempts"]), 4)
+            self.assertEqual(len(result["attempts"]), 6)
             self.assertNotIn("publication", result["state"])
             self.assertIn("Локальная оговорка", (previous.parent / "proposal.diff").read_text())
             preview = config["result"]["files"]["preview"]["path"]
@@ -71,6 +95,8 @@ class CIContractTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             event = json.loads((Path(tmp) / "status.json").read_bytes())
             self.assertIn("предыдущему", event["error"])
+            self.assertIn("предыдущему", (Path(tmp) / "summary.txt").read_text())
+            self.assertEqual(json.loads((Path(tmp) / "badges.jsonl").read_text())["status"], "FAILED")
             self.assertEqual(json.loads((Path(tmp) / "result.json").read_bytes())["status"], "failed")
             from yt.docs.ai.tools.yql_sync_v2.report import summarize
 

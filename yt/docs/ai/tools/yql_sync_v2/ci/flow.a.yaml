@@ -23,7 +23,8 @@ any:
     spec: {id: "${context.secret_uid}", key: eliza_token}
   parameters: &parameters
     SYNC_PROFILE: live
-    SYNC_LIMIT: ${to_string(not_null(flow-vars.batch_size, `3`))}
+    SYNC_DATE_FROM: ${to_string(not_null(flow-vars.date_from, ''))}
+    SYNC_DATE_TO: ${to_string(not_null(flow-vars.date_to, ''))}
     SYNC_PR: ${to_string(not_null(flow-vars.source_pr, ''))}
     SYNC_ALLOW_PUBLISH: "yes"
   arc-token: &arc-token
@@ -46,15 +47,31 @@ any:
     files: &result-files
       data: {path: result.json, optional: true, process_on_error: true}
       status: {path: status.json, process_on_error: true}
+      summary: {path: summary.txt, optional: true, process_on_error: true}
+      badges: {path: badges.jsonl, optional: true, process_on_error: true}
       attempts: {path: attempts.json, optional: true, process_on_error: true}
     sandbox:
       resources: &result-resources
+        summary:
+          spec: {type: OTHER_RESOURCE, description: 'Краткий отчёт этапа'}
+          file: {label: summary}
+          options: {pack_type: raw}
         data:
           spec: {type: OTHER_RESOURCE, description: 'YQL docs v2: stage data'}
           file: {label: data}
           options: {pack_type: raw}
+    ci:
+      badges:
+        details: {file: {label: badges}}
+        report:
+          sandbox:
+            resource:
+              label: summary
+              module: LOG
+              proxy_link: {enabled: true}
     output: &result-output
       files:
+        summary: {label: summary, strip_lines: true}
         status: {label: status, strip_lines: true}
       ci:
         sandbox:
@@ -68,7 +85,7 @@ ci:
       jobs:
         discover:
           <<: *job
-          title: Найти интервал и проверить стек PR
+          title: Отобрать изменения YQL за период
           input:
             config:
               prepare:
@@ -137,7 +154,7 @@ ci:
               result: *result
         edit:
           <<: *job
-          title: Подготовить целевые страницы YT
+          title: Подготовить правки по статьям и функциям
           needs: research
           input:
             config:
@@ -161,9 +178,9 @@ ci:
                     ELIZA_TOKEN: *model-token
               run: *run
               result: *result
-        verify:
+        writer:
           <<: *job
-          title: Независимо проверить текст и патч
+          title: Отредактировать текст по infradocs-yfm-writer
           needs: edit
           input:
             config:
@@ -177,6 +194,32 @@ ci:
                     input:
                       filter:
                         id: ${tasks.edit.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
+                environment:
+                  values:
+                    <<: *parameters
+                    SYNC_STAGE: writer
+                  sources:
+                    ARC_TOKEN: *arc-token
+                    SYNC_INPUT: *input-resource
+                    ELIZA_TOKEN: *model-token
+              run: *run
+              result: *result
+        verify:
+          <<: *job
+          title: Независимо проверить текст и патч
+          needs: writer
+          input:
+            config:
+              prepare:
+                arc: *arc
+                secrets:
+                  reader: *reader
+                  model: *model
+                sandbox:
+                  resources:
+                    input:
+                      filter:
+                        id: ${tasks.writer.resources[?type == 'OTHER_RESOURCE'].id | single(@)}
                 environment:
                   values:
                     <<: *parameters

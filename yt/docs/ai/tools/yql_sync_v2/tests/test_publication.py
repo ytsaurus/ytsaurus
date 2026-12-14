@@ -168,7 +168,10 @@ class SharingTest(unittest.TestCase):
         repo = ExampleRepository()
         backend = ci_step.Eliza(repo)
         previous = dict(
-            profile="live", stage="verify", revision=SNAP, config=dict(limit=3, source_pr=None, backend=backend.model)
+            profile="live",
+            stage="verify",
+            revision=SNAP,
+            config=dict(date_from="", date_to="", source_pr=None, backend=backend.model),
         )
         state = dict(proposal=dict(status="ready"), batch=dict(items=[dict(commit=CHANGE)]), decisions=[])
         publication = dict(url="https://a.yandex-team.ru/review/111", status="created")

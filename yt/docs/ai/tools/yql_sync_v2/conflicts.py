@@ -334,7 +334,7 @@ def review_files(repo, state, calls, rules, check_proof):
     return {"files_hash": digest(state["draft"]["files"]), "items": rows}
 
 
-def review(repo, state, calls, rules, check_proof):
+def review(repo, state, calls, rules, check_proof, finish_text):
     current = state
     history = []
     for attempt in range(3):
@@ -353,11 +353,13 @@ def review(repo, state, calls, rules, check_proof):
         previous.update({r["path"]: r for r in corrected})
         current = {**current, "decisions": list(previous.values())}
         current["draft"] = draft(repo, current)
+        finish_text(repo, current, calls)
     if history:
         result.update(
             first_review=history[0],
             history=history,
             revised_files=current["draft"]["files"],
+            revised_editing=current["editing"],
             revised_decisions=current["decisions"],
             original_draft_hash=digest(state["draft"]),
         )

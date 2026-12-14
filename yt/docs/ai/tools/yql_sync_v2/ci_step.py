@@ -14,6 +14,7 @@ from .labels import sync_labels
 from .pipeline import STAGES, run_stage
 from .publisher import IMPORT_EDITOR, publish_pr, publish_repair, share_import
 from .repository import Repository
+from .summary import write_summary
 
 
 def build_candidate(repo, state, work):
@@ -74,7 +75,18 @@ def require_built(state):
 
 
 def run_job(
-    stage, profile, repo, backend, revision, previous, work, limit=3, source_pr=None, publish=False, replay=None
+    stage,
+    profile,
+    repo,
+    backend,
+    revision,
+    previous,
+    work,
+    source_pr=None,
+    publish=False,
+    replay=None,
+    date_from="",
+    date_to="",
 ):
     idx = STAGES.index(stage)
     if replay and (profile != "shadow" or publish):
@@ -86,7 +98,7 @@ def run_job(
         or previous.get("revision") != revision
     ):
         raise ValueError("Ресурс не соответствует предыдущему кубику, профилю или снимку")
-    config = {"limit": limit, "source_pr": source_pr, "backend": backend.model}
+    config = {"date_from": date_from, "date_to": date_to, "source_pr": source_pr, "backend": backend.model}
     if replay:
         config["replay"] = list(replay)
     if idx and previous["config"] != config:
@@ -96,10 +108,26 @@ def run_job(
         from .discussion import replies
 
         state["batch"]["replies"] = replies(state)
-    state = run_stage(stage, state, repo, backend, work, revision, limit, source_pr, replay)
+    state = run_stage(
+        stage,
+        state,
+        repo,
+        backend,
+        work,
+        revision,
+        source_pr=source_pr,
+        replay=replay,
+        date_from=date_from,
+        date_to=date_to,
+    )
     updates = list(previous.get("label_sync", []))
     sharing = list(previous.get("sharing", []))
-    if stage == "discover" and profile == "live" and not source_pr and os.environ.get("SYNC_ALLOW_PUBLISH") == "yes":
+    if (
+        stage == "discover"
+        and profile == "live"
+        and not (source_pr or date_from or date_to)
+        and os.environ.get("SYNC_ALLOW_PUBLISH") == "yes"
+    ):
         sharing.extend(share_import(node["id"], node["end"]) for node in state["batch"]["stack"])
         updates.append(sync_labels(repo, revision))
     if profile == "live" and source_pr and state["batch"].get("repair"):
@@ -113,7 +141,7 @@ def run_job(
     if publish:
         if stage != "publish" or profile != "live" or not isinstance(backend, Eliza):
             raise ValueError("Публикация доступна только в отдельном последнем задании live")
-        if state["proposal"].get("questions") and (not source_pr or state["batch"]["contiguous"]):
+        if state["proposal"].get("questions") and (state["batch"]["contiguous"] or state["batch"].get("repair")):
             from .discussion import publish_questions
 
             state["comment_ids"] = publish_questions(state, repo)
@@ -191,8 +219,9 @@ def main():
                     revision,
                     previous,
                     work,
-                    int(os.environ.get("SYNC_LIMIT", "3")),
-                    source_pr,
+                    source_pr=source_pr,
+                    date_from=os.environ.get("SYNC_DATE_FROM", "").strip(),
+                    date_to=os.environ.get("SYNC_DATE_TO", "").strip(),
                     publish=(profile == "live" and stage == "publish"),
                     replay=replay,
                 )
@@ -300,6 +329,7 @@ def main():
                 "rejected": rejected,
             },
         )
+    write_summary(dest, stage, event, result["state"] if event["status"] == "passed" else {})
     write_json(dest / "status.json", event)
     print(json.dumps(event, ensure_ascii=False), flush=True)
     return 0 if event["status"] == "passed" else 1

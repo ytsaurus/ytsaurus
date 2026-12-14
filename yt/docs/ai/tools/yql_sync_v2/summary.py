@@ -1,0 +1,201 @@
+"""Короткие результаты для вкладок Badges и Output в CI."""
+
+import json
+import os
+import re
+from collections import Counter
+from pathlib import PurePosixPath
+
+ACTIONS = {"transfer": "перенести", "adapt": "адаптировать", "skip": "пропустить", "manual": "нужно уточнить"}
+OUTCOMES = {
+    "empty": "За выбранный период новых правок нет.",
+    "ready": "Пакет готов к ревью.",
+    "research_only": "Только отчёт. Перед этим периодом остались необработанные правки.",
+    "needs_review": "Нужно уточнить применимость к YT.",
+    "blocked_parent": "Публикацию блокирует конфликт в предыдущем PR.",
+    "repair_ready": "Исправление конфликта проверено.",
+    "repair_published": "Исправление уже в PR.",
+    "repair_replay": "Воспроизведено исправление конфликта.",
+    "repair_needs_review": "Есть нерешённые конфликты.",
+}
+
+
+def brief(value, size=165):
+    text = " ".join(str(value).split())
+    for key in ("ARC_TOKEN", "ELIZA_TOKEN", "YT_TOKEN", "QT_TOKEN", "CI_TOKEN"):
+        secret = os.environ.get(key)
+        if secret:
+            text = text.replace(secret, "***")
+    text = re.sub(r"(?i)\b(OAuth|Bearer)\s+\S+", r"\1 ***", text)
+    if len(text) <= size:
+        return text
+    prefix = text[: size - 1]
+    return (prefix.rpartition(" ")[0] or prefix).rstrip(" ,.") + "…"
+
+
+def source(item):
+    return f"PR {item['pr_id']}" if item.get("pr_id") else "Коммит " + item["commit"][:12]
+
+
+def short_fact(row):
+    snippet = row.get("short")
+    if isinstance(snippet, str) and snippet.strip() and len(snippet) <= 120:
+        return snippet.strip()
+    return brief(row["claim"], 200)
+
+
+def stage_lines(stage, state):
+    batch = state["batch"]
+    items = batch["items"]
+    deferred = batch.get("deferred", {})
+    repair = batch.get("repair")
+    if repair:
+        yield f"Исправление конфликта в PR {repair['id']}. Файлов с конфликтами — {len(batch['parent_conflicts'])}."
+        if stage in ("discover", "analyze"):
+            yield from batch["parent_conflicts"]
+        elif stage == "research":
+            for row in state["decisions"]:
+                yield f"{row['path']} — {row['reason']}"
+    elif stage == "discover":
+        period = batch.get("period")
+        if period:
+            dates = " — ".join(dict.fromkeys([period["date_from"], period["date_to"]]))
+            yield f"{dates} (МСК). Выбрано изменений — {len(items)}. Осталось в очереди — {batch['remaining_source_changes']}."
+            if period["earlier_changes"] and period["automatic"]:
+                yield f"Включены более ранние правки — {period['earlier_changes']}."
+            elif period["earlier_changes"]:
+                yield f"До начала периода осталось необработанных изменений — {period['earlier_changes']}."
+        for item in items:
+            yield f"{source(item)} — {brief(item['title'], 110)}"
+        if not items:
+            yield "Новых изменений за период нет."
+        elif not batch["contiguous"]:
+            yield "Есть пропуск в очереди. Только отчёт, без публикации и комментариев."
+    elif stage == "analyze":
+        claims = state["claims"] + deferred.get("analyzed_claims", [])
+        if claims:
+            yield "Изменения в документации YQL. Применимость к YT проверит следующий этап."
+        for item in items + deferred.get("items", []):
+            if item.get("analysis_error"):
+                yield f"{source(item)} — не удалось разобрать. {item['analysis_error']}"
+                continue
+            rows = [c for c in claims if c["commit"] == item["commit"] and c["kind"] != "metadata"]
+            if not rows:
+                yield f"{source(item)} — только служебные правки."
+            rows.sort(key=lambda c: c["kind"] != "product")
+            for row in rows[:3]:
+                yield f"{source(row)} — {short_fact(row)}"
+            if len(rows) > 3:
+                yield f"{source(item)} — ещё {len(rows) - 3} в полном разборе."
+        if not items and not deferred:
+            yield "Нет новых PR для разбора."
+    elif stage == "research":
+        decisions = {r["id"]: r for r in state["decisions"]}
+        if not items:
+            yield "Нет утверждений для проверки."
+        for item in items:
+            facts = [c for c in state["claims"] if c["commit"] == item["commit"] and c["kind"] != "metadata"]
+            if not facts:
+                yield f"{source(item)} — служебные правки пропущены."
+                continue
+            audiences = []
+            for audience in ("public", "internal"):
+                counts = Counter(decisions[c["id"]][audience]["decision"] for c in facts)
+                actions = ", ".join(ACTIONS[k] + (f" {v}" if len(facts) > 1 else "") for k, v in counts.items())
+                audiences.append(audience.title() + " — " + actions)
+            yield f"{source(item)} · " + " · ".join(audiences)
+            blocked = [
+                c for c in facts if any(decisions[c["id"]][a]["decision"] == "manual" for a in ("public", "internal"))
+            ]
+            for claim in blocked[:2]:
+                row = decisions[claim["id"]]
+                where = " и ".join(a.title() for a in ("public", "internal") if row[a]["decision"] == "manual")
+                yield f"Нужно уточнить для {where} · {short_fact(claim)}"
+            if len(blocked) > 2:
+                yield f"Ещё вопросов в полном разборе — {len(blocked) - 2}."
+    if stage == "edit":
+        draft = state["draft"]
+        yield f"Подготовлено файлов — {len(draft['files'])}."
+        for group in draft.get("groups", []):
+            pages = ", ".join(group["articles"]) or "служебные изменения"
+            yield f"{pages} — {', '.join(group['sources'])}"
+        counts = Counter(r["action"] for r in draft.get("outcomes", []))
+        if counts:
+            yield f"Изменено — {counts['edited']}, уже описано — {counts['already']}, пропущено — {counts['skipped']}."
+        if draft.get("pending"):
+            yield "Редактура отложена до уточнения фактов."
+    elif stage == "writer":
+        result = state["editing"]
+        if result["pages"]:
+            yield f"infradocs-yfm-writer · Проверено страниц — {len(result['pages'])}."
+            for row in result["pages"]:
+                yield f"{PurePosixPath(row['path']).relative_to('yt/docs')} — {row['summary']}"
+        else:
+            yield "Нет нового текста для редактуры."
+    elif stage == "verify":
+        check = state["verification"]
+        if check.get("questions"):
+            yield "Есть открытые вопросы. Публикация остановлена."
+        elif repair:
+            yield f"Принято исправлений — {sum(r['verdict'] == 'accept' for r in check['items'])} из {len(check['items'])}."
+        elif items:
+            yield f"Независимая проверка пройдена. Утверждений — {len(state['claims'])}. Доработок — {len(check['history'])}."
+        else:
+            yield "Нет изменений для проверки."
+        if check.get("build"):
+            yield "Успешная сборка " + check["build"]["target"]
+    elif stage == "publish":
+        proposal = state["proposal"]
+        url = (state.get("publication") or {}).get("url")
+        yield f"Импортный PR — {url}" if url else OUTCOMES[proposal["status"]]
+        if proposal.get("questions"):
+            yield f"Вопросов для уточнения — {len(proposal['questions'])}."
+    if deferred.get("items"):
+        yield f"Отложено изменений — {len(deferred['items'])}, начиная с {source(deferred['items'][0])}."
+
+
+def write_summary(dest, stage, event, state):
+    failed = event["status"] == "failed"
+    if failed:
+        lines = ["Ошибка. " + brief(event.get("error", "Не удалось выполнить этап."))]
+    else:
+        lines = [brief(line, 240) for line in stage_lines(stage, state)]
+    text = "\n".join(lines) + "\n"
+    (dest / "summary.txt").write_text(text, encoding="utf-8")
+    print(text, end="", flush=True)
+    badges = [
+        dict(
+            id="yql-" + stage,
+            module="DOCS",
+            status="FAILED" if failed else "SUCCESSFUL",
+            text=brief(" · ".join(lines), 240),
+        )
+    ]
+    if not failed:
+        if stage == "discover":
+            seen = set()
+            for item in state["batch"]["items"]:
+                pr = str(item.get("pr_id"))
+                if not pr.isdigit() or pr in seen:
+                    continue
+                seen.add(pr)
+                if len(seen) > 5:
+                    break
+                badges.append(
+                    dict(
+                        id="source-" + pr,
+                        module="ARCADIA",
+                        status="SUCCESSFUL",
+                        text=brief(f"PR {pr} — {item['title']}"),
+                        url="https://a.yandex-team.ru/review/" + pr,
+                    )
+                )
+        elif stage == "publish":
+            url = (state.get("publication") or {}).get("url", "")
+            if re.fullmatch(r"https://a\.yandex-team\.ru/review/\d+/?", url):
+                badges.append(
+                    dict(id="import", module="ARCADIA", status="SUCCESSFUL", url=url, text="Открыть PR в YT")
+                )
+    (dest / "badges.jsonl").write_text(
+        "".join(json.dumps(badge, ensure_ascii=False) + "\n" for badge in badges), encoding="utf-8"
+    )

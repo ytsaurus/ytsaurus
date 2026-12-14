@@ -2,10 +2,11 @@ import hashlib
 import json
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import Mock
 
-from yt.docs.ai.tools.yql_sync_v2.discover import CHECKPOINT, SOURCE, discover
+from yt.docs.ai.tools.yql_sync_v2.discover import CHECKPOINT, SOURCE, discover, select_period
 
 BASE = "1" * 40
 SNAPSHOT = "f" * 40
@@ -41,6 +42,40 @@ class DiscoverTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.output = Path(temp.name) / "batch"
+
+    def test_calendar_window_in_moscow_and_automatic_catchup(self):
+        days = [
+            "2026-09-08T20:59:59Z",
+            "2026-09-08T21:00:00Z",
+            "2026-09-09T22:59:59+02:00",
+            "2026-09-09T21:00:00Z",
+        ]
+        rows = [dict(landing(i), date=stamp) for i, stamp in enumerate(days, 1)]
+        today = date(2026, 9, 10)
+        automatic, period = select_period(rows, today=today)
+        self.assertEqual(automatic, rows[:3])
+        self.assertEqual(period["earlier_changes"], 1)
+        self.assertEqual(period["date_to"], "2026-09-09")
+        for start, end in (("2026-09-09", ""), ("", "2026-09-09"), ("2026-09-09", "2026-09-09")):
+            explicit, period = select_period(rows, start, end, today=today)
+            self.assertEqual(explicit, rows[1:3])
+            self.assertFalse(period["automatic"])
+        self.assertEqual(select_period(rows, "2026-09-08", "2026-09-09", today=today)[0], rows[:3])
+
+    def test_period_includes_every_change_without_skipping_unseen_revisions(self):
+        rows = [dict(landing(9), date="2026-09-08"), *[landing(i, str(i)) for i in range(10, 16)]]
+        _, arc = reader(rows[::-1])
+        result = discover(arc, SNAPSHOT, None, self.output, date_from="2026-09-10")
+        self.assertFalse(result["contiguous"])
+        self.assertEqual([r["revision"] for r in result["items"]], list(range(10, 16)))
+        self.assertEqual(result["remaining_source_changes"], 1)
+
+    def test_invalid_or_mixed_period_fails_closed(self):
+        for start, end in (("2026-09-10", "2026-09-08"), ("20260230", ""), ("bad", ""), ("", "2027-01-01")):
+            with self.assertRaises(ValueError):
+                select_period([], start, end, today=date(2026, 9, 10))
+        with self.assertRaisesRegex(ValueError, "несовместим"):
+            discover(Mock(), SNAPSHOT, None, self.output, date_from="2026-09-10", source_pr=17)
 
     def test_scoped_patches_in_landing_order_and_limit(self):
         entries = [landing(12, "102"), landing(11), landing(10, "100")]

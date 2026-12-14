@@ -52,7 +52,7 @@ class FlowTest(unittest.TestCase):
             state = run_stage(stage, state, self.repo, self.agent, self.work, SNAP, 3, source_pr)
         return state
 
-    def test_six_stages_preserve_local_content_and_prepare_review(self):
+    def test_seven_stages_preserve_local_content_and_prepare_review(self):
         state = self.run_to()
         pr = state["proposal"]
         self.assertEqual(pr["status"], "ready")
@@ -62,9 +62,9 @@ class FlowTest(unittest.TestCase):
         self.assertTrue(pr["description"].startswith(state["draft"]["pr_summary"]))
         self.assertNotIn("Сохранили оговорку YT", pr["description"])
         self.assertIn("Сохранили оговорку YT", pr["report"])
-        self.assertEqual(self.agent.calls, ["analyze", "research", "edit", "verify"])
+        self.assertEqual(self.agent.calls, ["analyze", "research", "edit", "writer", "writer", "verify"])
         self.assertEqual(self.run_to(), state)
-        self.assertEqual(len(self.agent.calls), 4)
+        self.assertEqual(len(self.agent.calls), 6)
 
     def test_summary_lists_distinct_sources_even_without_article_changes(self):
         items = [{"pr_id": x, "commit": CHANGE} for x in (42, 42, 43, None)]
@@ -247,7 +247,9 @@ class FlowTest(unittest.TestCase):
         self.agent = capture
         self.repo.data[SYNC_RULES] = "Правило с закреплённой ревизии"
         self.run_to()
-        self.assertEqual(seen, dict.fromkeys(("analyze", "research", "edit", "verify"), self.repo.data[SYNC_RULES]))
+        self.assertEqual(
+            seen, dict.fromkeys(("analyze", "research", "edit", "writer", "verify"), self.repo.data[SYNC_RULES])
+        )
 
     def test_failed_proof_keeps_verified_prefix(self):
         for n in (4, 5):

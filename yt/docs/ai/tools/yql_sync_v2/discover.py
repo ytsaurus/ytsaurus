@@ -7,17 +7,54 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 SOURCE = "yql/docs_yfm/main/ru"
 CHECKPOINT = "yt/docs/ru/yql/yql_docs_yfm.base_rev"
 HASH = re.compile(r"[0-9a-f]{40}")
+MOSCOW = timezone(timedelta(hours=3))
 
 
-def discover(arc, revision, limit, destination, *, target_revision=None, source_pr=None):
+def select_period(entries, date_from="", date_to="", *, today=None):
+    """Московские календарные даты включительно. Порядок всегда задаёт ревизия."""
+    today = today or datetime.now(MOSCOW).date()
+    automatic = not (date_from or date_to)
+    if automatic:
+        start = end = today - timedelta(days=1)
+    else:
+        try:
+            start = date.fromisoformat(date_from or date_to)
+            end = date.fromisoformat(date_to or date_from)
+            if (date_from and date_from != start.isoformat()) or (date_to and date_to != end.isoformat()):
+                raise ValueError
+        except ValueError:
+            raise ValueError("Для date_from и date_to нужны даты в формате ГГГГ-ММ-ДД") from None
+        if start > end or end > today:
+            raise ValueError("Начало периода не может быть позже конца, а конец — позже сегодняшней даты")
+
+    selected = []
+    older = 0
+    for entry in entries:
+        stamp = datetime.fromisoformat(entry["date"].replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=MOSCOW)
+        day = stamp.astimezone(MOSCOW).date()
+        if day < start:
+            older += 1
+        if day <= end and (automatic or day >= start):
+            selected.append(entry)
+    return selected, dict(
+        date_from=start.isoformat(), date_to=end.isoformat(), automatic=automatic, earlier_changes=older
+    )
+
+
+def discover(arc, revision, limit, destination, *, target_revision=None, source_pr=None, date_from="", date_to=""):
     """Читает курсор в revision. Записывает результат в новый каталог целиком."""
-    if not HASH.fullmatch(revision) or limit < 1:
+    if not HASH.fullmatch(revision) or (limit is not None and limit < 1):
         raise ValueError("Нужны полный хеш ревизии и положительный размер пакета")
+    if (date_from or date_to) and (limit is not None or source_pr is not None):
+        raise ValueError("Период несовместим с source_pr и диагностическим лимитом")
     if destination.exists():
         raise FileExistsError(f"Каталог результата уже существует: {destination}")
 
@@ -31,11 +68,15 @@ def discover(arc, revision, limit, destination, *, target_revision=None, source_
     history = arc("log", "--first-parent", "--json-lines", f"{base}..{revision}", SOURCE)
     entries = [json.loads(line) for line in history.splitlines()]
     entries.sort(key=lambda entry: int(entry["revision"]))
-    selected = entries[:limit]
+    period = None
     if source_pr is not None:
         selected = [entry for entry in entries if str(entry.get("attributes", {}).get("pr.id")) == str(source_pr)]
         if len(selected) != 1:
             raise ValueError(f"PR {source_pr} не найден однозначно в новом интервале")
+    elif limit is not None:
+        selected = entries[:limit]
+    else:
+        selected, period = select_period(entries, date_from, date_to)
     items = []
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         batch = Path(temp) / "batch"
@@ -68,6 +109,7 @@ def discover(arc, revision, limit, destination, *, target_revision=None, source_
             "schema_version": 1,
             "source_path": SOURCE,
             "snapshot": revision,
+            "period": period,
             "target_revision": target_revision or revision,
             "contiguous": selected == entries[: len(selected)],
             "merged_checkpoint": base,
@@ -95,7 +137,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arc-root", required=True, type=Path, help="Доступная для чтения рабочая копия")
     parser.add_argument("--revision", required=True, help="Полный хеш закреплённой ревизии trunk")
-    parser.add_argument("--limit", type=int, default=3, help="Максимум исходных изменений в пакете")
+    parser.add_argument("--date-from", default="", help="Первый день по Москве, ГГГГ-ММ-ДД")
+    parser.add_argument("--date-to", default="", help="Последний день включительно")
+    parser.add_argument("--limit", type=int, help="Только для диагностики первых N изменений очереди")
     parser.add_argument("--output", required=True, type=Path, help="Новый каталог в существующей папке")
     args = parser.parse_args()
 
@@ -106,7 +150,9 @@ def main():
     try:
         if Path(arc("root").decode().strip()).resolve() != args.arc_root.resolve():
             raise ValueError("--arc-root должен указывать на корень рабочей копии")
-        manifest = discover(arc, args.revision, args.limit, args.output)
+        manifest = discover(
+            arc, args.revision, args.limit, args.output, date_from=args.date_from, date_to=args.date_to
+        )
     except (OSError, ValueError, KeyError, IndexError, subprocess.CalledProcessError) as error:
         print(f"Ошибка подготовки пакета: {error}", file=sys.stderr)
         return 1
