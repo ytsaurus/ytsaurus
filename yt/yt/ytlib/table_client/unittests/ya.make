@@ -26,6 +26,7 @@ SRCS(
     schemaless_multi_chunk_writer_ut.cpp
     schemaless_column_ut.cpp
     string_column_ut.cpp
+    table_row_range_index_ut.cpp
     table_schema_ut.cpp
     timestamp_column_ut.cpp
     value_consumer_ut.cpp
