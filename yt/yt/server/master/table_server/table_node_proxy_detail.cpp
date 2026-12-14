@@ -325,7 +325,7 @@ void TTableNodeProxy::ListSystemAttributes(std::vector<TAttributeDescriptor>* de
         .SetExternal(isExternal)
         .SetOpaque(true));
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::HunkReferenceStatistics)
-        .SetExternal(isExternal && isDynamic)
+        .SetExternal(isExternal)
         .SetOpaque(true));
     descriptors->push_back(TAttributeDescriptor(EInternedAttributeKey::HunkStatistics)
         .SetExternal(isExternal && isDynamic)
