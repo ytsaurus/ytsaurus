@@ -17,6 +17,8 @@
 #include <yt/yt/core/yson/token_writer.h>
 #include <yt/yt/core/yson/null_consumer.h>
 
+#include <AggregateFunctions/AggregateFunctionAvg.h>
+#include <AggregateFunctions/AggregateFunctionSum.h>
 #include <AggregateFunctions/IAggregateFunction.h>
 
 #include <Columns/ColumnAggregateFunction.h>
@@ -61,6 +63,10 @@
 #include <IO/WriteBufferFromString.h>
 
 #include <library/cpp/iterator/functools.h>
+
+#include <library/cpp/yt/coding/varint.h>
+
+#include <library/cpp/yt/yson_string/format.h>
 
 #include <util/generic/buffer.h>
 
@@ -127,6 +133,11 @@ public:
     //! fill not all of the unversioned values, e.g. when converting Nullable columns.
     virtual void FillValueRange(TMutableRange<TUnversionedValue> values) = 0;
 
+    virtual bool TryFillCompositeValueRange(TMutableRange<TUnversionedValue> /*values*/, TBuffer* /*buffer*/)
+    {
+        return false;
+    }
+
     //! This method is used to fill "next" value from this column and pass it to the given
     //! YSON writer. If writer == nullptr, next value is simply ignored (which is useful
     //! when this converter is enclosed in Nullable converter).
@@ -172,6 +183,140 @@ private:
 };
 
 using TConverterPtr = std::unique_ptr<TConverterBase>;
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class TValue>
+TUnversionedValue MakeNumericStateValue(TValue value)
+{
+    if constexpr (std::is_floating_point_v<TValue>) {
+        return MakeUnversionedDoubleValue(value);
+    } else if constexpr (std::is_signed_v<TValue>) {
+        return MakeUnversionedInt64Value(value);
+    } else {
+        return MakeUnversionedUint64Value(value);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class TValue, bool IsAvg>
+class TNumericAggregateStateConverter
+    : public TConverterBase
+{
+public:
+    TNumericAggregateStateConverter(const DB::DataTypePtr& dataType, TLogicalTypePtr logicalType)
+        : TConverterBase(dataType)
+        , LogicalType_(std::move(logicalType))
+    { }
+
+    void InitColumn(const DB::IColumn* column) override
+    {
+        auto* stateColumn = DB::checkAndGetColumn<DB::ColumnAggregateFunction>(column);
+        YT_VERIFY(stateColumn);
+        States_ = &stateColumn->getData();
+        CurrentValueIndex_ = 0;
+    }
+
+    void FillValueRange(TMutableRange<TUnversionedValue> values) override
+    {
+        if constexpr (IsAvg) {
+            YT_ABORT();
+        } else {
+            for (auto [state, value] : Zip(*States_, values)) {
+                value = MakeNumericStateValue(reinterpret_cast<const TState*>(state)->sum);
+            }
+        }
+    }
+
+    bool TryFillCompositeValueRange(TMutableRange<TUnversionedValue> values, TBuffer* buffer) override
+    {
+        if constexpr (!IsAvg) {
+            return false;
+        } else {
+            // Reserve enough space for the whole column so row pointers stay valid.
+            constexpr i64 MaxStateSize = 5 + MaxVarUint64Size + MaxVarInt64Size;
+            buffer->Resize(std::ssize(values) * MaxStateSize);
+            i64 size = 0;
+            for (auto [state, value] : Zip(*States_, values)) {
+                auto* begin = buffer->data() + size;
+                auto* end = EncodeAvgState(*reinterpret_cast<const TState*>(state), begin);
+                value = MakeUnversionedCompositeValue(TStringBuf(begin, end - begin));
+                size += end - begin;
+            }
+            buffer->Resize(size);
+            return true;
+        }
+    }
+
+    void ExtractNextValueYson(TCheckedInDebugYsonTokenWriter* writer) override
+    {
+        const auto* state = reinterpret_cast<const TState*>((*States_)[CurrentValueIndex_++]);
+        if (!writer) {
+            return;
+        }
+
+        if constexpr (IsAvg) {
+            auto count = GetAvgStateCount(*state);
+            writer->WriteBeginList();
+            UnversionedValueToYson(MakeNumericStateValue(state->numerator), writer);
+            writer->WriteItemSeparator();
+            writer->WriteBinaryInt64(count);
+            writer->WriteEndList();
+        } else {
+            UnversionedValueToYson(MakeNumericStateValue(state->sum), writer);
+        }
+    }
+
+private:
+    using TState = std::conditional_t<
+        IsAvg,
+        DB::AvgFraction<TValue, DB::UInt64>,
+        DB::AggregateFunctionSumData<TValue>
+    >;
+
+    const TLogicalTypePtr LogicalType_;
+
+    const DB::ColumnAggregateFunction::Container* States_ = nullptr;
+    i64 CurrentValueIndex_ = 0;
+
+    static i64 GetAvgStateCount(const TState& state)
+    {
+        if (state.denominator > std::numeric_limits<i64>::max()) {
+            THROW_ERROR_EXCEPTION("Average aggregate state count %v exceeds the maximum YT Int64 value",
+                state.denominator);
+        }
+        return state.denominator;
+    }
+
+    static char* EncodeAvgState(const TState& state, char* output)
+    {
+        auto count = GetAvgStateCount(state);
+        using namespace NYson::NDetail;
+        *output++ = BeginListSymbol;
+        if constexpr (std::is_floating_point_v<decltype(state.numerator)>) {
+            *output++ = DoubleMarker;
+            memcpy(output, &state.numerator, sizeof(state.numerator));
+            output += sizeof(state.numerator);
+        } else if constexpr (std::is_signed_v<decltype(state.numerator)>) {
+            *output++ = Int64Marker;
+            output += WriteVarInt64(output, state.numerator);
+        } else {
+            *output++ = Uint64Marker;
+            output += WriteVarUint64(output, state.numerator);
+        }
+        *output++ = ItemSeparatorSymbol;
+        *output++ = Int64Marker;
+        output += WriteVarInt64(output, count);
+        *output++ = EndListSymbol;
+        return output;
+    }
+
+    TLogicalTypePtr BuildLogicalType(bool /*annotateUnderlyingWithNativeType*/) const override
+    {
+        return LogicalType_;
+    }
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -1143,18 +1288,20 @@ public:
         if (IsV1Type(logicalType) || isDecimal) {
             RootConverter_->FillValueRange(CurrentValues_);
         } else {
-            TBufferOutput output(Buffer_);
-            TZeroCopyOutputStreamWriter streamWriter(&output);
-            std::vector<size_t> offsets = {0};
-            for (size_t index = 0; index < column->size(); ++index) {
-                TCheckedInDebugYsonTokenWriter writer(&streamWriter);
-                RootConverter_->ExtractNextValueYson(&writer);
-                offsets.emplace_back(streamWriter.GetTotalWrittenSize());
-            }
-            for (size_t index = 0; index < column->size(); ++index) {
-                CurrentValues_[index].Type = EValueType::Composite;
-                CurrentValues_[index].Data.String = Buffer_.data() + offsets[index];
-                CurrentValues_[index].Length = offsets[index + 1] - offsets[index];
+            if (!RootConverter_->TryFillCompositeValueRange(CurrentValues_, &Buffer_)) {
+                TBufferOutput output(Buffer_);
+                TZeroCopyOutputStreamWriter streamWriter(&output);
+                std::vector<size_t> offsets = {0};
+                for (size_t index = 0; index < column->size(); ++index) {
+                    TCheckedInDebugYsonTokenWriter writer(&streamWriter);
+                    RootConverter_->ExtractNextValueYson(&writer);
+                    offsets.emplace_back(streamWriter.GetTotalWrittenSize());
+                }
+                for (size_t index = 0; index < column->size(); ++index) {
+                    CurrentValues_[index].Type = EValueType::Composite;
+                    CurrentValues_[index].Data.String = Buffer_.data() + offsets[index];
+                    CurrentValues_[index].Length = offsets[index + 1] - offsets[index];
+                }
             }
             #ifndef NDEBUG
 
@@ -1547,6 +1694,83 @@ private:
         return std::make_unique<TUnsupportedTypesToStringConverter>(dataType);
     }
 
+    template <class TArgument>
+    TConverterPtr CreateNumericAggregateStateConverter(
+        const DB::DataTypePtr& dataType,
+        const DB::IAggregateFunction& function,
+        EAggregateFunction aggregateFunction,
+        TLogicalTypePtr logicalType) const
+    {
+        using TValue = DB::NearestFieldType<TArgument>;
+        if (aggregateFunction == EAggregateFunction::Sum) {
+            using TSum = DB::AggregateFunctionSum<
+                TArgument,
+                TValue,
+                DB::AggregateFunctionSumData<TValue>,
+                DB::AggregateFunctionTypeSum
+            >;
+            if (dynamic_cast<const TSum*>(&function)) {
+                return std::make_unique<TNumericAggregateStateConverter<TValue, false>>(dataType, std::move(logicalType));
+            }
+        } else if (dynamic_cast<const DB::AggregateFunctionAvg<TArgument>*>(&function)) {
+            return std::make_unique<TNumericAggregateStateConverter<TValue, true>>(dataType, std::move(logicalType));
+        }
+        return nullptr;
+    }
+
+    TConverterPtr CreateSumAvgAggregateStateConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
+    {
+        const auto& stateType = static_cast<const DB::DataTypeAggregateFunction&>(*dataType);
+        auto function = stateType.getFunction();
+        auto argumentTypes = stateType.getArgumentsDataTypes();
+        if (!stateType.getParameters().empty() || argumentTypes.size() != 1) {
+            return nullptr;
+        }
+
+        const auto& argumentType = argumentTypes[0];
+        auto aggregateFunction = TryParseEnum<EAggregateFunction>(function->getName());
+        if (!aggregateFunction ||
+            (*aggregateFunction != EAggregateFunction::Sum && *aggregateFunction != EAggregateFunction::Avg) ||
+            !DB::isNativeNumber(argumentType))
+        {
+            return nullptr;
+        }
+
+        auto argumentConverter = CreateSimpleValueConverter(argumentType, /*logicalTypeHint*/ nullptr);
+        auto logicalArgumentType = argumentConverter->GetLogicalType(/*annotateWithNativeType*/ false);
+        auto logicalValueType = logicalArgumentType->AsSimpleTypeRef().GetElement();
+        if (!IsIntegralType(logicalValueType) && !IsFloatingPointType(logicalValueType)) {
+            return nullptr;
+        }
+        auto logicalType = AggregateStateLogicalType(*aggregateFunction, std::move(logicalArgumentType));
+        if (logicalTypeHint && *logicalTypeHint != *logicalType) {
+            THROW_ERROR_EXCEPTION("Cannot write ClickHouse aggregate state %Qv as YT type %Qv",
+                dataType->getName(),
+                *logicalTypeHint);
+        }
+        switch (argumentType->getTypeId()) {
+            #define CASE(typeId) \
+                case DB::TypeIndex::typeId: \
+                    return CreateNumericAggregateStateConverter<DB::typeId>(dataType, *function, *aggregateFunction, std::move(logicalType));
+
+            CASE(Int8)
+            CASE(Int16)
+            CASE(Int32)
+            CASE(Int64)
+            CASE(UInt8)
+            CASE(UInt16)
+            CASE(UInt32)
+            CASE(UInt64)
+            CASE(Float32)
+            CASE(Float64)
+
+            #undef CASE
+
+            default:
+                return nullptr;
+        }
+    }
+
     TConverterPtr CreateConverter(const DB::DataTypePtr& dataType, const TLogicalTypePtr& logicalTypeHint) const
     {
         // TODO(ivanzhukov): fully support logicalTypeHint in all converters
@@ -1595,6 +1819,9 @@ private:
                 return CreateMapConverter(dataType, logicalTypeHint);
             case DB::TypeIndex::AggregateFunction:
                 if (auto converter = CreateMinMaxAggregateStateConverter(dataType, logicalTypeHint)) {
+                    return converter;
+                }
+                if (auto converter = CreateSumAvgAggregateStateConverter(dataType, logicalTypeHint)) {
                     return converter;
                 }
                 [[fallthrough]];

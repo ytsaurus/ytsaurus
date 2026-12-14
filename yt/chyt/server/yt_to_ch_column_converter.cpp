@@ -2111,10 +2111,8 @@ private:
         auto aggregateFunction = aggregate.GetFunction();
         auto argumentType = aggregate.GetArgumentType()->AsSimpleTypeRef().GetElement();
         bool usesAccumulator = aggregateFunction == EAggregateFunction::Sum || aggregateFunction == EAggregateFunction::Avg;
-        if (usesAccumulator || argumentType == ESimpleLogicalValueType::Uuid) {
-            ValidateReadOnly(descriptor);
-        }
         if (argumentType == ESimpleLogicalValueType::Uuid) {
+            ValidateReadOnly(descriptor);
             return std::make_unique<TRawYsonToStringConverter>(descriptor, Settings_);
         }
         return CreateSimpleLogicalTypeConverter(
