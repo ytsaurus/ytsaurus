@@ -5969,6 +5969,18 @@ class TestHunksInStaticTable(TestSortedDynamicTablesBase):
         assert statistics["referenced_regular_disk_space"] == 340
         assert statistics["chunk_count"] == 1
 
+        assert get("//tmp/t/@hunk_reference_statistics") == {
+            "hunk_chunk_count": 1,
+            "local_referenced_data_weight": 260,
+            "local_referenced_data_size": 340,
+            "local_referenced_regular_disk_space": 340,
+            "local_referenced_erasure_disk_space": 0,
+            "global_referenced_regular_disk_space": 340,
+            "global_referenced_erasure_disk_space": 0,
+            "regular_disk_space": statistics["regular_disk_space"],
+            "erasure_disk_space": 0,
+        }
+
         # Hunk sealing statistics reach the native cell asynchronously.
         wait(lambda: get("//tmp/t/@snapshot_statistics")["chunk_count"] == 2)
 
