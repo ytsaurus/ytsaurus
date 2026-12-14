@@ -101,7 +101,7 @@ void TCypressShard::RegisterMetadata(auto&& registrar)
     PHOENIX_REGISTER_FIELD(3, Name_);
 }
 
-NYPath::TYPath TCypressShard::MaybeRewritePath(const NYPath::TYPath& path, bool useBetterCheckWhenRewritingPath)
+NYPath::TYPath TCypressShard::MaybeRewritePath(const NYPath::TYPath& path)
 {
     auto rootNode = GetRoot();
     if (rootNode->GetType() != NCypressClient::EObjectType::PortalExit) {
@@ -110,15 +110,6 @@ NYPath::TYPath TCypressShard::MaybeRewritePath(const NYPath::TYPath& path, bool 
     }
 
     auto exitNode = rootNode->As<TPortalExitNode>();
-
-    if (!useBetterCheckWhenRewritingPath) {
-        auto pathPrefix = exitNode->GetPath();
-        if (path.length() != pathPrefix.length() && path.StartsWith(pathPrefix)) {
-            return NObjectClient::FromObjectId(exitNode->GetId()) + path.substr(pathPrefix.length());
-        }
-
-        return path;
-    }
 
     TTokenizer prefixTokenizer(exitNode->GetPath());
     TTokenizer pathTokenizer(path);

@@ -92,10 +92,6 @@ void TDynamicCypressManagerConfig::Register(TRegistrar registrar)
         .GreaterThan(0)
         .DontSerializeDefault();
 
-    registrar.Parameter("use_better_check_when_rewriting_path", &TThis::UseBetterCheckWhenRewritingPath)
-        .Default(false)
-        .DontSerializeDefault();
-
     registrar.Parameter("graft_synchronization_period", &TThis::GraftSynchronizationPeriod)
         .Alias("portal_synchronization_period")
         .Default(TDuration::Minutes(1));
