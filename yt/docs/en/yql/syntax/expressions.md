@@ -72,6 +72,16 @@ The operators `+`, `-`, `*`, `/`, `%` are defined for [primitive data types](../
 
 For the Decimal data type, bankers rounding is used (to the nearest even integer).
 
+Starting with language version [2026.02](../changelog/2026.02.md#expressions), arithmetic operators support operands of different `Decimal(N, M)` types. YQL automatically converts both operands to a common `Decimal` type.
+
+YQL takes the maximum number of digits on each side of the decimal point separately. For example, `Decimal(10, 3)` and `Decimal(10, 2)` require eight digits before the decimal point and three after it.
+
+```yql
+SELECT Decimal("10", 10, 3) + Decimal("10", 10, 2) AS sum; -- 20, type Decimal(11, 3)
+```
+
+The query fails if the common type requires more than 35 digits. For example, `Decimal(35, 0)` and `Decimal(35, 35)` require 35 digits before the decimal point and another 35 after it.
+
 #### Examples
 
 ```yql

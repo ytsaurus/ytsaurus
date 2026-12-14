@@ -7,6 +7,9 @@ An important feature of algorithms is that changing the original message also ch
 
 ## List of functions
 
+Language version [2026.03](../../changelog/2026.03.md#digest-module) adds three functions. `Digest::Crc32` computes the IEEE CRC-32 checksum. `Digest::Sha224` and `Digest::Sha384` return SHA-224 and SHA-384 hashes as byte strings.
+
+* `Digest::Crc32(String{Flags:AutoMap}) -> Uint32`
 * `Digest::Crc32c(String{Flags::AutoMap}) -> Uint32`
 * `Digest::Crc64(String{Flags::AutoMap}) -> Uint64`
 * `Digest::Fnv32(String{Flags::AutoMap}) -> Uint32`
@@ -113,7 +116,9 @@ SELECT Digest::FarmHashFingerprint128("Who set this ancient quarrel new abroach?
 
 * `Digest::SuperFastHash(String{Flags:AutoMap}) -> Uint32`
 * `Digest::Sha1(String{Flags:AutoMap}) -> String`
+* `Digest::Sha224(String{Flags:AutoMap}) -> String`
 * `Digest::Sha256(String{Flags:AutoMap}) -> String`
+* `Digest::Sha384(String{Flags:AutoMap}) -> String`
 * `Digest::IntHash64(Uint64{Flags:AutoMap}) -> Uint64`
 
 * `Digest::XXH3(String{Flags:AutoMap}) -> Uint64`

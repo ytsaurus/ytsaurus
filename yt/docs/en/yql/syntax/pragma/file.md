@@ -44,17 +44,20 @@ Example:
 PRAGMA FileOption("<file-name>", "bypass_artifact_cache", "true");
 ```
 
-{% if audience == "internal" %}
 ## Folder {#folder}
 
 | Value type | Default value | Static/<br/>dynamic |
 | --- | --- | --- |
 | Two or three string arguments — prefix, URL, and optional token name | — | Static |
 
-Attach a set of files to the query by URL. Functions similar to adding a set of files using [PRAGMA File](#file) via direct links to files with aliases obtained by joining a prefix with the file name via `/`.
+Attaches files from a directory and its subdirectories to the query. As with [`PRAGMA File`](#file), each file has an alias. It consists of the prefix, a slash (`/`), and the relative file path. You can pass a token name as the third argument to access the files.
 
-If the token name if specified, its value will be used to access the target system.
-{% endif %}
+For example, suppose that the `//home/data` directory on `<cluster>` contains a file named `dir/message.txt` with the text `hello`. This query returns `hello`.
+
+```yql
+PRAGMA Folder("files", "yt://<cluster>/home/data");
+SELECT FileContent("files/dir/message.txt");
+```
 
 ## Library
 
@@ -91,11 +94,43 @@ IMPORT a SYMBOLS $x;
 SELECT $x;
 ```
 
+## DynamicLibrary {#dynamiclibrary}
+
+In language version [2026.03](../../changelog/2026.03.md#dynamic-libraries), you can register a library directly in a query. Use [DynamicImport](../../builtins/basic.md#dynamicimport) to access the expressions that the library exports.
+
+#|
+|| **Arguments** | **Default** | **Pragma type** ||
+|| Two or three strings — module name, library code, and syntax (optional) | — | Static ||
+|#
+
+```yql
+$content = '$value = ' || CAST(42 AS String) || '; EXPORT $value;';
+PRAGMA DynamicLibrary('computed', $content, 'yql');
+$value = DynamicImport('computed', '$value');
+SELECT $value; -- 42
+```
+
+- Specify a nonempty module name without `/`. In this example, the full module name is `/dynlib/computed`. YQL preserves the extension, so `name` and `name.sql` are different modules. If you register the same name more than once, YQL uses the first declaration.
+- Pass the library code as a string literal or a named string expression (`$content`).
+- Specify the syntax as `'yql'` (SQL v1, the default) or `'yqls'` (S-expressions). SQL code can start with `--!ansi_lexer`.
+
+To generate library code, you can use expressions exported by previously declared libraries. This also works for chains of dependencies. YQL registers those libraries before it evaluates the expression that generates the code.
+
+YQL resolves `DynamicImport` calls inside a library when it processes the exported expression that uses them. This also applies to imports generated with [FuncCode](../../builtins/codegen.md#funccode) and [EvaluateCode](../../builtins/codegen.md#evaluatecode). The query fails if the module isn't registered by then or doesn't export the specified symbol.
+
+{% note warning %}
+
+Embedding unvalidated user input in the library's SQL code can lead to SQL injection. Keep user data separate from executable code. Use [QuoteCode](../../builtins/codegen.md#quotecode) and [EvaluateCode](../../builtins/codegen.md#evaluatecode) to work with query fragments.
+
+{% endnote %}
+
 ## Package
 
 | Value type | Default value | Static/<br/>dynamic |
 | --- | --- | --- |
 | Two or three arguments: package name, URL, and optional token | — | Static |
+
+In Query Tracker, specify a directory on a {{product-name}} cluster using the `yt://<cluster>/<path>` URL format.
 
 Attach a hierarchical set of files to the query by URL, treating them as a package with the specified name, an interrelated set of libraries.
 
@@ -139,20 +174,3 @@ PRAGMA override_library("project/package/maybe/nested/module/name.sql");
 IMPORT pkg.project.package.foo SYMBOLS $foo;
 SELECT $foo;
 ```
-
-{% if audience == "internal" %}
-
-  {% note warning %}
-
-  For PRAGMA `Folder`, only links to {{yql.pages.syntax.pragma.folder-note}} with resources containing the directory are supported.
-
-  {% endnote %}
-
-{% endif %}
-
-  {% note warning %}
-
-  For PRAGMA `Package`, only links to directories on {{product-name}} clusters are supported.
-
-  {% endnote %}
-

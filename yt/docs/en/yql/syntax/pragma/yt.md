@@ -327,7 +327,7 @@ Forced transformation is applied to input tables if they're used to write to out
 
 Enables early partition pruning: YQL excludes in advance the tables that definitely do not match the `WHERE` condition. Partitions are the tables selected by the `PARTITIONS` and `PARTITION_LIST` functions (and their `_STRICT` variants). Pruning happens before the data is read: for the excluded partitions, the query does not load the schemas and the metadata needed for reading. The pragma is useful when a query accesses many partitions, but the `WHERE` condition selects only some of them, for example, the daily tables for the last month.
 
-{% note warning %}
+{% note warning "Changes to the result schema" %}
 
 Pruning happens before table schemas are merged, so the result schema is determined only by the remaining partitions. The set of columns and their types may change. For example, if in an excluded table the `userId` column has the `Optional<Uint64>` type, and in the remaining tables it has the `Uint64` type, the column type in the result changes from `Optional<Uint64>` to `Uint64`. Keep this in mind if you process the result programmatically. This is why the pragma is disabled by default.
 
@@ -376,17 +376,19 @@ For more information about partition functions, see [Accessing multiple tables i
 
 #### Example {#early-partition-pruning-example}
 
+Suppose that tables with an `event_id` column have paths of the form `//home/daily_logs/<date>/<company>/event_log`. The date format is `YYYY-MM-DD`.
+
 ```yql
--- Let's assume that the //home/daily_logs directory has the following structure: //home/daily_logs/<date in YYYY-MM-DD format>/<company name>/event_log
 USE some_cluster;
 
 PRAGMA yt.EarlyPartitionPruning;
 
 SELECT company, event_id
 FROM PARTITIONS(`//home/daily_logs`, "${event_date:Date}/${company}/event_log")
--- YQL will exclude all tables whose date in the path is earlier than 2025-10-01, for all companies.
 WHERE event_date >= Date("2025-10-01");
 ```
+
+For any company, YQL can skip tables whose paths contain a date before `2025-10-01`.
 
 ## yt.ErasureCodecCpu {#erasure-codec-cpu}
 
@@ -878,9 +880,12 @@ Set the `min_locality_input_data_weight` setting in the operation specification 
 
 Pass the compatible part of the `WHERE` condition to {{product-name}} via [`input_query`]({{yt-docs-root}}/user-guide/data-processing/operations/operations-options#common_options). {{product-name}} uses `min`/`max` statistics to avoid reading chunks and blocks where the condition is definitely false. This pragma is useful for selective reading of large static tables with a strict schema.
 
-| Value type | Default | Static /<br/>dynamic |
-| --- | --- | --- |
-| Flag | false | Static |
+#|
+|| **Possible values** | **Default value** | **Type** ||
+|| Flag | `false` unless the service configuration specifies a different value | Static ||
+|#
+
+The pragma takes effect only if the YQL configuration for the cluster allows `input_query`.
 
 #### Example {#use-ql-filter-example}
 
@@ -896,7 +901,7 @@ WHERE key >= 1000 AND key < 2000;
 
 #### Result {#use-ql-filter-result}
 
-Compatible comparisons from `WHERE` are passed to `input_query`. If the table statistics prove that a chunk or block contains no `key` values within the specified range, {{product-name}} skips it without reading from disk. The rest of the condition continues to be evaluated using YQL.
+If filtering is available, YQL passes compatible comparisons from `WHERE` to `input_query`. If the table statistics prove that a chunk or block contains no `key` values within the specified range, {{product-name}} skips it without reading from disk. YQL checks the original `WHERE` condition for the rows that it reads.
 
 #### Notes and limitations {#use-ql-filter-limitations}
 
@@ -905,6 +910,7 @@ Compatible comparisons from `WHERE` are passed to `input_query`. If the table st
 * The table must have a strict schema.
 * Dynamic tables are not supported.
 * The pragma does not apply to tables with a custom schema or columns defined via `WITH SCHEMA` or `WITH COLUMNS`.
+* If the expression for `input_query` exceeds the depth limit, YQL omits `input_query` and evaluates the original `WHERE` condition as usual.
 
 ## yt.MinPublishedAvgChunkSize {#min-published-avg-chunk-size}
 
@@ -1047,9 +1053,12 @@ After you specify the `yt.StaticPool` pragma, the request will run in pool `<poo
 
 ## yt.PoolTrees {#pool-trees}
 
-| Possible values | Default value | Type |
-| --- | --- | --- |
-| A string with a list of tree names separated by any of the following characters: comma, semicolon, space, or ` | ` | Dynamic |
+#|
+|| **Possible values** | **Default value** | **Type** ||
+|| String with tree names separated by commas, semicolons, spaces, or vertical bars | — | Dynamic ||
+|#
+
+Use one separator between names, for example, `tree_a|tree_b`.
 
 Specifies pool trees for {{product-name}} operations. If the operation specification omits `pool_trees`, the scheduler uses the default tree from the [`//sys/pool_trees/@default_tree`]({{yt-docs-root}}/user-guide/data-processing/scheduler/pool-settings#pool_trees) attribute on the target cluster.
 
@@ -1552,6 +1561,20 @@ Enables writing complex-type values to tables using native support for complex t
 | Positive number | Unlimited | Dynamic |
 
 This sets an upper limit on the number of jobs that can run in parallel within a MapReduce operation.
+
+## yt.UseRPCWriterInDQ {#use-rpc-writer-in-dq}
+
+#|
+|| **Possible values** | **Default value** | **Type** ||
+|| Flag | `false` unless the service configuration specifies a different value | Dynamic ||
+|#
+
+Selects the protocol that the [DQ](global.md#dqengine) distributed query engine uses to write to {{product-name}} tables. This also applies when DQ writes the full query result.
+
+* `false` — DQ writes over HTTP.
+* `true` — DQ writes over RPC if the DQ worker was built for Linux. Other builds use HTTP.
+
+The pragma applies only to writes from DQ. It doesn't enable the engine.
 
 ## yt.UseSkiff {#use-skiff}
 
