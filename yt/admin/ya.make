@@ -15,6 +15,7 @@ IF (NOT OPENSOURCE)
         common/templates
         core
         core3
+        devcluster
         devil-hulk
         drive_monitor
         gh_ci_vm_image_builder
