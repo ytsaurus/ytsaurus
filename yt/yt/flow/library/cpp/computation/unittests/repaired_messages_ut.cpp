@@ -17,7 +17,10 @@
 
 #include <yt/yt/client/unittests/mock/client.h>
 
+#include <yt/yt/core/actions/current_invoker.h>
+
 #include <yt/yt/core/concurrency/delayed_executor.h>
+#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
@@ -36,12 +39,30 @@ using namespace NTableClient;
 using namespace NYTree;
 using namespace testing;
 
+std::vector<TInputMessageConstPtr> WaitForReaderBatch(
+    const TRepairReaderPtr& reader,
+    const THashSet<TStreamId>& streams,
+    TDuration pollPeriod = TDuration::Zero(),
+    i64 rowLimit = 1,
+    i64 byteLimit = 10_MB)
+{
+    std::vector<TInputMessageConstPtr> messages;
+    WaitForPredicate([&] {
+        messages = reader->GetNextBatch(streams, pollPeriod, rowLimit, byteLimit);
+        return !messages.empty();
+    });
+    return messages;
+}
+
 class TRepairedMessagesStoreTest
     : public Test
 {
 protected:
     TIntrusivePtr<StrictMock<TMockClient>> Client_;
     NTables::TRepairedMessagesStorePtr Store_;
+    NTables::TContextPtr Context_;
+    TPartitionPtr Partition_;
+    TComputationStreamSpecStoragePtr Streams_;
     IUnversionedRowsetPtr Rows_;
 
     void SetUp() override
@@ -65,9 +86,12 @@ protected:
             New<TTableSchema>(std::vector{TColumnSchema("key", EValueType::Uint64)}),
             CreatePayloadConverterCache(nullptr));
         auto partition = New<TPartition>();
+        Partition_ = partition;
+        Streams_ = streams;
         partition->ComputationId = TComputationId("capture");
         partition->SourceKey = MakeKey(ui64(7));
         auto context = New<NTables::TContext>();
+        Context_ = context;
         context->Client = Client_;
         context->PipelinePath = "//pipeline";
         context->LoadThroughputThrottler = New<TLoadThroughputThrottler>("Test", context->Logger, context->Profiler);
@@ -146,29 +170,190 @@ protected:
 TEST_W(TRepairedMessagesStoreTest, RepairReaderSkipsReadsUntilPollingIsAllowed)
 {
     auto reader = New<TRepairReader>(Store_, THashSet<TStreamId>{TStreamId("input")});
-    EXPECT_FALSE(reader->GetNextBatch({}, TDuration::Minutes(1), 1, 10_MB));
-    EXPECT_FALSE(reader->GetNextBatch({TStreamId("other")}, TDuration::Minutes(1), 1, 10_MB));
+    EXPECT_TRUE(reader->GetNextBatch({}, TDuration::Minutes(1), 1, 10_MB).empty());
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("other")}, TDuration::Minutes(1), 1, 10_MB).empty());
 
     auto emptyRows = CreateRowset(Rows_->GetSchema(), MakeSharedRange(std::vector<TUnversionedRow>{}));
-    EXPECT_CALL(*Client_, SelectRows(_, _))
-        .WillOnce(Return(MakeFuture(TSelectRowsResult{.Rowset = emptyRows})))
-        .WillOnce(Return(MakeFuture(TSelectRowsResult{.Rowset = Rows_})))
-        .WillOnce(Return(MakeFuture(TSelectRowsResult{.Rowset = emptyRows})));
+    int requests = 0;
+    EXPECT_CALL(*Client_, SelectRows(_, _)).Times(3).WillRepeatedly([&] (const auto&, const auto&) {
+        ++requests;
+        return MakeFuture(TSelectRowsResult{.Rowset = requests == 2 ? Rows_ : emptyRows});
+    });
 
-    auto future = reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 1, 10_MB);
-    ASSERT_TRUE(future);
-    EXPECT_TRUE(WaitFor(future).ValueOrThrow().empty());
-    EXPECT_FALSE(reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 1, 10_MB));
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 1, 10_MB).empty());
+    WaitForPredicate([&] {
+        return requests == 1;
+    });
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 1, 10_MB).empty());
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input"), TStreamId("timer")}, TDuration::Minutes(1), 1, 10_MB).empty());
 
-    TDelayedExecutor::WaitForDuration(TDuration::MilliSeconds(1));
-    future = reader->GetNextBatch({TStreamId("input")}, TDuration::MicroSeconds(1), 1, 10_MB);
-    ASSERT_TRUE(future);
-    EXPECT_EQ(WaitFor(future).ValueOrThrow().size(), 1u);
+    // Starting the second SELECT observes completion of the first empty scan.
+    EXPECT_EQ(WaitForReaderBatch(reader, {TStreamId("input")}).size(), 1u);
+    EXPECT_EQ(requests, 2);
 
-    future = reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 1, 10_MB);
-    ASSERT_TRUE(future);
-    EXPECT_TRUE(WaitFor(future).ValueOrThrow().empty());
-    EXPECT_FALSE(reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 1, 10_MB));
+    // A nonempty read clears the previous empty observation even if the poll period grew.
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Hours(1), 1, 10_MB).empty());
+    WaitForPredicate([&] {
+        return requests == 3;
+    });
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Hours(1), 1, 10_MB).empty());
+}
+
+TEST_W(TRepairedMessagesStoreTest, ChangedInputsKeepEmptyReadPollingDelay)
+{
+    auto reader = New<TRepairReader>(Store_, THashSet<TStreamId>{TStreamId("input"), TStreamId("other")});
+    auto emptyRows = MakeRows(TStreamId("input"), 0, 0);
+    auto started = NewPromise<void>();
+    EXPECT_CALL(*Client_, SelectRows(_, _)).WillOnce([&] (const auto&, const auto&) {
+        started.Set();
+        return MakeFuture(TSelectRowsResult{.Rowset = emptyRows});
+    });
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Hours(1), 1, 10_MB).empty());
+    WaitFor(started.ToFuture())
+        .ThrowOnError();
+    SwitchTo(GetCurrentInvoker());
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Hours(1), 1, 10_MB).empty());
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("other")}, TDuration::Hours(1), 1, 10_MB).empty());
+    // Run the reader and its nested store callback before allowing another SELECT.
+    SwitchTo(GetCurrentInvoker());
+    SwitchTo(GetCurrentInvoker());
+    Mock::VerifyAndClearExpectations(Client_.Get());
+
+    EXPECT_CALL(*Client_, SelectRows(HasSubstr("stream_id = \"other\""), _))
+        .WillOnce(Return(MakeFuture(TSelectRowsResult{.Rowset = MakeRows(TStreamId("other"), 0, 1)})));
+    EXPECT_EQ(WaitForReaderBatch(reader, {TStreamId("other")}).size(), 1u);
+}
+
+TEST_W(TRepairedMessagesStoreTest, ReaderDiscardsWholeResultWhenAllowedInputsChange)
+{
+    auto response = NewPromise<TSelectRowsResult>();
+    auto started = NewPromise<void>();
+    int requests = 0;
+    EXPECT_CALL(*Client_, SelectRows(_, _)).Times(2).WillRepeatedly([&] (const std::string& query, const auto&) {
+        if (++requests == 1) {
+            started.Set();
+            return response.ToFuture();
+        }
+        const auto streamId = query.find("stream_id = \"input\"") != std::string::npos
+            ? TStreamId("input")
+            : TStreamId("other");
+        return MakeFuture(TSelectRowsResult{.Rowset = MakeRows(streamId, 0, 1)});
+    });
+    auto reader = New<TRepairReader>(Store_, THashSet<TStreamId>{TStreamId("input"), TStreamId("other")});
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 1, 10_MB).empty());
+    WaitFor(started.ToFuture())
+        .ThrowOnError();
+    for (int index = 0; index < 10; ++index) {
+        EXPECT_TRUE(reader->GetNextBatch({TStreamId("input"), TStreamId("other"), TStreamId("timer")}, TDuration::Minutes(1), 1, 10_MB).empty());
+        EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 1, 10_MB).empty());
+    }
+    response.Set(TSelectRowsResult{.Rowset = Rows_});
+    const auto messages = WaitForReaderBatch(reader, {TStreamId("input"), TStreamId("other")});
+    ASSERT_EQ(messages.size(), 1u);
+    EXPECT_EQ(messages.front()->MessageId, TMessageId("1000"));
+    EXPECT_EQ(requests, 2);
+}
+
+TEST_W(TRepairedMessagesStoreTest, ReaderRechecksAllowedInputsBeforeTakingResult)
+{
+    auto response = NewPromise<TSelectRowsResult>();
+    auto started = NewPromise<void>();
+    auto otherRows = ReplaceField("stream_id", MakeUnversionedStringValue("other"));
+    otherRows = ReplaceField("stream_spec_id", MakeUnversionedInt64Value(2), otherRows);
+    EXPECT_CALL(*Client_, SelectRows(HasSubstr("stream_id = \"input\""), _)).WillOnce([&] (const auto&, const auto&) {
+        started.Set();
+        return response.ToFuture();
+    });
+    EXPECT_CALL(*Client_, SelectRows(HasSubstr("stream_id = \"other\""), _))
+        .WillOnce(Return(MakeFuture(TSelectRowsResult{.Rowset = otherRows})));
+    auto reader = New<TRepairReader>(Store_, THashSet<TStreamId>{TStreamId("input"), TStreamId("other")});
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 1, 10_MB).empty());
+    WaitFor(started.ToFuture()).ThrowOnError();
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("other")}, TDuration::Minutes(1), 1, 10_MB).empty());
+    response.Set(TSelectRowsResult{.Rowset = Rows_});
+    const auto messages = WaitForReaderBatch(reader, {TStreamId("other")});
+    ASSERT_EQ(messages.size(), 1u);
+    EXPECT_EQ(messages.front()->StreamId, TStreamId("other"));
+}
+
+TEST_W(TRepairedMessagesStoreTest, ReaderKeepsCompletedReadUntilNextBatch)
+{
+    auto response = NewPromise<TSelectRowsResult>();
+    auto started = NewPromise<void>();
+    EXPECT_CALL(*Client_, SelectRows(_, _)).WillOnce([&] (const auto&, const auto&) {
+        started.Set();
+        return response.ToFuture();
+    });
+    auto reader = New<TRepairReader>(Store_, THashSet<TStreamId>{TStreamId("input")});
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Zero(), 1, 10_MB).empty());
+    WaitFor(started.ToFuture())
+        .ThrowOnError();
+
+    // During drain the computation does not call the reader; the response may still arrive.
+    response.Set(TSelectRowsResult{.Rowset = Rows_});
+    SwitchTo(GetCurrentInvoker());
+    EXPECT_EQ(WaitForReaderBatch(reader, {TStreamId("input")}).size(), 1u);
+}
+
+TEST_W(TRepairedMessagesStoreTest, DestroyedReaderDoesNotSurviveLateResponse)
+{
+    auto response = NewPromise<TSelectRowsResult>();
+    auto started = NewPromise<void>();
+    EXPECT_CALL(*Client_, SelectRows(_, _)).WillOnce([&] (const auto&, const auto&) {
+        started.Set();
+        return response.ToFuture().ToUncancelable();
+    });
+    auto reader = New<TRepairReader>(Store_, THashSet<TStreamId>{TStreamId("input")});
+    auto weakReader = MakeWeak(reader);
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Zero(), 1, 10_MB).empty());
+    auto weakStore = MakeWeak(Store_);
+    WaitFor(started.ToFuture())
+        .ThrowOnError();
+    reader.Reset();
+    Store_.Reset();
+    EXPECT_FALSE(weakReader.Lock());
+    response.Set(TSelectRowsResult{.Rowset = Rows_});
+    WaitForPredicate([&] {
+        return !weakStore.Lock();
+    });
+    EXPECT_FALSE(weakReader.Lock());
+}
+
+TEST_W(TRepairedMessagesStoreTest, DestroyedReaderCancelsQuotaBeforeSelect)
+{
+    auto config = New<TLoadThroughputThrottlerSpec>();
+    config->Limit = 0;
+    auto quota = CreateReconfigurableThroughputThrottler(config);
+    Context_->LoadThroughputThrottler = New<TLoadThroughputThrottler>(quota, Context_->Logger, Context_->Profiler);
+    Context_->LoadThroughputThrottler->Reconfigure(config);
+    Store_ = New<NTables::TRepairedMessagesStore>(Context_, Partition_, Streams_, THashSet<TStreamId>{TStreamId("input")});
+    auto reader = New<TRepairReader>(Store_, THashSet<TStreamId>{TStreamId("input")});
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Zero(), 1, 10_MB).empty());
+    WaitForPredicate([&] {
+        return quota->GetQueueTotalAmount() > 0;
+    });
+    reader.Reset();
+    WaitForPredicate([&] {
+        return quota->GetQueueTotalAmount() == 0;
+    });
+    Context_->LoadThroughputThrottler->Reconfigure(New<TLoadThroughputThrottlerSpec>());
+    SwitchTo(GetCurrentInvoker());
+}
+
+TEST_W(TRepairedMessagesStoreTest, ReadErrorIsNotHiddenByBackpressure)
+{
+    EXPECT_CALL(*Client_, SelectRows(_, _)).WillOnce(Return(MakeFuture<TSelectRowsResult>(TError("Permanent read failure"))));
+    auto reader = New<TRepairReader>(Store_, THashSet<TStreamId>{TStreamId("input")});
+    EXPECT_TRUE(reader->GetNextBatch({TStreamId("input")}, TDuration::Zero(), 1, 10_MB).empty());
+    WaitForPredicate([&] {
+        try {
+            reader->GetNextBatch({}, TDuration::Zero(), 1, 10_MB);
+            return false;
+        } catch (const TErrorException& error) {
+            EXPECT_THAT(ToString(error.Error()), HasSubstr("Permanent read failure"));
+            return true;
+        }
+    });
 }
 
 TEST_W(TRepairedMessagesStoreTest, ReaderPreservesMessageIdentityAndEventTimestamp)
@@ -209,7 +394,7 @@ TEST_W(TRepairedMessagesStoreTest, ReadFailureAllowsNextReadWithReducedLimit)
             EXPECT_EQ(*options.OutputRowLimit, 100);
             return MakeFuture<TSelectRowsResult>(TError("Not enough memory to serve allocation"));
         });
-    EXPECT_FALSE(WaitFor(reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 100, 10_MB)).IsOK());
+    EXPECT_THROW(WaitForReaderBatch(reader, {TStreamId("input")}, TDuration::Minutes(1), 100, 10_MB), TErrorException);
     Mock::VerifyAndClearExpectations(Client_.Get());
 
     EXPECT_CALL(*Client_, SelectRows(_, _))
@@ -217,8 +402,7 @@ TEST_W(TRepairedMessagesStoreTest, ReadFailureAllowsNextReadWithReducedLimit)
             EXPECT_EQ(*options.OutputRowLimit, 2);
             return MakeFuture(TSelectRowsResult{.Rowset = MakeRows(TStreamId("input"), 0, 2)});
         });
-    auto messages = WaitFor(reader->GetNextBatch({TStreamId("input")}, TDuration::Minutes(1), 2, 10_MB))
-        .ValueOrThrow();
+    auto messages = WaitForReaderBatch(reader, {TStreamId("input")}, TDuration::Minutes(1), 2, 10_MB);
     EXPECT_EQ(messages.size(), 2u);
 }
 
@@ -237,8 +421,7 @@ TEST_W(TRepairedMessagesStoreTest, ReaderSharesRowBudgetAcrossInputsAndReconfigu
                 readRows += count;
                 return MakeFuture(TSelectRowsResult{.Rowset = rows});
             });
-        auto messages = WaitFor(reader->GetNextBatch({TStreamId("input"), TStreamId("other")}, TDuration::Minutes(1), limit, 10_MB))
-            .ValueOrThrow();
+        auto messages = WaitForReaderBatch(reader, {TStreamId("input"), TStreamId("other")}, TDuration::Minutes(1), limit, 10_MB);
         ASSERT_EQ(std::ssize(messages), limit);
         EXPECT_EQ(readRows, limit);
         if (limit == 3) {
@@ -260,12 +443,12 @@ TEST_W(TRepairedMessagesStoreTest, ReaderSharesByteBudgetAcrossInputs)
             auto count = returnedRows[streamId]++ == 0 ? 1 : 0;
             return MakeFuture(TSelectRowsResult{.Rowset = MakeRows(streamId, 0, count, 600_KB)});
         });
-    auto messages = WaitFor(reader->GetNextBatch(
+    auto messages = WaitForReaderBatch(
+        reader,
         {TStreamId("input"), TStreamId("other")},
         TDuration::Minutes(1),
         10,
-        1_MB))
-        .ValueOrThrow();
+        1_MB);
     ASSERT_EQ(messages.size(), 2u);
     EXPECT_NE(messages.front()->StreamId, messages.back()->StreamId);
     EXPECT_GT(messages[0]->ByteSize + messages[1]->ByteSize, 1_MB);
@@ -310,12 +493,12 @@ TEST_W(TRepairedMessagesStoreTest, FirstOversizedMessageAndZeroLimitsMakeProgres
                     : TStreamId("other");
                 return MakeFuture(TSelectRowsResult{.Rowset = MakeRows(streamId, 0, requests++, 2_MB)});
             });
-        auto messages = WaitFor(reader->GetNextBatch(
+        auto messages = WaitForReaderBatch(
+            reader,
             {TStreamId("input"), TStreamId("other")},
             TDuration::Minutes(1),
             byteLimit == 0 ? 0 : 10,
-            byteLimit))
-            .ValueOrThrow();
+            byteLimit);
         ASSERT_EQ(messages.size(), 1u);
         EXPECT_GT(messages.front()->ByteSize, 1_MB);
         Mock::VerifyAndClearExpectations(Client_.Get());

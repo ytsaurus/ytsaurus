@@ -20,8 +20,10 @@ public:
         NTables::TRepairedMessagesStorePtr store,
         THashSet<TStreamId> inputStreamIds);
 
-    //! Returns a null future if no read is started.
-    TFuture<std::vector<TInputMessageConstPtr>> GetNextBatch(
+    ~TRepairReader();
+
+    //! Takes ready repairs and starts polling without waiting for quota or table reads.
+    std::vector<TInputMessageConstPtr> GetNextBatch(
         const THashSet<TStreamId>& allowedStreams,
         TDuration pollPeriod,
         i64 rowLimit,
@@ -32,6 +34,8 @@ private:
     const THashSet<TStreamId> InputStreamIds_;
 
     std::optional<TInstant> LastEmptyReadAt_;
+    THashSet<TStreamId> ReadStreams_;
+    TFuture<std::vector<TInputMessageConstPtr>> ReadFuture_;
 };
 
 DEFINE_REFCOUNTED_TYPE(TRepairReader);
