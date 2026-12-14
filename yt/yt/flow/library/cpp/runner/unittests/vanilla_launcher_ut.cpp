@@ -6,6 +6,7 @@
 
 #include <yt/yt/flow/library/cpp/companion/client/config.h>
 
+#include <yt/yt/flow/library/cpp/vanilla/pipeline_ui_link_provider.h>
 #include <yt/yt/flow/library/cpp/vanilla/spec.h>
 
 #include <yt/yt/core/test_framework/framework.h>
@@ -25,10 +26,13 @@
 
 #include <yt/yt/core/logging/config.h>
 
+#include <yt/yt/core/misc/finally.h>
+
 #include <yt/yt/core/yson/string.h>
 
 #include <yt/yt/core/ytree/attributes.h>
 #include <yt/yt/core/ytree/convert.h>
+#include <yt/yt/core/ytree/ypath_client.h>
 
 #include <util/folder/tempdir.h>
 
@@ -362,6 +366,49 @@ TEST(TVanillaSpecTest, CarriesMaxStderrCount)
     auto spec = BuildVanillaOperationSpec(TVanillaSpec{.MaxStderrCount = 7});
 
     EXPECT_EQ(ConvertTo<int>(spec->GetChildOrThrow("max_stderr_count")), 7);
+}
+
+TEST(TFlowVanillaOperationSpecTest, LinksThePipelineGraphAndKeepsTheCallerDescription)
+{
+    auto callerDescription = ConvertToNode(TYsonStringBuf(R"(<owner=caller>{
+        caller_kind=batch;
+        caller_request_id=request-id;
+        caller_page=<_type_tag=url>"/caller/requests/request-id";
+        nested={values=[1;2]};
+    })"))
+        ->AsMap();
+    auto callerDescriptionSnapshot = CloneNode(callerDescription);
+    auto restoreProvider = Finally([provider = GetPipelineUiLinkProvider()] {
+        SetPipelineUiLinkProvider(provider);
+    });
+    std::vector<std::pair<std::string, NYPath::TYPath>> linkRequests;
+    SetPipelineUiLinkProvider([&] (const std::string& pipelineCluster, const NYPath::TYPath& pipelinePath) {
+        linkRequests.emplace_back(pipelineCluster, pipelinePath);
+        return TPipelineUiLink{.Href = "https://ui.example.com/graph", .Cluster = "pipeline-label"};
+    });
+    TFlowVanillaOptions options;
+    options.NodeConfig = BuildDefaultVanillaNodeConfig(MakePipelinePath(), std::nullopt, std::nullopt);
+    options.RuntimeCluster = "runtime-cluster";
+    options.Alias = "*flow-alias";
+    options.Title = "Flow title";
+    options.Description = callerDescription;
+
+    auto expectedDescription = CloneNode(callerDescription)->AsMap();
+    expectedDescription->AddChild(
+        "Flow UI",
+        ConvertToNode(TYsonStringBuf(R"yson(<_type_tag=url>{href="https://ui.example.com/graph";text="pipeline-label://tmp/pipeline";title="Open pipeline graph"})yson")));
+    for (int launch = 0; launch < 2; ++launch) {
+        auto spec = NDetail::BuildFlowVanillaOperationSpec(options, {});
+
+        EXPECT_TRUE(AreNodesEqual(spec->GetChildOrThrow("description"), expectedDescription))
+            << ConvertToYsonString(spec->GetChildOrThrow("description"), EYsonFormat::Text).ToString();
+        EXPECT_EQ(spec->GetChildValueOrThrow<std::string>("alias"), "*flow-alias");
+        EXPECT_EQ(spec->GetChildValueOrThrow<std::string>("title"), "Flow title");
+        EXPECT_FALSE(spec->GetChildOrThrow("annotations")->AsMap()->FindChild("description"));
+    }
+    EXPECT_EQ(linkRequests, (std::vector<std::pair<std::string, NYPath::TYPath>>(2, {"pipeline-cluster", "//tmp/pipeline"})));
+    EXPECT_TRUE(AreNodesEqual(callerDescription, callerDescriptionSnapshot));
+    EXPECT_FALSE(callerDescription->GetParent());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

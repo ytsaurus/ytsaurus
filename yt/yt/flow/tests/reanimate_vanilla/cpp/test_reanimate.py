@@ -1,5 +1,6 @@
 import os
 import time
+import urllib.parse
 from contextlib import contextmanager
 
 import pytest
@@ -82,19 +83,21 @@ class TestReanimateVanillaCpp(FlowTestBase):
         alias = self.client.get(f"{self.pipeline_path}/@current_vanilla_operation/alias")
         return operation_client.get_operation(operation_alias=alias, attributes=["id"], include_runtime=True)["id"]
 
-    def _reanimate(self, timeout=None, check_exit_code=True):
-        cluster_url = self.cluster_name_to_url[self.primary_cluster_name]
+    def _reanimate(self, timeout=None, check_exit_code=True, cluster=None, runtime_cluster=None):
+        cluster = cluster or self.cluster_name_to_url[self.primary_cluster_name]
+        runtime_cluster_args = ["--runtime-cluster", runtime_cluster] if runtime_cluster else []
         # reanimate rebuilds the secure vault from the environment, so the secret declared in
         # secret_env must be present just like at the original launch.
         return yatest.common.execute(
             [
                 REANIMATE_BINARY,
                 "--cluster",
-                cluster_url,
+                cluster,
                 "--proxy-role",
                 self.RPC_PROXY_ROLE,
                 "--path",
                 self.pipeline_path,
+                *runtime_cluster_args,
             ],
             env={**os.environ, SECRET_ENV: SECRET_VALUE},
             timeout=timeout,
@@ -223,12 +226,15 @@ class TestReanimateVanillaCpp(FlowTestBase):
             wait(lambda: self._total_count() > 0, timeout=300)
             count_before = self._total_count()
 
+            original_operation = self._current_operation_id(runtime_client)
+            self._assert_flow_ui_link(self._submitted_spec(runtime_client, original_operation))
+            self._assert_flow_ui_link(self._persisted_spec())
+
             # A durable copy of the job resources must live in the pipeline folder, so reanimate can
             # re-stage them onto the runtime cluster without depending on the runtime file cache.
             assert self.client.list(f"{self.pipeline_path}/vanilla/files")
 
             # The operation lives on the runtime cluster, so it must be aborted there.
-            original_operation = self._current_operation_id(runtime_client)
             runtime_client.abort_operation(original_operation)
             wait(
                 lambda: runtime_client.get_operation(original_operation, attributes=["state"])["state"]
@@ -236,13 +242,22 @@ class TestReanimateVanillaCpp(FlowTestBase):
                 timeout=300,
             )
 
-            self._reanimate()
+            legacy_spec = self._persisted_spec()
+            legacy_spec.pop("description", None)
+            self.client.set(f"{self.pipeline_path}/vanilla/current_spec", legacy_spec)
+
+            self._reanimate(cluster=self.primary_cluster_name, runtime_cluster=runtime_cluster_url)
             wait(
                 lambda: self._current_operation_id(runtime_client) != original_operation,
                 timeout=300,
                 ignore_exceptions=True,
             )
             self.wait_pipeline_state("working", timeout=300)
+
+            reanimated_operation = self._current_operation_id(runtime_client)
+            self._assert_flow_ui_link(self._submitted_spec(runtime_client, reanimated_operation))
+            assert "description" not in self._persisted_spec()
+            assert self.client.get(f"{self.pipeline_path}/@current_vanilla_operation/cluster") == runtime_cluster_url
 
             # Processing resumes after the cross-cluster reanimate and the secret is still delivered.
             wait(lambda: self._total_count() > count_before, timeout=300)
@@ -306,6 +321,19 @@ class TestReanimateVanillaCpp(FlowTestBase):
 
     def _persisted_spec(self):
         return self.client.get(f"{self.pipeline_path}/vanilla/current_spec")
+
+    def _submitted_spec(self, client, operation_id):
+        return client.get_operation(operation_id, attributes=["spec"])["spec"]
+
+    def _assert_flow_ui_link(self, spec):
+        link = spec["description"]["Flow UI"]
+        assert dict(link.attributes) == {"_type_tag": "url"}
+        encoded_path = urllib.parse.quote(self.pipeline_path, safe="")
+        assert dict(link) == {
+            "href": f"{os.environ['YT_FLOW_UI_BASE_URL']}/{self.primary_cluster_name}/flows/graph?path={encoded_path}",
+            "text": f"{self.primary_cluster_name}:{self.pipeline_path}",
+            "title": "Open pipeline graph",
+        }
 
     def _assert_spec_acl(self, operation_client, operation_id, expected_acl):
         persisted_acl = self._persisted_spec().get("acl")

@@ -21,6 +21,9 @@ IF (NOT SANITIZER_TYPE)
     )
 
     INCLUDE(${ARCADIA_ROOT}/yt/yt/flow/tests/flow_execute/ya.make.inc)
+
+    FORK_SUBTESTS()
+    SPLIT_FACTOR(2)
 ENDIF()
 
 END()
