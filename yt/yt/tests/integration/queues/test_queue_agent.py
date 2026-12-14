@@ -6493,11 +6493,15 @@ class TestControllerInfo(TestQueueAgentBase):
 
         print_debug(f"inactive_objects: {min_ts=}, {max_ts=}")
 
-        # Check how the value is changed after some time
-        sleep_duration_seconds = 10
-        time.sleep(10)
+        old_max_ts = max_ts
 
-        controller_info = orchid.get_controller_info()
+        def all_displayed_passes_advanced():
+            nonlocal controller_info
+            controller_info = orchid.get_controller_info()
+            passes = self._parse_inactive_objects(controller_info["inactive_objects"])[key_field]
+            return bool(passes) and all(pass_ts > old_max_ts for _, pass_ts in passes)
+
+        wait(all_displayed_passes_advanced, error_message=f"Controller passes did not advance past {old_max_ts}")
 
         check_controller_info(lambda c: c["erroneous_objects"] == {
             "queue_count": 0,
@@ -6514,17 +6518,12 @@ class TestControllerInfo(TestQueueAgentBase):
         inactive_objects_leading = inactive_objects[key_field]
         assert len(inactive_objects_leading) == self.OLD_PASSES_DISPLAY_LIMIT
 
-        old_min_ts = min_ts
         min_ts = min(i[1] for i in inactive_objects_leading)
         max_ts = max(i[1] for i in inactive_objects_leading)
         assert min_ts == inactive_objects_leading[0][1]
         assert max_ts == inactive_objects_leading[-1][1]
         assert max_ts - min_ts <= datetime.timedelta(seconds=time_tolerance_seconds)
         print_debug(f"inactive_objects: {min_ts=}, {max_ts=}")
-
-        diff = max_ts - old_min_ts
-        assert datetime.timedelta(seconds=(sleep_duration_seconds - time_tolerance_seconds)) <= diff
-        assert diff <= datetime.timedelta(seconds=(sleep_duration_seconds + time_tolerance_seconds))
 
     @authors("apachee")
     @pytest.mark.parametrize("object_name,create_object_and_get_orchid", [
