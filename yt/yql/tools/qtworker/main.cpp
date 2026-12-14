@@ -235,8 +235,15 @@ int RunQtWorkerMain(int argc, const char* argv[]) {
             NYql::NBacktrace::DisableBacktraceUnwinding();
         }
 
+        const auto role = *config.QtRole;
+        if (config.Worker.HasSolomonAgentClient()) {
+            auto* label = config.Worker.MutableSolomonAgentClient()->AddCommonLabels();
+            label->SetName("worker_role");
+            label->SetValue(ToString(role));
+        }
+
         CatchInterruptSignal(true);
-        switch (*config.QtRole) {
+        switch (role) {
             case EQtWorkerRole::ROLE_MASTER:
                 return RunQtMaster(config);
             case EQtWorkerRole::ROLE_CORE:
