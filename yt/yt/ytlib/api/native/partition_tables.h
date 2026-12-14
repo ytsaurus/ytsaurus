@@ -64,10 +64,19 @@ private:
     void InitializeChunkPool();
     void CollectInput();
     void BuildPartitions();
+    TMultiTablePartitions PartitionByRowRanges();
+
+    TTablePartitionCookiePtr MakePartitionCookie(
+        const NChunkClient::TDataSourceDirectoryPtr& dataSourceDirectory,
+        const std::vector<std::vector<NChunkClient::TDataSliceDescriptor>>& slicesByTable) const;
 
     bool IsDataSourcesReady();
-    // FIXME(coteeq): Hide read spec somehow
-    void AddDataSource(int tableIndex, const NTableClient::TTableSchemaPtr& schema, bool dynamic, std::optional<NTableClient::TRlsReadSpec> rlsReadSpec);
+    // FIXME(coteeq): Hide read spec somehow.
+    static NChunkClient::TDataSourcePtr MakeDataSource(
+        const NYPath::TRichYPath& path,
+        const NTableClient::TTableSchemaPtr& schema,
+        bool dynamic,
+        std::optional<NTableClient::TRlsReadSpec> rlsReadSpec);
     std::vector<std::vector<NChunkClient::TDataSliceDescriptor>> ConvertChunkStripeListIntoDataSliceDescriptors(
         const NChunkPools::TChunkStripeListPtr& chunkStripeList);
     void AddDataSlice(int tableIndex, NChunkClient::TDataSlicePtr dataSlice);
