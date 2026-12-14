@@ -52,13 +52,14 @@ func NewSchema(table schema.Schema) Schema {
 		if _, ok := s.byName[column.Name]; !ok {
 			s.byName[column.Name] = i
 		}
-		valueType, ok := columnValueType(column)
+		// YT also reports the legacy type "any" for composite columns.
+		columnType := column.ComplexType
+		if columnType == nil {
+			columnType = column.Type
+		}
+		valueType, ok := complexValueType(columnType)
 		if !ok {
 			if s.err == nil {
-				columnType := any(column.ComplexType)
-				if column.Type != "" {
-					columnType = column.Type
-				}
 				s.err = xerrors.Errorf(
 					"flow: %w: column %q has type %v",
 					ErrUnsupportedSchemaType,
@@ -113,13 +114,6 @@ func (s Schema) ColumnType(id int) (wire.ValueType, bool) {
 
 func (s Schema) validate() error {
 	return s.err
-}
-
-func columnValueType(column schema.Column) (wire.ValueType, bool) {
-	if column.Type != "" {
-		return primitiveValueType(column.Type)
-	}
-	return complexValueType(column.ComplexType)
 }
 
 func complexValueType(t schema.ComplexType) (wire.ValueType, bool) {
