@@ -8,6 +8,10 @@ Start with the [pipeline state, flow view, and logs](diagnostics.md). Record the
 
 ## Retryable errors {#retryable-errors}
 
+Flow retries {{product-name}} request and transaction commit errors by default, including errors without a known retryable code. Classified lease loss and errors marked by a Flow component with `flow_non_retriable=true` stop retries. Components set this attribute automatically; no manual retry configuration is required for their terminal errors. Retries use backoff and remain cancellable. Each transaction commit and transaction marker cleanup has a `retryable_request.timeout` budget that includes waits between attempts.
+
+Set `retryable_request.retry_unknown_errors` to `%false` in the dynamic computation spec to retry only explicitly classified transient errors. This setting applies to the main computation YT client and transaction manager. Separate clients created by extensions may use their own settings.
+
 **Symptom:** jobs remain alive, but a {{product-name}} or external sink request keeps failing. Find the first repeated message and check target availability, permissions, and quota. If the fault is temporary, watch whether lag falls after service recovery. Otherwise, correct the address or credentials in the config and deploy according to the [release guide](vanilla/releases.md).
 
 ## Hung processing or draining {#hung-processing}

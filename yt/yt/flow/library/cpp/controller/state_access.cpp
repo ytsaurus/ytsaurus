@@ -267,12 +267,14 @@ TErrorOr<std::optional<TKey>> ResolveExactKey(
 {
     if (argument.KeyAsYson) {
         try {
-            return std::optional<TKey>(BuildKeyFromYson(
+            auto key = BuildKeyFromYson(
                 *argument.KeyAsYson,
                 targetSchema,
                 evaluatorCache,
                 logger,
-                /*ignoreUnknownColumns*/ true));
+                /*ignoreUnknownColumns*/ true);
+            ValidateKey(key, targetSchema);
+            return std::optional<TKey>(std::move(key));
         } catch (const std::exception& ex) {
             return TError(ex);
         }
@@ -287,11 +289,13 @@ TErrorOr<std::optional<TKey>> ResolveExactKey(
             return std::optional<TKey>{};
         }
         try {
-            return std::optional<TKey>(ConvertKeyToSchema(
+            auto key = ConvertKeyToSchema(
                 *it->second->SourceKey,
                 computationKeySchema,
                 targetSchema,
-                converterCache));
+                converterCache);
+            ValidateKey(key, targetSchema);
+            return std::optional<TKey>(std::move(key));
         } catch (const std::exception& ex) {
             return TError(ex);
         }

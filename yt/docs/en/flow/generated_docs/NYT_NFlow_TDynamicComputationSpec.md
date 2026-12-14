@@ -32,7 +32,7 @@ If the epoch is empty, the `Computation` sleeps for the specified additional tim
  ||
 || `retryable_request` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicRetryableRequestSpec](./all_yson_structs#NYT_NFlow_TDynamicRetryableRequestSpec)`>`
 **Default value**: `{}`
- ||
+Retry policy for the main computation YT client and transaction manager. Separate clients created by extensions may use their own retry settings. ||
 || `tracer` | **Type**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicPartitionTracerSpec](./all_yson_structs#NYT_NFlow_TDynamicPartitionTracerSpec)`>`
 **Default value**: `{}`
  ||

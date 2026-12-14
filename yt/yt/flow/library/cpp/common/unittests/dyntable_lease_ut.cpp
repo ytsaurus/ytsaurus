@@ -579,9 +579,13 @@ TEST_F(TDyntableLeaseTest, ALeaseWithOneRowGoneFencesTheWorkerOut)
     SetDeadline(Now + Ttl);
     auto transaction = MakeTransaction();
 
-    EXPECT_THROW_WITH_SUBSTRING(
-        Leases_.ValidateAndTouchPartitionLease(transaction, PartitionId_, JobId_),
-        "absent or revoked");
+    try {
+        Leases_.ValidateAndTouchPartitionLease(transaction, PartitionId_, JobId_);
+        ADD_FAILURE() << "Expected lease validation to fail";
+    } catch (const TErrorException& ex) {
+        EXPECT_TRUE(ex.Error().FindMatching(EErrorCode::JobLeaseExpired));
+        EXPECT_TRUE(ex.Error().Attributes().Get<bool>(FlowNonRetriableAttribute));
+    }
     EXPECT_TRUE(ModificationLog().empty());
 }
 
@@ -590,9 +594,9 @@ TEST_F(TDyntableLeaseTest, AnAbsentLeaseFencesTheWorkerOut)
     SetDeadline(Now + Ttl);
     auto transaction = MakeTransaction();
 
-    EXPECT_THROW_WITH_SUBSTRING(
+    EXPECT_THROW_WITH_ERROR_CODE(
         Leases_.ValidateAndTouchPartitionLease(transaction, PartitionId_, JobId_),
-        "absent or revoked");
+        EErrorCode::JobLeaseExpired);
 }
 
 TEST_F(TDyntableLeaseTest, AnExpirationRowNamingAnotherJobFencesTheIncumbentOut)
@@ -603,9 +607,13 @@ TEST_F(TDyntableLeaseTest, AnExpirationRowNamingAnotherJobFencesTheIncumbentOut)
     SetDeadline(Now + Ttl);
     auto transaction = MakeTransaction();
 
-    EXPECT_THROW_WITH_SUBSTRING(
-        Leases_.ValidateAndTouchPartitionLease(transaction, PartitionId_, JobId_),
-        "belongs to another job");
+    try {
+        Leases_.ValidateAndTouchPartitionLease(transaction, PartitionId_, JobId_);
+        ADD_FAILURE() << "Expected lease validation to fail";
+    } catch (const TErrorException& ex) {
+        EXPECT_TRUE(ex.Error().FindMatching(EErrorCode::JobLeaseExpired));
+        EXPECT_TRUE(ex.Error().Attributes().Get<bool>(FlowNonRetriableAttribute));
+    }
     EXPECT_TRUE(ModificationLog().empty());
 }
 
@@ -615,9 +623,9 @@ TEST_F(TDyntableLeaseTest, AnExistenceRowNamingAnotherJobFencesTheWorkerOut)
     SetDeadline(Now + Ttl);
     auto transaction = MakeTransaction();
 
-    EXPECT_THROW_WITH_SUBSTRING(
+    EXPECT_THROW_WITH_ERROR_CODE(
         Leases_.ValidateAndTouchPartitionLease(transaction, PartitionId_, JobId_),
-        "belongs to another job");
+        EErrorCode::JobLeaseExpired);
 }
 
 TEST_F(TDyntableLeaseTest, APassedDeadlineFencesEveryWorkerOut)
@@ -626,9 +634,13 @@ TEST_F(TDyntableLeaseTest, APassedDeadlineFencesEveryWorkerOut)
     SetDeadline(Now - TDuration::Seconds(1));
     auto transaction = MakeTransaction();
 
-    EXPECT_THROW_WITH_SUBSTRING(
-        Leases_.ValidateAndTouchPartitionLease(transaction, PartitionId_, JobId_),
-        "leases have expired");
+    try {
+        Leases_.ValidateAndTouchPartitionLease(transaction, PartitionId_, JobId_);
+        ADD_FAILURE() << "Expected lease validation to fail";
+    } catch (const TErrorException& ex) {
+        EXPECT_TRUE(ex.Error().FindMatching(EErrorCode::JobLeaseExpired));
+        EXPECT_TRUE(ex.Error().Attributes().Get<bool>(FlowNonRetriableAttribute));
+    }
 }
 
 TEST_F(TDyntableLeaseTest, AMissingDeadlineRowFencesEveryWorkerOut)
@@ -638,9 +650,9 @@ TEST_F(TDyntableLeaseTest, AMissingDeadlineRowFencesEveryWorkerOut)
     SetPartitionLease(PartitionId_, JobId_, JobId_);
     auto transaction = MakeTransaction();
 
-    EXPECT_THROW_WITH_SUBSTRING(
+    EXPECT_THROW_WITH_ERROR_CODE(
         Leases_.ValidateAndTouchPartitionLease(transaction, PartitionId_, JobId_),
-        "leases have expired");
+        EErrorCode::JobLeaseExpired);
 }
 
 TEST_F(TDyntableLeaseTest, ARememberedDeadlineKeepsTheHotPathOffTheSharedRow)

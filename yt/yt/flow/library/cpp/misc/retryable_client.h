@@ -4,8 +4,12 @@
 
 #include <yt/yt/client/api/delegating_client.h>
 
+#include <yt/yt/client/transaction_client/public.h>
+
 #include <yt/yt/flow/library/cpp/misc/public.h>
 #include <yt/yt/flow/library/cpp/status_profiler/public.h>
+
+#include <optional>
 
 namespace NYT::NFlow {
 
@@ -41,7 +45,10 @@ IRetryableClientPtr CreateRetryableClient(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-bool IsFlowRetriableError(const TError& error, bool retryProxyBanned = true);
+std::optional<bool> IsFlowRetriableError(
+    const TError& error,
+    bool retryProxyBanned = true,
+    NTransactionClient::TTransactionId jobLeaseId = {});
 
 ////////////////////////////////////////////////////////////////////////////////
 
