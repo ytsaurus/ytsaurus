@@ -474,7 +474,6 @@ TKey TKeyVisitor::ReadScanPages(TScan* scan, i64 rowBudget)
         }
     }
 
-    const bool matchAll = Context_->Spec->TimeFilter && Context_->Spec->TimeFilter->MatchMode == EKeyVisitorMatchMode::All;
     auto pages = WaitFor(AllSet(std::move(reads)))
         .ValueOrThrow();
     TError error;
@@ -485,15 +484,12 @@ TKey TKeyVisitor::ReadScanPages(TScan* scan, i64 rowBudget)
         }
         auto& source = *pending[pageIndex];
         const auto& listed = pages[pageIndex].Value();
-        std::optional<TKey> lastKey;
-        if (!listed.Keys.empty()) {
+        auto lastKey = listed.LastScannedKey;
+        if (!lastKey && !listed.Keys.empty()) {
             lastKey = listed.Keys.back();
         }
-        if (!listed.NonMatchingKeys.empty() && (!lastKey || *lastKey < listed.NonMatchingKeys.back())) {
-            lastKey = listed.NonMatchingKeys.back();
-        }
         auto offset = listed.OffsetExclusive;
-        if (!offset && std::ssize(listed.Keys) + std::ssize(listed.NonMatchingKeys) == pageSize(pageIndex)) {
+        if (!offset && std::ssize(listed.Keys) == pageSize(pageIndex)) {
             offset = lastKey;
         }
         if (offset && (!lastKey || !scan->Range.Contains(*lastKey) || (source.OffsetExclusive && *offset <= *source.OffsetExclusive))) {
@@ -501,15 +497,7 @@ TKey TKeyVisitor::ReadScanPages(TScan* scan, i64 rowBudget)
                 *offset);
         }
         if (source.ContributesKeys) {
-            for (const auto& key : listed.Keys) {
-                scan->Matches.emplace(key, true);
-            }
-            if (matchAll) {
-                for (const auto& key : listed.NonMatchingKeys) {
-                    scan->Matches[key] = false;
-                }
-                scan->Unreadable |= listed.Unreadable;
-            }
+            scan->Matches.insert(listed.Keys.begin(), listed.Keys.end());
         }
         source.ReadThrough = offset ? *lastKey : scan->Range.Upper;
         source.OffsetExclusive = std::move(offset);
@@ -601,13 +589,8 @@ TKeyVisitor::EIterationOutcome TKeyVisitor::DoRunBackgroundFillIterationGuarded(
     const auto [now, uniqueSeqNo] = WaitFor(Context_->TimeProvider->GenerateGlobalUniqueSeqNo())
         .ValueOrThrow();
 
-    std::set<TKey> sortedKeys;
     auto end = scan.Matches.lower_bound(readRange.Upper);
-    for (auto it = scan.Matches.begin(); it != end; ++it) {
-        if (it->second && !scan.Unreadable) {
-            sortedKeys.insert(it->first);
-        }
-    }
+    std::set<TKey> sortedKeys(scan.Matches.begin(), end);
     for (const auto& source : scan.Sources) {
         if (source.Joiner) {
             source.Joiner->RetainListed(readRange, sortedKeys);

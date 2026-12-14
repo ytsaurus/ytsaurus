@@ -75,9 +75,9 @@ To make a computation accept a visit stream, you must fill the `key_visitor_stre
 
 ### Static spec parameters {#static-params}
 
-- `time_filter` selects external rows whose timestamp in whole seconds is at or below the cutoff. Millisecond timestamps are rounded down to seconds. Negative values in signed columns pass this comparison. Reading such a value with the C++ state accessor’s `GetTimestamp()` throws because `TSystemTimestamp` is unsigned. Null timestamps pass the filter and the getter returns zero. With a time filter, each visit carries the inclusive scan cutoff in Unix seconds. Read it as `TimestampUpperBound` in C++ and Go, `timestamp_upper_bound` in Python, or via `getTimestampUpperBound()` in Java and Kotlin. The field is absent for unfiltered visits.
-- `time_filter.match_mode` controls how the visitor combines sources. With `any`, a key qualifies if at least one existing row meets the cutoff. With `all` (default), every existing row for that key must meet it. Both modes ignore missing rows and joiners in `weak_external_names`. If a key source marks a range unreadable, `all` skips that range for the current pass.
-- `names`: a list of internal-state names to count keys from. If unspecified or empty, all keys from all internal states of the computation are used.
+- `time_filter` selects a key if at least one row in the key sources has a timestamp at or below the cutoff. The visitor emits the key once even if several rows match. A missing row or a joiner in `weak_external_names` cannot trigger a visit. If a joiner marks a range unreadable, other sources can still trigger visits in that range.
+- Flow rounds milliseconds and microseconds down to whole seconds. A null timestamp counts as zero. Negative values in signed columns pass the scan, but the C++ state accessor’s `GetTimestamp()` throws because `TSystemTimestamp` is unsigned.
+- `names` lists internal states to scan. An empty list skips internal states. If you specify only `external_names`, the visitor scans only the listed external sources.
 - `weak_external_names`: a list of visitor-driven external-state joiners scanned in step with the visit stream without contributing keys. Such a joiner is read over the same key ranges as the other sources, so its row is available in `ProcessVisit` for the visit key, but a key present only in the joiner produces no visit (a left join against the keys of `names`/`external_names`). Must not overlap with `external_names`; the "at most one visit stream per joiner" rule covers both lists. See [Static table joiner](#static-table-joiner).
 - `external_names`: a list of [external-state managers](../../../flow/concepts/glossary.md#state) and visitor-driven external-state joiners (see [Static table joiner](#static-table-joiner)) for the computation, whose tables are used to count keys. This lets the visitor scan the external state (including that of companion computations) and evict outdated records via `clear()` in the visit handler. If only `external_names` is specified (without `names`), only the listed external state is scanned; internal states aren’t scanned. If neither `names` nor `external_names` is specified, all internal states and all external-state managers of the computation are scanned, but joiners aren’t; a joiner is scanned only if explicitly listed in `external_names`, and in no more than one visit stream of the computation (checked at spec submit time).
 - `upstream_streams`: which of the computation’s input and source streams the visitor follows, that is, whose completion it waits for before the final pass (see [Pass lifecycle](#pass-lifecycle)). When unspecified, all input and source streams of the computation. Only meaningful with `finite=%true` (see [Dynamic spec parameters](#dynamic-params)). For when the list needs narrowing, see [`streams_dependency`](#deps).
@@ -107,11 +107,17 @@ Set `finite=%false` in the [dynamic parameters](#dynamic-params) for this input-
 
 {% endnote %}
 
+### Clear expired rows in a visit handler {#clear-expired-rows}
+
+A filtered visit carries the inclusive cutoff in Unix seconds. Read it as `TimestampUpperBound` in C++ and Go, `timestamp_upper_bound` in Python, or `getTimestampUpperBound()` in Java and Kotlin. Unfiltered visits have no cutoff.
+
+Check the current timestamp of each row before clearing it. For example, with a cutoff of 100, timestamps 90 in A and 105 in B trigger one visit. If neither row has changed, clear only A.
+
 ### Static table joiner {#static-table-joiner}
 
 The scan can read not only the computation’s state but also an external **static** table—via the external-state joiner `TStaticTableKeyVisitorJoiner`, listed in `external_names`. The table must be sorted by the computation’s `group_by_schema`: the prefix of its key columns must match that schema in names and types. The joiner reads the table sequentially, in the same key order as the state scan, and passes the table row to `ProcessVisit` as a read-only state for the visit key. Table keys take part in the scan on an equal footing with state keys: a visit arrives even for a key that isn’t yet in the computation’s own state.
 
-If several rows share a computation key, `ProcessVisit` receives the last row for that key in table order. In `any` mode an earlier row can satisfy the time filter and trigger the visit.
+If several rows share a computation key, `ProcessVisit` receives the last row for that key in table order. An earlier row can satisfy the time filter and trigger the visit.
 
 This is the basis of the reconciliation pattern: a periodic scan aligns the computation’s own state with the external table—keys present in the table are updated, and keys missing from it are deleted. Requirements for the table, behavior when the source is unavailable, and a code example are in the [TStaticTableKeyVisitorJoiner](../../../flow/cpp/state.md#static-table-key-visitor-joiner) section.
 

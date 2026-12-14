@@ -5,6 +5,7 @@
 #include "schema.h"
 #include "state.h"
 #include "state_cache.h"
+#include "timestamp_filter.h"
 #include "timestamp_statistics.h"
 #include "trigger_condition.h"
 #include "yt_path_option.h"
@@ -314,14 +315,6 @@ void TTimerSpec::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TKeyVisitorTimeFilterSpec::Register(TRegistrar registrar)
-{
-    registrar.Parameter("match_mode", &TThis::MatchMode)
-        .Default(EKeyVisitorMatchMode::All);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
 void TKeyVisitorStreamSpec::Register(TRegistrar registrar)
 {
     registrar.Parameter("time_filter", &TThis::TimeFilter)
@@ -417,8 +410,7 @@ void TExternalStateTimestampSpec::Register(TRegistrar registrar)
     registrar.Parameter("format", &TThis::Format)
         .Default(ETimestampFormat::Seconds)
         .CheckThat([] (ETimestampFormat format) {
-            THROW_ERROR_EXCEPTION_IF(format != ETimestampFormat::Seconds && format != ETimestampFormat::MilliSeconds,
-                "State timestamp format must be seconds or milli_seconds");
+            GetTimestampUnitsPerSecond(format);
         });
 }
 

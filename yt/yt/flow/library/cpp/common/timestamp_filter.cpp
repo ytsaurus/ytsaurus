@@ -21,6 +21,21 @@ using namespace NTableClient;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+ui32 GetTimestampUnitsPerSecond(ETimestampFormat format)
+{
+    switch (format) {
+        case ETimestampFormat::Seconds:
+            return 1;
+        case ETimestampFormat::MilliSeconds:
+            return 1000;
+        case ETimestampFormat::Microseconds:
+            return 1'000'000;
+        default:
+            THROW_ERROR_EXCEPTION("Unsupported state timestamp format %Qlv",
+                format);
+    }
+}
+
 std::optional<TTimestampFilter> BuildTimestampFilter(
     const TExternalStateTimestampSpecPtr& spec,
     std::optional<TSystemTimestamp> upperBound)
@@ -30,18 +45,7 @@ std::optional<TTimestampFilter> BuildTimestampFilter(
     }
     THROW_ERROR_EXCEPTION_IF(!spec, "Time-filtered state listing requires a timestamp specification");
 
-    ui64 multiplier = 0;
-    switch (spec->Format) {
-        case ETimestampFormat::Seconds:
-            multiplier = 1;
-            break;
-        case ETimestampFormat::MilliSeconds:
-            multiplier = 1000;
-            break;
-        default:
-            THROW_ERROR_EXCEPTION("Unsupported state timestamp format %Qlv",
-                spec->Format);
-    }
+    auto multiplier = GetTimestampUnitsPerSecond(spec->Format);
     TTimestampFilter filter{.Column = spec->Column};
     auto seconds = upperBound->Underlying();
     if (seconds < std::numeric_limits<ui64>::max() / multiplier) {

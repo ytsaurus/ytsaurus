@@ -1,5 +1,7 @@
 #include "external_state_timestamp.h"
 
+#include <yt/yt/flow/library/cpp/common/timestamp_filter.h>
+
 #include <yt/yt/client/table_client/unversioned_row.h>
 
 #include <yt/yt/core/misc/error.h>
@@ -32,15 +34,7 @@ TSystemTimestamp ParseToSystemTimestamp(const TUnversionedValue& value, ETimesta
             THROW_ERROR_EXCEPTION("Expected an integer state timestamp, got %Qlv",
                 value.Type);
     }
-    switch (format) {
-        case ETimestampFormat::Seconds:
-            return TSystemTimestamp(timestamp);
-        case ETimestampFormat::MilliSeconds:
-            return TSystemTimestamp(timestamp / 1000);
-        default:
-            THROW_ERROR_EXCEPTION("Unsupported state timestamp format %Qlv",
-                format);
-    }
+    return TSystemTimestamp(timestamp / GetTimestampUnitsPerSecond(format));
 }
 
 TSystemTimestamp ParseToSystemTimestamp(

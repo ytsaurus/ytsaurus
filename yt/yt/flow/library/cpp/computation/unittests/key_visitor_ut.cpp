@@ -613,7 +613,7 @@ TEST_F(TKeyVisitorTest, VisitKeepsTimestampUpperBoundAcrossPages)
         /*bucketCount*/ 1,
         MakeStateManagerWithScriptedJoiner("/strong"),
         /*externalNames*/ THashSet<TStateName>{"/strong"});
-    context->Spec->TimeFilter = New<TKeyVisitorTimeFilterSpec>();
+    context->Spec->TimeFilter = New<TTimerCondition>();
     context->TimeFilterCondition.TimeType = ETimeType::CurrentTime;
     auto visitor = New<TKeyVisitor>(context, MakeDynamicContext(
         /*period*/ TDuration::Zero(),

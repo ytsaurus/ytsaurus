@@ -32,6 +32,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <set>
 
 namespace NYT::NFlow {
 
@@ -138,10 +139,8 @@ private:
         TKeyRange Range;
         std::optional<TSystemTimestamp> TimestampUpperBound;
         std::vector<TScanSource> Sources;
-        //! Keys read ahead of the common cursor and their combined match results.
-        std::map<TKey, bool> Matches;
-        //! A strong source could not finish reading the remaining range in all mode.
-        bool Unreadable = false;
+        //! Matching keys read ahead of the common cursor.
+        std::set<TKey> Matches;
     };
 
     const TKeyVisitorContextPtr Context_;

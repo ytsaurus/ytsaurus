@@ -3860,6 +3860,14 @@ TEST(TExternalStateTimestampSpecTest, MillisecondsRoundTrip)
     EXPECT_EQ(joinerCopy->Timestamp->Format, ETimestampFormat::MilliSeconds);
 }
 
+TEST(TExternalStateTimestampSpecTest, MicrosecondsRoundTrip)
+{
+    auto yson = TYsonStringBuf("{column = event_time; format = microseconds;}");
+    auto spec = ConvertTo<TExternalStateTimestampSpecPtr>(yson);
+    EXPECT_EQ(spec->Format, ETimestampFormat::Microseconds);
+    EXPECT_EQ(ConvertTo<TExternalStateTimestampSpecPtr>(NYson::ConvertToYsonString(spec))->Format, spec->Format);
+}
+
 TEST(TExternalStateTimestampSpecTest, RejectsInvalidTimestampConfiguration)
 {
     for (const auto* timestamp : {

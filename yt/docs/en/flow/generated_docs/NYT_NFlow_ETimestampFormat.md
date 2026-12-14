@@ -7,5 +7,6 @@
 || `seconds` |  ||
 || `milli_seconds` |  ||
 || `iso8601` |  ||
+|| `microseconds` |  ||
 |#
 

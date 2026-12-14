@@ -291,20 +291,6 @@ DEFINE_REFCOUNTED_TYPE(TTimerSpec);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct TKeyVisitorTimeFilterSpec
-    : public TTimerCondition
-{
-    EKeyVisitorMatchMode MatchMode{};
-
-    REGISTER_YSON_STRUCT(TKeyVisitorTimeFilterSpec);
-
-    static void Register(TRegistrar registrar);
-};
-
-DEFINE_REFCOUNTED_TYPE(TKeyVisitorTimeFilterSpec);
-
-////////////////////////////////////////////////////////////////////////////////
-
 struct TKeyVisitorStreamSpec
     : public NYTree::TYsonStruct
 {
@@ -333,7 +319,7 @@ struct TKeyVisitorStreamSpec
     // the visitor may finalize right away.
     std::optional<THashSet<TStreamId>> UpstreamStreams;
 
-    TKeyVisitorTimeFilterSpecPtr TimeFilter;
+    TTimerConditionPtr TimeFilter;
 
     // Static — changing it invalidates persisted coverage intervals.
     int BucketCount{};
