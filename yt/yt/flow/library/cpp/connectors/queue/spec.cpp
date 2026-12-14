@@ -52,6 +52,7 @@ void TQueueInfoSpec::Register(TRegistrar registrar)
 void TQueueSourceParameters::Register(TRegistrar registrar)
 {
     registrar.Parameter("consumer_path", &TThis::ConsumerPath)
+        .Default()
         .AddOption(EYTPathOwnership::SharedWrite);
 
     registrar.Parameter("try_parse_flow_queue_meta", &TThis::TryParseFlowQueueMeta)
@@ -64,7 +65,8 @@ void TQueueSourceParameters::Register(TRegistrar registrar)
         .Default();
 
     registrar.Postprocessor([] (TQueueSourceParameters* parameters) {
-        THROW_ERROR_EXCEPTION_IF(!parameters->ConsumerPath.GetCluster().has_value(), "ConsumerPath should have cluster");
+        THROW_ERROR_EXCEPTION_IF(!parameters->QueuePath.GetCluster(), "QueuePath should have cluster");
+        THROW_ERROR_EXCEPTION_IF(parameters->ConsumerPath && !parameters->ConsumerPath->GetCluster(), "ConsumerPath should have cluster");
         if (parameters->PartitionFilter) {
             for (const auto& [begin, end] : *parameters->PartitionFilter) {
                 THROW_ERROR_EXCEPTION_IF(begin < 0 || end <= begin,
