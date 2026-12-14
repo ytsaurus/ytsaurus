@@ -92,7 +92,7 @@ func TestRPCProxyWorkerThreadPoolSize(t *testing.T) {
 				credentials: &resolvedCredentials{User: "robot-dq", Token: "token"},
 				config:      parseConfig(yson.RawValue(`{default_speclet=` + tc.defaults + `;}`)),
 			}
-			for _, backend := range []string{`{}`, `{use_local_job_proxy_for_table_reads=%true;}`} {
+			for _, backend := range []string{`{}`, `{use_local_job_proxy_for_table_reads=%true;}`, `{use_local_job_proxy_for_table_writes=%true;}`} {
 				raw, err := strawberry.MergeConfigYSON(yson.RawValue(`{
 					instance_count=3; min_node_id=7; enable_runtime_data=%false;
 					backend=`+backend+`;
@@ -134,6 +134,7 @@ func TestRejectsSecretsAndInvalidLauncherFields(t *testing.T) {
 		`{rpc_proxy_worker_thread_pool_size="32";}`,
 		`{rpc_proxy_worker_thread_pool_size=%true;}`,
 		`{backend={use_local_job_proxy_for_table_reads="true";};}`,
+		`{backend={use_local_job_proxy_for_table_writes="true";};}`,
 		`{coordinator={token="secret";};}`,
 		`{backend={token_file="/secret";};}`,
 		`{yt_token_file="/secret";}`,
