@@ -25,7 +25,7 @@ When unset, the visitor waits for every input and source stream, that is, it fin
 Narrowing the list matters for a cyclic topology: when the process function emits from `ProcessVisit` into an output that comes back to the same computation as an input stream. Such a stream only ends once the visitor stops scanning the state, so it cannot be followed.
 In a production pipeline this makes no difference: sources are infinite, input streams never complete, and no value of `upstream_streams` starts a final pass. Narrowing is needed where all pipeline sources are finite and the pipeline must reach `completed`, that is, in integration tests. ||
 || `bucket_count` | **Type**: `int`
-**Default value**: `8`
+**Default value**: `16`
  ||
 |#
 

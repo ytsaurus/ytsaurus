@@ -321,7 +321,7 @@ struct TKeyVisitorStreamSpec
 
     TTimerConditionPtr TimeFilter;
 
-    // Static — changing it invalidates persisted coverage intervals.
+    //! Target number of uniform hash buckets per partition.
     int BucketCount{};
 
     REGISTER_YSON_STRUCT(TKeyVisitorStreamSpec);
@@ -336,14 +336,8 @@ DEFINE_REFCOUNTED_TYPE(TKeyVisitorStreamSpec);
 struct TDynamicKeyVisitorStreamSpec
     : public NYTree::TYsonStruct
 {
-    //! Best-effort target wall-clock duration of one full sweep over the
-    //! partition's hash range — not a hard SLA. The throttler is shaped to
-    //! cover the range in `Period`; under throttler pressure (slow KeyStates
-    //! reads, congested backend) the achieved period grows and the sweep
-    //! drifts behind schedule. The drift is observable on the visit-stream:
-    //! every emitted visit carries `EventTimestamp = now − scheduleLag`, so
-    //! the watermark gap on the downstream consumer equals the staleness
-    //! of the visit relative to "when it was supposed to be visited".
+    //! Duration of a calendar round. A visit covers all missed rounds for its key.
+    //! Event time reflects generated progress. Stream lag reflects committed progress.
     TDuration Period;
 
     //! Maximum number of visits buffered between the background fill task
@@ -357,15 +351,10 @@ struct TDynamicKeyVisitorStreamSpec
     //! rollover schedule the next iteration immediately.
     TDuration BackgroundFillPeriod;
 
-    //! Schedule-lag threshold above which the visitor switches into catch-up
-    //! mode: each next read scans a slice wider than the throttler granted
-    //! by `CatchupSpeedupMultiplier`, so the accumulated lag drains back to
-    //! zero. Useful after restarts when the controller boot-up time piles
-    //! into the visit-stream's EventTimestamp.
+    //! Deprecated. Catch-up starts as soon as the scan falls behind.
     TDuration CatchupLagThreshold;
 
-    //! Throughput multiplier applied on top of the base throttler rate while
-    //! in catch-up mode. Must be strictly greater than 1.0.
+    //! Rate multiplier for overdue work. Values above 1.2 are capped at 1.2.
     double CatchupSpeedupMultiplier{};
 
     //! Whether the visitor follows the computation's upstreams, the way a source follows its

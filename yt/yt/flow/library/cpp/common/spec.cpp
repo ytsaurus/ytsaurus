@@ -329,7 +329,7 @@ void TKeyVisitorStreamSpec::Register(TRegistrar registrar)
         .Default();
     registrar.Parameter("bucket_count", &TThis::BucketCount)
         .GreaterThanOrEqual(1)
-        .Default(8);
+        .Default(16);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

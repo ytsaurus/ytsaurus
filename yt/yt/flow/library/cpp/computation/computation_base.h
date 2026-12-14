@@ -47,6 +47,8 @@
 
 #include <yt/yt/core/actions/bind.h>
 
+#include <yt/yt/core/concurrency/throughput_throttler.h>
+
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
 #include <library/cpp/yt/system/atomic_object.h>

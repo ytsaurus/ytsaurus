@@ -16,19 +16,19 @@ A key-visitor stream solves this problem. A background task in the worker period
 
 ### Pass lifecycle {#pass-lifecycle}
 
-1. **Background fill**. Each partition runs a background loop. It reads the state page by page using `KeyStates::List` and passes the keys to an internal visit buffer. The speed is regulated by a throttler configured so that one full pass takes the specified `Period`.
+1. **Background fill**. A worker scans pages of keys and buffers visits. All partitions follow the same calendar rounds. Each round starts at a multiple of `period` since the Unix epoch. With `period=1h`, each hour starts a new round.
 2. **Emit**. Ready `TVisit` messages are delivered by the engine via `GetNextBatch` and reach the process function in `ProcessVisit`.
-3. **Coverage**. After visits for a key range are delivered to the consumer, the range is marked as *Committed* in `TKeyVisitorStore`. The coverage is persisted to the system table `key_visitor_states`. After a restart, the worker resumes from the coverage committed for its partition. After a rebalance, restoration can miss some committed coverage and repeat visits (see [Partitioning](#partitioning)).
-4. **End of pass**. When the coverage is complete, the background loop immediately calls `StartNewPass`. The pace is set by the throttler, so the next pass still takes `Period`. Rotation is atomic: a single Sync-transaction deletes the previous pass’s rows and seeds the first interval of the new one. If a crash happens midway, it rolls back, and the coverage is preserved.
+3. **Coverage**. The worker records the start time of the round in which it generated each page. As the consumer takes visits, the worker saves progress for the consumed range in `key_visitor_states` in the same transaction as the computation results. A change to `period` leaves saved times intact.
+4. **Next round**. Once a partition has covered its range, it waits for the next round. If work remains at the boundary, the worker visits the oldest ranges first. One visit in the current round clears any missed rounds for that key.
 5. **Final pass**. With the default `finite=%true`, when every followed stream is Completed (by default, all input and source streams—see `upstream_streams`), the visitor finishes after a final pass and its partitions become `Completed`. With the default `full_final_pass=%true`, that pass starts after the inputs finish and guarantees at least one complete scan. Setting `full_final_pass=%false` marks the current pass final and can finish sooner without that guarantee. With `finite=%false`, there is no final pass and the visitor keeps scanning.
 
 ### Partitioning {#partitioning}
 
 The state is partitioned by the uint64 hash of the first column in `group_by_schema` (usually `farm_hash(key)`). Each partition uses its own `TKeyVisitor` to scan its hash range.
 
-Each new pass splits the partition into uniform *buckets* and scans them in round-robin order. The static `bucket_count` sets the target number of active scan fronts. After a restart or partition rebalance, the visitor continues inherited chunks and opens fresh ones only when fewer than `bucket_count` started chunks remain. When at least `bucket_count` unfinished internal chunks remain, they take priority over work touching the partition edges. Buffered work counts as unfinished until it is consumed; fully committed chunks do not. Inherited chunks may exceed the target after a merge. Persisted coverage uses the current partition's uniform bucket boundaries, allowing obsolete interior cuts to coalesce after a merge. The next pass returns to uniform scan buckets.
+The static `bucket_count` parameter divides a partition into equally sized hash ranges called buckets (16 by default). The worker chooses among buckets with the oldest outstanding round. It recursively compares the two halves of the bucket list and prefers the half with the smaller fraction already scanned. Within a bucket it reads the leftmost eligible range first.
 
-Restoration reads interval rows whose endpoints lie in the new partition. It can miss a committed interval that fully encloses the new partition when neither endpoint lies inside it. For example, a saved interval `[20, 51)` is not discovered by a child partition `[30, 40)`. That child may scan the range again and repeat `ProcessVisit` calls in the same pass.
+The worker saves the ranges of each bucket at both bucket boundaries. After repartitioning, it clips visible ranges to the new buckets. A partition entirely inside a former bucket may see neither boundary. For example, a child `[30, 40)` cannot see the boundaries of `[20, 51)`. A bucket with no history starts at the current phase of the round. Halfway through a round, the worker assumes the first half is covered. Those keys can wait until the next round. The same rule applies on first startup and when replacing state that predates calendar rounds.
 
 If merged partitions restore a mix of final and ordinary pass coverage, the visitor keeps the committed coverage and timestamps but resumes an ordinary pass. With the default `full_final_pass=%true`, it finishes that pass and starts a new complete final scan after all followed streams complete. This can repeat visits from a previously final pass.
 
@@ -36,13 +36,13 @@ If merged partitions restore a mix of final and ordinary pass coverage, the visi
 
 | Property | Guarantee |
 |---|---|
-| Each key per pass | During an uninterrupted pass with unchanged partition bounds and a stable set of keys, each key is visited once. Rebalancing may repeat visits; `Period` is a best-effort target. |
-| Worker restart | With unchanged partition bounds, the worker resumes from committed coverage. Rotation is atomic, and a crash keeps the old pass. |
-| Partition rebalance | The new worker restores coverage discoverable by interval endpoints in `key_visitor_states`. Enclosing intervals may be missed, causing repeated visits. See [Partitioning](#partitioning). |
+| Each key per round | With stable keys and partition boundaries, a complete scan of a round visits each eligible key once. Pauses or slow reads can extend the interval between visits beyond two periods. |
+| Worker restart | With unchanged boundaries the worker recovers committed progress. Uncommitted pages may be read again. |
+| Partition rebalance | Only visible bucket boundaries supply progress. Missing history can delay or repeat visits. See [Partitioning](#partitioning). |
 | Completion of followed streams | With default `finite=%true`, the visitor completes after the inputs and sources selected by `upstream_streams` finish. Default `full_final_pass=%true` guarantees a full pass started after completion; `%false` may finish during the current pass. |
 | `finite=%false` | No final pass: the visitor scans while the pipeline runs. |
 | `Period` | Best-effort. Under throttler load or slow `KeyStates` reads, the achieved period grows. See observability below. |
-| Scan order | Within a bucket, keys are sorted; between buckets, the order is round-robin. Not event-time. |
+| Scan order | The oldest round takes priority. Keys are sorted within each scanned range. |
 
 ## Which computations support visit streams {#supported-computations}
 
@@ -86,7 +86,9 @@ To make a computation accept a visit stream, you must fill the `key_visitor_stre
 
 In `dynamic_spec.computations.<id>.key_visitor_streams.<name>`:
 
-- `period`: the target duration for one full pass. Default is 1 day.
+- `period` sets the target round duration. The default is one day.
+- `catchup_speedup_multiplier` limits the scan rate while catching up. The default and effective maximum are 1.2. The worker requests only work already due, so it cannot use the extra capacity to run ahead of schedule.
+- `catchup_lag_threshold` is ignored. You can remove it from the dynamic spec.
 - `max_scan_rows_per_iteration` limits the total number of rows the visitor reads across its sources per iteration. Rows rejected by `time_filter` count toward the limit. Each source resumes at the next row, even if it has the same computation key as the previous row.
 - `buffer_row_limit`: the maximum size of the internal buffer of ready visits between the background fill and `GetNextBatch`.
 - `finite`: whether the visitor follows the computation inputs and sources to completion. Default `%true` performs a final pass after they finish, then completes the partitions. Set `%false` for a periodic scanner that must run throughout the pipeline lifetime, especially a computation with no input or source streams. This dynamic setting can be switched on a running pipeline to request completion. Switching back to `%false` resumes scanning only before a pass has been marked final; once partitions are `Completed`, they must be recreated by repartitioning.
@@ -160,24 +162,17 @@ Here, `responses` is produced by the visitor via `requests`, so the visitor foll
 
 ### Visit EventTimestamp {#event-timestamp}
 
-Each emitted `TVisit` carries an `EventTimestamp` equal to the expected scan time for that key. The formula is:
+All visits in a page share the same timestamps. `SystemTimestamp` and `AlignmentTimestamp` record the time after the read. `EventTimestamp` estimates when the page was due. Before adding the page, the visitor subtracts the estimated number of overdue visits divided by the target rate from the current time, rounding the delay down to whole seconds. Pages already in the buffer count toward generated progress. If the rate is unknown or zero, the visit uses the current time.
 
-```
-scheduleLag = max(0, elapsed − ScannedFraction · Period)
-EventTimestamp = now − scheduleLag
-```
-
-where `elapsed` is the time since the start of the current pass (taken as the minimum `PassStartedAt` among already scanned intervals; it’s persisted in `key_visitor_states`, so it survives restarts and rebalances).
-
-If the scan runs on schedule, `scheduleLag = 0`, and `EventTimestamp ≈ SystemTimestamp`. If you fall behind (for example, the throttler limits throughput due to a slow backend), `EventTimestamp` lies in the past, and the visit stream’s watermark lags by exactly the amount of the delay. This gives a direct signal to the downstream consumer and shows up as event-lag in standard flow metrics.
+The stream estimates the same delay from committed progress. The system and event watermarks are each limited by the corresponding earliest timestamp among uncommitted visits, including buffered visits. For positive debt without a usable rate the estimated minimum is unknown. A completed empty stream has no minimum timestamps. Aggregate lag cannot tell you how long an individual key has waited.
 
 ### Scheduled visit rate {#scheduled-visit-rate}
 
-In the visit stream's inflight metrics, `new_count_per_sec` and `offered_count_per_sec` both estimate the rate required to visit all matching keys within `period`: estimated distinct key count divided by the period in seconds. This is not the actual buffer fill rate. `ready_count` reports buffered visits plus an estimate of overdue visits in the unscanned part of the current pass, and `processed_count_per_sec` reports committed processing.
+The visit stream reports the target rate in both `new_count_per_sec` and `offered_count_per_sec`. It divides the estimated number of matching keys by the period in seconds. `processed_count_per_sec` measures committed visits. `count` and `ready_count` estimate missed visits in previous rounds plus any shortfall against the current round’s plan, using committed range coverage and sampled key density. A final sweep has its own schedule and accrues at most one pass of work.
 
 The estimate uses the density of distinct matching keys in recently scanned hash ranges: smoothed key count divided by smoothed hash coverage, multiplied by the partition's hash span. Both counters use the same observation timestamps and a 30-second EMA window. Before the window matures, the ratio of cumulative counts and coverage provides an initial estimate. Empty reads contribute coverage with zero keys and can lower the estimated density; an estimated zero does not mean that the visitor is `Empty`.
 
-The counters are not reset between passes. With no new reads, including while the buffer is full, the estimated rate stays unchanged. No population or EMA state is persisted: after restart or repartitioning, the job estimates density from new local observations, independently of the restored scan cursor. Without positive hash coverage, the rate is absent; this includes ranges with identical hash values at both boundaries, even after a complete pass. Small samples, uneven hash distribution, and capped reads within one hash can cause transient bias. Changes in unscanned regions are not immediately visible. Once the finite visitor becomes `Empty`, its New and Offered rates are zero.
+The counters are not reset between passes. With no new reads, including while the buffer is full, the estimated rate stays unchanged. After a restart or repartitioning, the worker estimates the rate from new local observations. The per-bucket density samples used to estimate debt are persisted separately. Without positive hash coverage, the rate is absent; this includes ranges with identical hash values at both boundaries, even after a complete pass. Small samples, uneven hash distribution, and capped reads within one hash can cause transient bias. Changes in unscanned regions are not immediately visible. Once the finite visitor becomes `Empty`, its New and Offered rates are zero.
 
 ### Diagnostics {#diagnostics}
 
