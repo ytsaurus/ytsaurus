@@ -121,11 +121,12 @@ int main(int argc, const char** argv)
 
 Process function в компаньоне может брать в `Init` HTTP-клиенты из `IRuntimeInitContext` (`GetHttpClient()`, `GetHttpsClient()`). Клиенты настраиваются полями `http_client_config`, `https_client_config` и `http_poller_threads` блока `companion` конфига воркера ([TCompanionConfig](../../../flow/generated_docs/all_yson_structs.md#NYT_NFlow_NCompanion_TCompanionConfig)).
 
+При обработке батча C++ process-функция может [запросить квоту у распределённого троттлера](../../../flow/cpp/companion.md#throttlers) через `IRuntimeContext`. Если меняется только `dynamic_spec/throttlers`, джоб продолжает работать, а сохранённые указатели на троттлеры остаются действительными.
+
 Ограничения C++ компаньона:
 
 - не поддерживаются sync process function-ы (у протокола компаньона нет фазы Sync): функция, переопределяющая `Sync`, отклоняется при инициализации;
 - не поддерживаются графы process function-ов;
-- недоступны распределённые троттлеры (`GetThrottlerOrThrow`, `TryGetThrottler`);
 - `AsPartition()` и `AsKey()` контекста инициализации, а также join по внутреннему стейту (`CreateJoinedStateKeyProvider`) не поддерживаются и выбрасывают исключение;
 - не поддерживается `AddFailedMessage`;
 - в `TProcessFunctionContext` заполнены `InitContext`, `ComputationSpec`, `Logger`, `StatusProfiler` и `Invoker`. Функция может планировать обратные вызовы на сериализованном invoker задания и дожидаться их выполнения через `WaitFor`. Поля `ClientsCache` и `RetryableClient` равны `nullptr`.
@@ -134,10 +135,9 @@ Process function в компаньоне может брать в `Init` HTTP-к
 - `GetStreamSpecs()->ComputeKey()` не вычисляет ключ, если в `group_by_schema` есть вычисляемые колонки: компаньон не вычисляет выражения. Ключ приходит вместе с сообщением — используйте `message->Key`;
 - внешние стейты поддерживаются только в виде `TSimpleExternalState`;
 - таймеры на выходе могут указывать только ключ одной из родительских сущностей батча;
-- при изменении динамической спеки компаньон создаёт process function заново и снова вызывает `Init`, поэтому данные в памяти функции не сохраняются;
 - компаньон работает одним многопоточным процессом.
 
-Для `ProcessBatch` по YT RPC действует лимит 1 ГиБ отдельно на запрос и на ответ. В лимит входит суммарный размер protobuf-тела и всех вложений. Компаньон проверяет размер ответа после обработки батча. Если ответ превышает лимит, клиент компаньона на воркере завершает вызов с ошибкой `CompanionBatchTooLarge` без повтора.
+Для `ProcessBatch` и `ProcessBatchWithCallbacks` по YT RPC действует лимит 1 ГиБ отдельно на запрос и на ответ. В лимит входит суммарный размер protobuf-тела и статических вложений. Компаньон проверяет размер ответа после обработки батча. Если ответ превышает лимит, клиент компаньона на воркере завершает вызов с ошибкой `CompanionBatchTooLarge` без повтора.
 
 Пример: `yt/yt/flow/examples/cpp/companion_word_count`.
 

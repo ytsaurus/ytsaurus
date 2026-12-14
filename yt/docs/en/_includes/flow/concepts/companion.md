@@ -122,11 +122,12 @@ The function is selected by the name from the `processing_function` field of the
 
 A process function in a companion can take the HTTP clients from `IRuntimeInitContext` in `Init` (`GetHttpClient()`, `GetHttpsClient()`). The clients are configured by the `http_client_config`, `https_client_config` and `http_poller_threads` fields of the `companion` block of the worker node config ([TCompanionConfig](../../../flow/generated_docs/all_yson_structs.md#NYT_NFlow_NCompanion_TCompanionConfig)).
 
+During batch processing, a C++ process function can [request quota from a distributed throttler](../../../flow/cpp/companion.md#throttlers) through `IRuntimeContext`. Updating `dynamic_spec/throttlers` alone preserves the running job and its cached throttler handles.
+
 Limitations of the C++ companion:
 
 - sync process functions aren’t supported (the companion protocol has no Sync phase): a function that overrides `Sync` is rejected during initialization;
 - process function graphs aren’t supported;
-- distributed throttlers (`GetThrottlerOrThrow`, `TryGetThrottler`) aren’t available;
 - `AsPartition()` and `AsKey()` of the init context, as well as joins by internal state (`CreateJoinedStateKeyProvider`), aren’t supported and throw an exception;
 - `AddFailedMessage` isn’t supported;
 - `TProcessFunctionContext` has `InitContext`, `ComputationSpec`, `Logger`, `StatusProfiler` and `Invoker` set. A function can schedule callbacks on the serialized job invoker and wait for them with `WaitFor`. `ClientsCache` and `RetryableClient` are `nullptr`.
@@ -135,10 +136,9 @@ Limitations of the C++ companion:
 - `GetStreamSpecs()->ComputeKey()` can’t compute a key when `group_by_schema` has computed columns: a companion doesn’t evaluate expressions. The key arrives with the message — use `message->Key`;
 - external states are supported only as `TSimpleExternalState`;
 - output timers can only reference the key of one of the parent entities of the batch;
-- when the dynamic spec changes, the companion creates the process function anew and calls `Init` again, so data held in the function's memory isn't preserved;
 - the companion runs as a single multithreaded process.
 
-For `ProcessBatch` over YT RPC, the request and response each have a 1 GiB limit for the protobuf body and attachments combined. The companion checks the response size after processing the batch. If the response exceeds the limit, the worker’s companion client reports `CompanionBatchTooLarge` without retrying the RPC.
+For `ProcessBatch` and `ProcessBatchWithCallbacks` over YT RPC, the request and response each have a 1 GiB limit for the protobuf body and static attachments combined. The companion checks the response size after processing the batch. If the response exceeds the limit, the worker’s companion client reports `CompanionBatchTooLarge` without retrying the RPC.
 
 For an example, see `yt/yt/flow/examples/cpp/companion_word_count`.
 

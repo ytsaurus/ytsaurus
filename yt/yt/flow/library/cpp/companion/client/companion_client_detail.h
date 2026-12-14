@@ -56,8 +56,8 @@ public:
 
 private:
     template <typename TResponse>
-    TFuture<TResponse> ExecuteWithRetry(
-        const TCallback<TFuture<TResponse>()>& callback,
+    TResponse ExecuteWithRetry(
+        const TCallback<TErrorOr<TResponse>()>& callback,
         const std::string& operationName);
 
     void ProfileRetry(const std::string& operationName);

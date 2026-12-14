@@ -5,6 +5,7 @@
 #include <yt/yt/flow/library/cpp/common/output_collector.h>
 #include <yt/yt/flow/library/cpp/common/timer.h>
 
+#include <yt/yt/core/actions/callback.h>
 #include <yt/yt/core/misc/error.h>
 #include <yt/yt/core/ytree/yson_struct.h>
 
@@ -109,6 +110,15 @@ struct TNewTimer
     std::optional<TStreamId> StreamId;
 };
 
+struct TCompanionThrottlerAttempt
+{
+    NDistributedThrottler::IJobThrottlerFactoryPtr Factory;
+    TInstant Deadline;
+    TFuture<void> SessionExit;
+    TCancelableContextPtr Cancellation;
+    TClosure Close;
+};
+
 struct TCompanionProcessRequest
     : public TRefCounted
 {
@@ -142,6 +152,11 @@ struct TCompanionProcessRequest
     TStreamSpecsPtr JobStreamSpecs;
     // StreamSpecs for streams overriding at source computations.
     TStreamSpecsPtr OverrideStreamSpecs;
+
+    bool NoThrottlers = false;
+
+    //! Grants throttler access for one ProcessBatch attempt when supported by the companion.
+    TCallback<TCompanionThrottlerAttempt(TInstant deadline)> OpenThrottlerAttempt;
 
     //! Returns TStreamSpecsPtr for message serialization and deserialization.
     TStreamSpecsPtr GetMessageStreamSpecs() const;
@@ -198,6 +213,7 @@ struct TCompanionInfo
 {
     //! Process serving the client channel used for this request.
     std::optional<i64> ProcessId;
+    bool SupportsThrottlerCallbacks = false;
     THashMap<TComputationId, TCompanionComputationInfoPtr> Computations;
 
     REGISTER_YSON_STRUCT(TCompanionInfo);

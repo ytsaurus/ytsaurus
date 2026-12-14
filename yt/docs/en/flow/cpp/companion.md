@@ -45,6 +45,24 @@ Register hosted resource classes with `AddResource<TResource>()` and connect wor
 
 `IRuntimeInitContext::GetHttpClient()` and `GetHttpsClient()` provide shared HTTP clients. Configure them through `http_client_config`, `https_client_config` and `http_poller_threads` in the worker's `companion` block; see [TCompanionConfig](../generated_docs/all_yson_structs.md#NYT_NFlow_NCompanion_TCompanionConfig).
 
+## Distributed throttlers {#throttlers}
+
+Use the same [manual throttling API](../concepts/distributed_throttler.md#manual) as in the worker. Declare the name in `dynamic_spec/throttlers`. No additional resource or port is required.
+
+When the worker and the C++ SDK both support callbacks over YT RPC, the worker uses `ProcessBatchWithCallbacks` if the effective configuration contains any named throttlers. This includes the built-in `failed_messages` throttler, so omitting `dynamic_spec/throttlers` still enables callbacks. Quota requests and replies travel over the same Unix domain socket or TCP connection as the batch. The companion opens no connection to the worker.
+
+With callbacks enabled, `TryGetThrottler` returns `nullptr` for a missing name only after the worker confirms its absence. If the effective throttler map is empty, the worker uses `ProcessBatch` and the SDK returns `nullptr` locally. Older versions and gRPC also use `ProcessBatch`. Batches that do not access throttlers still work. Both lookup methods throw if the worker lacks callback support or the lookup fails.
+
+`GetThrottlerOrThrow` and `TryGetThrottler` wait for the worker’s reply when callbacks are enabled. Save the handle across batches to avoid repeated lookups. Each operation on the handle sends a separate callback. Only `Throttle(amount)` returns a future immediately. Canceling it leaves other calls in the batch running. Each batch attempt supports up to 256 concurrent callbacks. Throttler names are limited to 4096 bytes.
+
+For `Throttle`, `TryAcquire`, `TryAcquireAvailable`, `Acquire` and `Release`, pass an `amount` from `0` to `UINT32_MAX` (4,294,967,295) inclusive. The SDK rejects values outside this range before sending the callback. It never splits a request. `Throttle` returns a failed future and the other four methods throw an exception.
+
+For positive amounts the worker checks the full request against the current balance from `GetAvailable()`, even if the operation could grant less. It rejects `Release` if adding the amount would exceed `INT64_MAX / 2`. For the other four methods it rejects the call if subtracting the amount would take the balance below `-(INT64_MAX / 2)`. You can still reduce excess credit or repay excess debt. Zero goes directly to the worker’s throttler.
+
+Use the handle only during batch processing. Each call belongs to the current attempt. Each `Throttle` has its own `throttle_timeout` (default `5m`), and all calls share the remaining batch timeout. When the attempt ends, the worker cancels pending waits.
+
+Quota grants are independent of epoch commits. If the reply is lost, the SDK does not retry the balance change automatically. Running the batch again can consume quota again.
+
 ## Metrics {#metrics}
 
 The worker collects the companion's metrics together with its own: the combined `/solomon_proxy` endpoint on the worker's monitoring port also reads the companion's `/metrics`. This requires an enabled worker metrics exporter and a companion monitoring port, `companion.monitoring_port`; a Vanilla launch fills it in automatically, see the [port settings](../devops/vanilla/initial-deploy.md#advanced-config). Every companion series carries the `flow_process=companion` tag.
