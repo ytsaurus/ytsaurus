@@ -42,12 +42,18 @@ TEST(TQueueRegistryTest, QueuePathOwnership)
         source_class_name = "NYT::NFlow::TQueueSource";
         parameters = {
             queue_path = "<cluster=primary>//queue";
-            consumer_path = "<cluster=primary>//consumer";
+            consumer_path = "<cluster=secondary>//consumer";
         };
     })"));
-    EXPECT_EQ(
-        FindQueuePathOwnership(TRegistry::Get()->ParseSourceParameters(sourceSpec)),
-        EYTPathOwnership::ReadOnly);
+    auto collectSourceClaims = [&] {
+        return TRegistry::Get()->CollectYTPathClaims(TRegistry::Get()->ParseSourceParameters(sourceSpec));
+    };
+    auto queueClaim = testing::FieldsAre("primary", "//queue", EYTPathOwnership::ReadOnly, "queue_path", testing::_);
+    auto consumerClaim = testing::FieldsAre("secondary", "//consumer", EYTPathOwnership::SharedWrite, "consumer_path", testing::_);
+    EXPECT_THAT(collectSourceClaims(), testing::UnorderedElementsAre(queueClaim, consumerClaim));
+
+    sourceSpec->Parameters->RemoveChild("consumer_path");
+    EXPECT_THAT(collectSourceClaims(), testing::ElementsAre(queueClaim));
 
     for (TStringBuf sinkClassName : {"NYT::NFlow::TAsyncQueueSink", "NYT::NFlow::TAsyncMultiClusterQueueSink", "NYT::NFlow::TSyncQueueSink"}) {
         auto sinkSpec = ConvertTo<TSinkSpecPtr>(TYsonStringBuf(Format(R"({
@@ -64,6 +70,17 @@ TEST(TQueueRegistryTest, QueuePathOwnership)
                 EYTPathOwnership::SharedWrite)
             << sinkClassName;
     }
+}
+
+TEST(TQueueRegistryTest, QueueSourceRequiresQueueCluster)
+{
+    auto sourceSpec = ConvertTo<TSourceSpecPtr>(TYsonStringBuf(R"({
+        source_class_name = "NYT::NFlow::TQueueSource";
+        parameters = {queue_path = "//queue";};
+    })"));
+    EXPECT_THROW_WITH_SUBSTRING(
+        { TRegistry::Get()->ParseSourceParameters(sourceSpec); },
+        "QueuePath should have cluster");
 }
 
 TEST(TQueueRegistryTest, QueueInfoSpecAloneClaimsNoQueuePath)
