@@ -26,6 +26,8 @@
 #include <yt/yt/client/unittests/mock/transaction.h>
 
 #include <yt/yt/core/concurrency/action_queue.h>
+#include <yt/yt/core/concurrency/delayed_executor.h>
+#include <yt/yt/core/concurrency/throughput_throttler.h>
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
@@ -36,6 +38,8 @@
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <yt/yt/core/ytree/convert.h>
+
+#include <util/generic/scope.h>
 
 #include <array>
 #include <optional>
@@ -52,6 +56,88 @@ using namespace NYson;
 using namespace testing;
 
 const TStreamId InputStreamId("input");
+const TStreamId TimerStreamId("timer");
+
+constexpr i64 RepairQuotaAmount = 9876543;
+
+class TRepairQuotaThrottler
+    : public IReconfigurableThroughputThrottler
+{
+public:
+    TPromise<void> Quota = NewPromise<void>();
+    int Requests = 0;
+
+    TFuture<void> Throttle(i64 amount) override
+    {
+        if (amount == RepairQuotaAmount) {
+            ++Requests;
+            return Quota.ToFuture();
+        }
+        return OKFuture;
+    }
+
+    bool TryAcquire(i64) override
+    {
+        return true;
+    }
+
+    i64 TryAcquireAvailable(i64 amount) override
+    {
+        return amount;
+    }
+
+    void Acquire(i64) override
+    { }
+
+    void Release(i64) override
+    { }
+
+    bool IsOverdraft() override
+    {
+        return false;
+    }
+
+    i64 GetQueueTotalAmount() const override
+    {
+        return 0;
+    }
+
+    TDuration GetEstimatedOverdraftDuration() const override
+    {
+        return TDuration::Zero();
+    }
+
+    i64 GetAvailable() const override
+    {
+        return 0;
+    }
+
+    void Reconfigure(TThroughputThrottlerConfigPtr) override
+    { }
+
+    void SetLimit(std::optional<double>) override
+    { }
+
+    std::optional<double> GetLimit() const override
+    {
+        return std::nullopt;
+    }
+
+    TDuration GetPeriod() const override
+    {
+        return TDuration::Zero();
+    }
+
+    TFuture<void> GetAvailableFuture() override
+    {
+        return OKFuture;
+    }
+
+    TThroughputThrottlerConfigPtr GetConfig() const override
+    {
+        return New<TThroughputThrottlerConfig>();
+    }
+};
 
 DEFINE_ENUM(ECommitOutcome,
     (Success)
@@ -89,6 +175,19 @@ struct TCaptureProbe
     bool InvalidRepairPayload = false;
     int RepairReadAttempts = 0;
     std::optional<int> RepairReadAttemptsBeforeFirstInputBatch;
+    bool BlockRepair = false;
+    bool BlockQuota = false;
+    TPromise<TSelectRowsResult> RepairResponse = NewPromise<TSelectRowsResult>();
+    TIntrusivePtr<TRepairQuotaThrottler> RepairQuota;
+    int OrdinaryProcessed = 0;
+    int TimersProcessed = 0;
+    int Epochs = 0;
+    std::optional<TDuration> EmptyBatchBackoff;
+    std::optional<TDuration> RunTimeout;
+    TDuration RepairReadDelay;
+    bool CancelPendingRepair = false;
+    TPromise<void> RepairReadStarted = NewPromise<void>();
+    TPromise<void> EmptyEpochCommitted = NewPromise<void>();
 };
 
 IUnversionedRowsetPtr MakeRepairRows(TStringBuf kind, bool present = true, bool validPayload = true, int count = 1)
@@ -157,11 +256,18 @@ public:
             if (Probe_->Replayed) {
                 return MakeFuture<std::vector<TInputMessageConstPtr>>(TError("Finished replay test"));
             }
-            if (!Probe_->MixedBatch) {
+            if (Probe_->BlockRepair && Read_) {
                 return MakeFuture(std::vector<TInputMessageConstPtr>{});
             }
+            if (!Probe_->BlockRepair && (!Probe_->MixedBatch || Probe_->RepairReadAttempts == 0)) {
+                return MakeFuture(std::vector<TInputMessageConstPtr>{});
+            }
+            Read_ = true;
             std::vector<TInputMessageConstPtr> messages;
             for (const auto* id : {"ordinary-input", "failed-input"}) {
+                if (Probe_->BlockRepair && std::string_view(id) == "failed-input") {
+                    continue;
+                }
                 TMessageBuilder builder(InputStreamId, Schema_);
                 builder.Payload().Set(ui64(7), 0);
                 builder.SetMessageId(TMessageId(id));
@@ -194,8 +300,8 @@ public:
     void MarkPersisted(std::span<const TMessageId> messages) override
     {
         Probe_->Acknowledged += std::ssize(messages);
-        Probe_->PrematureAcknowledgement |= !messages.empty() && !(Probe_->Captured || Probe_->Replayed);
-        if (Probe_->MixedBatch) {
+        Probe_->PrematureAcknowledgement |= !Probe_->BlockRepair && !messages.empty() && !(Probe_->Captured || Probe_->Replayed);
+        if (Probe_->MixedBatch && !messages.empty()) {
             if (Probe_->RedeliveryFails) {
                 EXPECT_THAT(messages, ElementsAre(TMessageId("ordinary-input"), TMessageId("failed-input")));
             } else {
@@ -222,7 +328,11 @@ public:
     }
 
     void Commit() override
-    { }
+    {
+        if (Probe_->CancelPendingRepair && Probe_->Epochs > 0) {
+            Probe_->EmptyEpochCommitted.TrySet();
+        }
+    }
 
     TSystemTimestamp GetInputOrderingKey() const override
     {
@@ -272,7 +382,11 @@ public:
 
     void DoProcess(IInputContextPtr input, IOutputCollectorPtr output) override
     {
-        Probe_->ProcessedBatchSizes.push_back(input->GetMessages().size());
+        THROW_ERROR_EXCEPTION_IF(++Probe_->Epochs > 100, "Too many replay test epochs");
+
+        if (!input->GetMessages().empty()) {
+            Probe_->ProcessedBatchSizes.push_back(input->GetMessages().size());
+        }
         TTransformComputation::DoProcess(std::move(input), std::move(output));
     }
 
@@ -287,6 +401,11 @@ public:
         EXPECT_EQ(message->EventTimestamp, TSystemTimestamp(1));
         EXPECT_NO_THROW(ValidateMessage(*message));
         EXPECT_EQ(message->SystemTimestamp, message->AlignmentTimestamp);
+        if (Probe_->BlockRepair && message->MessageId == TMessageId("ordinary-input")) {
+            ++Probe_->OrdinaryProcessed;
+            EXPECT_FALSE(Probe_->RepairResponse.IsSet());
+            output->AddTimer(TimerStreamId, TSystemTimestamp(1));
+        }
         if (Probe_->RedeliveryFails && message->MessageId == TMessageId("failed-input") && message->SystemTimestamp == TSystemTimestamp(1)) {
             output->AddFailedMessage(message, TError("Original delivery failed"));
             return;
@@ -294,6 +413,22 @@ public:
         auto state = Count_.GetState(message->Key);
         ++*state;
         output->AddMessage(MakeOutputMessageBuilder().Finish());
+    }
+
+    void DoProcessTimer(const TInputTimerConstPtr&, IOutputCollectorPtr) override
+    {
+        ++Probe_->TimersProcessed;
+        EXPECT_EQ(Probe_->OrdinaryProcessed, 1);
+        EXPECT_EQ(Probe_->Acknowledged, 1);
+        EXPECT_FALSE(Probe_->Replayed);
+        if (Probe_->BlockQuota) {
+            EXPECT_EQ(Probe_->RepairReadAttempts, 0);
+            EXPECT_EQ(Probe_->RepairQuota->Requests, 1);
+            Probe_->RepairQuota->Quota.Set();
+        } else {
+            EXPECT_EQ(Probe_->RepairReadAttempts, 1);
+            Probe_->RepairResponse.Set(TSelectRowsResult{.Rowset = MakeRepairRows("select")});
+        }
     }
 
 private:
@@ -347,12 +482,21 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
         .WillByDefault([probe, timerSchema] (const std::string& query, const TSelectRowsOptions& options) {
             if (probe->Replay && query.find("repaired_messages") != std::string::npos) {
                 ++probe->RepairReadAttempts;
+                if (probe->CancelPendingRepair) {
+                    probe->RepairReadStarted.TrySet();
+                    return probe->RepairResponse.ToFuture().ToUncancelable();
+                }
+                if (probe->BlockRepair && !probe->BlockQuota) {
+                    return probe->RepairResponse.ToFuture();
+                }
                 if (probe->RepairReadAttempts == 1 && !probe->RepairReadError.IsOK()) {
                     return MakeFuture<TSelectRowsResult>(probe->RepairReadError);
                 }
-                return MakeFuture(TSelectRowsResult{
-                    .Rowset = MakeRepairRows("select", !probe->Replayed, !probe->InvalidRepairPayload, std::min<int>(probe->AvailableRepairedMessageCount.value_or(probe->RepairedMessageCount), *options.OutputRowLimit)),
-                });
+                auto rows = MakeRepairRows("select", !probe->Replayed, !probe->InvalidRepairPayload, std::min<int>(probe->AvailableRepairedMessageCount.value_or(probe->RepairedMessageCount), *options.OutputRowLimit));
+                return TDelayedExecutor::MakeDelayed(probe->RepairReadDelay)
+                    .Apply(BIND([rows = std::move(rows)] {
+                        return TSelectRowsResult{.Rowset = rows};
+                    }));
             }
             return MakeFuture(TSelectRowsResult{
                 .Rowset = CreateRowset(timerSchema, MakeSharedRange(std::vector<TUnversionedRow>{})),
@@ -362,8 +506,8 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
         .WillByDefault([probe] (const auto& path, const auto& nameTable, const auto& keys, const auto&) {
             if (probe->Replay && path == "//pipeline/input_messages") {
                 ++probe->DedupLookups;
-                EXPECT_TRUE(probe->MixedBatch);
-                EXPECT_EQ(keys.Size(), 2u);
+                EXPECT_TRUE(probe->MixedBatch || probe->BlockRepair);
+                EXPECT_EQ(keys.Size(), probe->BlockRepair ? 1u : 2u);
                 const auto messageIdColumn = nameTable->GetIdOrThrow("message_id");
                 auto buffer = New<TRowBuffer>();
                 std::vector<TUnversionedRow> rows;
@@ -496,8 +640,8 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
                         EXPECT_TRUE((*replayWrites)[1]);
                         EXPECT_TRUE((*replayWrites)[2]);
                         EXPECT_TRUE((*replayWrites)[3]);
-                        EXPECT_EQ(probe->Acknowledged, 0);
-                        EXPECT_EQ(probe->DedupLookups, probe->MixedBatch && !probe->RedeliveryFails ? 1 : 0);
+                        EXPECT_EQ(probe->Acknowledged, probe->BlockRepair ? 1 : 0);
+                        EXPECT_EQ(probe->DedupLookups, (probe->MixedBatch && !probe->RedeliveryFails) || probe->BlockRepair ? 1 : 0);
                         EXPECT_EQ((*replayWrites)[4], probe->MixedBatch && !probe->RedeliveryFails);
                         if (probe->Outcome == ECommitOutcome::Failure) {
                             return MakeFuture<TTransactionCommitResult>(TError(NYT::EErrorCode::Canceled, "Replay commit rejected"));
@@ -537,6 +681,13 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
         spec->OutputStreamIds = {TStreamId("output")};
         spec->StreamsDependency[TStreamId("output")] = {InputStreamId};
         spec->GroupBySchema = New<TTableSchema>(std::vector{TColumnSchema("key", EValueType::Uint64)});
+        if (probe->BlockRepair) {
+            auto timerSpec = New<TTimerSpec>();
+            timerSpec->TimeType = ETimeType::CurrentTime;
+            spec->TimerStreams[TimerStreamId] = timerSpec;
+            spec->StreamsDependency[TimerStreamId] = {InputStreamId};
+            spec->StreamsDependency[TStreamId("output")].insert(TimerStreamId);
+        }
     }
     auto context = New<TComputationContext>();
     context->ComputationSpec = spec;
@@ -568,6 +719,14 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
     context->Logger = NLogging::TLogger("CaptureTest");
     context->StatusProfiler = CreateSyncStatusProfiler();
     context->LoadThroughputThrottler = New<TLoadThroughputThrottler>("CaptureTest", context->Logger, context->Profiler);
+    if (probe->BlockQuota) {
+        probe->RepairQuota = New<TRepairQuotaThrottler>();
+        context->LoadThroughputThrottler = New<TLoadThroughputThrottler>(probe->RepairQuota, context->Logger, context->Profiler);
+        auto config = New<TLoadThroughputThrottlerSpec>();
+        config->Alpha = 0;
+        context->LoadThroughputThrottler->Reconfigure(config);
+        context->LoadThroughputThrottler->RegisterRows("capture:repaired_messages", {RepairQuotaAmount});
+    }
     context->PartitionBufferState = CreateDetachedPartitionBufferState(probe->Replay
             ? TStreamLimitUsageStateMap{{TStreamId("output"), New<TStreamLimitUsageState>()}}
             : TStreamLimitUsageStateMap{});
@@ -605,8 +764,15 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
     if (probe->RepairRowLimit) {
         dynamic->FailureHandler->RepairedMessagesMaxRowsPerRead = *probe->RepairRowLimit;
     }
+    if (probe->EmptyBatchBackoff) {
+        dynamic->DynamicComputationSpec->EmptyBatchBackoff = *probe->EmptyBatchBackoff;
+    }
     dynamic->DynamicPartitionSpec = ConvertTo<TDynamicPartitionSpecPtr>(TYsonStringBuf("{computation_partition_spec={};}"));
-    auto result = WaitFor(BIND([=] {
+    auto runFinished = NewPromise<void>();
+    auto futureRun = BIND([=] {
+        auto finishGuard = Finally([runFinished] {
+            runFinished.TrySet();
+        });
         TIntrusivePtr<TUniversalComputationBase> computation;
         if (probe->CaptureReplay) {
             computation = New<TRecaptureTransform>(context, dynamic, probe);
@@ -617,7 +783,11 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
         } else {
             computation = New<TCaptureTransform>(context, dynamic);
         }
-        computation->UpdateWatermarkState(New<TWatermarkState>());
+        auto watermarkState = New<TWatermarkState>();
+        if (probe->BlockRepair) {
+            watermarkState->CurrentTimestamp = TSystemTimestamp(2);
+        }
+        computation->UpdateWatermarkState(watermarkState);
         if (context->ProgressMode == EProgressMode::InflightWindows) {
             auto input = New<TStreamProgress>();
             input->State = EStreamState::Active;
@@ -631,7 +801,25 @@ TError RunCapture(TCaptureProbe* probe, bool swift, bool enabled = true)
         }
         static_cast<IComputation*>(computation.Get())->Run(New<TCaptureRunContext>(probe, context->StreamSpecStorage->GetSchema(InputStreamId)));
     }).AsyncVia(queue->GetInvoker())
-            .Run());
+        .Run();
+    if (probe->CancelPendingRepair) {
+        WaitFor(AllSucceeded<void>({probe->RepairReadStarted.ToFuture(), probe->EmptyEpochCommitted.ToFuture()}))
+            .ThrowOnError();
+        // Let the epoch reach its idle wait before canceling it.
+        WaitFor(BIND([] {
+        }).AsyncVia(queue->GetInvoker())
+                .Run())
+            .ThrowOnError();
+        futureRun.Cancel(TError(NYT::EErrorCode::Canceled, "Canceled replay test"));
+        const auto finished = WaitFor(runFinished.ToFuture().ToUncancelable().WithTimeout(TDuration::Seconds(5)));
+        EXPECT_TRUE(finished.IsOK()) << ToString(finished);
+        EXPECT_FALSE(probe->RepairResponse.IsSet());
+        // Release the RPC even on failure so the test leaves no blocked background read.
+        probe->RepairResponse.Set(TSelectRowsResult{.Rowset = MakeRepairRows("select")});
+        WaitFor(runFinished.ToFuture().WithTimeout(TDuration::Seconds(5)))
+            .ThrowOnError();
+    }
+    auto result = WaitFor(futureRun.WithTimeout(probe->RunTimeout));
     YT_UNUSED_FUTURE(server->Stop());
     return result;
 }
@@ -705,9 +893,60 @@ TEST_P(TFailedMessageCaptureTest, RepairReadRetriesTransientError)
     const auto error = RunCapture(&probe, /*swift*/ false);
     EXPECT_THAT(ToString(error), HasSubstr("Finished replay test"));
     EXPECT_GE(probe.RepairReadAttempts, 2);
-    EXPECT_EQ(probe.RepairReadAttemptsBeforeFirstInputBatch, 2);
+    EXPECT_EQ(probe.RepairReadAttemptsBeforeFirstInputBatch, 0);
     EXPECT_EQ(probe.ReplayAttempts, 1);
     EXPECT_TRUE(probe.Replayed);
+}
+
+TEST_P(TFailedMessageCaptureTest, EmptyBatchBackoffDoesNotCancelRepairRead)
+{
+    TCaptureProbe probe;
+    probe.ProgressMode = GetParam();
+    probe.Replay = true;
+    probe.EmptyBatchBackoff = TDuration::MilliSeconds(10);
+    probe.RunTimeout = TDuration::Seconds(10);
+    probe.RepairReadDelay = TDuration::MilliSeconds(100);
+
+    const auto error = RunCapture(&probe, /*swift*/ false);
+    EXPECT_THAT(ToString(error), HasSubstr("Finished replay test"));
+    EXPECT_GE(probe.Epochs, 2);
+    EXPECT_EQ(probe.RepairReadAttempts, 1);
+    EXPECT_EQ(probe.ReplayAttempts, 1);
+    EXPECT_TRUE(probe.Replayed);
+}
+
+TEST_P(TFailedMessageCaptureTest, CancellationDoesNotWaitForUncancelableRepairRead)
+{
+    TCaptureProbe probe;
+    probe.ProgressMode = GetParam();
+    probe.Replay = true;
+    probe.CancelPendingRepair = true;
+    probe.EmptyBatchBackoff = TDuration::Minutes(1);
+
+    const auto error = RunCapture(&probe, /*swift*/ false);
+    EXPECT_TRUE(error.FindMatching(NYT::EErrorCode::Canceled));
+    EXPECT_EQ(probe.RepairReadAttempts, 1);
+    EXPECT_EQ(probe.ReplayAttempts, 0);
+    EXPECT_FALSE(probe.Replayed);
+}
+
+TEST_P(TFailedMessageCaptureTest, RepairWaitDoesNotBlockOrdinaryMessagesOrTimers)
+{
+    for (bool quota : {false, true}) {
+        TCaptureProbe probe;
+        probe.ProgressMode = GetParam();
+        probe.Replay = true;
+        probe.BlockRepair = true;
+        probe.BlockQuota = quota;
+        const auto error = RunCapture(&probe, /*swift*/ false);
+        EXPECT_THAT(ToString(error), HasSubstr("Finished replay test"));
+        EXPECT_EQ(probe.OrdinaryProcessed, 1);
+        EXPECT_EQ(probe.TimersProcessed, 1);
+        EXPECT_EQ(probe.ReplayAttempts, 1);
+        EXPECT_EQ(probe.RepairReadAttempts, 1);
+        EXPECT_EQ(probe.Acknowledged, 1);
+        EXPECT_TRUE(probe.Replayed);
+    }
 }
 
 TEST_P(TFailedMessageCaptureTest, RepairReadFailureStopsComputation)
@@ -715,8 +954,8 @@ TEST_P(TFailedMessageCaptureTest, RepairReadFailureStopsComputation)
     TCaptureProbe probe;
     probe.ProgressMode = GetParam();
     probe.Replay = true;
-    probe.MixedBatch = true;
-    probe.RepairReadError = TError("Permanent repair read failure");
+    probe.RepairReadError = TError("Permanent repair read failure")
+        .With(FlowNonRetriableAttribute, true);
     const auto error = RunCapture(&probe, /*swift*/ false);
     EXPECT_THAT(ToString(error), HasSubstr("Permanent repair read failure"));
     EXPECT_EQ(probe.RepairReadAttempts, 1);
@@ -730,7 +969,6 @@ TEST_P(TFailedMessageCaptureTest, InvalidRepairPayloadStopsComputation)
     TCaptureProbe probe;
     probe.ProgressMode = GetParam();
     probe.Replay = true;
-    probe.MixedBatch = true;
     probe.InvalidRepairPayload = true;
     const auto error = RunCapture(&probe, /*swift*/ false);
     EXPECT_THAT(ToString(error), HasSubstr("Repair payload does not preserve its grouping key"));
