@@ -16,6 +16,7 @@ DEFINE_ENUM(EOrderRelation,
     (Equal)
     (GreaterOrEqual)
     (Greater)
+    (NotEqual)
 );
 
 struct TRangeFilterOptions
