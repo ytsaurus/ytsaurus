@@ -24,7 +24,7 @@ Typical use cases:
 
 Each timer includes two timestamp fields:
 
-- `TriggerTimestamp` — the moment when the timer should trigger. The time scale (`event_time`, `system_time`, `real_time`) is set in the [configuration](#configuration).
+- `TriggerTimestamp` — the moment when the timer should trigger. The time scale (`event_time`, `system_time`, `current_time`) is set in the [configuration](#configuration).
 - `EventTimestamp` — the business time of the original event, held in the timer. It lets you know when the triggering event occurred while processing the timer.
 
 The timer is also bound to the **[grouping key](../../../flow/concepts/glossary.md#key)** (the same key that `Computation` uses), so it automatically lands in the correct partition and stays isolated from other keys.
@@ -49,9 +49,11 @@ Explanations:
 - `time_type` defines the scale that the system uses to compare `TriggerTimestamp` with the current watermark:
   - `event_time` (default) — compared with `EventWatermark` across all `input` streams (or the streams listed in `streams`).
   - `system_time` — compared with `SystemWatermark`.
-  - `real_time` — compared with real astronomical time.
+  - `current_time` — compared with the current time.
 
-- `streams` / `streams_with_delays` — let you limit which input streams contribute to the watermark calculation for this timer. `streams_with_delays` also lets you set an individual delay for each stream. These parameters apply only to `event_time` and `system_time` timers. A `current_time` timer triggers when the current time reaches `TriggerTimestamp`; `streams` and `streams_with_delays` are ignored for it.
+- `delay` sets a delay in whole seconds. For `current_time`, Flow subtracts it from the current time. For `event_time` and `system_time`, Flow subtracts it from each stream watermark. The result cannot be negative.
+
+- For `event_time` and `system_time`, use `streams` to select the input streams. To set a separate delay for each stream, use `streams_with_delays` in place of `streams` and `delay`. For `current_time`, Flow ignores both stream lists.
 
 - `deduplicate_equal_timestamps` — merges timers in the same stream with the same key and `TriggerTimestamp`, keeping the smallest `EventTimestamp`. Deduplication is not guaranteed: duplicates are possible. Enabled by default.
 
@@ -86,7 +88,7 @@ Processing order across timer streams is not guaranteed. For `event_time` and `s
 
 When output limits block a timer stream, delivery of ready timers pauses for its entire group, even if the blocked stream has no registered timers. Other groups can continue processing.
 
-Timer streams belong to the same group if they use the same `time_type` (`event_time` or `system_time`) and their watermark input sets overlap. Grouping is transitive: streams that wait for `{a, b}`, `{b, c}`, and `{c, d}` form one group. Differences in `streams_with_delays` values do not split a group. All `real_time` timer streams form a separate group, regardless of their configured inputs and delays.
+Timer streams belong to the same group if they use the same `time_type` (`event_time` or `system_time`) and their watermark input sets overlap. Grouping is transitive: streams that wait for `{a, b}`, `{b, c}`, and `{c, d}` form one group. Differences in `streams_with_delays` values do not split a group. All `current_time` timer streams form a separate group, regardless of their configured inputs and delays.
 
 Groups include all timer streams configured for the computation, not just those with registered timers. Grouping does not add ordering guarantees across streams.
 
@@ -95,7 +97,7 @@ Groups include all timer streams configured for the computation, not just those 
 For every stream, including timer streams and united streams (`__united__`, `__united_timer__`, and others), the controller publishes `yt.flow.controller.streams.*` metrics with the `stream_id` tag:
 
 - `time_lag`, `count_lag`, `byte_size_lag` — include all registered timers. A timer's lag starts at its creation, so timers scheduled far in the future produce a constant lag "shelf" even when processing keeps up.
-- `ready_time_lag` — the longest time an unprocessed timer has been due: time since the earliest due moment among timers that are not processed yet. For timers with `time_type` `current_time`, the due moment is `TriggerTimestamp` itself. For `event_time` and `system_time`, the controller finds the moment when the watermarks of the streams the timer waits for first reached `TriggerTimestamp` plus their delays, using a persisted history of these watermarks. The history is thinned over time, so for timers that became due long ago the lag can be over-reported by up to `1 / watermark_history_thinning_factor` (25% by default), but it is never under-reported.
+- `ready_time_lag` — the longest time an unprocessed timer has been due: time since the earliest due moment among timers that are not processed yet. A `current_time` timer is due at `TriggerTimestamp + delay`. A timer whose `TriggerTimestamp` is zero is due immediately. For `event_time` and `system_time`, the controller finds the moment when the watermarks of the streams the timer waits for first reached `TriggerTimestamp` plus their delays, using a persisted history of these watermarks. The history is thinned over time, so for timers that became due long ago the lag can be over-reported by up to `1 / watermark_history_thinning_factor` (25% by default), but it is never under-reported.
 - `ready_count_lag`, `ready_byte_size_lag` — the number and size of timers that have triggered but are not processed yet. Timers that have not triggered are excluded.
 
 For streams without timers, `ready_*` equal `time_lag`, `count_lag`, and `byte_size_lag`. The `ready_*` metrics never exceed the corresponding regular lags.

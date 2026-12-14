@@ -3,6 +3,7 @@
 
 import copy
 import logging
+import time
 
 import pytest
 
@@ -25,11 +26,14 @@ class Test(KeyVisitorTestBase):
     @pytest.mark.parametrize("timestamp_format", ["seconds", "milli_seconds", "microseconds"])
     def test_external_timestamp_filter_on_final_pass(self, timestamp_format):
         self.run_yt_sync(with_external_state=True)
+        units_per_second = {"seconds": 1, "milli_seconds": 1000, "microseconds": 1_000_000}[timestamp_format]
+        recent = (int(time.time()) - 3600) * units_per_second
         self.client.insert_rows(
             self.user_state,
             [
                 {"key": "old_negative", "payload": "old", "visit_index": -1},
                 {"key": "both_old", "payload": "old", "visit_index": 10},
+                {"key": "recent", "payload": "recent", "visit_index": recent},
                 {"key": "future", "payload": "future", "visit_index": 2**62},
                 {"key": "old_in_first", "payload": "old", "visit_index": 10},
                 {"key": "old_in_second", "payload": "future", "visit_index": 2**62},
@@ -88,7 +92,7 @@ class Test(KeyVisitorTestBase):
         }
         visitor = computation["key_visitor_streams"]["visit_iter"]
         visitor["external_names"].extend(["/second", "/static"])
-        visitor["time_filter"] = {"time_type": "current_time"}
+        visitor["time_filter"] = {"time_type": "current_time", "delay": "7d"}
         config["dynamic_spec"]["computations"]["reviser_like"]["key_visitor_streams"]["visit_iter"][
             "max_scan_rows_per_iteration"
         ] = 1

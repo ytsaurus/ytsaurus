@@ -728,18 +728,21 @@ TEST_F(TTimerStoreTest, CurrentTimeIgnoresStreamDelays)
     EXPECT_EQ(batch[0]->MessageId, TMessageId("timer-1"));
 }
 
-TEST_F(TTimerStoreTest, CurrentTimeWithoutStreamsWaitsForTriggerTimestamp)
+TEST_F(TTimerStoreTest, CurrentTimeAppliesDelayWithoutStreams)
 {
     auto context = MakeContext(/*table*/ nullptr, ETimeType::CurrentTime);
     context->TimerSpecs[TimerStreamId]->Streams.emplace();
+    context->TimerSpecs[TimerStreamId]->Delay = TDuration::Seconds(30);
     auto store = CreateTimerStore(context, MakeDynamicContext());
     WaitFor(store->Init()).ThrowOnError();
     store->Register({MakeTimer("timer-1", /*triggerTimestamp*/ 50)});
 
-    SetCurrentTimestamp(store, /*timestamp*/ 49);
+    SetCurrentTimestamp(store, /*timestamp*/ 29);
+    EXPECT_TRUE(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB).empty());
+    SetCurrentTimestamp(store, /*timestamp*/ 79);
     EXPECT_TRUE(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB).empty());
 
-    SetCurrentTimestamp(store, /*timestamp*/ 50);
+    SetCurrentTimestamp(store, /*timestamp*/ 80);
     auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB);
     ASSERT_EQ(std::ssize(batch), 1);
     EXPECT_EQ(batch[0]->MessageId, TMessageId("timer-1"));

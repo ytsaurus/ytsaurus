@@ -12,10 +12,10 @@ Watermark selection shared by timers and key-visitor time filters.
 Time source: `event_time`, `system_time`, or `current_time`. ||
 || `delay` | **Type**: [TDuration](./all_yson_structs#TDuration)
 **Default value**: `0`
-Delay subtracted from each watched stream watermark when `streams_with_delays` is absent. Ignored for `current_time`. ||
+For `current_time`, Flow subtracts `delay` from the current time. For `event_time` and `system_time`, Flow subtracts `delay` from each stream watermark unless `streams_with_delays` is set. The result cannot be negative. ||
 || `streams` | **Type**: `std::optional<THashSet<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`>>`
 Watched streams. By default, a timer uses its stream dependencies, and a key visitor uses all input and source streams of its computation. ||
 || `streams_with_delays` | **Type**: `std::optional<THashMap<`[NYT::NFlow::TStreamId](./all_yson_structs#NYT_NFlow_TStreamId)`, `[TDuration](./all_yson_structs#TDuration)`>>`
-Watched streams with individual delays. When set, replaces `streams` and `delay`. The condition uses the minimum delayed watermark; a missing watermark is zero. ||
+For `event_time` and `system_time`, replaces `streams` and `delay`. Flow takes the minimum watermark after subtracting the individual delays. A missing watermark counts as zero. Flow ignores this parameter for `current_time`. ||
 |#
 

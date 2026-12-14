@@ -3388,19 +3388,22 @@ TEST_F(TPagedTimerStoreTest, CurrentTimeIgnoresStreamDelays)
     EXPECT_EQ(Ids(batch), std::vector<std::string>{"timer-1"});
 }
 
-TEST_F(TPagedTimerStoreTest, CurrentTimeWithoutStreamsWaitsForTriggerTimestamp)
+TEST_F(TPagedTimerStoreTest, CurrentTimeAppliesDelayWithoutStreams)
 {
     auto context = MakeContext();
     context->TimerSpecs[TimerStreamId]->TimeType = ETimeType::CurrentTime;
     context->TimerSpecs[TimerStreamId]->Streams.emplace();
+    context->TimerSpecs[TimerStreamId]->Delay = TDuration::Seconds(30);
     auto store = CreateStore(context);
     Iterate(store, /*watermark*/ 0, {MakeTimer("timer-1", /*key*/ 5, /*trigger*/ 50)});
 
-    SetCurrentTimestamp(store, /*timestamp*/ 49);
+    SetCurrentTimestamp(store, /*timestamp*/ 29);
+    EXPECT_TRUE(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, /*maxByteSize*/ 1_MB).empty());
+    SetCurrentTimestamp(store, /*timestamp*/ 79);
     WaitFor(store->Preload()).ThrowOnError();
     EXPECT_TRUE(store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, std::numeric_limits<i64>::max()).empty());
 
-    SetCurrentTimestamp(store, /*timestamp*/ 50);
+    SetCurrentTimestamp(store, /*timestamp*/ 80);
     auto batch = store->GetNextBatch({TimerStreamId}, /*maxRows*/ 100, std::numeric_limits<i64>::max());
     EXPECT_EQ(Ids(batch), std::vector<std::string>{"timer-1"});
 }
