@@ -2624,13 +2624,14 @@ void TUniversalComputationBase::ValidateSpec(const TComputationSpec& spec)
 
 void TUniversalComputationBase::PreloadKeyStates(const IInputContextPtr& inputContext)
 {
-    if (!StateManager_->HasPreloadCallbacks() && !HasVisitorDrivenJoiners_) {
+    const bool hasPreloadCallbacks = StateManager_->HasPreloadCallbacks();
+    if (!hasPreloadCallbacks && !HasVisitorDrivenJoiners_) {
         return;
     }
 
     auto visitorDrivenJoinerKeys = CollectVisitorDrivenJoinerKeys(inputContext);
 
-    if (!StateManager_->HasPreloadCallbacks() && visitorDrivenJoinerKeys.empty()) {
+    if (!hasPreloadCallbacks && visitorDrivenJoinerKeys.empty()) {
         return;
     }
 

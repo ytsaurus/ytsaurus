@@ -271,15 +271,22 @@ void TKeyMutableStateProvider::Sync(IRetryableTransactionPtr transaction)
 TJobMutableStateKeyProvider::TJobMutableStateKeyProvider(
     TJobStateClientContextPtr context,
     TStateName name,
-    std::function<IStateHolderPtr()> ctor)
+    std::function<IStateHolderPtr()> ctor,
+    bool autoPreload)
     : Context_(std::move(context))
     , Logger(Context_->Logger)
     , Name_(std::move(name))
     , DynamicSpec_(New<TDynamicStateSpec>())
     , Table_(Context_->KeyStates)
     , Ctor_(std::move(ctor))
+    , AutoPreload_(autoPreload)
 {
     YT_VERIFY(Table_);
+}
+
+bool TJobMutableStateKeyProvider::GetAutoPreload() const
+{
+    return AutoPreload_;
 }
 
 void TJobMutableStateKeyProvider::Reconfigure(TDynamicStateSpecPtr dynamicSpec)

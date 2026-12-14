@@ -39,6 +39,13 @@ TFuture<IMutableStateKeyProviderPtr> TRuntimeInitContext::CreateMutableStateKeyP
     return Underlying_->CreateMutableStateKeyProvider(std::move(ctor));
 }
 
+TFuture<IMutableStateKeyProviderPtr> TRuntimeInitContext::CreateMutableStateKeyProviderWithOptions(
+    std::function<IStateHolderPtr()> ctor,
+    TMutableStateKeyClientOptions options) const
+{
+    return Underlying_->CreateMutableStateKeyProviderWithOptions(std::move(ctor), options);
+}
+
 TFuture<IJoinedStateKeyProviderPtr> TRuntimeInitContext::CreateJoinedStateKeyProvider(std::function<IStateHolderPtr()> ctor) const
 {
     return Underlying_->CreateJoinedStateKeyProvider(std::move(ctor));

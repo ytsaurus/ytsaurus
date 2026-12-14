@@ -10,7 +10,7 @@ All user-logic examples on this page use [process functions](../../../flow/cpp/p
 
 ## Internal State {#internal-state}
 
-This is the simplest way to store a state inside a `Computation`. Data is automatically loaded at the start of the [epoch](../../../flow/concepts/glossary.md#epoch) and written on commit. You don’t need to create tables yourself — Flow manages them automatically.
+Internal State lets you store state inside a `Computation`. By default, Flow loads state for the keys of incoming messages, timers, and visits at the start of each [epoch](../../../flow/concepts/glossary.md#epoch). Flow manages the tables and writes changes on commit.
 
 ### Usage
 
@@ -82,6 +82,12 @@ private:
     TMutableStateKeyClient<TMyState> MyStateClient_;
 };
 ```
+
+### Preloading keys manually {#internal-state-preload}
+
+If you only need state for some keys, disable automatic preloading for an individual `TMutableStateKeyClient` by passing `{.AutoPreload = false}` to `InitClient`. This option is available in C++ process functions running in the worker process.
+
+In each epoch, pass the keys you need to `PreloadKeyStates`. Wait for each `PreloadKeyStates` call to succeed before reading state for those keys or starting another preload on the same client. Within an epoch, subsequent calls load only the missing keys. If a key hasn’t been loaded in the current epoch, `GetState` throws an exception.
 
 ### Compression
 

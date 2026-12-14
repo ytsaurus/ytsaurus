@@ -78,6 +78,7 @@ target_sources(yt-flow-library-cpp-process_function-unittests PRIVATE
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/unittests/async_processor_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/unittests/output_system_timestamp_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/unittests/graph_ut.cpp
+  ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/unittests/manual_keyed_state_preload_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/unittests/process_function_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/unittests/registry_ut.cpp
   ${PROJECT_SOURCE_DIR}/yt/yt/flow/library/cpp/process_function/unittests/source_adapter_ut.cpp
