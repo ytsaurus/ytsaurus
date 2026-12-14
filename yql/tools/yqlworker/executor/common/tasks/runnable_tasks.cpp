@@ -120,6 +120,7 @@ static const ui32 ISSUE_TAIL_LEVELS = 3;
 
 const TString GeneralInfoComponent = "GeneralInfo";
 const TString UsernameLabel = "Username";
+const TString TaskProducerLabel = "TaskProducer";
 const TString UserIsRobotLabel = "UserIsRobot";
 const TString ExcludeFromQPlayerLabel = "ExcludeFromQPlayer";
 const TString EndTimeLabel = "EndTime";
@@ -608,6 +609,7 @@ public:
         if (TaskData->HasUsername()) {
             QContext_.GetWriter()->Put({GeneralInfoComponent, UsernameLabel}, TaskData->GetUsername()).GetValueSync();
         }
+        QContext_.GetWriter()->Put({GeneralInfoComponent, TaskProducerLabel}, NProto::TTaskData::ETaskProducer_Name(TaskData->GetTaskProducer())).GetValueSync();
         QContext_.GetWriter()->Put({GeneralInfoComponent, UserIsRobotLabel}, isRobot ? "1" : "0").GetValueSync();
         bool excludeFromQPlayer = status == TProgram::TStatus::Ok && isRobot && !EnableQPlayerForRobot_;
         QContext_.GetWriter()->Put({GeneralInfoComponent, ExcludeFromQPlayerLabel}, excludeFromQPlayer ? "1" : "0").GetValueSync();
