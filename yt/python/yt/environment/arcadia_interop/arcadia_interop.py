@@ -59,11 +59,12 @@ def sudo_move(src_path, dst_path):
 
 
 def get_default_package_dir(binary_root):
-    if yatest_common is not None:
-        if os.path.isdir(binary_root + "/yt/packages/latest"):
-            return "yt/packages/latest"
-        else:
-            return "yt/yt/packages/tests_package"
+    if os.path.isdir(binary_root + "/yt/yt/packages/tests_package"):
+        # yatest.common present and fresh binaries
+        return "yt/yt/packages/tests_package"
+    elif os.path.isdir(binary_root + "/yt/packages/latest"):
+        # yatest.common present and prebuild binaries
+        return "yt/packages/latest"
     else:
         return "yt/yt/server/all"
 
