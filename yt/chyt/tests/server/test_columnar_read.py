@@ -139,6 +139,28 @@ class TestColumnarRead(ClickHouseTestBaseWithSharedClique):
             )
             assert (count > 0) == (columnar == enable_columnar_read), f"{metric}: {count} batches"
 
+    @authors("buyval01")
+    def test_sum_avg_aggregate_state_write(self, clique):
+        path = f"{self.tmp_path}/states"
+        schema = [
+            make_column("sum_state", aggregate_state_type("sum", "int8")),
+            make_column("avg_state", aggregate_state_type("avg", "int8")),
+        ]
+        create("table", path, attributes={"schema": schema, "optimize_for": "scan"})
+        clique.make_query(
+            f"insert into `{path}` "
+            "select sumState(toInt8(100)), avgState(toInt8(number)) from numbers(3)"
+        )
+
+        rows = read_table(path, output_format=yson.loads(b"<complex_type_mode=positional>yson"))
+        assert list(yson.loads(rows, yson_type="list_fragment")) == [
+            {"sum_state": 300, "avg_state": [3, 3]},
+        ]
+        assert clique.make_query(
+            "select "
+            f"sumMerge(sum_state) as total, avgMerge(avg_state) as mean from `{path}`"
+        ) == [{"total": 300, "mean": 1.0}]
+
     @authors("ivanzhukov", "babenko")
     @pytest.mark.timeout(240)
     def test_integer(self, clique):

@@ -158,6 +158,63 @@ private:
     }
 };
 
+TEST_F(TCHToYTConversionTest, SumAndAvgAggregateStates)
+{
+    struct TCase
+    {
+        ESimpleLogicalValueType ArgumentType;
+        TStringBuf Sum;
+        TStringBuf Zero;
+    };
+
+    for (auto function : {EAggregateFunction::Sum, EAggregateFunction::Avg}) {
+        for (auto [argumentType, sum, zero] : {
+            TCase{ESimpleLogicalValueType::Int8, "-10000000000", "0"},
+            TCase{ESimpleLogicalValueType::Uint16, "18446744073709551615u", "0u"},
+            TCase{ESimpleLogicalValueType::Float, "1.5", "0.0"},
+        }) {
+            SCOPED_TRACE(Format("%v(%v)", function, argumentType));
+            auto logicalType = AggregateStateLogicalType(function, SimpleLogicalType(argumentType));
+            TYTToCHColumnConverter reader(TComplexTypeFieldDescriptor(logicalType), Settings_, /*isReadConversions*/ false);
+            reader.InitColumn();
+            auto yson = function == EAggregateFunction::Sum
+                ? TString(sum)
+                : Format("[%v;%v]", sum, std::numeric_limits<i64>::max());
+            reader.ConsumeYson(TYsonStringBuf(yson));
+            reader.ConsumeNulls(1);
+            auto column = reader.FlushColumn();
+            Converter_.emplace(reader.GetDataType(), Settings_);
+
+            if (function == EAggregateFunction::Sum) {
+                ExpectConversion(column, logicalType, {yson, zero});
+            } else {
+                auto emptyState = Format("[%v;0]", zero);
+                ExpectYsonConversion(column, logicalType, {yson, emptyState});
+            }
+        }
+    }
+}
+
+TEST_F(TCHToYTConversionTest, NestedAvgAggregateStates)
+{
+    auto logicalType = ListLogicalType(AggregateStateLogicalType(
+        EAggregateFunction::Avg,
+        SimpleLogicalType(ESimpleLogicalValueType::Int8)));
+    TYTToCHColumnConverter reader(TComplexTypeFieldDescriptor(logicalType), Settings_, /*isReadConversions*/ false);
+    reader.InitColumn();
+    const std::vector<TStringBuf> ysonValues = {
+        "[[300;3];[0;0]]",
+        "[]",
+        "[[-280;4]]",
+    };
+    for (const auto& yson : ysonValues) {
+        reader.ConsumeYson(TYsonStringBuf(yson));
+    }
+
+    Converter_.emplace(reader.GetDataType(), Settings_);
+    ExpectYsonConversion(reader.FlushColumn(), logicalType, ysonValues);
+}
+
 TEST_F(TCHToYTConversionTest, TaggedLogicalTypesForSupportedNativeTypes)
 {
     Settings_->Composite->AnnotateResultSchemaWithNativeTypes = true;
