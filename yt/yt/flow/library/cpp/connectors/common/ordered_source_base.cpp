@@ -135,19 +135,6 @@ void TOrderedSourcePartitionState::EnsureInvariants() const
         LastNotIdleInstant);
 }
 
-void TOrderedSourcePartitionState::NormalizeOffsets(
-    const std::function<TOffset(const TOffset&)>& normalizeOffset)
-{
-    CommittedOffsetExclusive = normalizeOffset(CommittedOffsetExclusive);
-    PersistedOffsetExclusive = normalizeOffset(PersistedOffsetExclusive);
-    PublishedOffsetExclusive = normalizeOffset(PublishedOffsetExclusive);
-    MaxOffsetExclusive = normalizeOffset(MaxOffsetExclusive);
-
-    // OffsetMemory keys remain version-specific. Switching formats with nonempty memory is readable,
-    // but a completed drain is required to preserve replay sequence numbers and exactly-once semantics.
-    EnsureInvariants();
-}
-
 void TOrderedSourcePartitionState::Register(TRegistrar registrar)
 {
     registrar.Parameter("committed_offset_exclusive_v2", &TThis::CommittedOffsetExclusive)
@@ -271,10 +258,6 @@ void TOrderedSourceBase::Init(IInitContextPtr initContext)
 
     initContext->InitClient<TOrderedSourcePartitionState>(State_, "v0");
 
-    State_->NormalizeOffsets([this] (const TOffset& offset) {
-        return NormalizeOffset(offset);
-    });
-
     NextReadOffset_ = State_->PersistedOffsetExclusive;
     ReadEventWatermark_ = State_->PersistedEventWatermark;
     CommittedOffsetExclusive_ = State_->CommittedOffsetExclusive;
@@ -386,11 +369,6 @@ TOffset TOrderedSourceBase::GetKnownMaxOffsetExclusive() const
 {
     YT_VERIFY(GetCurrentInvoker() == GetContext()->SerializedInvoker);
     return State_->MaxOffsetExclusive;
-}
-
-TOffset TOrderedSourceBase::NormalizeOffset(const TOffset& offset) const
-{
-    return offset;
 }
 
 void TOrderedSourceBase::FlushDelayedPartitionInfoUpdates()

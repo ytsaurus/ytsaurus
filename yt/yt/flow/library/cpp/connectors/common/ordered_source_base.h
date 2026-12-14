@@ -21,7 +21,6 @@
 
 #include <library/cpp/yt/system/spin_lock.h>
 
-#include <functional>
 #include <list>
 #include <map>
 
@@ -92,8 +91,6 @@ struct TOrderedSourcePartitionState
     TIntrusivePtr<TOrderedMemory<TOffset, TStateReadSettings>> ReadSettingsMemory;
 
     void EnsureInvariants() const;
-
-    void NormalizeOffsets(const std::function<TOffset(const TOffset&)>& normalizeOffset);
 
     REGISTER_YSON_STRUCT(TOrderedSourcePartitionState);
 
@@ -203,7 +200,6 @@ protected:
     // To implement.
 
     virtual TOffset GetNextOffset(const TOffset& offset) const = 0;
-    virtual TOffset NormalizeOffset(const TOffset& offset) const;
     virtual std::string ConvertOffsetToLexicographicallyComparableString(const TOffset& offset) const = 0;
     virtual bool AreOffsetsConsecutive() const = 0;
     virtual bool CanCommittedOffsetExceedNextReadOffset() const = 0;
