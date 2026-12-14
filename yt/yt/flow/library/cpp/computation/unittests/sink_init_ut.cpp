@@ -1209,7 +1209,7 @@ TEST(TBufferWarmupCleanupTest, RetriesFailedAndUncertainCommit)
         auto expected = transactions->Rows;
         expected.erase(legacy);
         transactions->NextCleanupError = TError(NYT::EErrorCode::Timeout, "Injected lost commit reply");
-        ASSERT_TRUE(IsFlowRetriableError(transactions->NextCleanupError));
+        ASSERT_EQ(IsFlowRetriableError(transactions->NextCleanupError), true);
         transactions->CommitBeforeError = commitBeforeError;
         auto buffer = New<TRecordingBufferWarmupState>();
         buffer->Enabled = false;

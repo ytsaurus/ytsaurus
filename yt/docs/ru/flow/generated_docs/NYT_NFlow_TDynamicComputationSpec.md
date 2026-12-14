@@ -32,7 +32,7 @@
  ||
 || `retryable_request` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicRetryableRequestSpec](./all_yson_structs#NYT_NFlow_TDynamicRetryableRequestSpec)`>`
 **Значение по умолчанию**: `{}`
- ||
+Политика повторов основного YT-клиента вычисления и менеджера транзакций. Отдельные клиенты, создаваемые расширениями, могут использовать собственные настройки повторов. ||
 || `tracer` | **Тип**: `NYT::TIntrusivePtr<`[NYT::NFlow::TDynamicPartitionTracerSpec](./all_yson_structs#NYT_NFlow_TDynamicPartitionTracerSpec)`>`
 **Значение по умолчанию**: `{}`
  ||
