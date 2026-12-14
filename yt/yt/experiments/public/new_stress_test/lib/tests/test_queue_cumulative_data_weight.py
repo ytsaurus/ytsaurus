@@ -434,11 +434,9 @@ def test_lost_commit_reply_does_not_duplicate_rows(client, monkeypatch):
     (stress.YtError("Tablet routing rejected", code=1701), True, True),
     (stress.YtError("Table //test/queue has no mounted tablets"), False, False),
     (stress.YtError("Hunk storage //test/hunks has no mounted tablets"), False, False),
-    (stress.YtError("No sync replicas", code=1714), False, False),
-    (stress.YtError("Sync replica is not known", code=1722), False, False),
-    (stress.YtError("Replica is not in sync mode", code=1723), False, False),
-    (stress.YtError("Sync replica is not written", code=1724), False, False),
-    (stress.YtError("Sync replica is not in-sync yet", code=1732), False, False),
+    *[pytest.param(stress.YtError("Replication commit rejected", code=code), False, False,
+                   id=f"replication-error-{code}")
+      for code in (1714, 1722, 1723, 1724, 1728, 1732, 1742, 1750, 3206, 3207, 3208, 11016)],
     (stress.YtError("No such transaction", code=11000, inner_errors=[
         stress.YtError("Failed to write hunks", inner_errors=[stress.YtError("Unavailable", code=105)]),
     ]), True, False),
