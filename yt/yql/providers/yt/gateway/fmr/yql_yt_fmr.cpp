@@ -1568,7 +1568,7 @@ public:
                             TMemoryUsageHolder memInfo("FmrPull");
                             TTypeEnvironment env(alloc);
                             THolderFactory holderFactory(alloc.Ref(), memInfo, functionRegistry);
-                            NCommon::TCodecContext codecCtx(env, *functionRegistry, &holderFactory);
+                            NCommon::TCodecContext codecCtx(env, &holderFactory);
                             TMkqlIOSpecs specs;
                             specs.Init(codecCtx, inputSpec, tableNames, MakeMaybe(columns));
                             TMkqlIOCache specsCache(specs, holderFactory);

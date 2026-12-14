@@ -270,7 +270,7 @@ public:
         TScopedAlloc alloc(__LOCATION__);
         THolderFactory holderFactory(alloc.Ref(), memInfo, state->FunctionRegistry);
         TTypeEnvironment env(alloc);
-        NYql::NCommon::TCodecContext codecCtx(env, *state->FunctionRegistry, &holderFactory);
+        NYql::NCommon::TCodecContext codecCtx(env, &holderFactory);
 
         auto skiffBuilder = MakeHolder<TSkiffExecuteResOrPull>(fillSettings.RowsLimitPerWrite, fillSettings.AllResultsBytesLimit, codecCtx, holderFactory, rowSpec, state->TypeCtx->OptLLVM.GetOrElse("OFF"), columns);
         if (item.IsList()) {
