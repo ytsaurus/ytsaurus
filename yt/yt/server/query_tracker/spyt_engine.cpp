@@ -624,8 +624,16 @@ private:
         YT_TLOG_DEBUG("Stopping Spark connect driver operation")
             .With("User", User_)
             .With("DriverOperationId", operationId);
-        WaitFor(TargetClusterClient_->CompleteOperation(operationId))
-            .ThrowOnError();
+        auto error = WaitFor(TargetClusterClient_->CompleteOperation(operationId));
+        if (error.FindMatching(NScheduler::EErrorCode::InvalidOperationState)) {
+            // The scheduler only completes running operations. Abort a driver that has yet to start.
+            YT_TLOG_DEBUG("Aborting Spark connect driver operation after completion was rejected")
+                .With("User", User_)
+                .With("DriverOperationId", operationId)
+                .With(error);
+            error = WaitFor(TargetClusterClient_->AbortOperation(operationId));
+        }
+        error.ThrowOnError();
     }
 };
 
@@ -917,9 +925,16 @@ public:
     {
         YT_TLOG_DEBUG("Detaching Spark connect query")
             .With("User", User_);
+        Detached_ = true;
         AsyncQueryResult_.Cancel(TError("Query detached"));
         CancelQuery();
-        ServerLauncher_->Detach();
+        try {
+            ServerLauncher_->Detach();
+        } catch (const std::exception& ex) {
+            YT_TLOG_WARNING("Failed to stop Spark connect driver while detaching query")
+                .With("User", User_)
+                .With(ex);
+        }
     }
 
 private:
@@ -932,6 +947,7 @@ private:
 
     IConnectServerLauncherPtr ServerLauncher_;
     TFuture<TSpytQueryResult> AsyncQueryResult_;
+    bool Detached_ = false;
 
     std::string PrepareSession()
     {
@@ -1042,6 +1058,11 @@ private:
 
     void OnSpytConnectResponse(const TErrorOr<TSpytQueryResult>& queryResultOrError)
     {
+        // After detach, Query Tracker owns the query's final state, including lease-loss errors.
+        if (Detached_) {
+            return;
+        }
+
         if (!queryResultOrError.IsOK()) {
             OnQueryFailed(queryResultOrError);
             return;
