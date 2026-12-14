@@ -2569,6 +2569,139 @@ TEST_F(TWindowHistoryTest, ReplacesOnlyTheCommittingPartitionInHistoricalMinima)
     EXPECT_EQ(QueryProducerFromSlowSubscriber(40)->EventWatermark, TSystemTimestamp(40));
 }
 
+TEST_F(TWindowHistoryTest, KeepsHistoricalBoundsWhenResumingIndexedUpdates)
+{
+    const TComputationId producer("producer");
+    auto addProducer = [&] (ui64 second, ui64 event) {
+        AddCommit(producer, second);
+        for (const auto& job : GetOrCrash(Jobs_, producer)) {
+            for (auto& [_, bounds] : GetOrCrash(Batch_, job).back().Point->Bounds) {
+                bounds.MinEventTimestamp = TSystemTimestamp(event);
+            }
+        }
+    };
+    auto observe = [&] (ui64 cut, ui64 now) {
+        AddCommit("slow", cut);
+        AddCommit("consumer", cut);
+        const auto result = Process(now);
+        return GetOrCrash(GetOrCrash(result.Streams, TComputationId("slow")), TStreamId("slow_result"))->Progress->EventWatermark;
+    };
+
+    addProducer(10, 5);
+    addProducer(20, 10);
+    EXPECT_EQ(observe(10, 100), TSystemTimestamp(5));
+
+    addProducer(100, 30);
+    EXPECT_EQ(observe(105, 160), TSystemTimestamp(30));
+
+    // The late point restores the old bound before the next retained interval.
+    addProducer(120, 10);
+    addProducer(150, 60);
+    EXPECT_EQ(observe(135, 200), TSystemTimestamp(10));
+    EXPECT_EQ(observe(136, 201), TSystemTimestamp(10));
+    EXPECT_EQ(observe(151, 202), TSystemTimestamp(60));
+}
+
+TEST_F(TWindowHistoryTest, KeepsParentCommitLimitsWhenOnlyOtherStreamBoundsChange)
+{
+    const TComputationId producerId("producer");
+    const TComputationId middleId("consumer");
+    const TComputationId childId("slow");
+    const TStreamId output("result");
+    const TStreamId noise("noise");
+    const auto& execution = FlowView->State->ExecutionSpec;
+    auto spec = CloneYsonStruct(execution->PipelineSpec->GetValue());
+    auto& middle = GetOrCrash(spec->Computations, middleId);
+    middle->OutputStreamIds.insert(noise);
+    middle->StreamsDependency[noise] = {"stream"};
+    auto& child = GetOrCrash(spec->Computations, childId);
+    child->InputStreamIds = {output};
+    child->StreamsDependency["slow_result"] = {output};
+    const auto extended = BuildExtendedPipelineSpec(spec);
+    execution->PipelineSpec->TrySetValue(spec, TestVersionProvider());
+    execution->ExtendedPipelineSpec->TrySetValue(extended, TestVersionProvider());
+    Tracker_.emplace(*spec, *extended);
+
+    auto add = [&] (const TComputationId& computationId, TJobId job, ui64 second, TSystemTimestamp event, TSystemTimestamp noiseEvent) {
+        auto point = New<TInflightPoint>();
+        point->Epoch = execution->GetEpoch();
+        point->CommitTimestamp = NTransactionClient::TimestampFromUnixTime(second);
+        for (const auto& stream : GetOrCrash(extended->Computations, computationId)->AllStreamIds) {
+            auto& bounds = point->Bounds[stream];
+            bounds.MinSystemTimestamp = InfinitySystemTimestamp;
+            bounds.MinEventTimestamp = stream == noise ? noiseEvent : event;
+        }
+        auto& report = Observations_[computationId].JobReports[job] = New<TJobStatus>();
+        report->Epoch = point->Epoch;
+        report->InflightHistory = {point};
+        AppendPendingInflightPoints(&Batch_[job], {point});
+    };
+    auto addAll = [&] (const TComputationId& computationId, ui64 second, TSystemTimestamp event, TSystemTimestamp noiseEvent) {
+        for (const auto& job : GetOrCrash(Jobs_, computationId)) {
+            add(computationId, job, second, event, noiseEvent);
+        }
+    };
+    auto check = [&] (const TWindowProgressResult& result, const TComputationId& computationId, const TStreamId& stream, TSystemTimestamp expected) {
+        const auto& progress = GetOrCrash(GetOrCrash(result.Streams, computationId), stream)->Progress;
+        EXPECT_EQ(progress->Epoch, execution->GetEpoch());
+        EXPECT_EQ(progress->EventWatermark, expected);
+    };
+    auto prepare = [&] (ui64 now) {
+        return Tracker_->Process(*FlowView->State, Batch_, Observations_, NTransactionClient::TimestampFromUnixTime(now));
+    };
+    auto commit = [&] {
+        Tracker_->Commit();
+        Batch_.clear();
+    };
+    addAll(producerId, 100, TSystemTimestamp(10), InfinitySystemTimestamp);
+    addAll(middleId, 110, InfinitySystemTimestamp, TSystemTimestamp(4));
+    addAll(childId, 110, InfinitySystemTimestamp, InfinitySystemTimestamp);
+    check(prepare(111), middleId, output, TSystemTimestamp(10));
+    commit();
+    const auto& middleJobs = GetOrCrash(Jobs_, middleId);
+    ASSERT_EQ(middleJobs.size(), 2u);
+    constexpr int Rounds = 12;
+    for (int round = 0; round < Rounds; ++round) {
+        const ui64 second = 200 + 10 * round;
+        const TSystemTimestamp event(20 + 10 * round);
+        const TSystemTimestamp previous(10 + 10 * round);
+        const TSystemTimestamp noiseEvent(round % 2 == 0 ? 3 : 4);
+        const TSystemTimestamp previousNoise(round % 2 == 0 ? 4 : 3);
+        addAll(producerId, second, event, InfinitySystemTimestamp);
+        add(middleId, middleJobs[0], second + 1, InfinitySystemTimestamp, noiseEvent);
+
+        Observations_[middleId].FutureBounds[output].MinEventTimestamp = TSystemTimestamp(1);
+        check(prepare(second + 2), middleId, output, TSystemTimestamp(1));
+        Observations_[middleId].FutureBounds.clear();
+        const auto retried = prepare(second + 2);
+        check(retried, middleId, output, previous);
+        check(retried, middleId, noise, std::min(noiseEvent, previousNoise));
+        commit();
+
+        add(middleId, middleJobs[1], second + 3, InfinitySystemTimestamp, noiseEvent);
+        const auto advanced = prepare(second + 4);
+        check(advanced, middleId, output, event);
+        check(advanced, middleId, noise, noiseEvent);
+        commit();
+    }
+
+    prepare(1000);
+    commit();
+    EXPECT_GT(Tracker_->GetAggregatePointCount(), 0);
+
+    for (int round = 0; round < Rounds; ++round) {
+        for (int offset : {1, 3}) {
+            const ui64 cut = 200 + 10 * round + offset;
+            const TSystemTimestamp expected(offset == 1 ? 10 + 10 * round : 20 + 10 * round);
+            addAll(childId, cut, InfinitySystemTimestamp, InfinitySystemTimestamp);
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                check(prepare(1000 + cut), childId, TStreamId("slow_result"), expected);
+            }
+            commit();
+        }
+    }
+}
+
 TEST_F(TWindowHistoryTest, CompactionDoesNotExtendAnOldWitnessAcrossAFutureChange)
 {
     const auto eventBound = [] (ui64 second) {
@@ -2700,14 +2833,20 @@ TEST_F(TInputSystemWatermarkTest, UnavailableSourceAdvancesItsOutputWithoutAnoth
     const auto& report = GetOrCrash(observed.JobReports, GetOrCrash(jobs, TComputationId("source")));
     GetOrCrash(report->StreamReports, TStreamId("queue"))->InflightMetrics->UnavailableTimestamp = TSystemTimestamp(150);
     const auto updated = GetOrCrash(process(160), TComputationId("source"));
-    EXPECT_EQ(GetOrCrash(updated, TStreamId("queue"))->Progress->EventWatermark, TSystemTimestamp(145));
+    const auto& queue = GetOrCrash(updated, TStreamId("queue"));
+    EXPECT_EQ(queue->Progress->EventWatermark, TSystemTimestamp(145));
+    EXPECT_EQ(queue->Bounds.MinEventTimestamp, TSystemTimestamp(145));
+    EXPECT_EQ(queue->Bounds.MinSystemTimestamp, TSystemTimestamp(100));
+    EXPECT_EQ(GetOrCrash(report->InflightHistory.back()->Bounds, TStreamId("queue")).MinEventTimestamp, TSystemTimestamp(20));
     EXPECT_EQ(GetOrCrash(updated, TStreamId("plain"))->Progress->EventWatermark, TSystemTimestamp(145));
     EXPECT_EQ(GetOrCrash(updated, TStreamId("plain"))->Progress->SystemWatermark, TSystemTimestamp(100));
     EXPECT_EQ(GetOrCrash(updated, TStreamId("limited"))->Progress->EventWatermark, TSystemTimestamp(65));
 
     // Future source keys constrain the same local certificate.
     observed.FutureBounds[TStreamId("queue")].MinEventTimestamp = TSystemTimestamp(130);
-    EXPECT_EQ(GetOrCrash(GetOrCrash(process(170), TComputationId("source")), TStreamId("plain"))->Progress->EventWatermark, TSystemTimestamp(130));
+    const auto constrained = GetOrCrash(process(170), TComputationId("source"));
+    EXPECT_EQ(GetOrCrash(constrained, TStreamId("queue"))->Bounds.MinEventTimestamp, TSystemTimestamp(130));
+    EXPECT_EQ(GetOrCrash(constrained, TStreamId("plain"))->Progress->EventWatermark, TSystemTimestamp(130));
 
     GetOrCrash(report->StreamReports, TStreamId("queue"))->InflightMetrics->UnavailableTimestamp.reset();
     process(180);
