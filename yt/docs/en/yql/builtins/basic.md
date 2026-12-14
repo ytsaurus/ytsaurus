@@ -950,6 +950,53 @@ TableRow()->Struct
 SELECT TableRow() FROM my_table;
 ```
 
+## DynamicImport {#dynamicimport}
+
+Returns an expression from a dynamic library declared in the query. For example, if the `example` library exports a lambda function named `$twice`, you can get it by calling `DynamicImport('example', '$twice')`.
+
+#### Signature
+
+```yql
+DynamicImport('moduleName', 'symbol')
+```
+
+First, declare the library in your query by passing its name and code to [`PRAGMA DynamicLibrary`](../syntax/pragma/file.md#dynamiclibrary).
+
+Pass two nonempty string literals to `DynamicImport`.
+
+* `moduleName` is the library name you specified as the first argument to `PRAGMA DynamicLibrary`. Omit the `/dynlib/` prefix. The name can't contain `/`.
+* `symbol` is the name of the expression the library exports. It must match the name in `EXPORT` exactly. For SQL libraries, include the leading `$`.
+
+#### Using the result
+
+You can assign the result to a named expression. How you call it depends on what you imported.
+
+* Lambda function — `$function(...)`.
+* Action — `DO $action(...)`.
+* Subquery template — `SELECT * FROM $query(...)`.
+
+The query fails if YQL can't find the library or the library doesn't export the specified expression.
+
+#### Availability
+
+The function is available starting with language version [2026.03](../changelog/2026.03.md#dynamic-libraries).
+
+#### Example
+
+The `$content` string contains the library code. The `$twice` function doubles its argument, and `EXPORT` makes it available for import.
+
+```yql
+$content = @@
+    $twice = ($x) -> { RETURN $x * 2; };
+    EXPORT $twice;
+@@;
+PRAGMA DynamicLibrary('example', $content);
+$twice = DynamicImport('example', '$twice');
+SELECT $twice(21);
+```
+
+`PRAGMA DynamicLibrary` associates the name `example` with the code in `$content`. `DynamicImport` retrieves `$twice` from this library. The query calls the function with the argument `21` and returns `42`.
+
 ## FileContent and FilePath {#file-content-path} {#filecontent}
 
 You can attach arbitrary named files to your query both in the {% if audience == "internal" %}[console]({{yql.link}}/docs/yt/interfaces/cli){% else %}console{% endif %} and {% if audience == "internal" %}[web]({{yql.link}}/docs/yt/interfaces/web){% else %}web{% endif %} interfaces. With these functions, you can use the name of the attached file to get its contents or the path in the sandbox, and then use it as you like in the query.
@@ -1449,8 +1496,6 @@ SELECT
 ```yql
 TestBit(T, Uint8)->Bool
 TestBit(T?, Uint8)->Bool?
-TestBit(String, Uint8)->Bool?
-TestBit(String?, Uint8)->Bool?
 
 ClearBit(T, Uint8)->T
 ClearBit(T?, Uint8)->T?
@@ -1464,22 +1509,31 @@ FlipBit(T?, Uint8)->T?
 
 Arguments:
 
-1. An unsigned number to perform the desired operation on. `TestBit` is also implemented for strings (see the description below).
+1. An unsigned integer. `TestBit` also accepts a [string](#testbit-strings).
 2. Bit number.
 
-`TestBit` returns `true/false`. Other functions return a copy of their first argument with the corresponding transformation performed.
+`TestBit` checks whether the bit is set. The other functions return a copy of the first argument with the specified bit modified.
 
-`TestBit` for string arguments works as follows:
+### String arguments to TestBit {#testbit-strings}
 
-1. Based on the second argument, the function selects the corresponding byte *from the beginning of the string*.
-2. In that byte, it then selects the corresponding low-order bit.
+For `String` and `Utf8`, `TestBit` counts bytes from the start of the string. Within each byte, it counts bits from least to most significant. Both counts start at zero. If the bit index is out of range for a non-null string, the check returns `false`.
+
+By default, the language version determines the return type and how the function handles `NULL`.
+
+#|
+|| **Argument** | **Before version 2026.03** | **Starting with version [2026.03](../changelog/2026.03.md#testbit)** ||
+|| `String` or `Utf8` | `Bool?` | `Bool` ||
+|| `String?` or `Utf8?` | `Bool?`, returns `Just(false)` for `NULL` | `Bool?`, returns `NULL` for `NULL` ||
+|#
+
+Use the [TestBitStringSemantics](../syntax/pragma/global.md#testbitstringsemantics) pragma to override this behavior.
 
 #### Examples
 
 ```yql
 SELECT
     TestBit(1u, 0), -- true
-    TestBit('ax', 12) -- true (second byte, fourth bit)
+    TestBit('ax', 12), -- true (second byte, bit 4)
     SetBit(8u, 0); -- 9
 ```
 

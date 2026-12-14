@@ -28,3 +28,8 @@ Yson-прагма влияет на все идущие следом выраж�
 
 Инвертированная версия `yson.Strict`. Без значения или при значении `"true"` &mdash; отключает строгий режим. Со значением `"false"` &mdash; включает.
 
+## yson.CastToString и yson.DisableCastToString {#cast-to-string}
+
+`PRAGMA yson.CastToString;` разрешает преобразование `Yson` в `String` через `CAST`. При этом YQL выдаёт предупреждение о неоднозначном преобразовании. С `PRAGMA yson.DisableCastToString;` такое преобразование вызывает ошибку проверки типов. Обе прагмы указываются без аргументов.
+
+Чтобы получить байтовое представление значения, используйте [`ToBytes`](../../builtins/basic.md#to-from-bytes). Чтобы извлечь строку из YSON, используйте [`Yson::ConvertToString`](../../udf/list/yson.md#ysonconvertto).

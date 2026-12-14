@@ -27,3 +27,9 @@ Strict mode control in all Yson UDF calls, including implicit calls. Empty or `"
 | Flag | false |
 
 An inverted version of `yson.Strict`. Empty or `"true"` value disables strict mode. If the value is `"false"`, strict mode is enabled.
+
+## yson.CastToString and yson.DisableCastToString {#cast-to-string}
+
+`PRAGMA yson.CastToString;` allows `CAST` to convert `Yson` to `String`. YQL warns that the conversion is ambiguous. With `PRAGMA yson.DisableCastToString;`, this conversion causes a type check error. Use both pragmas without arguments.
+
+To get the byte representation of a value, use [`ToBytes`](../../builtins/basic.md#to-from-bytes). To extract a string from YSON, use [`Yson::ConvertToString`](../../udf/list/yson.md#ysonconvertto).

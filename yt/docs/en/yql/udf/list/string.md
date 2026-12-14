@@ -104,6 +104,10 @@ Functions for ASCII strings:
 * `String::ReverseBits(String{Flags:AutoMap}) -> String` - Added in the version [2025.02](../../changelog/2025.02.md#string-module)
   Reverses a string, treating it as a bit sequence.
 
+* `String::Soundex(input:String{Flags:AutoMap}) -> String`
+
+  Returns a four-character phonetic code for an English name. For example, `String::Soundex("Miller")` returns `"M460"`. If the input has no English letters (`A–Z` or `a–z`), the function returns an empty string. This function was added in language version [2026.03](../../changelog/2026.03.md#string-module).
+
 * `String::IsAscii(String{Flags:AutoMap}) -> Bool`
 
 * `String::IsAsciiSpace(String{Flags:AutoMap}) -> Bool`
